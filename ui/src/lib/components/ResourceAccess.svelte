@@ -1,5 +1,6 @@
 <script lang="ts">
   import { newId } from '../id';
+  import { loadErrorText } from '../loadError';
   import { confirmer } from '../confirm.svelte';
   import { announce, announceShown } from '../announce.svelte';
   import Skeleton from './Skeleton.svelte';
@@ -65,12 +66,15 @@
         try {
           const profiles = await api.get<Connection[]>(`/workspaces/${encodeURIComponent(ws.currentId ?? '')}/connections`);
           if (g === generation && auth.isRoot) credentials = profiles;
-        } catch {
-          if (g === generation) credentials = [];
+        } catch (e) {
+          if (g === generation) {
+            credentials = [];
+            error = `Couldn’t load the credential profiles. ${loadErrorText(e)}`;
+          }
         }
       }
     } catch (e) {
-      if (g === generation) error = String(e);
+      if (g === generation) error = loadErrorText(e);
     } finally {
       if (g === generation) loading = false;
     }
@@ -151,7 +155,7 @@
         previewSnapshot = snapshot;
       }
     } catch (e) {
-      if (g === generation) error = String(e);
+      if (g === generation) error = loadErrorText(e);
     } finally {
       if (g === generation) busy = false;
     }
@@ -174,7 +178,7 @@
       resourceAccess.invalidate();
     } catch (e) {
       if (g === generation) {
-        error = String(e);
+        error = loadErrorText(e);
         preview = null;
       }
     } finally {
@@ -190,7 +194,7 @@
       const result = await accessApi.effective(kind, resourceId, userId, child.trim() || undefined);
       if (g === effectiveGeneration) effective = result;
     } catch (e) {
-      if (g === effectiveGeneration) error = String(e);
+      if (g === effectiveGeneration) error = loadErrorText(e);
     }
   }
   function changedOperations(
@@ -302,7 +306,7 @@
             >
             {#if rule.children !== null}<label
                 >Named children<textarea dir="auto"
-                  rows="3"
+                  class="grow" style:--min-rows={5}
                   value={rule.children.join('\n')}
                   onchange={(e) =>
                     (rule.children = [

@@ -275,7 +275,7 @@ pub(crate) async fn retire(checkout: &Path, path: &Path, branch: &str, own: &Pat
         return Ok(false);
     }
     on_branch(path, branch).await?;
-    commit_all(path, "wip: Otto flow leftovers").await?;
+    commit_all(path, "Keep unfinished work").await?;
     // What is left is ignored output or private artifacts of Otto's own
     // checkout; a tracked change still here would be lost, so keep it.
     let left = git(
@@ -549,7 +549,7 @@ pub(crate) async fn merge_task(
     end: &str,
 ) -> Result<std::result::Result<(), Vec<String>>> {
     // Uncommitted edits in the worktree are folded into the branch first.
-    commit_all(path, "wip: Otto flow worktree changes").await?;
+    commit_all(path, "Keep uncommitted changes").await?;
     let commit = |tree: String, parent: Option<String>, message: &'static str| async move {
         let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
         if let Some(parent) = parent.as_deref() {

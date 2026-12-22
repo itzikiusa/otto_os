@@ -4,6 +4,9 @@ import { taskEvidence, taskTheme } from './task-evidence';
 
 const bell = (page: Page) => page.locator('.navigator .nav-head').getByRole('button', { name: /^Notifications/ });
 const now = (page: Page) => page.getByTestId('nav-now');
+// What waits on the person. The block itself also stays up while any session
+// works, and other specs run theirs on the same daemon.
+const waiting = (page: Page) => now(page).locator('.now-needs, [data-testid="nav-now-row"]');
 const approval = (page: Page, id = 'request1') => page.getByTestId('home-row-approval:' + id);
 
 async function prepare(page: Page, agents = false) {
@@ -60,7 +63,7 @@ test('REST, notice and live approval copies share one snooze and disappear on a 
   await taskEvidence(page, 'approval', true);
   await snooze.press('Enter');
   await expect(approval(page)).toHaveCount(0);
-  await expect(now(page)).toHaveCount(0);
+  await expect(waiting(page)).toHaveCount(0);
   await expect(bell(page)).toHaveAccessibleName('Notifications');
   await page.reload();
   await page.getByText('Snoozed (1)', { exact: true }).click();
@@ -75,7 +78,7 @@ test('REST, notice and live approval copies share one snooze and disappear on a 
   await expect(approval(page)).toBeVisible();
   emit({ type: 'mcp_approval_changed', approval_id: request.id, workspace_id: workspace, status: 'denied' });
   await expect(approval(page)).toHaveCount(0);
-  await expect(now(page)).toHaveCount(0);
+  await expect(waiting(page)).toHaveCount(0);
   await expect(bell(page)).toHaveAccessibleName('Notifications');
   await page.goto('/#/agents');
   await expect(page.getByTestId('agents-current-ws')).toBeVisible();
@@ -130,7 +133,7 @@ test('a concurrent decision without a live event clears stale badges, leaving ot
   await page.getByTestId('home-approval-request1').getByRole('button', { name: 'Approve' }).click();
   await expect(page.getByText('This request is no longer pending')).toBeVisible();
   await expect(approval(page)).toHaveCount(0);
-  await expect(now(page)).toHaveCount(0);
+  await expect(waiting(page)).toHaveCount(0);
   await expect(bell(page)).toHaveAccessibleName('Notifications, 1 unread');
   await bell(page).click();
   await expect(page.locator('.nb-row')).toContainText(other.title);

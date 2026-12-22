@@ -19,13 +19,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
 use otto_automation::verify_command::{self, End, Spec};
 use otto_core::{Id, Result, new_id};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::{RepoCheckpoint, Stage};
 use crate::heavy_lock::HeavyLockManager;
+use crate::service::checkpoint;
 use crate::token_opt::is_owned;
 use crate::types::*;
 
@@ -67,8 +70,16 @@ pub(super) fn check_cwd(cwd: &str, repo: &RepoCheckpoint) -> PathBuf {
     repo.work_dir(cwd).unwrap_or_else(|| PathBuf::from(cwd))
 }
 
+/// A command Otto is asked to run.
+pub(super) struct Job {
+    pub(super) command: String,
+    pub(super) heavy: bool,
+    /// A person asked for it again then: an earlier run does not answer it.
+    pub(super) since: Option<DateTime<Utc>>,
+}
+
 /// One command's run by Otto.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Ran {
     pub(crate) command: String,
     pub(crate) exit_code: Option<i32>,
@@ -82,6 +93,44 @@ pub(crate) struct Ran {
     pub(crate) blocked: Option<String>,
     /// Otto could not start it (the check goes to the verifier instead).
     pub(crate) not_run: Option<String>,
+    /// It failed for want of the project's dependencies, which a fresh
+    /// checkout does not have: the verifier installs them and runs it.
+    #[serde(default)]
+    pub(crate) needs_setup: bool,
+    /// When it ended.
+    #[serde(default)]
+    pub(crate) at: DateTime<Utc>,
+    /// Otto's earlier pass on the same tree, not run again.
+    #[serde(default)]
+    pub(crate) reused: bool,
+}
+
+impl Ran {
+    /// The same failure as `other`: exit code and output, whatever numbers
+    /// (times, counts, checkout paths' ids) differ.
+    pub(super) fn fails_like(&self, other: &Ran) -> bool {
+        let words = |r: &Ran| {
+            let mut words: Vec<String> = (r.output_tail.split_whitespace())
+                .filter(|w| !w.contains('/'))
+                .map(|w| w.chars().filter(|c| !c.is_ascii_digit()).collect())
+                .collect();
+            words.retain(|w| !w.is_empty());
+            words
+        };
+        !self.passed
+            && !other.passed
+            && self.exit_code == other.exit_code
+            && words(self) == words(other)
+    }
+
+    /// The command itself decided, not its surroundings.
+    fn settled(&self) -> bool {
+        self.exit_code.is_some()
+            && !self.timed_out
+            && !self.needs_setup
+            && self.blocked.is_none()
+            && self.not_run.is_none()
+    }
 }
 
 /// How a round's commands run.
@@ -185,6 +234,23 @@ impl Runner<'_> {
         if let Some(path) = &self.path {
             env.push(("PATH".into(), path.clone()));
         }
+        // Its own temp folder, gone when it ends: commands and agents running
+        // beside it cannot delete each other's files. Short, for sockets.
+        let temp = match tempfile::Builder::new().prefix("otto-ck-").tempdir() {
+            Ok(temp) => temp,
+            Err(error) => {
+                ran.not_run = Some(format!("no temp folder for it: {error}"));
+                return Some(ran);
+            }
+        };
+        env.push(("TMPDIR".into(), temp.path().to_string_lossy().into_owned()));
+        let sandbox = self.sandbox.map(|policy| {
+            let mut policy = policy.clone();
+            let real = temp.path().canonicalize();
+            policy.writable_roots.push(temp.path().to_path_buf());
+            policy.writable_roots.extend(real);
+            policy
+        });
         let cwd = self.cwd.to_string_lossy();
         let tag = format!("flow-{}", self.run_id);
         let timeout = if heavy {
@@ -194,13 +260,14 @@ impl Runner<'_> {
         };
         let spec = Spec {
             env: &env,
-            sandbox: self.sandbox,
+            sandbox: sandbox.as_ref(),
             cache_tag: Some(&tag),
             output_cap: CAPTURE_BYTES,
             ..Spec::new(&cwd, command, timeout)
         };
         let done = verify_command::execute(&spec, stop()).await;
         drop(lease);
+        ran.at = Utc::now();
         ran.duration_secs = done.duration_ms as f64 / 1000.0;
         ran.output_tail = head_and_tail(&otto_core::redact::redact_text(&done.output).value);
         match done.end {
@@ -208,6 +275,7 @@ impl Runner<'_> {
                 ran.exit_code = Some(code);
                 ran.passed = code == 0;
                 if !ran.passed {
+                    ran.needs_setup = needs_setup(code, &done.output);
                     ran.blocked = blocked(code, &done.output, self.sandbox.is_some());
                 }
             }
@@ -298,6 +366,22 @@ pub(crate) fn blocked(code: i32, output: &str, sandboxed: bool) -> Option<String
     None
 }
 
+/// Whether a failure says the project's dependencies are not installed: a
+/// tool the shell cannot find, or a package (not a file of the project) that
+/// does not resolve. Doubt goes to the verifier, whose own run then decides.
+fn needs_setup(code: i32, output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    let package = |marker: &str| {
+        (lower.match_indices(marker))
+            .filter_map(|(at, _)| lower[at + marker.len()..].chars().next())
+            .any(|c| !matches!(c, '.' | '/'))
+    };
+    (code == 127 && lower.contains("not found"))
+        || package("cannot find module '")
+        || package("cannot find package '")
+        || package("no module named '")
+}
+
 /// Changed files between trees `from` and `to`, relative to `cwd`.
 async fn changed_files(cwd: &Path, from: &str, to: &str) -> Result<Vec<String>> {
     let out = crate::token_opt::git(
@@ -330,21 +414,33 @@ pub(super) enum Pass {
     Ran(HashMap<String, Ran>),
 }
 
+/// The run-wide checkpoint of Otto's own run of `command` on tree `stamp`.
+fn ran_key(stamp: &str, command: &str) -> String {
+    format!("otto-run:{}", short_hash(&format!("{stamp}\0{command}")))
+}
+
+/// The run-wide checkpoint of when a person asked for check `id` again.
+pub(crate) fn asked_again_key(id: &str) -> String {
+    format!("otto-asked-again:{id}")
+}
+
 /// The checkpoint holding the tree a check passed on, by Otto.
 pub(super) fn ran_tree_key(check: &str) -> String {
     format!("otto-ran-{check}")
 }
 
 impl Stage<'_> {
-    /// Run `jobs` (`(command, heavy)`) in `cwd`; `isolated` is a checkout of
-    /// Otto's own. `Off` when the preset turned the runner off, the daemon
-    /// wired no host, or a read-only run's verifier would get the forced
-    /// read-only profile Otto cannot reproduce without a sandbox.
+    /// Run `jobs` in `cwd`; with `stamp` that is a checkout of Otto's own, of
+    /// that tree, and what already passed on it is not run again (whatever
+    /// step asked); a failure always is. Only its own runs count, never an agent's word. `Off` when
+    /// the preset turned the runner off, the daemon wired no host, or a
+    /// read-only run's verifier would get the forced read-only profile Otto
+    /// cannot reproduce without a sandbox.
     pub(super) async fn run_commands(
         &self,
         cwd: &Path,
-        isolated: bool,
-        jobs: Vec<(String, bool)>,
+        stamp: Option<&str>,
+        jobs: Vec<Job>,
     ) -> Result<Pass> {
         if !self.run.config.checks_run_by_daemon || jobs.is_empty() {
             return Ok(Pass::Off);
@@ -352,20 +448,57 @@ impl Stage<'_> {
         let Some(host) = self.service.check_host() else {
             return Ok(Pass::Off);
         };
-        // The provider the verifier turn would run as, else a shell's.
-        let provider = self
-            .service
-            .executor
-            .resolve(&self.run.workspace_id, &self.verifier())
-            .await
-            .ok()
-            .and_then(|a| a.provider)
-            .unwrap_or_else(|| "shell".into());
-        let mut sandbox = host.sandbox(&provider, cwd).await;
-        if sandbox.is_none() && provider != "shell" {
-            sandbox = host.sandbox("shell", cwd).await;
+        let (mut out, mut todo) = (HashMap::new(), Vec::new());
+        for job in jobs {
+            let command = job.command.trim();
+            if let Some(stamp) = stamp
+                && !out.contains_key(command)
+                && let Some(prior) = (self.service.store)
+                    .checkpoint(&self.run.id, &ran_key(stamp, command))
+                    .await?
+                && let Ok(ran) = serde_json::from_value::<Ran>(prior)
+                // A failure may be chance (a neighbour, a port): run it again.
+                && ran.passed
+                && job.since.is_none_or(|since| ran.at > since)
+            {
+                out.insert(
+                    command.to_string(),
+                    Ran {
+                        reused: true,
+                        ..ran
+                    },
+                );
+            }
+            todo.push((command.to_string(), job.heavy));
         }
-        if sandbox.is_none() && self.run.config.read_only && !isolated {
+        todo.retain(|(command, _)| !out.contains_key(command));
+        if todo.is_empty() {
+            return Ok(Pass::Ran(out));
+        }
+        // The provider the verifier turn would run as, then those of the
+        // run's other agents, then a shell's: one of them confined is enough
+        // to confine what Otto runs for them.
+        let roles = &self.run.config.roles;
+        let mut providers: Vec<String> = Vec::new();
+        for role in [
+            &self.verifier(),
+            &roles.implementer,
+            &roles.fixer,
+            &roles.planner,
+        ] {
+            let resolved = (self.service.executor)
+                .resolve(&self.run.workspace_id, role)
+                .await;
+            providers.extend(resolved.ok().and_then(|a| a.provider));
+        }
+        providers.push("shell".into());
+        let mut sandbox = None;
+        for (i, provider) in providers.iter().enumerate() {
+            if sandbox.is_none() && !providers[..i].contains(provider) {
+                sandbox = host.sandbox(provider, cwd).await;
+            }
+        }
+        if sandbox.is_none() && self.run.config.read_only && stamp.is_none() {
             return Ok(Pass::Off);
         }
         let runner = Runner {
@@ -376,10 +509,22 @@ impl Stage<'_> {
             lock: self.run.config.use_heavy_lock.then_some(&self.service.lock),
             timeouts: (LIGHT_TIMEOUT, HEAVY_TIMEOUT),
         };
-        Ok(match runner.run(jobs, || self.stopped()).await {
-            Some(ran) => Pass::Ran(ran),
-            None => Pass::Stopped,
-        })
+        let Some(ran) = runner.run(todo, || self.stopped()).await else {
+            return Ok(Pass::Stopped);
+        };
+        if let Some(stamp) = stamp {
+            self.service
+                .store
+                .change(&self.run.id, |_, out| {
+                    for ran in ran.values().filter(|r| r.passed) {
+                        checkpoint(out, &ran_key(stamp, &ran.command), ran);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        out.extend(ran);
+        Ok(Pass::Ran(out))
     }
 
     /// Resolves once the run is cancelled, paused or moved past this step.
@@ -404,36 +549,42 @@ impl Stage<'_> {
         }
     }
 
-    /// Whether `command` also fails on the run's starting tree, run once per
-    /// command in a checkout of it (kept for the run); `None` when that is
-    /// unknown (no Git, Otto off, it could not decide).
-    pub(super) async fn fails_on_base(&self, command: &str, heavy: bool) -> Result<Option<bool>> {
+    /// How `command` ends on the run's starting tree, run once per command in a
+    /// checkout of it (kept for the run); `None` when that is unknown (no Git,
+    /// Otto off, it could not decide).
+    pub(super) async fn on_base(&self, command: &str, heavy: bool) -> Result<Option<Ran>> {
         let Some(base) = self.repo.baseline() else {
             return Ok(None);
         };
         let key = format!("otto-baseline-{}", short_hash(command.trim()));
         if let Some(prior) = self.prior(&key).await? {
-            return Ok(prior.as_bool());
+            // An earlier build kept only whether it failed.
+            return Ok(serde_json::from_value(prior).ok());
         }
         let path = (self.service.worktrees.join(&self.run.id))
             .join(format!("otto-baseline-{}", self.step.step_order));
         self.ready_checkout(&path, self.workspace(&path, &base))
             .await?;
         let cwd = self.subdir(&path);
-        let Pass::Ran(ran) = self
-            .run_commands(&cwd, true, vec![(command.to_string(), heavy)])
+        let Pass::Ran(mut ran) = self
+            .run_commands(
+                &cwd,
+                Some(&base),
+                vec![Job {
+                    command: command.to_string(),
+                    heavy,
+                    since: None,
+                }],
+            )
             .await?
         else {
             return Ok(None);
         };
-        let fails = ran
-            .get(command.trim())
-            .filter(|r| r.not_run.is_none() && r.blocked.is_none() && !r.timed_out)
-            .map(|r| !r.passed);
-        if let Some(fails) = fails {
-            self.mark(&key, serde_json::json!(fails)).await?;
+        let ran = ran.remove(command.trim()).filter(Ran::settled);
+        if let Some(ran) = &ran {
+            self.mark(&key, serde_json::json!(ran)).await?;
         }
-        Ok(fails)
+        Ok(ran)
     }
 
     /// Passed command checks Otto ran whose linked tasks' files the fixes
@@ -643,6 +794,26 @@ mod tests {
             !out.contains("ghp_abcdefghij"),
             "a secret was stored: {out}"
         );
+    }
+
+    #[test]
+    fn missing_dependencies_are_told_from_missing_project_files() {
+        assert!(needs_setup(127, "sh: vitest: command not found"));
+        assert!(needs_setup(1, "Error: Cannot find module 'left-pad'"));
+        assert!(needs_setup(
+            1,
+            "ERR: Cannot find package '@acme/x' imported"
+        ));
+        assert!(needs_setup(
+            1,
+            "ModuleNotFoundError: No module named 'pytest'"
+        ));
+        assert!(!needs_setup(1, "Error: Cannot find module './cli.js'"));
+        assert!(!needs_setup(
+            1,
+            "Error: Cannot find module '/repo/src/cli.js'"
+        ));
+        assert!(!needs_setup(1, "test failed: 404 not found"));
     }
 
     #[tokio::test]

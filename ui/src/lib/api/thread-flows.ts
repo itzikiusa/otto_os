@@ -1,5 +1,5 @@
 // Thread Flows REST client (docs/contracts/api.md "Thread Flows"). Live
-// changes arrive as `thread_flow_updated` events (modules/threads/flows/
+// changes arrive as `thread_flow_updated` events (modules/factory/flows/
 // threadFlowsStore.svelte.ts); these calls are the reads and the actions.
 import { api } from './client';
 import type {

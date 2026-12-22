@@ -10,6 +10,7 @@
     ProjectEdgeSecurity,
     UpsertEdgeProviderRequest,
   } from '../../../lib/api/types';
+  import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { loadErrorText } from '../../../lib/loadError';
@@ -191,7 +192,7 @@
 
 <details class="sec-settings-card" data-testid="security-edge-panel">
   <summary class="sec-settings-summary">
-    <span>Edge / WAF &amp; Cloud Posture</span>
+    <span><span class="sec-chevron"><Icon name="chevronRight" size={12} /></span>Edge, WAF &amp; cloud posture</span>
     <span class="sec-muted">{subtitle}</span>
   </summary>
   <section class="sec-settings-body" aria-label="Edge, WAF and cloud posture">
@@ -322,7 +323,13 @@
     font-weight: 600;
     color: var(--text);
     cursor: pointer;
+    list-style: none;
   }
+  .sec-settings-summary::-webkit-details-marker { display: none; }
+  .sec-settings-summary > :first-child { display: inline-flex; align-items: center; gap: var(--sp-3); }
+  .sec-chevron { display: inline-flex; color: var(--text-dim); transition: rotate var(--dur-fast) var(--ease-out); }
+  .sec-settings-card[open] > summary .sec-chevron { rotate: 90deg; }
+  :global([dir='rtl']) .sec-settings-card[open] > summary .sec-chevron { rotate: -90deg; }
   .sec-settings-body {
     display: grid;
     gap: var(--sp-5);

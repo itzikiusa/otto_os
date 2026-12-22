@@ -10,6 +10,7 @@
   import ReceiptRecovery from '../../../lib/receipts/ReceiptRecovery.svelte';
   import { intended, actionError, recovery } from '../../../lib/receipts/send';
   import Modal from '../../../lib/components/Modal.svelte';
+  import SearchSelect, { type SelectOption } from '../../../lib/pick/SearchSelect.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import { api } from '../../../lib/api/client';
   import { copyWithToast } from '../../../lib/clipboard';
@@ -100,6 +101,7 @@
   let disposed = false;
   onDestroy(() => { disposed = true; });
   const wf = $derived(workflow ?? workflows.find((w) => w.id === pickedId) ?? null);
+  const choices = $derived<SelectOption[]>([...(ongoal ? [{ value: '__goal', label: 'A goal…' }] : []), ...workflows.map((w) => ({ value: w.id, label: w.name }))]);
   const trigger = $derived(wf?.graph.nodes.find((n) => n.kind === 'manual_trigger')?.params ?? {});
   const fields = $derived(startFields(trigger));
   const anyRequired = $derived(fields.some((f) => f.required));
@@ -302,17 +304,14 @@
     {#if !workflow}
       <label class="sr-field">
         <span class="sr-label">Workflow</span>
-        <select value={pickedId} disabled={busy} data-testid="wf-start-workflow" onchange={(e) => {
+        <SearchSelect value={pickedId} options={choices} disabled={busy} noun="workflows" testid="wf-start-workflow" onchange={(id) => {
           // The parent swaps dialogs. Closing first discards the picker props,
           // including the handoff callback, before we can read them.
-          if (e.currentTarget.value === '__goal') { ongoal?.(); return; }
+          if (id === '__goal') { ongoal?.(); return; }
           unresolved = undefined;
-          pickedId = e.currentTarget.value;
+          pickedId = id;
           resetChoices();
-        }}>
-          {#if ongoal}<option value="__goal">A goal…</option>{/if}
-          {#each workflows as w (w.id)}<option value={w.id}>{w.name}</option>{/each}
-        </select>
+        }} />
       </label>
     {/if}
     {#if fromRun && prefill}
@@ -323,7 +322,7 @@
       <label class="sr-field">
         <span class="sr-label">{f.label}{#if (anyRequired && !f.required) || f.hint}<span class="sr-opt">{' · '}{[anyRequired && !f.required ? 'optional' : '', f.hint ?? ''].filter(Boolean).join(', ')}</span>{/if}</span>
         {#if f.multiline}
-          <textarea dir="auto" rows="3" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={fieldValue(form, f.key)}
+          <textarea dir="auto" class="grow" style:--min-rows={f.lines ? 4 : 3} data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={fieldValue(form, f.key)}
             oninput={(e) => { form.values[f.key] = e.currentTarget.value; jsonDraft = null; jsonError = ''; }}></textarea>
         {:else}
           <input dir="auto" type="text" data-testid="wf-start-field-{f.key}" placeholder={f.placeholder ?? ''} value={fieldValue(form, f.key)}
@@ -378,7 +377,7 @@
         {/if}
       </summary>
       {#if jsonOpen}
-        <textarea bind:this={jsonInputEl} dir="ltr" rows="8" spellcheck="false" aria-label="Run input (JSON)" data-testid="wf-start-json"
+        <textarea bind:this={jsonInputEl} dir="ltr" class="grow" style:--min-rows={8} spellcheck="false" aria-label="Run input (JSON)" data-testid="wf-start-json"
           aria-invalid={jsonError ? 'true' : undefined} aria-describedby={jsonError ? 'wf-start-json-err' : undefined} value={jsonText} oninput={(e) => onJson(e.currentTarget.value)}
           onblur={() => { if (!jsonError) jsonDraft = null; }}></textarea>
         {#if jsonError}<p id="wf-start-json-err" class="sr-err">{jsonError}</p>{/if}
@@ -437,13 +436,14 @@
     font: inherit;
     font-size: var(--fs-m);
     padding: 6px 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);
   }
-  .sr textarea {
-    resize: vertical;
+  /* WebKit draws a native select at its text height unless told otherwise. */
+  .sr select {
+    block-size: 30px;
   }
   .sr-json textarea {
     font-family: var(--font-mono);
@@ -504,8 +504,6 @@
     inline-size: auto;
     min-inline-size: 0;
     max-inline-size: 22em;
-    padding: 2px 6px;
-    font-size: var(--fs-s);
   }
   .sr-fixed {
     color: var(--text-dim);
@@ -517,6 +515,17 @@
     cursor: pointer;
     font-size: var(--fs-s);
     color: var(--text);
+  }
+  /* A flex summary loses its native marker: draw one. */
+  .sr-json summary::before {
+    content: '';
+    inline-size: 0;
+    block-size: 0;
+    border-block: 4px solid transparent;
+    border-inline-start: 6px solid var(--text-dim);
+  }
+  .sr-json[open] summary::before {
+    transform: rotate(90deg);
   }
   .sr-copy-json {
     margin-inline-start: auto;

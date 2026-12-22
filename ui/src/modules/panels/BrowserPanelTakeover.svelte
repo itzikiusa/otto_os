@@ -309,10 +309,10 @@
     <textarea
       dir="auto"
       aria-label="Comment"
-      class="input popover-textarea"
+      class="grow input popover-textarea"
       bind:value={popoverComment}
       placeholder="Your comment…"
-      rows={3}
+      style:--min-rows={3}
       onkeydown={popoverKeydown}
       use:focusOnMount
     ></textarea>
@@ -405,7 +405,7 @@
   .frame.takeover-cursor { cursor: crosshair; }
   .popover { position: absolute; z-index: var(--z-sticky); width: 300px; max-width: calc(100% - 16px); max-height: calc(100% - 16px); overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-s); box-shadow: var(--glass-shadow); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
   .popover-desc { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--accent-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: var(--accent-soft); padding: 4px 6px; border-radius: var(--radius-s); border: 1px solid var(--accent-line); }
-  .popover-textarea { width: 100%; resize: vertical; font-size: var(--fs-s); min-height: 64px; box-sizing: border-box; }
+  .popover-textarea { width: 100%; font-size: var(--fs-s); box-sizing: border-box; }
   .popover-actions { display: flex; justify-content: flex-end; gap: 6px; }
   .send-target { max-inline-size: 28ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .annot-badge { position: absolute; bottom: 34px; inset-inline-end: 10px; z-index: var(--z-sticky); display: flex; align-items: center; gap: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-s); padding: 4px 8px; box-shadow: var(--glass-shadow); }

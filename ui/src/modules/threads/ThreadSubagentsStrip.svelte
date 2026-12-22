@@ -6,7 +6,7 @@
   import { harnessLabel } from '../../lib/providers';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { wordTone } from '../../lib/statusWords';
-  import { openFlowThread } from './flows/flowNav';
+  import { openLinkedThread } from './openLinkedThread';
   import { delegatedTree, externalSessionKind, nativeTaskKind } from './threadDelegation';
   import { delegatedSessions, openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
   import { subagentWord } from './threadInbox';
@@ -104,7 +104,7 @@
         {@const detail = [via && `via ${via}`, model, activity].filter(Boolean).join(' · ')}
         <li class="tsd-row">
           <button type="button" class="tsd-open" class:nested={!!via} title={`${child.title} · ${kind.title}${detail ? ' · ' + detail : ''}`} data-testid={`thread-strip-external-${child.id}`}
-            onkeydown={move} onclick={() => void openFlowThread(child.id)}>
+            onkeydown={move} onclick={() => void openLinkedThread(child.id)}>
             {@render statusDot(word)}
             <ProviderIcon provider={child.provider} size={12} />
             <span class="tsd-label">
@@ -118,7 +118,7 @@
           </button>
           {#if !viewport.isPhone}
             <button type="button" class="icon-btn tsd-split" title="Open beside" aria-label={`Open ${child.title} beside`}
-              onclick={() => void openFlowThread(child.id, { split: true })}>
+              onclick={() => void openLinkedThread(child.id, { split: true })}>
               <Icon name="split" size={13} />
             </button>
           {/if}

@@ -107,7 +107,7 @@
   {#if rows.length > 0}
     <ul class="rl-list" aria-label="Related threads">
       {#each rows as r (r.id)}
-        {@const st = relatedStatus(r.status)}
+        {@const st = relatedStatus(r.status, r.outcome)}
         <li class="rl-row" data-testid="related-row-{r.id}">
           <button type="button" class="rl-main" title="Open {r.title}" onclick={() => open(r, false)}>
             <span class="rl-dot" data-tone={st.tone} aria-hidden="true"></span>

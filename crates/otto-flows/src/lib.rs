@@ -7,6 +7,7 @@ mod engine;
 pub mod executor;
 pub mod factory_hooks;
 pub mod heavy_lock;
+pub mod plan;
 mod playbooks;
 pub mod presets;
 mod pull_request;
@@ -19,6 +20,7 @@ mod watchdog;
 
 pub use api::{FlowRepo, FlowsCtx, api_router};
 pub use engine::CheckHost;
+pub use engine::outcome::plain_reason;
 pub use executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 pub use security::{SecurityHost, SecurityRunConfig};
 pub use service::FlowsService;

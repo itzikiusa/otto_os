@@ -520,7 +520,7 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     await header.getByRole('button', { name: 'Settings', exact: true }).click();
     await expect(panel.getByTestId('security-settings-panel')).toHaveCount(0);
     await toBottom();
-    await header.getByRole('button', { name: 'API Routes', exact: true }).click();
+    await header.getByRole('button', { name: 'API routes', exact: true }).click();
     await expectAtTop('security-routes-panel');
   });
 
@@ -905,7 +905,8 @@ test.describe('Desktop IDE Security & UX persistence', () => {
     await panel.getByRole('button', { name: 'Retry', exact: true }).click();
     const reviews = panel.getByTestId('ide-security-reviews');
     await reviews.locator('summary').click();
-    await expect(reviews.getByRole('button', { name: /Prior review/ })).toBeDisabled();
+    // A review without a lead thread opens too: Factory shows the run itself.
+    await expect(reviews.getByRole('button', { name: /Prior review/ })).toBeEnabled();
     await panel.locator('.sec-scope-summary').click();
     await expect(panel.getByText('Running app (DAST)')).toBeVisible();
     await expect(panel.getByText('Edge / CDN')).toBeVisible();

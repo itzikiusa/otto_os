@@ -18,7 +18,7 @@
   import { skillsEvalApi } from '../../lib/api/skillsEval';
   import type { SkillEvalConfig, SkillEvalValidationCfg } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
 
@@ -157,7 +157,7 @@
       <div class="field">
         <label for="sv-imp">Improver agent</label>
         <select id="sv-imp" class="input" bind:value={cfg.improver.provider}>
-          {#each providerOpts as p (p)}<option value={p}>{p}</option>{/each}
+          {#each providerOpts as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
         </select>
         <span class="hint">Runs with the provider’s default model.</span>
       </div>
@@ -196,8 +196,8 @@
             <label for={`sv-crit-${i}`}>Passes when</label>
             <textarea dir="auto"
               id={`sv-crit-${i}`}
-              class="input val-textarea"
-              rows="2"
+              class="grow input val-textarea"
+              style:--min-rows={3}
               placeholder="Logs use the skill’s conventions and never leak secrets."
               bind:value={v.criteria}
             ></textarea>
@@ -213,7 +213,7 @@
                 aria-pressed={v.providers.includes(p)}
                 onclick={() => toggleProvider(i, p)}
               >
-                {#if v.providers.includes(p)}<Icon name="check" size={12} />{/if}<span class="mono">{p}</span>
+                {#if v.providers.includes(p)}<Icon name="check" size={12} />{/if}<span>{harnessLabel(p)}</span>
               </button>
             {/each}
           </div>
@@ -332,12 +332,9 @@
     color: var(--text-dim);
     text-align: center;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
     min-width: 0;
-  }
-  .mono {
-    font-family: var(--font-mono);
   }
   @media (max-width: 640px) {
     .row3 {

@@ -192,7 +192,7 @@
         {#if navigation.outside(story.id)}
           “{story.title}” is outside your filter. <button class="link" onclick={navigation.showCurrent}>Show current</button>
         {:else}
-          Discover
+          Next: explore the story with
           <button class="link" disabled={draftSaving} onclick={() => discover('analysis')}>{draftDirty ? 'Save and open Analysis' : 'Analysis'}</button>
           or
           <button class="link" disabled={draftSaving} onclick={() => discover('questions')}>{draftDirty ? 'Save and open Questions' : 'Questions'}</button>

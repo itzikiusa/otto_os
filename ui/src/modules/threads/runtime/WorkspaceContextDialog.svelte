@@ -134,7 +134,7 @@
     if (!row) { rows = []; listTruncated = false; }
     if (kind === 'changes' && !repository) {
       if (!threadRepos.checked(cwd, workspaceId)) return;
-      const issue = threadRepos.error(cwd, workspaceId);
+      const issue = threadRepos.ottoFolder(cwd, workspaceId) ?? threadRepos.error(cwd, workspaceId);
       if (issue) { error = issue; loading = false; return; }
     }
     const ctl = new AbortController();

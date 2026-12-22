@@ -42,6 +42,8 @@ pub use self::control_paths::{
     guest_control_path_denial_at,
 };
 pub(crate) use self::fs_ops::invalidate_dir_listing_cache as invalidate_dir_listing_cache_for;
+#[cfg(test)]
+pub(crate) use self::fs_ops::list_local_dir_canonical_sync;
 pub use self::fs_ops::{enforce_non_root_path, HistoryWriteOpts};
 pub(crate) use self::path_resolve::normalize_posix_clean_root;
 use self::sdk_paths::{

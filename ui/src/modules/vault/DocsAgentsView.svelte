@@ -37,7 +37,7 @@
     retryDocsSummarizer,
     runDocsAgents,
   } from '../../lib/api/vault';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { kindLabel, runStateLabel, severityLabel } from '../../lib/labels';
@@ -573,9 +573,9 @@
         <textarea dir="auto"
           id="da-prompt"
           bind:this={promptEl}
-          class="input da-prompt"
+          class="grow input"
           bind:value={prompt}
-          rows="4"
+          style:--min-rows={5}
           placeholder="e.g. Document the deploy pipeline: triggers, stages, rollback, and the runbook for a failed release."
         ></textarea>
       </div>
@@ -590,7 +590,7 @@
           <div class="agent-row">
             <select class="input" bind:value={agent.provider} aria-label={`Writer agent ${i + 1} provider`}>
               {#each providers as p (p)}
-                <option value={p}>{p}</option>
+                <option value={p}>{harnessLabel(p)}</option>
               {/each}
             </select>
             <input dir="ltr" class="input model" bind:value={agent.model} placeholder="Model (optional)" aria-label={`Writer agent ${i + 1} model`} />
@@ -614,7 +614,7 @@
           <label for="da-summarizer">Summarizer (consolidates the {agents.length} drafts into final notes)</label>
           <select id="da-summarizer" class="input sum-select" bind:value={sumProvider}>
             {#each providers as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>
@@ -653,7 +653,7 @@
                   <div class="reviewer-main-fields">
                     <select class="input" bind:value={reviewer.provider} aria-label="Reviewer provider">
                       {#each providers as p (p)}
-                        <option value={p}>{p}</option>
+                        <option value={p}>{harnessLabel(p)}</option>
                       {/each}
                     </select>
                     <input dir="ltr"
@@ -1211,9 +1211,6 @@
     font-weight: 500;
     color: var(--text-dim);
   }
-  .da-prompt {
-    min-height: 72px;
-  }
   .agent-row {
     display: flex;
     gap: 6px;
@@ -1374,7 +1371,7 @@
     white-space: nowrap;
     min-width: 0;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   .ghost {

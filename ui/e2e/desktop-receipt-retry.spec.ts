@@ -273,7 +273,7 @@ test('Jira reply during a workspace switch keeps the next workspace draft intact
   const { sent, deliver } = await holdReply(page);
   const changeWorkspace = async (name: string) => {
     await page.goto('/#/home');
-    const picker = page.getByTestId('nav-ws-switcher');
+    const picker = page.getByTestId('nav-ws-switcher').filter({ visible: true });
     await picker.click();
     await page.locator('.ctx-item').first().waitFor();
     const filter = page.getByPlaceholder('Switch workspace…');

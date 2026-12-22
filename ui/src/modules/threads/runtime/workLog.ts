@@ -29,12 +29,13 @@ export function relativeToCwd(text: string, cwd: string | null | undefined): str
 }
 
 /** A finished call's run time, or null when it has no start / end.
- *  Legacy persisted reasoning rows had identical start/end (`0ms`); hide `<50ms` on reasoning. */
+ *  Legacy persisted reasoning rows had identical start/end (`0ms`), and a notice
+ *  is written in one go: neither says a time under 50 ms. */
 export function itemDuration(i: TurnItem): string | null {
   if (!i.started_at || !i.completed_at || isLive(i)) return null;
   const ms = Date.parse(i.completed_at) - Date.parse(i.started_at);
   if (!Number.isFinite(ms) || ms < 0) return null;
-  if (i.type === 'reasoning' && ms < 50) return null;
+  if ((i.type === 'reasoning' || i.type === 'system_notice') && ms < 50) return null;
   return formatDuration(ms);
 }
 

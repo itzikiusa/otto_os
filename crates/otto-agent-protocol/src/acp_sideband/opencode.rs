@@ -460,7 +460,7 @@ fn parse_opencode_tokens(tok: Option<&Value>) -> Option<TurnTokenUsage> {
         cached_input_tokens: cache_read,
         cache_write_tokens: cache_write,
         reasoning_tokens: tok.get("reasoning").and_then(Value::as_u64),
-        cost_usd: None,
+        ..Default::default()
     })
 }
 

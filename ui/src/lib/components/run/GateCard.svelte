@@ -16,13 +16,17 @@
     asker?: string;
     /** An action is in flight: every button waits. */
     busy?: boolean;
+    /** Why this person cannot decide; shown instead of the actions. */
+    readonly?: string | null;
     onaction?: (action: RunGateAction, answer?: string) => void;
     /** Strip: "Go to <jumpLabel>". */
     jumpLabel?: string;
+    /** "1 of 2", when more than one decision waits. */
+    count?: string | null;
     onjump?: () => void;
     testid?: string;
   }
-  let { gate, variant = 'full', asker = 'Otto', busy = false, onaction, jumpLabel, onjump, testid }: Props = $props();
+  let { gate, variant = 'full', asker = 'Otto', busy = false, readonly = null, count = null, onaction, jumpLabel, onjump, testid }: Props = $props();
   const uid = $props.id();
 
   /** The action whose answer field is open. */
@@ -62,11 +66,13 @@
       <StatusGlyph status="needs" size={16} />
       <div class="gc-titles">
         <h3 id="{uid}-t" class="gc-title" dir="auto">{gate.title}</h3>
-        <span class="gc-meta">{asker} asks · <RelTime iso={gate.created_at} /></span>
+        <span class="gc-meta">{asker} asks{count ? ` · decision ${count}` : ''} · <RelTime iso={gate.created_at} /></span>
       </div>
     </header>
     {#if gate.body}<p class="gc-body" dir="auto">{gate.body}</p>{/if}
-    {#if answering}
+    {#if readonly}
+      <p class="gc-body" data-testid="gate-read-only">{readonly}</p>
+    {:else if answering}
       <form class="gc-answer" onsubmit={send}>
         <label class="field-label" for="{uid}-a">{answering.label}</label>
         <textarea id="{uid}-a" class="input" rows="3" dir="auto" bind:this={field} bind:value={answer} placeholder="Type your answer" disabled={busy}></textarea>
@@ -82,10 +88,10 @@
         {/each}
       </div>
     {/if}
-    {#if effects.length}
+    {#if effects.length && !readonly}
       <dl class="gc-effects">
         {#each effects as a (a.id)}
-          <div class="gc-effect"><dt>{a.label}</dt><dd dir="auto">{a.effect}</dd></div>
+          <div class="gc-effect"><dt>{a.label.replace(/…$/, '')}</dt><dd dir="auto">{a.effect}</dd></div>
         {/each}
       </dl>
     {/if}

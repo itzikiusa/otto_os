@@ -10,7 +10,9 @@
   // pane (a Grid pane, a phone with the keyboard up), never the window, and
   // always leaves the composer room.
   import { announceEdge } from '../../../lib/announce.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
+  import { toasts } from '../../../lib/toast.svelte';
   import { isTouchFirst } from '../../../lib/enterSends';
   import type { ApprovalDecision, RuntimeRequest } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
@@ -147,6 +149,30 @@
     };
   });
 
+  // Notices rise above the request: one over its command, Copy or answers hid
+  // what is being approved.
+  const isPageActive = usePageActive();
+  $effect(() => {
+    const el = root;
+    const pane = el?.closest<HTMLElement>('.rt');
+    if (!el || !pane || !isPageActive()) return;
+    let release = (): void => {};
+    const place = (): void => {
+      const stack = document.querySelector('.toasts');
+      const base = stack ? parseFloat(getComputedStyle(stack).bottom) || 0 : 0;
+      // Room for one notice stays free at the top of a short window.
+      const px = Math.max(0, Math.round(Math.min(innerHeight - el.getBoundingClientRect().top + 8, innerHeight - 120) - base));
+      release();
+      const page = toasts.setPageLift(px), phone = toasts.setPhoneLift(px);
+      release = () => { page(); phone(); };
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    ro.observe(el);
+    ro.observe(pane);
+    return () => { ro.disconnect(); release(); };
+  });
+
   /** Answer; a keyboard person whose focus was in the dock lands back in the
    *  composer (never on touch: that would open the keyboard). */
   async function answer(requestId: string, decision: ApprovalDecision): Promise<void> {
@@ -196,7 +222,7 @@
     <div class="ad-head">
       <Icon name={cur.kind === 'approval' ? 'shield' : cur.kind === 'secret' ? 'lock' : 'comment'} size={13} />
       <span class="ad-title ellipsis" dir="auto">
-        <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what"> · {q}</span>{/if}{/if}
+        <strong>{headline}</strong>{#if question}{@const q = question.question_title ?? question.questions?.[0]?.header}{#if q}<span class="ad-what">{' · '}{q}</span>{/if}{/if}
         {#if cwd && approval?.kind === 'command'}
           {@const base = cwd.replace(/\/+$/, '').split('/').at(-1)}
           <button type="button" class="ad-folder ellipsis" data-testid="approval-folder"

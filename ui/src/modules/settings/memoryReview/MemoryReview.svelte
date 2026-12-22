@@ -133,7 +133,7 @@
   <li class="mr-item" data-testid={'mr-item-' + m.id}>
     {#if editing === m.id}
       <label class="mr-f"><span>Title</span><input type="text" dir="auto" bind:value={etitle} data-testid="mr-edit-title" /></label>
-      <label class="mr-f"><span>Text</span><textarea dir="auto" rows="4" bind:value={ebody} data-testid="mr-edit-body"></textarea></label>
+      <label class="mr-f"><span>Text</span><textarea dir="auto" class="grow" style:--min-rows={5} bind:value={ebody} data-testid="mr-edit-body"></textarea></label>
       <div class="mr-row"><span class="mr-grow"></span>
         <button type="button" class="btn" onclick={() => (editing = '')}>Cancel</button>
         <button type="button" class="btn primary" disabled={busy || !ebody.trim()} onclick={() => saveEdit(m)} data-testid="mr-edit-save">Save correction</button></div>
@@ -202,7 +202,7 @@
         <label class="mr-f"><span>Kind</span>
           <select bind:value={s.category} data-testid="mr-s-kind">{#each STORABLE as c (c.id)}<option value={c.id}>{c.label}</option>{/each}</select></label>
         <label class="mr-f"><span>Title</span><input type="text" dir="auto" bind:value={s.title} data-testid="mr-s-title" /></label>
-        <label class="mr-f"><span>What to remember</span><textarea dir="auto" rows="3" bind:value={s.body} data-testid="mr-s-body"></textarea></label>
+        <label class="mr-f"><span>What to remember</span><textarea dir="auto" class="grow" style:--min-rows={4} bind:value={s.body} data-testid="mr-s-body"></textarea></label>
         <label class="mr-f"><span>Why it matters</span><input type="text" dir="auto" bind:value={s.why} data-testid="mr-s-why" /></label>
         <label class="mr-f"><span>Where it came from</span><input type="text" dir="auto" bind:value={s.source} placeholder="Review of PR 42, session “deploy fix”…" data-testid="mr-s-source" /></label>
         <section aria-labelledby="mr-pv-h">

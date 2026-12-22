@@ -401,7 +401,7 @@
     font-size: var(--fs-s);
     padding: 2px 6px;
     margin-inline-start: 4px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);

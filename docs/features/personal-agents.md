@@ -405,7 +405,7 @@ room.
 **Can act as me in Slack** (Autonomy tab, owner only, default off): which of
 the owner's connected Slack workspaces (Settings → Channels → *Act as me in
 Slack*) the agent may use the as-you Slack tools in — read DMs, search, post
-(asks unless you allow that account and channel in MCP) and mark unread. Stored as `slack_as_me_teams` in
+(asks unless you allow it for a channel or everywhere in MCP) and mark unread. Stored as `slack_as_me_teams` in
 the autonomy config, set via `PUT /personal-agents/{id}/slack-as-me` from a
 person's credential only (an agent can't grant itself). Without it every
 `as=user` Slack call from the agent's sessions is refused (403). The *Slack

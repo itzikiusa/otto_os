@@ -299,14 +299,21 @@ export async function runBarCommand(page: Page, title: string): Promise<void> {
   });
 }
 
-/** Show a Side-panel tab by name: click its rail icon unless it is already
- *  the one shown (a second click would collapse the panel to the rail). */
+/** Show a tab of the Side panel by name: the header's button opens a closed
+ *  panel, the "+" picker adds a tab that isn't open yet. */
 export async function openRightPanelTab(page: Page, name: string): Promise<void> {
-  const btn = page.locator('.rstrip').getByRole('button', { name, exact: true });
-  await expect(btn).toBeVisible();
-  if ((await btn.getAttribute('aria-pressed')) !== 'true') await btn.click();
-  await expect(btn).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('.rpanel .rpanel-title')).toHaveText(name);
+  // A badge count can follow the name.
+  const named = new RegExp(`^${name}(\\s|$)`);
+  const add = page.getByTestId('rpanel-add-tab');
+  if (!(await add.isVisible())) await page.getByRole('button', { name: 'Side panel', exact: true }).click();
+  await expect(add).toBeVisible();
+  const open = page.getByTestId('rpanel-tabs').getByRole('tab', { name: named });
+  if (await open.isVisible()) await open.click();
+  else {
+    await add.click();
+    await page.getByRole('menuitemcheckbox', { name: named }).click();
+  }
+  await expect(page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true })).toHaveAccessibleName(named);
 }
 
 /** The flattened PNG a snip annotated-save POSTs, as base64. The editor sends
@@ -508,4 +515,15 @@ export async function redrawTerminal(page: Page): Promise<void> {
   await page.locator('button.pane-more').click();
   await page.getByRole('menuitem', { name: 'Session settings' }).click();
   await page.getByRole('menuitem', { name: 'Redraw terminal' }).click();
+}
+
+/** A host with Chrome installed opens the first web address in Live mode; the
+ *  specs about the Reader say there is none, whatever the machine has. */
+export async function readerOnly(page: Page): Promise<void> {
+  await page.context().route('**/api/v1/browser/live/status', (route) => route.fulfill({
+    json: {
+      platform_supported: false, ready: false, selected_build: null, download_supported: false, install_allowed: false, builds: [],
+      settings: { build: 'chrome', headed: false, downloads: 'quarantine', allow_local: true }, install: null, processes: 0, sessions: 0,
+    },
+  }));
 }

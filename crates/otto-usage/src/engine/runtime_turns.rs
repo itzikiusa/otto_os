@@ -70,12 +70,7 @@ pub fn runtime_turn_event(turn: &RuntimeTurnUsage) -> Option<(String, UsageEvent
     let u = &turn.usage;
     // The store keeps fresh input, cache reads and writes apart (the Claude/Codex
     // rows do); a cache figure above the input total is clamped, not trusted.
-    let cache_read = u.cached_input_tokens.unwrap_or(0).min(u.input_tokens);
-    let cache_write = u
-        .cache_write_tokens
-        .unwrap_or(0)
-        .min(u.input_tokens - cache_read);
-    let input = u.input_tokens - cache_read - cache_write;
+    let (input, cache_read, cache_write) = crate::split_input(u);
     // Thinking is billed as output; the agents report it apart from it.
     let output = u
         .output_tokens
@@ -197,10 +192,8 @@ mod tests {
                 input_tokens: 7,
                 output_tokens: 3,
                 cached_input_tokens: Some(2),
-                cache_write_tokens: None,
-                unreported: None,
                 reasoning_tokens: Some(1),
-                cost_usd: None,
+                ..Default::default()
             },
         }
     }

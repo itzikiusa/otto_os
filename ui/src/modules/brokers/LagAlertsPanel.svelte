@@ -2,7 +2,7 @@
   import { getCollator, getDateTimeFormat, getNumberFormat } from '../../lib/intlCache';
   const ALERT_COLLATOR = getCollator();
   const ALERT_INT_FMT = getNumberFormat();
-  const ALERT_TIME_FMT = getDateTimeFormat();
+  const ALERT_TIME_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const fmtAlertTime = (d: Date): string => (Number.isNaN(d.getTime()) ? '' : ALERT_TIME_FMT.format(d));
 </script>
 
@@ -40,6 +40,8 @@
   /** When the shown lag was read (the list fetch evaluates it). */
   let evaluatedAt = $state.raw<Date | null>(null);
   let topicNames = $state.raw<string[]>([]);
+  /** The suggestion lists that failed to load, e.g. “topic”: the fields still take a typed name. */
+  let noNames = $state.raw<string[]>([]);
   let groupNames = $state.raw<string[]>([]);
 
   // New alert form fields.
@@ -71,6 +73,7 @@
     let alive = true;
     alerts = [];
     topicNames = [];
+    noNames = [];
     groupNames = [];
     evaluatedAt = null;
     loadAlerts();
@@ -82,7 +85,7 @@
           topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => ALERT_COLLATOR.compare(a, b));
         }
       })
-      .catch(() => {});
+      .catch(() => { if (alive && !destroyed) noNames = [...noNames, 'topic']; });
     void api
       .get<GroupSummary[]>(`/brokers/clusters/${encCid}/groups`)
       .then((list) => {
@@ -90,7 +93,7 @@
           groupNames = list.map((g) => g.group_id).sort((a, b) => ALERT_COLLATOR.compare(a, b));
         }
       })
-      .catch(() => {});
+      .catch(() => { if (alive && !destroyed) noNames = [...noNames, 'consumer group']; });
     return () => {
       alive = false;
       ++alertsSeq;
@@ -252,6 +255,9 @@
 
   {#if alerts.length > 0 || (!loading && !loadError)}
     <h5 class="create-head">Add alert</h5>
+    {#if noNames.length > 0}
+      <p class="muted">Couldn’t load the {noNames.join(' and ')} suggestions. Type the exact name.</p>
+    {/if}
     <datalist id="lag-alert-topics-{cluster.id}">
       {#each topicNames as t (t)}<option value={t}></option>{/each}
     </datalist>
@@ -265,26 +271,30 @@
         void createAlert();
       }}
     >
-      <input
-        dir="ltr"
-        type="text"
-        list="lag-alert-topics-{cluster.id}"
-        bind:value={newTopic}
-        placeholder="orders.events"
-        class="field"
-        aria-label="Topic"
-      />
-      <input
-        dir="auto"
-        type="text"
-        list="lag-alert-groups-{cluster.id}"
-        bind:value={newGroup}
-        placeholder="billing-service"
-        class="field wide"
-        aria-label="Consumer group"
-      />
-      <label class="thresh-label">
-        Threshold
+      <label class="thresh-label wide">
+        Topic
+        <input
+          dir="ltr"
+          type="text"
+          list="lag-alert-topics-{cluster.id}"
+          bind:value={newTopic}
+          placeholder="orders.events"
+          class="field"
+        />
+      </label>
+      <label class="thresh-label wide">
+        Consumer group
+        <input
+          dir="auto"
+          type="text"
+          list="lag-alert-groups-{cluster.id}"
+          bind:value={newGroup}
+          placeholder="billing-service"
+          class="field"
+        />
+      </label>
+      <label class="thresh-label" title="The alert is breached when the group is this many messages behind, or more">
+        Threshold (messages)
         <input type="number" bind:value={newThreshold} min="1" class="narrow" />
       </label>
       <button
@@ -354,25 +364,29 @@
     margin-top: 6px;
   }
   .field {
+    margin: 0;
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
+    height: 28px;
     padding: 4px 6px;
     color: var(--text);
     font-size: var(--fs-m);
     min-width: 120px;
   }
-  .field.wide {
-    min-width: 180px;
+  .thresh-label.wide {
+    flex: 1 1 220px;
+    max-width: 380px;
   }
   .narrow {
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
+    height: 28px;
     padding: 4px 6px;
     color: var(--text);
     font-size: var(--fs-m);
-    width: 90px;
+    width: 130px;
   }
   .thresh-label {
     display: flex;

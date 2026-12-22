@@ -300,7 +300,7 @@
         </label>
         <label>
           <span>Notes</span>
-          <textarea dir="auto" bind:value={fNotes} rows="2"></textarea>
+          <textarea class="grow" style:--min-rows={3} dir="auto" bind:value={fNotes}></textarea>
         </label>
         <label class="checkbox">
           <input type="checkbox" bind:checked={fAllowAgentUse} />
@@ -436,7 +436,7 @@
     box-sizing: border-box;
     background: var(--bg);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     padding: 0.4rem 0.55rem;
     font: inherit;

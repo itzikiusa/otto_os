@@ -117,6 +117,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
     padding: 4px 6px;
+    block-size: 28px;
     font-size: var(--fs-s);
   }
 </style>

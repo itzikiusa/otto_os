@@ -21,7 +21,7 @@
     ProductTestcase,
     TestcaseSteps,
   } from './types';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import Icon from '../../lib/components/Icon.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -455,7 +455,7 @@
             disabled={generating}
           >
             {#each PROVIDERS as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>
@@ -771,8 +771,8 @@
                     <div class="inline-form">
                       <div class="if-label">Review note (required)</div>
                       <textarea dir="auto" aria-label="Review note"
-                        class="text-area"
-                        rows="3"
+                        class="grow text-area"
+                        style:--min-rows={3}
                         placeholder="Describe what needs to change…"
                         bind:value={caseActions[tc.id].reviewNote}
                         disabled={action.busy}
@@ -847,8 +847,8 @@
                           <label class="field-label" for="ef-pre-{tc.id}">Preconditions (one per line)</label>
                           <textarea dir="auto"
                             id="ef-pre-{tc.id}"
-                            class="text-area"
-                            rows="3"
+                            class="grow text-area"
+                            style:--min-rows={3}
                             bind:value={caseActions[tc.id].editPreconditions}
                             disabled={action.busy}
                             placeholder="One precondition per line"
@@ -858,8 +858,8 @@
                           <label class="field-label" for="ef-steps-{tc.id}">Steps (one per line)</label>
                           <textarea dir="auto"
                             id="ef-steps-{tc.id}"
-                            class="text-area"
-                            rows="4"
+                            class="grow text-area"
+                            style:--min-rows={5}
                             bind:value={caseActions[tc.id].editSteps}
                             disabled={action.busy}
                             placeholder="One step per line"
@@ -869,8 +869,8 @@
                           <label class="field-label" for="ef-exp-{tc.id}">Expected result</label>
                           <textarea dir="auto"
                             id="ef-exp-{tc.id}"
-                            class="text-area"
-                            rows="2"
+                            class="grow text-area"
+                            style:--min-rows={3}
                             bind:value={caseActions[tc.id].editExpected}
                             disabled={action.busy}
                             placeholder="Expected outcome"

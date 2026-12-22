@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // Debugging a Go test must start delve (`dlv test`) and pause on the
 // breakpoints inside the test. A user gutter-ran a test, set breakpoints and
@@ -97,6 +98,7 @@ async function openTestWithBreakpoints(page: Page, runs: string[]): Promise<void
   await page.goto('/#/ide');
 
   const tree = page.getByTestId('ide-project-tree');
+  await expandTreeRoot(page);
   for (const seg of ['go_utilities', 'go_utilities/orm', 'go_utilities/orm/sql']) {
     const item = tree.locator(`button.tree-item[title="${seg}"], button.tree-item[title$="/${seg}"]`).first();
     await expect(item).toBeVisible({ timeout: 20_000 });
@@ -213,6 +215,9 @@ test('gutter Debug pauses in a module-root, nested, build-tagged and second-root
       await page.goto('/#/ide');
       const segs = c.rel.replace(/^@2\//, '').split('/');
       const tree = page.getByTestId('ide-project-tree');
+      await expandTreeRoot(page);
+      const second = page.getByTestId('ide-tree-attached-root').getByRole('treeitem');
+      if ((await second.getAttribute('aria-expanded')) !== 'true') await second.click();
       for (let i = 1; i <= segs.length; i++) {
         const rel = segs.slice(0, i).join('/');
         const item = tree.locator(`button.tree-item[title="${rel}"], button.tree-item[title$="/${rel}"]`).first();

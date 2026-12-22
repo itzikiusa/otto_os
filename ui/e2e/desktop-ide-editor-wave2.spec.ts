@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { daemonCall } from './ide-polyglot-fixtures';
+import { daemonCall, expandTreeRoot } from './ide-polyglot-fixtures';
 import { apiCtx } from './seed';
 
 // IDE editor bug hunt, wave 2 — the UI-only fixes:
@@ -83,6 +83,7 @@ test.describe('Desktop IDE editor wave 2', () => {
       await c.ctx.dispose();
     }
     await bootIde(page, 'notes.txt');
+    await expandTreeRoot(page);
     const item = page.getByTestId('ide-project-tree').locator('button.tree-item[title$="notes.txt"]').first();
     await item.click({ button: 'right' });
     const menu = page.locator('.ctx-menu');
@@ -93,7 +94,7 @@ test.describe('Desktop IDE editor wave 2', () => {
     const rows = modal.getByTestId('ide-local-history-row');
     const revert = page.getByTestId('ide-local-history-restore');
     // The newest entry (v2) is the file itself: the modal moves on to v1.
-    await expect(rows.nth(1)).toHaveClass(/active/, { timeout: 10_000 });
+    await expect(rows.nth(1)).toHaveAttribute('aria-current', 'true', { timeout: 10_000 });
     await expect(page.getByTestId('ide-compare-identical-banner')).toHaveCount(0);
     await expect(revert).toBeEnabled();
 

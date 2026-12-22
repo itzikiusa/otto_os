@@ -493,6 +493,7 @@
         <button
           class="btn primary"
           disabled={busy || label.trim() === '' || username.trim() === ''}
+          title={label.trim() === '' ? 'Enter a label' : username.trim() === '' ? 'Enter a username' : undefined}
           onclick={save}
         >
           {busy ? 'Saving…' : 'Save changes'}
@@ -501,6 +502,7 @@
         <button
           class="btn primary"
           disabled={busy || label.trim() === '' || username.trim() === '' || token === ''}
+          title={label.trim() === '' ? 'Enter a label' : username.trim() === '' ? 'Enter a username' : token === '' ? 'Enter a token' : undefined}
           onclick={create}
         >
           {busy ? 'Adding…' : 'Add account'}

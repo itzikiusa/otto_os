@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { apiCtx, seedGitRepo, seedWorkspace } from './seed';
 import { enableMcpFixtureCatalog } from './mcp-catalog-fixture';
 
@@ -20,8 +20,22 @@ async function rules(ctx: APIRequestContext): Promise<{ id: string; target: stri
   return ((await r.json()) as { rules: { id: string; target: string }[] }).rules;
 }
 
+/** A tool's rule on the panel, which folds itself once it lists four. */
+async function expectRule(page: Page, target: string): Promise<Locator> {
+  const row = page.getByTestId(`mcp-auto-approve-rule-${target}`);
+  const title = page.getByTestId('mcp-auto-approve-panel').locator('button.title');
+  await expect(async () => {
+    if ((await title.getAttribute('aria-expanded')) === 'false') await title.click();
+    await expect(row).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 20_000 });
+  return row;
+}
+
+// Only the tools ruled on here: rules are global, and the Slack specs keep
+// theirs on the same daemon.
+const OWN = ['create_pr', 'merge_pr', 'update_workflow'];
 async function clearRules(ctx: APIRequestContext): Promise<void> {
-  for (const rule of await rules(ctx)) await ctx.delete(`${base}/api/v1/mcp/auto-approve/${rule.id}`);
+  for (const rule of (await rules(ctx)).filter((r) => OWN.includes(r.target))) await ctx.delete(`${base}/api/v1/mcp/auto-approve/${rule.id}`);
 }
 
 test.beforeAll(async () => {
@@ -49,10 +63,15 @@ test.beforeEach(async ({ page }) => {
 });
 
 test('catalog switch auto-approves create_pr and the panel lists + deletes it', async ({ page }) => {
+  // The empty panel first, whatever rules other specs hold; then the real list.
+  const none = '**/api/v1/mcp/auto-approve';
+  await page.route(none, (route) => route.fulfill({ json: { rules: [] } }));
   await page.goto('/#/mcp/otto');
   const panel = page.locator('[data-testid="mcp-auto-approve-panel"]');
   await expect(panel).toBeVisible({ timeout: 30_000 });
   await expect(panel.getByText('No auto-approve rules')).toBeVisible();
+  await page.unroute(none);
+  await page.reload();
 
   // The per-tool switch sits behind the tool's Details (the catalog row stays one line).
   await page.locator('.otto .filter').fill('create_pr');
@@ -65,8 +84,7 @@ test('catalog switch auto-approves create_pr and the panel lists + deletes it', 
   await expect(toggle).toBeChecked();
   await page.keyboard.press('Escape');
   await expect(toggle).toHaveCount(0);
-  const row = panel.locator('[data-testid="mcp-auto-approve-rule-create_pr"]');
-  await expect(row).toBeVisible();
+  const row = await expectRule(page, 'create_pr');
   await expect(row).toContainText('Everywhere');
 
   await row.getByRole('button', { name: /^Delete / }).click();
@@ -76,25 +94,30 @@ test('catalog switch auto-approves create_pr and the panel lists + deletes it', 
   await expect(toggle).not.toBeChecked();
 });
 
+/** The tool list is long, so the form opens the searchable menu. */
+async function pickTool(page: Page, name: string): Promise<void> {
+  await page.getByTestId('mcp-auto-approve-tool').click();
+  await page.getByPlaceholder('Find a tool or category…').fill(name);
+  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^otto\\.${name}\\b`) }).click();
+}
+
 test('an irreversible tool needs the second toggle in the New-rule form', async ({ page }) => {
   await page.goto('/#/mcp/otto');
   await page.locator('[data-testid="mcp-auto-approve-new"]').click();
   const form = page.locator('[data-testid="mcp-auto-approve-form"]');
   await expect(form).toBeVisible();
   await form.getByRole('radio', { name: 'One tool' }).check();
-  await form.locator('[data-testid="mcp-auto-approve-tool"]').selectOption('merge_pr');
+  await pickTool(page, 'merge_pr');
   const save = page.locator('[data-testid="mcp-auto-approve-save"]');
   await expect(save).toBeDisabled();
   await form.locator('[data-testid="mcp-auto-approve-ack"]').check();
   await expect(save).toBeEnabled();
-  await form.getByTestId('mcp-auto-approve-tool').selectOption('api_execute');
+  await pickTool(page, 'api_execute');
   await expect(save).toBeDisabled();
-  await form.getByTestId('mcp-auto-approve-tool').selectOption('merge_pr');
+  await pickTool(page, 'merge_pr');
   await expect(save).toBeEnabled();
   await save.click();
-  await expect(
-    page.locator('[data-testid="mcp-auto-approve-rule-merge_pr"]').getByText('Irreversible allowed'),
-  ).toBeVisible();
+  await expect((await expectRule(page, 'merge_pr')).getByText('Irreversible allowed')).toBeVisible();
 });
 
 test('a Slack rule cannot silently widen its arguments or cover a personal send', async ({ page }) => {
@@ -105,7 +128,7 @@ test('a Slack rule cannot silently widen its arguments or cover a personal send'
   await page.getByTestId('mcp-auto-approve-new').click();
   const form = page.getByTestId('mcp-auto-approve-form');
   await form.getByRole('radio', { name: 'One tool' }).check();
-  await form.getByTestId('mcp-auto-approve-tool').selectOption('slack_post_message');
+  await pickTool(page, 'slack_post_message');
   const filter = form.getByTestId('mcp-auto-approve-only');
   const save = page.getByTestId('mcp-auto-approve-save');
   await filter.fill('channel=#daily, team');
@@ -149,7 +172,7 @@ test('"Approve & always allow…" on a pending card creates the rule and approve
   const form = page.locator('[data-testid="mcp-auto-approve-form"]');
   await expect(form).toBeVisible();
   await expect(form.getByRole('radio', { name: 'One tool' })).toBeChecked();
-  await expect(form.locator('[data-testid="mcp-auto-approve-tool"]')).toHaveValue('create_pr');
+  await expect(form.getByTestId('mcp-auto-approve-tool')).toContainText('otto.create_pr');
   await page.locator('[data-testid="mcp-auto-approve-save"]').click();
   await expect(form).toHaveCount(0);
   await expect(queue.getByText('otto MCP server → otto.create_pr')).toHaveCount(0);
@@ -219,5 +242,5 @@ test('enabled workflow editing offers an explicit Auto-approve rule', async ({ p
   await page.getByRole('dialog', { name: 'Auto-approve', exact: true }).getByRole('button', { name: 'Auto-approve', exact: true }).click();
   await expect(toggle).toBeChecked();
   await page.keyboard.press('Escape');
-  await expect(page.getByTestId('mcp-auto-approve-rule-update_workflow')).toBeVisible();
+  await expectRule(page, 'update_workflow');
 });

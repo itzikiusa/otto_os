@@ -26,7 +26,7 @@ export interface TimelineScope { user: string; workspace: string }
 export type TimelineWindow = '24h' | '7d' | '30d' | 'all';
 export type TimelineSourceKind = 'session' | 'conversation' | 'workflow' | 'git' | 'pr' | 'review' | 'task' | 'receipt' | 'notice';
 export type TimelineActorKind = 'person' | 'agent' | 'system';
-export type TimelineSourceId = 'sessions' | 'workflows' | 'git' | 'prs' | 'notices';
+export type TimelineSourceId = 'sessions' | 'workflows' | 'git' | 'prs' | 'notices' | 'receipts';
 
 export interface TimelineSourceStatus {
   id: TimelineSourceId;

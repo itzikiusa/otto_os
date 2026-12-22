@@ -19,7 +19,7 @@ const eks = {
 };
 
 async function setup(page: Page, allow = true) {
-  const calls = { reads: 0, failures: 0, writes: [] as unknown[], unexpected: [] as string[] };
+  const calls = { reads: 0, readsDown: false, failures: 0, writes: [] as unknown[], unexpected: [] as string[] };
   const rows = [
     file, eks, { ...base, id: 'pasted', name: 'Pasted cluster', source: 'imported' },
     { ...eks, id: 'incomplete', name: 'Incomplete link', params: {} },
@@ -45,7 +45,10 @@ async function setup(page: Page, allow = true) {
     if (op === 'GET k8s/clusters') return route.fulfill({ json: rows });
     if (op === 'GET k8s/discover') {
       calls.reads++;
-      if (calls.failures > 0) { calls.failures--; return fail(); }
+      // Down until the test says otherwise: right after a boot the client itself
+      // repeats a GET that answers 503 (lib/daemonReads.ts), so a failure that
+      // lasts one request never reaches the dialog.
+      if (calls.readsDown) return fail();
       return route.fulfill({ json: { contexts: [original, moved].map(kubeconfig_path => ({
         name: 'after', kubeconfig_path, cluster: 'blue', user: 'unused provider field',
       })) } });
@@ -100,10 +103,12 @@ test('kubeconfig file changes review the exact path and context before updating 
   await confirm(page).getByRole('button', { name: 'Cancel' }).click();
   await expect(path).toHaveValue('/fixture/manual');
   expect(calls.writes).toEqual([]);
-  calls.failures = 1;
+  calls.readsDown = true;
   await dialog.getByRole('button', { name: 'Find contexts' }).click();
   await expect(dialog).toContainText('Couldn’t load contexts');
   await expect(dialog).not.toContainText('unfiltered provider detail');
+  const failed = calls.reads;
+  calls.readsDown = false;
   await dialog.getByRole('button', { name: 'Retry' }).click();
   const picker = dialog.getByRole('combobox', { name: 'Discovered contexts' });
   await expect(picker.getByRole('option')).toHaveCount(3);
@@ -123,7 +128,7 @@ test('kubeconfig file changes review the exact path and context before updating 
   await expect(card).toContainText('billing');
   await expect(card).toContainText('not probed yet');
   await expect(page.getByRole('group', { name: eks.name, exact: true })).toContainText('v1.30.2');
-  expect(calls.reads).toBe(2);
+  expect(calls.reads).toBe(failed + 1);
   expect(calls.writes).toEqual([{ op: 'PATCH k8s/clusters/saved', body: { expected_updated_at: file.updated_at, kubeconfig_path: moved, context_name: 'after' } }]);
   expect(calls.unexpected).toEqual([]);
 });
@@ -182,7 +187,7 @@ test('kubeconfig refresh blocks incomplete EKS metadata and pasted files', async
   await action(page, 'Pasted cluster').click();
   await expect(page.getByRole('menuitem', { name: 'Edit…' })).toBeVisible();
   await expect(item(page)).toHaveCount(0);
-  expect(calls).toEqual({ reads: 0, writes: [], failures: 0, unexpected: [] });
+  expect(calls).toEqual({ reads: 0, readsDown: false, writes: [], failures: 0, unexpected: [] });
 });
 
 test('kubeconfig action stays hidden without configure permission', async ({ page }) => {
@@ -193,7 +198,7 @@ test('kubeconfig action stays hidden without configure permission', async ({ pag
     await expect(item(page)).toHaveCount(0);
     await page.keyboard.press('Escape');
   }
-  expect(calls).toEqual({ reads: 0, writes: [], failures: 0, unexpected: [] });
+  expect(calls).toEqual({ reads: 0, readsDown: false, writes: [], failures: 0, unexpected: [] });
 });
 
 test('kubeconfig target change retires pending capabilities without affecting sibling rows', async ({ page }) => {
@@ -243,7 +248,7 @@ test('kubeconfig menu still opens the saved cluster’s access rules on demand',
   await expect(dialog.getByRole('combobox', { name: 'Access mode' })).toHaveValue('enforced');
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
-  expect(calls).toEqual({ reads: 0, writes: [], failures: 0, unexpected: [] });
+  expect(calls).toEqual({ reads: 0, readsDown: false, writes: [], failures: 0, unexpected: [] });
 });
 
 test('kubeconfig file conflict reloads the newer context without replaying the rejected save', async ({ page }) => {

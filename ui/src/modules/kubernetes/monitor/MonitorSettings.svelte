@@ -310,7 +310,7 @@
     );
   }
   function globs(list: string[] | undefined): string {
-    return (list ?? []).join(', ');
+    return (list ?? []).join('\n');
   }
   function setGlobs(p: K8sProbe, key: 'include' | 'exclude', text: string): void {
     p[key] = text
@@ -390,22 +390,22 @@
       {/if}
       <div class="grid3">
         <label class="field">
-          <span>Interval (s)</span>
+          <span>Interval <span class="dim">(seconds, 15–3600)</span></span>
           <input class="input" type="number" min="15" max="3600" bind:value={cfg.interval_secs} {...invalid('interval_secs')} disabled={!canEdit} data-testid="k8s-monitor-interval" />
           {#if errors.interval_secs}<p class="err field-error" id={errId('interval_secs')}>{errors.interval_secs}</p>{/if}
         </label>
         <label class="field">
-          <span>Concurrency</span>
+          <span>Concurrency <span class="dim">(pods read at once, 1–32)</span></span>
           <input class="input" type="number" min="1" max="32" bind:value={cfg.concurrency} {...invalid('concurrency')} disabled={!canEdit} />
           {#if errors.concurrency}<p class="err field-error" id={errId('concurrency')}>{errors.concurrency}</p>{/if}
         </label>
         <label class="field">
-          <span>Retention (days) <span class="dim">(hourly history; minute detail 2 d)</span></span>
+          <span title="Hourly history is kept this long; minute-by-minute detail for 2 days">Retention <span class="dim">(days, 1–90)</span></span>
           <input class="input" type="number" min="1" max="90" bind:value={cfg.retention_days} {...invalid('retention_days')} disabled={!canEdit} />
           {#if errors.retention_days}<p class="err field-error" id={errId('retention_days')}>{errors.retention_days}</p>{/if}
         </label>
         <label class="field">
-          <span>Series cap / pod <span class="dim">(prometheus; buckets dropped first)</span></span>
+          <span title="Most Prometheus series stored for one pod; histogram buckets are dropped first">Series cap per pod <span class="dim">(100–10,000)</span></span>
           <input class="input" type="number" min="100" max="10000" step="100" bind:value={cfg.series_cap} {...invalid('series_cap')} disabled={!canEdit} data-testid="k8s-monitor-series-cap" />
           {#if errors.series_cap}<p class="err field-error" id={errId('series_cap')}>{errors.series_cap}</p>{/if}
         </label>
@@ -413,12 +413,12 @@
       <div class="grid2">
         <label class="field">
           <span>Namespaces {#if !NEEDS_NS}<span class="dim">(blank = {cluster.default_namespace})</span>{/if}</span>
-          <input dir="auto" class="input" placeholder={NEEDS_NS ? 'required: e.g. groove, groove-jobs' : cluster.default_namespace ?? ''} bind:value={nsText} {...invalid('namespaces')} onblur={syncNamespaces} disabled={!canEdit} data-testid="k8s-monitor-namespaces" />
+          <textarea dir="ltr" class="input mono grow" style:--min-rows={3} placeholder={NEEDS_NS ? 'required: e.g. groove, groove-jobs' : cluster.default_namespace ?? ''} bind:value={nsText} {...invalid('namespaces')} onblur={syncNamespaces} spellcheck="false" disabled={!canEdit} data-testid="k8s-monitor-namespaces"></textarea>
           {#if errors.namespaces}<p class="err field-error" id={errId('namespaces')}>{errors.namespaces}</p>{/if}
         </label>
         <div class="field">
           <span>Transport</span>
-          <button class="input picker" onclick={transportMenu} disabled={!canEdit}>{cfg.transport} <Icon name="dot" size={12} /></button>
+          <button class="input picker" onclick={transportMenu} disabled={!canEdit}>{cfg.transport} <Icon name="chevronDown" size={12} /></button>
         </div>
       </div>
       <label class="toggle small">
@@ -437,7 +437,7 @@
         {#if canEdit}
           <div class="row">
             <button class="btn small" onclick={presetMenu} data-testid="k8s-monitor-preset"><Icon name="layers" size={12} /> Preset</button>
-            <button class="btn small" onclick={addProbe} disabled={cfg.probes.length >= 10}><Icon name="plus" size={12} /> Probe</button>
+            <button class="btn small" onclick={addProbe} disabled={cfg.probes.length >= 10} title={cfg.probes.length >= 10 ? 'Up to 10 probes per cluster' : undefined}><Icon name="plus" size={12} /> Probe</button>
           </div>
         {/if}
       </div>
@@ -449,9 +449,9 @@
         <div class="probe" data-testid="k8s-monitor-probe">
           <div class="grid-probe">
             <label class="field"><span>Name</span><input dir="auto" class="input" bind:value={p.name} {...invalid(`probe.${i}.name`)} disabled={!canEdit} />{#if errors[`probe.${i}.name`]}<p class="err field-error" id={errId(`probe.${i}.name`)}>{errors[`probe.${i}.name`]}</p>{/if}</label>
-            <label class="field"><span>Port</span><input class="input" type="number" placeholder="first" bind:value={p.port} {...invalid(`probe.${i}.port`)} disabled={!canEdit} />{#if errors[`probe.${i}.port`]}<p class="err field-error" id={errId(`probe.${i}.port`)}>{errors[`probe.${i}.port`]}</p>{/if}</label>
+            <label class="field"><span>Port</span><input class="input" type="number" min="1" max="65535" placeholder="first" title="Blank = the container’s first declared port" bind:value={p.port} {...invalid(`probe.${i}.port`)} disabled={!canEdit} />{#if errors[`probe.${i}.port`]}<p class="err field-error" id={errId(`probe.${i}.port`)}>{errors[`probe.${i}.port`]}</p>{/if}</label>
             <label class="field wide"><span>Path</span><input dir="ltr" class="input mono" bind:value={p.path} {...invalid(`probe.${i}.path`)} disabled={!canEdit} />{#if errors[`probe.${i}.path`]}<p class="err field-error" id={errId(`probe.${i}.path`)}>{errors[`probe.${i}.path`]}</p>{/if}</label>
-            <div class="field"><span>Format</span><button class="input picker" onclick={(e) => formatMenu(e, p)} disabled={!canEdit}>{p.format}</button></div>
+            <div class="field"><span>Format</span><button class="input picker" onclick={(e) => formatMenu(e, p)} disabled={!canEdit}>{p.format} <Icon name="chevronDown" size={12} /></button></div>
             <label class="field"><span>Timeout (ms)</span><input class="input" type="number" min="100" max="30000" bind:value={p.timeout_ms} disabled={!canEdit} /></label>
             {#if canEdit}<button class="icon-btn del" onclick={() => removeProbe(i)} title="Remove probe" aria-label="Remove probe"><Icon name="trash" size={13} /></button>{/if}
           </div>
@@ -463,7 +463,7 @@
                   <input dir="ltr" class="input mono" placeholder="memory_stats.sys" bind:value={m.field} {...invalid(`probe.${i}.map.${j}`)} disabled={!canEdit} title="Dotted path; numbers index arrays" />
                   <input dir="ltr" aria-label="Metric name" class="input mono" placeholder="metric name" bind:value={m.metric} disabled={!canEdit} />
                   <input dir="ltr" aria-label="Metric label" class="input mono" placeholder="or label" bind:value={m.label} disabled={!canEdit} />
-                  <button class="input picker" onclick={(e) => unitMenu(e, m)} disabled={!canEdit}>{m.unit ?? 'number'}</button>
+                  <button class="input picker" onclick={(e) => unitMenu(e, m)} disabled={!canEdit}>{m.unit ?? 'number'} <Icon name="chevronDown" size={12} /></button>
                   {#if canEdit}<button class="icon-btn" onclick={() => removeMapping(p, j)} aria-label="Remove mapping" title="Remove mapping"><Icon name="x" size={12} /></button>{/if}
                   {#if errors[`probe.${i}.map.${j}`]}<p class="err field-error span" id={errId(`probe.${i}.map.${j}`)}>{errors[`probe.${i}.map.${j}`]}</p>{/if}
                 </div>
@@ -471,8 +471,8 @@
             </div>
           {:else if p.format === 'prometheus'}
             <div class="sub-block grid2">
-              <label class="field"><span>Include globs <span class="dim">(blank = all)</span></span><input dir="ltr" class="input mono" value={globs(p.include)} oninput={(e) => setGlobs(p, 'include', e.currentTarget.value)} placeholder="http_*, process_*" disabled={!canEdit} /></label>
-              <label class="field"><span>Exclude globs</span><input dir="ltr" class="input mono" value={globs(p.exclude)} oninput={(e) => setGlobs(p, 'exclude', e.currentTarget.value)} placeholder="*_bucket" disabled={!canEdit} /></label>
+              <label class="field"><span>Include globs <span class="dim">(one per line; blank = all)</span></span><textarea dir="ltr" class="input mono grow" style:--min-rows={4} value={globs(p.include)} onchange={(e) => setGlobs(p, 'include', e.currentTarget.value)} placeholder={'http_*\nprocess_*'} spellcheck="false" disabled={!canEdit}></textarea></label>
+              <label class="field"><span>Exclude globs <span class="dim">(one per line)</span></span><textarea dir="ltr" class="input mono grow" style:--min-rows={4} value={globs(p.exclude)} onchange={(e) => setGlobs(p, 'exclude', e.currentTarget.value)} placeholder="*_bucket" spellcheck="false" disabled={!canEdit}></textarea></label>
             </div>
           {/if}
         </div>
@@ -618,6 +618,7 @@
     gap: 10px;
   }
   .field {
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 2px;

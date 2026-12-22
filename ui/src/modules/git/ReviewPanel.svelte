@@ -802,8 +802,8 @@
       </div>
       <div class="rp-context-row">
         <textarea dir="auto" aria-label="Review focus"
-          class="rp-context-input"
-          rows={2}
+          class="grow rp-context-input"
+          style:--min-rows={3}
           placeholder="What should the reviewers focus on? (optional)"
           bind:value={reviewContext}
         ></textarea>
@@ -1048,8 +1048,8 @@
             </div>
             {#if c.id in editingBody}
               <textarea dir="auto"
-                class="rp-edit-body"
-                rows={5}
+                class="grow rp-edit-body"
+                style:--min-rows={6} style:--max-rows={20}
                 aria-label="Comment text"
                 data-testid="rp-edit-body"
                 onkeydown={(e) => onEditKey(e, c)}
@@ -1437,7 +1437,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
 

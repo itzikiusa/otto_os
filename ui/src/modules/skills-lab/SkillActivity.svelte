@@ -255,7 +255,7 @@
       <div class="card stat">
         <div class="stat-label">Runs</div>
         <div class="stat-value">{myEvals.length}</div>
-        <div class="stat-sub"><span class="ok-text">{passCount} completed</span>{#if failCount} · <span class="bad-text">{failCount} failed</span>{/if}</div>
+        <div class="stat-sub"><span class="ok-text">{passCount} completed</span>{#if failCount}{' '}· <span class="bad-text">{failCount} failed</span>{/if}</div>
       </div>
       <div class="card stat">
         <div class="stat-label">Last run</div>

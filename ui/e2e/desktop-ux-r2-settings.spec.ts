@@ -219,7 +219,7 @@ test('failed permission setting preserves the saved value and can be retried', a
   await page.route('**/api/v1/settings', route => route.request().method() === 'PUT' && fail
     ? route.fulfill({ status: 503, json: { code: 'upstream', message: 'Permission write unavailable' } }) : route.continue());
   await page.goto('/#/settings/providers');
-  const toggle = page.getByRole('checkbox', { name: /Skip permission prompts/ });
+  const toggle = page.getByRole('switch', { name: /Skip permission prompts/ });
   await expect(toggle).toBeChecked();
   await toggle.click();
   await expect(page.getByText('Couldn’t save the permission setting', { exact: true })).toBeVisible();

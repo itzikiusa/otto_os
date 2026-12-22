@@ -34,7 +34,7 @@
   import { fmtLocalDateTime } from '../../lib/dateFmt';
   import Badge from '../../lib/components/Badge.svelte';
   import { rel } from '../../lib/stores/now.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { sourceLabel } from './skillGroups';
 
   interface Props {
@@ -535,7 +535,7 @@
             <legend>Reviewer agents</legend>
             {#each agentProviders() as p (p)}
               <label class="lr-check">
-                <input type="checkbox" checked={fProviders.has(p)} onchange={() => toggleReviewer(p)} /> {p}
+                <input type="checkbox" checked={fProviders.has(p)} onchange={() => toggleReviewer(p)} /> {harnessLabel(p)}
               </label>
             {/each}
           </fieldset>
@@ -543,8 +543,8 @@
         <label class="lr-field">
           <span>Additional instructions <span class="hint-inline">optional</span></span>
           <textarea dir="auto"
-            class="input lr-textarea"
-            rows="3"
+            class="grow input lr-textarea"
+            style:--min-rows={3}
             bind:value={fInstructions}
             placeholder="Extra context for the reviewers — e.g. “check recent commits: they fix the previous review round”, known issues from earlier implementations…"
             data-testid="skill-review-instructions"
@@ -696,7 +696,7 @@
                 </p>
                 <div class="lr-fix-form">
                   <select class="input" bind:value={fixProvider} title="Fixer agent" aria-label="Fixer agent">
-                    {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+                    {#each agentProviders() as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
                   </select>
                   <input dir="auto"
                     type="text"
@@ -763,7 +763,7 @@
   .lr-detail-head > div:first-child { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .lr-detail-head h3 { margin: 0; font-size: var(--fs-l); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lr-error { color: var(--danger); font-size: var(--fs-s); }
-  .grow { flex: 1; }
+  .grow:not(textarea) { flex: 1; }
 
   .lr-static, .lr-summary { padding: 12px 14px; }
   .lr-verdict { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }

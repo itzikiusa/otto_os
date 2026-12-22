@@ -36,6 +36,8 @@ mod database_changes_api;
 mod email_sender_storage;
 #[path = "factory.rs"]
 mod factory;
+#[path = "factory_queue.rs"]
+mod factory_queue;
 #[path = "flows_api_check.rs"]
 mod flows_api_check;
 #[path = "foundation_integrity.rs"]
@@ -120,6 +122,8 @@ mod share_scope_guard;
 mod simulators_api;
 #[path = "slack_as_me.rs"]
 mod slack_as_me;
+#[path = "slack_as_me_everywhere.rs"]
+mod slack_as_me_everywhere;
 #[path = "transcript_long_session.rs"]
 mod transcript_long_session;
 #[path = "ui_control.rs"]

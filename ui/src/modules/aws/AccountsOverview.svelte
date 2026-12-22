@@ -168,7 +168,7 @@
         >
           <div class="card-top">
             <span class="dot" style="background:{a.color || 'var(--text-dim)'}"></span>
-            <h2 class="name">{aws.accountLabels.get(a.id) ?? a.name}</h2>
+            <h2 class="name" title={aws.accountLabels.get(a.id) ?? a.name}>{aws.accountLabels.get(a.id) ?? a.name}</h2>
             <EnvBadge env={a.environment} />
             <button class="icon-btn more" onclick={(e) => menu(e, a)} aria-label={`Actions for ${aws.accountLabels.get(a.id) ?? a.name}`} title={`Actions for ${aws.accountLabels.get(a.id) ?? a.name}`}><Icon name="more" size={14} /></button>
           </div>

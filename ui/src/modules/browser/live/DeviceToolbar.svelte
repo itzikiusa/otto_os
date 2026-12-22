@@ -205,7 +205,7 @@
   .dev-select {
     height: 26px;
     padding: 0 6px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
@@ -231,7 +231,7 @@
     width: 56px;
     height: 26px;
     padding: 0 6px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);

@@ -140,16 +140,11 @@ test('personal agent: failed save preserves form and a retry creates the agent',
     ? r.fulfill({ status: 503, json: { code: 'upstream', message: 'Agent storage temporarily unavailable' } }) : r.continue());
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto('/#/personal-agents');
-  // Seeded workspaces open on the switcher; empty workspaces show the setup CTA.
-  const switcher = page.getByTestId('pa-agent-switcher');
-  const setupBtn = page.getByRole('button', { name: 'Set up your main agent', exact: true });
-  await expect(switcher.or(setupBtn).first()).toBeVisible({ timeout: 15_000 });
-  if (await switcher.isVisible()) {
-    await switcher.click();
-    await page.getByRole('menuitem', { name: 'New agent…', exact: true }).click();
-  } else {
-    await setupBtn.click();
-  }
+  // A workspace starts with its main agent. On a phone the header's New agent
+  // folds into its ⋯.
+  await expect(page.getByTestId('pa-agent-switcher')).toBeVisible({ timeout: 15_000 });
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'New agent', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Name', { exact: true }).fill('Offline review assistant');
   await dialog.getByRole('button', { name: 'Create', exact: true }).click();

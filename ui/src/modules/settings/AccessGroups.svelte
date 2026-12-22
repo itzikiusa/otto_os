@@ -407,10 +407,10 @@
               Groups grant access to resources for users with page access in <strong>Settings → Users</strong>.
             </SectionIntro>
             {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>{/if}
-        <fieldset disabled={busy} class="detail">
-          <legend class="detail-title">{selected ? selected.name : 'New group'}</legend>
+        <fieldset disabled={busy} class="detail" aria-labelledby="ag-title">
+          <h3 class="detail-title" id="ag-title">{selected ? selected.name : 'New group'}</h3>
           <div class="field"><label for="ag-name">Group name</label><input dir="auto" id="ag-name" class="input" bind:value={name} maxlength="120" placeholder="Database readers" /></div>
-          <div class="field"><label for="ag-desc">Description</label><textarea dir="auto" id="ag-desc" class="input" bind:value={description} rows="2" placeholder="Read-only access to production databases"></textarea></div>
+          <div class="field"><label for="ag-desc">Description</label><textarea dir="auto" id="ag-desc" class="grow input" bind:value={description} style:--min-rows={2} placeholder="Read-only access to production databases"></textarea></div>
           <div class="actions">
             {#if selected}<button class="btn small danger" onclick={removeGroup}><Icon name="trash" size={12} /> Delete group…</button>{/if}
             <span class="grow"></span>
@@ -483,10 +483,10 @@
               Copy a reusable set of operations into a resource rule. Editing a preset does not change existing rules.
             </p>
             {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>{/if}
-        <fieldset disabled={busy} class="detail">
-          <legend class="detail-title">{roleId ? roleName || 'Preset' : 'New preset'}</legend>
+        <fieldset disabled={busy} class="detail" aria-labelledby="rp-title">
+          <h3 class="detail-title" id="rp-title">{roleId ? roleName || 'Preset' : 'New preset'}</h3>
           <div class="field"><label for="rp-name">Preset name</label><input dir="auto" id="rp-name" class="input" bind:value={roleName} maxlength="120" placeholder="Read-only analyst" /></div>
-          <div class="field"><label for="rp-desc">Preset description</label><textarea dir="auto" id="rp-desc" class="input" bind:value={roleDescription} rows="2"></textarea></div>
+          <div class="field"><label for="rp-desc">Preset description</label><textarea dir="auto" id="rp-desc" class="grow input" bind:value={roleDescription} style:--min-rows={2}></textarea></div>
           <div class="field"><label for="rp-kind">Resource type</label><select
               id="rp-kind"
               class="input"
@@ -561,6 +561,7 @@
     max-width: var(--settings-col);
   }
   .count {
+    margin-inline-start: 4px;
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
@@ -594,25 +595,14 @@
     border-radius: var(--radius-m);
     background: var(--surface);
   }
-  /* Floated so the legend is an ordinary flex item inside the fieldset box
-     (not drawn on its border); inline-start keeps it right in RTL. */
   .detail-title {
-    float: inline-start;
-    inline-size: 100%;
-    padding: 0;
     margin: 0;
-    margin-block-end: 2px;
     font-size: var(--fs-m);
     font-weight: 600;
-  }
-  .detail-title + * {
-    clear: both;
+    overflow-wrap: anywhere;
   }
   .detail .field {
     margin: 0;
-  }
-  textarea {
-    resize: vertical;
   }
   .actions {
     display: flex;
@@ -620,7 +610,7 @@
     align-items: flex-end;
     flex-wrap: wrap;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
     min-width: 0;
   }

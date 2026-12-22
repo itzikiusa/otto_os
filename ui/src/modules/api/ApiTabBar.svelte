@@ -90,8 +90,9 @@
       {@const active = viewKind === 'request' && apiClient.activeTab === i}
       {@const { title: label, method, path, destination, requestName } = labels[i]}
       {@const verb = methodWord(method)}
-      {@const visible = [verb, path, destination].filter(Boolean).join(' ')}
-      {@const tabName = [requestName, visible, verb === method.toUpperCase() ? '' : method].filter(Boolean).join(' · ')}
+      {@const visible = [verb, requestName || path, destination].filter(Boolean).join(' ')}
+      <!-- The words on the tab lead its accessible name (WCAG 2.5.3); the rest follows. -->
+      {@const tabName = [visible, requestName ? path : '', verb === method.toUpperCase() ? '' : method].filter(Boolean).join(' · ')}
       {@const dirty = apiClient.isDirty(t)}
       {@const st = apiClient.tabStatus(t.tabId)}
       {@const streamSt = apiStream.statusFor(t.tabId)}

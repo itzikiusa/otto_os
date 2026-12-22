@@ -224,9 +224,13 @@ impl Stage<'_> {
                         .await?;
                     return Ok(None);
                 }
+                // The task by its title; a job's key means nothing to a person.
+                let snap = self.service.store.snapshot(&self.run.id).await?;
+                let task = (job.task).and_then(|id| snap.tasks.iter().find(|t| &t.id == id));
+                let job = task.map_or(job.key, |t| clip(&t.title, 120));
                 return Err(Error::Upstream(format!(
-                    "{} · {}: {error}",
-                    self.spec.title, job.key
+                    "{} · {job}: {error}",
+                    self.spec.title
                 )));
             }
             // A person wrote into the thread meanwhile and the reply answers
@@ -707,6 +711,14 @@ impl Stage<'_> {
             .assignment
             .clone()
             .unwrap_or_else(|| self.run.config.roles.get(job.role).clone());
+        // A small change needs neither a long plan nor a long report.
+        if assignment.effort.is_none() && self.run.config.depth == FlowDepth::Quick {
+            assignment.effort = match job.role {
+                AgentRole::Planner => Some("medium".into()),
+                AgentRole::Summarizer => Some("low".into()),
+                _ => None,
+            };
+        }
         if assignment.effort.is_none()
             && matches!(
                 job.role,
@@ -755,6 +767,7 @@ impl Stage<'_> {
             last_message: None,
             last_activity_at: None,
             quiet_secs: 0,
+            usage: None,
         };
         let registered = self
             .service
@@ -1145,6 +1158,7 @@ impl Stage<'_> {
                 a.tokens_in = output.usage.input_tokens;
                 a.tokens_out = output.usage.output_tokens;
                 a.tokens_cached = output.usage.cached_input_tokens.unwrap_or(0);
+                a.usage = Some(output.usage.clone());
                 a.finished_at = Some(Utc::now());
                 a.last_heartbeat_at = Utc::now();
                 a.session_id.clone_from(&output.session_id);

@@ -14,7 +14,7 @@
   import { isFinished } from './factoryModel';
   import { sendDirection } from './factoryActions';
 
-  let { item }: { item: FactoryItemDetail } = $props();
+  let { item, canEdit }: { item: FactoryItemDetail; canEdit: boolean } = $props();
   const uid = $props.id();
   const live = $derived(item.agents.filter(agentIsLive));
   let opened = $state(false);
@@ -63,10 +63,10 @@
     {:else}
       <p class="ap-none">No agent is working on this item right now.</p>
     {/if}
-    {#if !isFinished(item.state)}
+    {#if canEdit && !isFinished(item.state) && item.state !== 'queued'}
       <form class="ap-direct" onsubmit={send}>
         <label class="sr-only" for="{uid}-msg">Tell the lead</label>
-        <textarea id="{uid}-msg" class="input" rows="2" dir="auto" placeholder="Tell the lead…" bind:value={message} disabled={sending}
+        <textarea id="{uid}-msg" class="input grow" style:--min-rows={2} style:--max-rows={10} dir="auto" placeholder="Tell the lead…" bind:value={message} disabled={sending}
           onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) (e.currentTarget.form as HTMLFormElement | null)?.requestSubmit(); }}></textarea>
         <div class="ap-row">
           <label class="ap-check"><input type="checkbox" bind:checked={rethink} disabled={sending} /> Rethink the plan</label>
@@ -141,7 +141,7 @@
     gap: var(--sp-3);
     font-size: var(--fs-s);
   }
-  @container (max-width: 900px) {
+  @container (max-width: 1000px) {
     .agents-pane,
     .agents-strip {
       inline-size: auto;

@@ -4544,7 +4544,9 @@ name = "otto-factory"
 version = "0.7.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "chrono",
+ "libc",
  "otto-core",
  "otto-flows",
  "otto-git",
@@ -5461,7 +5463,7 @@ dependencies = [
 
 [[package]]
 name = "ottod"
-version = "0.8.6-rc.10"
+version = "0.8.6-rc.11"
 dependencies = [
  "axum",
  "axum-server",

@@ -1119,7 +1119,7 @@
 
   {#snippet composerBox()}
     <div class="composer">
-      <textarea dir="auto" aria-label="Line comment" class="input" rows="2" bind:value={composerText} onfocus={revealComposer} use:focusFirstField
+      <textarea dir="auto" aria-label="Line comment" class="grow input" style:--min-rows={3} style:--max-rows={14} bind:value={composerText} onfocus={revealComposer} use:focusFirstField
         onkeydown={(e) => onComposerKeydown(e, composerBusy, () => patchVs({ composer: null }), () => void submitComment())}
         placeholder="Comment on {vs.composer?.side === 'old' ? 'old ' : ''}line {vs.composer?.line}… (⌘↵ to post, Esc to close)"></textarea>
       <div class="composer-actions">

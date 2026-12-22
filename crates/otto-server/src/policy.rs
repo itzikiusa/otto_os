@@ -497,6 +497,11 @@ fn mcp_policy(p: &str, get: bool) -> PolicyDecision {
         {
             return Require(Mcp, Admin);
         }
+        if p == "/mcp/auto-approve/{id}" && !get {
+            // The handler asks for Admin, except to take back a rule that
+            // speaks for the caller's own Slack account.
+            return Exempt;
+        }
         if is_mcp_rules_path(p) {
             return Require(Mcp, if get { View } else { Admin });
         }
@@ -2303,14 +2308,10 @@ mod tests {
             pol(Method::POST, "/api/v1/mcp/auto-approve"),
             Require(Mcp, Admin)
         );
-        assert_eq!(
-            pol(Method::PATCH, "/api/v1/mcp/auto-approve/{id}"),
-            Require(Mcp, Admin)
-        );
-        assert_eq!(
-            pol(Method::DELETE, "/api/v1/mcp/auto-approve/{id}"),
-            Require(Mcp, Admin)
-        );
+        // Admin too, in the handler: who lent their own Slack account may
+        // always take it back.
+        assert_eq!(pol(Method::PATCH, "/api/v1/mcp/auto-approve/{id}"), Exempt);
+        assert_eq!(pol(Method::DELETE, "/api/v1/mcp/auto-approve/{id}"), Exempt);
         // MCP profiles: View to read, Admin to change (like auto-approve).
         assert_eq!(pol(Method::GET, "/api/v1/mcp/profiles"), Require(Mcp, View));
         for (m, p) in [

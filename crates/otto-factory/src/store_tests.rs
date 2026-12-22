@@ -22,11 +22,12 @@ async fn store() -> (tempfile::TempDir, Store) {
 
 fn new(ws: &str) -> NewItem {
     NewItem {
+        id: new_id(),
         workspace_id: ws.into(),
         title: "Add export".into(),
         kind: FactoryKind::Feature,
         request: "Add CSV export".into(),
-        repo_id: "repo".into(),
+        repo_id: Some("repo".into()),
         repo_name: "app".into(),
         base_branch: Some("main".into()),
         depth: FactoryDepth::Quick,
@@ -35,6 +36,11 @@ fn new(ws: &str) -> NewItem {
         provider: None,
         model: None,
         created_by: "u1".into(),
+        flow_id: None,
+        config: None,
+        extras: Extras::default(),
+        folder: None,
+        auto_start: false,
     }
 }
 
@@ -184,4 +190,144 @@ async fn a_failed_claim_reopens_its_gate_but_never_beside_a_newer_one() {
         .map(|g| g.gate.id)
         .collect();
     assert_eq!(open, [fresh]);
+}
+
+fn queued(ws: &str) -> NewItem {
+    NewItem {
+        auto_start: true,
+        ..new(ws)
+    }
+}
+
+#[tokio::test]
+async fn the_queue_gives_free_slots_to_the_oldest_and_never_twice() {
+    let (_d, s) = store().await;
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        ids.push(s.create(queued("w1")).await.unwrap().id);
+    }
+    let by_hand = s.create(new("w1")).await.unwrap().id;
+    let elsewhere = s.create(queued("w2")).await.unwrap().id;
+    // Many settles at once: exactly the free slots are given, in order.
+    let claims = (0..20).map(|n| {
+        let s = s.clone();
+        tokio::spawn(async move {
+            s.claim_next("w1", &format!("run{n}"), 3, &[])
+                .await
+                .unwrap()
+        })
+    });
+    let mut got = Vec::new();
+    for claim in claims.collect::<Vec<_>>() {
+        got.extend(claim.await.unwrap());
+    }
+    got.sort();
+    let mut oldest = ids[..3].to_vec();
+    oldest.sort();
+    assert_eq!(got, oldest);
+    assert_eq!(s.holding("w1").await.unwrap(), 3);
+    assert_eq!(s.waiting("w1").await.unwrap(), ids[3..]);
+    assert_eq!(s.holding("w2").await.unwrap(), 0);
+
+    // A start that fails gives its slot to the next one.
+    s.settle_without_run(&ids[0], FactoryState::Failed, Some("x".into()))
+        .await
+        .unwrap();
+    let next = s.claim_next("w1", "next", 3, &[]).await.unwrap();
+    assert_eq!(next.as_ref(), Some(&ids[3]));
+    assert_eq!(s.claim_next("w1", "none", 3, &[]).await.unwrap(), None);
+
+    // "Start now" ignores the limit, once; a claimed item is neither
+    // claimable nor stoppable.
+    assert!(s.claim(&by_hand, "now").await.unwrap());
+    assert!(!s.claim(&by_hand, "again").await.unwrap());
+    assert!(!s.stop_waiting(&by_hand).await.unwrap());
+    assert!(!s.enqueue(&by_hand, &StartAs::default()).await.unwrap());
+    assert_eq!(s.claimed().await.unwrap().len(), 4);
+
+    // A claim given back keeps its place before the younger ones.
+    assert!(!s.requeue(&ids[3], "another").await.unwrap());
+    assert!(!s.adopt(&ids[3], "another").await.unwrap());
+    assert!(s.requeue(&ids[3], "next").await.unwrap());
+    assert!(
+        !s.requeue(&ids[3], "next").await.unwrap(),
+        "settled already"
+    );
+    assert_eq!(s.waiting("w1").await.unwrap(), ids[3..]);
+    assert!(s.stop_waiting(&ids[4]).await.unwrap());
+    assert_eq!(
+        s.waiting("w1").await.unwrap(),
+        [ids[3].clone(), ids[5].clone()]
+    );
+    assert_eq!(s.queues().await.unwrap().len(), 2);
+    assert_eq!(s.waiting("w2").await.unwrap(), [elsewhere]);
+}
+
+#[tokio::test]
+async fn a_try_takes_an_item_that_has_not_failed_while_there_is_one() {
+    let (_d, s) = store().await;
+    let a = s.create(queued("w1")).await.unwrap().id;
+    let b = s.create(queued("w1")).await.unwrap().id;
+    let failed = std::slice::from_ref(&a);
+    let next = s.claim_next("w1", "r1", 9, failed).await.unwrap();
+    assert_eq!(next, Some(b));
+    let next = s.claim_next("w1", "r2", 9, failed).await.unwrap();
+    assert_eq!(next, Some(a));
+}
+
+#[tokio::test]
+async fn an_item_queued_later_waits_behind_the_ones_before_it() {
+    let (_d, s) = store().await;
+    let old = s.create(new("w1")).await.unwrap().id;
+    let first = s.create(queued("w1")).await.unwrap().id;
+    assert_eq!(s.waiting("w1").await.unwrap(), std::slice::from_ref(&first));
+    assert!(s.enqueue(&old, &StartAs::default()).await.unwrap());
+    let both = [first, old.clone()];
+    assert_eq!(s.waiting("w1").await.unwrap(), both);
+    // Asking twice does not lose the place.
+    let third = s.create(queued("w1")).await.unwrap().id;
+    assert!(s.enqueue(&old, &StartAs::default()).await.unwrap());
+    assert_eq!(s.waiting("w1").await.unwrap()[2], third);
+}
+
+#[tokio::test]
+async fn only_a_run_that_is_there_and_not_paused_by_a_person_holds_a_slot() {
+    let (_d, s) = store().await;
+    let item = s.create(queued("w1")).await.unwrap().id;
+    s.claim_next("w1", "r1", 1, &[]).await.unwrap();
+    s.set_run(&item, "r1").await.unwrap();
+    let interrupted = otto_flows::factory_hooks::INTERRUPTED;
+    for (state, run, holds) in [
+        ("needs_you", None, 0),
+        ("needs_you", Some(("completed", None)), 1),
+        ("paused", Some(("paused", None)), 0),
+        ("paused", Some(("paused", Some("Paused by you"))), 0),
+        ("paused", Some(("paused", Some(interrupted))), 1),
+        ("stopped", Some(("cancelled", Some(interrupted))), 0),
+    ] {
+        sqlx::query("DELETE FROM thread_flow_runs")
+            .execute(s.pool.writer())
+            .await
+            .unwrap();
+        if let Some((status, error)) = run {
+            sqlx::query(
+                "INSERT INTO thread_flow_runs (id, workspace_id, preset_id, preset_name, title,
+                   prompt, cwd, status, config_json, error_message, created_by, created_at,
+                   updated_at) VALUES ('r1','w1','p','P','t','p','/r',?,'{}',?,'u','x','x')",
+            )
+            .bind(status)
+            .bind(error)
+            .execute(s.pool.writer())
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE factory_items SET state = ?")
+            .bind(state)
+            .execute(s.pool.writer())
+            .await
+            .unwrap();
+        assert_eq!(s.holding("w1").await.unwrap(), holds, "{state} {run:?}");
+        assert_eq!(s.orphans().await.unwrap().is_empty(), run.is_some());
+        assert_eq!(s.run_exists("r1").await.unwrap(), run.is_some());
+    }
 }

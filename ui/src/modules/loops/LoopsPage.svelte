@@ -110,7 +110,7 @@
   {:else}
     <PageHeader title="Older goal loops" subtitle="Read-only history. New goals run in Workflows.">
       {#snippet actions()}
-        <button class="btn small" data-icon="arrowRight" onclick={() => router.go('workflows')}>Go to Workflows</button>
+        <button class="btn small" data-icon="arrow" onclick={() => router.go('workflows')}>Go to Workflows</button>
         {#if ws.currentId}
           <button class="btn small primary" title="New goal in Workflows" onclick={() => router.go('workflows/runs/goal-from-loops')}>{viewport.navDrawer ? 'New goal' : 'New goal in Workflows'}</button>
         {/if}

@@ -74,11 +74,14 @@
   select {
     width: 100%;
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 6px 8px;
     font-size: var(--fs-m);
+  }
+  select {
+    height: 32px;
   }
   .note {
     font-size: var(--fs-xs);

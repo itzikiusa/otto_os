@@ -79,15 +79,21 @@
     }
   }
   /* Keep the picker reachable next to the two delivery buttons, including
-     while the software keyboard is open. */
+     while the software keyboard is open (a phone held sideways too: the
+     text shares that row). */
+  :global(.th-page.kb-tight) .rt-agent.iconed {
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  :global(.th-page.kb-tight) .rt-agent.iconed > .ellipsis {
+    display: none;
+  }
   @container (max-inline-size: 480px) {
-    :global(.rt-foot:has(.rt-alt)) .rt-agent.iconed,
-    :global(.th-page.kb-tight) .rt-agent.iconed {
+    :global(.rt-foot:has(.rt-alt)) .rt-agent.iconed {
       justify-content: center;
       flex-shrink: 0;
     }
-    :global(.rt-foot:has(.rt-alt)) .rt-agent.iconed > .ellipsis,
-    :global(.th-page.kb-tight) .rt-agent.iconed > .ellipsis {
+    :global(.rt-foot:has(.rt-alt)) .rt-agent.iconed > .ellipsis {
       display: none;
     }
   }

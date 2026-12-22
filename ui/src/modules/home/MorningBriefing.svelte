@@ -1,5 +1,6 @@
 <script lang="ts">
   // On-demand Morning Briefing (X9/X10): lazily mounted only when opted into from Home.
+  import TimezoneList from '../../lib/pick/TimezoneList.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { lightMode, lightRouteAllowed } from '../../lib/lightMode.svelte';
@@ -576,8 +577,9 @@
         <div class="mb-pref-grid">
           <label class="mb-field">
             <span>Timezone (IANA)</span>
-            <input type="text" class="input" dir="ltr" bind:value={tzDraft} placeholder="UTC" />
+            <input type="text" class="input" dir="ltr" bind:value={tzDraft} placeholder="UTC" list="mb-tz-list" />
           </label>
+          <TimezoneList id="mb-tz-list" />
           <label class="mb-check">
             <input type="checkbox" bind:checked={quietEnabledDraft} />
             <span>Mark quiet hours</span>

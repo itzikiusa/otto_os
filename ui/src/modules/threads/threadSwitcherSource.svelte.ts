@@ -1,5 +1,5 @@
 // Threads' source for the ⌘K switcher (lib/paletteThreads.svelte.ts):
-// every live main thread, ordered and worded by the sidebar's inbox logic
+// every live main thread (and a run's or helper's that needs you), ordered and worded by the sidebar's inbox logic
 // (threadInbox.ts, threadSwitcher.ts) — Approval / Question from its compact
 // request read; Enter opens in the focused pane, ⌘↵ beside it when a split is
 // open, and "New thread: <query>" starts the New thread stage with the query
@@ -13,7 +13,7 @@ import { isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte
 import { inboxClass, statusWord, type InboxClass } from './threadInbox';
 import { inboxLive } from './threadInbox.svelte';
 import { threadOrigin } from './threadOrigins';
-import { threadNav, threadRowState } from './threadNav.svelte';
+import { threadNav, threadNeedsYou, threadRowState } from './threadNav.svelte';
 import { switcherOrder, wordTone } from './threadSwitcher';
 import { isThreadSession, projectName } from './threadsHelpers';
 import { threadMeta } from './threadMeta.svelte';
@@ -29,7 +29,7 @@ function classOf(s: Session): InboxClass {
 }
 
 function live(): { s: Session; cls: InboxClass; id: string; lastActive: string }[] {
-  const list = [...ws.sessions.filter((s) => !s.archived && (isThreadSession(s) || s.meta?.source === 'thread_flow')), ...runtimeThreads.rows()].filter((s) => threadOrigin(s) === 'main');
+  const list = [...ws.sessions.filter((s) => !s.archived && (isThreadSession(s) || s.meta?.source === 'thread_flow')), ...runtimeThreads.rows()].filter((s) => threadOrigin(s) === 'main' || threadNeedsYou(s.id));
   return list.map((s) => ({ s, cls: classOf(s), id: s.id, lastActive: s.last_active_at }));
 }
 

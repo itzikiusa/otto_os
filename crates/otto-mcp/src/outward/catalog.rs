@@ -439,7 +439,8 @@ pub fn tool_is_person_only(bare: &str) -> bool {
 /// `params.confirm_name`, `k8s_pod_http` `confirm_name`), an agent-admin
 /// call that sets an owner-only field ([`sets_owner_only_agent_field`]), a
 /// Slack write AS THE PERSON ([`slack_write_as_me`]) or a scheduled task
-/// that delivers outside Otto ([`task_destination_is_outward`]). The route
+/// that delivers outside Otto ([`task_destination_is_outward`]) or a call that
+/// steers or settles a Thread Flow ([`settles_flow`]). The route
 /// refuses those from an agent credential (S6-304; the personal-agent
 /// handlers' `person_only_change`, [`agent_task_write`], the Slack routes),
 /// so the governed path always files a human approval for an agent caller
@@ -459,10 +460,24 @@ pub fn call_is_person_only(bare: &str, args: &Value) -> bool {
         || (bare == "produce_broker_message"
             && args.get("confirm").and_then(Value::as_bool) == Some(true))
         || slack_write_as_me(bare, args)
+        || settles_flow(bare, args)
         || outward_task
         || confirm
             .and_then(Value::as_str)
             .is_some_and(|c| !c.trim().is_empty())
+}
+
+/// A Thread Flow call that steers the run or settles what it asks a person:
+/// pause / resume / cancel / skip, the answer to a question, and the decision
+/// (or status) of a check. Adding or editing a check is not.
+fn settles_flow(bare: &str, args: &Value) -> bool {
+    match bare {
+        "control_thread_flow" | "answer_flow_question" => true,
+        "update_flow_check" => ["decision", "status"]
+            .iter()
+            .any(|k| args.get(k).is_some_and(|v| !v.is_null())),
+        _ => false,
+    }
 }
 
 /// A governed Slack write that acts AS THE PERSON: a post or a reaction with
@@ -585,7 +600,7 @@ pub fn person_only_reason(bare: &str) -> &'static str {
     } else if bare == "slack_mark_unread" {
         "agents always need your approval to mark messages read or unread as you in Slack"
     } else if bare.starts_with("slack_") {
-        "agents need your approval to act as you in Slack unless you allow this action for your account and channel"
+        "agents need your approval to act as you in Slack unless you allow it for one channel or everywhere in MCP"
     } else if bare.ends_with("_scheduled_task") {
         "a scheduled task that delivers outside Otto is your decision — approve to set it up as \
          yourself"
@@ -595,6 +610,12 @@ pub fn person_only_reason(bare: &str) -> &'static str {
     } else if bare.contains("personal_agent") {
         "a personal agent's instructions, delivery, schedule permissions, goals and rules are its \
          owner's — approve to apply this change as yourself"
+    } else if matches!(
+        bare,
+        "control_thread_flow" | "answer_flow_question" | "update_flow_check"
+    ) {
+        "steering a flow and settling what it asks is a person's decision — approve to do it as \
+         yourself"
     } else if bare.starts_with("routine_") {
         "a routine that posts outside the agent's chat is your decision — approve to set it up as \
          yourself"

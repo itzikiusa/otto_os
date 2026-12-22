@@ -626,7 +626,7 @@ test('FocusView.loadPrs on 177 repos: uses single /git/focus/prs aggregator, cac
 test('accountCause: a missing account or token says what is wrong, never "unreachable"', () => {
   const none = accountCause('invalid: repo has no git account: link a github account to this repo (Git → repo card → Account)');
   assert.match(none ?? '', /^No git account is linked to this repo\./);
-  assert.match(accountCause('invalid: token missing for git account acc-7', (id) => (id === 'acc-7' ? 'work GitHub' : undefined)) ?? '', /^The token for work GitHub is missing\. Add it again in Settings → Git Accounts\.$/);
+  assert.match(accountCause('invalid: token missing for git account acc-7', (id) => (id === 'acc-7' ? 'work GitHub' : undefined)) ?? '', /^The token for work GitHub is missing\. Add it again in Settings → Git accounts\.$/);
   assert.match(accountCause('invalid: token missing for git account acc-7') ?? '', /this repo’s git account/);
   assert.equal(accountCause('error sending request: connection refused'), null);
 });

@@ -32,6 +32,8 @@
     selRun: number | null;
     scroll: number;
     error: string;
+    /** Nothing was read yet: a failure is then a failed load, not a failed refresh. */
+    unread?: boolean;
     rate?: GhaRate;
     menu: () => MenuItem[];
     rowmenu: (r: PaneRow) => MenuItem[];
@@ -43,7 +45,7 @@
     onscroll: (top: number) => void;
     onretry: () => void;
   }
-  let { rows, q, selWf, selRun, scroll, error, rate, menu, rowmenu, onq, onfold, onrepo, onworkflow, onrun, onscroll, onretry }: Props = $props();
+  let { rows, q, selWf, selRun, scroll, error, unread = false, rate, menu, rowmenu, onq, onfold, onrepo, onworkflow, onrun, onscroll, onretry }: Props = $props();
 
   const rowH = $derived(viewport.navDrawer ? 64 : 48);
   /** One row looks selected: the open waiting run's row, else the open workflow's first row (Pinned/Recent before All). */
@@ -64,7 +66,7 @@
     <input class="input" dir="auto" type="search" aria-label="Filter workflows and runs" placeholder="Filter workflows, repositories, runs…" value={q} oninput={(e) => onq(e.currentTarget.value)} data-testid="gha-filter" />
   {/snippet}
   <div class="wrap" use:keepScroll={{ top: scroll, ready: rows.length > 0, onscroll, inner: '.vlist' }}>
-    <LoadState what="the runs" {error} {onretry} variant="compact" />
+    <LoadState what="the runs" empty={unread} {error} {onretry} variant="compact" />
     {#if rows.length === 0}
       <p class="none">{q ? 'Nothing matches.' : 'No workflows yet.'}{#if q} <button type="button" class="btn link small" onclick={() => onq('')}>Clear filter</button>{/if}</p>
     {:else}

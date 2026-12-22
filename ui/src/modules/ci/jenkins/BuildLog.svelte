@@ -567,6 +567,14 @@
     border-bottom: 1px solid var(--separator);
     min-width: 0;
   }
+  /* Narrow pane: a second row, not a find box squeezed to a few letters. */
+  .bar {
+    flex-wrap: wrap;
+  }
+  .bar .find {
+    flex: 0 1 auto;
+    min-width: 200px;
+  }
   .bottom {
     border-bottom: 0;
     border-top: 1px solid var(--separator);
@@ -585,7 +593,7 @@
     height: 24px;
     padding-block: 0;
     padding-inline: 8px 4px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text-dim);

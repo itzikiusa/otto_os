@@ -177,7 +177,7 @@
     </div>
     <div class="field">
       <label for="{uid}-purpose">What it does</label>
-      <textarea id="{uid}-purpose" class="input" rows="3" dir="auto" bind:value={purpose} placeholder="e.g. Watch my pull requests and tell me when one needs me"></textarea>
+      <textarea id="{uid}-purpose" class="grow input" style:--min-rows={4} dir="auto" bind:value={purpose} placeholder="e.g. Watch my pull requests and tell me when one needs me"></textarea>
     </div>
     <details class="qc-options">
       <summary>Tone, avatar &amp; templates</summary>

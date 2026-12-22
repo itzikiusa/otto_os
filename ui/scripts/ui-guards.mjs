@@ -291,6 +291,11 @@
 //                     — a guess shown as state while loading (ux-design-6w2-01;
 //                     the `$derived` twin of guessed-checked) → show the state
 //                     only once it is known.
+//   short-textarea    a <textarea rows="1|2"> that never grows: a glob list or
+//                     a paragraph read through a two-line slit, half of it under
+//                     the scrollbar → class="grow" + style:--min-rows={n}
+//                     (app.css). A field with its own `field-sizing: content`
+//                     rule, or one its component sizes by scrollHeight, is fine.
 //   clipboard-no-next-step  a toasts.error / toasts.warn about a copy or the
 //                     clipboard whose text has no next step (“Select … and
 //                     copy it manually”, or another route: “Use …” / “Try …”)
@@ -489,6 +494,7 @@ const RULES = {
   'html-escape': "hand-written .replace(/&/g, '&amp;') escape chain — use escapeHtml (lib/html.ts)",
   'inserted-live-region': 'status region inserted with its text ({#if} / {:else if} / {:else} + role="status" / aria-live) — announce() at the state edge, use:announceShown, or one always-mounted region (lib/announce.svelte.ts)',
   'announce-in-region': 'use:announceShown on or inside a mounted role="status" / aria-live region — the text is spoken twice; keep one (the region, or the action with no role)',
+  'short-textarea': 'a <textarea> of one or two rows that never grows — use class="grow" with style:--min-rows={n} (app.css), so a list or a longer text is readable',
   'guessed-derived': '$derived(… ?? true|false) rendered as a state word ({x ? \'on\' : \'off\'}) — a loading value shown as known; render the state once it is known',
   'inserted-alert': 'untoned role="alert" inserted with its text — allowed for a real field / form error only (accessibility.md); a notice, result or progress line uses use:announceShown instead',
   'busy-empty-status': 'role="status" with aria-busy="true" — a busy region with no text says nothing; use LoadState / Skeleton',
@@ -1272,6 +1278,25 @@ function detectGuessedDerived(code, markup) {
   }
   return out;
 }
+function detectShortTextarea(markup, style, script = '') {
+  // <textarea rows="1|2"> that never grows: a list or a paragraph is read
+  // through a two-line slit, half of it under the scrollbar.
+  const out = [];
+  // The component sizes its field to the text itself (chat composers).
+  if (/\.style\.(?:height|blockSize)\s*=[^;\n]*scrollHeight/.test(script)) return out;
+  for (const m of markup.matchAll(/<textarea\b/g)) {
+    const tag = markup.slice(m.index, tagEnd(markup, m.index + m[0].length));
+    const rows = /\srows=(?:"([12])"|'([12])'|\{\s*([12])\s*\})/.exec(tag);
+    if (!rows) continue;
+    const classes = [...(/\sclass=(?:"([^"]*)"|'([^']*)')/.exec(tag)?.slice(1).find(Boolean) ?? '').matchAll(/[\w-]+/g)].map((c) => c[0]);
+    if (classes.includes('grow') || /field-sizing|use:auto\w*(?:grow|size)/i.test(tag)) continue;
+    // …or this file's own stylesheet sizes it to its content.
+    const own = [...style.matchAll(/([^{}]+)\{[^{}]*field-sizing\s*:\s*content/g)].some((r) =>
+      /\btextarea\b(?![\w.-])/.test(r[1]) || classes.some((c) => new RegExp(`\\.${c}(?![\\w-])`).test(r[1])));
+    if (!own) out.push({ index: m.index, detail: `<textarea rows=${rows[1] ?? rows[2] ?? rows[3]}> does not grow` });
+  }
+  return out;
+}
 // p04-detectors:end
 /** `{#each items as x (x.label)}` — a key that is display text (label, name,
  *  title, text, module, message) is not unique: two equal rows throw
@@ -1294,6 +1319,7 @@ for (const f of files) {
   for (const m of markup.matchAll(DISPLAY_TEXT_KEY)) hit('display-text-key', f, m.index, m[0]);
   for (const d of detectAnnounceInRegion(markup)) hit('announce-in-region', f, d.index, d.detail);
   for (const d of detectGuessedDerived(code, markup)) hit('guessed-derived', f, d.index, d.detail);
+  for (const d of detectShortTextarea(markup, [...code.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi)].map((m) => m[1]).join('\n'), code)) hit('short-textarea', f, d.index, d.detail);
 }
 
 // Unit tests (ui/unit/*.test.ts, top level): source-regex reads of components.

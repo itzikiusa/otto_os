@@ -11,9 +11,10 @@ use crate::model::*;
 use crate::util::{basename, cap_owned, cap_text, clip_input, mime_for_path, pr_label};
 
 /// Prices a deduped usage sample (`model, input, output, cache_read,
-/// cache_write → USD`). The server passes `otto_usage::estimate_cost` so the
-/// chat header and the Usage module never disagree.
-pub type PriceFn<'a> = &'a (dyn Fn(&str, u64, u64, u64, u64) -> f64 + Sync);
+/// cache_write, 1-hour part of cache_write → USD`). The server passes
+/// `otto_usage::estimate_cost_with_1h` so the chat header and the Usage module
+/// never disagree.
+pub type PriceFn<'a> = &'a (dyn Fn(&str, u64, u64, u64, u64, u64) -> f64 + Sync);
 
 /// Knobs for one fold.
 #[derive(Default, Clone)]
@@ -658,6 +659,7 @@ impl<'a> Fold<'a> {
         output: u64,
         cache_read: u64,
         cache_write: u64,
+        cache_write_1h: u64,
     ) {
         self.usage_seen = true;
         self.input_tokens = self.input_tokens.saturating_add(input);
@@ -665,7 +667,14 @@ impl<'a> Fold<'a> {
         self.cache_read = self.cache_read.saturating_add(cache_read);
         self.cache_write = self.cache_write.saturating_add(cache_write);
         if let Some(price) = self.opts.price {
-            self.cost_usd += price(model, input, output, cache_read, cache_write);
+            self.cost_usd += price(
+                model,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cache_write_1h,
+            );
         }
     }
 

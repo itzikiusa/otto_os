@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // The project tree follows the folder on disk by itself: whatever creates, deletes or
 // renames a file — the IDE's own New File, a terminal, an agent, git — every EXPANDED
@@ -28,6 +29,7 @@ async function bootIde(page: Page): Promise<void> {
   });
   await page.goto(`/#/ide?root=${encodeURIComponent(root)}`);
   await expect(page.locator('.shell')).toBeVisible({ timeout: 20_000 });
+  await expandTreeRoot(page, root);
   await expect(row(page, 'README.md')).toBeVisible({ timeout: 20_000 });
 }
 

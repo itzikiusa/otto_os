@@ -52,11 +52,20 @@ registerSqlResults(
   async () => (await import('../modules/database/destructive-gate')).confirmRun,
 );
 
+/** After the shell starts: past the first page's own requests on a slow start too. */
+const FACTORY_BADGE_DELAY_MS = 6_000;
+
 export function installShell(deps: PaletteDeps): () => void {
-  let disposed = false, stopWork: (() => void) | undefined;
+  let disposed = false, stopWork: (() => void) | undefined, stopFactory: (() => void) | undefined;
   void import('../lib/stores/workAttention.svelte').then(({ workAttention }) => {
     if (!disposed) stopWork = workAttention.install();
   }, () => { /* keep raw notices available when offline */ });
+  // The Factory badge's two reads wait until the first page has loaded.
+  const factoryTimer = setTimeout(() => {
+    void import('../lib/stores/factoryNeedsLive.svelte').then(({ installFactoryNeeds }) => {
+      if (!disposed) stopFactory = installFactoryNeeds();
+    }, () => { /* no badge until the next start */ });
+  }, FACTORY_BADGE_DELAY_MS);
   const stopPalette = installPaletteSources(deps);
   const stopBadge = $effect.root(() => {
     // Dock badge = sessions waiting on you (A1). Once per window; the shell
@@ -159,6 +168,8 @@ export function installShell(deps: PaletteDeps): () => void {
     stopBadge();
     disposed = true;
     stopWork?.();
+    clearTimeout(factoryTimer);
+    stopFactory?.();
     stopPalette();
   };
 }

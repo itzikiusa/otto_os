@@ -58,7 +58,7 @@ for (const provider of RUNTIME_PROVIDERS) {
     const thread = await open(page, provider);
     await thread.getByTestId('runtime-plus').click();
     const picked = page.waitForEvent('filechooser');
-    await page.getByRole('menuitem', { name: /Attach text or code/ }).click();
+    await page.getByRole('menuitem', { name: /Text or code file/ }).click();
     const chooser = await picked;
     expect(await chooser.element().getAttribute('accept')).toContain('.ts');
     await chooser.setFiles(code);

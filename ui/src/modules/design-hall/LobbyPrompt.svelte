@@ -201,7 +201,7 @@
     dir="auto"
     class="brief"
     type="text"
-    placeholder="Describe it… e.g. “a launch page for the loyalty programme”"
+    placeholder="e.g. A launch page for the loyalty program"
     aria-label="Describe the design"
     bind:value={prompt}
     onkeydown={(e) => {

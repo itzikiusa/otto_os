@@ -21,12 +21,17 @@
     proves?: (c: RunCheck) => string | null;
     /** A check to expand and bring into view (e.g. from a criterion's link). */
     focusId?: string | null;
+    /** A check that starts expanded, without moving the page to it. */
+    openId?: string | null;
     testid?: string;
   }
-  let { checks, label = 'Checks', proves, focusId = null, testid }: Props = $props();
+  let { checks, label = 'Checks', proves, focusId = null, openId = null, testid }: Props = $props();
   const open = new SvelteSet<string>();
   let root = $state<HTMLElement | null>(null);
 
+  $effect(() => {
+    if (openId) open.add(openId);
+  });
   $effect(() => {
     const id = focusId;
     if (!id) return;
@@ -52,7 +57,7 @@
     </thead>
     <tbody>
       {#each checks as c (c.id)}
-        {@const w = checkWord(c.status)}
+        {@const w = checkWord(c)}
         {@const what = proves?.(c) ?? null}
         {@const expanded = open.has(c.id)}
         <tr class="ev-row" class:focused={c.id === focusId} data-check={c.id} data-status={c.status}>
@@ -72,9 +77,9 @@
             {#if c.blocked_reason}<span class="ev-blocked" dir="auto">Blocked: {c.blocked_reason}</span>{/if}
           </td>
           <td class="c-cmd">
-            {#if c.command}<code class="ev-cmd mono" dir="ltr" title={c.command}>{c.command}</code>{:else}<span class="ev-dim">{c.kind === 'manual' ? 'Checked by a person' : c.kind === 'screenshot' ? 'Screenshot' : '—'}</span>{/if}
+            {#if c.command}<code class="ev-cmd mono" dir="ltr" title={c.command}>{c.command}</code>{:else}<span class="ev-dim">{c.kind === 'manual' ? 'Read in the code' : c.kind === 'screenshot' ? 'Screenshot' : '—'}</span>{/if}
           </td>
-          <td class="c-num mono">{c.exit_code ?? '—'}</td>
+          <td class="c-num">{c.exit_code ?? '—'}</td>
           <td class="c-num">{c.duration_secs == null ? '—' : formatDuration(c.duration_secs)}</td>
         </tr>
         {#if expanded}

@@ -22,7 +22,7 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { chatMessageCards, chatMessageSuggestion } from './chatActions';
   import type { RefinementMessage } from './types';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
 
   let { tid }: { tid: string } = $props();
 
@@ -449,7 +449,7 @@
     <label class="rc-provider" title="The agent that answers the next message">
       <span class="dim">Agent</span>
       <select bind:value={provider} aria-label="Chat agent" disabled={sending || stopping || loading || Boolean(loadError)}>
-        {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+        {#each agentProviders() as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
       </select>
     </label>
     <button

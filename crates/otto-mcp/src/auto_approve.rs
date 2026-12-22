@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use crate::outward::{mutating_categories, tool_category, tool_is_dangerous, tool_is_irreversible};
 
 pub mod catalog;
+pub mod personal;
 pub mod requests;
 
 pub const SCOPE_GLOBAL: &str = "global";
@@ -99,7 +100,12 @@ pub fn slack_mismatch(rules: &[McpAutoApproveRule], call: &AutoApproveCall) -> O
     let args = call.args?;
     let rule = rules
         .iter()
-        .filter(|r| r.args_match.is_some() && targets(r, call) && !covers(r, call))
+        .filter(|r| {
+            r.args_match.is_some()
+                && !personal::is_personal(r)
+                && targets(r, call)
+                && !covers(r, call)
+        })
         .max_by_key(|r| rank(r))?;
     let fields = rule
         .args_match
@@ -261,13 +267,17 @@ fn rank(rule: &McpAutoApproveRule) -> u8 {
 }
 
 /// The rule that auto-approves `call`, if any — the most specific covering
-/// one (ties: the earliest in `rules`, i.e. the oldest).
+/// one (ties: the earliest in `rules`, i.e. the oldest). A rule for a
+/// person's own Slack account is never one of them ([`personal::rule_for`]).
 pub fn resolve<'a>(
     rules: &'a [McpAutoApproveRule],
     call: &AutoApproveCall,
 ) -> Option<&'a McpAutoApproveRule> {
     let mut best: Option<&McpAutoApproveRule> = None;
-    for r in rules.iter().filter(|r| covers(r, call)) {
+    for r in rules
+        .iter()
+        .filter(|r| !personal::is_personal(r) && covers(r, call))
+    {
         if best.is_none_or(|b| rank(r) > rank(b)) {
             best = Some(r);
         }
@@ -396,7 +406,9 @@ pub fn validate_args_match(
             || !want[SLACK_MEMBER].starts_with(['U', 'W'])
         {
             return Err(Error::Invalid(
-                "Personal Slack rules require a team ID, member ID and channel ID.".into(),
+                "Personal Slack rules require a team ID, member ID and channel ID. To cover every \
+                 channel, send slack_as_me instead."
+                    .into(),
             ));
         }
         return Ok(Some(want));
@@ -420,6 +432,15 @@ pub fn validate_args_match(
 /// `"only when job = team/app and …"` for a rule narrowed by `args_match`.
 pub fn narrowed_text(args_match: Option<&BTreeMap<String, String>>) -> Option<String> {
     let m = args_match.filter(|m| !m.is_empty())?;
+    if let (Some(member), Some(team), Some(personal::EVERYWHERE)) = (
+        m.get(SLACK_MEMBER),
+        m.get("team"),
+        m.get("channel").map(String::as_str),
+    ) {
+        return Some(format!(
+            "as Slack member {member} in {team}, every channel and direct message"
+        ));
+    }
     let each: Vec<String> = m.iter().map(|(k, v)| format!("{k} = {v}")).collect();
     Some(format!("only when {}", each.join(" and ")))
 }

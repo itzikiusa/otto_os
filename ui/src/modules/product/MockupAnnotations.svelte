@@ -375,11 +375,11 @@
         }
       }}
     >
-      <textarea dir="auto"
+      <textarea class="grow" dir="auto"
         bind:value={pendingBody}
         aria-label="Annotation note"
         placeholder="e.g. Make this button the primary action"
-        rows="3"
+        style:--min-rows={3}
         use:focusOnMount
       ></textarea>
       <div class="editor-actions">

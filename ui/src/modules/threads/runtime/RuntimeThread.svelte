@@ -7,7 +7,6 @@
   import { setContext, tick, untrack } from 'svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { CONV_CTX } from '../../agents/conversation/context'; // ui-guards: allow — shared conversation link context
   import { githubRepoUrl } from '../../agents/conversation/chatMarkdown'; // ui-guards: allow — shared conversation link resolver
-  import { flowRunState } from '../flows/flowRunState.svelte';
   import { threadRepos } from '../threadRepos.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
   import RuntimeRecovery from './RuntimeRecovery.svelte';
@@ -42,7 +41,8 @@
   import { runtimeModeCommands, sendBlock, targetCaps } from './composerTarget';
   import RuntimeSendBlock from './RuntimeSendBlock.svelte';
   import { addComposerContext, assembleComposerMessage } from './composerContext';
-  import { availableSlash, slashSuggestions } from './hostCommands';
+  import { availableSlash, slashSuggestions, withFlows } from './hostCommands';
+  import { threadFlows } from './threadFlows.svelte';
   import RuntimeAccessChip from './RuntimeAccessChip.svelte';
   import RuntimeAskAgent from './RuntimeAskAgent.svelte';
   import { attentionItems, attentionPillText } from './attentionDock';
@@ -102,7 +102,6 @@
   import { composerStopKey, isStopChord } from './stopKeys';
   import { failureView, turnErrorItem } from './turnFailure';
 
-  const FlowStoryView = lazyComponent(() => import('../flows/FlowStory.svelte'));
   const RuntimeQuestions = lazyComponent(() => import('./RuntimeQuestions.svelte'));
 
   let {
@@ -124,9 +123,8 @@
   const issueUrl = (n: number, kind: 'pr' | 'issue' = 'pr'): string | null =>
     issueBase ? `${issueBase}/${kind === 'pr' ? 'pull' : 'issues'}/${n}` : null;
   setContext(CONV_CTX, { issueUrl });
-  const flowRun = $derived(flowRunState.forSession(sessionId));
-  const isFlowRoot = $derived(session?.meta?.flow_root === true || flowRun?.rootSessionId === sessionId);
-  const isFlowSession = $derived(isFlowRoot || session?.meta?.source === 'thread_flow' || !!flowRun);
+  const isFlowRoot = $derived(session?.meta?.flow_root === true);
+  const isFlowSession = $derived(isFlowRoot || session?.meta?.source === 'thread_flow');
   setContext(PATH_LINK_CTX, () => ({ sessionId, cwd: effectiveCwd, workspaceId: session?.workspace_id }));
   setContext(READ_ONLY_CTX, () => readOnly);
   setContext(OPEN_CHILD_CTX, () => onopenchild);
@@ -170,8 +168,6 @@
   };
   let prevMsgIds: string[] = [];
   const messageIds = $derived.by(() => (prevMsgIds = collectMessageIds(rows, prevMsgIds)));
-  // A run update must not drag the operator to the end of the root chat.
-  const showInlineFlow = $derived(isFlowRoot && flowRunState.viewFor(flowRun?.runId) !== 'chat');
   const approvals = $derived(new Map([...(p ? pendingApprovals(p) : []), ...mcpAsks.rows(sessionId)].map((a) => [a.requestId, a] as const)));
   const turn = $derived(p ? latestTurn(p) : null);
   const closed = $derived(session?.status === 'closed');
@@ -191,7 +187,7 @@
   $effect(() => void secretRequests.load());
   // What the agent waits on the person for: answered in the attention dock.
   const attention = $derived(attentionItems(p?.requests ?? [], secretAsk, mcpAsks.pending(sessionId)));
-  const composerFolded = $derived((attention.length > 0 || (showInlineFlow && !draft.context.length)) && !draft.text.trim() && !draft.images.length);
+  const composerFolded = $derived(attention.length > 0 && !draft.text.trim() && !draft.images.length);
 
   let composerBoxEl = $state<HTMLDivElement | null>(null);
   let composerEl = $state<HTMLTextAreaElement | null>(null);
@@ -365,7 +361,7 @@
   let modelControl = $state<ReturnType<typeof RuntimeModelControl>>();
   let plus = $state<ReturnType<typeof RuntimeComposerPlus>>();
   let workspacePicker = $state<ReturnType<typeof RuntimeContextChips>>();
-  function submit(chosen?: PromptDelivery): void {
+  function submit(chosen?: PromptDelivery, asTyped = false): void {
     let t = draft.text.trim();
     const extCtx = typeof hasExternalContext !== 'undefined' && Boolean(hasExternalContext);
     if ((!t && !draft.images.length && !draft.context.length && !extCtx) || draft.pendingAttachments || draft.restoringTurn || draft.reopening || draft.sending || draft.recovered === false) return;
@@ -387,6 +383,7 @@
       draft.text = '';
       return;
     }
+    if (!asTyped && !intent && typeof flows !== 'undefined' && flows.opens(t)) return void flows.take(t, true, () => submit(chosen, true));
     if (blocked) return;
     if (!t && extCtx) t = 'Inspect the attached context and propose improvements.';
     if (typeof failedSend !== 'undefined') failedSend = null;
@@ -405,7 +402,6 @@
     const fresh = submitted.fresh_context || !!sw.provider || sw.account_id !== undefined;
     const delivery: PromptDelivery | undefined = !fresh ? (chosen ?? 'queue') : undefined;
     acknowledgeComposer(draft, submitted);
-    if (typeof isFlowRoot !== 'undefined' && isFlowRoot && flowRun) flowRunState.show(flowRun.runId, 'chat');
     if (typeof composerEl !== 'undefined' && composerEl) composerEl.style.height = '';
     if (!running && !fresh && typeof buildOptimisticUserMessage === 'function') {
       const lastOrd = typeof p !== 'undefined' && p && p.items.length > 0 ? p.items[p.items.length - 1].ordinal : 0;
@@ -434,7 +430,9 @@
   const canSendOrQueue = $derived(hasDraftText || draft.images.length > 0 || draft.context.length > 0 || hasExternalContext);
   const composerStateArg = $derived({ key: `rt:${runtimeDrafts.epoch}:${readingScope}:${ownerId}`, hasText: draft.text.length > 0 });
   // Otto's view commands, then the agent's own (`commands.updated`, hostCommands.ts).
-  const suggestions = $derived(cmdDismissed ? [] : slashSuggestions(draft.text, SLASH, switchArmed ? NO_COMMANDS : p?.commands ?? NO_COMMANDS, agentName, hostCommands));
+  const agentCommands = $derived(switchArmed ? NO_COMMANDS : p?.commands ?? NO_COMMANDS);
+  const flows = threadFlows({ id: () => sessionId, draft, host: () => hostCommands, agent: () => agentCommands });
+  const suggestions = $derived(cmdDismissed ? [] : withFlows(draft.text, slashSuggestions(draft.text, SLASH, agentCommands, agentName, hostCommands), flows.rows));
   $effect(() => {
     void suggestions.length;
     if (untrack(() => cmdIdx) !== 0) cmdIdx = 0;
@@ -445,6 +443,7 @@
   });
 
   function acceptCmd(c: ComposerSlashCommand): void {
+    if (c.source === 'flow' && !draft.pendingAttachments) return void flows.take(`/${c.name}`, false);
     if (c.source !== 'agent' && isImmediateSlashCommand(c.name)) {
       draft.text = `/${c.name}`;
       submit();
@@ -562,16 +561,15 @@
   <div class="rt-viewport">
   <div class="rt-scroll" class:isolated={!ui.overlayOpen} bind:this={scroller}>
     <div class="rt-stream" bind:this={streamEl} data-runtime-stream data-select-scope>
-      <div class="rt-col" style:max-inline-size={showInlineFlow ? '1140px' : undefined}>
+      <div class="rt-col">
         <LoadState what="conversation" loading={!p && !loadError} error={p ? staleError : loadError} empty={!p} onretry={() => runtimeViews.retry(sessionId)}>
-          {#if isFlowRoot}<LazyMount lazy={FlowStoryView} what="the flow’s story" variant="panel" props={{ sessionId, workspaceId: session?.workspace_id ?? null }} />{/if}
           {#if rows.length === 0}
-            {#if !isFlowRoot}<EmptyState
+            <EmptyState
               icon="threads"
-              title="Start the conversation"
-              body="Replies, tool calls and approvals stream here as the agent works."
-            />{/if}
-          {:else if p && (!showInlineFlow || !flowRun || approvals.size)}
+              title={isFlowRoot ? 'No messages in this thread' : 'Start the conversation'}
+              body={isFlowRoot ? 'The agents of this Factory run each work in a thread of their own. Follow the run in Factory, or write here to talk to its lead agent.' : 'Replies, tool calls and approvals stream here as the agent works.'}
+            />
+          {:else if p}
             <RuntimeHistoryBar
               {sessionId} hasOlder={p.hasOlder} olderTurns={p.olderTurns} {loadingOlder} totalRows={rows.length}
               windowStart={reading.start} mountedRows={visibleRows.length} {scroller} {streamEl}
@@ -598,7 +596,7 @@
           {/if}
           <RuntimeTurnStatus
             projection={p} {workingFor} {ownTurn}
-            background={closed ? [] : flowRunState.footerTasks(background, showInlineFlow ? flowRun : null, runtimeThreads)}
+            background={closed ? [] : background}
             {sessionId}
             {outcome}
             {failure}
@@ -612,9 +610,9 @@
       </div>
     </div>
   </div>
-  <RuntimeFollow bind:this={followRef} {sessionId} readingScope={positionScope} onlatest={reading.returnToLiveTail} hasNewer={reading.newer > 0} scroller={showInlineFlow ? null : scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom={reading.holdFrom} />
+  <RuntimeFollow bind:this={followRef} {sessionId} readingScope={positionScope} onlatest={reading.returnToLiveTail} hasNewer={reading.newer > 0} {scroller} seq={Math.max(p?.lastSequence ?? 0, liveSeq)} {messageIds} needs={attentionPillText(attention)} firstRow={visibleRows[0] ? timelineRowKey(visibleRows[0]) : null} bind:holdFrom={reading.holdFrom} />
   </div>
-  {#if !showInlineFlow && MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
+  {#if MinimapView.component}<MinimapView.component {sessionId} {focused} items={p?.items ?? []} turns={p?.turns ?? []} {messageIds} {scroller} {paneEl} onexpand={expandForMinimap} />{/if}
   <RuntimeStreamTools root={streamEl} {rows} rowCap={visibleRows.length} reveal={reading.revealSearchHit} bind:text={draft.text} composer={composerEl} />
 
   <RuntimeRecovery bind:this={recovery} {sessionId} {draft} projection={p} agent={agentName} {ready}
@@ -710,7 +708,7 @@
         autocapitalize="off"
         autocomplete="off"
         disabled={draft.reopening}
-        placeholder={showInlineFlow && !closed && !approvals.size && !running ? 'Message the root thread' : composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && canSteer)}
+        placeholder={composerPlaceholderText(closed, approvals, running, agentChat, planOn, threadPrefs.midTurn === 'steer' && canSteer)}
         aria-label="Message"
         aria-autocomplete="list"
         aria-controls={mentionAria.listId ?? emojiAria.listId ?? (suggestions.length > 0 ? `${popId}-list` : undefined)}

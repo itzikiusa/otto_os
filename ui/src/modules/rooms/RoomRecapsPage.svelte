@@ -47,7 +47,7 @@
   <!-- The skeleton shows only before the first archives arrive: a Refresh keeps the panel mounted. -->
   <LoadState what="room recaps" variant="page" {loading} {error} empty={!archives.length} onretry={load}>
   {#snippet emptyView()}<EmptyState variant="page" icon="people" title="No room recaps yet" body="Prepare a recap from a room, ask everyone for consent, then start capture. Archives remain here after a room ends." />{/snippet}
-  <label>Archive <select bind:value={selected}>{#each archives as archive}<option value={archive.id}>{archive.session_title} · {formatDateTime(archive.created_at)}</option>{/each}</select></label>{#key selected}<RecapPanel recapId={selected} />{/key}
+  <label>Archive <select class="input" bind:value={selected}>{#each archives as archive}<option value={archive.id}>{archive.session_title} · {formatDateTime(archive.created_at)}</option>{/each}</select></label>{#key selected}<RecapPanel recapId={selected} />{/key}
   </LoadState>
 </PageBody></div>
 {#if settings}<RecapSettingsModal onclose={() => settings = false} />{/if}

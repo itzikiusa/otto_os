@@ -30,7 +30,7 @@
   import SelfImprovementBulk from './SelfImprovementBulk.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { improvementBus } from '../../lib/events.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
@@ -161,7 +161,7 @@
   function adopt(id: string, fresh: SelfImprovementConfig): void {
     cfg = fresh;
     cfgWs = id;
-    allowlistText = fresh.skill_allowlist.join(', ');
+    allowlistText = fresh.skill_allowlist.join('\n');
     savedKey = formKey(fresh, allowlistText);
     savedEnabled = fresh.enabled;
   }
@@ -228,7 +228,7 @@
         cadence_minutes: cfg.cadence_minutes,
         lookback_hours: cfg.lookback_hours,
         skill_allowlist: allowlistText
-          .split(',')
+          .split(/[\n,]/)
           .map((s) => s.trim())
           .filter(Boolean),
         autonomy: cfg.autonomy as Autonomy,
@@ -427,7 +427,7 @@
   <WorkspaceScope />
   <SectionIntro>Otto reviews recent sessions to improve this workspace’s memory and skills.</SectionIntro>
 
-  <div role="status">
+  <div class="si-status" role="status">
     {#if wsId}
       Scheduled improvements · {loadError ? 'Unknown' : !cfg ? 'Checking…' : savedEnabled ? 'Enabled' : 'Disabled'}
     {/if}
@@ -543,6 +543,7 @@
             disabled={!cfg.enabled}
             title={cfg.enabled ? undefined : 'Turn on the schedule to change how often it runs'}
           />
+          <span class="hint">{!cfg.enabled ? 'Turn on the schedule to change this.' : cfg.cadence_minutes >= 120 ? `About every ${Math.round(cfg.cadence_minutes / 60)} hours.` : '1 or more; 1440 is once a day.'}</span>
         </div>
         <div class="field">
           <label for="si-lookback">Look back (hours)</label>
@@ -563,16 +564,17 @@
       </div>
       <div class="field">
         <label for="si-allow">Skill allow-list</label>
-        <input dir="auto"
+        <textarea dir="ltr"
           id="si-allow"
-          class="input"
+          class="grow input mono"
+          style:--min-rows={4}
           bind:value={allowlistText}
           spellcheck="false"
           autocomplete="off"
-          placeholder="support-triage-router, code-review"
-        />
+          placeholder={'support-triage-router\ncode-review'}
+        ></textarea>
         <span class="hint">
-          Comma-separated skill names. Only these skills may be auto-edited; skill edits outside the
+          Skill names, one per line. Only these skills may be auto-edited; skill edits outside the
           list always queue for approval. Memory edits follow the autonomy policy directly.
         </span>
       </div>
@@ -592,13 +594,13 @@
               title={on && cfg.providers.length === 1 ? 'At least one provider is required' : undefined}
               onclick={() => toggleProvider(p)}
             >
-              {#if on}<Icon name="check" size={12} />{/if}<span class="mono">{p}</span>
+              {#if on}<Icon name="check" size={12} />{/if}<span>{harnessLabel(p)}</span>
             </button>
           {/each}
         </div>
         <span class="hint">
           Choose at least one provider. Each reviews sessions separately with its default model.
-          Evolve now and Live evolve use the first one you selected ({cfg.providers[0] || 'claude'}).
+          Evolve now and Live evolve use the first one you selected ({harnessLabel(cfg.providers[0] || 'claude')}).
         </span>
       </div>
       <SettingToggle
@@ -641,6 +643,7 @@
 </div>
 
 <style>
+  .si-status:not(:empty) { margin-block-end: var(--sp-6); font-size: var(--fs-s); }
   .schedule-form { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
   .form-note {
     margin: 0 0 12px;

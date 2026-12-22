@@ -256,7 +256,7 @@
         </div>
         <div class="form-row col">
           <label class="field-label" for="eb-{l.id}">Body</label>
-          <textarea dir="auto" id="eb-{l.id}" class="field-textarea" bind:value={draft.editBody}></textarea>
+          <textarea style:--min-rows={4} dir="auto" id="eb-{l.id}" class="grow field-textarea" bind:value={draft.editBody}></textarea>
         </div>
         <div class="form-row col">
           <label class="field-label" for="etg-{l.id}">Tags</label>
@@ -387,7 +387,7 @@
       </div>
       <div class="form-row col">
         <label class="field-label" for="add-body">Body</label>
-        <textarea dir="auto" id="add-body" class="field-textarea" bind:value={draft.addBody} placeholder="Detailed description (markdown)"></textarea>
+        <textarea style:--min-rows={4} dir="auto" id="add-body" class="grow field-textarea" bind:value={draft.addBody} placeholder="Detailed description (markdown)"></textarea>
       </div>
       <div class="form-row col">
         <label class="field-label" for="add-tags">Tags <span class="hint">(comma-separated)</span></label>
@@ -542,7 +542,6 @@
   .field-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .field-textarea {
     width: 100%;
-    min-height: 70px;
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-s);

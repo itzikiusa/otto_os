@@ -598,6 +598,13 @@ shown when no other session is; it opens files in this window's editor only once
 drive it from here: select it, step or continue it, or change a breakpoint while it is
 shown. It then gets this window's breakpoints, and the ones it already had appear here.
 
+**Rust** builds that Debug starts ask cargo for full debug info
+(`CARGO_PROFILE_DEV_DEBUG=2`, `CARGO_PROFILE_TEST_DEBUG=2`), so local variables
+show even where a cargo config or manifest says `debug = "line-tables-only"`.
+Run and your own builds keep that setting; a value you set for either variable
+in the project's environment wins. The first Debug after changing it compiles
+the dependencies once more.
+
 **Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
 target, or ⌘K; offered to the root user on a local project only) debugs a
 program that is already running. Pick the debugger (Go, Python, Java/Kotlin over

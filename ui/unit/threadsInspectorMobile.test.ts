@@ -9,10 +9,21 @@ function store(chrome: { zoomedPaneId?: string | null } = {}) {
     '../../lib/plural': { plural: () => '' }, '../../lib/router.svelte': { router: {} },
     '../../lib/stores/openfile.svelte': { openFile: {} }, '../../lib/stores/workspace.svelte': { ws: { clearNeedsYou() {}, unread: {} } },
     '../../lib/toast.svelte': { toasts: {} }, '../../lib/toastError': { toastError: () => {} },
+    './projectFolder': { needsProject: (p?: string | null) => p === '/otto/tree', projectFolder: async () => '/code/api' },
     './threadsChrome.svelte': { threadsChrome: Object.assign(chrome, { addSurface: () => {} }) }, './threadUndo': { offerUndo: () => {} }, './threadMeta.svelte': { threadMeta: { markSeen: () => {} } },
     './worktreeProjects.svelte': { worktreeProjects: { root: (c: string | null | undefined) => (c ?? '').trim().replace(/\/+$/, ''), of: () => null } },
   }).threads;
 }
+
+test('a new thread from an Otto folder opens in its repository', async () => {
+  const threads = store();
+  threads.startNewThread({ workspaceId: 'w', cwd: '/otto/tree', draft: 'x' });
+  assert.equal(threads.newDraftMode, false);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual([threads.newDraftMode, threads.draftCwd, threads.draftWorkspaceId, threads.draftText], [true, '/code/api', 'w', 'x']);
+  threads.startNewThread({ cwd: '/code/web' });
+  assert.equal(threads.draftCwd, '/code/web');
+});
 
 test('compact inspector starts closed while preserving the desktop preference', () => {
   const threads = store();

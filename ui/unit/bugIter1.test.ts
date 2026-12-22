@@ -452,7 +452,7 @@ test('FlowFindingsView: switching run drops stale getSecurityRequest and dedupli
   const reqA = deferred<any>();
   let calls = 0;
   const c = componentFunctions(
-    new URL('../src/modules/threads/flows/FlowFindingsView.svelte', import.meta.url),
+    new URL('../src/modules/factory/flows/FlowFindingsView.svelte', import.meta.url),
     ['loadRequest'],
     {
       snap: { run: { id: 'run-a' } },

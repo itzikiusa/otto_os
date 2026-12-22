@@ -273,7 +273,7 @@
         </EmptyState>
       </SettingsGroup>
     {:else}
-      <SectionIntro>1. Connect the Mac and phone to the same Tailscale network. 2. Turn on Phone access. 3. Choose Pair phone and scan the QR code.</SectionIntro>
+      <SectionIntro>Use Otto from your phone over your own Tailscale network: turn on Phone access, then pair the phone with a QR code.</SectionIntro>
 
       <LoadState what="Tailscale and pairing status" variant="compact" {loading} error={loadError} empty={!status || !!loadError} onretry={() => void load(false)} rows={3}>
         {#if status && !status.installed}
@@ -292,7 +292,7 @@
           <SettingsGroup title="Tailscale">
             <div class="kv-row"><span class="k">Status</span><span class="v">
               {#if status.logged_in}<Badge tone="ok" label="Signed in" />{:else}<Badge tone="bad" label="Not signed in" />{/if}
-              {#if status.backend_state}<span class="dim"> · {status.backend_state}</span>{/if}
+              {#if status.backend_state}<span class="dim">{' · '}{status.backend_state}</span>{/if}
             </span></div>
             {#if status.tailnet}<div class="kv-row"><span class="k">Tailnet</span><span class="v">{status.tailnet}</span></div>{/if}
             {#if status.self_name}<div class="kv-row"><span class="k">This Mac</span><span class="v mono" dir="ltr">{status.self_name}</span></div>{/if}

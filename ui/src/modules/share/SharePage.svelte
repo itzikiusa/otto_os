@@ -623,7 +623,7 @@
     font-family: var(--font-mono);
     letter-spacing: 0.18em; /* ui-guards: allow — one-time-code digits spaced for reading back */
     padding: 10px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
     background: var(--surface-2);
     color: var(--text);

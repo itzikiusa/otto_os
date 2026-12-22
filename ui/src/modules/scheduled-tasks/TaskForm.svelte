@@ -4,6 +4,7 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import PathField from '../../lib/components/PathField.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import SearchSelect from '../../lib/pick/SearchSelect.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import BackgroundJobs from './BackgroundJobs.svelte';
   import Switch from '../../lib/components/Switch.svelte';
@@ -19,6 +20,7 @@
   import { announce, announceShown } from '../../lib/announce.svelte';
   import type { EmailSenderResp, Integration, ScheduledTask, Workflow } from '../../lib/api/types';
   import { allProviders, defaultAgentProvider } from '../../lib/providers';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { harnessLabel } from '../../lib/providerRegistry';
@@ -128,25 +130,28 @@
   /** Standard 5-field cron (minute hour day-of-month month day-of-week). */
   const cronFieldCount = $derived(fCronExpr.trim() ? fCronExpr.trim().split(/\s+/).length : 0);
 
+  const isPageActive = usePageActive();
   // Live registry (built-ins + custom); shell is valid for scheduled tasks.
   const PROVIDERS = $derived(allProviders());
 
-  // Reset the picker on workspace changes and consume any draft staged by Insights.
+  // Reset the picker on workspace changes.
   $effect(() => {
-    const id = ws.currentId;
+    void ws.currentId;
     wfSeq++;
     wfLoading = false;
     wfLoaded = false;
     wfOptions = [];
     wfError = '';
-    if (!id) return;
+  });
+
+  // Take a draft staged by Insights each time this kept-mounted page is shown.
+  $effect(() => {
+    if (!ws.currentId || !isPageActive()) return;
     untrack(() => {
       const draft = takeStagedTaskDraft();
-      if (draft) {
-        startCreate();
-        fName = draft.title;
-        fPrompt = draft.prompt;
-      }
+      if (!draft) return;
+      startCreate();
+      fName = draft.title; fPrompt = draft.prompt;
     });
   });
 
@@ -575,6 +580,8 @@
           {#each presets as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
         </select>
       </label>
+    {:else if !editId && scheduledTasks.presetsError}
+      <LoadState what="presets" variant="compact" error={scheduledTasks.presetsError} empty onretry={() => void scheduledTasks.loadPresets()} />
     {/if}
 
     <label class="field">
@@ -609,15 +616,10 @@
       {:else}
         <label class="field">
           <span>Workflow</span>
-          <select id="sched-workflow" class="input" bind:value={fWorkflowId} disabled={wfLoading}
-            aria-invalid={fieldError?.id === 'sched-workflow'}
-            aria-describedby={fieldError?.id === 'sched-workflow' ? 'sched-workflow-err' : undefined}>
-            <option value="">{wfLoading ? 'Loading workflows…' : wfOptions.length ? 'Choose a workflow…' : 'No workflows in this workspace'}</option>
-            {#each wfOptions as w (w.id)}<option value={w.id}>{w.name || 'Untitled workflow'}</option>{/each}
-            {#if fWorkflowId && !wfLoading && !wfOptions.some((w) => w.id === fWorkflowId)}
-              <option value={fWorkflowId}>Unknown workflow ({fWorkflowId.slice(0, 8)}…)</option>
-            {/if}
-          </select>
+          <SearchSelect id="sched-workflow" value={fWorkflowId} onchange={(id) => (fWorkflowId = id)} disabled={wfLoading} noun="workflows" missing={wfError ? 'couldn’t load workflows' : wfLoaded ? 'deleted or in another workspace' : 'loading workflows…'}
+            invalid={fieldError?.id === 'sched-workflow'} describedby={fieldError?.id === 'sched-workflow' ? 'sched-workflow-err' : undefined}
+            empty={wfError ? 'Couldn’t load workflows' : !wfLoaded ? 'Loading workflows…' : wfOptions.length ? 'Choose a workflow…' : 'No workflows in this workspace'}
+            options={wfOptions.map((w) => ({ value: w.id, label: w.name || 'Untitled workflow' }))} />
           {#if fieldError?.id === 'sched-workflow'}<small id="sched-workflow-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
           {#if wfError}<LoadState what="workflows" variant="compact" error={wfError} empty onretry={() => void loadWorkflowOptions()} />{/if}
         </label>
@@ -648,7 +650,7 @@
     {:else}
       <label class="field">
         <span>{fProvider === 'shell' ? 'Shell command' : 'Prompt (the agent’s instructions)'}</span>
-        <textarea id="sched-prompt" dir={fProvider === 'shell' ? 'ltr' : 'auto'} class={fProvider === 'shell' ? 'input mono' : 'input'} bind:value={fPrompt} rows={fProvider === 'shell' ? 4 : 6} placeholder={fProvider === 'shell' ? 'e.g. df -h && uptime' : 'Go over every ticket updated in the last 24h…'} oninput={() => { if (fieldError?.id === 'sched-prompt' && fPrompt.trim()) fieldError = null; }} aria-invalid={fieldError?.id === 'sched-prompt'} aria-describedby={fieldError?.id === 'sched-prompt' ? 'sched-prompt-err' : undefined}></textarea>
+        <textarea id="sched-prompt" dir={fProvider === 'shell' ? 'ltr' : 'auto'} class={fProvider === 'shell' ? 'grow input mono' : 'grow input'} bind:value={fPrompt} style:--min-rows={fProvider === 'shell' ? 4 : 6} placeholder={fProvider === 'shell' ? 'e.g. df -h && uptime' : 'Go over every ticket updated in the last 24h…'} oninput={() => { if (fieldError?.id === 'sched-prompt' && fPrompt.trim()) fieldError = null; }} aria-invalid={fieldError?.id === 'sched-prompt'} aria-describedby={fieldError?.id === 'sched-prompt' ? 'sched-prompt-err' : undefined}></textarea>
         {#if fieldError?.id === 'sched-prompt'}<small id="sched-prompt-err" class="field-hint bad" use:announceShown={{ text: fieldError.message, assertive: true }}>{fieldError.message}</small>{/if}
       </label>
     {/if}

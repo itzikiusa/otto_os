@@ -4,6 +4,7 @@
   // isn't in the list — another workspace's repo, or a stale id — stays
   // selectable so opening the node never silently rewrites it.
   import { untrack } from 'svelte';
+  import SearchSelect from '../../../lib/pick/SearchSelect.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import type { WorkflowNode } from '../../../lib/api/types';
   import type { InspectorOptions } from './options.svelte';
@@ -23,15 +24,9 @@
   const error = $derived(pickers.repos.error(wsId));
 </script>
 
-<select {id} {value} disabled={loading && repos.length === 0} onchange={(e) => set('repo_id', e.currentTarget.value)}>
-  <option value="">{loading && repos.length === 0 ? 'Loading repositories…' : emptyLabel}</option>
-  {#each repos as r (r.id)}
-    <option value={r.id} title={r.path}>{r.name}</option>
-  {/each}
-  {#if value && !repos.some((r) => r.id === value)}
-    <option {value}>{value} (not in this workspace)</option>
-  {/if}
-</select>
+<SearchSelect {id} {value} disabled={loading && repos.length === 0} noun="repositories" missing={error ? 'couldn’t load repositories' : pickers.repos.rows(wsId) ? 'not in this workspace' : 'loading repositories…'}
+  empty={loading && repos.length === 0 ? 'Loading repositories…' : emptyLabel}
+  options={repos.map((r) => ({ value: r.id, label: r.name, title: r.path }))} onchange={(v) => set('repo_id', v)} />
 {#if error}
   <LoadState what="repositories" variant="compact" {error} empty onretry={() => pickers.repos.retry(wsId)} />
 {/if}

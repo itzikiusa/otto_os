@@ -7,8 +7,8 @@ import { loadSource } from './sourceHarness.ts';
 // derived from the snapshot, and kept live by thread_flow_updated events.
 
 const plural = loadSource(new URL('../src/lib/plural.ts', import.meta.url), {});
-const model = loadSource(new URL('../src/modules/threads/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
-const lc = loadSource(new URL('../src/modules/threads/flows/checkLifecycle.ts', import.meta.url), {});
+const model = loadSource(new URL('../src/modules/factory/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
+const lc = loadSource(new URL('../src/modules/factory/flows/checkLifecycle.ts', import.meta.url), {});
 
 const T = '2026-12-09T00:00:00Z';
 function check(id: string, extra: Record<string, unknown> = {}) {

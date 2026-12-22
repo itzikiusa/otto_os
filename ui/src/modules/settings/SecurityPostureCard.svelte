@@ -308,15 +308,6 @@
     border-radius: var(--radius-s);
     background: var(--surface-2);
   }
-  .sp-status-fail {
-    border-inline-start: 2px solid var(--danger);
-  }
-  .sp-status-warn {
-    border-inline-start: 2px solid var(--warning);
-  }
-  .sp-status-pass {
-    border-inline-start: 2px solid var(--success);
-  }
   .sp-item-main {
     display: flex;
     flex-direction: column;

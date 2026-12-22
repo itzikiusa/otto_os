@@ -3,7 +3,10 @@
 
 use chrono::{DateTime, Utc};
 use otto_core::Id;
-use serde::{Deserialize, Serialize};
+use otto_core::agent_runtime::PromptImage;
+use otto_flows::types::{FlowPresetConfig, FlowRoleAssignment};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 macro_rules! words {
     ($name:ident { $($variant:ident = $wire:literal),+ $(,)? }) => {
@@ -82,6 +85,22 @@ words!(GateStatus {
     Expired = "expired",
 });
 
+// `restart`: Otto restarted and could not carry it on by itself. `limit`: a
+// provider limit or a budget. `problem`: the run parked itself.
+words!(PausedBy {
+    Restart = "restart",
+    Limit = "limit",
+    Person = "person",
+    Problem = "problem",
+});
+
+impl PausedBy {
+    /// It waits for its person like an item that needs them.
+    pub fn asks(self) -> bool {
+        matches!(self, Self::Restart | Self::Limit)
+    }
+}
+
 impl FactoryStage {
     /// The track every item shows in slice 1 (no `deploy`).
     pub const TRACK: [Self; 6] = [
@@ -98,6 +117,12 @@ impl FactoryState {
     /// Finished: the item takes no more work and may be archived.
     pub fn finished(self) -> bool {
         matches!(self, Self::Done | Self::Stopped | Self::Failed)
+    }
+
+    /// An item with a run in this state takes one of the workspace's slots
+    /// (the store's `HOLDS_SLOT` counts the same ones).
+    pub fn holds_slot(self) -> bool {
+        !self.finished() && self != Self::Paused
     }
 }
 
@@ -168,14 +193,60 @@ pub struct FactoryItemSummary {
     pub cost: FactoryCost,
     pub pr: Option<FactoryPrRef>,
     pub rev: u64,
+    /// The flow it runs, or would run now.
+    pub flow_name: Option<String>,
+    /// Its place in the start queue (from 1); null when it does not wait to
+    /// start by itself.
+    pub position: Option<u32>,
+    pub queue_reason: Option<String>,
+    /// Queued but not in the start queue: a person starts or queues it.
+    pub held: bool,
+    /// Why it is paused; null when it is not.
+    pub paused_by: Option<PausedBy>,
+    /// `resume` or `retry` goes on where it stopped.
+    pub can_continue: bool,
+    /// `start_over` starts it again from its request.
+    pub can_start_over: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// `Some(None)` for an explicit `null`, `None` for a missing field.
+fn given<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// What an item sets over its flow. A create ignores `null`; in a patch it
+/// clears the field.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SetupReq {
+    #[serde(deserialize_with = "given")]
+    pub flow_id: Option<Option<Id>>,
+    /// A partial flow configuration, merged last.
+    #[serde(deserialize_with = "given")]
+    pub config: Option<Option<Value>>,
+    #[serde(deserialize_with = "given")]
+    pub skills: Option<Option<Vec<String>>>,
+    #[serde(deserialize_with = "given")]
+    pub links: Option<Option<Vec<String>>>,
+    #[serde(deserialize_with = "given")]
+    pub instructions: Option<Option<String>>,
+    #[serde(deserialize_with = "given")]
+    pub attachments: Option<Option<Vec<PromptImage>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateFactoryItemReq {
+    /// May be empty in a preview.
+    #[serde(default)]
     pub request: String,
     pub title: Option<String>,
     pub kind: Option<FactoryKind>,
-    pub repo_id: Id,
+    /// This or `path`.
+    pub repo_id: Option<Id>,
+    /// A folder on this Mac (absolute or `~`): a person's pick only.
+    pub path: Option<String>,
+    #[serde(flatten)]
+    pub setup: SetupReq,
     pub base_branch: Option<String>,
     pub depth: Option<FactoryDepth>,
     pub autonomy: Option<FactoryAutonomy>,
@@ -190,15 +261,27 @@ pub struct PatchFactoryItemReq {
     pub title: Option<String>,
     pub kind: Option<FactoryKind>,
     pub autonomy: Option<FactoryAutonomy>,
+    /// This and the set-up: only while the item is queued.
+    pub depth: Option<FactoryDepth>,
+    #[serde(flatten)]
+    pub setup: SetupReq,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlVerb {
+    /// Put a held item at the end of the start queue.
+    Queue,
+    /// Put it at the front, held or not.
+    RunNext,
+    /// Take it out of the start queue.
+    Hold,
     Pause,
     Resume,
     Stop,
     Retry,
+    /// Run a stopped or failed item again from its request.
+    StartOver,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -246,6 +329,9 @@ pub struct FactoryStageInfo {
     pub finished_at: Option<DateTime<Utc>>,
     pub active_secs: u64,
     pub summary: Option<String>,
+    /// 1 = the first try, 0 = not started.
+    pub attempt: u32,
+    pub retry_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +398,12 @@ pub struct FactoryTask {
     pub owner: String,
     pub provider: Option<String>,
     pub status: String,
+    /// Times an agent built it (1 = the first try, 0 = not started).
+    pub attempt: u32,
+    /// The most `attempt` can reach; null once the task is over.
+    pub max_attempts: Option<u32>,
+    /// Why it was built again the last time.
+    pub retry_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -336,6 +428,9 @@ pub struct FactoryChanges {
     pub files: Vec<FactoryFileChange>,
     pub additions: u64,
     pub deletions: u64,
+    /// Why `files` is empty although the run may have changed some.
+    #[serde(default)]
+    pub missing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -348,6 +443,8 @@ pub struct FactoryCheck {
     pub command: Option<String>,
     pub status: String,
     pub run_by: Option<String>,
+    /// An agent judged it by reading: no command ran.
+    pub judged: bool,
     pub exit_code: Option<i32>,
     pub duration_secs: Option<u64>,
     pub output_tail: Option<String>,
@@ -441,6 +538,7 @@ pub struct FactoryItemDetail {
     pub flow_run_id: Option<Id>,
     pub thread_session_id: Option<Id>,
     pub error: Option<String>,
+    pub pull_request: PullRequestReady,
     pub estimate: Option<Estimate>,
     pub stage_info: Vec<FactoryStageInfo>,
     pub gates: Vec<FactoryGate>,
@@ -454,6 +552,242 @@ pub struct FactoryItemDetail {
     pub agents: Vec<FactoryAgent>,
     pub log: Vec<FactoryLogEntry>,
     pub result: Option<FactoryResult>,
+    pub flow: Option<FlowRef>,
+    /// The settings in effect: the run's once started, else what would run
+    /// now; null when they do not resolve (its flow was deleted, …).
+    pub config: Option<FlowPresetConfig>,
+    /// The settings this item set itself.
+    pub config_changes: Vec<String>,
+    pub skills: Vec<String>,
+    pub links: Vec<String>,
+    pub instructions: String,
+    /// The folder of an item that works outside Git.
+    pub folder: Option<String>,
+    pub attachments: Vec<AttachmentInfo>,
+    /// Who named `base_branch`; null = it is what was checked out.
+    pub base_from: Option<crate::store::BaseFrom>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowRef {
+    pub id: Id,
+    pub name: String,
+    pub icon: String,
+    pub builtin: bool,
+    /// Deleted since.
+    #[serde(default)]
+    pub missing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    pub name: Option<String>,
+    pub mime: String,
+    pub bytes: u64,
+}
+
+words!(RepoSource {
+    Workspace = "workspace",
+    OtherWorkspace = "other_workspace",
+    Disk = "disk",
+});
+
+/// A repository the picker offers. `id` only when it is registered in this
+/// workspace: any other is picked by its `path`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FactoryRepo {
+    pub id: Option<Id>,
+    pub name: String,
+    pub path: String,
+    pub source: RepoSource,
+    pub workspace_name: Option<String>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FactoryRepos {
+    pub repos: Vec<FactoryRepo>,
+    /// A search of the disk still runs: ask again for the rest.
+    pub scanning: bool,
+    /// Not everything: more match than `limit`, or the search was cut short.
+    pub truncated: bool,
+    /// The folders searched.
+    pub roots: Vec<String>,
+    /// Folders macOS guards, searched only when the settings name them.
+    pub not_searched: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewStep {
+    pub key: String,
+    pub title: String,
+    pub kind: otto_flows::types::StepKind,
+    pub roles: Vec<String>,
+}
+
+words!(ValueSource {
+    Item = "item",
+    Flow = "flow",
+    Workspace = "workspace",
+    Default = "default",
+});
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TeamRow {
+    pub role: String,
+    pub label: String,
+    pub provider: String,
+    pub provider_name: String,
+    pub model: Option<String>,
+    pub model_label: Option<String>,
+    pub effort: Option<String>,
+    pub source: ValueSource,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PreviewLimits {
+    pub parallel_agents: usize,
+    pub effective_parallel_agents: usize,
+    pub worktrees: usize,
+    pub review_fix_iterations: u32,
+    pub verify_fix_rounds: u32,
+    pub run_budget_secs: Option<u64>,
+    pub run_budget_tokens: Option<u64>,
+    pub max_total_tokens: Option<u64>,
+    /// Why fewer agents work at once than the settings ask for.
+    pub reasons: Vec<String>,
+}
+
+words!(Starts {
+    Now = "now",
+    Queued = "queued",
+});
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FactoryPreview {
+    pub flow: FlowRef,
+    pub config: FlowPresetConfig,
+    pub steps: Vec<PreviewStep>,
+    pub team: Vec<TeamRow>,
+    pub limits: PreviewLimits,
+    pub starts: Starts,
+    pub queue_reason: Option<String>,
+    /// Items that hold a slot now, and the slots there are.
+    pub running: u32,
+    pub max_running: u32,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowByKind {
+    pub feature: Option<Id>,
+    pub bug: Option<Id>,
+    pub performance: Option<Id>,
+    pub chore: Option<Id>,
+}
+
+/// A workspace's Factory settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FactorySettings {
+    /// null = Otto's flow for the kind.
+    pub flow_by_kind: FlowByKind,
+    pub depth: FactoryDepth,
+    pub autonomy: FactoryAutonomy,
+    /// null = the repository's current branch.
+    pub base_branch: Option<String>,
+    /// Default models per role; null = the flow's own.
+    pub roles: std::collections::BTreeMap<String, Option<FlowRoleAssignment>>,
+    pub max_running_items: u32,
+    pub max_parallel_agents: Option<usize>,
+    pub run_budget_secs: Option<u64>,
+    pub run_budget_tokens: Option<u64>,
+    /// Items in the start queue start as soon as a slot is free.
+    pub auto_start: bool,
+    /// Extra folders the repository picker searches.
+    pub scan_roots: Vec<String>,
+}
+
+impl Default for FactorySettings {
+    fn default() -> Self {
+        Self {
+            flow_by_kind: FlowByKind::default(),
+            depth: FactoryDepth::Standard,
+            autonomy: FactoryAutonomy::AskBeforeShip,
+            base_branch: None,
+            roles: std::collections::BTreeMap::new(),
+            max_running_items: 3,
+            max_parallel_agents: None,
+            run_budget_secs: None,
+            run_budget_tokens: None,
+            auto_start: true,
+            scan_roots: Vec::new(),
+        }
+    }
+}
+
+/// What is in force right now; null when it is not known.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FactoryLimits {
+    pub running_items: Option<u64>,
+    pub max_running_items: Option<u64>,
+    pub queued_items: Option<u64>,
+    pub open_agents: Option<u64>,
+    pub max_linked_open: Option<u64>,
+    pub heavy_slots: Option<u64>,
+    pub free_disk_gb: Option<f64>,
+    pub min_free_disk_gb: Option<f64>,
+    pub ram_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FactorySettingsView {
+    pub settings: FactorySettings,
+    pub defaults: FactorySettings,
+    pub limits: FactoryLimits,
+    pub flow_roles: Vec<FlowRoleView>,
+}
+
+/// What a role runs with when the workspace names nothing for it.
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowRoleView {
+    pub role: String,
+    pub label: String,
+    /// The flows of the four kinds do not agree.
+    pub varies: bool,
+    pub flows: Vec<RoleInFlow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleInFlow {
+    pub flow_id: Id,
+    pub flow_name: String,
+    pub kinds: Vec<FactoryKind>,
+    pub provider: String,
+    pub provider_name: String,
+    pub model: Option<String>,
+    pub model_label: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Whether a pull request can be opened now and, when not, why.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PullRequestReady {
+    pub can_open: bool,
+    pub reason: Option<String>,
+}
+
+/// A flow run no Factory item stands for.
+#[derive(Debug, Clone, Serialize)]
+pub struct EarlierRun {
+    pub run_id: Id,
+    pub title: String,
+    pub flow_name: String,
+    pub status: otto_flows::types::RunStatus,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub root_session_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -99,3 +99,26 @@ test('events: an already-held rev is skipped, a newer one refetches, deleted dro
   assert.equal(f.items.length, 0);
   assert.equal(f.details.a, undefined);
 });
+
+test('an item a page shows is followed with no queue loaded, and in another workspace than the queue’s', async () => {
+  let rev = 1;
+  const live: { fn?: (ev: Record<string, unknown>) => void } = {};
+  const f = store({ listFactoryItems: async () => ({ items: [] }), getFactoryItem: async (id: string) => item(id, rev) }, live);
+  const changed = async (): Promise<void> => {
+    rev += 1;
+    live.fn!({ type: 'factory_item_updated', workspace_id: 'w', item_id: 'a', rev, deleted: false });
+    await flush();
+  };
+  const leave = f.watch('a');
+  await f.loadItem('a');
+  await changed();
+  assert.equal(f.details.a.rev, 2, 'no queue was ever loaded');
+  await f.loadList('elsewhere');
+  await changed();
+  assert.equal(f.details.a.rev, 3, 'the queue shows another workspace');
+  assert.deepEqual(f.items, [], 'its row does not enter that queue');
+  leave();
+  leave();
+  await changed();
+  assert.equal(f.details.a.rev, 3, 'nobody looks at it any more');
+});

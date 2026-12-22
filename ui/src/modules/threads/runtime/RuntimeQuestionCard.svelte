@@ -122,10 +122,10 @@
         {#if q.kind === 'text' || other.get(q.id)}
           <label class="question-text">Your answer
             {#if other.get(q.id)}
-              <textarea rows="2" dir="auto" use:focusOnMount value={answers.get(q.id)?.type === 'text' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'text' }>).text : ''}
+              <textarea class="grow" style:--min-rows={3} dir="auto" use:focusOnMount value={answers.get(q.id)?.type === 'text' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'text' }>).text : ''}
                 oninput={(e) => { answers.set(q.id, otherAnswer(q.id, e.currentTarget.value)); syncDraft(); }}></textarea>
             {:else}
-              <textarea rows="2" dir="auto" value={answers.get(q.id)?.type === 'text' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'text' }>).text : ''}
+              <textarea class="grow" style:--min-rows={3} dir="auto" value={answers.get(q.id)?.type === 'text' ? (answers.get(q.id) as Extract<QuestionAnswer, { type: 'text' }>).text : ''}
                 oninput={(e) => { answers.set(q.id, otherAnswer(q.id, e.currentTarget.value)); syncDraft(); }}></textarea>
             {/if}
           </label>

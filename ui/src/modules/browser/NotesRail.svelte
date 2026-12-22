@@ -142,12 +142,11 @@
             {/if}
             {#if editingId === a.id}
               <div class="edit">
-                <textarea dir="auto"
+                <textarea dir="auto" class="grow" style:--min-rows={3}
                   bind:this={editAreaEl}
                   bind:value={editText}
                   placeholder="Check this claim against the spec"
                   aria-label="Note for this mark"
-                  rows="2"
                   onkeydown={(e) => {
                     if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
                     else if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveEdit(a.id); }
@@ -265,7 +264,7 @@
     box-sizing: border-box;
     background: var(--bg);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     padding: 6px 8px;
     font: inherit;

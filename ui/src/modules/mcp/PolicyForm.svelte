@@ -147,7 +147,7 @@
         </select>
       </label>
       <label class="field">
-        <span>Priority</span>
+        <span title="Lower numbers are listed first. The strictest matching rule always decides.">Priority <em>(list order only)</em></span>
         <input type="number" bind:value={priority} />
       </label>
       <label class="check tall">
@@ -155,6 +155,8 @@
         <span>Enabled</span>
       </label>
     </div>
+
+    <p class="hint">When several rules match a call, the strictest wins: deny, then approval, then dry run, then allow.</p>
 
     {#if !policy}
       <label class="check">
@@ -167,8 +169,8 @@
       <span>Match (JSON)</span>
       <textarea dir="ltr"
         bind:value={matchText}
-        rows="7"
-        class="mono"
+        style:--min-rows={10} style:--max-rows={20}
+        class="mono grow"
         spellcheck="false"
         aria-invalid={matchError != null}
         aria-describedby={matchError ? 'mcp-policy-match-err' : undefined}
@@ -201,6 +203,7 @@
     gap: 12px;
   }
   .field {
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -220,14 +223,15 @@
   textarea {
     width: 100%;
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 6px 8px;
     font-size: var(--fs-m);
   }
-  textarea {
-    resize: vertical;
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  select {
+    height: 32px;
   }
   .mono {
     font-family: var(--font-mono);

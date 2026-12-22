@@ -77,8 +77,8 @@ export async function fetchTimelineData(
 
   const rScope = receiptScope();
   const receiptsTask = rScope
-    ? loadReceipts(rScope).then((r) => r.rows).catch(() => prev.receipts)
-    : Promise.resolve([] as Receipt[]);
+    ? loadReceipts(rScope).then((r) => ({ rows: r.rows, error: undefined }), (err: unknown) => ({ rows: prev.receipts, error: loadErrorText(err) }))
+    : Promise.resolve({ rows: [] as Receipt[], error: undefined });
 
   const workflowsTask = featureAllowed('workflows')
     ? api.bg.get<Workflow[]>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, signal).then(
@@ -158,7 +158,8 @@ export async function fetchTimelineData(
     : Promise.resolve({ status: 'disabled' as const });
 
   const [receipts, wfRes, gitRes] = await Promise.all([receiptsTask, workflowsTask, gitTask]);
-  out.receipts = receipts;
+  out.receipts = receipts.rows;
+  if (receipts.error) out.sources.push({ id: 'receipts', label: 'Action receipts', status: 'error', detail: receipts.error });
 
   out.sources.push({ id: 'sessions', label: 'Sessions & threads', status: featureAllowed('agents') ? 'ok' : 'disabled' });
   if (wfRes.status === 'ok') {

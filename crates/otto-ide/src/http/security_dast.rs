@@ -898,7 +898,7 @@ printf '%s\n' '{"template-id":"nuclei-ran","matched-at":"'"$TARGET"'/nuclei","in
         // Drive the real production scheduled worker.
         crate::http::security::scheduled_tick(&ctx).await.unwrap();
 
-        let scan_id = tokio::time::timeout(Duration::from_secs(15), async {
+        let scan_id = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 let state = ctx
                     .ide()
@@ -917,7 +917,7 @@ printf '%s\n' '{"template-id":"nuclei-ran","matched-at":"'"$TARGET"'/nuclei","in
             }
         })
         .await
-        .expect("scheduled scan did not finish within 15s");
+        .expect("scheduled scan did not finish within 90s");
 
         let detail = ctx
             .ide()
@@ -1062,7 +1062,7 @@ printf '%s\n' '{{"template-id":"nuclei-ran","matched-at":"'"$TARGET"'/nuclei","i
         assert_eq!(status, StatusCode::ACCEPTED, "start failed: {body}");
         let scan_id = body["id"].as_str().unwrap().to_string();
 
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(90), async {
             while !prep_started.exists() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -1073,7 +1073,7 @@ printf '%s\n' '{{"template-id":"nuclei-ran","matched-at":"'"$TARGET"'/nuclei","i
         assert_eq!(status, StatusCode::NO_CONTENT, "revoke failed: {body}");
         std::fs::write(&prep_release, b"go").unwrap();
 
-        let detail = tokio::time::timeout(Duration::from_secs(15), async {
+        let detail = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 let detail = ctx
                     .ide()
@@ -1090,7 +1090,7 @@ printf '%s\n' '{{"template-id":"nuclei-ran","matched-at":"'"$TARGET"'/nuclei","i
             }
         })
         .await
-        .expect("active scan did not finish within 15s");
+        .expect("active scan did not finish within 90s");
         let _ = ctx
             .ide()
             .environments

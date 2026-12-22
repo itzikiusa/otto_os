@@ -108,16 +108,22 @@
     });
   }
 
+  // The id alone, and nothing the two reads look at: a refreshed repo row or a
+  // moved ref (a background fetch) must not close an open resolver or drop the
+  // merge banner.
+  const repoId = $derived(repo.id);
   $effect(() => {
-    const id = repo.id;
-    resolving = false;
-    merging = false;
-    mergeOp = null;
-    mergeReq = null;
-    // Start status + first graph page in parallel immediately so slow optional
-    // overview sub-parts (worktrees/submodules/stashes) never gate first paint.
-    loadStatus(id);
-    if (untrack(() => effTab === 'graph')) prefetchFirstPage(id);
+    const id = repoId;
+    untrack(() => {
+      resolving = false;
+      merging = false;
+      mergeOp = null;
+      mergeReq = null;
+      // Start status + first graph page in parallel immediately so slow optional
+      // overview sub-parts (worktrees/submodules/stashes) never gate first paint.
+      loadStatus(id);
+      if (effTab === 'graph') prefetchFirstPage(id);
+    });
   });
 
   // Unmerged paths as the status reports them. A merge in progress ALWAYS shows
@@ -137,7 +143,7 @@
   const opKey = $derived(status?.op_in_progress ?? '');
   // G-070: a reply the daemon computed before the merge ended must not raise the banner again.
   const mergeGen = latestOnly();
-  $effect(() => readMergeState(repo.id, conflictKey));
+  $effect(() => readMergeState(repoId, conflictKey));
   function readMergeState(id: string, seen: string): void {
     const t = mergeGen.begin();
     // Nothing conflicted and no operation in progress: nothing to ask the daemon.

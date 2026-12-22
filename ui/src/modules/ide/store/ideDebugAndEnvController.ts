@@ -643,7 +643,8 @@ export async function launchDebugSession(
   // A configuration's target is relative to its own folder (`./cmd/orders` in an added
   // project folder), the way its Run resolves it; the daemon reads relative to the root.
   const rel = cfg?.target_path;
-  const cfgProgram = rel && cfg?.cwd && !/^[/~]/.test(rel) ? `${cfg.cwd.replace(/\/+$/, '')}/${rel.replace(/^\.(?:\/|$)/, '')}`.replace(/\/+$/, '') : rel;
+  // (`unity://editor` is an address, not a path.)
+  const cfgProgram = rel && cfg?.cwd && !/^(?:[/~]|[a-z]+:\/\/)/i.test(rel) ? `${cfg.cwd.replace(/\/+$/, '')}/${rel.replace(/^\.(?:\/|$)/, '')}`.replace(/\/+$/, '') : rel;
   const program = opts.launch?.program || cfgProgram || host.activePath || host.target.root;
   const persistedConfigId = cfg && !cfg.auto_detected && !cfg.id.startsWith('auto:') ? cfg.id : undefined;
   host.debugLoading = true;

@@ -9,7 +9,6 @@ import { mapLimit } from '../../lib/poll';
 import { router } from '../../lib/router.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { bulkFailureText, ws } from '../../lib/stores/workspace.svelte';
-import { flowRunState } from './flows/flowRunState.svelte';
 import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { reviveLegacyThread } from './threadMenu';
 import { isFlowRootSession, threadParentId } from './threadOrigins';
@@ -55,12 +54,13 @@ export async function bulkHistoryThreads(selected: readonly Session[]): Promise<
   return moved === live.length;
 }
 
+/** The agents of the runs whose lead threads are selected. */
 async function flowAgentsForDelete(selected: readonly Session[]): Promise<{ agents: Session[]; multipleRoots: boolean; incomplete: boolean }> {
-  const roots = selected.filter((s) => isFlowRootSession(s) || flowRunState.forSession(s.id)?.rootSessionId === s.id);
+  const roots = selected.filter(isFlowRootSession);
   if (roots.length === 0) return { agents: [], multipleRoots: false, incomplete: false };
   const rootById = new Map(roots.map((s) => [s.id, s]));
   const runRoots = new Map(roots.flatMap((s) => {
-    const run = s.meta?.run_id ?? flowRunState.forSession(s.id)?.runId;
+    const run = s.meta?.run_id;
     return typeof run === 'string' ? [[run, s] as const] : [];
   }));
   const workspaces = [...new Set(roots.map((s) => s.workspace_id))];
@@ -122,12 +122,12 @@ export async function bulkDeleteThreads(selected: readonly Session[]): Promise<b
   const transcript = selected.length === 1 ? 'its transcript' : 'their transcripts';
   const message = `Delete ${count}${deleteDetails(selected)} and ${transcript}? This cannot be undone.` +
     (selected.some(isThreadWorking) || agents.some(isThreadWorking) ? ' Deleting a working thread stops its agent.' : '') +
-    (incomplete ? ' Some flow agents couldn’t be listed.' : '');
+    (incomplete ? ' Some of the run’s agents couldn’t be listed.' : '');
   if (agents.length > 0) {
     const { value, remember } = await confirmer.choose(message, {
       title,
       options: [{ label: 'Delete', value: 'delete', kind: 'danger' }],
-      checkboxLabel: `Also delete ${multipleRoots ? 'their' : 'its'} ${plural(agents.length, 'flow agent')}`,
+      checkboxLabel: `Also delete ${multipleRoots ? 'their' : 'its'} ${plural(agents.length, 'agent')}`,
     });
     if (value !== 'delete') return false;
     if (remember) selected = [...selected, ...agents];

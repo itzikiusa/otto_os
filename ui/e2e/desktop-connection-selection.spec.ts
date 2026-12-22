@@ -345,7 +345,7 @@ test('125 profiles, nested pins, 30 matches and twelve sessions with three draft
   expect(activity).toEqual([]);
   await row(0).locator('.tr-main').click();
   const editor = page.locator('.qe-edit .cm-content:visible');
-  const switcher = page.getByRole('button', { name: 'Search open sessions', exact: true });
+  const switcher = page.getByRole('button', { name: /^Open \d+, search open sessions$/ });
   for (const i of [0, 4, 8]) {
     if (i) await page.locator('.conn-tab-main').nth(i).click();
     await expect(page).toHaveURL(new RegExp(profiles[i].id));

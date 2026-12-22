@@ -109,11 +109,14 @@ const LABEL: Record<ChildTone, string> = {
 
 const state = (tone: ChildTone): ChildState => ({ tone, label: LABEL[tone] });
 
+const ENDED: Readonly<Record<string, ChildTone>> = { completed: 'done', failed: 'failed' };
+
 /** The child's state in one word: a waiting approval outranks work, work
  *  outranks how its last turn ended. */
 export function childState(s: RuntimeSession | null | undefined, p: RuntimeProjection | null | undefined): ChildState {
   if (!s) return state('starting');
-  if (s.status === 'closed') return state('stopped');
+  // A closed thread is not a stopped one: it says how its work ended.
+  if (s.status === 'closed') return state(ENDED[turnOutcome(s, p) ?? ''] ?? 'stopped');
   // The session list can get ahead of a previously open child's replay.
   // A cached running turn or resolved request must not override that row.
   if (p && p.lastSequence < s.last_sequence) p = null;
@@ -401,6 +404,8 @@ export interface SubagentThread {
   status: string;
   /** When its running turn started (the row's derived `meta.last_turn_started_at`). */
   startedAt?: string | null;
+  /** How its last turn ended, when known. */
+  outcome?: string | null;
 }
 
 const WORD: Record<AgentTaskStatus, SubagentWord> = {
@@ -413,7 +418,7 @@ const WORD: Record<AgentTaskStatus, SubagentWord> = {
 };
 
 /** A thread's raw status (runtime or terminal) in the subagent words. */
-export function subagentWord(status: string): SubagentWord {
+export function subagentWord(status: string, outcome?: string | null): SubagentWord {
   switch (status) {
     case 'working':
     case 'starting':
@@ -426,7 +431,7 @@ export function subagentWord(status: string): SubagentWord {
       return 'Failed';
     case 'closed':
     case 'exited':
-      return 'Stopped';
+      return outcome === 'completed' ? 'Done' : outcome === 'failed' ? 'Failed' : 'Stopped';
     default:
       return 'Done';
   }
@@ -462,7 +467,7 @@ export function subagentSection(
   for (const t of tasks.running) if (isSubagent(t)) add(row(t));
   for (const t of tasks.finished) if (isSubagent(t)) add(row(t));
   for (const d of more.delegated ?? []) {
-    add({ id: d.id, title: d.title, provider: d.provider, word: subagentWord(d.status), startedAt: d.startedAt ?? null, endedAt: null, threadId: d.id, task: null });
+    add({ id: d.id, title: d.title, provider: d.provider, word: subagentWord(d.status, d.outcome), startedAt: d.startedAt ?? null, endedAt: null, threadId: d.id, task: null });
   }
   return { parent: more.parent ?? null, running, previous };
 }

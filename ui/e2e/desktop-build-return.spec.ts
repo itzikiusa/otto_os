@@ -243,7 +243,8 @@ test('a Jira outage keeps the same task, branch, file and exact build usable thr
     } });
   });
   await page.route('**/issue/kitchen/FOOD-12/editmeta', route => { reads.meta++; return route.fulfill({ json: [] }); });
-  await page.route('**/issue/kitchen/FOOD-12/devstatus**', route => ++reads.dev === 1
+  let devOffline = true;
+  await page.route('**/issue/kitchen/FOOD-12/devstatus**', route => ++reads.dev && devOffline
     ? route.fulfill({ status: 503, json: { message: 'unrelated provider detail' } })
     : route.fulfill({ json: { branches: [], commits: [], pull_requests: [] } }));
 
@@ -275,6 +276,8 @@ test('a Jira outage keeps the same task, branch, file and exact build usable thr
   const failure = page.getByTestId('load-error').filter({ hasText: 'Jira details' });
   await expect(failure).toContainText('Jira is limiting requests', { timeout: 20_000 });
   await expect(page.getByTestId('jira-source')).toContainText('Saved story may be out of date');
+  // Right after boot one read may repeat a 5xx by itself; count from here.
+  const outage = reads.issue;
   await save(4);
   await failure.scrollIntoViewIfNeeded();
   await taskEvidence(page, 'jira-offline', true);
@@ -295,10 +298,11 @@ test('a Jira outage keeps the same task, branch, file and exact build usable thr
   await expect(editor).toContainText('Edition 5');
   await open(/^Build · Kitchen CI · Menu #4/);
   await expect(build).toHaveAttribute('data-number', '4');
-  expect(reads.issue).toBe(1);
+  expect(reads.issue).toBe(outage);
   await open(/^Story · FOOD-12/);
   await expect(failure).toContainText('Jira is limiting requests');
-  expect(reads.issue).toBe(2);
+  // The page was kept: coming back alone asks Jira nothing, only Retry does.
+  expect(reads.issue).toBe(outage);
   const partial = { ...reads };
   const fetches = blocked.length;
   offline = false;
@@ -306,7 +310,7 @@ test('a Jira outage keeps the same task, branch, file and exact build usable thr
   await expect(page.getByTestId('jira-source')).toContainText('Jira checked');
   await expect(page.getByText('In review', { exact: true })).toBeVisible();
   await expect.poll(() => reads.meta).toBe(1);
-  expect(reads).toEqual({ ...partial, issue: 3, meta: 1 });
+  expect(reads).toEqual({ ...partial, issue: partial.issue + 1, meta: 1 });
   const comment = page.getByRole('textbox', { name: 'Comment', exact: true });
   await comment.fill('Keep this draft local');
   await page.getByRole('button', { name: /^Development/ }).click();
@@ -315,11 +319,13 @@ test('a Jira outage keeps the same task, branch, file and exact build usable thr
   await expect(dev).not.toContainText('unrelated provider detail');
   await expect(page.getByText('In review', { exact: true })).toBeVisible();
   await taskEvidence(page, 'jira-partial');
+  const devReads = reads.dev;
+  devOffline = false;
   await dev.getByRole('button', { name: 'Retry' }).click();
   await expect(page.getByTestId('story-dev-open')).toBeVisible();
   await expect(comment).toHaveValue('Keep this draft local');
   await comment.clear();
-  expect(reads).toEqual({ ...partial, issue: 3, meta: 1, dev: 2 });
+  expect(reads).toEqual({ ...partial, issue: partial.issue + 1, meta: 1, dev: devReads + 1 });
   expect(blocked).toHaveLength(fetches);
   expect(await saved()).toEqual(before);
   await taskEvidence(page, 'jira-recovered');

@@ -155,7 +155,7 @@
 </script>
 
 <div class="ha-bar">
-  <select class="ha-conn" bind:value={connId} aria-label="Show history of" title="Show history of one connection or all">
+  <select class="input ha-conn" bind:value={connId} aria-label="Show history of" title="Show history of one connection or all">
     <option value="">All connections</option>
     {#each connList as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
   </select>

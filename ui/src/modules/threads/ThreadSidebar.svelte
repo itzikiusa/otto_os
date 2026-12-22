@@ -36,15 +36,14 @@
   import { threadRepos } from './threadRepos.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { openAdjacentThread, openNextNeedsYou, THREAD_KEYS, threadNav, threadNeedsYou } from './threadNav.svelte';
-  import { flowPresetName, isFlowRootSession, originGroups, threadAncestors, threadOrigin, threadParentId } from './threadOrigins';
+  import { flowPresetName, originGroups, threadAncestors, threadOrigin, threadParentId } from './threadOrigins';
   import { inboxOrder, type FamilyRow } from './threadFamilies';
   import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass } from './threadInbox';
-  import { flowRunState } from './flows/flowRunState.svelte';
   import { setContext, untrack } from 'svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
-  import { mapLimit } from '../../lib/poll';
   import { inboxLive } from './threadInbox.svelte';
+  import { threadRunStates } from './threadRunStates.svelte';
   import { labelProjectFolders } from '../../shell/remoteWorkspaceLabels';
   import { threadMeta } from './threadMeta.svelte';
   import { threadClass, threadRowState } from './threadNav.svelte';
@@ -62,7 +61,7 @@
   import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { threads } from './threadsStore.svelte';
   import { knownThread, threadSidebarFilters, THREAD_FOLDS, type ThreadFolds } from './threadReveal';
-  import { isThreadFamilyFolded, linkedArchivedFlowWorkers } from './threadFamilies';
+  import { isThreadFamilyFolded } from './threadFamilies';
   import { isThreadActionPinned } from './threadViewPreferences';
 
   interface Props {
@@ -76,6 +75,10 @@
   const searchRepo = $derived(indexRepoFolders(git.repos));
   const worktreeRepo = $derived(git.allRepos.length ? indexRepoFolders([...git.repos, ...git.allRepos]) : searchRepo);
   const onlyNeedsYou = $derived(threadsChrome.onlyNeedsYou);
+  $effect(() => {
+    const wid = ws.currentId;
+    return untrack(() => threadRunStates.watch(wid));
+  });
   const hasFilter = $derived(!!search.trim() || threads.projectFilters.length > 0 || onlyNeedsYou);
   const historyExpanded = $derived(threads.historyExpanded);
   const workingExpanded = $derived(threads.workingExpanded);
@@ -123,23 +126,8 @@
     ...[...ws.sessions, ...ws.otherWsSessions].filter((s) => !s.archived && (isThreadSession(s, allPool) || s.meta?.source === 'thread_flow')),
     ...runtimeThreads.rows(),
   ]);
-
-  $effect(() => {
-    const id = ws.currentId;
-    if (id) void import('./flows/threadFlowsStore.svelte').then(({ threadFlows }) => threadFlows.seedActiveRuns?.(id));
-  });
-
-  $effect(() => {
-    const roots = allLiveThreads.filter(isFlowRootSession);
-    if (roots.length === 0) return;
-    const controller = new AbortController();
-    untrack(() => void import('./flows/threadFlowsStore.svelte').then(({ threadFlows }) =>
-      mapLimit(roots, 3, async (s) => {
-        if (!controller.signal.aborted) await threadFlows.ensureForSession(s.workspace_id, s.id);
-      }),
-    ));
-    return () => controller.abort();
-  });
+  /** Without the threads of Factory runs: they have a group of their own. */
+  const ownThreads = $derived(allLiveThreads.filter((s) => threadOrigin(s) !== 'factory'));
 
   // A worktree thread files under its main checkout (worktreeProjects): learn
   // the worktrees of each repo a thread works in, once per repo and again when
@@ -150,7 +138,7 @@
     const unknown: string[] = [];
     // A busy project may have hundreds of
     // conversations in the same checkout.
-    const folders = new Set(allLiveThreads.map((s) => s.cwd));
+    const folders = new Set(ownThreads.map((s) => s.cwd));
     for (const cwd of folders) {
       const r = cwd ? worktreeRepo(cwd) : null;
       if (r) seen.set(r.id, r);
@@ -176,7 +164,7 @@
       const rp = r.path.replace(/\/+$/, '');
       if (!map.has(rp) && !worktreeProjects.of(rp)) map.set(rp, { key: rp, label: r.name || projectNameFromCwd(rp), cwd: rp });
     }
-    for (const s of allLiveThreads) {
+    for (const s of ownThreads) {
       const c = worktreeProjects.root(s.cwd);
       if (c && !map.has(c)) map.set(c, { key: c, label: folderLabel(c), cwd: c });
     }
@@ -202,12 +190,13 @@
     // Without a filter every row already matches. Reading revealedId here
     // would invalidate and re-sort the entire inbox on each focus change.
     if (!hasFilter) return true;
-    // Let a jump from the Monitor show its destination even through an active
+    // Let a jump from Factory show its destination even through an active
     // search. Editing the filters applies them normally again.
     if (revealedId && (revealedId === s.id || focusedParents.has(s.id))) return true;
-    const parentId = threadParentId(s);
-    const parent = parentId ? liveFlowRoots.get(parentId) : undefined;
-    if (!threads.inProjectFilter(s.cwd) && (!parent || !threads.inProjectFilter(parent.cwd))) return false;
+    // A run's agent works in a worktree of its own: it files with its lead.
+    const factory = threadOrigin(s) === 'factory';
+    const lead = factory ? knownThread(threadParentId(s) ?? '') : undefined;
+    if (!threads.inProjectFilter(s.cwd) && (!lead || !threads.inProjectFilter(lead.cwd))) return false;
     if (onlyNeedsYou && classOf(s) !== 'needs' && !threadNeedsYou(s.id)) return false;
     const q = searchQuery;
     if (!q) return true;
@@ -215,19 +204,12 @@
     const br = sessionBranch(s, searchRepo, git.statusById) ?? '';
     if (br.toLowerCase().includes(q)) return true;
     const proj = folderLabel((s.cwd ?? '').replace(/\/+$/, ''));
-    const run = flowRunState.forSession(s.id);
-    const familyRoot = parent ?? (parentId && s.meta?.source === 'thread_flow' ? knownThread(parentId) : undefined);
-    const preset = run?.presetName ?? flowPresetName(s) ??
-      (familyRoot && (flowRunState.forSession(familyRoot.id)?.presetName ?? flowPresetName(familyRoot)));
-    const flow = (s.meta?.source === 'thread_flow' || isFlowRootSession(s) || run) ? `flow ${preset ?? ''}` : '';
-    return proj.toLowerCase().includes(q) || flow.toLowerCase().includes(q);
+    const run = factory ? `factory flow ${flowPresetName(s) ?? (lead && flowPresetName(lead)) ?? ''} ${lead?.title ?? ''}` : '';
+    return proj.toLowerCase().includes(q) || run.toLowerCase().includes(q);
   }
 
-  // Agent runs and module helpers stay out of projects and History.
+  // Factory runs, agent runs and module helpers stay out of projects and History.
   const isMain = (s: Session): boolean => threadOrigin(s) === 'main' && matchesFilters(s);
-  const liveFlowRoots = $derived(new Map(allLiveThreads
-    .filter((s) => isFlowRootSession(s) || flowRunState.forSession(s.id)?.rootSessionId === s.id)
-    .map((s) => [s.id, s])));
   const filteredLive = $derived(allLiveThreads.filter(isMain));
   const archived = $derived.by(() => {
     const rows = new Map<string, Session>();
@@ -261,26 +243,20 @@
     if (s.archived) return 'rest';
     const st = threadRowState(s);
     const cls = threadClass(s, st.key !== 'needs-you' && threadMeta.unread(s.id, ws.unread[s.id] === true || runtimeThreads.unread[s.id] === true), st);
-    const run = flowRunState.forSession(s.id);
-    const flowStatus = run?.rootSessionId === s.id ? run?.status : undefined;
     const hasAgentWork = runtimeThreads.get(s.id)?.background_tasks?.some((t) => t.kind === 'agent' || t.kind === 'swarm') ?? false;
-    return threadInboxClass(cls, flowStatus, hasAgentWork);
+    return threadInboxClass(cls, hasAgentWork);
   }
   const score = (s: Session): number => inboxScore(classOf(s));
-  const visibleLive = $derived(allLiveThreads.filter((s) =>
-    matchesFilters(s) && (threadOrigin(s) === 'main' || classOf(s) === 'working'),
-  ));
-  const attachedArchived = $derived(linkedArchivedFlowWorkers(
-    archived,
-    visibleLive.filter((s) => liveFlowRoots.has(s.id) && (!threads.isSettled(s.id) || classOf(s) === 'working' || threadMeta.pinned(s.id))),
-    threadParentId,
-  ).filter(isMain));
-  const attachedIds = $derived(new Set(attachedArchived.map((s) => s.id)));
-  const inboxThreads = $derived([...visibleLive, ...attachedArchived]);
+  // A run at work shows in Factory: its agents never fill the Working fold.
+  const inboxThreads = $derived(allLiveThreads.filter((s) => {
+    if (!matchesFilters(s)) return false;
+    const origin = threadOrigin(s);
+    return origin === 'main' || (origin !== 'factory' && classOf(s) === 'working');
+  }));
   const cameBack = (s: Session): string => threadMeta.cameBackAt(s);
   const workingRows = $derived(inboxSections(inboxThreads, classOf, threadParentId, undefined, cameBack, true).working);
   const workingIds = $derived(new Set(workingRows.map((r) => r.session.id)));
-  const visibleFamilies = $derived(splitPinnedFamilies([...filteredLive, ...attachedArchived].filter((s) => !workingIds.has(s.id) && (!threads.isSettled(s.id) || s.archived)), pinnedThreads, threadParentId));
+  const visibleFamilies = $derived(splitPinnedFamilies(filteredLive.filter((s) => !workingIds.has(s.id) && !threads.isSettled(s.id)), pinnedThreads, threadParentId));
   const pinnedRows = $derived(inboxOrder(visibleFamilies.pinned, () => 0, threadParentId, isFolded, cameBack));
   const mainPool = $derived(visibleFamilies.main);
   const sections = $derived({
@@ -291,14 +267,12 @@
     ? sections.working
     : sections.working.filter((r) => r.session.id === threads.focusedSessionId || focusedParents.has(r.session.id)));
   const grouped = $derived(threads.groupByProject);
-  // Keep a worker in the root's project, including agents using other worktrees.
-  const projectCwd = (s: Session): Session['cwd'] => liveFlowRoots.get(threadParentId(s) ?? '')?.cwd ?? s.cwd;
 
   // History combines settled + archived daemon threads; build full array only when expanded.
   function visitHistory(fn: (s: Session, kind: 'settled' | 'archived') => void): void {
     const seen = new Set<string>();
     for (const s of filteredLive) if (threads.isSettled(s.id) && !workingIds.has(s.id)) { seen.add(s.id); fn(s, 'settled'); }
-    for (const s of archived) if (!seen.has(s.id) && !attachedIds.has(s.id) && isMain(s)) fn(s, 'archived');
+    for (const s of archived) if (!seen.has(s.id) && isMain(s)) fn(s, 'archived');
   }
   const historyItems = $derived.by(() => {
     if (!historyExpanded) {
@@ -306,7 +280,7 @@
       if (!id) return [];
       const live = filteredLive.find((s) => s.id === id && threads.isSettled(s.id) && !workingIds.has(s.id));
       if (live) return [{ session: live, kind: 'settled' as const }];
-      const closed = archived.find((s) => s.id === id && !attachedIds.has(s.id) && isMain(s));
+      const closed = archived.find((s) => s.id === id && isMain(s));
       return closed ? [{ session: closed, kind: 'archived' as const }] : [];
     }
     const combined: { session: Session; kind: 'settled' | 'archived' }[] = [];
@@ -324,7 +298,7 @@
     if (!historyExpanded) return 0;
     const seen = new Set<string>();
     for (const s of allLiveThreads) if (threadOrigin(s) === 'main' && threads.isSettled(s.id)) seen.add(s.id);
-    for (const s of archived) if (!attachedIds.has(s.id) && threadOrigin(s) === 'main') seen.add(s.id);
+    for (const s of archived) if (threadOrigin(s) === 'main') seen.add(s.id);
     return seen.size;
   });
 
@@ -429,13 +403,8 @@
     } else threads.selectThread(s.id, { split });
     onselect?.();
   }
-  function loadArchivedFlowWorkers(): void {
-    if (!ws.archivedLoaded && !ws.archivedLoading) void loadArchived();
-  }
   function toggleFamily(id: string): void {
-    const folded = !isFolded(id);
-    threads.setFoldedFamily(id, folded);
-    if (!folded && liveFlowRoots.has(id)) loadArchivedFlowWorkers();
+    threads.setFoldedFamily(id, !isFolded(id));
   }
   function foldAll(folded: boolean): void {
     const ids = new Set([...allLiveThreads, ...archived].flatMap((s) => threadParentId(s) ?? []));
@@ -450,7 +419,6 @@
     if (!changes.length) return;
     threads.foldedFamilies = { ...foldedFamilies, ...Object.fromEntries(changes.map((id) => [id, folded])) };
     threads.save();
-    if (!folded && liveFlowRoots.size) loadArchivedFlowWorkers();
   }
   let browsing = $state(false);
   const atInboxLimit = $derived(runtimeThreads.liveRows.length + runtimeThreads.closedRows.length >= 500);
@@ -562,7 +530,7 @@
 
 <ListPane
   name="Threads"
-  count={allLiveThreads.length}
+  count={ownThreads.length}
   primary={isThreadActionPinned('new-thread') ? { icon: 'plus', label: 'New thread', onclick: () => newThreadIn(null), testid: 'threads-new-btn' } : undefined}
   menu={paneMenu}
   selection={selection.sel.active ? selectionBar : undefined}
@@ -643,9 +611,8 @@
         what="project groups"
         variant="compact"
         props={{
-          live: allLiveThreads,
+          live: ownThreads,
           mainPool,
-          projectCwd,
           folderLabel,
           score,
           cameBack,
@@ -727,11 +694,12 @@
 <style>
   /* The pane's one search row: a field with the project filter at its end. */
   .th-selection { display: contents; }
+  .th-search { margin-block-start: var(--sp-3); }
   .th-on { background: var(--sel-fill); color: var(--text); }
   .th-search input[type='search']::-webkit-search-cancel-button { display: none; }
   .th-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 14px 8px; font-size: var(--fs-s); color: var(--text-dim); flex-shrink: 0; }
   /* The pane body scrolls nothing itself: the inbox (with Pinned & Working at the top) scrolls, History stays pinned at the bottom. */
-  .th-body { user-select: none; block-size: 100%; min-height: 0; display: flex; flex-direction: column; }
+  .th-body { --side-bg: var(--bg-sidebar); user-select: none; block-size: 100%; min-height: 0; display: flex; flex-direction: column; }
   .th-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; padding-block: var(--sp-2) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-5); }
   .th-list { display: flex; flex-direction: column; gap: 2px; }
   .th-search-clear { flex-shrink: 0; }

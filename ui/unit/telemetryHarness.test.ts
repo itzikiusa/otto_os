@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { fixtureHomeFor } from '../e2e/fixture-agent-env.ts';
 import { loadSource } from './sourceHarness.ts';
 
 function teardownFixture({ staleInitially = false, replaceOnConfigRead = false, telemetry = true, ownership = 'current', fixtureHome = '' } = {}) {
@@ -45,6 +46,7 @@ function teardownFixture({ staleInitially = false, replaceOnConfigRead = false, 
     },
     '@playwright/test': { request: { async newContext() { calls.contexts++; return reachableApi; } } },
     // The run's runtime holders (e2e/holders.ts): none in these fixtures.
+    './fixture-agent-env.ts': { fixtureHomeFor },
     './holders.ts': { killHoldersFor: () => 0 },
   }, {
     process: { env: { OTTO_E2E_SLOT: 'ownership-regression' }, cwd: () => '/fixture/ui', kill: (...args: unknown[]) => { calls.signals.push(args); } },
@@ -102,7 +104,7 @@ test('replacement during config retrieval cannot receive the disable mutation or
 });
 
 test('teardown removes only the fixture home that belongs to this run', async () => {
-  for (const home of ['/fixture/otto-e2e-owned-home', '/fixture/other']) {
+  for (const home of [fixtureHomeFor('/fixture/otto-e2e-owned'), '/fixture/other']) {
     const { calls, teardown } = teardownFixture({ telemetry: false, fixtureHome: home });
     await teardown();
     const sent = calls.deletes as string[][];

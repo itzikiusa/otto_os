@@ -214,11 +214,14 @@
     }
   }
 
+  // LazyMount passes the props as one object, so a new server list signals every
+  // prop. Only a new value reloads: a reload drops the pages already on screen.
+  const refresh = $derived(refreshKey);
   $effect(() => {
     // Server + decision selects apply immediately; the tool box applies on submit.
     void fServer;
     void fDecision;
-    void refreshKey;
+    void refresh;
     // untrack: load() reads the tool box, which applies on Enter / Apply —
     // tracked, every keystroke reloaded the ledger.
     untrack(() => void load());

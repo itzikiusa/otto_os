@@ -21,7 +21,7 @@ import type {
 } from '../src/lib/api/types';
 
 const flowModel = loadSource(
-  new URL('../src/modules/threads/flows/flowModel.ts', import.meta.url),
+  new URL('../src/modules/factory/flows/flowModel.ts', import.meta.url),
   {
     '../../../lib/plural': loadSource(new URL('../src/lib/plural.ts', import.meta.url), {}),
   },

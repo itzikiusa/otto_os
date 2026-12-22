@@ -75,9 +75,9 @@
       <span class="hint">Required — without a host the tunnel isn’t saved.</span>
     {/if}
   </div>
-  <div class="field port">
-    <label for="cf-tun-port">Port <span class="dim">(opt)</span></label>
-    <input id="cf-tun-port" class="input mono" type="number" bind:value={port} placeholder="22" />
+  <div class="field port" title="Default 22">
+    <label for="cf-tun-port">Port</label>
+    <input id="cf-tun-port" class="input mono" type="number" min="1" max="65535" bind:value={port} placeholder="22" />
   </div>
 </div>
 <div class="field">

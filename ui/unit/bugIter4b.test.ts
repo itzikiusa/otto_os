@@ -295,9 +295,9 @@ test('NotificationBell clearAll prevents concurrent clears and suppresses work a
   assert.equal(c.clearing, false);
 });
 
-// 11. shell/NavFoot.svelte & shell/Navigator.svelte — confirmReset aborts if sidebarEditMode exits during confirm
-test('NavFoot and Navigator confirmReset abort when sidebarEditMode turns off during confirm', async () => {
-  for (const file of ['shell/NavFoot.svelte', 'shell/Navigator.svelte']) {
+// 11. shell/NavFoot.svelte — confirmReset aborts if sidebarEditMode exits during confirm
+test('NavFoot confirmReset aborts when sidebarEditMode turns off during confirm', async () => {
+  for (const file of ['shell/NavFoot.svelte']) {
     const ask = deferred<boolean>();
     let resets = 0;
     const ui = { sidebarEditMode: true, resetSidebar: () => { resets++; } };

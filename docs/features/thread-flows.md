@@ -1,26 +1,32 @@
 # Thread Flows
 
-A Thread Flow works toward one goal inside Threads. It plans the work, writes a
+A Thread Flow is the engine behind [Factory](./factory.md): one run works toward
+one goal. It plans the work, writes a
 checklist of what must be true when it is done, builds, and then proves each
-check with evidence before it moves on. The root thread opens on a live
-overview of the run. A check that keeps failing comes back to you with what
+check with evidence before it moves on. You start and follow runs in Factory;
+Threads keeps the conversations. A check that keeps failing comes back to you with what
 it would take to fix. At the end you get a report and, for an eligible change,
 the option to preview and open a pull request.
 
 ## Start a flow
 
-1. Open **Threads → New Thread** in a project workspace. Choose a repository
-   folder inside that workspace. Install and sign in to an enabled structured
-   agent CLI for the providers you want to use.
-2. Pick a preset under **Flows**, open **All presets & shortcuts…**, or type
-   a shortcut such as `/feat Add an audit column` in the composer.
-3. Describe the work and its acceptance criteria. The quick settings let you
-   add skills and evidence links and adjust parallelism, worktree count,
-   review rounds and question delegation. Turn on **Pause after planning** to
-   look over the checklist before any code changes. Send the prompt or choose
-   **Launch flow**. Images and PDFs you attach (paste, drop or ＋) go with
-   the request: every agent that starts a fresh thread sees them, and the
-   story shows them under your request.
+1. Open **Factory** in a project workspace and choose **New work item**. The
+   repository folder must be inside that workspace. Install and sign in to an
+   enabled structured agent CLI for the providers you want to use.
+2. Describe the work and its acceptance criteria, attach images or PDFs, and
+   pick a flow. The flow's options cover skills and evidence links,
+   parallelism, worktree count, review rounds and question delegation. Turn on
+   **Pause after planning** to look over the checklist before any code changes.
+3. Start it. Every agent that starts a fresh thread sees the attachments, and
+   the run's history shows them under your request.
+
+**From Threads.** With a draft on the new-thread stage, choose
+**+ → Send to Factory…**: the text, attachments and folder open in New work
+item. Nothing starts until you start it there. A draft that begins with a
+flow's shortcut (`/feat Add an audit column`) shows **Send to Factory with
+Feature Implementation**; pressing Enter asks whether to send it there or
+start a plain thread. Type `/` in a thread to see the workspace's shortcuts
+under **Send to Factory**.
 
 You need workspace Editor access and Agents Edit to start or control a run.
 Workspace Viewer and Agents View grant access to its progress and evidence.
@@ -30,25 +36,24 @@ attach a run to a Threads runtime thread owned by the caller in that workspace.
 
 ### Example performance run
 
-Type a request such as the following in a fresh thread in a Git workspace.
+Start a work item with the Performance Optimization flow and a request such as
+the following, in a Git workspace.
 
-> /perf Speed up cold symbol lookup on the same 50,000 files. Find 100
+> Speed up cold symbol lookup on the same 50,000 files. Find 100
 > distinct bottlenecks if the source supports them. Target 10× on the
 > recorded workload. Preserve result order, duplicate handling and errors.
 > Show the commands, before and after timings and any remaining gaps.
 
-Choose **Use example** to set six agents, six worktrees for a writable
-run, five discovery passes, a target of 100 distinct candidates, AI answers,
-up to five verification attempts and a 10× replay target when recording is
-enabled. Check the preview before launching. This changes the launch
-settings only. It preserves the preset, provider, model and effort choices.
-Use **Options** for run limits and **Edit preset** for model assignments.
+For a request like this one, set six agents, six worktrees for a writable run,
+five discovery passes, a target of 100 distinct candidates, AI answers, up to
+five verification attempts and, with recording enabled, a 10× replay target in
+the flow's options. Set model assignments on the flow itself.
 If the provider catalog rules out a selected model or effort, correct the
 role in the preset before launch. An unavailable catalog leaves the final
 check to the provider.
 
 - **Discovery passes** search the source. With one planner model, six
-  agents and five passes, the preview shows 30 scan turns. One worker
+  agents and five passes, a run has 30 scan turns. One worker
   measures a baseline in a private checkout when possible. The others
   investigate different costs, from repeated database work to UI updates.
   With Blueprint and independent review enabled, a skeptic checks each
@@ -97,11 +102,11 @@ Every built-in flow goes through the same stages:
 | Blueprint | The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
 | Build | Tasks run in parallel worktrees and are merged into your folder by the files each task owns. |
 | Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
-| Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones. Then the checklist is verified again. |
+| Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones (notes stay for you). Then the checklist is verified again. |
 | Summary | The final report, and the offer to open a pull request. |
 
 The blueprint can drop stages a run does not need, for example Review for a
-one-line docs change, and says why. The flow bar and the Steps tab list only
+one-line docs change, and says why. The run's Steps tab lists only
 the stages that run; the dropped ones sit behind **N not needed** with their
 reasons. A read-only preset never builds, Verify runs whenever a check is
 open, and built-in runs include Summary. A looping stage shows its round, such as
@@ -122,7 +127,7 @@ you to review the checklist. Edit, add or drop checks, then answer
 | Bug Hunt & Fix | `/bugfix` | Reproduces the bug, finds the root cause and has the diagnosis challenged. |
 | Refactor & Migration | `/refactor` | Plans the change and its blast radius, has the plan challenged, and records what the code does; every recorded case must still match. Keeps the language. |
 | Port to Another Language | `/port` | Like `/refactor`, for moving code to the language your request names, one unit at a time; the cases recorded from the original are replayed against the port. |
-| Security Review | `/security` | Reviews source and configuration defensively; a second agent confirms each finding before it becomes a task. With confirmed targets (set up in the composer), Otto's own checks and pentest lanes test them first and every finding is triaged confirmed, questionable or dismissed; exports SARIF 2.1.0, Markdown or JSON. |
+| Security Review | `/security` | Reviews source and configuration defensively; a second agent confirms each finding before it becomes a task. With confirmed targets (set up before the run starts), Otto's own checks and pentest lanes test them first and every finding is triaged confirmed, questionable or dismissed; exports SARIF 2.1.0, Markdown or JSON. |
 | Review & Fix Loop | `/fixloop` | Establishes the scope of the working copy, then reviews and fixes it. |
 | Architecture Docs | `/docs` | Inspects the source, entry points and contracts the docs should describe. |
 | Release Readiness | `/release` | Audits the release diff, changelog and rollout assumptions. |
@@ -133,8 +138,7 @@ Summary stages.
 
 ## The checklist
 
-The **Checklist** tab is first in the Flow Monitor and opens by default while
-a run with checks is going. It shows the goal, a count such as
+The run page's **Checklist** tab shows a count such as
 "7 of 9 passed · 1 failing · 1 needs you", and the checks in groups: **Needs
 you**, **Failing**, **Pending**, **Passed**, and a folded **Skipped or not
 relevant**. Each group is ordered high, medium, then low priority.
@@ -163,11 +167,13 @@ heredoc or a chain (one leading `cd <dir> &&` is fine).
 Priority never makes Otto skip a check. It tells you how much a failing check
 is worth when you decide what to do with it.
 
-The blueprint derives checks rather than picking a few: each requirement in
-your request, each task's normal case, error paths and edge cases, the
-behaviour around the files it touches, the repository's build, tests, lint,
-types and formatting, and the states of anything you can see or call. A small
-change gets a few checks and a large one dozens. Each check records the rung
+The blueprint picks the checks that matter most, about 3 to 8 for each task's
+worth of request, so that you can read and approve them: what the request asks
+for, the case most likely to break, the existing behaviour most at risk, the
+repository's build, tests, lint and types, and one look at anything you can
+see or call. Other cases belong in the tests the tasks write. It is told not
+to write mutation tests, or a check that a file is unchanged unless your
+request says so. Each check records the rung
 it stands on, strongest first: shape, static analysis, test, formal, runtime,
 feedback loop, and agent judgment, which is kept for what no tool can decide.
 Before the plan is accepted, one coverage turn by the plan reviewer adds what
@@ -201,14 +207,27 @@ file or to open binary evidence in a compatible app.
 ### Run by Otto
 
 A preset can have command checks run by Otto itself instead of a verifier
-agent (the preset's `checks_run_by_daemon`, off by default: Otto runs them
-under the verifier's sandbox only, not the strictest of the run's agents,
-and also runs a check an agent added, so it is opt-in). A pass then costs seconds
+agent (the preset's `checks_run_by_daemon`, off by default; Factory turns it
+on for its items). A pass then costs seconds
 of machine time and no agent turn; the evidence says **Run by Otto · 6s**
 (an agent-run check says **Run by the agent**).
 
+- **A pass counts once per tree.** What passed when Otto ran it is not run
+  again on that same tree, whichever step asks: a task's check answers for
+  Verify when the merged tree is the same. The evidence then says "earlier on
+  this same code". Only Otto's own runs count, never what an agent says it
+  ran. A failed check is always run again, and so are **Fix it** and a
+  reopened check.
+- **Its own temp folder.** Each command gets a private `TMPDIR`, removed when
+  it ends, so agents and checks running beside it cannot delete its files.
+- **Not what an agent wrote later.** A command an agent added or changed after
+  the plan stays with the verifier agent.
+- **Missing packages are not a failure.** Otto's checkout is fresh. A command
+  that fails because a tool or package is not installed goes to the verifier
+  agent, which can install it.
 - **Same confinement as a session.** The command runs as `/bin/sh -c` with
-  the Seatbelt profile a session of the verifier's provider would get in that
+  the Seatbelt profile a session of the verifier's provider (else of the
+  run's other providers, the first that is confined) would get in that
   folder (Settings → process sandbox). With the sandbox off for sessions it
   runs unconfined, as an agent would — never with more than an agent's
   privileges. The daemon's environment is scrubbed; `PATH` is the cached
@@ -225,8 +244,9 @@ of machine time and no agent turn; the evidence says **Run by Otto · 6s**
 - **Failures.** A failure goes to the builder or a fixer with the command,
   exit code and output; afterwards Otto runs only the failed checks again
   (plus passes whose tasks' files a fix changed). A failing check is also
-  run once on the starting tree: if it fails there too it is marked
-  pre-existing, not charged to the change.
+  run once on the starting tree: if it fails there in the same way, and never
+  passed in this run, it is marked pre-existing, not charged to the change. A
+  check for something a task adds fails there too, which says nothing.
 - **Blocked.** When the command could not start (not installed), the sandbox
   denied it, or it needs network, a running service or a variable — and no
   test runner judged it — the check shows **Blocked: needs …** and waits for
@@ -247,8 +267,8 @@ and the risk, and the run waits for you. Each stuck check offers:
 - **Skip** (in **⋯**): accept it as unmet. The summary lists it as an open risk.
 - **Not relevant** (in **⋯**): out of scope for this change.
 
-A check that already failed before the flow changed anything is marked as
-such and comes to you instead of to a fixer, unless a task was meant to fix it.
+A check that already failed in the same way before the flow changed anything
+is marked as such and comes to you instead of to a fixer, unless a task was meant to fix it.
 
 For a check you judge, choose **Passed**, or in **⋯** **Fails…** with a note
 (the note becomes the evidence for a fix round), **Skip** or **Not relevant**.
@@ -256,12 +276,15 @@ Unanswered checks of this kind never stop the run midway; it waits for them
 once, before the summary.
 
 The run continues once no check needs a decision and no blocking question is
-open. The flow bar's alert counts checks that need you together with open
-questions, and opens the checklist first.
+open. **N need you** on the run page counts checks that need you together
+with open questions, and opens the checklist first.
 
 Review stops after a round with no confirmed blocker or major finding, often
 round 1. Confirmed minor findings from that round get one fix pass and no
-further review round; the closing checklist verification covers them. Only a
+further review round; the closing checklist verification covers them. A
+**note**, the lowest severity, is never fixed by itself: it stays in Findings
+for you. A fixer gets the list of approved checks its fix must not break, and
+two reviewers who say the same about the same line make one finding. Only a
 round with a confirmed blocker or major finding gets a fix and another review
 round, up to the preset's fix rounds. Each reviewer also gives the change a
 score out of 10 through its lens. The score is the reviewer's opinion and
@@ -274,14 +297,25 @@ question: **Fix more** or **Accept as known issue**.
 ## Depth, budgets and stopped runs
 
 Every preset has a **depth**: Quick, Standard (default) or Deep. Depth sets
-the time each agent's turn gets, the run's whole budget and how many checks a
-task carries:
+the time each agent's turn gets, the run's whole budget and how many checks an
+agent has to judge a task carries (a check decided by its command is cheap and
+not counted):
 
-| | Planner | Plan reviewer | Builder | Verifier | Reviewer | Summary | Run | Checks per task |
+| | Planner | Plan reviewer | Builder | Verifier | Reviewer | Summary | Run | Judged checks per task |
 |---|---|---|---|---|---|---|---|---|
 | Quick | 10 min | none | 15 min | 8 min | 8 min | 3 min | 1 h · 5 M tokens | 2 |
 | Standard | 10 min | 5 min | 20 min | 8 min | 8 min | 3 min | 3 h · 20 M tokens | 4 |
 | Deep | 20 min | 15 min | 40 min | 15 min | 15 min | 5 min | 8 h · 60 M tokens | 8 |
+
+The plan is fitted to that number before you are asked to approve it: repeats
+are merged, then the least important are left out and named in the Blueprint
+step's summary. Nothing is dropped after the approval. As many judged checks
+again may cover the change as a whole.
+
+At Quick, a preset's unchanged built-in Plan step and the Blueprint right after
+it are one agent turn: the Plan step says so and shows the plan. A step you
+changed, or put between them, runs as usual. With a single task, Verify is the
+one that checks it; the task has no checker of its own before the merge.
 
 Quick also runs one lead (no extra planners, no Plan Review step, no
 blueprint coverage reviewer), one fix round and one review pass. Any value
@@ -667,15 +701,15 @@ The summary lists every bet with its measured result, whether it was kept and
 why, and the overall gain. Guardrail checks fail and get fixed like any other
 check.
 
-## Custom presets and shortcuts
+## Custom flows and shortcuts
 
-In **All presets & shortcuts…**, select **New** or **Duplicate** to make a
-workspace preset. Configure the steps, roles, skills, standing instructions and
-limits, then **Save** and **Use**. Editing a built-in creates a workspace
-override. **Reset built-in** removes that override, so the workspace inherits
-the shared version again; an override saved before this pipeline keeps its old
-steps until you reset it. Global preset edits require root access through the
-API. Existing runs keep their saved configuration.
+**Factory → Flows** lists the built-in flows and your own. Create one, or
+duplicate one, to make a workspace flow, then set its steps, roles, skills,
+standing instructions and limits. Editing a built-in creates a workspace
+override. Resetting it removes that override, so the workspace inherits the
+shared version again; an override saved before this pipeline keeps its old
+steps until you reset it. Global edits require root access through the API.
+Existing runs keep their saved configuration.
 
 Open **Checks** in the editor to give a preset standing checks, such as "the
 linter passes", that every run starts with. The plan links each to the tasks it
@@ -687,25 +721,27 @@ Every task-list step returns a blueprint, so custom presets get a checklist
 too. A run without checks, such as one started before checklists existed,
 uses the older build gate at its verify step.
 
-Use a slash command such as `/docs` or a key chord such as `alt+shift+d`. A
-shortcut selects the preset in the new-thread composer. Add a prompt to launch
-it. Clear the shortcut to keep the preset available through the picker. For API
-launches, exact preset IDs take priority, then workspace shortcuts, then global
-shortcuts.
+A flow's shortcut (`/docs`) is how the new-thread stage recognises it in a
+draft. For API launches, exact preset IDs take priority, then workspace
+shortcuts, then global shortcuts.
 
-## The run workspace
+## The run page
 
-The root thread keeps your selected tab as updates arrive. A new worker
-fills an available row. Finished workers leave their conversations in
-**History**. You can keep watching the run while the inspector is closed.
+Open a run from its work item, or at `#/factory/run/<runId>` for a run without
+one. The line on top says how it stands and holds its actions: **Redirect…**,
+**Pause**, **Resume** or **Continue**, and in **⋯** the lead thread, **Use last
+reply**, **Skip step…** and **Stop run…**. **N need you** goes to the first
+check or question that waits for you. Your tab is kept as updates arrive.
 
-| Tab | What to do |
+| Tab | What to inspect or do |
 |---|---|
-| Overview | Watch active workers, queue, progress, shared waits and decisions. Open a worker row for the provider, files, token use, last update and a link to its thread. |
-| Graph | Select a stage to see its status and output. Choose a shared check to see the tasks connected to it. Open a branch or select **View check** to compare isolated and integrated evidence. Find a task by title, group, file or check. Choose **Show timeline** to inspect overlap, gaps and shared waits. |
-| History | Read the original request, attachments, stage summaries, worker conversations and decisions in order. |
-| Report | Inspect targets, measurements, outstanding work, directions and usage. **Save HTML** creates a local, self-contained snapshot with a stage graph, links and a filter for unresolved checks. Review its contents before sharing. It contains project text and stays at the time of export. |
-| Chat | Send a message to the root thread. The **Overview** button above the conversation takes you straight back to the run. Use **Redirect** to guide the flow. |
+| Overview | Active workers, queue, progress, shared waits and decisions. Open a worker row for the provider, files, token use, last update and a link to its thread. |
+| Checklist | Every check with its evidence. Decide on stuck checks, answer checks you judge, add or edit checks. |
+| Tasks | **List**: each slice's status, owned paths, assigned agent, skill evidence and review notes. **Graph**: select a stage to see its output, choose a shared check to see the tasks connected to it, open a branch or **View check** to compare isolated and integrated evidence, or **Show timeline** to inspect overlap, gaps and shared waits. |
+| Steps | **Stages**: the ones that run, with their rounds and summaries. **History**: the whole run in order (below). |
+| Questions | Answer or dismiss an open clarification. Work resumes when every blocking question is settled. If enabled, the conductor answers eligible questions from project evidence and hands the rest to you. |
+| Findings | Reviewers, and each finding's claim, location, verifier evidence, duplicates and fix. |
+| Summary | **Summary**: the written report, the pull request, measured comparisons, token estimates, and disk, CPU and RAM readings. **Report**: targets, measurements, outstanding work, directions and usage. **Save HTML** creates a local, self-contained snapshot with a stage graph, links and a filter for unresolved checks. Review its contents before sharing. It contains project text and stays at the time of export. |
 
 **Elapsed** runs from launch through the last update or finish, including
 pauses. **Worker time** adds up every turn's active time. Six agents active
@@ -714,6 +750,18 @@ for one minute each add six minutes of worker time in one elapsed minute.
 input or a shared lock. **Shared waits** filters the timeline to turns that
 queued for the daemon lock. Expand a row to read its cumulative wait.
 Time without an agent turn may include setup, integration and pauses.
+
+**Pause** stops active workers while keeping pending work and their checkouts.
+**Resume** continues from saved checkpoints. **Skip step…** is available for
+skippable stages. **Stop run…** ends the run and queues cleanup of its scratch
+worktrees. Changes already merged into your folder stay there.
+After a daemon restart, previously active runs pause, and waiting runs keep
+their questions and decisions; a verify round in progress is not counted twice.
+
+Git write tasks use separate worktrees, even with a worktree limit of one.
+Merging back checks the original branch and HEAD, file ownership, and overlap
+with working-copy changes while preserving your index. Non-Git work runs
+serially in the selected directory. Delta re-review requires Git.
 
 ### Change direction
 
@@ -736,60 +784,43 @@ without an answer form. Otto asks you if no usable answer is available.
 Explicit planning stops, human checks, unresolved failures and permissions
 still require your decision. A direction never counts as approval.
 
-## The story
+### The history
 
-The **History** tab shows the whole run, top to bottom. It starts with what you asked,
-then each stage (with its round on a loop) and every worker thread it opened,
-in order — who it is (role, provider · model), what it worked on, its state,
-time and tokens. Questions and answers, check decisions, review scores and the
-pull request sit between them where they happened. A thread the flow used for
-several turns (a repair turn, a follow-up) is one entry.
+**Steps → History** shows the whole run, top to bottom. It starts with what you
+asked, then each stage (with its round on a loop) and every worker thread it
+opened, in order — who it is (role, provider · model), what it worked on, its
+state, time and tokens. Questions and answers, check decisions, review scores
+and the pull request sit between them where they happened. A thread the run
+used for several turns (a repair turn, a follow-up) is one entry.
 
 Each entry starts collapsed. Click it or press Enter on the row to read
 the prompt, follow the conversation and write to that worker with its own
-composer. **Open thread** shows it full size.
+composer. **Open thread** shows it full size in Threads.
 
-- While the flow's turn runs in a thread you can still write to it. A steered
-  message reaches the agent within that turn; a queued one runs right after
-  it, and the flow then asks the agent for its report again — it never takes
-  the reply to your message as the report. Approvals and questions in it stay
-  answerable.
-- After the turn, a message starts a normal turn in that thread. The flow does
+- While the run's turn is active in a thread you can still write to it. A
+  steered message reaches the agent within that turn; a queued one runs right
+  after it, and the run then asks the agent for its report again — it never
+  takes the reply to your message as the report. Approvals and questions in it
+  stay answerable.
+- After the turn, a message starts a normal turn in that thread. The run does
   not read it — except after a failure: **Continue** takes the failed step's
   latest worker's reply after the failure as the step's result if it is the
-  JSON report. **Use last reply** imports from the root thread.
+  JSON report. **Use last reply** imports from the lead thread.
 
-The stage chips in the flow bar jump to their stage in the story.
+## A run's threads in Threads
 
-## Follow the run
-
-The flow bar shows the stages, checks passed, tasks and questions. Choose
-**Monitor** for the Flow Monitor and its detailed controls.
-
-| Tab | What to inspect or do |
-|---|---|
-| Checklist | The goal and every check with its evidence. Decide on stuck checks, answer checks you judge, add or edit checks. |
-| Tasks | Each slice's status, owned paths, assigned agent, skill evidence and review notes. Open linked worker threads to see the work. |
-| Steps | The stages that run, with their rounds and summaries. Every agent is in the story. |
-| Questions | Answer or dismiss an open clarification. Work resumes when every blocking question is settled. If enabled, the conductor answers eligible questions from project evidence and hands the rest to you. |
-| Findings | Reviewers, and each finding's claim, location, verifier evidence, duplicates and fix. |
-| Summary | The report, the pull request, measured comparisons, token estimates, and disk, CPU and RAM readings. |
-
-Use **Pause** to stop active workers while keeping pending work and their
-checkouts. **Resume** continues from saved checkpoints. **Skip step** is
-available for skippable stages. **Cancel** stops the run and queues cleanup of
-its scratch worktrees. Changes already merged into your folder stay there.
-After a daemon restart, previously active runs pause, and waiting runs keep
-their questions and decisions; a verify round in progress is not counted twice.
-
-Git write tasks use separate worktrees, even with a worktree limit of one.
-Merging back checks the original branch and HEAD, file ownership, and overlap
-with working-copy changes while preserving your index. Non-Git work runs
-serially in the selected directory. Delta re-review requires Git.
+The lead thread and every worker are ordinary structured threads. In the
+Threads list they fold into one **Factory runs** group, closed by default. A
+run that waits for you, or a thread of it that does, opens the group and counts
+in the **Needs you** filter. The **Factory** entry in the sidebar counts the
+work items that need you and the runs without one that wait for an answer. A run's workers stay out of History. Each
+of these threads shows one line under its title: the run it is part of, the
+run's status and **Open in Factory**. A thread of your own that you attached a
+run to stays in the main list, with the same line.
 
 ## Choosing workers
 
-In the launch options for a preset with **Multiple planners** enabled on a plan
+In the options of a flow with **Multiple planners** enabled on a plan
 or scan, set **Planners** to 10 and **Parallel agents** to 10 to request ten
 simultaneous jobs. Planners beyond the preset’s assigned models repeat the
 planner role. Existing assigned models keep their settings. After all
@@ -821,7 +852,7 @@ read first and their linked checks. A shared repository digest, deduplication
 before skeptic review and fresh threads for delta reviews keep repeated
 context down. The planner, scanner, conductor, plan reviewer, verifier and skeptic default to high
 effort when the preset leaves effort unset. The verifier never reuses the
-thread that built the change. The token savings shown in the monitor are
+thread that built the change. The token savings shown on the run page are
 estimates. An optional token cap counts input
 plus output, with cached input counted once. Otto permits one unsettled turn
 at a time under a token cap, warns in daemon logs near 80%, and stops
@@ -863,7 +894,7 @@ activity and still consumes its active-time allowance.
   decide with `PATCH /thread-flows/{run_id}/checks/{cid}`), evidence files
   (`GET /thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}`), the
   pull request (`POST /thread-flows/{run_id}/pull-request`, previewed with
-  `dry_run`), finding reports and transitions, and heavy-lock acquire,
+  `dry_run`; only a signed-in person opens it), finding reports and transitions, and heavy-lock acquire,
   release and status. Snapshots carry the run's `checks`.
   [Thread Flows REST contract](../contracts/api.md#thread-flows)
 - **WebSocket** publishes `thread_flow_updated` on `/ws/events` after the row and
@@ -876,7 +907,9 @@ activity and still consumes its active-time allowance.
   governed write tools are `otto.start_thread_flow`, `otto.control_thread_flow`,
   `otto.answer_flow_question`, `otto.update_flow_task`,
   `otto.update_flow_check` (add, edit or decide on a check) and
-  `otto.report_flow_finding`. A flow's verifier runs an API check's requests
+  `otto.report_flow_finding`. Only a person steers a run or settles what it
+  asks: the control, answer and check-decision routes refuse an agent, and
+  those tools always ask you first. A flow's verifier runs an API check's requests
   with `otto.run_flow_api_check` (its own run's checks only, loopback only). A Security Review's threads send their test cases with `otto.security_run_cases` (their own run only; Otto sends within the confirmed set-up). Workspace-pinned tokens supply the workspace
   constraint on run-ID calls.
   [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP Control Plane](./mcp-control-plane.md)
@@ -886,7 +919,7 @@ activity and still consumes its active-time allowance.
 | Symptom | What to check |
 |---|---|
 | A preset or launch is unavailable | Check the workspace, Agents grant, selected folder and installed provider. A model catalog with no eligible default needs an explicit model. |
-| Waiting for input | Open **Checklist** for checks that need a decision, then **Questions** for blocking items. A manually paused flow also needs **Resume**. |
+| Waiting for input | Open **Checklist** for checks that need a decision, then **Questions** for blocking items. A manually paused run also needs **Resume**. |
 | The checklist is empty | The plan has not produced one yet, or the run started before checklists existed. A blueprint without checks gets one repair turn; after that the run uses the older build gate and says so in the stage summary. |
 | A metric check fails with "No measurement" | Its command exited 0 but printed no `OTTO_METRIC <name>=<number>` line, or the value was not a number. Fix the measuring command (Edit… in the row) and reopen the check. |
 | No replay check was added | The Record step's summary says why: the record command was not run or failed, it recorded no case, the kept recording did not match the digest the command printed, a `/port` run had no command for the port, or the agent found nothing it could record through a process boundary. Read-only presets and folders outside Git never get one. Add your own command check if you need one. |
@@ -902,3 +935,4 @@ activity and still consumes its active-time allowance.
 | Paused for resources | Free space on the workspace or scratch volume, or lower memory use. Resume when the warning clears. |
 | A Git task could not merge | Inspect the error and owned paths. Your branch, HEAD, or overlapping files may have changed. Git-based runs need an initial commit. |
 | Create pull request is refused | A changed file had your own uncommitted edits when the run started, the repository is not registered in Otto, or the run already has a pull request. The sheet names the reason. |
+| The **Flows** strip or the Flow tab is gone from Threads | Flows start and are followed in **Factory**. Runs started earlier are there too, and their threads link to them. |

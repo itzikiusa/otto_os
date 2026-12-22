@@ -188,7 +188,7 @@
                 <p>This item leaves the open queue until restored. Accepting risk does not mark the report incorrect.</p>
               {/if}
               {#if needsReason}
-                <label>Reason<textarea dir="auto" rows="2" required bind:value={reason} disabled={saving}></textarea></label>
+                <label>Reason<textarea dir="auto" class="grow" style:--min-rows={3} required bind:value={reason} disabled={saving}></textarea></label>
                 <p>Reasons are visible to project reviewers and can appear in exports. Omit private data.</p>
                 {#if bytes > 800}<p class="invalid" use:announceShown={{ text: 'Shorten the reason to 800 bytes or fewer.', assertive: true }}>Shorten the reason to 800 bytes or fewer.</p>{/if}
               {/if}

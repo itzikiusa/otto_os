@@ -1,8 +1,11 @@
 <script lang="ts">
   import { getNumberFormat } from '../../../lib/intlCache';
+  import { plural } from '../../../lib/plural';
   import ReportControlsGuide from './ReportControlsGuide.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
+  import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import SearchSelect from '../../../lib/pick/SearchSelect.svelte';
   import type {
     PassiveAuditCandidate,
     PassiveAuditTarget,
@@ -164,7 +167,7 @@
   <form class="sec-settings-form" onsubmit={onSaveSettings}>
     <details class="sec-settings-card" open>
       <summary class="sec-settings-summary">
-        <span>Scope &amp; Exclusions</span>
+        <span><span class="sec-chevron"><Icon name="chevronRight" size={12} /></span>Scope &amp; exclusions</span>
         <span class="sec-muted">
           {settings.checks.length} checks{roots.length > 1 ? ` · ${includedCount}/${roots.length} repos` : ''}
         </span>
@@ -224,27 +227,47 @@
         {/if}
 
         <label class="sec-field">
-          <span>Excludes, one relative glob per line</span>
-          <textarea dir="ltr" rows="3" bind:value={excludes}></textarea>
+          <span>Excluded paths{roots.length > 1 ? ' in every repository' : ''}</span>
+          <textarea
+            class="grow mono"
+            style:--min-rows={8}
+            style:--max-rows={20}
+            dir="ltr"
+            spellcheck="false"
+            aria-describedby="sec-excludes-hint"
+            data-testid="security-excludes"
+            placeholder={'vendor/**\n**/generated/**\n**/*.pb.go'}
+            bind:value={excludes}
+          ></textarea>
+          <span class="sec-muted" id="sec-excludes-hint">One glob per line, relative to the repository root. Matching files are skipped by every check.</span>
         </label>
 
         {#if roots.length > 1}
           <div class="sec-per-repo-box">
+            <div class="sec-field">
+              <label for="sec-exclude-repo">Also exclude in one repository</label>
+              <SearchSelect
+                id="sec-exclude-repo"
+                noun="repositories"
+                missing="not in this project"
+                value={selectedExcludeRoot}
+                options={roots.map((root) => {
+                  const n = rootExcludeRuleCount(root);
+                  return { value: root, label: `${repoDisplayName(root)}${n ? ` (${plural(n, 'rule')})` : ''}` };
+                })}
+                onchange={(root) => (selectedExcludeRoot = root)}
+              />
+            </div>
             <label class="sec-field">
-              <span>Per-repo exclusions</span>
-              <select bind:value={selectedExcludeRoot}>
-                {#each roots as root (root)}
-                  {@const n = rootExcludeRuleCount(root)}
-                  <option value={root}>{repoDisplayName(root)}{n ? ` (${n} ${n === 1 ? 'rule' : 'rules'})` : ''}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="sec-field">
-              <span>Globs for {repoDisplayName(selectedExcludeRoot)} (one per line)</span>
+              <span>Excluded paths in {repoDisplayName(selectedExcludeRoot)}, one glob per line</span>
               <textarea
+                class="grow mono"
+                style:--min-rows={8}
+                style:--max-rows={20}
                 dir="ltr"
-                rows="2"
-                placeholder="vendor/**&#10;generated/**"
+                spellcheck="false"
+                data-testid="security-repo-excludes"
+                placeholder={'testdata/**\nweb/dist/**'}
                 value={currentRootExcludesText}
                 oninput={(event) => updateRootExcludes(event.currentTarget.value)}
               ></textarea>
@@ -256,7 +279,7 @@
 
     <details class="sec-settings-card" open>
       <summary class="sec-settings-summary">
-        <span>Performance &amp; Schedule</span>
+        <span><span class="sec-chevron"><Icon name="chevronRight" size={12} /></span>Performance &amp; schedule</span>
         <span class="sec-muted">
           {settings.parallelism} {settings.parallelism === 1 ? 'worker' : 'workers'} · {settings.memory_mib} MiB{cron.trim() ? ` · ${cron.trim()}` : ''}
         </span>
@@ -266,31 +289,36 @@
           <label class="sec-field">
             <span>Workers</span>
             <input type="number" min="1" max="2" required bind:value={settings.parallelism} />
+            <span class="sec-muted">Scanners at the same time, 1 or 2. Default 1.</span>
           </label>
           <label class="sec-field">
             <span>Memory limit (MiB)</span>
             <input type="number" min="256" max="4096" required bind:value={settings.memory_mib} />
+            <span class="sec-muted">256–4096. Default 1024.</span>
           </label>
           <label class="sec-field">
             <span>Time limit (seconds)</span>
             <input type="number" min="10" max="900" required bind:value={settings.timeout_secs} />
+            <span class="sec-muted">10–900. Default 600.</span>
           </label>
         </div>
         <div class="sec-settings-grid">
           <label class="sec-field">
             <span>Cron schedule</span>
             <input dir="ltr" placeholder="0 9 * * 1-5" bind:value={cron} />
+            <span class="sec-muted">Minute, hour, day, month, weekday. Leave empty for no schedule.</span>
           </label>
           <label class="sec-field">
             <span>Timezone</span>
             <input dir="ltr" placeholder="UTC" bind:value={timezone} />
+            <span class="sec-muted">A name such as Europe/London or UTC.</span>
           </label>
         </div>
         <div class="sec-actions">
-          <button type="button" class="btn small ghost" onclick={onPreviewSchedule} disabled={acting || !cron.trim()}>
+          <button type="button" class="btn small" onclick={onPreviewSchedule} disabled={acting || !cron.trim()}
+            title={cron.trim() ? undefined : 'Enter a cron schedule first'}>
             Preview next runs
           </button>
-          <button type="submit" class="btn small primary" disabled={acting}>Save settings</button>
         </div>
         {#if schedulePreview?.next_runs.length}
           <ul class="sec-moments" aria-label="Next scheduled runs">
@@ -299,15 +327,19 @@
         {/if}
       </div>
     </details>
+    <!-- Saves both cards above, so it sits under both (either can be closed). -->
+    <div class="sec-actions">
+      <button type="submit" class="btn" disabled={acting}>Save settings</button>
+      <span class="sec-muted">Applies to the next scan.</span>
+    </div>
   </form>
 
   <details class="sec-settings-card" open>
     <summary class="sec-settings-summary">
-      <span>HTTP Audit &amp; DAST</span>
+      <span><span class="sec-chevron"><Icon name="chevronRight" size={12} /></span>HTTP audit &amp; DAST</span>
       <span class="sec-muted">{confirmedHere ? confirmedHere.url : 'Optional live app checks'}</span>
     </summary>
     <section class="sec-settings-body" aria-label="HTTP audit and DAST">
-      <h2>HTTP audit &amp; DAST</h2>
       <p class="sec-muted">Audits a running service against your confirmed URL and statically discovered API routes. Code and dependency scans don’t need this.</p>
       <ul class="sec-dast-engines" aria-label="Available DAST engines">
         <li><strong>Passive HTTP &amp; API audit</strong> — OWASP headers, CORS, cookies, version banners, and unauthenticated protected-route checks over discovered routes.</li>
@@ -395,7 +427,7 @@
               <input type="url" dir="ltr" required placeholder="http://localhost:3000/" bind:value={auditUrl} />
             </label>
             <div class="sec-actions">
-              <button type="submit" class="btn small" disabled={acting || !auditUrl.trim()}>Save</button>
+              <button type="submit" class="btn small" disabled={acting || !auditUrl.trim()} title={auditUrl.trim() ? undefined : 'Enter the URL first'}>Save</button>
               {#if editingUrl}
                 <button type="button" class="btn small ghost" onclick={onCancelEditAuditUrl}>Cancel</button>
               {/if}
@@ -413,7 +445,7 @@
   {#if verifierCatalog}
     <details class="sec-settings-card" data-testid="security-verifier-catalog">
       <summary class="sec-settings-summary">
-        <span>Static Verifier Coverage</span>
+        <span><span class="sec-chevron"><Icon name="chevronRight" size={12} /></span>Static verifier coverage</span>
         <span class="sec-muted">
           {CATALOG_NUM_FMT.format(verifierCatalog.total_frameworks)} frameworks · {verifierCatalog.languages.length} ecosystems · {verifierCatalog.verifier_version}
         </span>
@@ -462,7 +494,13 @@
     font-weight: 600;
     color: var(--text);
     cursor: pointer;
+    list-style: none;
   }
+  .sec-settings-summary::-webkit-details-marker { display: none; }
+  .sec-settings-summary > :first-child { display: inline-flex; align-items: center; gap: var(--sp-3); }
+  .sec-chevron { display: inline-flex; color: var(--text-dim); transition: rotate var(--dur-fast) var(--ease-out); }
+  .sec-settings-card[open] > summary .sec-chevron { rotate: 90deg; }
+  :global([dir='rtl']) .sec-settings-card[open] > summary .sec-chevron { rotate: -90deg; }
   .sec-settings-body {
     display: grid;
     gap: var(--sp-5);
@@ -479,10 +517,6 @@
   }
   .sec-dast-engines strong {
     color: var(--text);
-  }
-  .sec-settings-body h2 {
-    margin: 0;
-    font-size: var(--fs-m);
   }
   .sec-fieldset {
     margin: 0;
@@ -508,7 +542,7 @@
   }
   .sec-repo-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
     gap: var(--sp-3);
   }
   .sec-check-item {
@@ -571,7 +605,8 @@
     padding: var(--sp-3) var(--sp-4);
     font-size: var(--fs-s);
   }
-  .sec-per-repo-box select,
+  /* A native select is 20px tall beside 28px fields. */
+  .sec-field select { min-block-size: 28px; }
   .sec-per-repo-box textarea {
     background: var(--surface);
   }

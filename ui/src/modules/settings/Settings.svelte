@@ -230,6 +230,8 @@
         settingsReturn.restoreFocus = '';
       }
       pane.scrollTop = settingsUi.listTop;
+      // A deep link can open a section far down the list: keep its row in view.
+      listEl?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest' });
     });
     const remember = () => { settingsUi.listTop = pane.scrollTop; };
     pane.addEventListener('scroll', remember);

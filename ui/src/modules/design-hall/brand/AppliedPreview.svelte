@@ -51,11 +51,6 @@
   style:--pv-display-weight={displayWeight}
   style:--pv-radius={radius}
 >
-  <div class="head">
-    <span class="section-title">Applied to</span>
-    <span class="dim">live preview</span>
-  </div>
-
   <figure class="ap">
     <div class="hero" aria-hidden="true">
       <div class="copy">
@@ -102,16 +97,6 @@
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-m);
-  }
-  .head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .dim {
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
   }
   figure {
     margin: 0;

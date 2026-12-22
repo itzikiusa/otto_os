@@ -574,14 +574,15 @@ fn release_url(endpoint: &reqwest::Url, version: &str) -> Option<String> {
 }
 
 /// GitHub's API list of the newest releases of the endpoint's repository,
-/// pre-releases included.
+/// pre-releases included. GitHub doesn't list them by version (rc.10 came
+/// after rc.6), so the page is wide enough that a new one is always on it.
 fn listing_url(endpoint: &reqwest::Url) -> Option<reqwest::Url> {
     let mut segs = endpoint.path_segments()?;
     let (owner, repo) = (segs.next()?, segs.next()?);
     if endpoint.host_str() != Some("github.com") {
         return None;
     }
-    format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=5")
+    format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=30")
         .parse()
         .ok()
 }
@@ -1796,7 +1797,7 @@ mod tests {
         let endpoint = "https://github.com/acme/otto/releases/latest/download/latest.json";
         assert_eq!(
             listing_url(&endpoint.parse().unwrap()).unwrap().as_str(),
-            "https://api.github.com/repos/acme/otto/releases?per_page=5"
+            "https://api.github.com/repos/acme/otto/releases?per_page=30"
         );
         assert!(listing_url(&"https://example.com/a/b/latest.json".parse().unwrap()).is_none());
 

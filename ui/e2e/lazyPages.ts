@@ -112,7 +112,7 @@ export const vaultCase = (act: Act): LazyCase => ({
     await act(tree.getByText('services', { exact: true }));
     await act(tree.getByText('auth-api', { exact: true }));
     await expect(p.locator('.read').getByRole('heading', { name: 'Overview' })).toBeVisible();
-    await act(p.locator('.mode-btn[title^="Edit"]'));
+    await act(p.getByRole('group', { name: 'Note view mode' }).getByRole('button', { name: 'Edit', exact: true }));
   },
   placeholder: 'Loading the editor',
   ready: (p) => p.locator('.cm-editor'),

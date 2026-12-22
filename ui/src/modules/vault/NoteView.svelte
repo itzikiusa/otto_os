@@ -630,7 +630,7 @@
         <button type="button" class="icon-btn nav-action" aria-label="Copy wikilink" title={`Copy [[${(vault.notePath ?? '').replace(/\.md$/i, '')}]]`} onclick={copyNoteWikilink}><Icon name="link" size={12} /></button>
       </nav>
       <div class="actions">
-        <span class="read-stats num" title={statsTitle}>{stats.label}<span class="char-count"> · {formatNumber(noteText.length)} chars</span></span>
+        <span class="read-stats num" title={statsTitle}>{stats.label}<span class="char-count">{' · '}{formatNumber(noteText.length)} chars</span></span>
         {#if vault.saving}<span class="save-state" use:announceShown={'Saving…'}>Saving…</span>
         {:else if vault.dirty && !vault.saveError}<button type="button" class="btn small ghost" title="Save now (⌘S)" onclick={() => void vault.saveNow()}>Unsaved</button>
         {:else if savedFlash && !vault.saveError}<span class="save-state ok">Saved</span>{/if}

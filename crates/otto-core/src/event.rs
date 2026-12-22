@@ -675,6 +675,8 @@ pub enum Event {
         workspace_id: Id,
         item_id: Id,
         rev: u64,
+        /// The item's state after the change (`FactoryItemSummary.state`).
+        state: String,
         deleted: bool,
     },
     /// Structured agent runtime: one normalized event of a runtime session

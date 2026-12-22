@@ -111,7 +111,7 @@
       bind:this={textareaEl}
       bind:value={text}
       placeholder="Message to send to the selected sessions…  (Enter to send, ⇧Enter for newline)"
-      rows="3"
+      class="grow" style:--min-rows={4}
       spellcheck="false"
       onkeydown={onKey}
     ></textarea>
@@ -192,7 +192,7 @@
     letter-spacing: .06em;
     color: var(--text-dim);
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   .bc-link {

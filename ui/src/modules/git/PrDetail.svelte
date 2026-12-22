@@ -753,7 +753,7 @@
         <div class="prd-main read-prose">
           <section class="prd-desc card">
             {#if editMode}
-              <textarea dir="auto" class="input" rows="10" bind:value={editDesc} aria-label="Pull request description" disabled={busy === 'edit'} onkeydown={onEditKey}></textarea>
+              <textarea dir="auto" class="grow input" style:--min-rows={10} style:--max-rows={30} bind:value={editDesc} aria-label="Pull request description" disabled={busy === 'edit'} onkeydown={onEditKey}></textarea>
               <div class="row prd-compose-foot">
                 <span class="hint dim">Updates PR #{number} on {repoLabel} ({providerName}) · ⌘↵ save · Esc cancel</span>
                 <button class="btn small" disabled={busy === 'edit'} onclick={() => (editMode = false)}>Cancel</button>

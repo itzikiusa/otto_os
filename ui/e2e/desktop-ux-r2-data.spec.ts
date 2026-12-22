@@ -34,13 +34,13 @@ test('Replay rejects blank timestamps and out of range numeric selectors', async
   await page.getByLabel('Source topic').fill('orders-dlq');
   await page.getByLabel('Target topic').fill('orders');
   const replay = page.getByRole('button', {name:'Replay',exact:true});
-  for (const value of ['', '0', '1.5', '5001']) { await page.getByLabel('Count', {exact:true}).fill(value); await expect(replay).toBeDisabled(); }
+  for (const value of ['', '0', '1.5', '5001']) { await page.getByLabel('Count (1–5000)', {exact:true}).fill(value); await expect(replay).toBeDisabled(); }
   await page.getByRole('combobox', {name:'Selector',exact:true}).selectOption('timestamp');
   await expect(replay).toBeDisabled();
   await expect(page.locator('.field-err')).toContainText('time');
   await page.getByLabel('From (local time)').fill('2026-09-25T10:00');
   await expect(replay).toBeEnabled();
-  await page.getByLabel('Limit', {exact:true}).fill('-1');
+  await page.getByLabel('Limit (1–5000)', {exact:true}).fill('-1');
   await expect(replay).toBeDisabled();
   await page.getByRole('combobox', {name:'Selector',exact:true}).selectOption('offset_range');
   await page.getByLabel('Partition', {exact:true}).fill('-1');
@@ -282,7 +282,7 @@ test('Replay confirms the exact valid selector and displays fixture evidence', a
   await page.locator('.tabs button',{hasText:'Replay'}).click();
   await page.getByLabel('Source topic').fill('orders-dlq');
   await page.getByLabel('Target topic').fill('orders');
-  await page.getByLabel('Count',{exact:true}).fill('1');
+  await page.getByLabel('Count (1–5000)',{exact:true}).fill('1');
   await page.getByRole('button',{name:'Replay',exact:true}).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toContainText('orders-dlq');
@@ -302,7 +302,7 @@ test('Partial replay retains acknowledged evidence and warns before retry', asyn
   await page.locator('.tabs button',{hasText:'Replay'}).click();
   await page.getByLabel('Source topic').fill('orders-dlq');
   await page.getByLabel('Target topic').fill('orders');
-  await page.getByLabel('Count',{exact:true}).fill('3');
+  await page.getByLabel('Count (1–5000)',{exact:true}).fill('3');
   await page.getByRole('button',{name:'Replay',exact:true}).click();
   await page.getByRole('dialog').getByRole('button',{name:'Replay',exact:true}).click();
   await expect(page.locator('.evidence')).toContainText('acknowledged-order');

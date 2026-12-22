@@ -22,7 +22,7 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import type { EvalMatrix, MatrixCell, MatrixPrompt, SkillSourceReq, StartMatrixReq } from '../../lib/api/types';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import MatrixSkillPicker from './MatrixSkillPicker.svelte';
   import EvalSync from './EvalSync.svelte';
   import { firstDuplicate } from './matrixForm';
@@ -432,7 +432,7 @@
               {#each providerOpts as p (p)}
                 <label class="chip-toggle" class:on={fProviders.includes(p)}>
                   <input type="checkbox" checked={fProviders.includes(p)} onchange={() => toggleProvider(p)} />
-                  <span class="mono">{p}</span>
+                  <span>{harnessLabel(p)}</span>
                 </label>
               {/each}
             </div>
@@ -466,8 +466,8 @@
                 {/if}
               </div>
               <textarea dir="auto"
-                class="input"
-                rows="2"
+                class="grow input"
+                style:--min-rows={3}
                 data-testid="matrix-prompt-task"
                 aria-label="Prompt {i + 1} task"
                 placeholder="What the agent should do…"
@@ -786,6 +786,6 @@
   .pf-fail { background: var(--danger-soft); color: var(--danger); }
   .pf-partial { background: var(--warning-soft); color: var(--warning); }
   .pf-none { background: var(--surface-2); color: var(--text-dim); }
-  .grow { flex: 1; }
+  .grow:not(textarea) { flex: 1; }
   .mono { font-family: var(--font-mono); }
 </style>

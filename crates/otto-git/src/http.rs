@@ -20,7 +20,7 @@ use otto_core::api::{
     UpdateGitAccountReq, UpdatePrReq, UpdateRepoReq, WorktreeInfo,
 };
 use otto_core::auth::{authorize_owner, AuthUser, RoleChecker};
-use otto_core::domain::{GitAccount, GitProviderKind, Repo, WorkspaceRole};
+use otto_core::domain::{GitAccount, GitProviderKind, Repo, User, WorkspaceRole};
 use otto_core::event::{Event, ResourceOp};
 use otto_core::keyed_lock::KeyedLocks;
 use otto_core::secrets::SecretStore;
@@ -1257,6 +1257,25 @@ fn announce_repo(s: &Arc<dyn GitCtx>, op: ResourceOp, workspace_id: &Id, repo_id
         user_id: None,
         origin: None,
     });
+}
+
+/// Register the work tree holding `path` in workspace `ws_id` (idempotent:
+/// what `POST /workspaces/{id}/repos` with a `path` does). The caller has
+/// checked that `user` may add repositories there.
+pub async fn register_local_repo(
+    s: &dyn GitCtx,
+    user: &User,
+    ws_id: &Id,
+    path: &str,
+) -> Result<Repo> {
+    let req = AddRepoReq {
+        path: Some(path.into()),
+        clone_url: None,
+        name: None,
+        git_account_id: None,
+        clone_dir: None,
+    };
+    register_repo(s, &AuthUser(user.clone()), ws_id, path, &req).await
 }
 
 async fn register_repo(

@@ -167,18 +167,21 @@ for (const scenario of ['empty', 'retry', 'close-pending'] as const) {
     await page.route('**/api/v1/telemetry/overview?*', (route) => route.fulfill({ json: {
       operations: [{ component: 'git', name: 'http.server', count: 2, p50_ms: 1, p95_ms: 3, max_ms: 4, errors: 0, trace_id: traceId }], resources: [],
     } }));
+    // Reads repeat a 503 by themselves right after boot: unavailable until
+    // Retry; `calls` counts what is asked from then on.
+    let unavailable = true;
     let calls = 0;
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
     await page.route(`**/api/v1/telemetry/traces/${traceId}`, async (route) => {
-      calls++;
       if (scenario === 'empty') return route.fulfill({ json: [] });
-      if (calls === 1) return route.fulfill({ status: 503, json: { message: 'Fixture trace unavailable' } });
+      if (unavailable) return route.fulfill({ status: 503, json: { message: 'Fixture trace unavailable' } });
+      calls++;
       if (scenario === 'close-pending') await pending;
       await route.fulfill({ json: [{ trace_id: traceId, span_id: 'b'.repeat(16), parent_span_id: null, name: 'http.server', component: 'git', duration_ms: 3, status: 'ok' }] });
     });
     await page.goto('/#/usage/otto');
-    await page.getByRole('button', { name: 'Trace', exact: true }).click();
+    await page.getByRole('button', { name: 'Trace slowest git http.server call', exact: true }).click();
     const dialog = page.getByRole('dialog', { name: 'Trace detail', exact: true });
     if (scenario === 'empty') {
       await expect(dialog).toContainText('This trace has expired or has not reached local storage yet.');
@@ -189,11 +192,12 @@ for (const scenario of ['empty', 'retry', 'close-pending'] as const) {
       return;
     }
     await expect(dialog).toContainText('Fixture trace unavailable');
+    unavailable = false;
     await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
     if (scenario === 'retry') {
       await expect(dialog.locator('.trace-list')).toContainText('http.server');
     } else {
-      await expect.poll(() => calls).toBe(2);
+      await expect.poll(() => calls).toBe(1);
       await page.keyboard.press('Escape');
       await expect(dialog).toHaveCount(0);
       const response = page.waitForResponse((response) => response.url().endsWith(`/telemetry/traces/${traceId}`) && response.status() === 200);
@@ -201,9 +205,9 @@ for (const scenario of ['empty', 'retry', 'close-pending'] as const) {
       await (await response).finished();
       await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       await expect(dialog).toHaveCount(0);
-      await page.getByRole('button', { name: 'Trace', exact: true }).click();
+      await page.getByRole('button', { name: 'Trace slowest git http.server call', exact: true }).click();
       await expect(dialog.locator('.trace-list')).toContainText('http.server');
     }
-    expect(calls).toBe(scenario === 'retry' ? 2 : 3);
+    expect(calls).toBe(scenario === 'retry' ? 1 : 2);
   });
 }

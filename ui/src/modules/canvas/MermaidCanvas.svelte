@@ -358,7 +358,7 @@
       </div>
 
       <div class="mode-bar">
-        <span class="mode-chip"><Icon name="branch" size={12} /> Mermaid{#if readonly} · Preview{/if}</span>
+        <span class="mode-chip"><Icon name="branch" size={12} /> Mermaid{#if readonly}{' · '}Preview{/if}</span>
         {#if !readonly}
           <button
             class="code-toggle"

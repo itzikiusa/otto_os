@@ -696,11 +696,12 @@ code: `crates/otto-channels/src/slack_api.rs` + `slack_tools.rs` +
 you enable them in the **MCP Control Plane** (Channels group).
 Enabling a tool lets an agent request a call. Bot posts and reactions ask
 by default. An auto-approve rule can cover bot calls in one thread, one
-workspace or everywhere. Acting as you asks by default. To allow future
-posts or reactions in one channel, open the Slack tool in MCP, choose
-**Check Slack approval rules → As you**, enter the channel, then choose
-**Check policy → Allow this channel as you…**. Confirm the account and
-channel. Each action needs its own rule. DMs and `slack_mark_unread` always ask. The card identifies the account and destination.
+workspace or everywhere. Acting as you asks by default, whatever the bot
+rules say. To allow every channel and DM, open the Slack tool's **Details**
+in MCP and turn on **As you: send without asking**. To allow one channel,
+choose **Check Slack approval rules → As you** there, enter the channel, then
+choose **Check policy → Allow this channel as you…**. Each action (posts,
+reactions) needs its own rule. File uploads and `slack_mark_unread` always ask. The card identifies the account and destination.
 Otto resolves the Slack team ID before asking. Changing the default cannot
 move that approval to another team. If an `@handle` matches several members
 or the directory is incomplete, choose a member ID with `slack_find_user`

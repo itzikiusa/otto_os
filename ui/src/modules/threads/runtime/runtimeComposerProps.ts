@@ -3,6 +3,7 @@ import type { Snippet } from 'svelte';
 import type { RuntimeAccessMode, TurnItem } from '../../../lib/api/types';
 import type { RuntimeComposerTestIds, RuntimeHostCommands } from '../../../lib/runtimeThreadPort';
 import type { ComposerSlashCommand } from '../../../lib/slashActions';
+import type { ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
 import type { StartLaunch, StartMeta } from '../startComposer';
 
 export interface RuntimeStartComposerProps {
@@ -45,11 +46,10 @@ export interface RuntimeStartComposerProps {
   onprefilled?: () => void;
   /** Notify the host when the prompt text changes (e.g. worktree branch preview). */
   onpromptchange?: (text: string) => void;
-  /** Flow preset shortcuts: first in the `/` popup (shadowing same-name built-ins), sent as typed. */
-  flowSlash?: readonly ComposerSlashCommand[];
-  /** A flow preset is picked: send launches it (with any attached images
-   *  and PDFs), the preset picks every role's agent, and Ask several doesn't apply. */
-  flowActive?: boolean;
+  /** Offer "Send to Factory…" in the + menu (Threads): the draft moves to a new work item. */
+  onfactory?: (draft: { request: string; attachments: ComposerFile[] }) => void;
+  /** Flow shortcuts for the `/` popup's "Send to Factory" group. */
+  flows?: readonly ComposerSlashCommand[];
 }
 
 export interface RuntimeThreadProps {

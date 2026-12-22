@@ -1,23 +1,32 @@
 <script lang="ts">
-  // Ship: before a pull request exists, a way into the Open pull request sheet
-  // (preview → confirm, always — even hands-off never opens one by itself);
-  // after, the PR's number, title and state linking out. Otto never merges.
+  // Ship: the gate above it says why none can be opened, or opens the pull request sheet (preview → confirm,
+  // always — even hands-off never opens one by itself); after that, the PR's
+  // number, title and state linking out. An item finished
+  // without one says where its work is and how to bring it into the checkout.
+  // Otto never merges.
   //
   // Merged or closed on the Git host: nobody tells Otto, so while this view is
   // showing it asks the host on open and every two minutes, until the pull
   // request is merged or closed. A failed read keeps the last known state.
-  import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
-  import { openExternal } from '../../lib/external';
   import { untrack } from 'svelte';
+  import { shortenHomePath } from '../../lib/homePath';
+  import Icon from '../../lib/components/Icon.svelte';
+  import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
+  import { copyWithToast } from '../../lib/clipboard';
+  import { openExternal } from '../../lib/external';
   import { gitApi } from '../../lib/api/git';
   import { usePageActive } from '../../lib/pageActive.svelte';
   import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
-  import type { FactoryItemDetail, FactoryPrRef } from '../../lib/api/types';
+  import type { FactoryItemDetail, FactoryPrRef, FlowRunSnapshot } from '../../lib/api/types';
   import { prStateOnHost } from './factoryModel';
-  import PrSheet from './PrSheet.svelte';
+  import { bringHome } from './factoryRun';
 
-  let { item }: { item: FactoryItemDetail } = $props();
-  let sheet = $state(false);
+  interface Props {
+    item: FactoryItemDetail;
+    run?: FlowRunSnapshot | null;
+    canEdit: boolean;
+  }
+  let { item, run = null, canEdit }: Props = $props();
   const isPageActive = usePageActive();
   let onHost = $state.raw<{ url: string; state: FactoryPrRef['state'] } | null>(null);
   const prState = $derived(item.pr && onHost?.url === item.pr.url ? onHost.state : item.pr?.state);
@@ -36,11 +45,29 @@
     return true;
   }
   const STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
-  const ready = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
+  const gated = $derived(item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
+  const reviewed = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || gated);
+  const finished = $derived(item.state === 'done');
+  const ended = $derived(item.state === 'stopped' || item.state === 'failed');
+  /** The work stays where it is: it is finished without a pull request, or none can be opened. */
+  const here = $derived(finished || (gated && item.pull_request?.can_open === false));
+  const repo = $derived(run?.run.cwd ?? null);
+  const commands = $derived(here && item.branch && repo ? bringHome(repo, item.branch, item.changes.base ?? run?.run.base_branch ?? null) : null);
 </script>
 
+{#snippet command(what: string, line: string, testid: string)}
+  <div class="cmd">
+    <span>{what}</span>
+    <div class="cmd-line"><code class="mono" dir="ltr" data-testid={testid}>{line}</code>
+      <button type="button" class="icon-btn" aria-label="Copy the command: {what}" title="Copy" onclick={() => void copyWithToast(line, 'Command')}><Icon name="copy" size={14} /></button></div>
+  </div>
+{/snippet}
+
 <div class="ship" data-testid="view-ship">
-  {#if item.pr}
+  {#if item.folder}
+    <p>There is no pull request: this folder is not in Git.</p>
+    <p class="dim">Agents change the files in <code class="mono" dir="ltr">{shortenHomePath(item.folder)}</code> directly, so what they did is already there.</p>
+  {:else if item.pr}
     <div class="pr-card">
       <StatusGlyph status={prState === 'merged' ? 'success' : prState === 'closed' ? 'idle' : 'running'} size={16} />
       <div class="pr-text">
@@ -48,18 +75,35 @@
         <span class="dim">{STATE[prState ?? item.pr.state]}</span>
       </div>
     </div>
+    <p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>
   {:else}
-    <p class="dim">{ready ? 'Review is done. Read what will be sent, then open the pull request.' : 'The pull request can be opened once review is done.'}</p>
-    <div><button type="button" class="btn" data-testid="ship-open-sheet" onclick={() => (sheet = true)}>Review pull request…</button></div>
+    {#if here}
+      <div data-testid="ship-where">
+        <p>{finished ? 'Finished without a pull request. ' : ''}{#if item.branch}The work is on branch <code class="mono" dir="ltr">{item.branch}</code>{#if repo}{' '}of <code class="mono" dir="ltr">{shortenHomePath(repo)}</code>{/if}. Your checkout does not have it.{:else}The changes are in your checkout{#if repo}, <code class="mono" dir="ltr">{shortenHomePath(repo)}</code>{/if}. Commit them when you are ready.{/if}</p>
+      </div>
+      {#if commands}
+        <div class="cmds">
+          <p class="dim">Otto does not merge it for you. In a terminal:</p>
+          {@render command('See what it changes', commands.look, 'ship-cmd-look')}
+          {@render command('Bring it into the branch you have checked out', commands.merge, 'ship-cmd-merge')}
+        </div>
+      {/if}
+    {:else if ended}
+      <p class="dim">This ended before it was ready to ship.</p>
+    {:else if !gated || !canEdit}
+      <p class="dim">{gated ? 'It waits for someone who can open the pull request.' : reviewed ? 'Review is done. The pull request can be opened when the run has finished.' : 'The pull request can be opened once review is done.'}</p>
+    {/if}
   {/if}
-  <p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>
 </div>
-{#if sheet}<PrSheet {item} onclose={() => (sheet = false)} />{/if}
 
 <style>
   .ship { display: flex; flex-direction: column; gap: var(--sp-5); font-size: var(--fs-m); max-inline-size: var(--read-col); }
   .ship p { margin: 0; }
   .dim { color: var(--text-dim); }
+  .cmds, .cmd { display: flex; flex-direction: column; gap: var(--sp-4); min-inline-size: 0; }
+  .cmd { gap: var(--sp-2); }
+  .cmd-line { display: flex; gap: var(--sp-2); align-items: center; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-s); background: var(--surface-2); }
+  .cmd-line code { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; font-size: var(--fs-s); }
   .pr-card { display: flex; gap: var(--sp-4); align-items: flex-start; padding: var(--sp-5); border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); }
   .pr-text { display: flex; flex-direction: column; gap: var(--sp-1); min-inline-size: 0; }
   .link { border: 0; background: none; padding: 0; color: var(--accent-text); font: inherit; font-weight: 500; text-align: start; cursor: pointer; }

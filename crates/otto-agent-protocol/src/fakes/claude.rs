@@ -843,6 +843,14 @@ pub fn main() {
                         text_message(&mid, &format!("mode: {mode}"));
                         result_ok();
                     }
+                    // `cost 0.5`: the session's running total is 0.5 already.
+                    "cost" => {
+                        cost = secs;
+                        text_message(&mid, "counted");
+                        out(
+                            json!({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":cost}),
+                        );
+                    }
                     _ => {
                         text_message(&mid, &format!("echo: {text}"));
                         // Claude Code sums the process's cost on every result.

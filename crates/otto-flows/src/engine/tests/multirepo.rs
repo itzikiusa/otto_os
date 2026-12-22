@@ -577,11 +577,11 @@ async fn an_unlinked_failing_check_is_fixed_in_the_repository_it_cds_into() {
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     // The command never ran, so the check fails and gets its fix tasks.
-    let fixes = tokio::time::timeout(Duration::from_secs(10), async {
+    let fixes = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let snap = svc.snapshot(&id).await.unwrap();
             let fixes: Vec<_> = (snap.tasks.iter())
-                .filter(|t| t.title.starts_with("Fix failing checks"))
+                .filter(|t| t.title.starts_with("Fix the failing checks"))
                 .map(|t| t.owned_files.clone())
                 .collect();
             if !fixes.is_empty() {

@@ -258,7 +258,7 @@
                   {#if !r.project && r.kind}<span class="sec-kind ellipsis">{r.kind}</span>{/if}
                 {/snippet}
                 {#snippet line3()}
-                  <span class="sec-detail ellipsis" title={r.detail}>{r.detail}</span>
+                  <span class="sec-detail ellipsis" title={r.detail}>{!r.project && r.kind && r.detail.startsWith(`${r.kind} · `) ? r.detail.slice(r.kind.length + 3) : r.detail}</span>
                 {/snippet}
               </InboxRow>
               {#if r.approval}

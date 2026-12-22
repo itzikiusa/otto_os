@@ -232,16 +232,16 @@
       <h5>Check compatibility against latest</h5>
       <p class="muted small">Paste a candidate schema to check it against the latest registered version.</p>
       <textarea
-        class="compat-input"
+        class="compat-input grow"
+        style:--min-rows={8}
         aria-label="Candidate schema"
         dir="ltr"
         bind:value={compatSchema}
         oninput={onCompatInput}
         placeholder={'{"type":"record","name":"...","fields":[...]}'}
-        rows="5"
       ></textarea>
       <div class="compat-row">
-        <button class="btn small" onclick={checkCompat} disabled={compatLoading || !compatSchema.trim()}>
+        <button class="btn small" onclick={checkCompat} disabled={compatLoading || !compatSchema.trim()} title={compatSchema.trim() ? 'Check against the latest version' : 'Paste a schema first'}>
           {compatLoading ? 'Checking…' : 'Check'}
         </button>
         {#if activeCompatResult}
@@ -326,7 +326,7 @@
     font-family: var(--font-mono);
     font-size: var(--fs-s);
     padding: 6px 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);

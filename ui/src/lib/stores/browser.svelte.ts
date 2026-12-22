@@ -436,7 +436,8 @@ class BrowserStore {
     } catch (error) {
       // A failed PATCH leaves the old address in the strip. Restore the
       // matching page instead of presenting the new content under that URL.
-      if (current() && this.activeId === tab.id && this.activeTab?.url === tab.url) {
+      // An address that did not load has none: its error (with Retry) stays.
+      if (page && current() && this.activeId === tab.id && this.activeTab?.url === tab.url) {
         this.page = null;
         this.annotations = [];
         this.annotationsOwner = null;

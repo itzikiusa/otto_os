@@ -347,6 +347,11 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         scope: Path,
     },
     ResourceRule {
+        kind: "factory_settings",
+        routes: &["/workspaces/{}/factory/settings"],
+        scope: Path,
+    },
+    ResourceRule {
         kind: "plugin",
         routes: &[
             "/plugin-admin/install",
