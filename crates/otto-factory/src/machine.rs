@@ -21,6 +21,8 @@ pub struct ItemFacts {
     /// Why the run could not start.
     pub error: Option<String>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// Works in a folder outside Git: there is no pull request to open.
+    pub outside_git: bool,
 }
 
 /// A person's stored call on a finding.
@@ -466,15 +468,32 @@ pub fn wanted_gates(
             key: "open_pr".into(),
             stage: FactoryStage::Ship,
             kind: GateKind::OpenPr,
-            title: "Ready for a pull request".into(),
+            title: if facts.outside_git {
+                "Ready for you to look at".into()
+            } else {
+                "Ready for a pull request".into()
+            },
             body: format!(
-                "{passed} of {} check{} passed; {accepted} known issue{}.",
+                "{passed} of {} check{} passed; {accepted} known issue{}.{}",
                 snap.checks.len(),
                 plural(snap.checks.len()),
-                plural(accepted)
+                plural(accepted),
+                if facts.outside_git {
+                    " The folder is not in Git, so there is no repository to open a pull request in."
+                } else {
+                    ""
+                }
             ),
             reference: None,
-            actions: vec![
+            actions: if facts.outside_git {
+                vec![action(
+                    "finish",
+                    "Finish",
+                    "primary",
+                    Some("Marks the item done; the changes are in your folder".into()),
+                )]
+            } else {
+                vec![
                 action(
                     "open_pr",
                     "Open pull request…",
@@ -496,7 +515,8 @@ pub fn wanted_gates(
                             .into(),
                     }),
                 ),
-            ],
+            ]
+            },
         });
     }
     out

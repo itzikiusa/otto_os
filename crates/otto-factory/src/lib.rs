@@ -8,15 +8,24 @@
 //! the `/factory` router behind [`FactoryCtx`] (otto-server's
 //! `modules/ctx_impls.rs`). Slice 1 never merges or deploys, and never
 //! opens a pull request without a person's confirmation.
+//!
+//! `place` says where an item may work, `config` and `plan` what it runs
+//! with, `queue` when it starts, `settings` holds the workspace's defaults.
 
 mod actions;
 pub mod config;
 mod detail;
+mod files;
 pub mod honest;
 mod http;
 pub mod machine;
 pub mod mapping;
+mod place;
+mod plan;
+mod queue;
+mod scan;
 pub mod service;
+mod settings;
 pub mod store;
 pub mod types;
 
@@ -27,6 +36,7 @@ use otto_core::event::Event;
 use otto_state::DbPool;
 use tokio::sync::broadcast;
 
+pub use place::Asker;
 pub use service::Factory;
 
 /// What the host gives Factory: the Thread Flows host (its service, roles

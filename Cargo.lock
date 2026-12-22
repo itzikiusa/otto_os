@@ -4544,6 +4544,7 @@ name = "otto-factory"
 version = "0.7.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "chrono",
  "otto-core",
  "otto-flows",

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -22,6 +22,7 @@ use otto_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::place::Asker;
 use crate::service::Factory;
 use crate::store::{ItemRow, ListFilter};
 use crate::types::*;
@@ -30,11 +31,26 @@ type S = State<Arc<Factory>>;
 type Auth = Option<Extension<AuthContext>>;
 
 pub fn router(factory: Arc<Factory>) -> Router {
+    // Attachments travel in the body, as in the thread-flows start route.
+    let attached = DefaultBodyLimit::max(28 * 1024 * 1024);
     Router::new()
-        .route("/workspaces/{wid}/factory/items", get(list).post(create))
+        .route(
+            "/workspaces/{wid}/factory/items",
+            get(list).post(create).layer(attached),
+        )
+        .route(
+            "/workspaces/{wid}/factory/preview",
+            post(preview).layer(attached),
+        )
+        .route("/workspaces/{wid}/factory/repos", get(repos))
+        .route(
+            "/workspaces/{wid}/factory/settings",
+            get(settings).put(save_settings),
+        )
+        .route("/workspaces/{wid}/factory/runs", get(earlier_runs))
         .route(
             "/factory/items/{id}",
-            get(detail).patch(patch).delete(delete),
+            get(detail).patch(patch).delete(delete).layer(attached),
         )
         .route("/factory/items/{id}/control", post(control))
         .route("/factory/items/{id}/gates/{gate_id}", post(resolve))
@@ -105,7 +121,17 @@ async fn workspace(
             "credential is scoped to another workspace".into(),
         ));
     }
-    f.ctx.flows_ctx().roles().check(user, wid, role).await
+    f.ctx.flows_ctx().roles().check(user, wid, role).await?;
+    f.opened();
+    Ok(())
+}
+
+fn asker<'a>(user: &'a User, auth: Option<&AuthContext>) -> Asker<'a> {
+    Asker {
+        user,
+        person: auth.is_some_and(AuthContext::is_person),
+        human: auth.is_some_and(AuthContext::is_human),
+    }
 }
 
 async fn item(
@@ -155,7 +181,8 @@ async fn list(
         .store
         .items(&wid, q.state.unwrap_or_default(), limit)
         .await?;
-    let items: Vec<_> = rows.iter().map(|r| f.summary(r)).collect();
+    let view = f.queue_view(&wid).await?;
+    let items: Vec<_> = rows.iter().map(|r| f.summary(r, &view)).collect();
     Ok(Json(json!({"items": items})))
 }
 
@@ -167,9 +194,76 @@ async fn create(
     Json(req): Json<CreateFactoryItemReq>,
 ) -> ApiResult<(StatusCode, Json<FactoryItemDetail>)> {
     workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
-    let person = auth.as_deref().is_some_and(AuthContext::is_person);
-    let row = f.create(&user, person, &wid, req).await?;
+    let row = f.create(asker(&user, auth.as_deref()), &wid, req).await?;
     Ok((StatusCode::CREATED, Json(f.detail(&row).await?)))
+}
+
+async fn preview(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(wid): Path<Id>,
+    Json(req): Json<CreateFactoryItemReq>,
+) -> ApiResult<Json<FactoryPreview>> {
+    workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
+    let who = asker(&user, auth.as_deref());
+    Ok(Json(f.preview(who, &wid, req).await?))
+}
+
+#[derive(Default, Deserialize)]
+struct ReposQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn repos(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(wid): Path<Id>,
+    Query(q): Query<ReposQuery>,
+) -> ApiResult<Json<FactoryRepos>> {
+    workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Viewer).await?;
+    let who = asker(&user, auth.as_deref());
+    let limit = q.limit.unwrap_or(200).clamp(1, 1_000);
+    let q = q.q.unwrap_or_default();
+    Ok(Json(f.repos(who, &wid, &q, limit).await?))
+}
+
+async fn settings(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(wid): Path<Id>,
+) -> ApiResult<Json<FactorySettingsView>> {
+    workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Viewer).await?;
+    Ok(Json(f.settings_view(&wid).await?))
+}
+
+async fn save_settings(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(wid): Path<Id>,
+    Json(req): Json<FactorySettings>,
+) -> ApiResult<Json<FactorySettingsView>> {
+    workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
+    // They decide which models run, how many and where Otto looks: an agent
+    // may not loosen its own limits.
+    person_only(auth.as_deref(), "change the Factory settings")?;
+    f.save_settings(asker(&user, auth.as_deref()), &wid, req)
+        .await?;
+    Ok(Json(f.settings_view(&wid).await?))
+}
+
+async fn earlier_runs(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(wid): Path<Id>,
+) -> ApiResult<Json<Value>> {
+    workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Viewer).await?;
+    Ok(Json(json!({"runs": f.earlier_runs(&wid).await?})))
 }
 
 async fn detail(
@@ -190,7 +284,7 @@ async fn patch(
     Json(req): Json<PatchFactoryItemReq>,
 ) -> ApiResult<Json<FactoryItemDetail>> {
     let row = item(&f, &user, auth.as_deref(), &id, WorkspaceRole::Editor).await?;
-    f.patch(&row, req).await?;
+    f.patch(&row, asker(&user, auth.as_deref()), req).await?;
     fresh(&f, &id).await
 }
 
@@ -217,8 +311,7 @@ async fn control(
     // Stop, resume and retry redirect the run and are logged as the person:
     // an agent's credential (the run's own, too) may not do them.
     person_only(auth.as_deref(), "control the item")?;
-    let person = auth.as_deref().is_some_and(AuthContext::is_person);
-    f.control(&row, &user, person, req).await?;
+    f.control(&row, asker(&user, auth.as_deref()), req).await?;
     fresh(&f, &id).await
 }
 

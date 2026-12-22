@@ -1,4 +1,5 @@
-//! SQLite persistence (migration 0313): items, gates, log and finding marks.
+//! SQLite persistence (migrations 0313 and 0318): items, their start queue,
+//! gates, log, finding marks and the workspace settings.
 
 use std::collections::HashMap;
 
@@ -6,6 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use otto_core::{Error, Id, Result, new_id};
 use otto_state::DbPool;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{Row, sqlite::SqliteRow};
 
 use crate::machine::{Derived, Mark, StoredGate, WantedGate};
@@ -35,6 +37,47 @@ pub struct Cached {
     pub result: Option<FactoryResult>,
 }
 
+/// Who a run starts for: the item's creator, or the person who later queued
+/// or started it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartAs {
+    pub user: Id,
+    /// At this Mac ([`AuthContext::is_person`](otto_core::auth::AuthContext)).
+    pub person: bool,
+    /// A signed-in person's own credential, not an agent's.
+    pub human: bool,
+}
+
+/// An attachment kept for a waiting item (`<dir>/<item>/<file>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeptFile {
+    pub name: Option<String>,
+    pub mime: String,
+    pub bytes: u64,
+    pub file: String,
+}
+
+/// `extras_json`: what the run is handed besides the request, and what only
+/// the daemon needs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extras {
+    pub skills: Vec<String>,
+    pub links: Vec<String>,
+    pub instructions: String,
+    pub attachments: Vec<KeptFile>,
+    /// Who created the item (`None` on items from before 0318).
+    pub created_as: Option<StartAs>,
+    pub start_as: Option<StartAs>,
+    /// A picked repository that is registered in another workspace (a
+    /// checkout has one home), so only this item may work in it from here.
+    pub picked: Option<String>,
+    /// The flow the run was started with.
+    pub ran: Option<FlowRef>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ItemRow {
     pub id: Id,
@@ -62,9 +105,29 @@ pub struct ItemRow {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    pub flow_id: Option<Id>,
+    pub config: Option<Value>,
+    pub extras: Extras,
+    pub folder: Option<String>,
+    /// Waits in the start queue.
+    pub auto_start: bool,
+    /// The run being started right now.
+    pub starting_run_id: Option<Id>,
 }
 
 impl ItemRow {
+    /// The folder a person picked for this item, if it needs that pick.
+    pub fn picked(&self) -> Option<&str> {
+        self.folder.as_deref().or(self.extras.picked.as_deref())
+    }
+
+    /// Not started, not being started and not settled: its set-up may change.
+    pub fn waits(&self) -> bool {
+        self.state == FactoryState::Queued
+            && self.flow_run_id.is_none()
+            && self.starting_run_id.is_none()
+    }
+
     pub fn key(&self) -> String {
         format!("F-{}", self.seq)
     }
@@ -100,17 +163,26 @@ impl ItemRow {
             created_at: parse_ts(Some(get("created_at")?)).unwrap_or_default(),
             updated_at: parse_ts(Some(get("updated_at")?)).unwrap_or_default(),
             finished_at: parse_ts(opt("finished_at")?),
+            flow_id: opt("flow_id")?,
+            config: opt("config_json")?.and_then(|j| serde_json::from_str(&j).ok()),
+            extras: opt("extras_json")?
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default(),
+            folder: opt("folder")?,
+            auto_start: r.try_get::<i64, _>("auto_start").map_err(db)? != 0,
+            starting_run_id: opt("starting_run_id")?,
         })
     }
 }
 
 /// A new item's fields.
 pub struct NewItem {
+    pub id: Id,
     pub workspace_id: Id,
     pub title: String,
     pub kind: FactoryKind,
     pub request: String,
-    pub repo_id: Id,
+    pub repo_id: Option<Id>,
     pub repo_name: String,
     pub base_branch: Option<String>,
     pub depth: FactoryDepth,
@@ -119,6 +191,22 @@ pub struct NewItem {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub created_by: Id,
+    pub flow_id: Option<Id>,
+    pub config: Option<Value>,
+    pub extras: Extras,
+    pub folder: Option<String>,
+    /// Joins the start queue.
+    pub auto_start: bool,
+}
+
+/// What an item's set-up becomes ([`Store::set_setup`]).
+pub struct Setup {
+    pub kind: FactoryKind,
+    pub depth: FactoryDepth,
+    pub autonomy: FactoryAutonomy,
+    pub flow_id: Option<Id>,
+    pub config: Option<Value>,
+    pub extras: Extras,
 }
 
 /// The list's `state` filter.
@@ -157,6 +245,15 @@ pub struct Store {
 }
 
 const FINISHED: &str = "('done','stopped','failed')";
+/// Items in the start queue; they start in the order [`QUEUE_ORDER`].
+const WAITS: &str = "archived_at IS NULL AND auto_start = 1 AND state = 'queued'
+     AND flow_run_id IS NULL AND starting_run_id IS NULL";
+const QUEUE_ORDER: &str = "enqueued_at, seq";
+/// Items that hold a slot: being started, or with a run that is not paused or
+/// settled.
+const HOLDS_SLOT: &str =
+    "archived_at IS NULL AND (starting_run_id IS NOT NULL OR (flow_run_id IS NOT NULL
+     AND state IN ('queued','running','needs_you','waiting','failing')))";
 
 impl Store {
     pub fn new(pool: DbPool) -> Self {
@@ -164,7 +261,7 @@ impl Store {
     }
 
     pub async fn create(&self, item: NewItem) -> Result<ItemRow> {
-        let id = new_id();
+        let id = item.id.clone();
         let now = ts(Utc::now());
         // The UNIQUE (workspace_id, seq) settles two concurrent creates: the
         // loser takes the next number.
@@ -172,9 +269,10 @@ impl Store {
             let inserted = sqlx::query(
                 "INSERT INTO factory_items (id, workspace_id, seq, title, kind, request, repo_id,
                    repo_name, base_branch, depth, autonomy, source_json, provider, model,
-                   created_by, created_at, updated_at)
+                   created_by, created_at, updated_at, flow_id, config_json, extras_json, folder,
+                   auto_start, enqueued_at)
                  VALUES (?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM factory_items WHERE workspace_id = ?),
-                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(&id)
             .bind(&item.workspace_id)
@@ -193,6 +291,12 @@ impl Store {
             .bind(&item.created_by)
             .bind(&now)
             .bind(&now)
+            .bind(&item.flow_id)
+            .bind(item.config.as_ref().map(Value::to_string))
+            .bind(serde_json::to_string(&item.extras)?)
+            .bind(&item.folder)
+            .bind(item.auto_start)
+            .bind(item.auto_start.then_some(&now))
             .execute(self.pool.writer())
             .await;
             match inserted {
@@ -286,9 +390,206 @@ impl Store {
         Ok(rev.max(0) as u64)
     }
 
+    /// The started run: it takes over the slot its claim held.
     pub async fn set_run(&self, id: &str, run: &str) -> Result<u64> {
-        self.bump(id, "flow_run_id = ?, error = NULL", vec![Some(run.into())])
+        self.bump(
+            id,
+            "flow_run_id = ?, error = NULL, starting_run_id = NULL, auto_start = 0",
+            vec![Some(run.into())],
+        )
+        .await
+    }
+
+    /// Claim the oldest waiting item of the workspace for `run` when fewer
+    /// than `max` items hold a slot. One statement, so two claims never take
+    /// the same item nor the same last slot.
+    pub async fn claim_next(&self, wid: &str, run: &str, max: u32) -> Result<Option<Id>> {
+        let sql = format!(
+            "UPDATE factory_items SET starting_run_id = ?1, rev = rev + 1, updated_at = ?2
+             WHERE id = (SELECT id FROM factory_items WHERE workspace_id = ?3 AND {WAITS}
+                         ORDER BY {QUEUE_ORDER} LIMIT 1)
+               AND (SELECT COUNT(*) FROM factory_items WHERE workspace_id = ?3 AND {HOLDS_SLOT}) < ?4
+             RETURNING id"
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(run)
+            .bind(ts(Utc::now()))
+            .bind(wid)
+            .bind(max)
+            .fetch_optional(self.pool.writer())
             .await
+            .map_err(db)
+    }
+
+    /// Claim this item for `run`, whatever the limit; false when it does not
+    /// wait any more.
+    pub async fn claim(&self, id: &str, run: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_items SET starting_run_id = ?, rev = rev + 1, updated_at = ?
+             WHERE id = ? AND archived_at IS NULL AND state = 'queued'
+               AND flow_run_id IS NULL AND starting_run_id IS NULL",
+        )
+        .bind(run)
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// Give a claim back: the item waits in the queue, where it was.
+    pub async fn requeue(&self, id: &str) -> Result<u64> {
+        self.bump(
+            id,
+            "starting_run_id = NULL, auto_start = 1, enqueued_at = COALESCE(enqueued_at, ?)",
+            vec![Some(ts(Utc::now()))],
+        )
+        .await
+    }
+
+    /// Put a waiting item at the end of the start queue (it keeps its place
+    /// when it is in it already); false when it does not wait.
+    pub async fn enqueue(&self, id: &str, extras: &Extras) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_items SET auto_start = 1, extras_json = ?, rev = rev + 1, updated_at = ?,
+               enqueued_at = CASE WHEN auto_start = 1 THEN enqueued_at ELSE ? END
+             WHERE id = ? AND archived_at IS NULL AND state = 'queued'
+               AND flow_run_id IS NULL AND starting_run_id IS NULL",
+        )
+        .bind(serde_json::to_string(extras)?)
+        .bind(ts(Utc::now()))
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The items whose start was cut short (a restart), with the run meant.
+    pub async fn claimed(&self) -> Result<Vec<(Id, Id)>> {
+        sqlx::query_as(
+            "SELECT id, starting_run_id FROM factory_items
+             WHERE archived_at IS NULL AND starting_run_id IS NOT NULL",
+        )
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)
+    }
+
+    /// The workspace's start queue, first to start first.
+    pub async fn waiting(&self, wid: &str) -> Result<Vec<Id>> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM factory_items WHERE workspace_id = ? AND {WAITS} ORDER BY {QUEUE_ORDER}"
+        )))
+        .bind(wid)
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)
+    }
+
+    /// How many items hold a slot.
+    pub async fn holding(&self, wid: &str) -> Result<u32> {
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM factory_items WHERE workspace_id = ? AND {HOLDS_SLOT}"
+        )))
+        .bind(wid)
+        .fetch_one(self.pool.reader())
+        .await
+        .map_err(db)?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// Every workspace with a start queue.
+    pub async fn queues(&self) -> Result<Vec<Id>> {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT workspace_id FROM factory_items WHERE {WAITS}"
+        )))
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)
+    }
+
+    /// Bump `rev` without a change of the row (its place in the queue moved).
+    pub async fn touch(&self, id: &str) -> Result<u64> {
+        self.bump(id, "error = error", Vec::new()).await
+    }
+
+    /// Replace the set-up of an item that still waits; false when it started
+    /// meanwhile.
+    pub async fn set_setup(&self, id: &str, setup: &Setup) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_items SET kind = ?, depth = ?, autonomy = ?, flow_id = ?,
+               config_json = ?, extras_json = ?, rev = rev + 1, updated_at = ?
+             WHERE id = ? AND archived_at IS NULL AND state = 'queued'
+               AND flow_run_id IS NULL AND starting_run_id IS NULL",
+        )
+        .bind(setup.kind.as_str())
+        .bind(setup.depth.as_str())
+        .bind(setup.autonomy.as_str())
+        .bind(&setup.flow_id)
+        .bind(setup.config.as_ref().map(Value::to_string))
+        .bind(serde_json::to_string(&setup.extras)?)
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    pub async fn set_extras(&self, id: &str, extras: &Extras) -> Result<u64> {
+        let extras = serde_json::to_string(extras)?;
+        self.bump(id, "extras_json = ?", vec![Some(extras)]).await
+    }
+
+    /// When each repository or folder last had an item in any workspace.
+    pub async fn last_used(&self) -> Result<Vec<(String, DateTime<Utc>)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT p, MAX(at) FROM (
+               SELECT COALESCE(i.folder, r.path) AS p, i.created_at AS at
+                 FROM factory_items i LEFT JOIN repos r ON r.id = i.repo_id
+               UNION ALL SELECT cwd, created_at FROM thread_flow_runs)
+             WHERE p IS NOT NULL GROUP BY p",
+        )
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(p, at)| Some((p, parse_ts(Some(at))?)))
+            .collect())
+    }
+
+    /// The workspace's settings; the defaults when it never saved any.
+    pub async fn settings(&self, wid: &str) -> Result<FactorySettings> {
+        let json: Option<String> =
+            sqlx::query_scalar("SELECT settings_json FROM factory_settings WHERE workspace_id = ?")
+                .bind(wid)
+                .fetch_optional(self.pool.reader())
+                .await
+                .map_err(db)?;
+        Ok(json
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default())
+    }
+
+    pub async fn save_settings(&self, wid: &str, s: &FactorySettings, by: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO factory_settings (workspace_id, settings_json, updated_at, updated_by)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (workspace_id) DO UPDATE SET settings_json = excluded.settings_json,
+               updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        )
+        .bind(wid)
+        .bind(serde_json::to_string(s)?)
+        .bind(ts(Utc::now()))
+        .bind(by)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(())
     }
 
     /// Record the derived summary (and state) computed from the run.
@@ -329,10 +630,26 @@ impl Store {
     ) -> Result<u64> {
         self.bump(
             id,
-            "state = ?, error = ?, finished_at = ?",
+            "state = ?, error = ?, finished_at = ?, auto_start = 0, starting_run_id = NULL",
             vec![Some(state.as_str().into()), error, Some(ts(Utc::now()))],
         )
         .await
+    }
+
+    /// Stop an item that waits; false when it started (or is starting).
+    pub async fn stop_waiting(&self, id: &str) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_items SET state = 'stopped', auto_start = 0, finished_at = ?1,
+               rev = rev + 1, updated_at = ?1
+             WHERE id = ?2 AND archived_at IS NULL AND state = 'queued'
+               AND flow_run_id IS NULL AND starting_run_id IS NULL",
+        )
+        .bind(ts(Utc::now()))
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
     }
 
     pub async fn finish_without_pr(&self, id: &str) -> Result<u64> {

@@ -789,6 +789,9 @@ GET /workspaces/{wid}/db/dashboards	ws viewer · — · Dashboard[]
 GET /workspaces/{wid}/db/saved-queries	ws viewer · — · SavedQuery[] — each carries builder (the visual builder's canvas, opaque JSON, or null for a text query)
 GET /workspaces/{wid}/db/widgets	ws viewer · — · Widget[]
 GET /workspaces/{wid}/factory/items
+GET /workspaces/{wid}/factory/repos
+GET /workspaces/{wid}/factory/runs
+GET /workspaces/{wid}/factory/settings
 GET /workspaces/{wid}/goals	ws viewer (Workflows View) · — · Array: goal runs (each goal workflow's latest run, newest goal first, at most 50: {id: <run id>, run_id, workflow_id, name, state, started_at, ended_at}) followed by the workspace's older loops ({id, name, status, legacy: true}). The directory list route of kind goal
 GET /workspaces/{wid}/mcp/allowlist	mcp:view + ws viewer · — · McpAllowlistEntry[]
 GET /workspaces/{wid}/mcp/code-search	mcp:view + ws viewer · ?q=&path=&max= · {query, root, matches, truncated, stopped} — runs off the async workers; stops early at 20 000 entries, 64 MiB read or 10 s (truncated: true, stopped: "walk_limit"\|"byte_budget"\|"time_budget") and when the request is dropped; stopped: null when it covered the tree or hit max
@@ -1610,6 +1613,7 @@ POST /workspaces/{wid}/db/dashboards	ws editor · CreateDashboardReq · Dashboar
 POST /workspaces/{wid}/db/saved-queries	ws editor · NewSavedQueryReq {name, statement, connection_id?, builder?} · SavedQuery
 POST /workspaces/{wid}/db/widgets	ws editor · CreateWidgetReq · Widget
 POST /workspaces/{wid}/factory/items
+POST /workspaces/{wid}/factory/preview
 POST /workspaces/{wid}/goals	ws editor (Workflows Edit) · GoalSpec (+ from?: "insights") · GoalStartResp {workflow, run}. 400 naming the field (title 1–120, goal 1–8,000, criteria 1–40 with unique [a-z0-9-] ids, a command / rule criterion needs its command / rule, budget.iterations 1–50, budget.active_s 900–28,800, budget.step_timeout_s 300–7,200), or naming the invalid built …
 POST /workspaces/{wid}/goals/from-loop	ws editor (Workflows Edit) · CreateGoalLoopReq (MCP otto.run_goal_loop; autostart ignored) · {workflow, run, workflow_id, run_id, ignored: ["planner", "digester", "definer"]}; origin_ref = "mcp". Criteria: command → command (verify_cmd, else verify), agent / legacy manual → agent with how = verify, human → human; ids lower-cased to [a-z0-9-]; limit…
 POST /workspaces/{wid}/mcp/context-packet	mcp:edit + ws viewer · {query?, story_id?, max_excerpts?} · context packet
@@ -1733,6 +1737,7 @@ PUT /workspaces/{id}/integrations/slack/as-me-default	ws viewer, person only · 
 PUT /workspaces/{id}/integrations/{channel}	ws editor + root (bridge sessions and webhook runs act as the owner; non-root → 403) · UpsertIntegrationReq · Integration
 PUT /workspaces/{id}/members	ws admin · SetMembersReq · MemberEntry[] — atomic full replacement; invalid or duplicate users return 400 without changing existing membership
 PUT /workspaces/{id}/self-improvement	ws admin · UpdateSelfImprovementReq · SelfImprovementConfig
+PUT /workspaces/{wid}/factory/settings
 PUT /workspaces/{wid}/mcp/allowlist	mcp:edit + ws editor · {entries:[{server_id,tool_name?,mode}]} · 204
 PUT /workspaces/{wid}/sessions/{sid}/tasks	ws editor + session owner/admin (root) · PutTasksReq {tasks: TaskInput[]} (an object, not a bare array → 422) · AgentTask[] (the replaced list)
 PUT /workspaces/{ws}/vault/vaults/{id}/file	ws editor · {path, content, if_hash?} · {path,size,hash} — create/update a guarded UTF-8 documentation artifact (.yaml/.yml/.json/.d2/.mmd/.txt/.csv, max 4 MiB); parent folders auto-created; same optimistic-concurrency, traversal, hidden-segment, and symlink-escape guards as note writes. Markdown stays on /note; binary files are rejected.
