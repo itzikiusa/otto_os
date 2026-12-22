@@ -25,16 +25,16 @@ export async function controlFlow(
     if (action === 'cancel') {
       const failed = run.status === 'failed';
       const body = failed
-        ? 'This removes the flow’s worktrees, including uncommitted agent changes.'
-        : 'Running agents stop and the flow’s worktrees are removed. Integrated changes stay in your checkout.';
+        ? 'This removes the run’s worktrees, including uncommitted agent changes.'
+        : 'Running agents stop and the run’s worktrees are removed. Changes it already integrated stay.';
       if (!await confirmer.ask(body, {
-        title: failed ? `Discard “${run.title}”?` : `Cancel “${run.title}”?`,
-        confirmLabel: failed ? 'Discard flow' : 'Cancel flow',
+        title: failed ? `Discard “${run.title}”?` : `Stop “${run.title}”?`,
+        confirmLabel: failed ? 'Discard run' : 'Stop run',
         danger: true,
       })) return;
     }
     if (action === 'skip_step') {
-      if (!step || !await confirmer.ask('The flow will continue without completing this step.', {
+      if (!step || !await confirmer.ask('The run continues without completing this step.', {
         title: `Skip “${step.title}”?`,
         confirmLabel: 'Skip step',
         danger: true,
@@ -42,7 +42,7 @@ export async function controlFlow(
     }
     await threadFlows.control(run.id, action, step?.step_key, adoptReply);
   } catch (e) {
-    toastError('Couldn’t change the flow', e);
+    toastError('Couldn’t change the run', e);
   } finally {
     pending.delete(run.id);
   }

@@ -513,15 +513,9 @@ export function clampInt(v: unknown, min: number, max: number, fallback: number)
 // ── Flow Monitor alerts ──────────────────────────────────────────────────
 
 /** The Flow Monitor's views (kept per run). */
-export type MonitorTab = 'checklist' | 'tasks' | 'agents' | 'questions' | 'review' | 'summary';
+export type MonitorTab = 'overview' | 'checklist' | 'tasks' | 'agents' | 'questions' | 'review' | 'summary';
 
-/** The view a run opens on until one is picked: its checklist while it runs
- *  (a run without checks, as older runs are, opens on Tasks). */
-export function defaultMonitorTab(s: FlowRunSnapshot | null | undefined): MonitorTab {
-  return s && runIsLive(s.run.status) && s.checks?.length ? 'checklist' : 'tasks';
-}
-
-/** What the Flow Monitor's tabs flag: checks waiting for the person, open
+/** What the run page's tabs flag: checks waiting for the person, open
  *  questions, findings posted since the Review tab was last looked at
  *  (`seen` = the count then), and whether the run has ended (the Summary is ready). */
 export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { checks: number; questions: number; newFindings: number; ended: boolean } {

@@ -157,5 +157,5 @@ export function continueReadsFrom(snap: FlowRunSnapshot): string | null {
  *  (unattended.rs `person_turn` → engine/agents.rs `FollowUp::Report`). */
 export function storyComposer(entry: Pick<StoryEntry, 'live' | 'sessionId'>): string | null {
   if (!entry.sessionId) return 'No thread yet.';
-  return entry.live ? 'You can write now: a steered message reaches the agent in this turn, a queued one right after it, and the flow then asks the agent for its report.' : null;
+  return entry.live ? 'You can write now: a steered message reaches the agent in this turn, a queued one right after it, and the run then asks the agent for its report.' : null;
 }

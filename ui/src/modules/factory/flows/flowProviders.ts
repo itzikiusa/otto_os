@@ -9,7 +9,6 @@ import { agentProviders, defaultAgentProvider, harnessLabel, isRuntimeProvider, 
 import { auth } from '../../../lib/stores/auth.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
 
-
 const usable = (p: string): boolean => isRuntimeProvider(p, auth.meta) && providerReadiness(p).available;
 
 /** Installed, enabled structured agents (the saved one kept even when it went

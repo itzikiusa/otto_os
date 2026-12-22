@@ -29,8 +29,7 @@
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import { councilOf } from './runtime/council';
   import { inboxClass, statusWord, subagentWord, threadInboxClass, threadScrollRoot } from './threadInbox';
-  import { flowPresetName, isFlowRootSession, threadParentId } from './threadOrigins';
-  import { flowRunState } from '../factory/flows/flowRunState.svelte';
+  import { flowPresetName, isFlowRootSession, threadOrigin, threadParentId } from './threadOrigins';
   import { threadsChrome } from './threadsChrome.svelte';
   import { wordTone } from '../../lib/statusWords';
   import { childRollup, familyCountLabel } from './runtime/childThreads';
@@ -42,7 +41,7 @@
   import { threadRowState, threadStateById } from './threadNav.svelte';
   import { externalSessionKind, nativeTaskKind } from './threadDelegation';
   import { openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
-  import { openFlowThread } from '../factory/flows/flowNav';
+  import { openLinkedThread } from './openLinkedThread';
 
   interface Props {
     session: Session;
@@ -120,11 +119,8 @@
       : childRollup(kids.map((id) => ({ title: ws.getSession(id)?.title ?? runtimeThreads.get(id)?.title ?? '', word: subagentWord(threadStateById(id)?.key, { limited: threadStateById(id)?.label === 'Limited' }) }))),
   );
   const subNeeds = $derived(!history && !!subs && subs.needsYou > 0);
-  const flowRun = $derived(flowRunState.forSession(s.id));
-  const flowStatus = $derived(flowRun?.rootSessionId === s.id ? flowRun.status : undefined);
   const cls = $derived(history ? 'rest' : threadInboxClass(
     subNeeds ? 'needs' : inboxClass(st.key, unread, inboxLive.kindsOf(s.id).length),
-    flowStatus,
     native.hasAgentWork,
   ));
   const runtime = $derived(isRuntimeThread(s));
@@ -135,8 +131,6 @@
   });
   const word = $derived(
     s.archived ? 'Closed' :
-    !history && flowStatus === 'waiting_input' ? 'Question' :
-    !history && flowStatus === 'failed' ? 'Failed' :
     child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited' }) :
     subNeeds ? 'Needs you' : statusWord(cls, {
       kinds: inboxLive.kindsOf(s.id),
@@ -154,9 +148,9 @@
   const project = $derived(agentName ?? projectName(s.cwd));
   /** A personal agent's thread says what started it (lib/personalAgentBadges.ts). */
   const badge = $derived(agentThreadBadge(meta));
-  const isFlowRoot = $derived(isFlowRootSession(s) || flowRun?.rootSessionId === s.id);
-  const flowPresetLabel = $derived(flowRun?.presetName ?? flowPresetName(s) ?? 'Flow');
-  const isFlowWorker = $derived(!isFlowRoot && meta?.source === 'thread_flow');
+  /** A Factory run's lead thread names its flow; its agents sit under it. */
+  const flowName = $derived(!child && threadOrigin(s) === 'factory' ? (flowPresetName(s) ?? null) : null);
+  const isRunAgent = $derived(threadOrigin(s) === 'factory' && !isFlowRootSession(s));
   // The branch: the thread's own (a worktree's), else its repo's checked-out
   // one. History rows ask for nothing.
   // A worktree (worktreeProjects) says its branch with the worktree icon.
@@ -175,7 +169,7 @@
   // Repeated models need the same seat number here as in the switcher.
   const seat = $derived(child ? councilOf(runtimeThreads.get(s.id)) : null);
   const label = $derived(!seat ? s.title : seat.role === 'synthesis' ? 'Comparison' : `${seat.seat} · ${s.title.replace(/^.* · /, '')}`);
-  const tip = $derived([s.title, project, external?.title ?? harnessLabel(s.provider), isFlowWorker ? 'Flow worker' : null, branch ? `on ${branch}` : null, subNeeds ? `Needs you: ${subs?.needing || 'a subagent'}` : st.key !== 'idle' ? st.hint ?? st.label : null].filter(Boolean).join(' · '));
+  const tip = $derived([s.title, project, external?.title ?? harnessLabel(s.provider), isRunAgent ? 'Agent of a Factory run' : null, branch ? `on ${branch}` : null, subNeeds ? `Needs you: ${subs?.needing || 'a subagent'}` : st.key !== 'idle' ? st.hint ?? st.label : null].filter(Boolean).join(' · '));
 
   const testid = $derived(
     variant === 'pinned' ? `thread-pinned-${s.id}` : variant === 'history' ? `thread-history-${s.id}` : `thread-row-${s.id}`,
@@ -215,8 +209,7 @@
 >
   {#snippet context()}
     {#if badge}<span class="tr-context-tag"><Badge label={badge.label} title={badge.title} testid="thread-badge-{s.id}" /></span>{/if}
-    {#if isFlowRoot}<span class="tr-context-tag"><Badge label={flowPresetLabel} title="Thread Flow: {flowPresetLabel}" testid="thread-flow-badge-{s.id}" /></span>{/if}
-    {#if isFlowWorker}<Badge label="Flow" />{/if}
+    {#if flowName}<span class="tr-context-tag"><Badge label={flowName} title="Flow: {flowName}" testid="thread-flow-badge-{s.id}" /></span>{/if}
     {#if family?.detached}<span class="tr-context-tag"><Badge label="detached" title="The thread that started it is closed or archived" testid="thread-detached-{s.id}" /></span>{/if}
   {/snippet}
   {#snippet titleEnd()}
@@ -259,7 +252,7 @@
       onclick={() => {
         if (external) {
           const id = s.id;
-          void openFlowThread(id, { split: true }).then(() => {
+          void openLinkedThread(id, { split: true }).then(() => {
             if (threads.focusedSessionId === id) onselect?.();
           });
         } else if (history) onreopen(s, true);
