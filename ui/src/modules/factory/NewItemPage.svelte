@@ -215,7 +215,7 @@
   <form class="ni" class:dropping aria-label="New work item" data-testid="factory-new-form" onsubmit={(e) => e.preventDefault()} use:wholeForm>
     <div class="ni-form">
       {#if !canEdit}<Notice tone="info">You can look around Factory but not create work items: that needs edit access to Agents. An admin can give it to you.</Notice>{/if}
-      {#if lost}<Notice tone="info" title={lost.copied ? 'Filled from the earlier item.' : 'Your draft is back.'} ondismiss={() => (lost = null)}>{lost.copied ? 'Not copied' : 'Not kept over the reload'}: {lost.items.join(', ')}. Add what you still need.</Notice>{/if}
+      {#if lost}<Notice tone="info" title="Your draft is back." ondismiss={() => (lost = null)}>Not kept over the reload: {lost.join(', ')}. Add what you still need.</Notice>{/if}
       <div class="field">
         <label for="{uid}-r">What should change?</label>
         <textarea id="{uid}-r" bind:this={requestBox} class="input grow" style:--min-rows={6} style:--max-rows={18} dir="auto" placeholder="Describe the change in your own words. What is wrong or missing, and how will you know it is done?" bind:value={f.request} onpaste={paste} disabled={off}></textarea>

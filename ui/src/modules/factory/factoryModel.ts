@@ -93,9 +93,9 @@ export function shownStages(it: { state: FactoryState; stage: FactoryStage; stag
 }
 
 /** Paused by a restart of Otto, not by a person: it keeps its slot and waits for a Resume. */
-export const isInterrupted = (it: Pick<FactoryItemSummary, 'state' | 'now'>): boolean => it.state === 'paused' && /\brestarted\b/i.test(it.now);
+export const isInterrupted = (it: Pick<FactoryItemSummary, 'state' | 'paused_by'>): boolean => it.state === 'paused' && it.paused_by === 'restart';
 /** The item waits for a person before it goes on (the badge counts it). */
-export const asksYou = (it: Pick<FactoryItemSummary, 'state' | 'now'>): boolean => it.state === 'needs_you' || isInterrupted(it);
+export const asksYou = (it: Pick<FactoryItemSummary, 'state' | 'paused_by'>): boolean => it.state === 'needs_you' || isInterrupted(it) || (it.state === 'paused' && it.paused_by === 'limit');
 
 export const FINISHED: ReadonlySet<FactoryState> = new Set(['done', 'stopped', 'failed']);
 export const isFinished = (s: FactoryState): boolean => FINISHED.has(s);
@@ -122,7 +122,7 @@ export function queueGroup(it: FactoryItemSummary, nowMs: number): QueueGroupId 
     case 'failing':
       return 'progress';
     case 'paused':
-      return isInterrupted(it) ? 'needs' : 'waiting';
+      return asksYou(it) ? 'needs' : 'waiting';
     case 'waiting':
       return 'waiting';
     case 'queued':
@@ -247,24 +247,28 @@ export function overLimit(s: Slots | null | undefined): string | null {
 
 export interface ItemAction {
   id: 'start' | 'run_next' | 'hold' | 'queue' | 'continue' | 'resume' | 'start_over';
-  /** The daemon's verb; null = no control: it opens the New work item form. */
-  control: FactoryControlAction | null;
+  /** The daemon's verb. */
+  control: FactoryControlAction;
   label: string;
   hint: string;
 }
 /** The action that gets an item going again (drawn with the play glyph). */
 export const isGo = (a: Pick<ItemAction, 'id'>): boolean => a.id === 'start' || a.id === 'continue' || a.id === 'resume';
+const START_OVER: ItemAction = { id: 'start_over', control: 'start_over', label: 'Start over', hint: 'Runs the same request again from the beginning, on a new branch. The earlier branch stays.' };
 /** What moves an item that does not run: a waiting, held, paused, stopped or failed one. */
-export function startActions(it: Pick<FactoryItemSummary, 'state' | 'now' | 'stages'> & Partial<Pick<FactoryItemDetail, 'held' | 'position' | 'flow_run_id'>>, slots?: Slots | null): ItemAction[] {
+export function startActions(it: Pick<FactoryItemSummary, 'state' | 'now' | 'stages'> & Partial<Pick<FactoryItemDetail, 'held' | 'position' | 'flow_run_id' | 'can_continue' | 'can_start_over'>>, slots?: Slots | null): ItemAction[] {
   if (it.state === 'failed') {
     const run = it.flow_run_id !== undefined ? !!it.flow_run_id : it.stages.some((s) => s.status !== 'pending');
-    return [{ id: 'continue', control: 'retry', ...(run
-      ? { label: 'Continue', hint: 'Runs the failed step again and goes on from there. Finished work is kept.' }
-      : { label: 'Try again', hint: 'It never started. Starts it now, with its set-up as it is.' }) }];
+    return [
+      ...(it.can_continue === false ? [] : [{ id: 'continue', control: 'retry', ...(run
+        ? { label: 'Continue', hint: 'Runs the failed step again and goes on from there. Finished work is kept.' }
+        : { label: 'Try again', hint: 'It never started. Starts it now, with its set-up as it is.' }) } satisfies ItemAction]),
+      ...(run && it.can_start_over ? [START_OVER] : []),
+    ];
   }
   if (it.state === 'paused') return [{ id: 'resume', control: 'resume', label: 'Resume', hint: 'Goes on from the step it was in.' }];
-  // A stopped run can't go on (the daemon refuses it): the way forward is a new item like it.
-  if (it.state === 'stopped') return [{ id: 'start_over', control: null, label: 'Start over…', hint: 'Opens a new work item with the same request and set-up. This one stays as it is.' }];
+  // A stopped run can't go on: the way forward is a new one.
+  if (it.state === 'stopped') return it.can_start_over === false ? [] : [START_OVER];
   if (it.state !== 'queued' || (!it.position && !isHeld(it))) return [];
   const start: ItemAction = { id: 'start', control: 'resume', label: 'Start now', hint: overLimit(slots) ?? 'Starts it now, ahead of the queue.' };
   if (isHeld(it)) return [start, { id: 'queue', control: 'queue', label: 'Put in the queue', hint: 'It starts by itself when a slot is free.' }];
@@ -275,12 +279,12 @@ export function startActions(it: Pick<FactoryItemSummary, 'state' | 'now' | 'sta
   ];
 }
 
-/** Why it waits. "3 of 2 running" beside "0 working" puzzles: say who holds the slots, when known. */
+/** Why it waits. "3 of 2 running" beside "0 working" puzzles: say so when one that waits for a person holds a slot. */
 export function queueReason(reason: string | null | undefined, slots?: Slots | null): string | null {
   const r = reason?.trim() || null;
-  return r && slots && /^waiting for a free slot\b/i.test(r) ? `Waiting for a free slot: ${slotLine(slots)}` : r;
+  return r && slots?.asks && /^waiting for a free slot\b/i.test(r) ? `Waiting for a free slot: ${slotLine(slots)}` : r;
 }
-/** Where a queued item stands: "2nd in the queue · Waiting for a free slot: 3 working". */
+/** Where a queued item stands: "2nd in the queue · Waiting for a free slot: 3 of 3 running". */
 export function queueLine(it: Partial<Pick<FactoryItemSummary, 'position' | 'queue_reason'>>, slots?: Slots | null): string | null {
   const reason = queueReason(it.queue_reason, slots);
   if (it.position) return [`${ordinal(it.position)} in the queue`, reason].filter(Boolean).join(' · ');
@@ -294,8 +298,8 @@ function ordinal(n: number): string {
 /** A queue row's "now" line, saying the wait once: the daemon's `now`, plus
  *  what it waits on — unless `now` already names it, or `now` is itself a
  *  "Waiting…" line, which the more specific `waiting_on` replaces. */
-export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'> & Partial<Pick<FactoryItemSummary, 'state' | 'held' | 'position' | 'queue_reason'>>, slots?: Slots | null): string {
-  if (it.state && it.now && isInterrupted({ state: it.state, now: it.now })) return INTERRUPTED_LINE;
+export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'> & Partial<Pick<FactoryItemSummary, 'state' | 'paused_by' | 'held' | 'position' | 'queue_reason'>>, slots?: Slots | null): string {
+  if (it.state && isInterrupted({ state: it.state, paused_by: it.paused_by })) return INTERRUPTED_LINE;
   if (it.state && isHeld({ ...it, state: it.state })) return HELD_LINE;
   const queue = it.state === 'queued' ? queueLine(it, slots) : null;
   if (queue) return queue;

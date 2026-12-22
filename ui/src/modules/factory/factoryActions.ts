@@ -28,7 +28,7 @@ const CONTROL: Record<FactoryControlAction | 'start' | 'continue', { verb: strin
   continue: { verb: 'continue', done: 'Continuing' },
   queue: { verb: 'queue', done: 'In the queue:', next: 'It starts by itself when a slot is free.' },
   run_next: { verb: 'move', done: 'Next to run:', next: 'It takes the next free slot.' },
-  start_over: { verb: 'start over', done: 'Started over:' },
+  start_over: { verb: 'start over', done: 'Starting over:', next: 'A new run on a branch of its own. It takes the next free slot.' },
   hold: { verb: 'hold', done: 'On hold:', next: 'It waits until you start it or put it back in the queue.' },
 };
 
@@ -37,7 +37,7 @@ const CONTROL: Record<FactoryControlAction | 'start' | 'continue', { verb: strin
  *  went through. */
 export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction, as: keyof typeof CONTROL = action, next: string | null = CONTROL[as].next ?? null): Promise<boolean> {
   if (action === 'stop') {
-    const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are; a stopped item can’t be resumed, only started over as a new one.`, {
+    const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are; a stopped item can’t be resumed, only started over.`, {
       title: `Stop ${d.key}?`,
       confirmLabel: 'Stop work item',
       danger: true,
@@ -56,7 +56,6 @@ export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'tit
 
 /** One of `startActions` (Start now, Run next, Hold, Put in the queue, Resume, Continue, Start over). */
 export function runAction(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title' | 'workspace_id'>, a: ItemAction): Promise<boolean> {
-  if (a.control === null) return import('./setup/startOver').then((m) => m.startOver(d));
   if (a.id === 'start') return controlItem(d, 'resume', 'start', overLimit(factory.slots[d.workspace_id]));
   if (a.id === 'continue') return controlItem(d, 'retry', a.label === 'Continue' ? 'continue' : 'retry');
   return controlItem(d, a.control);

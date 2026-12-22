@@ -28,7 +28,7 @@
   }
   let { groups, onopen, onmenu, onaction, slots = null, canEdit }: Props = $props();
   /** The two actions a row shows; Hold, and the rest, are in ⋯. */
-  const onRow = (it: FactoryItemSummary): ItemAction[] => (canEdit ? startActions(it, slots).filter((a) => a.id !== 'hold') : []);
+  const onRow = (it: FactoryItemSummary): ItemAction[] => (canEdit ? startActions(it, slots).filter((a, i) => a.id !== 'hold' && !(a.id === 'start_over' && i > 0)) : []);
   const label = (it: FactoryItemSummary, a: ItemAction): string =>
     a.id === 'start' ? `Start ${it.key} now` : a.id === 'queue' ? `Put ${it.key} in the queue` : a.id === 'run_next' ? `Run ${it.key} next` : `${a.label}: ${it.key}`;
 </script>

@@ -32,6 +32,12 @@ const TEAM = [
   ['verifier', 'Verifier', 'claude', 'Claude Code', 'claude-sonnet-5', 'Sonnet 5', null],
 ] as const;
 
+const FLOW_ROLES = Object.keys(SETTINGS.roles).map((role) => ({
+  role, label: role, varies: role === 'implementer',
+  flows: [['Feature Implementation', 'claude', 'Claude Code', 'Opus 5'], role === 'implementer' ? ['House flow', 'codex', 'Codex', 'GPT-5 Codex'] : ['House flow', 'claude', 'Claude Code', 'Opus 5']]
+    .map(([flow_name, provider, provider_name, model_label]) => ({ flow_id: flow_name, flow_name, kinds: ['feature'], provider, provider_name, model: null, model_label, effort: null })),
+}));
+
 interface Mock { created: any[]; previews: any[]; repoQueries: string[]; settingsPuts: any[]; controls: any[]; failPreview: boolean; failRepos: boolean; queued: boolean }
 async function setup(page: Page): Promise<Mock> {
   const { ctx, base } = await apiCtx();
@@ -68,7 +74,7 @@ async function setup(page: Page): Promise<Mock> {
   });
   await page.route(/\/factory\/settings$/, (r) => {
     if (r.request().method() === 'PUT') m.settingsPuts.push((settings = r.request().postDataJSON()));
-    return json(r, { settings, limits: LIMITS });
+    return json(r, { settings, limits: LIMITS, flow_roles: FLOW_ROLES });
   });
   await page.route(/\/factory\/runs(\?.*)?$/, (r) => json(r, { runs: [{ run_id: 'old1', title: 'Rename the export command', flow_name: 'Feature Implementation', status: 'completed', created_at: TS, finished_at: TS, root_session_id: null }, { run_id: 'old2', title: 'Look for slow queries', flow_name: 'Performance Optimization', status: 'failed', created_at: TS, finished_at: TS, root_session_id: null }] }));
   const STAGES = ['spec', 'plan', 'build', 'verify', 'review', 'ship'];
@@ -367,15 +373,6 @@ test('flow library: opens on a flow, every group edits, unsaved changes are kept
 
 test('settings: what is in force, a saved limit, folders', async ({ page }) => {
   const m = await setup(page);
-  await page.route(/\/thread-flows\/presets(\?.*)?$/, async (r) => {
-    if (r.request().method() !== 'GET') return r.fallback();
-    const res = await r.fetch();
-    const body = await res.json();
-    const own = structuredClone(body.presets[0]);
-    Object.assign(own, { id: 'house', name: 'House flow', builtin: false });
-    own.config.roles.implementer = { provider: 'codex', model: 'gpt-5-codex', effort: null };
-    return r.fulfill({ response: res, json: { ...body, presets: [...body.presets, own] } });
-  });
   await page.goto('/#/factory/settings');
   await expect(page.getByTestId('factory-limits-now')).toContainText('3 of 3', { timeout: 20_000 });
   await expect(page.getByTestId('settings-roots')).toContainText('~/code');

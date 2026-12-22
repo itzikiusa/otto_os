@@ -269,12 +269,13 @@ test('a push Git refuses is said in the sheet, in plain words, with what Git sai
 });
 
 test('a repository without a remote: no pull request is offered, with the reason and the way to bring the work home', async ({ page }) => {
-  await setup(page, { run: snapshot({ run: { status: 'completed' } }), items: { i4: { branch: 'factory/F-131' }, i5: { pr: null, branch: 'factory/F-128' } } });
-  await page.route(/\/api\/v1\/workspaces\/[^/]+\/repos$/, (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify([{ id: 'r1', name: 'otto_os', path: '/Users/me/code/otto_os', remote_url: null, forge: null }]) }));
+  await setup(page, { run: snapshot({ run: { status: 'completed' } }), items: {
+    // As the daemon asks when no pull request can be opened.
+    i4: { branch: 'factory/F-131', pull_request: { can_open: false, reason: 'The repository has no remote named origin' }, gates: [{ id: 'g4', stage: 'ship', kind: 'open_pr', title: 'Ready for you to look at', body: '6 of 6 checks passed; 0 known issues. The repository has no remote named origin.', ref: null, actions: [{ id: 'finish', label: 'Finish', style: 'primary', effect: 'Marks the item done; the changes are on branch factory/F-131' }], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null }] },
+    i5: { pr: null, branch: 'factory/F-128' } } });
   await page.goto('/#/factory/i4');
-  await expect(page.getByTestId('ship-obstacle')).toContainText('has no remote', { timeout: 20_000 });
+  await expect(page.getByTestId('gate-card')).toContainText('has no remote', { timeout: 20_000 });
   await expect(page.getByTestId('gate-action-open_pr')).toHaveCount(0);
-  await expect(page.getByTestId('gate-card')).not.toContainText('Ready to open');
   await expect(page.getByTestId('ship-cmd-merge')).toHaveText('git -C /Users/me/code/otto_os merge factory/F-131');
   await shot(page, 'ship-no-remote');
   // Finished without one: where it is, and nothing about opening one.
@@ -289,11 +290,11 @@ test('files that mix your edits with the run\'s block the pull request, with the
   const m = await setup(page, { blocked: true });
   await page.goto('/#/factory/i4');
   await page.getByTestId('stage-row-ship').click();
-  const why = page.getByTestId('ship-obstacle');
+  await page.getByTestId('gate-action-open_pr').click();
+  const why = page.getByTestId('pr-blocked');
   await expect(why).toContainText('commit or revert them first');
   await expect(why).toContainText('crates/otto-git/src/refs.rs');
-  await expect(why.getByRole('button', { name: 'Check again' })).toBeVisible();
-  await expect(page.getByTestId('gate-action-open_pr')).toHaveCount(0);
+  await expect(page.getByTestId('pr-open')).toBeDisabled();
   await shot(page, 'pr-sheet-blocked-light');
   expect(m.prCalls).toEqual([]);
 });
@@ -393,9 +394,8 @@ test('a stopped item says who stopped it, calmly, and which stage it stood in', 
   await page.getByTestId('stage-row-result').click();
   await expect(page.getByTestId('result-report')).toContainText('factory/F-142');
   await expect(page.getByText('Start a new run')).toHaveCount(0);
-  await page.getByTestId('result-start_over').click();
-  await expect(page).toHaveURL(/factory\/new$/);
-  await expect(page.getByLabel('What should change?')).toHaveValue(/replace the stored kubeconfig/);
+  const [sent] = await Promise.all([page.waitForRequest(/\/factory\/items\/i7\/control$/), page.getByTestId('result-start_over').click()]);
+  expect(sent.postDataJSON()).toEqual({ action: 'start_over' });
 });
 
 test('a folder outside Git: no branch and no pull request are promised', async ({ page }) => {
@@ -581,8 +581,8 @@ test('a clean review shows its reviewers, rounds and scores, and No findings as 
 });
 
 test('an item a restart paused has Resume on its row and is one that needs you; the limit says who holds the slots', async ({ page }) => {
-  const items = [row('p1', 'F-7', 'Cut off by a restart', 'paused', 'build', 'Daemon restarted while this was running'), row('i2', 'F-139', 'Runs', 'running', 'build', 'Working'), { ...row('q1', 'F-9', 'Waits', 'queued', 'spec', ''), held: false, position: 1, queue_reason: 'Waiting for a free slot: 2 of 2 running' }];
-  await setup(page, { list: { items, running: 2, max_running: 2 } });
+  const items = [{ ...row('p1', 'F-7', 'Cut off by a restart', 'paused', 'build', 'Daemon restarted while this was running'), paused_by: 'restart' }, row('i2', 'F-139', 'Runs', 'running', 'build', 'Working'), { ...row('q1', 'F-9', 'Waits', 'queued', 'spec', ''), held: false, position: 1, queue_reason: 'Waiting for a free slot: 2 of 2 running' }];
+  await setup(page, { list: { items, running: 2, max_running: 2, working: 1, waiting_for_you: 1 } });
   await page.goto('/#/factory');
   const needs = page.getByTestId('queue-group-needs');
   await expect(needs.getByTestId('queue-row-F-7')).toContainText('Otto restarted while it ran. Resume it to go on.', { timeout: 20_000 });

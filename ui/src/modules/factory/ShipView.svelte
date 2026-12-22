@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Ship: the gate above it opens the pull request sheet (preview → confirm,
+  // Ship: the gate above it says why none can be opened, or opens the pull request sheet (preview → confirm,
   // always — even hands-off never opens one by itself); after that, the PR's
   // number, title and state linking out. An item finished
   // without one says where its work is and how to bring it into the checkout.
@@ -15,19 +15,16 @@
   interface Props {
     item: FactoryItemDetail;
     run?: FlowRunSnapshot | null;
-    /** Why no pull request can be opened; null = it can, or not known yet. */
-    obstacle?: string | null;
-    onretry?: () => void;
     canEdit: boolean;
   }
-  let { item, run = null, obstacle = null, onretry, canEdit }: Props = $props();
+  let { item, run = null, canEdit }: Props = $props();
   const STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
   const gated = $derived(item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
   const reviewed = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || gated);
   const finished = $derived(item.state === 'done');
   const ended = $derived(item.state === 'stopped' || item.state === 'failed');
   /** The work stays where it is: it is finished without a pull request, or none can be opened. */
-  const here = $derived(finished || (reviewed && !!obstacle));
+  const here = $derived(finished || (gated && item.pull_request?.can_open === false));
   const repo = $derived(run?.run.cwd ?? null);
   const commands = $derived(here && item.branch && repo ? bringHome(repo, item.branch, item.changes.base ?? run?.run.base_branch ?? null) : null);
 </script>
@@ -54,9 +51,6 @@
     </div>
     <p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>
   {:else}
-    {#if obstacle && reviewed && !finished}
-      <div class="why" data-testid="ship-obstacle"><p>No pull request can be opened. {obstacle}</p>{#if onretry}<button type="button" class="btn small" onclick={onretry}>Check again</button>{/if}</div>
-    {/if}
     {#if here}
       <div data-testid="ship-where">
         <p>{finished ? 'Finished without a pull request. ' : ''}{#if item.branch}The work is on branch <code class="mono" dir="ltr">{item.branch}</code>{#if repo}{' '}of <code class="mono" dir="ltr">{shortenHomePath(repo)}</code>{/if}. Your checkout does not have it.{:else}The changes are in your checkout{#if repo}, <code class="mono" dir="ltr">{shortenHomePath(repo)}</code>{/if}. Commit them when you are ready.{/if}</p>
@@ -80,7 +74,6 @@
   .ship { display: flex; flex-direction: column; gap: var(--sp-5); font-size: var(--fs-m); max-inline-size: var(--read-col); }
   .ship p { margin: 0; }
   .dim { color: var(--text-dim); }
-  .why { display: flex; flex-wrap: wrap; gap: var(--sp-4); align-items: center; }
   .cmds, .cmd { display: flex; flex-direction: column; gap: var(--sp-4); min-inline-size: 0; }
   .cmd { gap: var(--sp-2); }
   .cmd-line { display: flex; gap: var(--sp-2); align-items: center; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-s); background: var(--surface-2); }

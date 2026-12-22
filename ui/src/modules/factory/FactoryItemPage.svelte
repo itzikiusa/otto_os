@@ -30,7 +30,6 @@
   import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate, runAction } from './factoryActions';
   import { costLabel, costTitle, defaultView, formatDuration, isFinished, isGo, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
   import { attemptLine, earlyResults, stageAttempt, tasksDone, whyFailed } from './factoryRun';
-  import { usePrObstacle } from './prReady.svelte';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import AgentsPane from './AgentsPane.svelte';
   import SpecView from './SpecView.svelte';
@@ -131,14 +130,10 @@
     const code = gateCheck?.command && gateCheck.exit_code != null ? `“${gateCheck.command}” ended with exit code ${gateCheck.exit_code}. Its output is below.` : '';
     // A body with the daemon's own analysis ("To fix: …") says more than the last run does.
     const body = why && !/^To fix:/m.test(gate.body) ? why : gate.body || code;
-    const actions = gate.actions.filter((a) => !(a.id === 'open_pr' && obstacle.why));
-    // Nothing offers a pull request that can't be opened: Ship says why below.
-    const title = gate.kind === 'open_pr' && obstacle.why ? 'The work is ready' : gate.title;
-    return { ...gate, title, body, actions };
+    return { ...gate, body };
   });
   /** "1 of 2", while more than one decision waits; the next one follows by itself. */
   const waiting = $derived(d?.gates.filter((g) => g.status === 'open').length ?? 0);
-  const obstacle = usePrObstacle(() => (d && canEdit && !d.folder && gate?.kind === 'open_pr' ? d : null));
   let gateBusy = $state(false);
   let prSheet = $state(false);
   async function act(a: FactoryGateAction, answer?: string): Promise<void> {
@@ -228,7 +223,7 @@
   {/snippet}
   {#snippet actions()}
     {#if d}
-      {#each starts.filter((a) => a.id !== 'hold' && !((a.id === 'continue' || a.id === 'start_over') && view === 'result') && !(a.id === 'resume' && gate)).toReversed() as a (a.id)}
+      {#each starts.filter((a) => a.id !== 'hold' && !((a.id === 'continue' || a.id === 'start_over') && view === 'result') && !(a.id === 'start_over' && d.state === 'failed' && starts.length > 1) && !(a.id === 'resume' && gate)).toReversed() as a (a.id)}
         <button type="button" class="btn small" class:primary={isGo(a)} data-testid="item-{a.id}" title={a.hint} onclick={() => void runAction(d, a)}>{#if isGo(a)}<Icon name="play" size={12} />{/if}{a.label}</button>
       {/each}
     {/if}
@@ -274,13 +269,13 @@
               <GateCard gate={shownGate} count={waiting > 1 ? `1 of ${waiting}` : null} asker="Otto" busy={gateBusy} readonly={canEdit ? null : READ_ONLY} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
             {/if}
             {#if view === 'result' && d.result}
-              {@const next = starts.find((a) => a.id === 'continue' || a.id === 'start_over')}
+              {@const next = starts.filter((a) => a.id === 'continue' || a.id === 'start_over')}
               {#snippet retryActions()}
-                {#if next}<button type="button" class="btn small primary" data-testid="result-{next.id}" title={next.hint} onclick={() => void runAction(d, next)}>{#if isGo(next)}<Icon name="play" size={12} />{/if}{next.label}</button>{/if}
+                {#each next as a, i (a.id)}<button type="button" class="btn small" class:primary={i === 0} data-testid="result-{a.id}" title={a.hint} onclick={() => { picked = null; void runAction(d, a); }}>{#if isGo(a)}<Icon name="play" size={12} />{/if}{a.label}</button>{/each}
                 {#if !d.flow_run_id && canEdit && d.state !== 'stopped'}<button type="button" class="btn small" onclick={() => go('setup')}>Change the set-up</button>{/if}
               {/snippet}
               {#snippet report(md: string)}<Markdown {md} small emoji={false} />{/snippet}
-              <ResultSummary result={d.result.outcome === 'stopped' ? { ...d.result, summary: leftBehind } : d.result} error={stopped ?? d.error} actions={next ? retryActions : undefined} {report}>
+              <ResultSummary result={d.result.outcome === 'stopped' ? { ...d.result, summary: leftBehind } : d.result} error={stopped ?? d.error} actions={next.length ? retryActions : undefined} {report}>
                 {#snippet links()}
                   {#if d.pr}<button type="button" class="btn small" onclick={() => d.pr && void openExternal(d.pr.url)}>Open pull request #{d.pr.number}</button>{/if}
                   {#if d.changes.files.length}<button type="button" class="btn small ghost" onclick={() => go('build')}>See the change</button>{/if}
@@ -297,7 +292,7 @@
             {:else if view === 'review'}
               <ReviewView item={d} {run} onfile={goFile} />
             {:else if view === 'ship'}
-              <ShipView item={d} {run} obstacle={obstacle.why} onretry={obstacle.again} {canEdit} />
+              <ShipView item={d} {run} {canEdit} />
             {:else if view === 'setup'}
               <SetupView item={d} {canEdit} />
             {:else if view === 'run' && d.flow_run_id}

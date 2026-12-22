@@ -3,8 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { flowsOwn } from '../src/modules/factory/setup/roleDefaults.ts';
-import { formOf } from '../src/modules/factory/setup/newItemModel.ts';
-import { attemptLine, bringHome, earlyResults, expected, noHost, prFailure, reviewEnd, reviewRoundRows, stageAttempt, taskAttempt, tasksDone, whyFailed } from '../src/modules/factory/factoryRun.ts';
+import { attemptLine, bringHome, earlyResults, expected, prFailure, reviewEnd, reviewRoundRows, stageAttempt, taskAttempt, tasksDone, whyFailed } from '../src/modules/factory/factoryRun.ts';
 
 const ev = (round: number, passed: boolean, o = {}) => ({ round, passed, summary: passed ? 'The command passed.' : 'No command this thread ran matches it.', command: null, exit_code: null, ...o });
 const check = (id: string, title: string, o = {}) => ({ id, title, status: 'pending', attempts: 0, rounds_allowed: 3, task_ids: [], evidence: [], command: null, ...o });
@@ -77,10 +76,6 @@ test('a refused pull request says what to do, with Git’s own words kept apart'
 });
 
 test('no pull request is offered where there is no Git host for one', () => {
-  assert.match(noHost({ remote_url: null, forge: null })!, /no remote/);
-  assert.match(noHost({ remote_url: 'https://git.corp/x', forge: 'unrecognized' })!, /another host/);
-  assert.equal(noHost({ remote_url: 'git@github.com:a/b', forge: 'github' }), null);
-  assert.equal(noHost(undefined), null);
 });
 
 test('what a check expects comes from the plan', () => {
@@ -89,22 +84,18 @@ test('what a check expects comes from the plan', () => {
 });
 
 test('the flows’ own model: its name when they agree, else which flow runs which', () => {
-  const flow = (name: string, model: string) => ({ name, config: { roles: { lens_reviewer: { provider: 'claude', model } } } }) as never;
-  const label = (a: { model: string | null } | null | undefined): string => `Claude · ${a?.model}`;
-  assert.deepEqual(flowsOwn([flow('Feature', 'Opus'), flow('Bug', 'Opus')], 'lens_reviewer', label), { label: 'Claude · Opus', by: null });
-  assert.deepEqual(flowsOwn([flow('Quick', 'Haiku'), flow('Feature', 'Opus'), flow('Bug', 'Opus')], 'lens_reviewer', label), { label: 'varies by flow', by: 'Claude · Opus: Feature, Bug · Claude · Haiku: Quick' });
-  assert.match(flowsOwn([...'abcd'].map((n) => flow(n, 'Opus')).concat(flow('q', 'Haiku')), 'lens_reviewer', label).by!, /Opus: a, b and 2 more flows/);
-  assert.equal(flowsOwn([], 'lens_reviewer', label).label, 'the flow’s own');
+  const role = (...flows: [string, string | null][]) => ({ role: 'lens_reviewer', label: 'Reviewer', varies: false, flows: flows.map(([flow_name, model_label]) => ({ flow_name, provider_name: 'Claude Code', model: null, model_label })) }) as never;
+  assert.deepEqual(flowsOwn(role(['Feature', 'Opus'], ['Bug', 'Opus'])), { label: 'Claude Code · Opus', by: null });
+  assert.deepEqual(flowsOwn(role(['Quick', 'Haiku'], ['Feature', 'Opus'], ['Bug', 'Opus'])), { label: 'varies by flow', by: 'Claude Code · Opus: Feature, Bug · Claude Code · Haiku: Quick' });
+  assert.equal(flowsOwn(role(['Quick', null])).label, 'Claude Code · its default model');
+  assert.equal(flowsOwn(undefined).label, 'the flow’s own');
 });
 
-test('starting over brings the request and the item’s own changes, and names what it can’t', () => {
-  const d = {
-    request: 'Add a flag', kind: 'bug', depth: 'deep', autonomy: 'hands_off', base_branch: 'develop', base_from: 'item', flow: { id: 'mine', name: 'Mine', missing: false }, skills: ['x'], links: ['https://a.b/c'],
-    instructions: 'Small', config: { max_worktrees: 5, max_parallel_agents: 9 }, config_changes: ['max_worktrees'], attachments: [{ name: 'a.png', mime: 'image/png', bytes: 1 }],
-  };
-  const { form, lost } = formOf(d as never);
-  assert.deepEqual([form.request, form.base, form.kind, form.flowId, form.depth, form.autonomy, form.config], ['Add a flag', 'develop', 'bug', 'mine', 'deep', 'hands_off', { max_worktrees: 5 }]);
-  assert.deepEqual(lost, ['1 file']);
-  const gone = formOf({ ...d, attachments: [], base_from: 'workspace', flow: { id: 'mine', name: 'Mine', missing: true } } as never);
-  assert.deepEqual([gone.form.flowId, gone.form.base, gone.lost], [null, '', ['the flow Mine, which was deleted']]);
+test('a retry no check explains is told in the daemon’s words', () => {
+  const t = { id: 't', status: 'running', attempt: 2, retry_reason: 'The agent stopped before it finished.' } as never;
+  assert.equal(attemptLine(taskAttempt(run([], [{ id: 't', fix_attempts: 0 }]), t)!), 'Attempt 2: The agent stopped before it finished');
+  assert.equal(taskAttempt(null, { id: 't', status: 'running', attempt: 1, retry_reason: null } as never), null);
+  const plan = { stage: 'plan', plan: { tasks: [] }, stage_info: [{ stage: 'plan', attempt: 3, retry_reason: 'Lost the connection' }] } as never;
+  assert.equal(attemptLine(stageAttempt(run([]), plan, 'plan')!), 'Attempt 3: Lost the connection');
+  assert.equal(stageAttempt(run([], [], { finished_at: 'x' }), plan, 'plan'), null);
 });

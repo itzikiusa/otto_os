@@ -39,6 +39,8 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
   const api = `${base}/api/v1`;
   const ws = (await json(await ctx.post(`${api}/workspaces`, { data: { name: 'Known issues', root_path: root } }))).id as string;
   const repo = (await json(await ctx.post(`${api}/workspaces/${ws}/repos`, { data: { path: dir, name: 'app' } }))).id as string;
+  // Nothing is ever sent with it: the test stops at the preview.
+  await json(await ctx.post(`${api}/git/accounts`, { data: { provider: 'github', label: 'e2e', username: 'e2e-user', token: 'ghp_e2e_fake' } }));
   const presets = `${api}/thread-flows/presets`;
   const flows = (await json(await ctx.get(`${presets}?workspace_id=${ws}`))).presets as FlowPreset[];
   const feat = flows.find((p) => p.id === 'feature-implementation')!;

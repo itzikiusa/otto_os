@@ -15,7 +15,7 @@ import { loadErrorText } from '../../lib/loadError';
 import { latestOnly, type Latest } from '../../lib/latest';
 import * as factoryApi from '../../lib/api/factory';
 import type { FactoryItemDetail, FactoryItemSummary } from '../../lib/api/types';
-import { asksYou, isNewer, summaryOf, upsertRow, type Slots } from './factoryModel';
+import { isNewer, summaryOf, upsertRow, type Slots } from './factoryModel';
 
 class FactoryStore {
   /** The queue of `listWs`, as the daemon ordered it. */
@@ -109,9 +109,9 @@ class FactoryStore {
     }
   }
 
-  private takeSlots(workspaceId: string, r: { items: FactoryItemSummary[]; running?: number; max_running?: number }): void {
+  private takeSlots(workspaceId: string, r: { running?: number; max_running?: number; waiting_for_you?: number }): void {
     if (r.running === undefined || r.max_running === undefined) return;
-    this.slots = { ...this.slots, [workspaceId]: { running: r.running, max: r.max_running, asks: r.items.filter(asksYou).length } };
+    this.slots = { ...this.slots, [workspaceId]: { running: r.running, max: r.max_running, asks: r.waiting_for_you ?? 0 } };
   }
 
   /** How many of the workspace's items run now, for a page without its queue. */

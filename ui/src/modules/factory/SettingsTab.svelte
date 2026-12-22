@@ -23,7 +23,6 @@
   import { BUILTIN_FOR_KIND } from './setup/newItemModel';
   import FlowFieldRow from './setup/FlowFieldRow.svelte';
   import FlowPicker from './setup/FlowPicker.svelte';
-  import { roleLabel } from './flows/flowProviders';
   import { slotLine } from './factoryModel';
   import { factory } from './factoryStore.svelte';
   import { flowsOwn } from './setup/roleDefaults';
@@ -155,7 +154,7 @@
             <p class="fs-note">Used by every flow in this workspace, unless the work item picks another.</p>
             <div class="fs-rows">
               {#each ROLE_INFO as r (r.role)}
-                {@const own = flowsOwn(threadFlows.presets, r.role, roleLabel)}
+                {@const own = flowsOwn(resp?.flow_roles?.find((x) => x.role === r.role))}
                 <div class="fs-role"><div><span class="fs-rname">{r.label}</span><p>{r.hint}</p>{#if !d.roles[r.role]?.provider && own.by}<p data-testid="settings-own-{r.role}">{own.by}</p>{/if}</div>
                   <ModelPick label={r.label} value={d.roles[r.role]} fallback={own.label} disabled={off} testid="settings-role-{r.role}" onchange={(v) => set({ roles: { ...d.roles, [r.role]: sameValue(v, NONE) ? null : v } })} /></div>
               {/each}

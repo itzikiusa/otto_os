@@ -2,7 +2,7 @@
 // or a task is on and why it goes again, what the reviewers of each round
 // gave, why a check failed, and how to bring a finished branch home. Pure, so
 // node:test covers it (unit/factoryRun.test.ts).
-import type { FactoryCheck, FactoryItemDetail, FactoryStage, FactoryTask, FlowRunSnapshot, FlowTaskOutcome, Repo, ReviewScore, ThreadFlowCheck } from '../../lib/api/types';
+import type { FactoryCheck, FactoryItemDetail, FactoryStage, FactoryTask, FlowRunSnapshot, FlowTaskOutcome, ReviewScore, ThreadFlowCheck } from '../../lib/api/types';
 import { plural } from '../../lib/plural.ts';
 
 // ── Attempts ──────────────────────────────────────────────────────────────
@@ -16,9 +16,14 @@ export interface Attempt {
   of: number | null;
   /** Why it goes again: "check “The tests pass” failed". */
   why: string;
+  /** `why` is the daemon's own sentence. */
+  told?: boolean;
 }
-/** "Attempt 3 of 4, because check “The tests pass” failed". */
-export const attemptLine = (a: Attempt): string => `Attempt ${a.n}${a.of ? ` of ${a.of}` : ''}, because ${a.why}`;
+/** "Attempt 3 of 4, because check “The tests pass” failed", or "Attempt 2: Its review asked for changes". */
+export const attemptLine = (a: Attempt): string => `Attempt ${a.n}${a.of ? ` of ${a.of}` : ''}${a.told ? ':' : ', because'} ${a.why.replace(/\.$/, '')}`;
+/** What the daemon counted, for a retry that no check of the run explains (an agent that stopped, a review). */
+const counted = (x: { attempt?: number; retry_reason?: string | null } | undefined): Attempt | null =>
+  x?.attempt && x.attempt > 1 && x.retry_reason ? { n: x.attempt, of: null, why: x.retry_reason, told: true } : null;
 
 const failed = (titles: readonly string[]): string =>
   titles.length === 1 ? `check “${titles[0]}” failed` : `${titles.length} checks failed: ${titles.map((t) => `“${t}”`).join(', ')}`;
@@ -34,13 +39,13 @@ function failsInTask(c: ThreadFlowCheck): number {
 }
 
 /** The attempt a task is on, once its checks or its review sent it back. */
-export function taskAttempt(run: FlowRunSnapshot | null | undefined, task: Pick<FactoryTask, 'id' | 'status'>): Attempt | null {
-  if (!run || task.status !== 'running') return null;
-  const t = run.tasks.find((x) => x.id === task.id);
-  if (!t) return null;
+export function taskAttempt(run: FlowRunSnapshot | null | undefined, task: Pick<FactoryTask, 'id' | 'status' | 'attempt' | 'retry_reason'>): Attempt | null {
+  if (task.status !== 'running') return null;
+  const t = run?.tasks.find((x) => x.id === task.id);
+  if (!run || !t) return counted(task);
   const bad = run.checks.filter((c) => c.task_ids.length === 1 && c.task_ids[0] === t.id).map((c) => ({ c, n: failsInTask(c) })).filter((x) => x.n > 0);
   const n = bad.length ? most(bad.map((x) => x.n)) + 1 : t.fix_attempts ? t.fix_attempts + 1 : 1;
-  if (n === 1) return null;
+  if (n === 1) return counted(task);
   return { n, of: n <= TASK_TRIES ? TASK_TRIES : null, why: bad.length ? failed(bad.map((x) => x.c.title)) : 'its review asked for changes' };
 }
 
@@ -49,8 +54,10 @@ function retried(run: FlowRunSnapshot): ThreadFlowCheck[] {
   return run.checks.filter((c) => c.attempts > 0 && (c.status === 'failed' || c.status === 'pending') && c.evidence.at(-1)?.passed === false);
 }
 /** The attempt a stage is on. Build and Verify share the rounds of the whole change. */
-export function stageAttempt(run: FlowRunSnapshot | null | undefined, item: Pick<FactoryItemDetail, 'stage' | 'plan'>, stage: FactoryStage): Attempt | null {
-  if (!run || run.run.finished_at || (stage !== 'build' && stage !== 'verify') || item.stage !== stage) return null;
+export function stageAttempt(run: FlowRunSnapshot | null | undefined, item: Pick<FactoryItemDetail, 'stage' | 'plan'> & Partial<Pick<FactoryItemDetail, 'stage_info'>>, stage: FactoryStage): Attempt | null {
+  if (item.stage !== stage || run?.run.finished_at) return null;
+  const told = counted(item.stage_info?.find((s) => s.stage === stage));
+  if (!run || (stage !== 'build' && stage !== 'verify')) return told;
   const again = retried(run);
   if (again.length) {
     const n = most(again.map((c) => c.attempts)) + 1;
@@ -58,9 +65,9 @@ export function stageAttempt(run: FlowRunSnapshot | null | undefined, item: Pick
     // Every round is used: it waits for a decision, not for another attempt.
     return n > of ? null : { n, of, why: failed(again.map((c) => c.title)) };
   }
-  if (stage !== 'build') return null;
+  if (stage !== 'build') return told;
   const tasks = item.plan.tasks.map((t) => taskAttempt(run, t)).filter((a) => a !== null);
-  return tasks.sort((a, b) => b.n - a.n)[0] ?? null;
+  return tasks.sort((a, b) => b.n - a.n)[0] ?? told;
 }
 
 /** Results Verify already has before it began: the tasks ran their own checks. */
@@ -133,10 +140,4 @@ export function prFailure(text: string): { words: string; raw: string | null } {
     : is(/^(fatal|error|remote|git)\b.*:|\n|\bgit push\b/im) ? 'Git could not send the branch.'
     : null;
   return words ? { words, raw: t } : { words: t, raw: null };
-}
-/** Why a repository has nowhere to open a pull request, or null (also when it is not known). */
-export function noHost(repo: Pick<Repo, 'remote_url' | 'forge'> | undefined): string | null {
-  if (!repo) return null;
-  if (!repo.remote_url && !repo.forge) return 'This repository has no remote, so there is nowhere to open a pull request.';
-  return repo.forge === 'unrecognized' ? 'Otto opens pull requests on GitHub, GitLab and Bitbucket Cloud, and this repository’s remote is on another host.' : null;
 }

@@ -155,24 +155,3 @@ export function attachRefusal(file: { name: string; type: string; size: number }
 }
 
 export const isHttp = (v: string): boolean => /^https?:\/\/[^\s/]+/i.test(v);
-
-// ── Starting an item over ─────────────────────────────────────────────────
-
-/** The form that would make this item again (its repository is looked up
- *  apart), and what could not come along. */
-export function formOf(d: FactoryItemDetail): { form: NewItemForm; lost: string[] } {
-  const { security, ...config } = d.config ? patchFromChanges(d.config, d.config_changes ?? []) : ({} as FactoryConfigPatch);
-  const files = d.attachments?.length ?? 0;
-  return {
-    form: {
-      ...emptyForm(), request: d.request, base: d.base_from === 'item' ? (d.base_branch ?? '') : '', kind: d.kind,
-      flowId: d.flow && !d.flow.missing ? d.flow.id : null, depth: d.depth, autonomy: d.autonomy,
-      skills: d.skills ?? [], links: d.links ?? [], instructions: d.instructions ?? '', config,
-    },
-    lost: [
-      files ? plural(files, 'file') : '',
-      d.flow?.missing ? `the flow ${d.flow.name}, which was deleted` : '',
-      security ? 'the security set-up' : '',
-    ].filter(Boolean),
-  };
-}
