@@ -58,7 +58,7 @@
   const entries = $derived(automateGuideEntries(current, (f) => auth.can(f, 'view')));
 
   /** The goal row opens the Goal form: a blank draft the Workflows page takes
-   *  on mount (the Insights handoff's key, workflows/goal/goalDraft.ts). */
+   *  when it is shown (the Insights handoff's key, workflows/goal/goalDraft.ts). */
   function go(m: { id: AutomateGuideId; route: string }): void {
     onnavigate?.();
     if (m.id === 'goal') {
@@ -69,6 +69,8 @@
       }
     }
     router.go(m.route);
+    // Already on Workflows: no page or route change tells it to look.
+    if (m.id === 'goal' && current === 'workflows') window.dispatchEvent(new Event('ottogoaldraft'));
   }
 </script>
 

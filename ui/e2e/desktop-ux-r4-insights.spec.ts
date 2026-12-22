@@ -64,10 +64,12 @@ test('Usage auto-refresh cannot restore an old budget after save completes', asy
     if (++getCount > 1) await new Promise<void>(resolve => { releaseGet = resolve; });
     return r.fulfill({ json: { config: snapshot, window_days: snapshot.window_days, rows: [] } });
   });
-  await page.goto('/#/usage');
+  // Before the page: its minute timer starts with it (auto-refresh is on by default).
   await page.clock.install();
+  await page.goto('/#/usage');
   await page.locator('[data-testid="page-header"] .ph-more').click();
-  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Refresh every minute' }).click();
+  await expect(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Refresh every minute' })).toHaveAttribute('aria-checked', 'true');
+  await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'Edit budgets', exact: true }).click();
   const days = page.getByLabel('Compare spend over the last'); await days.fill('7');
   await page.getByRole('button', { name: 'Save budgets', exact: true }).click();

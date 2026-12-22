@@ -18,7 +18,9 @@ for (const kind of ['complete', 'cached', 'over limit', 'preview only']) {
     const previewOnly = truncated && !cached;
     const full = cached ? preview + 'outside preview\n' : preview;
     const hint = kind === 'preview only' ? 'Only the response preview is available.' : download;
-    let executions = 0, reads = 0;
+    // Down until the test says otherwise: right after a boot the client itself
+    // repeats a GET that answers 503 (lib/daemonReads.ts).
+    let executions = 0, reads = 0, refusals = 0, rawDown = cached;
     const unexpected: string[] = [];
 
     // Local responses only. A rejected full read must never fall back to copying the preview.
@@ -35,8 +37,11 @@ for (const kind of ['complete', 'cached', 'over limit', 'preview only']) {
         } });
       }
       if (path.endsWith('/responses/fixture/raw') && cached && req.method() === 'GET') {
+        if (rawDown) {
+          refusals++;
+          return route.fulfill({ status: 503, body: 'synthetic refusal' });
+        }
         reads++;
-        if (reads === 1) return route.fulfill({ status: 503, body: 'synthetic refusal' });
         return route.fulfill({ contentType: 'text/plain; charset=utf-8', body: full });
       }
       if (req.method() === 'GET' && !path.includes('/responses/')) return route.continue();
@@ -101,6 +106,7 @@ for (const kind of ['complete', 'cached', 'over limit', 'preview only']) {
     await direct.click();
     if (cached) {
       await result('Couldn’t load the full response', 'Nothing was copied. Try again or download the response from More response actions.');
+      rawDown = false;
       await direct.click();
     }
     await result('Couldn’t copy', unavailable + (truncated ? hint : 'Select the text and copy it manually.'), full);
@@ -126,7 +132,9 @@ for (const kind of ['complete', 'cached', 'over limit', 'preview only']) {
     await result('Shown text copied', '', shown);
     await copy(choice);
     await result(previewOnly ? 'Response preview copied (truncated)' : 'Full response body copied', previewOnly ? hint : '', full);
-    expect(reads).toBe(cached ? 4 : 0);
+    // One full read for each copy of the whole body, none for "Copy shown".
+    expect(reads).toBe(cached ? 3 : 0);
+    expect(refusals > 0).toBe(cached);
     expect(executions).toBe(1);
     expect(unexpected).toEqual([]);
     expect(await body.getAttribute('data-download')).toBeNull();

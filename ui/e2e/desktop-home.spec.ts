@@ -99,6 +99,28 @@ test('Home is the first sidebar entry and seeds a default view of live boxes', a
   await expect.poll(async () => (await barSpaces()).spaces?.[0]?.name).toBe('Overview');
 });
 
+test('a first visit from another page keeps the Overview name and pins the widgets that have data', async ({ page }) => {
+  let release!: () => void;
+  let asked = false;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route('**/api/v1/k8s/clusters', async (route) => {
+    asked = true;
+    await held;
+    await route.fulfill({ json: [{ id: 'first-visit', name: 'First visit cluster' }] });
+  });
+  await boot(page, 'usage');
+  await expect(page.getByTestId('page-header')).toBeVisible();
+  await page.evaluate(() => { location.hash = '#/home'; });
+  // While the first look for widgets is on its way the space already has its
+  // own name, not the floating bar's default for space 01.
+  await expect.poll(() => asked).toBe(true);
+  await expect(current(page)).toHaveAccessibleName('01 Overview');
+  release();
+  await expect(page.locator('section.hbox')).toHaveCount(1);
+  await expect(page.locator('section.hbox')).toHaveAttribute('data-kind', 'k8s');
+  await expect(current(page)).toHaveAccessibleName('01 Overview');
+});
+
 test('spaces: add (max 4), switch with tabs / keys, rename, delete, persist', async ({ page }) => {
   await boot(page);
   // The first visit seeds "Overview" once auth + workspace are in; adding a
