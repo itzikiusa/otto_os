@@ -197,6 +197,10 @@ impl TurnTokenUsage {
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cached_input_tokens = opt(self.cached_input_tokens, other.cached_input_tokens);
         self.cache_write_tokens = opt(self.cache_write_tokens, other.cache_write_tokens);
+        self.cache_write_1h_tokens = opt(self.cache_write_1h_tokens, other.cache_write_1h_tokens);
+        if other.answered_by.is_some() {
+            self.answered_by.clone_from(&other.answered_by);
+        }
         self.reasoning_tokens = opt(self.reasoning_tokens, other.reasoning_tokens);
         if let Some(cost) = other.cost_usd {
             self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
@@ -245,7 +249,7 @@ mod tests {
             cache_write_tokens: Some(1),
             unreported: None,
             reasoning_tokens: Some(1),
-            cost_usd: None,
+            ..Default::default()
         };
         a.add(&TurnTokenUsage {
             input_tokens: 5,
@@ -254,13 +258,15 @@ mod tests {
             cache_write_tokens: None,
             unreported: None,
             reasoning_tokens: Some(2),
-            cost_usd: None,
+            answered_by: Some("claude-opus-5-6".into()),
+            ..Default::default()
         });
         assert_eq!((a.input_tokens, a.output_tokens), (15, 5));
         assert_eq!(a.cached_input_tokens, Some(4));
         assert_eq!(a.cache_write_tokens, Some(1));
         assert_eq!(a.reasoning_tokens, Some(3));
         assert_eq!(a.cost_usd, None);
+        assert_eq!(a.answered_by.as_deref(), Some("claude-opus-5-6"));
     }
 
     #[test]

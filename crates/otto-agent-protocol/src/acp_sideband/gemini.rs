@@ -430,9 +430,8 @@ impl GeminiState {
                 ),
                 output_tokens: output,
                 cached_input_tokens: tok.get("cached").and_then(Value::as_u64),
-                cache_write_tokens: None,
                 reasoning_tokens: tok.get("thoughts").and_then(Value::as_u64),
-                cost_usd: None,
+                ..Default::default()
             }));
         }
     }

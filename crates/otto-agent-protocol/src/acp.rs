@@ -2488,7 +2488,7 @@ impl AcpDriver {
             cached_input_tokens: read,
             cache_write_tokens: write,
             reasoning_tokens: thoughts,
-            cost_usd: None,
+            ..Default::default()
         })
     }
 

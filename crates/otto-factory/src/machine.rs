@@ -173,6 +173,11 @@ fn conflict_reason(reason: &str) -> bool {
     r.contains("conflict") || r.contains("since dispatch")
 }
 
+/// The checks that apply: one found not relevant is in no count.
+fn relevant(snap: &FlowRunSnapshot) -> impl Iterator<Item = &ThreadFlowCheck> {
+    (snap.checks.iter()).filter(|c| c.status != CheckStatus::NotRelevant)
+}
+
 /// A review step is still working through findings.
 fn reviewing(snap: &FlowRunSnapshot) -> bool {
     !snap.run.status.terminal()
@@ -219,6 +224,7 @@ pub fn wanted_gates(
         });
         if is_plan_approval(q) {
             let tasks = snap.tasks.len();
+            let checks = relevant(snap).count();
             let agents = run.config.max_parallel_agents.min(tasks.max(1));
             push(WantedGate {
                 key: format!("plan:{}", q.id),
@@ -228,8 +234,8 @@ pub fn wanted_gates(
                 body: format!(
                     "{tasks} task{} and {} check{} are ready. Approve to start building, or send notes first.",
                     plural(tasks),
-                    snap.checks.len(),
-                    plural(snap.checks.len())
+                    checks,
+                    plural(checks)
                 ),
                 reference,
                 actions: vec![
@@ -296,7 +302,7 @@ pub fn wanted_gates(
     }
     if !reviewing(snap) {
         let open = !run.status.terminal();
-        let checks = snap.checks.len();
+        let checks = relevant(snap).count();
         for f in snap.findings.iter().filter(|f| finding_needs_you(f, marks)) {
             let mut actions = Vec::new();
             if open {
@@ -469,7 +475,8 @@ pub fn wanted_gates(
     }
     let clean = out.is_empty();
     if clean && ships(facts, snap) {
-        let passed = (snap.checks.iter())
+        let checks = relevant(snap).count();
+        let passed = relevant(snap)
             .filter(|c| c.status == CheckStatus::Passed)
             .count();
         let accepted = crate::mapping::known_issues(snap, marks).len();
@@ -490,8 +497,8 @@ pub fn wanted_gates(
             },
             body: format!(
                 "{passed} of {} check{} passed; {accepted} known issue{}.{}",
-                snap.checks.len(),
-                plural(snap.checks.len()),
+                checks,
+                plural(checks),
                 plural(accepted),
                 no_pr.map(|why| format!(" {why}.")).unwrap_or_default()
             ),

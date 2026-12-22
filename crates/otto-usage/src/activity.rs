@@ -67,7 +67,12 @@ pub fn trail_to_usage_with_work(
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     if cost == 0.0 && (input > 0 || output > 0 || cache_read > 0 || cache_write > 0) {
-        cost = crate::estimate_cost(&model, input, output, cache_read, cache_write);
+        let write_1h = num(
+            usage.and_then(|u| u.get("cache_creation")),
+            "ephemeral_1h_input_tokens",
+        );
+        cost =
+            crate::estimate_cost_with_1h(&model, input, output, cache_read, cache_write, write_1h);
     }
 
     // Flatten work-ref dims (empty when no work ref supplied).

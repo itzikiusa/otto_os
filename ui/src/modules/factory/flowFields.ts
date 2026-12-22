@@ -95,8 +95,8 @@ export const FIELDS: readonly FieldMeta[] = [
   { key: 'security', group: 'behavior', section: 'Security review', label: 'Security targets', hint: 'Live targets, accounts and the checks a security review runs.', kind: 'custom', def: null },
 
   { key: 'checks', group: 'checks', label: 'Checks every run starts with', hint: 'The plan links each to its tasks, and may set one aside with a reason.', kind: 'custom', def: [] },
-  { key: 'max_checks_per_task', group: 'checks', section: 'How checks run', label: 'Checks per task', hint: 'How many checks the plan may give one task.', kind: 'count', min: 1, max: 100, nullable: true, def: null },
-  { key: 'checks_run_by_daemon', group: 'checks', section: 'How checks run', label: 'Otto runs the commands itself', hint: 'Command checks run in a sandbox by Otto instead of by an agent.', kind: 'toggle', def: false },
+  { key: 'max_checks_per_task', group: 'checks', section: 'How checks run', label: 'Checks per task', hint: 'How many checks for an agent to judge the plan may give one task. Checks with a command are not counted.', kind: 'count', min: 1, max: 100, nullable: true, def: null },
+  { key: 'checks_run_by_daemon', group: 'checks', section: 'How checks run', label: 'Otto runs the commands itself', hint: 'Otto runs each command once per version of the code, instead of asking an agent. Factory items have this on.', kind: 'toggle', def: false },
 
   { key: 'skills', group: 'instructions', label: 'Skills', hint: 'Every task uses these skills.', kind: 'custom', def: [] },
   { key: 'instructions', group: 'instructions', label: 'Instructions', hint: 'Every agent of the flow reads this.', kind: 'custom', def: '' },

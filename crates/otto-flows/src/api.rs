@@ -686,8 +686,9 @@ async fn add_check(
     auth: Option<Extension<AuthContext>>,
     Path(run): Path<Id>,
     Query(scope): Query<WorkspaceQuery>,
-    Json(req): Json<AddFlowCheckReq>,
+    Json(mut req): Json<AddFlowCheckReq>,
 ) -> ApiResult<(StatusCode, Json<ThreadFlowCheck>)> {
+    req.by_agent = !auth.as_deref().is_some_and(AuthContext::is_human);
     scoped_run_access(
         &*ctx,
         &user,
@@ -734,8 +735,9 @@ async fn update_check(
     auth: Option<Extension<AuthContext>>,
     Path((run, check)): Path<(Id, Id)>,
     Query(scope): Query<WorkspaceQuery>,
-    Json(req): Json<UpdateFlowCheckReq>,
+    Json(mut req): Json<UpdateFlowCheckReq>,
 ) -> ApiResult<Json<ThreadFlowCheck>> {
+    req.by_agent = !auth.as_deref().is_some_and(AuthContext::is_human);
     scoped_run_access(
         &*ctx,
         &user,
