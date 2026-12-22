@@ -5778,11 +5778,11 @@ async fn a_turn_after_a_restart_does_not_cost_the_whole_session_again() {
     rt.recover().await.unwrap();
     rt.prompt(&s.id, "cost 0.75").await.unwrap();
     host.wait(is_terminal).await;
-    let turns = host.all().into_iter().filter_map(|e| match e.body {
+    let mut turns = host.all().into_iter().filter_map(|e| match e.body {
         RuntimeEventBody::ProviderTurnUpdated { provider_turn } => provider_turn.turn_token_usage,
         _ => None,
     });
-    let last = turns.last().expect("the turn's usage");
+    let last = turns.next_back().expect("the turn's usage");
     assert_eq!(
         (last.cost_usd, last.session_cost_usd),
         (Some(0.25), Some(0.75))
