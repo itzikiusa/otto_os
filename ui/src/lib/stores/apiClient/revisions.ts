@@ -128,10 +128,12 @@ export function followRow(tab: ApiDraft, row: ApiRequest, next: SavedBase = save
   const sameVersion = base?.version === next.version;
   let kept = bodyPending(tab) ? { ...tab, body: row.body, historyReplay: undefined } : tab;
   if (tab.lostCredentials && base && (sameVersion || sameContent(base, next))) {
-    kept = refillCredentials(kept, tab.lostCredentials, row);
+    const filled = refillCredentials(kept, tab.lostCredentials, row);
     // Typed here and never saved: that version doesn't hold them either.
-    const missing = stillLost(kept, tab.lostCredentials);
-    kept.lostCredentials = missing.length ? missing : undefined;
+    const missing = stillLost(filled, tab.lostCredentials);
+    if (missing.length < stillLost(kept, tab.lostCredentials).length) {
+      kept = { ...filled, lostCredentials: missing.length ? missing : undefined };
+    }
   }
   if (sameVersion) return kept === tab ? tab : { ...kept, base: next };
   if (base && !editedSince(tab, base)) return { ...rowDraft(row), tabId: tab.tabId };

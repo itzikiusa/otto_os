@@ -211,7 +211,11 @@ test('an edited tab restored by a reload has no credentials of the newer version
   await page.reload();
   await expect(url(page)).toHaveValue(MINE, { timeout: 60_000 });
   await expect(notice(page)).toContainText('Enter them again: X-Api-Key');
-  if (SHOTS) await page.screenshot({ path: `${SHOTS}/api-lost-credential.png` });
+  if (SHOTS) {
+    await page.screenshot({ path: `${SHOTS}/api-lost-credential.png` });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.screenshot({ path: `${SHOTS}/api-lost-credential-dark.png`, animations: 'disabled' });
+  }
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toMatch(/(first|second)-key/);
   await page.getByRole('tab', { name: /^Headers/ }).click();
   await expect(page.locator('.kv-row .kv-val').first()).toHaveValue('');

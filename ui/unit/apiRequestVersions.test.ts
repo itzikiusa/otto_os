@@ -402,6 +402,24 @@ test('the notice loads the newer version, asking first when that drops edits', a
   assert.match(w.dialogs[0].message, /discard/i);
 });
 
+test('the notice loads a renamed version into a tab that still lacks a credential', async () => {
+  const d = daemon();
+  d.seed('r1');
+  let w = await openWith(d, 'r1');
+  w.type({ name: 'Mine', headers: [key('typed-key')] });
+  w = await reload(d, w);
+  d.change('r1', { name: 'Theirs' });
+  await w.told('r1');
+  assert.deepEqual([...w.v.lostCredentials(w.v.draft)], ['X-Api-Key']);
+  assert.equal(w.v.changedElsewhere(w.v.draft), true);
+  w.answers.push('no', 'yes');
+  await w.v.loadNewerVersion();
+  assert.deepEqual([w.dialogs.length, w.v.draft.name], [1, 'Mine']);
+  await w.v.loadNewerVersion();
+  assert.deepEqual([w.dialogs.length, w.v.draft.name], [2, 'Theirs']);
+  assert.deepEqual([...w.v.lostCredentials(w.v.draft)], []);
+});
+
 test('quick saves in a row, and typing or undoing during one, never look like a conflict', async () => {
   const d = daemon();
   d.seed('r1');
