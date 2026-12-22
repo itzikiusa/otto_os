@@ -69,7 +69,6 @@ for (const s of SURFACES) {
         await expect(a.page.locator('[data-card="running"]')).toBeVisible({ timeout: 30_000 });
         await a.page.waitForTimeout(3_000); // ui-guards: allow — the reloaded page reads its sessions
       },
-      gap: 'A/N working: structured threads are not in ws.sessions, so nothing outside Threads counts them',
     });
     await a.close();
   });
@@ -173,7 +172,6 @@ test('5: a thread closed in A, then reopened and renamed in B', async ({ browser
     },
     shows: async () => (await open.count()) === 1 && (await open.innerText()).includes('New title'),
     reads: async () => `open list: ${await text(open)} | history: ${await text(history)}`,
-    gap: 'A/Threads: a closed row takes no status or title from provider_session.updated',
   });
   await b.close();
   await a.close();
@@ -278,7 +276,6 @@ for (const cut of [false, true]) {
         await a.page.evaluate(() => { location.hash = '#/threads'; });
         await expect.poll(title, { timeout: 30_000 }).toMatch(/waiting on you/);
       },
-      gap: cut ? 'A/Sidebar: the waiting set has no resync of its own' : undefined,
     });
     await a.close();
   });

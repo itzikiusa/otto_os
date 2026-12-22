@@ -24,7 +24,9 @@ import { keyContext } from '../lib/keys';
 import { selectAllInScope } from '../lib/selectall';
 import { installFieldHistoryGuard } from '../lib/fieldHistory';
 import { liveQuery } from '../lib/live';
+import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
 import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
+import { reloadAgentRuns, reloadThreadWork } from '../lib/stores/workResync';
 import { registerBrowserView } from '../lib/browserPort';
 import { registerSqlResults } from '../lib/sqlResultsPort';
 import {
@@ -65,14 +67,23 @@ export function installShell(deps: PaletteDeps): () => void {
     return () => badge.flush(0);
   });
   const stopThreads = $effect.root(() => {
-    // The structured threads behind "N working": one background read, again
-    // after a reconnect; the event route keeps them (lib/events/routes/shell.ts).
+    // The structured threads behind "N working" and "waiting on you", and the
+    // personal agents' runs: one background read each, again after a
+    // reconnect; the event routes keep them (lib/events/routes/shell.ts).
     $effect(() => {
       if (auth.phase !== 'ready' || !auth.me?.id) return;
-      const q = liveQuery({ run: (signal) => runtimeWorking.load(signal), on: [], fallbackMs: 60_000, hidden: 'pause' });
+      const q = liveQuery({ run: reloadThreadWork, on: [], fallbackMs: 60_000, hidden: 'pause' });
       return () => {
         q.stop();
         runtimeWorking.reset();
+      };
+    });
+    $effect(() => {
+      if (auth.phase !== 'ready' || !auth.me?.id || !auth.can('scheduled_tasks', 'view')) return;
+      const q = liveQuery({ run: reloadAgentRuns, on: [], fallbackMs: 60_000, hidden: 'pause' });
+      return () => {
+        q.stop();
+        agentRunsWorking.reset();
       };
     });
   });
