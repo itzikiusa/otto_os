@@ -21,6 +21,7 @@ pub mod honest;
 mod http;
 pub mod machine;
 pub mod mapping;
+mod notices;
 mod place;
 mod plan;
 mod queue;

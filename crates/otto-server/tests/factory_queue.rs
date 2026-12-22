@@ -65,7 +65,9 @@ impl FlowAgentExecutor for Agent {
             () = cancel.cancelled() => return Err(Error::Conflict("cancelled".into())),
         }
         let reply = if self.asks.load(std::sync::atomic::Ordering::Relaxed) {
-            json!({"questions": [{"question": "Which option?"}]})
+            // Never the same one twice, which the engine would not ask again.
+            let n = self.turns.lock().unwrap().len();
+            json!({"questions": [{"question": format!("Which option of {n}?")}]})
         } else {
             json!({"summary": "done"})
         };
@@ -1472,6 +1474,13 @@ async fn an_item_a_restart_paused_keeps_its_slot() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     let waits = h.item(next).await;
     assert_eq!(waits["position"], 1, "{waits}");
+    let told: Vec<(String, String)> = sqlx::query_as("SELECT title, body FROM notifications")
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    let needs = "F-1 “cut short” needs you";
+    let why = "Otto restarted while it ran. Resume it to go on.";
+    assert_eq!(told, [(needs.to_string(), why.to_string())]);
     // A person carries it on and pauses it: that frees the slot.
     assert_eq!(h.control(cut, "resume").await.0, 200);
     h.until_state(cut, "running").await;
@@ -1586,6 +1595,171 @@ async fn a_failed_run_is_retried_by_the_action_the_screen_sends() {
     h.agent.permits.add_permits(1);
     let done = h.until_state(id, "done").await;
     assert_eq!(done["flow_run_id"], failed["flow_run_id"], "the same run");
+}
+
+#[tokio::test]
+async fn an_item_that_needs_its_person_or_fails_tells_them_once() {
+    let h = Host::new().await;
+    let set = |flag: &std::sync::atomic::AtomicBool, on| {
+        flag.store(on, std::sync::atomic::Ordering::Relaxed);
+    };
+    let editor = h
+        .user("editor", Some(WorkspaceRole::Editor), Capability::Edit)
+        .await;
+    let other = h
+        .user("other", Some(WorkspaceRole::Editor), Capability::Edit)
+        .await;
+    let notices = async |who: &str| -> Vec<Value> {
+        let (status, got) = h
+            .send(who, Method::GET, "/notifications", Value::Null)
+            .await;
+        assert_eq!(status, 200, "{got}");
+        let list = got.as_array().or(got["notices"].as_array());
+        list.expect("a list").clone()
+    };
+    let make = async |title: &str| {
+        let body = json!({"request": title, "repo_id": h.repo.id, "config": quick()});
+        let (status, item) = h.send(&editor, Method::POST, &h.in_ws("items"), body).await;
+        assert_eq!(status, 201, "{item}");
+        item["id"].as_str().unwrap().to_string()
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(900));
+    // A question: one notice, for the item's owner, with no word of it.
+    set(&h.agent.asks, true);
+    let id = make("pick a colour").await;
+    h.agent.permits.add_permits(1);
+    let item = h.until_state(&id, "needs_you").await;
+    settle().await;
+    let got = notices(&editor).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["title"], "F-1 “pick a colour” needs you");
+    assert_eq!(got[0]["body"], "It has a question for you.");
+    assert_eq!(got[0]["action"]["route"], json!(format!("factory/{id}")));
+    assert_eq!(got[0]["action"]["workspace_id"], json!(h.ws.id));
+    assert_eq!(got[0]["read"], false);
+    assert_eq!(notices(&other).await, Vec::<Value>::new());
+    // Read, and other changes of the item meanwhile: it stays read.
+    let read = format!("/notifications/{}/read", got[0]["id"].as_str().unwrap());
+    h.send(&editor, Method::POST, &read, Value::Null).await;
+    let path = format!("/factory/items/{id}");
+    h.ok(Method::PATCH, &path, json!({"title": "colour"})).await;
+    settle().await;
+    let got = notices(&editor).await;
+    assert_eq!((got.len(), &got[0]["read"]), (1, &json!(true)));
+    // Answered, then it asks again: the same row, new again. Then it is done.
+    let answer = async |item: &Value| {
+        let gate = item["gates"][0]["id"].as_str().unwrap();
+        let body = json!({"action": "answer", "answer": "blue"});
+        let path = format!("/factory/items/{id}/gates/{gate}");
+        h.ok(Method::POST, &path, body).await;
+    };
+    answer(&item).await;
+    h.until(&id, "going on", |i| i["state"] == "running").await;
+    settle().await;
+    assert_eq!(notices(&editor).await[0]["read"], true);
+    // (Going on may take the step more than one turn.)
+    h.agent.permits.add_permits(9);
+    let item = h.until_state(&id, "needs_you").await;
+    settle().await;
+    let got = notices(&editor).await;
+    assert_eq!((got.len(), &got[0]["read"]), (1, &json!(false)));
+    set(&h.agent.asks, false);
+    answer(&item).await;
+    h.agent.permits.add_permits(9);
+    h.until_state(&id, "done").await;
+    h.agent.permits.forget_permits(99);
+    settle().await;
+    let got = notices(&editor).await;
+    assert_eq!((got.len(), &got[0]["read"]), (1, &json!(true)), "moved on");
+    // Deleted: its notice would open nothing.
+    h.ok(Method::DELETE, &path, Value::Null).await;
+    assert_eq!(notices(&editor).await, Vec::<Value>::new());
+
+    // A person's pause and stop are no news.
+    let id = make("stopped").await;
+    assert_eq!(h.control(&id, "pause").await.0, 200);
+    h.until_state(&id, "paused").await;
+    assert_eq!(h.control(&id, "stop").await.0, 200);
+    h.until_state(&id, "stopped").await;
+    settle().await;
+    assert_eq!(notices(&editor).await, Vec::<Value>::new());
+
+    // A run that fails, and a start that does.
+    set(&h.agent.broken, true);
+    let id = make("breaks").await;
+    let failed = h.until_state(&id, "failed").await;
+    assert!(failed["flow_run_id"].is_string());
+    *h.agent.refuse.lock().unwrap() = Some("never starts".into());
+    let id = make("never starts").await;
+    h.until_state(&id, "failed").await;
+    settle().await;
+    let got = notices(&editor).await;
+    let mut titles: Vec<_> = got.iter().map(|n| n["title"].as_str().unwrap()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["F-3 “breaks” failed", "F-4 “never starts” failed"]);
+    assert!(got.iter().all(|n| n["severity"] == "error"), "{got:?}");
+    assert!(!json!(got).to_string().contains("broke\""), "no error text");
+    *h.agent.refuse.lock().unwrap() = None;
+    set(&h.agent.broken, false);
+    assert_eq!(h.control(&id, "retry").await.0, 200);
+    settle().await;
+    let got = notices(&editor).await;
+    let unread = got.iter().filter(|n| n["read"] == false).count();
+    assert_eq!((got.len(), unread), (2, 1), "the retried one is settled");
+}
+
+#[tokio::test]
+async fn a_flow_run_without_an_item_tells_who_started_it() {
+    let h = Host::new().await;
+    let set = |flag: &std::sync::atomic::AtomicBool, on| {
+        flag.store(on, std::sync::atomic::Ordering::Relaxed);
+    };
+    let editor = h
+        .user("editor", Some(WorkspaceRole::Editor), Capability::Edit)
+        .await;
+    let notices = async || -> Vec<(String, String, bool)> {
+        sqlx::query_as(
+            "SELECT title, json_extract(action_json, '$.route'), read FROM notifications
+             WHERE user_id = (SELECT id FROM users WHERE username = 'editor') ORDER BY title",
+        )
+        .fetch_all(&h.pool)
+        .await
+        .unwrap()
+    };
+    let start = async |title: &str| {
+        let path = format!("/workspaces/{}/thread-flows/start", h.ws.id);
+        let body = json!({"preset_id": "feature-implementation", "title": title, "prompt": "x",
+            "cwd": h.repo.path, "config_override": quick()});
+        let (status, run) = h.send(&editor, Method::POST, &path, body).await;
+        assert!((200..300).contains(&status), "{status} {run}");
+        let run = run["run"]["id"].as_str().or(run["id"].as_str());
+        run.expect("a run id").to_string()
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(1500));
+    set(&h.agent.asks, true);
+    let asks = start("asks").await;
+    h.agent.permits.add_permits(1);
+    settle().await;
+    let route = format!("factory/run/{asks}");
+    let told = |read| ("Flow run “asks” needs you".to_string(), route.clone(), read);
+    assert_eq!(notices().await, [told(false)]);
+    set(&h.agent.broken, true);
+    let breaks = start("breaks").await;
+    settle().await;
+    let broke = (
+        "Flow run “breaks” failed".to_string(),
+        format!("factory/run/{breaks}"),
+        false,
+    );
+    assert_eq!(notices().await, [told(false), broke.clone()]);
+    // Cancelled by a person: it needs nobody any more.
+    let path = format!("/thread-flows/{asks}/control");
+    let (status, said) = h
+        .send(&editor, Method::POST, &path, json!({"action": "cancel"}))
+        .await;
+    assert_eq!(status, 200, "{said}");
+    settle().await;
+    assert_eq!(notices().await, [told(true), broke]);
 }
 
 /// Under `target/`, since every session may write in the temp folders.

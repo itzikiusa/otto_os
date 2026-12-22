@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use otto_core::domain::{User, WorkspaceRole};
-use otto_core::event::Event;
 use otto_core::{Error, Id, Result, new_id};
 use otto_flows::types::StartThreadFlowReq;
 
@@ -158,7 +157,7 @@ impl Factory {
     /// failed (with the reason) and frees its slot for the next one.
     async fn start_claimed(self: &Arc<Self>, id: &str, run: &str) -> Result<()> {
         let item = self.store.item(id).await?;
-        self.tell(&item, item.rev);
+        self.emit(&item, item.rev, false);
         match self.run_item(&item, run).await {
             Ok(flow) => {
                 self.store.set_run(id, run).await?;
@@ -199,6 +198,10 @@ impl Factory {
             }
         }
         let item = self.sync(id).await?;
+        if item.state == FactoryState::Failed && item.flow_run_id.is_none() {
+            // The sync found it settled already: tell its person here.
+            self.item_moved(&item, FactoryState::Queued, false).await;
+        }
         if item.state.finished() {
             self.pump_soon(&item.workspace_id);
         }
@@ -301,22 +304,13 @@ impl Factory {
         Ok(cwd)
     }
 
-    fn tell(&self, item: &ItemRow, rev: u64) {
-        let _ = self.ctx.events().send(Event::FactoryItemUpdated {
-            workspace_id: item.workspace_id.clone(),
-            item_id: item.id.clone(),
-            rev,
-            deleted: false,
-        });
-    }
-
     /// Tell viewers the waiting items moved up (or wait for another reason).
     pub(crate) async fn announce_queue(&self, wid: &Id) {
         for id in self.store.waiting(wid).await.unwrap_or_default() {
             if let Ok(rev) = self.store.touch(&id).await
                 && let Ok(item) = self.store.item(&id).await
             {
-                self.tell(&item, rev);
+                self.emit(&item, rev, false);
             }
         }
     }

@@ -184,6 +184,11 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
             let v: Value = serde_json::from_str(msg.to_text().unwrap_or("{}")).unwrap_or_default();
             if v["type"] == "factory_item_updated" && v["item_id"] == id.as_str() {
                 assert!(v["rev"].as_u64().unwrap() >= 1);
+                let state = v["state"].as_str().expect("its state");
+                assert!(
+                    ["queued", "running", "needs_you"].contains(&state),
+                    "{state}"
+                );
                 break;
             }
         }
@@ -223,7 +228,8 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
                 .as_array()?
                 .iter()
                 .any(|g| g["status"] == "open" && g["kind"] == "question");
-            open.then_some(d)
+            // (A read may land between the gate and the item's new state.)
+            (open && d["state"] == "needs_you").then_some(d)
         }
     })
     .await;

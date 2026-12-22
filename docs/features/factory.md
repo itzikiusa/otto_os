@@ -59,7 +59,9 @@ that does the work.
    - a conflict;
    - "ready for a pull request".
 
-   Each action says what it costs before you press it.
+   Each action says what it costs before you press it. The person who created
+   the item also gets one notification while it needs them, and one when it
+   fails. It opens the item. Pausing or stopping it yourself sends none.
 4. **Steer.** Send directions to the lead at any time while the run is open,
    or pause, resume, stop and retry.
 5. **Ship.** "Open pull request…" shows the preview: the repository and the

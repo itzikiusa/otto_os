@@ -40,6 +40,7 @@ pub struct Factory {
     pub(crate) open: watch::Sender<bool>,
     /// The runs this process is starting now: never a start cut short.
     pub(crate) starting: Mutex<HashSet<Id>>,
+    pub(crate) seen_runs: crate::notices::SeenRuns,
 }
 
 pub(crate) fn facts(item: &ItemRow) -> ItemFacts {
@@ -83,6 +84,7 @@ impl Factory {
             me: me.clone(),
             open: watch::Sender::new(false),
             starting: Mutex::default(),
+            seen_runs: Default::default(),
         });
         factory.watch();
         factory
@@ -245,7 +247,10 @@ impl Factory {
         let _one = self.locks.lock(id).await;
         let item = self.store.item(id).await?;
         let facts = facts(&item);
-        let cached = match self.snapshot(&item).await? {
+        let snap = self.snapshot(&item).await?;
+        let interrupted = (snap.as_ref().and_then(|s| s.run.error_message.as_deref()))
+            == Some(otto_flows::factory_hooks::INTERRUPTED);
+        let cached = match snap {
             None if item.flow_run_id.is_some() => self.run_gone(&item, &facts).await?,
             None => Cached {
                 derived: machine::derive_without_run(&facts),
@@ -265,13 +270,11 @@ impl Factory {
         if item.flow_run_id.is_some() && item.state != state && !state.holds_slot() {
             self.pump_soon(&item.workspace_id);
         }
-        let _ = self.ctx.events().send(Event::FactoryItemUpdated {
-            workspace_id: item.workspace_id.clone(),
-            item_id: item.id.clone(),
-            rev,
-            deleted: false,
-        });
-        self.store.item(id).await
+        let from = item.state;
+        let item = self.store.item(id).await?;
+        self.item_moved(&item, from, interrupted).await;
+        self.emit(&item, rev, false);
+        Ok(item)
     }
 
     /// The item's run was deleted: settle it and close what it asked.
@@ -365,18 +368,25 @@ impl Factory {
         })
     }
 
-    pub(crate) fn emit_deleted(&self, item: &ItemRow, rev: u64) {
+    /// Tell viewers `item` changed.
+    pub(crate) fn emit(&self, item: &ItemRow, rev: u64, deleted: bool) {
         let _ = self.ctx.events().send(Event::FactoryItemUpdated {
             workspace_id: item.workspace_id.clone(),
             item_id: item.id.clone(),
             rev,
-            deleted: true,
+            state: item.state.as_str().into(),
+            deleted,
         });
     }
 
     async fn sync_runs(&self, runs: HashSet<Id>) {
         for run in runs {
             let items = self.store.items_for_run(&run).await.unwrap_or_default();
+            if items.is_empty()
+                && let Err(error) = self.run_moved(&run).await
+            {
+                tracing::warn!(%run, %error, "a flow run's notice");
+            }
             for item in items {
                 if let Err(error) = self.sync(&item).await {
                     tracing::warn!(%item, %error, "syncing a Factory item");

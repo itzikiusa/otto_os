@@ -17,8 +17,8 @@ export function copyItemLink(id: string): Promise<boolean> {
   return copyWithToast(itemLink(id), 'Work item link');
 }
 
-const CONTROL_VERB: Record<FactoryControlAction, string> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry', queue: 'queue' };
-const CONTROL_DONE: Record<FactoryControlAction, string> = { pause: 'Paused', resume: 'Resumed', stop: 'Stopped', retry: 'Retrying', queue: 'Added to the queue' };
+const CONTROL_VERB: Record<FactoryControlAction, string> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry', queue: 'queue', run_next: 'move', hold: 'hold' };
+const CONTROL_DONE: Record<FactoryControlAction, string> = { pause: 'Paused', resume: 'Resumed', stop: 'Stopped', retry: 'Retrying', queue: 'Added to the queue', run_next: 'Next to run:', hold: 'On hold:' };
 
 /** Pause / resume / stop / retry. Stop asks first. Resolves true when it went through. */
 export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction, done: string = CONTROL_DONE[action]): Promise<boolean> {
