@@ -406,8 +406,8 @@
       <label class="field-label" for="gt-prompt">Prompt</label>
       <textarea dir="auto"
         id="gt-prompt"
-        class="input"
-        rows="3"
+        class="grow input"
+        style:--min-rows={5}
         data-testid="golden-prompt"
         placeholder="What the agent should implement…"
         bind:value={fPrompt}
@@ -445,8 +445,8 @@
       <label class="field-label" for="gt-rubric">Rubric</label>
       <textarea dir="auto"
         id="gt-rubric"
-        class="input"
-        rows="2"
+        class="grow input"
+        style:--min-rows={4}
         placeholder="How to judge a passing result (optional)"
         bind:value={fRubric}
       ></textarea>
@@ -561,7 +561,7 @@
     align-items: center;
     gap: 12px;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   .gt-hint {

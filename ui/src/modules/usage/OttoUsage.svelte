@@ -178,7 +178,7 @@
   {#if t.overview}
     <div class="section-heading"><h2>Application health</h2><label class="toggle">Window <select class="input" value={usageUi.telemetryHours} onchange={handleHoursChange}><option value={1}>Last hour</option><option value={6}>Last 6 hours</option><option value={24}>Last day</option><option value={168}>Last week</option></select></label></div>
     {#if resources.processes.length}
-      <p class="hint">Last {plural(t.overview.hours, 'hour')} · Each point shows the peak in that interval.{#if resources.hostLoad !== null} Latest one-minute system load {fmt(resources.hostLoad)}.{/if}</p>
+      <p class="hint">Last {plural(t.overview.hours, 'hour')} · Each point shows the peak in that interval.{#if resources.hostLoad !== null}{' '}Latest one-minute system load {fmt(resources.hostLoad)}.{/if}</p>
       <div class="resource-grid">
         {#each resources.processes as resource (resource.name)}
           <article class="resource"><h3>{resource.name}</h3>

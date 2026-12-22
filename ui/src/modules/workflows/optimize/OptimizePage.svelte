@@ -313,7 +313,7 @@
                 {@const rn = renamed.get(f.node_id)}
                 {@const readsAdded = f.reads_added.length ? new Set(f.reads_added) : null}
                 <tr>
-                  <th scope="row" dir="auto">{names.get(f.node_id) ?? f.node_id}{#if rn}<span class="dim"> · {rn.from} → {rn.to}</span>{/if}</th>
+                  <th scope="row" dir="auto">{names.get(f.node_id) ?? f.node_id}{#if rn}<span class="dim">{' · '}{rn.from} → {rn.to}</span>{/if}</th>
                   <td>{#each f.reads as r (r)}<span class="file" class:added={readsAdded?.has(r) ?? false}>{r}</span>{/each}
                     {#if f.listing_removed.length}<span class="dim gone">{listingRemovedText(f.listing_removed)}</span>{/if}</td>
                   <td>{#each f.writes as w (w)}<span class="file">{w}</span>{/each}</td>

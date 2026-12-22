@@ -21,7 +21,7 @@
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { refineNote, refineSession, resetRefineSession, vaultNote, writeVaultNote } from '../../lib/api/vault';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { toasts } from '../../lib/toast.svelte';
   import { vault } from './vault.svelte';
 
@@ -268,7 +268,7 @@
         : 'Agent provider'}
     >
       {#each providers as p (p)}
-        <option value={p}>{p}</option>
+        <option value={p}>{harnessLabel(p)}</option>
       {/each}
     </select>
     <textarea dir="auto"

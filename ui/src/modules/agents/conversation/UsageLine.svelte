@@ -30,7 +30,7 @@
     {#if model}<span class="u-model mono" title="Model">{model}</span>{/if}
     {#each parts as p (p.key)}
       <span class="u-part u-{p.key}" title={`${p.title}: ${INT_FMT.format(p.value)}${p.key === 'cache_read' && cacheHitPct != null ? ` (${cacheHitPct}% cache hit)` : ''}`} data-part={p.key}>
-        <span class="u-dot" aria-hidden="true"></span>{fmtTokens(p.value) || '0'} <span class="u-lbl">{p.label}{#if p.key === 'cache_read' && cacheHitPct != null} ({cacheHitPct}%){/if}</span>
+        <span class="u-dot" aria-hidden="true"></span>{fmtTokens(p.value) || '0'} <span class="u-lbl">{p.label}{#if p.key === 'cache_read' && cacheHitPct != null}{' '}({cacheHitPct}%){/if}</span>
       </span>
     {/each}
   </span>

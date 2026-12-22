@@ -23,7 +23,7 @@
   <button type="button" class="btn small" disabled={!!checked.error} onclick={() => update(checked.rows.length, {type:'url',ref:''})}>Add reference</button>
   <details bind:open={advanced}>
     <summary>Advanced references</summary>
-    <textarea class="input ref-field" dir="ltr" rows="4" aria-label="References JSON" bind:value placeholder="JSON array of references"></textarea>
+    <textarea class="grow input ref-field" dir="ltr" style:--min-rows={5} aria-label="References JSON" bind:value placeholder="JSON array of references"></textarea>
   </details>
   <span class="validation" aria-live="polite">{checked.error}</span>
 </div>

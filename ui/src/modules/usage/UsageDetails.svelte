@@ -37,7 +37,7 @@
 <DetailsCard label="Usage details" {floating} testid="usage-details">
   {#if admin}
   <div class="dc-group" aria-label="Budgets">
-    <span class="dc-cap">Budgets{#if budgets?.rows.length} · {budgets.config.window_days} days{/if}</span>
+    <span class="dc-cap">Budgets{#if budgets?.rows.length}{' · '}{budgets.config.window_days} days{/if}</span>
     {#if usage.budgetsError}
       <LoadState what="budgets" variant="compact" error={usage.budgetsError} empty={!budgets?.rows.length} onretry={() => void usage.loadBudgets()} />
       {#if budgets?.rows.length && usage.budgetsAt && Number.isFinite(usage.budgetsAt) && Math.abs(usage.budgetsAt) <= 8.64e15}<p class="dc-note dc-warn" data-testid="budget-stale">Last updated {outageTime(new Date(usage.budgetsAt).toISOString())}</p>{/if}
@@ -59,7 +59,7 @@
           : `${pct}% of budget (${formatUsd(r.spent_usd)} of ${formatUsd(r.limit_usd)})`}
         <div class="dc-row dc-static budget" class:warn={!stale && !spendUnavailable && r.warning && !r.exceeded} class:over={!stale && !spendUnavailable && r.exceeded}>
           <span class="dc-label" title="{r.scope === 'workspace' ? 'Workspace' : 'Provider'}: {name}">{name}</span>
-          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !stale && !spendUnavailable && (r.exceeded || r.warning)} · {r.exceeded ? (pct > 100 ? `${pct - 100}% over` : 'over') : `${pct}%`}{/if}</span>
+          <span class="dc-end">{spendUnavailable ? 'Unavailable' : formatUsd(r.spent_usd)} of {formatUsd(r.limit_usd)}{#if !stale && !spendUnavailable && (r.exceeded || r.warning)}{' · '}{r.exceeded ? (pct > 100 ? `${pct - 100}% over` : 'over') : `${pct}%`}{/if}</span>
         </div>
         {#if spendUnavailable}
           <p class="dc-note meter-unavailable" data-testid="budget-spend-unavailable">Spend unavailable — cap {formatUsd(r.limit_usd)}</p>

@@ -25,7 +25,7 @@
   import FolderPicker from '../../lib/components/LazyFolderPicker.svelte';
   import { api } from '../../lib/api/client';
   import { checkFolder } from '../../lib/folderCheck';
-  import { agentProviders as registryAgentProviders, providerReadiness } from '../../lib/providers';
+  import { agentProviders as registryAgentProviders, harnessLabel, providerReadiness } from '../../lib/providers';
 
   interface Props {
     /** Called when the user dismisses the coach (falls back to the bare empty state). */
@@ -413,7 +413,7 @@
         <div class="segmented" role="group" aria-label="Choose agent CLI">
           {#each foundProviders as p (p)}
             <button type="button" class:active={launchProvider === p} aria-pressed={launchProvider === p} onclick={() => (pickedProvider = p)}>
-              <span class="choice-mark"><Icon name="check" size={12} /></span>{p}
+              <span class="choice-mark"><Icon name="check" size={12} /></span>{harnessLabel(p)}
             </button>
           {/each}
         </div>

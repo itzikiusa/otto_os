@@ -766,9 +766,9 @@
                   <!-- Add comment form -->
                   <div class="add-comment-form">
                     <textarea dir="auto"
-                      class="textarea comment-textarea"
+                      class="grow textarea comment-textarea"
                       bind:value={comment.text}
-                      rows={3}
+                      style:--min-rows={3}
                       aria-label="Comment"
                       placeholder="e.g. Should the limit also cover bonus funds?"
                       spellcheck="true"
@@ -1330,7 +1330,7 @@
     padding: 4px 8px;
     max-width: 280px;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
 

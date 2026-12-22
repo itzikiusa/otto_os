@@ -315,7 +315,7 @@
         <h3>Update instructions?</h3>
         <p class="sp-dim">{agent.name} suggests a change{prop.proposal.reason ? `: ${prop.proposal.reason}` : '.'}</p>
         {#if editText !== null}
-          <textarea disabled={proposalSaving} class="input" rows="8" dir="auto" aria-label="Edit the new instructions" bind:value={editText}></textarea>
+          <textarea disabled={proposalSaving} class="grow input" style:--min-rows={8} dir="auto" aria-label="Edit the new instructions" bind:value={editText}></textarea>
         {:else}
           <div class="sp-diff">
             <span class="sp-dim">From</span>

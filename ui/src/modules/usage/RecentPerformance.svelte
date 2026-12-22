@@ -41,7 +41,7 @@
                 {#if row.kind === 'Daemon'}
                   <span>{formatMetric(row.cpu, 'percent')} CPU · {formatBytes(row.rss * 1048576)} RAM</span>
                 {:else}
-                  <span>{row.ms} ms{#if row.queue != null} · {row.queue} ms queued{/if}</span>
+                  <span>{row.ms} ms{#if row.queue != null}{' · '}{row.queue} ms queued{/if}</span>
                 {/if}
               </li>
             {/each}

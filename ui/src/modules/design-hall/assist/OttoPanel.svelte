@@ -30,7 +30,7 @@
   import { designAssistBus, events } from '../../../lib/events.svelte';
   import { ApiError } from '../../../lib/api/client';
   import { captureSignal, listSignals } from '../../../lib/api/design';
-  import { agentProvidersWith, defaultAgentProvider } from '../../../lib/providers';
+  import { agentProvidersWith, defaultAgentProvider, harnessLabel } from '../../../lib/providers';
   import type { DesignArtifact, DesignAssistTurn, DesignVariantRun, DesignVersion } from '../../../lib/api/types';
   import type { CompareSide } from '../CompareModal.svelte';
   import type { LinkRow } from '../model';
@@ -484,7 +484,7 @@
           <span>Agent</span>
           <select class="input" value={effectiveProvider} onchange={(e) => { provider = (e.currentTarget as HTMLSelectElement).value; model = ''; }}
             aria-label="Agent provider">
-            {#each providers as p (p)}<option value={p}>{p}</option>{/each}
+            {#each providers as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
           </select>
         </label>
         <ModelPicker provider={effectiveProvider} value={model} onchange={(m) => (model = m)} />

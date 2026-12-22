@@ -7,6 +7,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { harnessLabel } from '../../lib/providers';
   import { guardUnsaved } from '../../lib/leaveGuard';
   import { auth } from '../../lib/stores/auth.svelte';
   import { usage, type UsageBudgetConfig } from '../../lib/api/usage.svelte';
@@ -238,6 +239,10 @@
           {#each ws.workspaces as w (w.id)}
             <option value={w.id}>{w.name}</option>
           {/each}
+          {#if b.workspace_id && !ws.workspaces.some((w) => w.id === b.workspace_id)}
+            {@const known = wsName(b.workspace_id)}
+            <option value={b.workspace_id}>{known === b.workspace_id ? `Deleted workspace (${known})` : known}</option>
+          {/if}
         </select>
         <span class="usd">$</span>
         <input
@@ -279,7 +284,7 @@
         >
           <option value="">Choose a provider…</option>
           {#each providerChoices as p (p)}
-            <option value={p}>{p}</option>
+            <option value={p}>{harnessLabel(p)}</option>
           {/each}
         </select>
         <span class="usd">$</span>

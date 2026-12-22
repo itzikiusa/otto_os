@@ -3,10 +3,13 @@
   // (with a prompt) run an agent to consolidate a brief.
   import type { WorkflowNode } from '../../../lib/api/types';
   import IdPicker from './IdPicker.svelte';
+  import SkillsField from './SkillsField.svelte';
+  import { defaultAgentProvider } from '../../../lib/providers';
   import type { InspectorOptions } from './options.svelte';
-  import { jiraAccountOptions, listValue, paramBool, paramList, paramStr, type SetParam } from './util';
+  import { jiraAccountOptions, paramBool, paramList, paramStr, type SetParam } from './util';
 
   let { node, set, pickers }: { node: WorkflowNode; set: SetParam; pickers: InspectorOptions } = $props();
+  const skills = $derived(paramList(node, 'skills').split(',').map((s) => s.trim()).filter(Boolean));
 </script>
 
 <p class="insp-note">
@@ -23,14 +26,8 @@
   value={paramStr(node, 'prompt')}
   oninput={(e) => set('prompt', e.currentTarget.value)}
 ></textarea>
-<label for="np-pc-skills">Skills (comma-separated)</label>
-<input dir="auto"
-  id="np-pc-skills"
-  type="text"
-  placeholder="e.g. golang-testing"
-  value={paramList(node, 'skills')}
-  oninput={(e) => set('skills', listValue(e.currentTarget.value))}
-/>
+<span class="np-label">Skills</span>
+<SkillsField {skills} provider={paramStr(node, 'provider') || defaultAgentProvider()} {pickers} onchange={(v) => set('skills', v)} />
 <label for="np-pc-account">Jira account (optional — else the default)</label>
 <IdPicker id="np-pc-account" value={paramStr(node, 'account_id')} cache={pickers.accounts} key="me" toOptions={jiraAccountOptions}
   noun="Jira account" emptyLabel="The default Jira account" placeholder="inherits the default Jira account" what="Jira accounts"

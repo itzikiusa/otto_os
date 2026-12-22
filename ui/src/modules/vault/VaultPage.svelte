@@ -11,7 +11,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import Notice from '../../lib/components/Notice.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import CustomizeViewButton, { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import { vaultView } from './vaultView';
   import { openDailyNote } from './dailyNote';
@@ -203,9 +203,9 @@
         { label: 'Graph view', icon: 'share', checked: vault.centerMode === 'graph', action: toggleGraph },
         { label: 'Docs agent', icon: 'zap', checked: vault.centerMode === 'docs-agents', action: toggleDocsAgents },
         { label: 'Quick switcher', icon: 'search', hint: '⌘O', action: () => (vault.switcherOpen = true) },
-        { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(vaultView), { align: 'end' }) },
         { separator: true },
       ] satisfies MenuItem[] : []),
+      { label: 'Customize view', icon: 'sliders', children: customizeViewItems(vaultView) },
       { label: 'Edit history', icon: 'clock', action: () => void vault.openHistory() },
       { label: 'Trash and restore', icon: 'trash', action: () => void vault.openTrash() },
       { label: 'Rebuild search index', icon: 'refresh', hint: searchIndex ? searchIndexChip(searchIndex) : undefined, title: searchIndex ? searchIndexNotice(searchIndex) : undefined, action: () => void rebuildSearchIndex() },
@@ -460,7 +460,6 @@
             title={tool.label} aria-label={tool.label} data-icon={tool.icon} onclick={tool.action}><Icon name={tool.icon} size={14} /></button>
         {/each}
       {/if}
-      <CustomizeViewButton {...vaultView} />
     {/snippet}
   </PageHeader>
 

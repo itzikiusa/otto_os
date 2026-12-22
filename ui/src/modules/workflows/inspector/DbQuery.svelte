@@ -57,10 +57,10 @@
       <button type="button" class="btn small" onclick={() => (confirming = false)}>Cancel</button>
     </div>
   {:else}
-    <button type="button" class="btn small" disabled={!selectedConn || !!refusal} onclick={() => (confirming = true)}>Allow unattended writes…</button>
+    <button type="button" class="btn small" disabled={!selectedConn || !!refusal} title={refusal || (selectedConn ? undefined : 'Choose a connection first')} onclick={() => (confirming = true)}>Allow unattended writes…</button>
   {/if}
 {/if}
-<label for="np-maxrows">Max rows (default 100)</label>
+<label for="np-maxrows">Max rows (1–5,000, default 100)</label>
 <input
   id="np-maxrows"
   type="number"
@@ -76,7 +76,7 @@
     oninput={(e) => set('binds', e.currentTarget.value.trim() ? jsonValue(e.currentTarget.value) : undefined)}></textarea>
   <label for="np-db">Database (default: the connection’s)</label>
   <input dir="ltr" id="np-db" type="text" value={paramStr(node, 'database')} oninput={(e) => set('database', e.currentTarget.value.trim())} />
-  <label for="np-timeout">Time limit, ms (empty: none)</label>
+  <label for="np-timeout">Time limit in ms (up to 3,600,000 = 1 hour; empty: none)</label>
   <input id="np-timeout" type="number" min="1" max="3600000" placeholder="none" value={paramStr(node, 'timeout_ms')}
     oninput={(e) => { const v = Number(e.currentTarget.value); set('timeout_ms', v > 0 ? v : undefined); }} />
   <label class="np-chk"><input type="checkbox" checked={paramBool(node, 'mask')} onchange={(e) => set('mask', e.currentTarget.checked)} /> Mask personal data in the rows passed on</label>

@@ -129,7 +129,7 @@
             </div>
           {/if}
           {#if q.kind === 'text' || q.allow_free_text}
-            <textarea class="input" rows="2" dir="auto" aria-label={q.kind === 'text' ? 'Your answer' : 'Another answer'} placeholder={q.kind === 'text' ? 'Your answer' : 'Or type another answer'} disabled={busy} bind:value={text[q.id]}></textarea>
+            <textarea class="grow input" style:--min-rows={3} dir="auto" aria-label={q.kind === 'text' ? 'Your answer' : 'Another answer'} placeholder={q.kind === 'text' ? 'Your answer' : 'Or type another answer'} disabled={busy} bind:value={text[q.id]}></textarea>
           {/if}
         </fieldset>
       {/each}
@@ -143,7 +143,7 @@
     <p class="g-body" dir="auto">{wait.ref?.text.split('\n')[0]}</p>
     {#if loaded && byRun}
       <form class="qform" onsubmit={sendWords} data-testid="wf-question-words">
-        <textarea class="input" rows="2" dir="auto" aria-label="Your answer" placeholder="Your answer (an option’s name, or your words)" disabled={busy} bind:value={words}></textarea>
+        <textarea class="grow input" style:--min-rows={3} dir="auto" aria-label="Your answer" placeholder="Your answer (an option’s name, or your words)" disabled={busy} bind:value={words}></textarea>
         {#if error}<p class="g-meta err" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
         <div class="g-actions">
           {#if wait.nodeId}{@const id = wait.nodeId}<button type="button" class="btn ghost" onclick={() => onopenstep(id, 'conversation')}>Open conversation</button>{/if}

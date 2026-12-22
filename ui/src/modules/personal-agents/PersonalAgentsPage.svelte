@@ -8,7 +8,7 @@
   // The home keeps one conversation mounted while route-backed sheets show
   // routines, history or settings. The roster lives in the labelled switcher.
   import { untrack } from 'svelte';
-  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { AUTOMATE_TASKS_TABS, type AutomateTasksTab } from '../../lib/automateTasksTabs';
@@ -198,8 +198,9 @@
   function agentMenu(): MenuItem[] {
     const agent = headerAgent;
     const items: MenuItem[] = [];
-    if (ws.currentId && !pinned.includes('new')) items.push({ label: 'New agent…', icon: 'plus', action: () => { creating = true; } });
-    if (!agent) return items;
+    if (ws.currentId && !rooms && !pinned.includes('new')) items.push({ label: 'New agent…', icon: 'plus', action: () => { creating = true; } });
+    const customize: MenuItem = { label: 'Customize view', icon: 'sliders', children: customizeViewItems(automateView) };
+    if (!agent) return [...items, customize];
     if (!pinned.includes('routines')) items.push({ label: 'Routines', icon: 'calendar', action: () => toggleRoutines(agent) });
     if (!pinned.includes('history')) items.push({ label: 'History', icon: 'clock', action: () => router.go(`personal-agents/${agent.id}/history`) });
     const editable = canEdit(agent);
@@ -223,6 +224,7 @@
     items.push(
       { label: 'Scheduled tasks', icon: 'calendar', action: () => router.go('scheduled-tasks') },
       { label: 'Agent channels', icon: 'threads', action: () => router.go('personal-agents/rooms') },
+      customize,
     );
     if (editable) items.push({ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, action: () => void remove(agent) });
     return items;
@@ -267,13 +269,12 @@
     title={headerAgent?.name ?? (rooms ? 'Agent Channels' : 'Personal Agents')}
     subtitle={headerAgent && presence ? (headerAgent.enabled ? `${isMain(headerAgent.id) ? 'Main agent · ' : ''}${STATUS[presence]}` : 'Paused') : undefined}
     titleContent={headerAgent ? agentTitle : undefined}
-    more={headerAgent || (!rooms && ws.currentId && !pinned.includes('new')) ? agentMenu : undefined}
+    more={agentMenu}
   >
     {#snippet tabs()}
       <Tabs label="Personal agents view" tabs={AUTOMATE_TASKS_TABS} value={rooms ? 'rooms' : 'agents'} onchange={(id) => void selectTab(id)} />
     {/snippet}
     {#snippet actions()}
-      <CustomizeViewButton {...automateView} />
       {#if headerAgent}
         {@const agent = headerAgent}
         {#if pinned.includes('routines')}

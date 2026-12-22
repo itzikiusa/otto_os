@@ -149,7 +149,7 @@
           title="Saved investigations: evidence, hypotheses and a reviewed handoff"><Icon name="search" size={13} /> Investigations…</button>
       </div>
       <label for="wf-prompt">Describe the workflow</label>
-      <textarea dir="auto" id="wf-prompt" rows="3" use:focusOnMount bind:value={workflowsUi.prompt} disabled={busy}
+      <textarea class="grow" dir="auto" id="wf-prompt" style:--min-rows={4} use:focusOnMount bind:value={workflowsUi.prompt} disabled={busy}
         placeholder="Summarize changes since the last release and draft a Slack update for review."
         onkeydown={(e) => { if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) { e.preventDefault(); generate(); } }}></textarea>
       <div class="generate">

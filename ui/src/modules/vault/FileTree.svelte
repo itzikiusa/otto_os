@@ -16,7 +16,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { lsGet, lsSet } from '../../lib/storage';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { vault, type TreeNode } from './vault.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
 
@@ -577,7 +577,7 @@
     <div class="group-composer">
       <div class="sel-row">
         <select class="sel-select" bind:value={groupProvider} title="Agent provider" aria-label="Agent provider">
-          {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+          {#each agentProviders() as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
         </select>
         <input dir="ltr" class="sel-input" bind:value={groupModel} placeholder="Model (optional)" aria-label="Model override" />
       </div>

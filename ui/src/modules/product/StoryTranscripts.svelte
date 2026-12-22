@@ -199,9 +199,9 @@
       spellcheck="false"
     />
     <textarea dir="auto" aria-label="Transcript"
-      class="textarea"
+      class="grow textarea"
       bind:value={newTranscriptBody}
-      rows={5}
+      style:--min-rows={6}
       placeholder="e.g. PO: the limit resets every Monday at midnight…"
       spellcheck="false"
     ></textarea>

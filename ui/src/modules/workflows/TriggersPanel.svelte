@@ -313,11 +313,9 @@
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
     const zone = tz.trim() || 'UTC';
-    try {
-      return formatDateTime(d, { timeZone: zone });
-    } catch {
-      return formatDateTime(d);
-    }
+    // Asking for a zone alone would print the date without its time.
+    const parts = { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' } as const;
+    try { return formatDateTime(d, { ...parts, timeZone: zone }); } catch { return formatDateTime(d, parts); }
   }
 
   function outwardDeliveryInfo(spec: Record<string, unknown>): { key: string; where: string; who: string } | null {
@@ -497,7 +495,7 @@
         </label>
         {#if form.cadence === 'interval'}
           <label class="fl">
-            <span>Every (minutes, min 5)</span>
+            <span>Every (minutes, 5 to 525,600)</span>
             <input type="number" min="5" max="525600" aria-invalid={fieldErrors.everyMin ? 'true' : undefined} aria-describedby={errId('everyMin')} bind:value={form.everyMin} />
           </label>
           {#if fieldErrors.everyMin}<p class="field-err" id={errId('everyMin')}>{fieldErrors.everyMin}</p>{/if}
@@ -532,13 +530,13 @@
         {/if}
         <label class="fl"><span>Timezone (IANA)</span><input dir="auto" aria-invalid={fieldErrors.timezone ? 'true' : undefined} aria-describedby={errId('timezone')} bind:value={form.timezone} placeholder="Asia/Jerusalem" /></label>
         {#if fieldErrors.timezone}<p class="field-err" id={errId('timezone')}>{fieldErrors.timezone}</p>{/if}
-        <label class="fl"><span>Run prompt</span><textarea dir="auto" bind:value={form.prompt} rows="3"></textarea></label>
+        <label class="fl"><span>Run prompt</span><textarea dir="auto" bind:value={form.prompt} class="grow" style:--min-rows={4}></textarea></label>
       {:else if form.kind === 'event'}
         <label class="fl">
           <span>Event kind</span>
           <select bind:value={form.eventKind}>{#each EVENT_KINDS as [value, label] (value)}<option {value}>{label}</option>{/each}</select>
         </label>
-        <label class="fl"><span>Match fields (JSON)</span><textarea dir="ltr" rows="3" aria-invalid={fieldErrors.filter ? 'true' : undefined} aria-describedby={errId('filter')} bind:value={form.filter}></textarea></label>
+        <label class="fl"><span>Match fields (JSON)</span><textarea dir="ltr" class="grow" style:--min-rows={3} aria-invalid={fieldErrors.filter ? 'true' : undefined} aria-describedby={errId('filter')} bind:value={form.filter}></textarea></label>
         {#if fieldErrors.filter}<p class="field-err" id={errId('filter')}>{fieldErrors.filter}</p>{/if}
         <p class="hint">All specified fields must match the event. Fields: {(EVENT_FIELDS[form.eventKind] ?? []).join(', ')}.</p>
       {:else if form.kind === 'chat'}
@@ -694,12 +692,13 @@
   .fl textarea {
     font: inherit;
     font-size: var(--fs-m);
-    padding: 4px 6px;
-    border: 1px solid var(--border);
+    padding: 6px 8px;
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);
   }
+  .fl select { block-size: 30px; }
   .chk-row {
     display: flex;
     align-items: center;

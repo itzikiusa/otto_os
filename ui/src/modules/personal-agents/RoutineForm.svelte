@@ -201,7 +201,7 @@
     </div>
     <div class="field">
       <label for="{uid}-what">What should it do?</label>
-      <textarea id="{uid}-what" class="input" rows="3" dir="auto" disabled={!ownerEditable} {...invalid('what')} bind:value={directive} placeholder="e.g. Brief me on my open pull requests and anything failing"></textarea>
+      <textarea id="{uid}-what" class="grow input" style:--min-rows={4} dir="auto" disabled={!ownerEditable} {...invalid('what')} bind:value={directive} placeholder="e.g. Brief me on my open pull requests and anything failing"></textarea>
     </div>
     <div class="field">
       <label for="{uid}-repeats">Repeats</label>

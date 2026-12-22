@@ -96,7 +96,7 @@
                 <span class="meta">
                   <span class="av" class:agent={v.author_kind === 'agent'} class:system={v.author_kind === 'system'} aria-hidden="true"></span>
                   {versionAuthor(v, meId)}{#if v.author_kind === 'agent'}<span class="agent-tag">agent</span>{/if}
-                  · {versionKindLabel(v.kind)} · {when(v)}{#if isHead} · current{/if}
+                  · {versionKindLabel(v.kind)} · {when(v)}{#if isHead}{' · '}current{/if}
                   {#if side}<span class="side-tag" data-testid="design-version-side" title="A side version: it never replaced the current one">{side}</span>{/if}
                 </span>
               </button>

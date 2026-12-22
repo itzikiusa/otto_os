@@ -10,7 +10,7 @@
   import { renderMarkdown } from '../../lib/md';
   import { toasts } from '../../lib/toast.svelte';
   import type { InjectBundle } from './types';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { copyText } from '../../lib/clipboard';
 
   // The rewrite/tests/inject run spawns an agent CLI session via the live
@@ -126,7 +126,7 @@
         <label class="field-label" for="inject-provider">Provider</label>
         <select id="inject-provider" class="mini-select" bind:value={provider} disabled={launching}>
           {#each PROVIDERS as p (p)}
-            <option value={p}>{p}</option>
+            <option value={p}>{harnessLabel(p)}</option>
           {/each}
         </select>
 

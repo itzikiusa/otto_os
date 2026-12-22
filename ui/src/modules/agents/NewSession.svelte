@@ -652,8 +652,8 @@
       <label for="ns-prompt">First message <span class="dim">(optional)</span></label>
       <textarea dir="auto"
         id="ns-prompt"
-        class="input prompt-input"
-        rows="3"
+        class="grow input prompt-input"
+        style:--min-rows={4}
         bind:value={prompt}
         disabled={noPrompt}
         placeholder={noPrompt ? 'A plain shell takes no first message.' : 'What should the agent start on? Sent once it is ready.'}
@@ -888,7 +888,7 @@
   .kind-seg { margin-block-end: var(--sp-5); }
   .opts-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-block: var(--sp-2) var(--sp-4); }
   .opt-chip { padding: 1px var(--sp-3); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-s); max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .prompt-input { resize: vertical; min-height: 64px; font: inherit; font-size: var(--fs-s); line-height: 1.4; }
+  .prompt-input { resize: vertical; font: inherit; font-size: var(--fs-s); line-height: 1.4; }
   .provider-label { font-size: var(--fs-xs); font-weight: 500; color: var(--text-dim); margin-bottom: 4px; }
   .seg { display: flex; gap: 4px; padding: 2px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-m); }
   .seg-btn { flex: 1; min-width: 0; padding: 6px 10px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 600; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

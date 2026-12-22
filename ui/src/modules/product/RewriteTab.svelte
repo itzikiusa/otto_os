@@ -22,7 +22,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { publishConflictMessage } from './publishConflict';
   import type { ProductStoryVersion } from './types';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
 
   // The rewrite/tests/inject run spawns an agent CLI session via the live
   // registry, so the provider must be a real registered agent (built-in or
@@ -323,7 +323,7 @@
             disabled={generating}
           >
             {#each PROVIDERS as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>

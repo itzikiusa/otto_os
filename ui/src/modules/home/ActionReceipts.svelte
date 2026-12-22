@@ -71,7 +71,7 @@
 
 {#if visible.length}
   <details class="receipts">
-    <summary>Action receipts ({visible.length}){#if unknown} · {unknown} to check{/if}</summary>
+    <summary>Action receipts ({visible.length}){#if unknown}{' · '}{unknown} to check{/if}</summary>
     {#if unavailable}
       <LoadState variant="compact" what="saved receipts" error="Device storage unavailable." empty onretry={() => revision++} />
     {/if}
