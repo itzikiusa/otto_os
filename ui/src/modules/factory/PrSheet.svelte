@@ -10,10 +10,11 @@
   import Switch from '../../lib/components/Switch.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { toasts } from '../../lib/toast.svelte';
-  import { toastError } from '../../lib/toastError';
   import * as factoryApi from '../../lib/api/factory';
   import type { FactoryItemDetail, FactoryPrPreview } from '../../lib/api/types';
   import { factory } from './factoryStore.svelte';
+  import { prFailure } from './factoryRun';
+  import Notice from '../../lib/components/Notice.svelte';
   import { keyAt } from '../../lib/eachKeys';
 
   let { item, onclose }: { item: FactoryItemDetail; onclose: () => void } = $props();
@@ -25,6 +26,8 @@
   let body = $state('');
   let draft = $state(false);
   let busy = $state(false);
+  let failure = $state.raw<ReturnType<typeof prFailure> | null>(null);
+  const known = $derived(item.findings.filter((f) => f.status === 'accepted'));
 
   async function load(): Promise<void> {
     loading = true;
@@ -46,13 +49,14 @@
     e.preventDefault();
     if (!preview?.can_open || busy || !title.trim()) return;
     busy = true;
+    failure = null;
     try {
       const d = await factoryApi.openFactoryPr(item.id, { title: title.trim(), body, draft, head_guard: preview.head_guard });
       factory.put(d);
       toasts.success(d.pr ? `Opened pull request #${d.pr.number}` : 'Pull request opened');
       onclose();
     } catch (err) {
-      toastError('Couldn’t open the pull request', err);
+      failure = prFailure(loadErrorText(err));
     } finally {
       busy = false;
     }
@@ -82,12 +86,21 @@
             </div>
           {/if}
         </section>
+        {#if known.length}
+          <section class="sec" data-testid="pr-known-issues">
+            <h3 class="h">Known issues it goes out with</h3>
+            <ul class="files">{#each known as f (f.id)}<li dir="auto">{f.title}{#if f.file}{' '}<span class="mono" dir="ltr">{f.file}{f.line ? `:${f.line}` : ''}</span>{/if}</li>{/each}</ul>
+          </section>
+        {/if}
         <section class="sec">
           <h3 class="h">Who sees it</h3>
           <p class="line" dir="auto">{preview.visibility}</p>
           <div class="draft"><Switch checked={draft} onchange={(v) => (draft = v)} label="Open as a draft" /> <span>Open as a draft</span></div>
         </section>
         {#if !preview.can_open}<p class="reason" data-testid="pr-reason">{preview.reason ?? 'This pull request can’t be opened yet.'}</p>{/if}
+        {#if failure}
+          <Notice tone="danger" title="Couldn’t open the pull request." testid="pr-failure">{failure.words}{#if failure.raw}<details><summary>What Git said</summary><pre class="raw mono" dir="ltr">{failure.raw}</pre></details>{/if}</Notice>
+        {/if}
       </form>
     {/if}
   </LoadState>
@@ -111,4 +124,5 @@
   .reason { margin: 0; color: var(--warning); font-size: var(--fs-m); }
   .add { color: var(--success); }
   .del { color: var(--danger); }
+  .raw { margin: var(--sp-2) 0 0; font-size: var(--fs-s); white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

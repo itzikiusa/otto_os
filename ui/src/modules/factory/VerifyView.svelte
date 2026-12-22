@@ -3,14 +3,18 @@
   // back to Build after a failure, the attempts strip.
   import EvidenceTable from '../../lib/components/run/EvidenceTable.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import type { FactoryItemDetail } from '../../lib/api/types';
+  import type { FactoryItemDetail, FlowRunSnapshot } from '../../lib/api/types';
+  import { earlyResults, whyFailed } from './factoryRun';
 
-  let { item, focus = null, open = null }: { item: FactoryItemDetail; focus?: string | null; open?: string | null } = $props();
+  let { item, run = null, focus = null, open = null }: { item: FactoryItemDetail; run?: FlowRunSnapshot | null; focus?: string | null; open?: string | null } = $props();
   const gateOpen = $derived(item.gates.some((g) => g.status === 'open' && g.stage === 'verify'));
   // Rounds are worth a list only once something failed: a run that passed
   // each time has nothing to tell.
   const failedOnce = $derived(item.attempts.some((a) => a.failing_check_ids.length > 0));
   const round = (s: string): string => s.replace(/^Round \d+:\s*/, '');
+  /** Before Verify begins, the results are the tasks' own. */
+  const early = $derived(item.stages.find((s) => s.stage === 'verify')?.status === 'pending' && !!earlyResults(item.checks));
+  const failing = $derived(item.checks.filter((c) => c.status === 'failed' || c.status === 'blocked').flatMap((c) => { const why = whyFailed(run, c.id); return why ? [{ id: c.id, title: c.title, why }] : []; }));
   const proves = (c: { id: string }) => {
     const cid = item.checks.find((x) => x.id === c.id)?.criterion_id;
     return cid ? (item.criteria.find((k) => k.id === cid)?.text ?? null) : null;
@@ -27,6 +31,13 @@
           <li data-testid="attempt-{a.n}"><span class="a-n">Attempt {a.n}</span>{#if a.metric}<span class="a-metric mono" dir="ltr">{a.metric}</span>{/if}<span dir="auto">{round(a.summary)}</span>{#if a.failing_check_ids.length}<span class="a-metric">{a.failing_check_ids.length} failing</span>{/if}</li>
         {/each}
       </ol>
+    </section>
+  {/if}
+  {#if early}<p class="rule" data-testid="verify-early">These ran inside their tasks. The whole change is checked again once it is built.</p>{/if}
+  {#if failing.length}
+    <section aria-label="Why it failed" data-testid="verify-why">
+      <h2 class="h">Why it failed</h2>
+      <ul class="a-list">{#each failing as c (c.id)}<li><span class="a-n" dir="auto">{c.title}</span><span dir="auto">{c.why}</span></li>{/each}</ul>
     </section>
   {/if}
   {#if item.checks.length}

@@ -15,7 +15,7 @@ import { loadErrorText } from '../../lib/loadError';
 import { latestOnly, type Latest } from '../../lib/latest';
 import * as factoryApi from '../../lib/api/factory';
 import type { FactoryItemDetail, FactoryItemSummary } from '../../lib/api/types';
-import { isNewer, summaryOf, upsertRow, type Slots } from './factoryModel';
+import { asksYou, isNewer, summaryOf, upsertRow, type Slots } from './factoryModel';
 
 class FactoryStore {
   /** The queue of `listWs`, as the daemon ordered it. */
@@ -109,15 +109,15 @@ class FactoryStore {
     }
   }
 
-  private takeSlots(workspaceId: string, r: { running?: number; max_running?: number }): void {
+  private takeSlots(workspaceId: string, r: { items: FactoryItemSummary[]; running?: number; max_running?: number }): void {
     if (r.running === undefined || r.max_running === undefined) return;
-    this.slots = { ...this.slots, [workspaceId]: { running: r.running, max: r.max_running } };
+    this.slots = { ...this.slots, [workspaceId]: { running: r.running, max: r.max_running, asks: r.items.filter(asksYou).length } };
   }
 
   /** How many of the workspace's items run now, for a page without its queue. */
   async loadSlots(workspaceId: string): Promise<void> {
     try {
-      this.takeSlots(workspaceId, await factoryApi.listFactoryItems(workspaceId, { state: 'active', limit: 1 }));
+      this.takeSlots(workspaceId, await factoryApi.listFactoryItems(workspaceId, { state: 'active', limit: 500 }));
     } catch {
       // Only a hint beside "Start now"; the daemon decides.
     }

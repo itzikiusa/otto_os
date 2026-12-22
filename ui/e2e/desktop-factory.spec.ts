@@ -103,8 +103,18 @@ Object.assign(EXTRA, {
   i8: { folder: '/tmp/meeting-notes', repo_id: null, repo_name: 'meeting-notes', branch: null, base_branch: null, flow_run_id: null, held: true, stage_info: STAGES.map((stage) => ({ stage, status: 'pending', started_at: null, finished_at: null, active_secs: 0, summary: null })) },
 });
 
+/** The run behind an item, as `GET /thread-flows/{id}` returns the parts the page reads. */
+function snapshot(over: { run?: object; tasks?: object[]; checks?: object[] }) {
+  return {
+    run: { id: 'run1', title: 'Run', status: 'running', cwd: '/Users/me/code/otto_os', branch: 'factory/F-142', base_branch: 'main', review_scores: [], outcome: null, finished_at: null, created_at: TS, updated_at: TS, ...over.run },
+    steps: [], tasks: over.tasks ?? [], questions: [], findings: [], agents: [], checks: over.checks ?? [],
+  };
+}
+const ranCheck = (id: string, title: string, o: object) => ({ id, title, status: 'failed', attempts: 0, rounds_allowed: 3, task_ids: [], detail: '', how: '', expect: null, command: null, evidence: [], ...o });
+const failedAt = (round: number, summary: string, o: object = {}) => ({ round, kind: 'command', passed: false, summary, command: null, exit_code: null, output_tail: '', value: null, files: [], session_id: null, at: TS, ...o });
+
 interface Mock { gateCalls: unknown[]; prCalls: unknown[]; failList: boolean; send(ev: Record<string, unknown>): void }
-async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocked?: boolean; more?: boolean } = {}): Promise<Mock> {
+async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocked?: boolean; more?: boolean; run?: object; list?: object; items?: Record<string, object> } = {}): Promise<Mock> {
   const { ctx, base } = await apiCtx();
   await seedWorkspace(ctx, base);
   await ctx.dispose();
@@ -113,9 +123,11 @@ async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocke
   const m: Mock = { gateCalls: [], prCalls: [], failList: !!opts.fail, send: (ev) => sockets.forEach((x) => x.send(JSON.stringify(ev))) };
   const resolved = new Set<string>();
   const json = (r: Route, body: unknown, status = 200) => r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-  await page.route(/\/api\/v1\/workspaces\/[^/]+\/factory\/items(\?.*)?$/, (r) => (m.failList ? json(r, { error: 'The daemon is restarting' }, 503) : json(r, { items: opts.empty ? [] : opts.more ? [...ROWS, ...MORE.map((r) => ({ ...r, ...(r.id === 'i8' ? { held: true } : {}) }))] : ROWS })));
+  await page.route(/\/api\/v1\/workspaces\/[^/]+\/factory\/items(\?.*)?$/, (r) => (m.failList ? json(r, { error: 'The daemon is restarting' }, 503) : json(r, { items: opts.empty ? [] : opts.more ? [...ROWS, ...MORE.map((r) => ({ ...r, ...(r.id === 'i8' ? { held: true } : {}) }))] : ROWS, ...opts.list })));
+  if (opts.run) await page.route(/\/api\/v1\/thread-flows\/run1$/, (r) => json(r, opts.run));
   const item = (id: string) => {
     const d = detail([...ROWS, ...MORE].find((x) => x.id === id) ?? ROWS[0]) as Record<string, any>;
+    Object.assign(d, opts.items?.[id]);
     if (resolved.has(id)) { d.gates = []; d.state = 'running'; d.rev = 9; }
     return d;
   };
@@ -243,12 +255,11 @@ test('files that mix your edits with the run\'s block the pull request, with the
   const m = await setup(page, { blocked: true });
   await page.goto('/#/factory/i4');
   await page.getByTestId('stage-row-ship').click();
-  await page.getByTestId('gate-action-open_pr').click();
-  const blocked = page.getByTestId('pr-blocked');
-  await expect(blocked).toContainText('mix your own edits with the run’s');
-  await expect(blocked).toContainText('crates/otto-git/src/refs.rs');
-  await expect(page.getByTestId('pr-reason')).toContainText('commit or revert them first');
-  await expect(page.getByTestId('pr-open')).toBeDisabled();
+  const why = page.getByTestId('ship-obstacle');
+  await expect(why).toContainText('commit or revert them first');
+  await expect(why).toContainText('crates/otto-git/src/refs.rs');
+  await expect(why.getByRole('button', { name: 'Check again' })).toBeVisible();
+  await expect(page.getByTestId('gate-action-open_pr')).toHaveCount(0);
   await shot(page, 'pr-sheet-blocked-light');
   expect(m.prCalls).toEqual([]);
 });
@@ -334,7 +345,7 @@ test('a stopped item says who stopped it, calmly, and which stage it stood in', 
   await setup(page, { more: true });
   await page.goto('/#/factory/i7');
   const reason = page.getByTestId('result-reason');
-  await expect(reason).toHaveText('Dana stopped this: not needed any more', { timeout: 20_000 });
+  await expect(reason).toContainText('Dana stopped this: not needed any more', { timeout: 20_000 });
   await expect(reason).toHaveClass(/calm/);
   await expect(page.getByTestId('result-summary')).not.toContainText('No reason was recorded');
   await expect(page.getByTestId('stage-row-build')).toContainText('Stopped');
@@ -344,6 +355,13 @@ test('a stopped item says who stopped it, calmly, and which stage it stood in', 
   await expect(page.locator('.facts')).toContainText('Working time');
   await expect(page.locator('.facts')).toContainText('3m');
   await shot(page, 'item-stopped-light');
+  // The next step is on the page, and it is one the daemon allows.
+  await page.getByTestId('stage-row-result').click();
+  await expect(page.getByTestId('result-report')).toContainText('factory/F-142');
+  await expect(page.getByText('Start a new run')).toHaveCount(0);
+  await page.getByTestId('result-start_over').click();
+  await expect(page).toHaveURL(/factory\/new$/);
+  await expect(page.getByLabel('What should change?')).toHaveValue(/replace the stored kubeconfig/);
 });
 
 test('a folder outside Git: no branch and no pull request are promised', async ({ page }) => {
@@ -426,4 +444,95 @@ test('a run with real content: each stage says what it holds, and why it asks', 
   await expect(review).toContainText('Raised by the correctness review · Claude Code · opus');
   await expect(review).toContainText('The flag is checked first now.');
   await shot(page, 'real-review');
+});
+
+test('a stage that goes again says which attempt, why, and the cost so far; Verify has results before it began', async ({ page }) => {
+  await setup(page, {
+    run: snapshot({
+      tasks: [{ id: 't1', title: 'Replace on edit', description: 'Write beside, then rename.', owned_files: [], fix_attempts: 0 }],
+      checks: [
+        ranCheck('k2', 'p95 under 50 ms for 100k items', { attempts: 2, rounds_allowed: 4, evidence: [failedAt(1, 'slow'), failedAt(2, 'p95 is 61 ms.')] }),
+        ranCheck('k5', 'The unit tests pass', { task_ids: ['t1'], evidence: [failedAt(0, 'one'), failedAt(0, 'two')] }),
+      ],
+    }),
+    items: { i2: {
+      plan: { approach: null, risks: [], tasks: [{ id: 't1', title: 'Replace on edit', files: ['a.rs'], owner: 'Builder', provider: 'claude', status: 'running' }] },
+      checks: [{ id: 'k5', title: 'The unit tests pass', criterion_id: null, task_ids: ['t1'], kind: 'command', command: 'cargo test', status: 'failed', run_by: 'agent', exit_code: 1, duration_secs: 3, output_tail: null, preexisting: false, blocked_reason: null, at: TS }],
+    } },
+  });
+  await page.goto('/#/factory/i3');
+  await expect(page.getByTestId('stage-attempt')).toContainText('Attempt 3 of 4, because check “p95 under 50 ms for 100k items” failed', { timeout: 20_000 });
+  await expect(page.getByTestId('stage-attempt')).toContainText('≈$4.10 so far');
+  await expect(page.getByTestId('stage-row-verify')).toContainText('Attempt 3 of 4');
+  await expect(page.getByTestId('verify-why')).toContainText('p95 is 61 ms. It failed 2 times.');
+  await shot(page, 'attempt-verify');
+  // A run that builds: its task has failed its own check twice, before Verify began.
+  await page.goto('/#/factory/i2');
+  await expect(page.getByTestId('view-build').getByTestId('task-attempt')).toHaveText('Attempt 3 of 3, because check “The unit tests pass” failed', { timeout: 20_000 });
+  await expect(page.getByTestId('stage-row-verify')).toContainText('Started');
+  await expect(page.getByTestId('stage-row-verify')).toContainText('1 of 1 check failing so far');
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'attempt-build');
+  await page.getByTestId('stage-row-verify').click();
+  await expect(page.getByTestId('verify-early')).toContainText('inside their tasks');
+});
+
+test('approving a plan: what each task does, its files and what has to pass, on the page', async ({ page }) => {
+  await setup(page, {
+    more: true,
+    run: snapshot({
+      tasks: [{ id: 't1', title: 'Add the flag', description: 'Read `--dry-run` first and print what it **would** write.', owned_files: ['src/export.js'], fix_attempts: 0 }],
+      checks: [
+        ranCheck('k1', 'A dry run writes nothing', { status: 'needs_decision', expect: 'The folder is not created', attempts: 3, evidence: [failedAt(3, 'The folder was created again.', { exit_code: 1, command: 'node test/export.test.js' })] }),
+        ranCheck('k2', 'The flag is checked first', { status: 'needs_decision', task_ids: ['t1'], expect: 'Read before any write', evidence: [failedAt(2, 'It is read after mkdir.')] }),
+      ],
+    }),
+    items: { i9: { checks: [
+      { id: 'k1', title: 'A dry run writes nothing', criterion_id: null, task_ids: [], kind: 'command', command: 'node test/export.test.js', status: 'blocked', run_by: 'otto', exit_code: 1, duration_secs: 1, output_tail: null, preexisting: false, blocked_reason: 'Needs a decision', at: TS },
+      { id: 'k2', title: 'The flag is checked first', criterion_id: null, task_ids: ['t1'], kind: 'manual', command: null, status: 'blocked', run_by: 'agent', exit_code: null, duration_secs: null, output_tail: null, preexisting: false, blocked_reason: 'Needs a decision', at: TS },
+    ], gates: ['k1', 'k2'].map((k) => ({ id: `g-${k}`, stage: 'verify', kind: 'check_decision', title: `A check needs your decision: ${k}`, body: 'node --test exits 0', ref: { type: 'check', id: k }, actions: [{ id: 'fix', label: 'Keep fixing', style: 'primary' }], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null })) } },
+  });
+  await page.goto('/#/factory/i9');
+  // Two decisions wait: the first is numbered and says why it failed, not what was expected.
+  const card = page.getByTestId('gate-card');
+  await expect(card).toContainText('decision 1 of 2', { timeout: 20_000 });
+  await expect(card).toContainText('The folder was created again.');
+  await expect(card).not.toContainText('node --test exits 0');
+  await shot(page, 'decision-1-of-2');
+  await page.getByTestId('stage-row-plan').click();
+  const task = page.getByTestId('task-t1');
+  await expect(task.getByTestId('task-about')).toContainText('Read --dry-run first and print what it would write.');
+  await expect(task).toContainText('src/export.js');
+  await expect(task.getByTestId('task-checks')).toContainText('The flag is checked first · Read before any write');
+  await expect(page.getByTestId('plan-checks')).toContainText('The folder is not created');
+  await expect(page.getByTestId('plan-checks')).not.toContainText('The flag is checked first');
+  await shot(page, 'plan-approve');
+});
+
+test('a clean review shows its reviewers, rounds and scores, and No findings as a result', async ({ page }) => {
+  await setup(page, {
+    run: snapshot({ run: { status: 'completed', review_scores: [{ round: 1, lens: 'correctness', score: 8, note: 'One gap.' }, { round: 2, lens: 'correctness', score: 9.5, note: '' }, { round: 2, lens: 'data_loss', score: 9, note: 'Rename is atomic.' }] } }),
+    items: { i5: { findings: [], stage_info: STAGES.map((stage) => ({ stage, status: 'done', started_at: TS, finished_at: TS, active_secs: 60, summary: stage === 'review' ? 'Stopped after review round 2: no confirmed blocker or major finding is open.' : null })) } },
+  });
+  await page.goto('/#/factory/i5');
+  await page.getByTestId('stage-row-review').click({ timeout: 20_000 });
+  await expect(page.getByTestId('review-none')).toContainText('No findings');
+  await expect(page.getByTestId('review-none')).toContainText('2 reviewers read the change in 2 rounds');
+  const rounds = page.getByTestId('review-rounds');
+  await expect(rounds).toContainText('No confirmed blocker or major finding is open.');
+  await expect(rounds.getByRole('listitem').first()).toContainText('9.5 of 10');
+  await expect(rounds).toContainText('data loss');
+  await shot(page, 'review-clean');
+});
+
+test('an item a restart paused has Resume on its row and is one that needs you; the limit says who holds the slots', async ({ page }) => {
+  const items = [row('p1', 'F-7', 'Cut off by a restart', 'paused', 'build', 'Daemon restarted while this was running'), row('i2', 'F-139', 'Runs', 'running', 'build', 'Working'), { ...row('q1', 'F-9', 'Waits', 'queued', 'spec', ''), held: false, position: 1, queue_reason: 'Waiting for a free slot: 2 of 2 running' }];
+  await setup(page, { list: { items, running: 2, max_running: 2 } });
+  await page.goto('/#/factory');
+  const needs = page.getByTestId('queue-group-needs');
+  await expect(needs.getByTestId('queue-row-F-7')).toContainText('Otto restarted while it ran. Resume it to go on.', { timeout: 20_000 });
+  await expect(needs.getByTestId('queue-resume-F-7')).toHaveText('Resume');
+  await expect(page.getByTestId('queue-row-F-9')).toContainText('1 working, 1 waiting for you (holds a slot)');
+  await expect(page.getByTestId('nav-factory').or(page.getByRole('button', { name: /^Factory/ })).first()).toContainText('1');
+  await shot(page, 'paused-by-restart');
 });

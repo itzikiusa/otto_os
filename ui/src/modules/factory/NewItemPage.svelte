@@ -39,6 +39,7 @@
   import { alreadyIn, autonomyOf, configForFlow, createReq, defaultFlowId, depthOf, formDirty, isHttp, previewReq, wideSearch } from './setup/newItemModel';
   import { usePreview } from './setup/preview.svelte';
   import { outsideGit } from './setup/placeCheck';
+  import { queueReason } from './factoryModel';
   import { depthNote, planFromConfig, planFromPreview } from './setup/runPlan';
   import { AUTONOMIES, DEPTHS, KINDS } from './setup/words';
 
@@ -101,9 +102,11 @@
   const when = $derived(
     !asked.preview || asked.wrong ? null
       : asked.preview.starts === 'now' ? { waits: false, text: 'Starts as soon as you create it' }
-      : { waits: true, text: asked.preview.queue_reason ?? 'Waits in the queue for a free slot' },
+      : { waits: true, text: queueReason(asked.preview.queue_reason, factory.slots[workspaceId]) ?? 'Waits in the queue for a free slot' },
   );
   const waits = $derived(asked.preview?.starts === 'queued');
+  // Says who holds the slots it waits for.
+  $effect(() => { if (waits) void factory.loadSlots(workspaceId); });
 
   const steps = $derived(config?.steps ?? flow?.config.steps ?? []);
   const isSecurity = $derived(steps.some((s) => s.enabled && s.key === 'security_scan'));
@@ -204,12 +207,12 @@
 </script>
 
 <PageHeader title="New work item" crumbs={viewport.isPhone ? [] : [{ label: 'Factory', onclick: onback }]}
-  more={() => [{ label: 'Clear the form', icon: 'trash', disabled: !formDirty(f), action: () => { clearForm(workspaceId); note = null; lost = []; toasts.info('Form cleared'); } }]} />
+  more={() => [{ label: 'Clear the form', icon: 'trash', disabled: !formDirty(f), action: () => { clearForm(workspaceId); note = null; lost = null; toasts.info('Form cleared'); } }]} />
 <PageBody fill padded={false}>
   <form class="ni" class:dropping aria-label="New work item" data-testid="factory-new-form" onsubmit={(e) => e.preventDefault()} use:wholeForm>
     <div class="ni-form">
       {#if !canEdit}<Notice tone="info">You can look around Factory but not create work items: that needs edit access to Agents. An admin can give it to you.</Notice>{/if}
-      {#if lost.length}<Notice tone="info" title="Your draft is back." ondismiss={() => (lost = [])}>Not kept over the reload: {lost.join(', ')}. Add what you still need.</Notice>{/if}
+      {#if lost}<Notice tone="info" title={lost.copied ? 'Filled from the earlier item.' : 'Your draft is back.'} ondismiss={() => (lost = null)}>{lost.copied ? 'Not copied' : 'Not kept over the reload'}: {lost.items.join(', ')}. Add what you still need.</Notice>{/if}
       <div class="field">
         <label for="{uid}-r">What should change?</label>
         <textarea id="{uid}-r" bind:this={requestBox} class="input grow" style:--min-rows={6} style:--max-rows={18} dir="auto" placeholder="Describe the change in your own words. What is wrong or missing, and how will you know it is done?" bind:value={f.request} onpaste={paste} disabled={off}></textarea>

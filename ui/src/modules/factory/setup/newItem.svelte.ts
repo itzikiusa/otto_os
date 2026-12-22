@@ -19,7 +19,10 @@ const forms = new Map<string, NewItemForm>();
 const lastKey = (wid: string): string => `otto.factory.lastRepo.${wid}`;
 
 const draftKey = (wid: string): string => `otto.factory.newItem.${auth.me?.id ?? 'anonymous'}.${wid}`;
-const lost = new Map<string, string[]>();
+const lost = new Map<string, Lost>();
+
+/** What a filled form could not hold: over a reload, or copied from another item. */
+export interface Lost { items: string[]; copied: boolean }
 
 /** Keep the form of `wid` as it is now. Call from an effect: it reads every field. */
 export function keepForm(wid: string): void {
@@ -27,12 +30,19 @@ export function keepForm(wid: string): void {
   if (raw === null) lsRemove(draftKey(wid));
   else lsSet(draftKey(wid), raw);
 }
-/** What a draft brought back by a reload could not hold (once). */
-export function takeLost(wid: string): string[] {
+/** What the form could not bring along (once). */
+export function takeLost(wid: string): Lost | null {
   formFor(wid);
-  const l = lost.get(wid) ?? [];
+  const l = lost.get(wid) ?? null;
   lost.delete(wid);
   return l;
+}
+
+/** Fill the form of `wid`; `missing` is what could not come along (said on the page). */
+export function fillForm(wid: string, form: NewItemForm, missing: string[]): void {
+  Object.assign(formFor(wid), form);
+  if (missing.length) lost.set(wid, { items: missing, copied: true });
+  else lost.delete(wid);
 }
 
 /** The form of `wid` (made on first use), as deep state. */
@@ -40,7 +50,7 @@ export function formFor(wid: string): NewItemForm {
   let f = forms.get(wid);
   if (!f) {
     const kept = unpackForm(lsGet(draftKey(wid)));
-    if (kept?.lost.length) lost.set(wid, kept.lost);
+    if (kept?.lost.length) lost.set(wid, { items: kept.lost, copied: false });
     const made = $state(kept?.form ?? emptyForm());
     forms.set(wid, (f = made));
   }

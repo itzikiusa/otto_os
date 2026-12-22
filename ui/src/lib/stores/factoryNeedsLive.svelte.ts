@@ -26,7 +26,8 @@ export function followFactoryNeeds(workspaceId: string): () => void {
     run: async (signal) => {
       const list = await listFactoryItems(workspaceId, { state: 'active', limit: 500 }, signal);
       if (signal?.aborted) return;
-      factoryNeeds.items = list.items.filter((i) => i.state === 'needs_you').length;
+      // One a restart of Otto paused waits for its Resume like any other question.
+      factoryNeeds.items = list.items.filter((i) => i.state === 'needs_you' || (i.state === 'paused' && /\brestarted\b/i.test(i.now))).length;
       factoryNeeds.working = list.items.filter((i) => i.state === 'running' || i.state === 'failing').length;
     },
   });

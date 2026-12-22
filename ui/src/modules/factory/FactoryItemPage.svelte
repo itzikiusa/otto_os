@@ -15,7 +15,7 @@
   import StageRail from '../../lib/components/run/StageRail.svelte';
   import GateCard from '../../lib/components/run/GateCard.svelte';
   import ResultSummary from '../../lib/components/run/ResultSummary.svelte';
-  import { reportMarkdown, type RunStageRow } from '../../lib/components/run/runFormat';
+  import { reportMarkdown, type RunGate, type RunStageRow } from '../../lib/components/run/runFormat';
   import { firstLine, plainText } from '../../lib/plainText';
   import { shortenHomePath } from '../../lib/homePath';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -28,7 +28,10 @@
   import { factory } from './factoryStore.svelte';
   import { canEditIn, READ_ONLY } from './factoryAccess';
   import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate, runAction } from './factoryActions';
-  import { costLabel, costTitle, defaultView, formatDuration, isFinished, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
+  import { costLabel, costTitle, defaultView, formatDuration, isFinished, isGo, isHeld, itemWord, openGate, overLimit, queueLine, shownStages, startActions, stoppedLine, workTime, workTimeTitle, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
+  import { ANSWER_EFFECT, attemptLine, earlyResults, stageAttempt, tasksDone, whyFailed } from './factoryRun';
+  import { usePrObstacle } from './prReady.svelte';
+  import { threadFlows } from './flows/threadFlowsStore.svelte';
   import AgentsPane from './AgentsPane.svelte';
   import SpecView from './SpecView.svelte';
   import PlanView from './PlanView.svelte';
@@ -77,6 +80,15 @@
     };
   });
 
+  // The run behind it says more than the item: tries, reviewers, why a check
+  // failed, what each task does. Live by its own events; the page works without it.
+  const runId = $derived(d?.flow_run_id ?? null);
+  const run = $derived(runId ? (threadFlows.snapshots[runId] ?? null) : null);
+  $effect(() => {
+    const r = runId;
+    if (r) untrack(() => void threadFlows.loadRun(r));
+  });
+
   // "Start now" says when it goes over the limit, also with no queue loaded.
   const waitsHere = $derived(canEdit && d?.state === 'queued' ? `${d.workspace_id} ${d.queue_reason ?? ''}` : null);
   $effect(() => {
@@ -113,11 +125,20 @@
   /** The check a gate is about: it opens in the table, with its output. */
   const gateCheck = $derived(gate?.ref?.type === 'check' ? (d?.checks.find((c) => c.id === gate.ref?.id) ?? null) : null);
   /** The gate, saying why it asks when the daemon left that out. */
-  const shownGate = $derived(
-    gate && !gate.body && gateCheck?.command && gateCheck.exit_code != null
-      ? { ...gate, body: `“${gateCheck.command}” ended with exit code ${gateCheck.exit_code}. Its output is below.` }
-      : gate,
-  );
+  const shownGate = $derived.by<RunGate | null>(() => {
+    if (!gate) return null;
+    const why = gateCheck && gate.kind === 'check_decision' ? whyFailed(run, gateCheck.id) : null;
+    const code = gateCheck?.command && gateCheck.exit_code != null ? `“${gateCheck.command}” ended with exit code ${gateCheck.exit_code}. Its output is below.` : '';
+    // A body with the daemon's own analysis ("To fix: …") says more than the last run does.
+    const body = why && !/^To fix:/m.test(gate.body) ? why : gate.body || code;
+    const actions = gate.actions
+      .filter((a) => !(a.id === 'open_pr' && obstacle.why))
+      .map((a) => (a.effect || !ANSWER_EFFECT[a.label] ? a : { ...a, effect: ANSWER_EFFECT[a.label] }));
+    return { ...gate, body, actions };
+  });
+  /** "1 of 2", while more than one decision waits; the next one follows by itself. */
+  const waiting = $derived(d?.gates.filter((g) => g.status === 'open').length ?? 0);
+  const obstacle = usePrObstacle(() => (d && canEdit && !d.folder && gate?.kind === 'open_pr' ? d : null));
   let gateBusy = $state(false);
   let prSheet = $state(false);
   async function act(a: FactoryGateAction, answer?: string): Promise<void> {
@@ -141,7 +162,12 @@
       ? shownStages({ ...d, stages: STAGES.map((s) => ({ stage: s, status: d.stage_info.find((x) => x.stage === s)?.status ?? d.stages.find((x) => x.stage === s)?.status ?? 'pending' })) }).map(({ stage, word: w }) => {
           const info = d.stage_info.find((x) => x.stage === stage);
           const secs = info?.active_secs ?? 0;
-          return { id: stage, label: STAGE_LABEL[stage], word: w.word, tone: w.tone, glyph: w.glyph, meta: secs > 0 ? formatDuration(secs) : null, summary: info?.summary ? plainText(info.summary) : null };
+          const again = stageAttempt(run, d, stage);
+          const early = stage === 'verify' && w.word === 'Not started' ? earlyResults(d.checks) : null;
+          return {
+            id: stage, label: STAGE_LABEL[stage], word: early ? (isFinished(d.state) ? 'Not finished' : 'Started') : w.word, tone: w.tone, glyph: early ? 'queued' : w.glyph, meta: secs > 0 ? formatDuration(secs) : null,
+            summary: again ? attemptLine(again) : (early ?? (info?.summary ? plainText(info.summary) : null)),
+          };
         })
       : [],
   );
@@ -152,6 +178,14 @@
     if (d.result.outcome === 'stopped') return [{ ...row, word: 'Stopped', tone: '', glyph: 'idle', summary: stopped }];
     return [{ ...row, word: 'Finished', tone: 'success', glyph: 'success', summary: plainText(reportMarkdown(d.result.summary)) }];
   });
+  /** "Attempt 3 of 4, because …", with what it cost so far, on the stage it is in. */
+  const again = $derived(d && !isFinished(d.state) && view === d.stage ? stageAttempt(run, d, d.stage) : null);
+  /** What a stopped run got done. Its own report ends on a next step this page has another word for, and links a folder that is gone. */
+  const leftBehind = $derived(
+    d?.state === 'stopped'
+      ? [tasksDone(run?.run.outcome?.tasks), d.branch && !d.folder ? `What was finished is on branch \`${d.branch}\`` : ''].filter(Boolean).map((s) => `${s}.`).join(' ')
+      : '',
+  );
   const word = $derived(d ? itemWord(d) : null);
   const trail = $derived(
     d
@@ -168,9 +202,8 @@
     const finished = isFinished(d.state);
     if (!canEdit) return [{ label: 'Copy link', icon: 'link', action: () => void copyItemLink(d.id) }];
     return [
-      ...(d.state === 'paused' ? [{ label: 'Resume', icon: 'play', action: () => void controlItem(d, 'resume') }] : []),
       // An item with no run yet starts, moves or is held; the daemon refuses a pause.
-      ...starts.map((a) => ({ label: a.label, title: a.hint, icon: ({ start: 'play', run_next: 'arrowUp', hold: 'pause', queue: 'clock', continue: 'play' } as const)[a.id], action: () => void runAction(d, a) })),
+      ...starts.map((a) => ({ label: a.label, title: a.hint, icon: ({ start: 'play', run_next: 'arrowUp', hold: 'pause', queue: 'clock', continue: 'play', resume: 'play', start_over: 'refresh' } as const)[a.id], action: () => void runAction(d, a) })),
       ...(!finished && d.state !== 'paused' && d.state !== 'queued' ? [{ label: 'Pause', icon: 'pause', action: () => void controlItem(d, 'pause') }] : []),
       ...(!finished ? [{ label: 'Stop…', icon: 'stop', danger: true, action: () => void controlItem(d, 'stop') }] : []),
       { separator: true },
@@ -195,8 +228,8 @@
   {/snippet}
   {#snippet actions()}
     {#if d}
-      {#each starts.filter((a) => a.id !== 'hold' && (a.id !== 'continue' || view !== 'result')).toReversed() as a (a.id)}
-        <button type="button" class="btn small" class:primary={a.id === 'start' || a.id === 'continue'} data-testid="item-{a.id}" title={a.hint} onclick={() => void runAction(d, a)}>{#if a.id === 'start' || a.id === 'continue'}<Icon name="play" size={12} />{/if}{a.label}</button>
+      {#each starts.filter((a) => a.id !== 'hold' && !((a.id === 'continue' || a.id === 'start_over') && view === 'result') && !(a.id === 'resume' && gate)).toReversed() as a (a.id)}
+        <button type="button" class="btn small" class:primary={isGo(a)} data-testid="item-{a.id}" title={a.hint} onclick={() => void runAction(d, a)}>{#if isGo(a)}<Icon name="play" size={12} />{/if}{a.label}</button>
       {/each}
     {/if}
   {/snippet}
@@ -229,22 +262,25 @@
           </aside>
           <section class="col-main" aria-label={VIEW_NAME[view] ?? STAGE_LABEL[view as FactoryStage]}>
             {#if d.state === 'queued' && view !== 'setup'}
-              <Notice title={isHeld(d) ? 'On hold.' : d.position ? 'Waiting in the queue.' : 'Starting.'} action={{ label: 'See the set-up', onclick: () => go('setup') }} testid="item-queued">{isHeld(d) ? 'It waits until you start it or put it in the queue.' : (queueLine(d) ?? '')}{#if d.position && canEdit && overLimit(slots)}. Start now would go over that limit.{/if}</Notice>
+              <Notice title={isHeld(d) ? 'On hold.' : d.position ? 'Waiting in the queue.' : 'Starting.'} action={{ label: 'See the set-up', onclick: () => go('setup') }} testid="item-queued">{isHeld(d) ? 'It waits until you start it or put it in the queue.' : (queueLine(d, slots) ?? '')}{#if d.position && canEdit && overLimit(slots)}. Start now would go over that limit.{/if}</Notice>
+            {/if}
+            {#if again}
+              <p class="again" dir="auto" data-testid="stage-attempt">{attemptLine(again)}.{#if costLabel(d.cost)}{' '}<span title={costTitle(d.cost)}>{costLabel(d.cost)} so far.</span>{/if}</p>
             {/if}
             {#if gate && gate.stage !== view}
               <GateCard {gate} variant="strip" jumpLabel={STAGE_LABEL[gate.stage]} onjump={() => go(gate.stage)} />
             {/if}
-            {#if shownGate && shownGate.stage === view}
-              <GateCard gate={shownGate} asker="Otto" busy={gateBusy} readonly={canEdit ? null : READ_ONLY} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
+            {#if shownGate && gate?.stage === view}
+              <GateCard gate={shownGate} count={waiting > 1 ? `1 of ${waiting}` : null} asker="Otto" busy={gateBusy} readonly={canEdit ? null : READ_ONLY} onaction={(a, ans) => void act(a as FactoryGateAction, ans)} />
             {/if}
             {#if view === 'result' && d.result}
-              {@const again = starts.find((a) => a.id === 'continue')}
+              {@const next = starts.find((a) => a.id === 'continue' || a.id === 'start_over')}
               {#snippet retryActions()}
-                {#if again}<button type="button" class="btn small primary" data-testid="result-continue" title={again.hint} onclick={() => void runAction(d, again)}><Icon name="play" size={12} />{again.label}</button>{/if}
-                {#if !d.flow_run_id && canEdit}<button type="button" class="btn small" onclick={() => go('setup')}>Change the set-up</button>{/if}
+                {#if next}<button type="button" class="btn small primary" data-testid="result-{next.id}" title={next.hint} onclick={() => void runAction(d, next)}>{#if isGo(next)}<Icon name="play" size={12} />{/if}{next.label}</button>{/if}
+                {#if !d.flow_run_id && canEdit && d.state !== 'stopped'}<button type="button" class="btn small" onclick={() => go('setup')}>Change the set-up</button>{/if}
               {/snippet}
               {#snippet report(md: string)}<Markdown {md} small emoji={false} />{/snippet}
-              <ResultSummary result={d.result.outcome === 'stopped' && /^Stopped by a person\.?$/.test(d.result.summary.trim()) ? { ...d.result, summary: '' } : d.result} error={stopped ?? d.error} actions={again ? retryActions : undefined} {report}>
+              <ResultSummary result={d.result.outcome === 'stopped' ? { ...d.result, summary: leftBehind } : d.result} error={stopped ?? d.error} actions={next ? retryActions : undefined} {report}>
                 {#snippet links()}
                   {#if d.pr}<button type="button" class="btn small" onclick={() => d.pr && void openExternal(d.pr.url)}>Open pull request #{d.pr.number}</button>{/if}
                   {#if d.changes.files.length}<button type="button" class="btn small ghost" onclick={() => go('build')}>See the change</button>{/if}
@@ -253,15 +289,15 @@
             {:else if view === 'spec'}
               <SpecView item={d} oncheck={goCheck} />
             {:else if view === 'plan'}
-              <PlanView item={d} />
+              <PlanView item={d} {run} />
             {:else if view === 'build'}
-              <BuildView item={d} focus={focusFile} />
+              <BuildView item={d} {run} focus={focusFile} />
             {:else if view === 'verify'}
-              <VerifyView item={d} focus={focusCheck} open={gateCheck?.id ?? null} />
+              <VerifyView item={d} {run} focus={focusCheck} open={gateCheck?.id ?? null} />
             {:else if view === 'review'}
-              <ReviewView item={d} onfile={goFile} />
+              <ReviewView item={d} {run} onfile={goFile} />
             {:else if view === 'ship'}
-              <ShipView item={d} {canEdit} />
+              <ShipView item={d} {run} obstacle={obstacle.why} onretry={obstacle.again} {canEdit} />
             {:else if view === 'setup'}
               <SetupView item={d} {canEdit} />
             {:else if view === 'run' && d.flow_run_id}
@@ -312,6 +348,14 @@
   /* The monitor pads itself: line it up with the column. */
   .run-details {
     margin-inline: calc(-1 * var(--sp-6));
+  }
+  .strip .run-details {
+    margin-inline: calc(-1 * var(--sp-4));
+  }
+  .again {
+    margin: 0;
+    font-size: var(--fs-m);
+    color: var(--text-dim);
   }
   .facts {
     margin: 0;

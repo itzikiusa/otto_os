@@ -1,7 +1,7 @@
 // Factory's pure model: queue grouping, default stage, cost/time words, rev guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { costLabel, defaultView, groupQueue, filterItems, isNewer, itemWord, nowLine, overLimit, shownStages, stageStatusWord, startActions, stoppedLine, trackText, upsertRow, workTime, workTimeTitle } from '../src/modules/factory/factoryModel.ts';
+import { costLabel, defaultView, groupQueue, filterItems, isNewer, itemWord, nowLine, overLimit, shownStages, stageStatusWord, startActions, stoppedLine, trackText, upsertRow, workTime, workTimeTitle, slotLine, queueReason, asksYou, queueGroup } from '../src/modules/factory/factoryModel.ts';
 import { agentTime, agentTitle, checkRunBy, checkWord, quietLabel, reportMarkdown } from '../src/lib/components/run/runFormat.ts';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
@@ -44,7 +44,7 @@ test('a queue row says what it waits on once', () => {
 const cells = (...st: string[]) => ['spec', 'plan', 'build', 'verify', 'review', 'ship'].map((stage, i) => ({ stage, status: st[i] ?? 'pending' }));
 const ids = (it: unknown, slots?: { running: number; max: number }): string[] => startActions(it as never, slots).map((a) => a.id);
 
-test('what moves an item: a waiting, held or failed one, and nothing for the others', () => {
+test('what moves an item: a waiting, held or failed one, and nothing for one that runs or is done', () => {
   const q = { state: 'queued', now: '', stages: cells() };
   assert.deepEqual(ids({ ...q, position: 1 }), ['start', 'hold'], 'the first is already next');
   assert.deepEqual(ids({ ...q, position: 2 }), ['start', 'run_next', 'hold']);
@@ -52,7 +52,6 @@ test('what moves an item: a waiting, held or failed one, and nothing for the oth
   assert.deepEqual(ids({ ...q, held: false }), [], 'it is starting');
   assert.deepEqual(ids({ state: 'running', now: '', stages: cells('done') }), []);
   assert.deepEqual(ids({ state: 'done', now: '', stages: cells() }), []);
-  assert.deepEqual(ids({ state: 'stopped', now: '', stages: cells() }), []);
   assert.equal(startActions({ state: 'failed', now: '', stages: cells('done', 'failing') } as never)[0].label, 'Continue');
   assert.equal(startActions({ state: 'failed', now: '', stages: cells() } as never)[0].label, 'Try again', 'it never started');
   assert.equal(startActions({ state: 'failed', now: '', stages: cells(), flow_run_id: 'r' } as never)[0].label, 'Continue');
@@ -61,9 +60,34 @@ test('what moves an item: a waiting, held or failed one, and nothing for the oth
 test('Start now says when it goes over the limit', () => {
   assert.equal(overLimit({ running: 2, max: 3 }), null);
   assert.equal(overLimit(null), null);
-  assert.match(overLimit({ running: 1, max: 1 })!, /^1 of 1 item is running, .* over the limit/);
+  assert.equal(overLimit({ running: 1, max: 1 }), 'This goes over the limit of 1: 1 working.');
   const [start] = startActions({ state: 'queued', now: '', position: 1, stages: cells() } as never, { running: 3, max: 3 });
-  assert.match(start.hint, /3 of 3 items are running/);
+  assert.match(start.hint, /over the limit of 3: 3 working/);
+});
+
+test('the slots say who holds them, so “3 of 2 running” never stands beside “0 working”', () => {
+  assert.equal(slotLine({ running: 3, max: 2, asks: 1 }), '2 working, 1 waiting for you (holds a slot)');
+  assert.equal(slotLine({ running: 2, max: 2, asks: 2 }), '2 waiting for you (each holds a slot)');
+  assert.equal(slotLine({ running: 0, max: 2 }), '0 working');
+  assert.equal(queueReason('Waiting for a free slot: 3 of 2 running', { running: 3, max: 2, asks: 1 }), 'Waiting for a free slot: 2 working, 1 waiting for you (holds a slot)');
+  assert.equal(queueReason('Waiting for a free slot: 3 of 2 running'), 'Waiting for a free slot: 3 of 2 running');
+  assert.equal(queueReason('Waiting for memory', { running: 1, max: 1 }), 'Waiting for memory');
+});
+
+test('an item a restart paused asks for its Resume; one a person paused waits', () => {
+  const row = (now: string) => ({ id: now, state: 'paused', now, waiting_on: null, updated_at: '2026-12-22T00:00:00Z', stages: cells() }) as never;
+  const cut = row('Daemon restarted while the run was active; resume it'), mine = row('Paused by a person.');
+  assert.equal(asksYou(cut), true);
+  assert.equal(asksYou(mine), false);
+  assert.equal(queueGroup(cut, 0), 'needs');
+  assert.equal(queueGroup(mine, 0), 'waiting');
+  for (const it of [cut, mine]) assert.deepEqual(startActions(it).map((a) => [a.id, a.control]), [['resume', 'resume']]);
+  assert.equal(nowLine(cut), 'Otto restarted while it ran. Resume it to go on.');
+  assert.equal(nowLine(mine), 'Paused by a person.');
+});
+
+test('a stopped item can only be started over: the daemon does not continue it', () => {
+  assert.deepEqual(startActions({ state: 'stopped', now: 'Stopped', stages: cells() } as never).map((a) => [a.id, a.control]), [['start_over', null]]);
 });
 
 test('held items are On hold, in their own group, never among the waiting ones', () => {

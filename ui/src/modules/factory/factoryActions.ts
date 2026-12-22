@@ -36,7 +36,7 @@ const CONTROL: Record<FactoryControlAction | 'start' | 'continue', { verb: strin
  *  went through. */
 export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction, as: keyof typeof CONTROL = action, next: string | null = CONTROL[as].next ?? null): Promise<boolean> {
   if (action === 'stop') {
-    const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are; a stopped item can’t be resumed.`, {
+    const ok = await confirmer.ask(`Agents stop working on ${d.key} “${d.title}”. The branch and any pull request stay as they are; a stopped item can’t be resumed, only started over as a new one.`, {
       title: `Stop ${d.key}?`,
       confirmLabel: 'Stop work item',
       danger: true,
@@ -53,8 +53,9 @@ export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'tit
   }
 }
 
-/** One of `startActions` (Start now, Run next, Hold, Put in the queue, Continue). */
+/** One of `startActions` (Start now, Run next, Hold, Put in the queue, Resume, Continue, Start over). */
 export function runAction(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title' | 'workspace_id'>, a: ItemAction): Promise<boolean> {
+  if (a.control === null) return import('./setup/startOver').then((m) => m.startOver(d));
   if (a.id === 'start') return controlItem(d, 'resume', 'start', overLimit(factory.slots[d.workspace_id]));
   if (a.id === 'continue') return controlItem(d, 'retry', a.label === 'Continue' ? 'continue' : 'retry');
   return controlItem(d, a.control);
