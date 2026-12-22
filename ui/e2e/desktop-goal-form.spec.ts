@@ -79,6 +79,38 @@ test('Insights hands off a goal: the form opens filled and nothing starts', asyn
   expect(started).toEqual([]);
 });
 
+test('handoffs still open their form when the page was visited before', async ({ page }) => {
+  await boot(page);
+  // Both pages stay mounted while others show, so neither starts afresh below.
+  await page.goto('/#/scheduled-tasks');
+  await expect(page.getByRole('heading', { level: 1, name: 'Personal Agents' }).or(page.getByRole('heading', { level: 1, name: 'Scheduled tasks' }))).toBeVisible();
+  await page.goto('/#/workflows');
+  await expect(page.getByTestId('page-header').filter({ visible: true }).getByRole('tab', { name: 'Workflows' })).toBeVisible();
+  const handOff = async (target: string, route: string) => {
+    await page.goto('/#/insights');
+    await expect(page.getByRole('heading', { level: 1, name: 'Insights' })).toBeVisible();
+    await page.evaluate((target) => sessionStorage.setItem('otto:automation-draft',
+      JSON.stringify({ target, title: `Handoff ${target}`, prompt: 'Cut review wait' })), target);
+    await page.goto(`/#/${route}`);
+  };
+  await handOff('goal', 'workflows');
+  await expect(page.getByTestId('wf-goal-field-title')).toHaveValue('Handoff goal');
+  await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(page.getByTestId('wf-goal-form')).toHaveCount(0);
+
+  await handOff('scheduled_task', 'scheduled-tasks');
+  await expect(page.getByLabel('Name', { exact: true }).filter({ visible: true })).toHaveValue('Handoff scheduled_task');
+  await page.goto('/#/loops');
+  const discard = page.getByRole('button', { name: 'Discard', exact: true });
+  await discard.or(page.getByRole('button', { name: 'New goal' })).first().waitFor();
+  if (await discard.isVisible()) await discard.click();
+
+  // An older loop's page starts a new goal in the same form.
+  await page.getByRole('button', { name: 'New goal' }).click();
+  await expect(page.getByTestId('wf-goal-form')).toBeVisible();
+  await expect(page).toHaveURL(/#\/workflows\/runs$/);
+});
+
 test('on a phone the form is a sheet inside the viewport', async ({ page }) => {
   await boot(page);
   await page.setViewportSize({ width: 390, height: 844 });

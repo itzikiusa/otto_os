@@ -29,6 +29,17 @@ async function samples(page: Page) {
   };
 }
 
+/** The shell keeps the last 12 pages mounted, hidden (shell/keepAlive). Visit
+ *  that many others, so Agents and the IDE are really taken down. */
+const OTHER_PAGES = ['home', 'threads', 'workflows', 'scheduled-tasks', 'git', 'ci', 'vault', 'connections', 'api', 'usage', 'kubernetes', 'containers'];
+async function evictViews(page: Page) {
+  for (const name of OTHER_PAGES) {
+    await page.goto('/#/' + name);
+    await expect(page.locator(`[data-page-slot="${name}"]:not(.inactive)`)).toBeVisible();
+  }
+  for (const name of ['agents', 'ide']) await expect(page.locator(`[data-page-slot="${name}"]`)).toHaveCount(0);
+}
+
 type TerminalProbe = { disposed: boolean; text(): string };
 async function terminalText(page: Page) {
   return page.evaluate(() => {
@@ -92,12 +103,16 @@ test('editor draft and the running shell both survive view eviction', async ({ p
     await page.goto('/#/ide');
     await expect(editor).toContainText('Local draft', { timeout: 15_000 });
     await expect(dirty).toBeVisible();
-    await expect(terminal).toHaveCount(0);
+    // Agents stays mounted, hidden, while the IDE shows (shell/keepAlive).
+    await expect(terminal).toBeHidden();
     await terminalText(page);
     await sample('editor', cycle);
     if (cycle === cycles - 2) {
+      await evictViews(page);
+      await expect(terminal).toHaveCount(0);
       // Simulate the application's invalidation signal without changing the
-      // daemon identity. A fresh socket must attach to the same shell.
+      // daemon identity: the parked terminal goes too, so a fresh socket must
+      // attach to the same shell.
       beforeReset = attaches;
       await page.evaluate(() => window.dispatchEvent(new Event('otto:auth-changed')));
     }

@@ -96,7 +96,14 @@ test.describe('new-session batch', () => {
     await expect(picker).toHaveCount(0);
     await expect(dialog.locator('#ns-cwd')).toHaveValue(chosen);
 
+    // A chosen folder is an edit: Escape asks before dropping it.
     await page.keyboard.press('Escape');
+    const discard = page.getByRole('dialog', { name: 'Discard this new session?' });
+    await discard.getByRole('button', { name: 'Keep editing' }).click();
+    await expect(discard).toHaveCount(0);
+    await expect(dialog.locator('#ns-cwd')).toHaveValue(chosen);
+    await page.keyboard.press('Escape');
+    await discard.getByRole('button', { name: 'Discard', exact: true }).click();
     await expect(dialog).toHaveCount(0);
   });
 });

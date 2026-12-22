@@ -47,4 +47,6 @@
   .post { color: var(--info); background: var(--info-soft); }
   .put { color: var(--warning); background: var(--warning-soft); }
   .delete { color: var(--danger); background: var(--danger-soft); }
+  /* On a selected row's accent tint the soft fill takes the word below 4.5:1. */
+  :global(.selected) .mtag { background: var(--surface); }
 </style>

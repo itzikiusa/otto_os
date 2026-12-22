@@ -86,14 +86,19 @@ test('overview throughput reads "measuring…" until a rate exists, never 0', as
 });
 
 test('consumer group list shows lag, "—" when unknown and "…" while computing', async ({ page }) => {
-  await page.route(new RegExp(`/brokers/clusters/${clusterId}/groups$`), (route) =>
+  // The page asks for the catalog view: the rows plus what the broker reported.
+  await page.route(new RegExp(`/brokers/clusters/${clusterId}/groups\\?view=catalog$`), (route) =>
     route.fulfill({
-      json: [
+      json: { groups: [
         { group_id: 'billing', state: 'Stable', protocol_type: 'consumer', members: 2, total_lag: 1500, lag_pending: false },
         { group_id: 'connect-sink', state: 'Stable', protocol_type: 'connect', members: 1, total_lag: null, lag_pending: false },
         { group_id: 'orders', state: 'Empty', protocol_type: 'consumer', members: 0, total_lag: null, lag_pending: true },
-      ],
+      ], generation: 1, seq: 1 },
     }),
+  );
+  // The lag poll: the broker has nothing new to say, 'orders' stays pending.
+  await page.route(new RegExp(`/brokers/clusters/${clusterId}/groups\\?since=1&generation=1$`), (route) =>
+    route.fulfill({ json: { generation: 1, seq: 1, resync: false, deltas: [], lag_pending: true } }),
   );
   await page.route(new RegExp(`/brokers/clusters/${clusterId}/groups/`), (route) =>
     route.fulfill({ status: 502, json: { error: 'upstream', message: 'no broker' } }),
