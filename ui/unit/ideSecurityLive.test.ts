@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ReportCue } from '../src/modules/ide/security/reportCue.ts';
-import { formKey, settingsForm, settingsStep } from '../src/modules/ide/security/settingsForm.ts';
+import { formKey, formSettings, settingsForm, settingsStep } from '../src/modules/ide/security/settingsForm.ts';
 import { componentFunctions } from './componentFunctions.ts';
 import type { ProjectScans } from '../src/lib/api/types/ide-security.ts';
 
@@ -42,7 +42,7 @@ test('a change that lands during the read is read again', async () => {
 
 function securityPage(get: (path: string) => Promise<unknown>, over: Record<string, unknown> = {}) {
   const read: string[] = [];
-  const state = componentFunctions(page, ['refresh', 'resetSettings', 'followSettings'], {
+  const state = componentFunctions(page, ['refresh', 'resetSettings', 'followSettings', 'saveSettings', 'action'], {
     auth: { me: { id: 'owner' } }, ws: { currentId: 'w' }, projectId: 'p', base: '/security', alive: true, request: 0,
     active: { status: 'running' }, overview: saved(), detail: { scan: { id: 's1', status: 'completed' } }, selected: 's1', settings: null, savedKey: '',
     showSettings: false, savedElsewhere: false, excludes: '', cron: '', timezone: '', schedulePreview: null, reachFilter: 'all', limit: 1, groups: [], quick: {},
@@ -50,7 +50,7 @@ function securityPage(get: (path: string) => Promise<unknown>, over: Record<stri
     chooseReport: (scans: unknown[]) => scans[0], latestFileScan: () => undefined, scanDetailChanged: () => false,
     readScanDetail: async () => { read.push('detail'); return { scan: { id: 's1', status: 'completed' }, triaged: true }; },
     clearSnippetCache() {}, onDiagnostics() {}, loadErrorText: String, error: '', loading: false,
-    settingsForm, formKey, settingsStep, api: { get: (path: string) => { read.push(path); return get(path); } }, ...over,
+    settingsForm, formKey, formSettings, settingsStep, acting: false, api: { get: (path: string) => { read.push(path); return get(path); } }, ...over,
   });
   return { state, read };
 }
@@ -81,6 +81,26 @@ test('settings saved elsewhere show in an unedited form and never replace edits'
   assert.deepEqual([state.excludes, state.settings.memory_mib, state.cron, state.savedElsewhere], ['mine/**', 2048, '0 9 * * *', true]);
   state.resetSettings(saved(4096, '0 1 * * *'));
   assert.deepEqual([state.excludes, state.settings.memory_mib, state.cron, state.savedElsewhere], ['gen/**', 4096, '0 1 * * *', false]);
+});
+
+test('settings typed after a save whose refresh failed are not replaced by the next one', async () => {
+  let down = true;
+  const stored = saved(2048);
+  const { state } = securityPage(async () => { if (down) throw new Error('offline'); return stored; }, { showSettings: true });
+  state.api.put = async (_path: string, config: unknown) => Object.assign(stored, { settings: config }).settings;
+  state.manage = async () => stored.schedule;
+  state.resetSettings(saved());
+  state.settings.memory_mib = 2048;
+  state.excludes = 'gen/**\n\n';
+  state.saveSettings({ preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.match(state.error, /offline/);
+  assert.equal(state.showSettings, true);
+  state.excludes = 'mine/**';
+  down = false;
+  await state.refresh(undefined, signal, true);
+  assert.equal(state.excludes, 'mine/**');
+  assert.equal(state.savedElsewhere, false, 'the saved version is this window’s own');
 });
 
 test('settings: only the saved values count, not the next run or the order of the checks', () => {

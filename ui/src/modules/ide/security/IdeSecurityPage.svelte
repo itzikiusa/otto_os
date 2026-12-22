@@ -517,7 +517,7 @@
       const saved = await api.put<ScanSettings>(base, config);
       if (overview) { overview = { ...overview, settings: saved }; savedKey = formKey(settingsForm(overview)); }
       schedulePreview = await manage<SecuritySchedule | null>({ action: 'set_schedule', schedule });
-      savedKey = ''; // the form is what was just saved
+      savedKey = formKey(settingsForm({ settings: saved, schedule: schedulePreview })); // even when the refresh fails
       await refresh();
       if (!error) showSettings = false;
     });
