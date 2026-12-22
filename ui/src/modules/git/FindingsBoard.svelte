@@ -8,8 +8,7 @@
   // artifact chips (commit/test/Jira), the 7 action buttons (FindingActions), and
   // on expand the evidence/reasoning/suggested-fix + the event timeline
   // (GET /findings/{id}). Filters by status + severity; a header with counts and a
-  // Proof Pack button. Subscribes to the finding WS bus and refetches on match —
-  // the same pattern ReviewPanel uses for review_changed.
+  // Proof Pack button. Refetches on the finding events of this review.
   import { sentenceCase, severityLabel } from '../../lib/labels';
   import Badge from '../../lib/components/Badge.svelte';
   import type { BadgeTone } from '../../lib/status';
@@ -24,7 +23,9 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { isHttpUrl } from '../../lib/safeUrl';
-  import { findingBus } from '../../lib/events.svelte';
+  import { appLive } from '../../lib/live';
+  import { QuietRefresh } from '../../lib/quietRefresh';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import FindingActions from './FindingActions.svelte';
   import ProofPackView from './ProofPackView.svelte';
   import FindingsBulkBar from './FindingsBulkBar.svelte';
@@ -49,7 +50,7 @@
   let loading = $state(true);
   /** Failed list load — inline with Retry, never "No tracked findings". */
   let loadError = $state<string | null>(null);
-  /** Failed silent refetch (WS bus) — the findings stay, with a stale bar + Retry. */
+  /** Failed silent refetch (an event) — the findings stay, with a stale bar + Retry. */
   let reloadError = $state<string | null>(null);
   /** Per-finding failed detail/timeline load → "Couldn’t load the timeline · Retry". */
   let detailError: Record<string, boolean> = $state.raw({});
@@ -72,14 +73,19 @@
     return () => { gen++; };
   });
 
-  // WS bus: refetch when a finding under THIS review changed / an action started.
-  // (Keep this read-only of findingBus + reviewId; reload mutates state in an
-  // effect, never in a derived.)
-  $effect(() => {
-    const _tick = findingBus.tick;
-    if (_tick > 0 && findingBus.reviewId && findingBus.reviewId === reviewId) {
-      void reload();
-    }
+  // A finding under THIS review changed, an action started, or an agent of it
+  // was run again; and once after the event socket was down.
+  const isPageActive = usePageActive();
+  const quiet = new QuietRefresh(() => reload(), isPageActive, 400);
+  const offs = [
+    appLive.on(['finding_updated', 'finding_action_started'], (ev) => { if (ev.review_id === reviewId) quiet.request(); }),
+    appLive.on(['review_changed'], (ev) => { if (ev.review_id === reviewId && ev.status !== 'running') quiet.request(); }),
+    appLive.onResync(() => quiet.request()),
+  ];
+  $effect(() => { if (isPageActive()) quiet.resume(); });
+  onDestroy(() => {
+    for (const off of offs) off();
+    quiet.stop();
   });
 
   // Generation guard: switching reviews quickly must never let the previous
@@ -105,7 +111,7 @@
     }
   }
 
-  /** Silent refetch (no loading flicker) — used by the WS bus. */
+  /** Silent refetch (no loading flicker) — used by the events above. */
   async function reload(): Promise<void> {
     const mine = gen;
     try {

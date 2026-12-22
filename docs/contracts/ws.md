@@ -921,9 +921,14 @@ instead of waiting for the next timed tick.
   May be `null` for review-level status updates.
 - `review_id` — UUID of the `reviews` row that changed.
 - `status` — the new status string (mirrors the `status` column in `reviews`).
-- UI routing: `ReviewPanel.svelte` subscribes to `review_changed` events and
-  calls `schedulePoll()` immediately when the event's `review_id` matches the
-  currently viewed review, short-cutting the exponential back-off timer.
+- UI routing: `modules/git/reviewLive.svelte.ts` (`useReviewLive`) serves the PR
+  Review tab, the drafts in the Files tab and the local review panel. The id on
+  screen is re-read at once. An id the panel doesn't know may be a run started
+  elsewhere for the same PR or folder: it asks once, shows the run if it is its
+  own, and otherwise ignores that id. A reconnect / lag `resync` asks again.
+- A draft comment edited, posted or declined sends `resource_changed` with kind
+  `review_comment`, not this event: the run itself didn't move, and this event
+  also starts workflows and channel messages.
 - TypeScript type: added to the `OttoEvent` discriminated union in
   `ui/src/lib/api/types.ts` as `{ type: 'review_changed'; workspace_id: string;
   session_id?: string | null; review_id: string; status: string }`.
@@ -932,9 +937,9 @@ instead of waiting for the next timed tick.
 
 Workspace-scoped. Emitted by `crates/otto-server/src/routes/findings.rs`
 as the Review Findings workflow advances. The `FindingsBoard.svelte` board
-subscribes to both (routed through the `findingBus` in
-`ui/src/lib/events.svelte.ts`) and refetches the matching review's findings — the
-same pattern `review_changed` uses to drive the Review panel.
+listens to both on `appLive` and refetches the matching review's findings; the
+PR Review tab re-reads its merge readiness and triage on them too. Both also
+refetch after a reconnect / lag `resync`.
 
 **`finding_updated`** — a finding's workflow `status` (or a tracked field) changed,
 emitted after every triage action / transition:
@@ -967,7 +972,7 @@ regression-test) spawned a live, openable session:
 - `session_id` (finding_action_started) — the spawned agent session; omitted/`null`
   when the action ran without one.
 - UI routing: `finding_updated`/`finding_action_started` are
-  routed into `findingBus.apply(...)`; `FindingsBoard` re-fetches
+  delivered through `appLive`; `FindingsBoard` re-fetches
   `GET /reviews/{id}/findings` when the event's `review_id` matches the open board.
 - TypeScript types: added to the `OttoEvent` discriminated union in
   `ui/src/lib/api/types.ts`.
@@ -2171,7 +2176,9 @@ computer) shows in every other client without a reload.
     `connections_changed` does). The `workspace` kind is always this shape (a
     deleted or left workspace has no members to scope to).
 - **Kinds** (`LIVE_RESOURCE_KINDS` in `ui/src/lib/api/types/events.ts` mirrors the
-  table): `workspace` (create/rename/archive/members), `repo`, `git_account`,
+  table): `workspace` (create/rename/archive/members), `repo`,
+  `review_comment` (a review draft edited, posted or declined; id-less),
+  `review_config` (one repository's review agents; id-less), `git_account`,
   `issue_account`, `broker_cluster`, `jenkins_controller` (incl. env links and
   presets), `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
   (control-plane and legacy workspace servers, tool toggles, allowlist),

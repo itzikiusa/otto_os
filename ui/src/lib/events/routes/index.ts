@@ -57,4 +57,8 @@ export const LIVE_ONLY_EVENTS: readonly EventType[] = [
   'thread_flow_updated',
   // The Factory store refetches the item and its row itself (modules/factory/factoryStore.svelte.ts).
   'factory_item_updated',
+  // Open review panels and the findings board (modules/git/reviewLive.svelte.ts, FindingsBoard.svelte).
+  'review_changed',
+  'finding_updated',
+  'finding_action_started',
 ];

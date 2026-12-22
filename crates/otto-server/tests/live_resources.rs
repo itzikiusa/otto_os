@@ -85,9 +85,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workflows/{}/triggers/preview", ACTION),
     ("/workflows/{}/webhook", PUBLIC),
     ("/workspaces/{}/workflows/generate", ACTION),
-    ("/reviews", OWN),  // review_changed
-    ("/findings", OWN), // finding_updated
-    ("/pr-review-comments", OWN),
+    ("/reviews", OWN),           // review_changed
+    ("/findings", OWN),          // finding_updated
     ("/skill-evaluations", OWN), // skill_eval_updated
     ("/workspaces/{}/skill-evaluations", OWN),
     ("/skill-reviews", OWN), // skill_review_updated
@@ -107,7 +106,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/browser", OWN), // browser_tab_updated / browser_live_session_updated
     ("/workspaces/{}/browser", OWN),
     ("/repos", OWN), // repo_status_changed (git operations on a repo)
-    ("/workspaces/{}/repos/detect", ACTION),
+    // `resource_changed` (repo) from the handler, only for a new row.
+    ("/workspaces/{}/repos/detect", OWN),
     ("/vault/docs-agents", OWN), // run progress (liveQuery)
     ("/workspaces/{}/vault/vaults/{}/docs-agents", OWN),
     ("/workspaces/{}/vault/vaults/{}/search", ACTION),

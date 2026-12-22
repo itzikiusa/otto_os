@@ -716,6 +716,8 @@ export type ResourceOp = 'created' | 'updated' | 'deleted';
 export const LIVE_RESOURCE_KINDS = [
   'workspace',
   'repo',
+  'review_comment',
+  'review_config',
   'git_account',
   'issue_account',
   'broker_cluster',

@@ -243,6 +243,21 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         scope: Path,
     },
     ResourceRule {
+        // A review's drafts; the run itself sends `review_changed`.
+        kind: "review_comment",
+        routes: &[
+            "/pr-review-comments/{}",
+            "/pr-review-comments/{}/approve",
+            "/pr-review-comments/{}/decline",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "review_config",
+        routes: &["/repos/{}/review-config"],
+        scope: Path,
+    },
+    ResourceRule {
         kind: "db_saved_query",
         routes: &["/workspaces/{}/db/saved-queries", "/db/saved-queries/{}"],
         scope: Path,
@@ -485,6 +500,40 @@ mod tests {
             (Method::POST, "/git/accounts/{id}/test"),
         ] {
             assert!(changes_for(&m, t, t).is_empty(), "{m} {t}");
+        }
+    }
+
+    #[test]
+    fn review_draft_and_review_config_writes_are_id_less_cues() {
+        for (m, template, path, kind) in [
+            (
+                Method::POST,
+                "/pr-review-comments/{cid}/approve",
+                "/pr-review-comments/c1/approve",
+                "review_comment",
+            ),
+            (
+                Method::POST,
+                "/pr-review-comments/{cid}/decline",
+                "/pr-review-comments/c1/decline",
+                "review_comment",
+            ),
+            (
+                Method::PATCH,
+                "/pr-review-comments/{cid}",
+                "/pr-review-comments/c1",
+                "review_comment",
+            ),
+            (
+                Method::PUT,
+                "/repos/{id}/review-config",
+                "/repos/r1/review-config",
+                "review_config",
+            ),
+        ] {
+            let c = one(m, template, path);
+            assert_eq!(c.kind, kind, "{template}");
+            assert_eq!((c.workspace_id, c.id), (None, None), "{template}");
         }
     }
 
