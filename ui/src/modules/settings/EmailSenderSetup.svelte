@@ -380,7 +380,8 @@
       {/if}
     </div>
     <div class="form-actions">
-      <button class="btn" disabled={domainLoading || savingBaseUrl || !baseUrlDirty || baseUrlInvalid || !!baseUrlError} onclick={saveBaseUrl}>
+      <button class="btn" disabled={domainLoading || savingBaseUrl || !baseUrlDirty || baseUrlInvalid || !!baseUrlError}
+        title={baseUrlInvalid ? 'Enter a full address, such as https://otto.example.com' : !baseUrlDirty ? 'No changes to save' : undefined} onclick={saveBaseUrl}>
         {savingBaseUrl ? 'Saving…' : 'Save domain'}
       </button>
     </div>

@@ -347,7 +347,7 @@
               {/if}
             </div>
             <div class="acct-sub">
-              {#if a.email}{a.email} · {/if}<span class="mono">{a.base_url}</span>
+              {#if a.email}{`${a.email} · `}{/if}<span class="mono">{a.base_url}</span>
               {#if a.token_expires_at && !warn}
                 · <span class="expiry">{expiryLabel(a.token_expires_at)}</span>
               {/if}
@@ -468,6 +468,7 @@
         <button
           class="btn primary"
           disabled={busy || !formReady || needsToken}
+          title={!formReady ? 'Fill in the required fields first' : needsToken ? 'Paste the new site’s token first' : undefined}
           onclick={save}
         >
           {busy ? 'Saving…' : 'Save changes'}
@@ -476,6 +477,7 @@
         <button
           class="btn primary"
           disabled={busy || !formReady || token === ''}
+          title={!formReady ? 'Fill in the required fields first' : token === '' ? 'Enter a token first' : undefined}
           onclick={create}
         >
           {busy ? 'Adding…' : 'Add account'}

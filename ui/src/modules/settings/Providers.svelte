@@ -453,14 +453,14 @@
           onchange={saveDefaultProvider}
           disabled={saving}
         >
-          <option value="">Auto (claude)</option>
+          <option value="">Auto (Claude Code)</option>
           {#each providers as p (p)}
-            <option value={p}>{p}</option>
+            <option value={p}>{harnessLabel(p)}</option>
           {/each}
           <!-- A saved default that's since been removed, renamed or hidden:
                without its own option the select showed “Auto” for it. -->
           {#if defaultProvider !== '' && !providers.includes(defaultProvider)}
-            <option value={defaultProvider}>{defaultProvider} (unavailable)</option>
+            <option value={defaultProvider}>{harnessLabel(defaultProvider)} (unavailable)</option>
           {/if}
         </select>
         {@render catalogHealth(selected)}
@@ -476,7 +476,7 @@
         <span class="hint">
           Only for drafting a PR title/description or a commit message from a diff — a short job that blocks the
           dialog you’re looking at, so it doesn’t inherit the agent’s model and skips MCP servers and tools. Raise
-          it if drafts come out thin.
+          it if drafts come out thin. Needs the Claude Code CLI.
         </span>
       </div>
     </SettingsGroup>

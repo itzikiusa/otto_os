@@ -775,7 +775,8 @@
     font-size: var(--fs-s);
   }
   .picker {
-    max-width: 260px;
+    flex: 0 1 380px;
+    min-width: 0;
   }
   .grow {
     flex: 1;
