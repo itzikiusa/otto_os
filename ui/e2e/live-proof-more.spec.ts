@@ -236,7 +236,6 @@ test('Agents: a workspace restored elsewhere brings its sessions', async ({ brow
     change: () => api.patch(`/workspaces/${other}`, { archived: false }),
     shows: async () => (await row.count()) > 0,
     reads: async () => `the session's row: ${await text(row)}`,
-    gap: 'A/Agents: a workspace that appears does not have its sessions loaded',
   });
   await a.close();
 });

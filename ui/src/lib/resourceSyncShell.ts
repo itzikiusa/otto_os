@@ -11,7 +11,8 @@ import { toasts } from './toast.svelte';
 import { syncResource } from './resourceSync';
 
 /** Re-read `/workspaces` after another client created, renamed, archived or
- *  changed the members of a workspace. When the open workspace is gone (archived
+ *  changed the members of a workspace. With "All workspaces" on, the sessions of
+ *  one that is new here come along. When the open workspace is gone (archived
  *  elsewhere, or this person was removed from it) the sidebar moves to the
  *  first remaining one and says so once. */
 export async function refreshWorkspaceList(): Promise<void> {
@@ -20,6 +21,7 @@ export async function refreshWorkspaceList(): Promise<void> {
   const list = await api.get<WorkspaceWithRole[]>('/workspaces');
   if (token !== getToken()) return;
   ws.workspaces = list;
+  void ws.refreshOtherSessions();
   const cur = ws.currentId;
   if (!cur || cur === SCRATCH_WORKSPACE_ID || list.some((w) => w.id === cur)) return;
   const next = list[0];
