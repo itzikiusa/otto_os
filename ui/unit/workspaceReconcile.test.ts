@@ -409,6 +409,18 @@ test('a created, resumed or restored session keeps saying how its status is know
   assert.equal(ws.getSession('s').status_source, 'screen');
 });
 
+test('a create answer that beats its event already says how its status is known', () => {
+  // A dialog that posts by itself hands addSession the bare row.
+  const { ws } = fixture(async () => []);
+  ws.navigateToSession = () => {};
+  const agy = { ...row('s'), provider: 'agy' };
+  ws.addSession(agy);
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  ws.applyEvent({type: 'session_created', session: agy});
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  assert.equal(ws.sessions.length, 1);
+});
+
 test('replayed creation respects each workspace and drops rows deleted during the same read', async () => {
   const { ws } = fixture(async () => []);
   ws.workspaces = [{id: 'w'}, {id: 'w2'}];

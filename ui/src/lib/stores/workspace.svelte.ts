@@ -1188,7 +1188,7 @@ class WorkspaceStore {
   private rememberCreated(s: Session, fromEvent = false): void {
     this.statusMap[s.id] ??= s.status;
     const existing = this.getAnySession(s.id);
-    const row = { ...(existing ?? s), status: this.statusMap[s.id] };
+    const row = { ...(existing ?? withStatusSource(s, currentMeta())), status: this.statusMap[s.id] };
     this.recordListUpdate(s.id, row);
     if (existing || (fromEvent && !visibleOnThisDevice(row))) return;
     if (this.belongsHere(row.workspace_id)) this.sessions = [...this.sessions, row];
@@ -2056,7 +2056,7 @@ class WorkspaceStore {
         break;
       }
       case 'session_created':
-        this.rememberCreated(withStatusSource(ev.session, currentMeta()), true);
+        this.rememberCreated(ev.session, true);
         break;
       case 'session_meta_updated': {
         this.recordListUpdate(ev.session_id, { meta: ev.meta });
