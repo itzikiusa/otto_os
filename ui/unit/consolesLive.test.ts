@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import { componentFunctions } from './componentFunctions.ts';
 import { resetSummary, sortOffsets } from '../src/modules/brokers/groupsUtil.ts';
+import { WORKFLOWS_POLL } from '../src/modules/ci/github/ghaModel.ts';
 import { joinTail, keepIfSame, keepRows, stableKeys } from '../src/lib/quietRead.ts';
 
 const src = (path: string) => new URL('../src/' + path, import.meta.url);
@@ -473,4 +474,35 @@ test('Kafka: the reset confirm names the target and the previewed change; offset
   const rows = [{ lag: 1 }, { lag: 9 }] as any[];
   assert.deepEqual(sortOffsets(rows, true).map((r) => r.lag), [9, 1]);
   assert.deepEqual(rows.map((r) => r.lag), [1, 9]);
+});
+
+test('a poll slower than a minute notices a service that is back within about 10 minutes', () => {
+  type Opts = { ms: number; maxBackoff?: number };
+  const longest = (o: Opts) => o.ms * (o.maxBackoff ?? 8);
+  const LIMIT = 10 * 60_000;
+
+  const kubePolls: Opts[] = [];
+  const { followCluster } = loadSource(src('lib/k8s/clusterFollow.ts'), {
+    '../poll': { pollWhileVisible: (_run: unknown, o: Opts) => { kubePolls.push(o); return { stop() {} }; } },
+    './resourcePoll': { resourcesPollMs: () => 3 * 50_000 }, // a huge list that takes 50 s to load
+  }, {}, { relative: true });
+  followCluster({ clusterId: 'c', rows: [], rowsLoadedAt: null, namespacesReadAt: 0 });
+  const [table, namespaces, features] = kubePolls;
+  assert.ok(longest(table) <= LIMIT, 'Kubernetes table');
+  assert.ok(longest(namespaces) <= LIMIT, 'Kubernetes namespaces');
+  assert.equal(longest(features), LIMIT, 'Kubernetes features');
+
+  const athenaPolls: Opts[] = [];
+  const { followAthena } = loadSource(src('modules/aws/athenaLive.svelte.ts'), {
+    svelte: { untrack: (f: () => unknown) => f() },
+    '../../lib/pageActive.svelte': { usePageActive: () => () => true },
+    '../../lib/pagePoll.svelte': { pagePollWhileVisible: (_run: unknown, o: Opts) => { athenaPolls.push(o); return { stop() {} }; } },
+  }, { $effect: (f: () => void) => { f(); } }, { relative: true });
+  followAthena({ historyShown: () => true, history: async () => true, catalog: async () => true });
+  assert.ok(longest(athenaPolls[0]) <= LIMIT, 'Athena history');
+  assert.equal(longest(athenaPolls[1]), LIMIT, 'Athena catalog');
+
+  assert.equal(longest(WORKFLOWS_POLL), LIMIT, 'GitHub workflow lists');
+  const { SIGN_IN_POLL } = loadSource(src('modules/aws/util.ts'), { '../../lib/stores/now.svelte': { rel: String } }, {}, { relative: true });
+  assert.equal(longest(SIGN_IN_POLL), SIGN_IN_POLL.ms, 'AWS sign-in check: never slower than its own 11.5 minutes');
 });

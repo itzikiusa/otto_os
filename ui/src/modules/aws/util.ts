@@ -10,6 +10,10 @@ import { rel } from '../../lib/stores/now.svelte';
 export const AWS_COLLATOR = getCollator();
 export const AWS_INT_FMT = getNumberFormat();
 
+/** The accounts' sign-in check: past the daemon's 10-minute snapshot even with
+ *  the poller's -10% jitter, and no slower than that while it fails. */
+export const SIGN_IN_POLL = { ms: 11.5 * 60_000, immediate: false, maxBackoff: 1 };
+
 /** 1234567 → "1.2 MB" — the shared formatter (lib/metric-format). */
 export const fmtBytes = (n: number | null | undefined): string => formatBytes(n);
 

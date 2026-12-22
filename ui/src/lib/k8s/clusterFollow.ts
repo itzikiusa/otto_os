@@ -47,6 +47,7 @@ export function followCluster(k: FollowedCluster): { stop(): void } {
           return resourcesPollMs(k.rows.length, k.lastLoadMs);
         },
         immediate: overdue(k.rowsLoadedAt, resourcesPollMs(k.rows.length, k.lastLoadMs)),
+        maxBackoff: 4, // a huge list's own cadence is minutes: 8x would pass 10
         lane: 'bg',
       },
     ),
@@ -58,6 +59,7 @@ export function followCluster(k: FollowedCluster): { stop(): void } {
     pollWhileVisible(async () => !k.clusterId || (await k.loadCapabilities(k.clusterId, true, true)) !== null, {
       ms: CAPABILITIES_MS,
       immediate: false,
+      maxBackoff: 2, // a cluster that is back shows within about 10 minutes
     }),
   ];
   return { stop: () => pollers.forEach((p) => p.stop()) };
