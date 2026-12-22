@@ -189,6 +189,8 @@ pub fn api_router(ctx: Arc<dyn ConnectionsCtx>) -> Router {
         )
         .route("/connections/{id}/duplicate", post(duplicate_connection))
         .route("/connections/{id}/open", post(open_connection))
+        .route("/connections/{id}/opened", post(stamp_opened))
+        .route("/connections/checks", get(list_checks))
         .route("/connections/{id}/test", post(test_connection))
         .route("/connections/unsaved/test", post(test_unsaved_connection))
         .route("/connections/{id}/pin", patch(pin_connection))
@@ -588,6 +590,29 @@ async fn open_connection(
     Ok(Json(session))
 }
 
+/// `POST /connections/{id}/opened` — viewer. Stamps `last_opened_at` for a
+/// connection opened without a terminal (the DB Explorer), so Recent is the
+/// same in every window and on every device.
+async fn stamp_opened(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Path(id): Path<Id>,
+) -> ApiResult<StatusCode> {
+    let conn = ctx.connections().get(&id).await?;
+    check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
+    ctx.connections().stamp_opened(&id, &user.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /connections/checks` — the caller's own last test result per
+/// connection, from any of their windows or devices.
+async fn list_checks(
+    State(ctx): State<Arc<dyn ConnectionsCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+) -> Json<Vec<crate::checks::ConnectionCheck>> {
+    Json(ctx.connections().checks.for_user(&user.id))
+}
+
 /// The test endpoints' body: [`TestConnectionResp`] plus `detail`, the failed
 /// client's full stderr (capped to 8 KB; PEM blocks, the profile's own secret
 /// and URI/argv passwords redacted). Absent on success and on the driver-backed
@@ -633,6 +658,7 @@ async fn test_connection(
     ctx.connections()
         .authorize(&id, &user.id, "configure")
         .await?;
+    let revision = ctx.connections().checks.revision(&id);
     let (mut resp, detail) = match ctx.db_tester().filter(|_| is_db_kind) {
         Some(tester) => {
             let mut resp = tester.test_db_connection(&id, &user.id).await?;
@@ -651,6 +677,18 @@ async fn test_connection(
     // including DB-over-SSH-tunnel connections (params["ssh"]["identity_file"]).
     // Independent of the probe outcome.
     resp.warn_key_perms = key_perms_warning_for(&conn.params);
+    ctx.connections().checks.record(
+        &user.id,
+        revision,
+        crate::checks::ConnectionCheck {
+            connection_id: id,
+            ok: resp.ok,
+            message: resp.message.clone(),
+            latency_ms: resp.latency_ms,
+            server_version: None,
+            checked_at: chrono::Utc::now(),
+        },
+    );
     Ok(Json(TestConnectionOut { resp, detail }))
 }
 

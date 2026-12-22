@@ -123,8 +123,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/git/accounts", ACTION), // …/test
     ("/issue", ACTION),        // Jira/Confluence writes (remote)
     ("/mcp/otto-server/search", ACTION),
-    ("/mcp/otto-server", GAP),    // Otto's own MCP server settings
-    ("/mcp", ACTION),             // invoke, discover, health, oauth start, evaluate
+    ("/mcp", ACTION),             // invoke, oauth start, evaluate
     ("/scheduled-tasks", ACTION), // preview / run / cancel (run events)
     ("/plugin-admin/preview", ACTION),
     ("/plugin-host", ACTION),
@@ -173,7 +172,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/phone/pair", PUBLIC),
     ("/phone/serve", ACTION),
     ("/phone", GAP), // paired devices / pairings
-    ("/snips", GAP),
+    // Capture, upload, copy: no page lists snips.
+    ("/snips", ACTION),
     ("/repo-rules", GAP),
     ("/scratches", LIVE),
     ("/ide", LIVE), // per-window IDE state (ide_fs_changed, LSP, DAP…)
@@ -324,10 +324,10 @@ fn kinds_match_the_ui_list_and_the_contract() {
 
 // ---- delivery through the real router and `/ws/events` -------------------
 
-type Socket =
+pub(super) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socket {
+pub(super) async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socket {
     let mut req = format!("ws://{addr}/ws/events")
         .into_client_request()
         .unwrap();
@@ -353,7 +353,7 @@ async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socket {
 }
 
 /// The `resource_changed` frames a socket receives within `wait`.
-async fn drain(socket: &mut Socket, wait: Duration) -> Vec<Value> {
+pub(super) async fn drain(socket: &mut Socket, wait: Duration) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(wait, socket.next()).await {
         if let Ok(v) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) {

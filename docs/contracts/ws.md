@@ -2116,9 +2116,10 @@ each says "the list you cached changed — refetch it"; none carries the data.
 - `connections_changed` — a successful write to the connection library:
   `POST /workspaces/{id}/connections`, `…/connections/import/create`,
   `PATCH|DELETE /connections/{id}`, `POST /connections/{id}/duplicate`,
-  `PATCH /connections/{id}/pin`, and any write under
+  `PATCH /connections/{id}/pin`, `POST /connections/{id}/open|opened` (both
+  stamp `last_opened_at`), and any write under
   `/workspaces/{id}/connection-sections` or `/connection-sections/{id}` (not
-  the per-connection `db/*`, `sftp/*`, `test` or `open` routes). Emitted by
+  the per-connection `db/*`, `sftp/*` or `test` routes). Emitted by
   the same middleware (`live_events.rs`) after a 2xx. **Scope:** every
   authenticated client (no data). Consumer: the UI's one connection list
   (`lib/stores/connectionList.svelte.ts`), read by the Connections page and
@@ -2154,6 +2155,16 @@ computer) shows in every other client without a reload.
   nothing. A route two lists show emits once per kind
   (`POST /scheduled-tasks/{id}/convert-to-workflow` → `workflow` +
   `scheduled_task`).
+- **Also emitted** (`crates/otto-server/src/live_cues.rs`) for changes no single
+  HTTP write stands for: `mcp_audit` after audit rows are written or finalized,
+  `mcp_server` when a server's health status or error changes (sweep, governed
+  call), `db_history` after query-history rows are written (agents, multi-runs,
+  imports and exports too; failed statements are rows as well) — each id-less,
+  one cue per ~500 ms burst, sent after the burst's last write — and
+  `db_schema` after a statement that may have changed a connection's schema
+  (`CREATE`/`ALTER`/`DROP`/`RENAME`, also when it failed: a script can fail
+  half-way), with `workspace_id` + the connection's `id`, or neither for a
+  shared connection.
 - `op`: `deleted` for DELETE; `created` for a POST to a collection route (no
   object id in the path); otherwise `updated`.
 - **Ids only** — never names, contents or secrets. `origin` echoes the
@@ -2163,7 +2174,8 @@ computer) shows in every other client without a reload.
 - **Scope:**
   - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
     has one), delivered to that workspace's viewers+ (root receives all);
-  - a per-user kind (`api_token`, `name_theme`) → `user_id` = the actor
+  - a per-user kind (`api_token`, `name_theme`, `connection_check`,
+    `api_cookie`) → `user_id` = the actor
     (+ `id`), delivered to that user's own windows and devices only;
   - any other route → no `workspace_id`, no `id`: every authenticated client
     gets the bare cue and the list refetch applies visibility (as
@@ -2173,13 +2185,19 @@ computer) shows in every other client without a reload.
   table): `workspace` (create/rename/archive/members), `repo`, `git_account`,
   `issue_account`, `broker_cluster`, `jenkins_controller` (incl. env links and
   presets), `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
-  (control-plane and legacy workspace servers, tool toggles, allowlist),
-  `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
+  (control-plane and legacy workspace servers, tool toggles, allowlist,
+  discover, health),
+  `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_otto_server` (Otto's
+  own MCP server settings, a workspace's session attach), `mcp_audit`,
+  `mcp_token`, `workflow`,
   `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
-  `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
+  `db_dashboard` (dashboards and widgets), `db_history`, `db_schema`,
+  `connection_check` (the actor's own test results), `api_cookie` (the actor's
+  cookie jar was cleared), `snip` (annotated or deleted), `network_profile`,
+  `name_theme`.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window

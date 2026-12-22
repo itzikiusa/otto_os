@@ -49,7 +49,7 @@ impl DbViewerService {
                 (false, 0, Some(e.public_message()))
             }
         };
-        let _ = self
+        if self
             .repo
             .add_history(
                 conn_id,
@@ -61,7 +61,11 @@ impl DbViewerService {
                 err.as_deref(),
                 Some("export"),
             )
-            .await;
+            .await
+            .is_ok()
+        {
+            self.changes.fire(super::live::DbChange::History);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

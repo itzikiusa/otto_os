@@ -426,15 +426,31 @@ pub(crate) const DETAIL_SELECT: &str = "SELECT s.id, s.workspace_id, s.name, s.t
      (SELECT json_group_array(l.workspace_id) \
       FROM mcp_server_workspaces l WHERE l.server_id = s.id) AS shared_json FROM mcp_servers s";
 
+/// Called after a repo wrote something open pages show (no payload: the
+/// listener only tells clients to re-read).
+pub type WriteHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct McpRegistryRepo {
     pub(crate) pool: DbPool,
+    on_health_flip: Option<WriteHook>,
 }
 
 impl McpRegistryRepo {
     pub fn new(pool: impl Into<DbPool>) -> Self {
         let pool: DbPool = pool.into();
-        Self { pool }
+        Self {
+            pool,
+            on_health_flip: None,
+        }
+    }
+
+    /// Call `hook` whenever [`Self::set_health`] changes a server's status
+    /// or error (not on a repeated result: the sweep would then tell every
+    /// client about each unchanged probe).
+    pub fn on_health_flip(mut self, hook: Option<WriteHook>) -> Self {
+        self.on_health_flip = hook;
+        self
     }
 
     pub async fn create(&self, n: NewServerRow) -> Result<McpServerDetail> {
@@ -638,11 +654,26 @@ impl McpRegistryRepo {
         latency_ms: Option<i64>,
         error: Option<&str>,
     ) -> Result<()> {
+        let before: Option<(String, Option<String>)> = match &self.on_health_flip {
+            Some(_) => {
+                sqlx::query_as("SELECT health_status, health_error FROM mcp_servers WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(dberr("read mcp health"))?
+            }
+            None => None,
+        };
         sqlx::query(
             "UPDATE mcp_servers SET health_status = ?, health_checked_at = ?, health_latency_ms = ?, health_error = ? WHERE id = ?",
         )
         .bind(status).bind(fmt(Utc::now())).bind(latency_ms).bind(error).bind(id)
         .execute(&self.pool).await.map_err(dberr("set mcp health"))?;
+        if let (Some(hook), Some((was, was_err))) = (&self.on_health_flip, before) {
+            if was != status || was_err.as_deref() != error {
+                hook();
+            }
+        }
         Ok(())
     }
 
@@ -1304,12 +1335,29 @@ fn row_to_call_log(r: &sqlx::sqlite::SqliteRow) -> McpCallLogRow {
 #[derive(Clone)]
 pub struct McpCallLogRepo {
     pool: DbPool,
+    on_write: Option<WriteHook>,
 }
 
 impl McpCallLogRepo {
     pub fn new(pool: impl Into<DbPool>) -> Self {
         let pool: DbPool = pool.into();
-        Self { pool }
+        Self {
+            pool,
+            on_write: None,
+        }
+    }
+
+    /// Call `hook` after every row this repo inserts or finalizes, whichever
+    /// caller did it (governed call, gateway, Otto's own outward tools).
+    pub fn on_write(mut self, hook: Option<WriteHook>) -> Self {
+        self.on_write = hook;
+        self
+    }
+
+    fn written(&self) {
+        if let Some(hook) = &self.on_write {
+            hook();
+        }
     }
 
     pub async fn insert(&self, e: NewCallLog) -> Result<String> {
@@ -1328,6 +1376,7 @@ impl McpCallLogRepo {
         .bind(&e.error).bind(e.latency_ms).bind(e.bytes).bind(e.rows).bind(&e.approval_id)
         .bind(&e.caller_session_id).bind(&now)
         .execute(&self.pool).await.map_err(dberr("insert call log"))?;
+        self.written();
         Ok(id)
     }
 
@@ -1356,6 +1405,7 @@ impl McpCallLogRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("finalize call log"))?;
+        self.written();
         Ok(())
     }
 
@@ -1373,6 +1423,7 @@ impl McpCallLogRepo {
         .execute(&self.pool)
         .await
         .map_err(dberr("finalize call log decision"))?;
+        self.written();
         Ok(())
     }
 

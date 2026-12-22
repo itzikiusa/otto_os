@@ -33,7 +33,7 @@ use serde_json::Value;
 
 use crate::auth::{CurrentAuthContext, CurrentUser};
 use crate::error::{ApiError, ApiResult};
-use crate::fast_routing::{delete, get, patch, post, FastRouter};
+use crate::fast_routing::{get, patch, post, FastRouter};
 use crate::state::ServerCtx;
 use otto_core::cancel::{CancelGuard, CancelRegistryExt};
 // The review engine's pure core lives in otto-review. The four items other
@@ -540,7 +540,7 @@ pub fn db_explorer_routes() -> Router<ServerCtx> {
         )
         .route(
             "/connections/{id}/db/assist/{aid}",
-            delete(crate::db_assist::close),
+            get(crate::db_assist::current).delete(crate::db_assist::close),
         )
         .into_router()
 }
