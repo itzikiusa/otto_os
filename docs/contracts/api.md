@@ -9190,7 +9190,7 @@ verification ladder's rung: `shape`, `static`, `test`, `formal`, `runtime`,
 step's replay and speedup checks, added by the daemon from an `ottod cases`
 recording; the blueprint may link but never drop or edit them). `attempts` counts verification rounds;
 `rounds_allowed` starts at `verify_fix_rounds`. `preexisting` marks a check
-that failed on the untouched baseline. `evidence` keeps the last three rounds
+that failed in the same way on the untouched baseline and never passed in this run. `evidence` keeps the last three rounds
 of `{round, kind, passed, summary, command, exit_code, output_tail, value,
 files, session_id, at, api?, run_by, duration_secs?, lock_wait_secs?,
 timed_out, blocked?}` (`run_by` `otto` when the daemon ran the command
