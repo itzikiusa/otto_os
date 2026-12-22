@@ -5352,7 +5352,7 @@ re-enters or removes every stored key recovers from a missing or corrupt saved b
 | CP47 | DELETE /api/v1/mcp/profiles/{id} | mcp:admin + human credential | — | `204` (`400` for Full; `404` unknown id). Deleting the default hands the default back to Full in the same transaction; sessions still naming the profile fall back to their other profiles, else the default |
 | CP48 | POST /api/v1/mcp/profiles/{id}/default | mcp:admin + human credential | — | McpProfile — now the ONE default (`404` unknown id) |
 | CP40 | GET /api/v1/mcp/auto-approve | mcp:view | — | `{rules: McpAutoApproveRule[], categories: [{category, tools: [{name, irreversible, workspace_eligible, person_only}]}]}`. A tool with `workspace_eligible: false` cannot use workspace rules. As in CP24, `person_only: true` means every agent call requires a person's approval. A particular call can also require approval based on arguments or agent policy. |
-| CP41 | POST /api/v1/mcp/auto-approve | mcp:admin + human credential | `{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, enabled?, note?, args_match?}` | `201` McpAutoApproveRule (`400` invalid, `404` unknown workspace/session, `409` duplicate). Without `name`: `otto.<tool> — everywhere` / `this workspace` / `one session`; a rule narrowed by `args_match` never says "everywhere": `otto.<tool> — only when job = team/app and …` (with the scope first when it is a workspace or session), and the audit row's `decision_reason` names the same narrowing |
+| CP41 | POST /api/v1/mcp/auto-approve | mcp:admin + human credential | `{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, enabled?, note?, args_match?, slack_as_me?:{team?}}` | `201` McpAutoApproveRule (`400` invalid, `404` unknown workspace/session, `409` duplicate). Without `name`: `otto.<tool> — everywhere` / `this workspace` / `one session`; a rule narrowed by `args_match` never says "everywhere": `otto.<tool> — only when job = team/app and …` (with the scope first when it is a workspace or session), and the audit row's `decision_reason` names the same narrowing |
 | CP41a | POST /api/v1/mcp/auto-approve/slack-preview | mcp:admin + human credential + workspace editor | `{tool, arguments:{workspace_id,channel,as?,team?,…}, session_id?}` for `otto.slack_post_message` or `otto.slack_react` | `{decision, reason, rule_id?, bot_channel_id?, personal_target?:{team,channel,slack_member_id}}`. Agent-policy simulation returns `mandatory`, `denied`, `matched`, `allowed`, `ask` or `unavailable`. May look up a channel or member, never opens a DM, invokes a tool, logs a call or writes a rule or approval. |
 | CP42 | PATCH /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | `{name?, enabled?, allow_irreversible?, note?}` | McpAutoApproveRule |
 | CP43 | DELETE /api/v1/mcp/auto-approve/{id} | mcp:admin + human credential | — | `204` (`404` unknown id) |
@@ -5363,7 +5363,26 @@ A personal post or reaction preview may return a `personal_target`. A human MCP 
 can pass that object as CP41 `args_match` for the same tool in one Otto workspace.
 It must contain exactly the connected Slack team ID, the author's member ID and a
 `C…` channel ID. Only the creator's calls qualify. Agent policies, team grants,
-read-only restrictions and audit still apply. DMs and read cursor changes always ask.
+read-only restrictions and audit still apply. File uploads and read cursor changes always ask.
+
+**Slack as the person, everywhere (`slack_as_me`).** CP41 with `{scope:"global",
+target_kind:"tool", target:"otto.slack_post_message" | "otto.slack_react",
+slack_as_me:{team?}}` lets agent calls post or react AS THE SIGNED-IN PERSON in every
+channel and direct message, from every Otto workspace. The daemon reads the team and
+member from that person's own connected accounts. The body can only choose a team, by
+id, name or subdomain (`400` naming the choices when several are connected and none is
+named, `403` when none is connected). An unknown field in `slack_as_me`, an
+`args_match`, another scope or another tool is refused. The stored rule has
+`args_match: {team, slack_member_id, channel:"*"}`. That shape cannot be sent as
+`args_match`. It covers only calls that run as its creator, with that Slack member in
+that team, and only a recipient the daemon resolved to an id. It never covers a bot
+call, and a bot, category or token rule never covers a call as the person. A personal
+agent's own rules and team list, a disabled tool, a read-only session, token scope and
+RBAC are checked first and still win. Calls are audited `auto_approved`, naming the
+rule. In CP24, an `auto_approved_by` entry for a personal rule carries
+`slack_as_me: {team, slack_member_id, everywhere, mine}`. `mine` is true for the
+signed-in person's own rule.
+
 The daemon derives `slack_member_id` for governed posts and reactions, rejects a
 caller-supplied value, includes it in the approval hash and forwards it to the
 messages or reactions route as an optional identity assertion. That route checks the
