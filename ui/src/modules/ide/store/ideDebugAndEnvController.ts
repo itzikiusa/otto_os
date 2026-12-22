@@ -326,6 +326,7 @@ export async function fetchEnvironments(
   const key = ideTargetKey(host.target);
   const stale = (): boolean => ideTargetKey(host.target) !== key;
   const isFast = opts.mode === 'fast';
+  const had = host.projectEnv?.additional_roots ?? []; // a folder attached during the read is not in its answer
   if (!opts.quiet) { host.envLoading = true; host.envError = null; }
   try {
     const resp = await api.get<{
@@ -342,7 +343,7 @@ export async function fetchEnvironments(
     host.envError = null;
     if (!isFast) host.envState.envFullLoaded = true;
     const roots = resp.env?.additional_roots ?? [];
-    const gone = (host.projectEnv?.additional_roots ?? []).filter((r) => !roots.includes(r)); // removed in another window
+    const gone = had.filter((r) => !roots.includes(r)); // removed in another window
     host.projectEnv = resp.env;
     // A fast read leaves these out: keep what the full one found.
     if (!isFast || Object.keys(resp.effective_env ?? {}).length) host.effectiveEnv = resp.effective_env ?? {};

@@ -285,6 +285,18 @@ test('I4: a folder attached or removed in another window follows; one only this 
   assert.deepEqual(plain(synced), [[['/ws/a', '/ws/b'], []], [['/ws/b', '/ws/c'], ['/ws/a']], [[], ['/ws/b', '/ws/c']]]);
 });
 
+test('I4: a slow read that began before a folder was attached here does not remove it', async () => {
+  const read = deferred<unknown>();
+  const m = envController({ get: () => read.promise });
+  const synced: unknown[] = [];
+  const h = { ...envHost(), projectEnv: { additional_roots: ['/ws/a', '/ws/b'] } as unknown, syncAdditionalRootsFromEnv: (now: string[], gone: string[]) => { synced.push([now, gone]); } };
+  const done = m.fetchEnvironments(h, { quiet: true });
+  h.projectEnv = { additional_roots: ['/ws/a', '/ws/b', '/ws/new'] };
+  read.resolve({ env: { additional_roots: ['/ws/a'] }, configs: [] });
+  await done;
+  assert.deepEqual(plain(synced), [[['/ws/a'], ['/ws/b']]]);
+});
+
 test('I4: a change elsewhere re-reads as much as this window has loaded', () => {
   const reads: unknown[] = [], cues: { kinds: string[]; refetch: () => unknown }[] = [];
   const ide = { hasTarget: true, environmentsOpen: false, envState: { envFullLoaded: false }, toolchains: [], plugins: [], pluginCatalog: [], loadEnvironments: (o: unknown) => { reads.push(o); } };
