@@ -27,6 +27,7 @@ POST /connections/unsaved/db/test	credentials
 POST /connections/unsaved/test	root-write
 POST /connections/{id}/db/import-upload	non-json
 POST /containers/{id}/exec	person
+POST /factory/items/{id}/pull-request	person
 POST /git/accounts	credentials
 POST /git/accounts/test	credentials
 POST /insights/run	root-write
@@ -47,6 +48,8 @@ POST /product/tts/preview	non-json
 POST /repos/{id}/worktrees/setup	non-json
 POST /reviews/{review_id}/fix-goal	person
 POST /thread-flows/presets	person
+POST /thread-flows/{run_id}/apply	person
+POST /thread-flows/{run_id}/pull-request	person
 POST /usage/ccusage-check	root-write
 POST /usage/forecast	root-write
 POST /usage/limits/claude-check/run	person

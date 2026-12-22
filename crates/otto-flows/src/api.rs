@@ -860,6 +860,9 @@ async fn pull_request(
         scope.workspace_id.as_ref(),
     )
     .await?;
+    if !req.dry_run {
+        person_only(auth.as_deref(), "open a flow's pull request")?;
+    }
     Ok(if req.dry_run {
         Json(crate::pull_request::preview(&*ctx, &user, &run, &req).await?).into_response()
     } else {

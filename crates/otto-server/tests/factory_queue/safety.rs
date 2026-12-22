@@ -449,3 +449,50 @@ async fn nothing_starts_in_an_archived_workspace() {
     h.until(&next, "a run", |i| i["flow_run_id"].is_string())
         .await;
 }
+
+#[tokio::test]
+async fn a_restart_carries_nothing_on_in_an_archived_workspace() {
+    let mut h = Host::new().await;
+    let id = id_of(&h.create("busy", json!({})).await);
+    h.until_state(&id, "running").await;
+    h.server.abort();
+    let archive = "UPDATE workspaces SET archived = 1 WHERE id = ?";
+    h.sql(archive, &h.ws.id).await;
+    h.restart().await.spawn_recover_stale_runs();
+    h.until_state(&id, "paused").await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let item = h.item(&id).await;
+    assert_eq!(
+        (&item["state"], &item["paused_by"]),
+        (&json!("paused"), &json!("restart"))
+    );
+    assert!(!item["log"].to_string().contains("carried it on"), "{item}");
+}
+
+/// Outward-facing: whatever the autonomy, a person opens it.
+#[tokio::test]
+async fn only_a_person_opens_a_pull_request() {
+    let h = Host::new().await;
+    let agent = h.agent_token().await;
+    let item = h.create("ship", json!({"autonomy": "hands_off"})).await;
+    let item = h
+        .until(&id_of(&item), "a run", |i| i["flow_run_id"].is_string())
+        .await;
+    let run = item["flow_run_id"].as_str().unwrap();
+    let flow = format!("/thread-flows/{run}/pull-request");
+    let ship = format!("/factory/items/{}/pull-request", id_of(&item));
+    let open = json!({"dry_run": false, "title": "t", "description": "d"});
+    let pr = json!({"title": "t", "body": "b", "draft": true, "head_guard": "x"});
+    for (path, body) in [(&flow, &open), (&ship, &pr)] {
+        let (status, said) = h.send(&agent, Method::POST, path, body.clone()).await;
+        assert_eq!(status, 403, "{path}: {said}");
+        let why = said["message"].as_str().unwrap();
+        assert!(why.contains("only a signed-in person"), "{why}");
+        // Theirs gets as far as the run, which is not finished.
+        let (status, said) = h.send(&h.me, Method::POST, path, body.clone()).await;
+        assert!(![200, 201, 403].contains(&status), "{path}: {said}");
+    }
+    let preview = json!({"dry_run": true});
+    let (status, said) = h.send(&agent, Method::POST, &flow, preview).await;
+    assert_ne!(status, 403, "looking sends nothing: {said}");
+}
