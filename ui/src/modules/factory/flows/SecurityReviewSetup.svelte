@@ -15,6 +15,7 @@
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
   import Notice from '../../../lib/components/Notice.svelte';
+  import SavedElsewhere from '../../../lib/components/SavedElsewhere.svelte';
   import PathField from '../../../lib/components/PathField.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
@@ -288,13 +289,7 @@
 {/snippet}
 
 {#snippet elsewhere(what: string)}
-  {#if formNote === 'deleted'}
-    <Notice title="{what} was deleted elsewhere" testid="saved-elsewhere">Your edits are kept. Add it again, or cancel.</Notice>
-  {:else if formNote}
-    <Notice title="{what} was changed elsewhere" testid="saved-elsewhere" action={{ label: 'Show saved version', onclick: showSaved, disabled: busy }}>
-      Your edits are kept. Showing the saved version discards them.
-    </Notice>
-  {/if}
+  {#if formNote}<SavedElsewhere {what} deleted={formNote === 'deleted'} disabled={busy} onshow={showSaved} />{/if}
 {/snippet}
 
 <Modal title="Set up security review" width={680} height={620} {onclose} dismissable={!busy}>

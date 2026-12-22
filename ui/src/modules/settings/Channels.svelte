@@ -34,7 +34,7 @@
   import { channelAccess } from './channelAccess';
   import { channelHealth } from './channelHealth';
   import WorkspaceScope from './WorkspaceScope.svelte';
-  import SavedElsewhere from './SavedElsewhere.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   // ---------------------------------------------------------------------------

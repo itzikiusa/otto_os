@@ -13,7 +13,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import WorkspaceScope from './WorkspaceScope.svelte';
   import SettingToggle from './SettingToggle.svelte';
-  import SavedElsewhere from './SavedElsewhere.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Self-Improvement settings page: per-workspace scheduled self-reflection.

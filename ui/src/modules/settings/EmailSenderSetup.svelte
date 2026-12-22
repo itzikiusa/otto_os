@@ -6,7 +6,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ActiveShareLinks from './ActiveShareLinks.svelte';
-  import SavedElsewhere from './SavedElsewhere.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   // Settings → Sharing: configure a Gmail App Password sender for email-OTP shares.
   // The app password is write-only (never echoed back from the server); the form

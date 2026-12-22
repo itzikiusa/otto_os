@@ -1,8 +1,8 @@
 <script lang="ts">
   // The form on screen has unsaved edits and what it edits was saved (or
   // deleted) in another window: the edits stay, and this says so. One notice
-  // for every Settings form.
-  import Notice from '../../lib/components/Notice.svelte';
+  // for every form.
+  import Notice from './Notice.svelte';
 
   interface Props {
     /** "This group", "The workspace context"… */

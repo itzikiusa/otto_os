@@ -20,7 +20,7 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
-  import SavedElsewhere from './SavedElsewhere.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import { usePageLiveQuery } from '../../lib/pagePoll.svelte';
   let groups = $state.raw<AccessGroup[]>([]),
     roles = $state.raw<AccessRole[]>([]),
