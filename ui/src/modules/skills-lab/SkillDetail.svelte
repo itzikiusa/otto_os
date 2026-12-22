@@ -19,7 +19,7 @@
   import { toastError } from '../../lib/toastError';
   import { checkSkillText } from './sha256';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import type { SkillFileEntry } from '../../lib/api/types';
@@ -144,7 +144,7 @@
     if (loading || gone) return;
     const r = await readCopy(group.name, src).catch(() => null);
     if (!r || generation !== loadGeneration) return;
-    files = keepSame(files, r.files);
+    files = keepIfSame(files, r.files);
     body = r.body;
     loadError = null;
     if (src !== 'library' && src !== 'bundled') onbody(src, body);

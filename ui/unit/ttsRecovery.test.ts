@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
-import { keepSame } from '../src/lib/heldRow.ts';
+import { keepIfSame } from '../src/lib/quietRead.ts';
 import * as presetHelpers from '../src/modules/design-hall/tts/ttsPresets.ts';
 
 const url = (name:string) => new URL('../src/modules/design-hall/tts/'+name, import.meta.url);
@@ -26,7 +26,7 @@ function studio(api:Record<string,unknown> = {}, state:Record<string,unknown> = 
     'runBatchLines','resumeBatch','synthesizeOne','requestBatchStop','loadAll','loadOlderClips','sync',
     'deleteClip','clearActiveAudio','loadVoices','applyPreset','saveCurrentAsPreset','addClip',
   ], {
-    ...helpers, ...presetHelpers, keepSame, voicesRev:0, loadedClipId:null, activeAudioUrl:null, activeAudioBlob:null, audioError:null, loadingAudio:false, mapi, notices, loadErrorText:String,
+    ...helpers, ...presetHelpers, keepIfSame, voicesRev:0, loadedClipId:null, activeAudioUrl:null, activeAudioBlob:null, audioError:null, loadingAudio:false, mapi, notices, loadErrorText:String,
     toasts:{success:note,warn:note,error:note,info:note}, toastError:note, plural:(n:number)=>String(n),
     wsId:'W', disposed:false, loadSeq:0, voiceSeq:0, audioSeq:0, audioAbort:null,
     providers:[provider], providerById:new Map([['one',provider]]), activeProvider:provider,

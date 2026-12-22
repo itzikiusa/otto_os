@@ -21,7 +21,7 @@
   import { onDestroy } from 'svelte';
   import type { GoldenTask, SkillEvalSummary, SkillReview } from '../../lib/api/types';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { cueSource } from '../../lib/liveCues';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { skillsEvalApi } from '../../lib/api/skillsEval';
@@ -78,7 +78,7 @@
     try {
       const page = await skillsEvalApi.listSummaries(ws, { skill, limit: 500 });
       if (my !== evalsSeq) return;
-      evals = keepSame(evals, page.items);
+      evals = keepIfSame(evals, page.items);
       evalsError = null;
     } catch (e) {
       if (my !== evalsSeq || (quiet && evals?.length)) return;
@@ -108,8 +108,8 @@
       skillsEvalApi.listGolden(ws),
     ]);
     if (disposed || seq !== loadSeq) return;
-    reviews = r.status === 'fulfilled' ? keepSame(reviews, r.value) : (reviews ?? []);
-    golden = g.status === 'fulfilled' ? keepSame(golden, g.value) : (golden ?? []);
+    reviews = r.status === 'fulfilled' ? keepIfSame(reviews, r.value) : (reviews ?? []);
+    golden = g.status === 'fulfilled' ? keepIfSame(golden, g.value) : (golden ?? []);
     // Any failed source is an error, not a zero: "Not evaluated yet" over a
     // failed load would be a lie.
     const failed = [r, g].find((x) => x.status === 'rejected') as PromiseRejectedResult | undefined;

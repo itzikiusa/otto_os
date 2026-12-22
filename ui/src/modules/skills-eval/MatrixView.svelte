@@ -26,7 +26,7 @@
   import MatrixSkillPicker from './MatrixSkillPicker.svelte';
   import EvalSync from './EvalSync.svelte';
   import { firstDuplicate } from './matrixForm';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   let { onopenrun }: { onopenrun?: (evalId: string) => void } = $props();
@@ -98,7 +98,7 @@
     try {
       const next = await skillsEvalApi.listMatrices(wsId);
       if (ws.currentId !== wsId || generation !== listGeneration) return;
-      matrices = keepSame(matrices, next);
+      matrices = keepIfSame(matrices, next);
       // Open on the newest matrix rather than an empty "pick one" pane.
       if (!showForm && selectedId === null && matrices.length > 0) void selectMatrix(matrices[0].id);
     } catch (e) {
@@ -166,7 +166,7 @@
       const m = await skillsEvalApi.getMatrix(id);
       if (wg !== workspaceGen || ws.currentId !== wsId || request !== detailGeneration) return true;
       pollError = null;
-      if (selectedId === id) selected = keepSame(selected, m);
+      if (selectedId === id) selected = keepIfSame(selected, m);
       syncListEntry(m);
       return true;
     } catch (e) {

@@ -30,9 +30,3 @@ export function savedChange<T extends { id: string }>(rows: readonly T[], base: 
   if (!now) return 'deleted';
   return text(now) === text(base) ? null : 'changed';
 }
-
-/** The previous value when the re-read brought the same data, so nothing that
- *  depends on it runs again. */
-export function keepSame<T>(before: T, next: T): T {
-  return JSON.stringify(before) === JSON.stringify(next) ? before : next;
-}

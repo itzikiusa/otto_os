@@ -1,6 +1,7 @@
 // Background re-reads that say nothing new must change nothing: a list or a
 // detail keeps its object identity (so no effect re-runs, no row re-renders,
-// no text selection is lost) unless the daemon's answer really differs.
+// no text selection is lost, no open view reloads) unless the daemon's answer
+// really differs.
 
 function same(a: unknown, b: unknown): boolean {
   return a === b || JSON.stringify(a) === JSON.stringify(b);

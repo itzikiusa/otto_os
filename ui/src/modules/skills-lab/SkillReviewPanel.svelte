@@ -13,7 +13,7 @@
   import { skillLabApi } from '../../lib/api/skillLab';
   import { usePageActive } from '../../lib/pageActive.svelte';
   import { pageLiveQuery } from '../../lib/pagePoll.svelte';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
   import { toasts } from '../../lib/toast.svelte';
@@ -154,7 +154,7 @@
     try {
       const next = await skillReviewApi.list(workspace);
       if (disposed || generation !== listGeneration || workspace !== wsId) return;
-      reviews = keepSame(reviews, next);
+      reviews = keepIfSame(reviews, next);
       listError = null;
     } catch (e) {
       if (!disposed && generation === listGeneration && workspace === wsId && (!background || reviews.length === 0)) {

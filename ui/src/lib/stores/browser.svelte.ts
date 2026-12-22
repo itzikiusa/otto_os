@@ -10,7 +10,7 @@ import { browserLive } from './browserLive.svelte';
 import type { BrowserAnnotation, BrowserAskReq, BrowserPage, BrowserTab, OttoEvent } from '../api/types';
 import { announceModule } from '../lazyModule';
 import { loadErrorText } from '../loadError';
-import { keepSame } from '../heldRow';
+import { keepIfSame } from '../quietRead';
 
 /** localStorage key for the agent session the Browser page's dock is attached
  *  to — per workspace, so switching workspaces re-attaches to that
@@ -169,7 +169,7 @@ class BrowserStore {
       const at = this.tabs.findIndex(t => t.id === this.activeId);
       const local = new Map(this.tabs.map(t => [t.id, t]));
       this.tabs = reconcileRead(before, this.tabs, tabs.filter(t => !this.closedTabs.has(t.id))
-        .map(t => keepSame(local.get(t.id) ?? t, this.mergeLive(local.get(t.id), t))));
+        .map(t => keepIfSame(local.get(t.id) ?? t, this.mergeLive(local.get(t.id), t))));
       // Keep an explicit New Tab / local file selection across refresh.
       if (!this.activeId && (before.length || selection !== this.selectionSeq)) return;
       if (!this.activeTab) {
@@ -532,7 +532,7 @@ class BrowserStore {
     try {
       const next = await browserApi.listAnnotations(ws, url);
       if (ws === this.wsId && tab === this.activeId && page === this.pageSeq && request === this.annotationSeq && this.activeTab?.url === url) {
-        this.annotations = this.annotationsMatch(ws, url) ? keepSame(this.annotations, reconcileRead(before, this.annotations, next)) : next;
+        this.annotations = this.annotationsMatch(ws, url) ? keepIfSame(this.annotations, reconcileRead(before, this.annotations, next)) : next;
         this.annotationsOwner = { wsId: ws, url };
         this.annotationsError = '';
       }

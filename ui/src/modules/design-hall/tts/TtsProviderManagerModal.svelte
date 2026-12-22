@@ -12,7 +12,8 @@
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import { useResourceSync } from '../../../lib/resourceSync.svelte';
-  import { keepSame, savedChange } from '../../../lib/heldRow';
+  import { savedChange } from '../../../lib/heldRow';
+  import { keepIfSame } from '../../../lib/quietRead';
   import ChangedElsewhere from '../../../lib/components/ChangedElsewhere.svelte';
   import * as mapi from '../../../lib/api/media';
   import type {
@@ -57,7 +58,7 @@
     try {
       const next = await mapi.listTtsProviders();
       if (reqId !== loadReqId) return;
-      providers = keepSame(providers, next);
+      providers = keepIfSame(providers, next);
       error = null;
     } catch (e) {
       if (reqId === loadReqId && !(quiet && providers.length)) error = loadErrorText(e);

@@ -34,7 +34,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { cueSource } from '../../lib/liveCues';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { usePageActive } from '../../lib/pageActive.svelte';
   import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -119,17 +119,17 @@
         if (src === 'library') {
           const v = await skillLabApi.listLibrary();
           if (seq !== sourceSeq[src]) return;
-          library = keepSame(library, v);
+          library = keepIfSame(library, v);
           skillsLabState.browser.library = library;
         } else if (src === 'bundled') {
           const v = await skillLabApi.listBundled();
           if (seq !== sourceSeq[src]) return;
-          bundled = keepSame(bundled, v);
+          bundled = keepIfSame(bundled, v);
           skillsLabState.browser.bundled = bundled;
         } else {
           const v = await skillLabApi.listProvider();
           if (seq !== sourceSeq[src]) return;
-          providerSkills = keepSame(providerSkills, v);
+          providerSkills = keepIfSame(providerSkills, v);
           skillsLabState.browser.providerSkills = providerSkills;
         }
         if (quiet) failedSources = failedSources.filter((s) => s !== src);

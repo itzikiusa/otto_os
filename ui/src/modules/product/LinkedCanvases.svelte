@@ -14,7 +14,7 @@
   import type { CanvasFormat, CanvasSceneSummary } from '../../lib/canvas/types';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { cueSource } from '../../lib/liveCues';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
 
@@ -44,7 +44,7 @@
     try {
       const list = await api.get<CanvasSceneSummary[]>(`/product/stories/${encodeURIComponent(targetId)}/linked-canvases`);
       if (!alive || seq !== loadSeq || targetId !== storyId) return;
-      scenes = keepSame(scenes, list);
+      scenes = keepIfSame(scenes, list);
       loadError = null;
     } catch (e) {
       if (!alive || seq !== loadSeq || targetId !== storyId || quiet) return;

@@ -13,7 +13,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { product } from '../../lib/stores/product.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -103,7 +103,7 @@
     if (loading) return;
     const seq = loadSeq, before = notes;
     const next = await product.listAnnotations(attachmentId);
-    if (seq === loadSeq && notes === before) { notes = keepSame(before, next); loadError = null; }
+    if (seq === loadSeq && notes === before) { notes = keepIfSame(before, next); loadError = null; }
   }
   $effect(() => product.onSync(syncNotes));
   $effect(() => product.keepText(() => !!pending && !!pendingBody.trim()));

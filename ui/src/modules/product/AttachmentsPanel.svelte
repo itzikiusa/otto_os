@@ -18,7 +18,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import type { ProductAttachment } from './types';
 
   // ── Props ─────────────────────────────────────────────────────────────────
@@ -127,7 +127,7 @@
       atts.forget(old.id);
       if (now?.mime.startsWith('image/')) void loadAttThumb(now.id);
     }
-    localAtts = keepSame(before, list);
+    localAtts = keepIfSame(before, list);
     loadError = null;
   }
   $effect(() => product.onSync(syncAttachments));

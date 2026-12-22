@@ -14,7 +14,7 @@
   import { router } from '../../../lib/router.svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { ws } from '../../../lib/stores/workspace.svelte';
-  import { keepSame } from '../../../lib/heldRow';
+  import { keepIfSame } from '../../../lib/quietRead';
   import { usePageActive } from '../../../lib/pageActive.svelte';
   import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -100,7 +100,7 @@
       from ? mapi.listTtsClips({ workspace_id: wsId, artifact_id: from, limit: 30 }).catch(() => null) : null,
     ]);
     if (destroyed || working || seq !== loadSeq || ws.currentId !== wsId || speaker !== from) return;
-    if (cs) clips = keepSame(clips, cs);
+    if (cs) clips = keepIfSame(clips, cs);
     const next = ps && pickVoiceProvider(ps);
     if (!ps || JSON.stringify(next) === JSON.stringify(provider)) return;
     const nextVoices = next ? await mapi.listTtsVoices(next.id).catch(() => null) : [];

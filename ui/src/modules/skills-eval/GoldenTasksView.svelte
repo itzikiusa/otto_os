@@ -17,7 +17,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { editedRow } from '../../lib/heldRow.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
@@ -169,7 +169,7 @@
     try {
       const next = await skillsEvalApi.listGolden(wsId);
       if (ws.currentId !== wsId || generation !== listGeneration) return;
-      tasks = keepSame(tasks, next);
+      tasks = keepIfSame(tasks, next);
       loadError = null;
     } catch (e) {
       if (ws.currentId === wsId && generation === listGeneration && !(quiet && tasks.length)) {

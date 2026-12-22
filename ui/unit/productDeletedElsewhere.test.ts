@@ -21,7 +21,7 @@ async function page() {
   const ws = { ws: { currentId: 'ws' } };
   const { product } = loadRunes('lib/stores/product.svelte', {
     imports: { 'lib/api/client': { api, ApiError }, 'lib/stores/workspace.svelte': ws },
-    real: ['lib/stores/productHelpers', 'lib/heldRow'],
+    real: ['lib/stores/productHelpers', 'lib/heldRow', 'lib/quietRead'],
   });
   await product.loadStories();
   await product.select('A');
@@ -54,7 +54,7 @@ const DESIGNS = { file: 'modules/product/StoryDesigns.svelte', expose: ['brief']
 
 async function run(tab: { file: string; expose: string[]; props?: Record<string, unknown> }, type?: (c: Record<string, any>, p: Page) => void) {
   const p = await page();
-  const t = initComponent(tab.file, { imports: p.imports, expose: tab.expose, props: tab.props, globals: { document: { activeElement: null } }, real: ['lib/heldRow', 'modules/product/productPageHelpers', 'modules/product/analysisFindings', 'modules/product/analysisRuns'] });
+  const t = initComponent(tab.file, { imports: p.imports, expose: tab.expose, props: tab.props, globals: { document: { activeElement: null } }, real: ['lib/heldRow', 'lib/quietRead', 'modules/product/productPageHelpers', 'modules/product/analysisFindings', 'modules/product/analysisRuns'] });
   await settle();
   type?.(t.c, p);
   flush();

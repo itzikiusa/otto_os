@@ -7,7 +7,7 @@ import { untrack } from 'svelte';
 import { api, authedBlobUrl, authedText, ApiError } from '../api/client';
 import { NO_WORKSPACE } from '../labels';
 import { loadErrorText } from '../loadError';
-import { keepSame } from '../heldRow';
+import { keepIfSame } from '../quietRead';
 import { ws } from './workspace.svelte';
 import type { Session, ProductLens, ProductStopTurnReq, ProductStopTurnResp } from '../api/types';
 import type {
@@ -283,7 +283,7 @@ class ProductStore {
     if (!quiet) this.loadingStories = true;
     try {
       const rows = await api.get<ProductStory[]>(`/workspaces/${wsId}/product/stories`);
-      if (current()) this.stories = keepSame(this.stories, mergeRead(before, this.stories, rows, true));
+      if (current()) this.stories = keepIfSame(this.stories, mergeRead(before, this.stories, rows, true));
       if (current()) this.error = null;
     } catch (e) {
       if (current() && !quiet) this.error = loadErrorText(e);
@@ -328,7 +328,7 @@ class ProductStore {
         detail = await api.get<ProductStoryDetail>(`/product/stories/${id}`);
       }
       if (current() && this.detail === before) {
-        this.detail = keepSame(before, detail); this.detailError = null;
+        this.detail = keepIfSame(before, detail); this.detailError = null;
         // A Vault handoff can open a story created after the kept list loaded.
         if (detail.story.workspace_id === ws.currentId && !this.stories.some(s => s.id === id)) this.stories = [detail.story, ...this.stories];
       }
@@ -496,7 +496,7 @@ class ProductStore {
     );
     if (!current() || this.transcriptCursor !== cursor) return;
     if (this.transcriptPageBeforeSearch) this.transcriptPageBeforeSearch = page.items;
-    else this.transcripts = keepSame(this.transcripts, page.items);
+    else this.transcripts = keepIfSame(this.transcripts, page.items);
     this.transcriptNextCursor = page.next_cursor;
     this.transcriptsError = '';
   }
@@ -642,7 +642,7 @@ class ProductStore {
     const id = this.storyId();
     const current = this.owner('loadVersions', false);
     const rows = await api.get<ProductStoryVersion[]>(`/product/stories/${id}/versions`);
-    if (current()) this.versions = keepSame(this.versions, rows);
+    if (current()) this.versions = keepIfSame(this.versions, rows);
   }
 
   async getVersion(vid: string): Promise<ProductStoryVersion> {
@@ -671,7 +671,7 @@ class ProductStore {
     const current = this.owner('loadAnalyses', false);
     const before = untrack(() => this.analyses);
     const rows = await api.get<ProductAnalysis[]>(`/product/stories/${id}/analyses`);
-    if (current()) this.analyses = keepSame(this.analyses, mergeRead(before, this.analyses, rows, true));
+    if (current()) this.analyses = keepIfSame(this.analyses, mergeRead(before, this.analyses, rows, true));
   }
 
   async getAnalysis(aid: string): Promise<ProductAnalysisDetail> {
@@ -702,7 +702,7 @@ class ProductStore {
     if (!quiet) this.loadingQuestions = true;
     try {
       const rows = await api.get<ProductQuestion[]>(`/product/stories/${encodeURIComponent(id)}/questions`);
-      if (current()) this.questions = keepSame(this.questions, mergeRead(before, this.questions, rows));
+      if (current()) this.questions = keepIfSame(this.questions, mergeRead(before, this.questions, rows));
     } finally {
       if (current()) this.loadingQuestions = false;
       done?.();
@@ -746,7 +746,7 @@ class ProductStore {
     if (!quiet) this.loadingNotes = true;
     try {
       const rows = await api.get<ProductNote[]>(`/product/stories/${id}/notes`);
-      if (current()) this.notes = keepSame(this.notes, mergeRead(before, this.notes, rows));
+      if (current()) this.notes = keepIfSame(this.notes, mergeRead(before, this.notes, rows));
     } finally {
       if (current()) this.loadingNotes = false;
       done?.();
@@ -785,7 +785,7 @@ class ProductStore {
     try {
       const qs = section ? `?section=${encodeURIComponent(section)}` : '';
       const rows = await api.get<ProductEvent[]>(`/product/stories/${encodeURIComponent(id)}/events${qs}`);
-      if (current()) this.events = keepSame(this.events, rows);
+      if (current()) this.events = keepIfSame(this.events, rows);
     } finally {
       if (current()) this.loadingEvents = false;
       done?.();
@@ -1153,7 +1153,7 @@ class ProductStore {
       const rows = await api.get<ProductTestcaseRunDetail[]>(
         `/product/stories/${id}/testcases`,
       );
-      if (current()) this.testcaseRuns = keepSame(this.testcaseRuns, rows);
+      if (current()) this.testcaseRuns = keepIfSame(this.testcaseRuns, rows);
     } finally {
       if (current()) this.loadingTestcases = false;
       done?.();
@@ -1222,7 +1222,7 @@ class ProductStore {
       const rows = await api.get<ProductLearning[]>(
         `/workspaces/${wsId}/product/learnings${qs}`,
       );
-      if (current()) this.learnings = keepSame(this.learnings, mergeRead(before, this.learnings, rows, true));
+      if (current()) this.learnings = keepIfSame(this.learnings, mergeRead(before, this.learnings, rows, true));
     } finally {
       if (current()) this.loadingLearnings = false;
       done?.();

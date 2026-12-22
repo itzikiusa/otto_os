@@ -11,7 +11,7 @@ const signals = (from: number, n: number) => Array.from({ length: n }, (_v, i) =
 function log(get: (url: string) => unknown) {
   const { SignalLog } = loadRunes('modules/design-hall/signalLog.svelte', {
     imports: { 'lib/api/client': { api: { get: async (url: string) => get(url) } }, 'lib/loadError': { loadErrorText: String }, 'lib/api/design': { qs: (p: { offset?: number }) => `?offset=${p.offset ?? 0}` } },
-    real: ['lib/heldRow'],
+    real: ['lib/heldRow', 'lib/quietRead'],
   });
   return new SignalLog(() => 'ws');
 }

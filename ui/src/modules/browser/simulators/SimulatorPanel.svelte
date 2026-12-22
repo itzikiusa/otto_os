@@ -21,7 +21,7 @@
   import SimInstallStatusCard from '../../../lib/simulators/SimInstallStatusCard.svelte';
   import SimReadinessCards from '../../../lib/simulators/SimReadinessCards.svelte';
   import { simInstaller } from '../../../lib/simulators/simInstaller.svelte';
-  import { keepSame } from '../../../lib/heldRow';
+  import { keepIfSame } from '../../../lib/quietRead';
   import { usePageActive } from '../../../lib/pageActive.svelte';
   import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { simDeviceSubtitle, simStateLabel } from './simGeometry';
@@ -112,9 +112,9 @@
     ]);
     if (seq !== loadSeq || busyId) return true;
     if (!resp) return false;
-    devices = keepSame(devices, resp.devices);
-    status = keepSame(status, resp.status);
-    platformErrors = keepSame(platformErrors, { ios: resp.ios_error ?? undefined, android: resp.android_error ?? undefined });
+    devices = keepIfSame(devices, resp.devices);
+    status = keepIfSame(status, resp.status);
+    platformErrors = keepIfSame(platformErrors, { ios: resp.ios_error ?? undefined, android: resp.android_error ?? undefined });
     error = '';
     return true;
   }

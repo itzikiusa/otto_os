@@ -27,7 +27,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { mergeNewestRuns } from './runsMerge';
   import EvalSync from './EvalSync.svelte';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import StartEvalForm from './StartEvalForm.svelte';
   import RunDetail from './RunDetail.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -337,11 +337,11 @@
         onRunGone(id);
       }
       if (merged?.keptOlder) {
-        runs = keepSame(runs, merged.runs);
+        runs = keepIfSame(runs, merged.runs);
       } else {
         if (typeof moreSeq === 'number') ++moreSeq;
         loadingMore = false;
-        runs = keepSame(runs, page.items);
+        runs = keepIfSame(runs, page.items);
         nextCursor = page.next_cursor;
       }
       // Default to the newest run's detail if one exists; else the start form.

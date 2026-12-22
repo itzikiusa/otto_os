@@ -20,7 +20,7 @@
   import { canEditAudio } from '../../../lib/design/audioAccess';
   import { keyboard } from '../../../lib/stores/keyboard.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
-  import { keepSame } from '../../../lib/heldRow';
+  import { keepIfSame } from '../../../lib/quietRead';
   import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -192,9 +192,9 @@
     const [ps, list] = await Promise.all([mapi.listTtsProviders(), id ? mapi.listTtsClips({ workspace_id: id, limit }) : []]);
     if (disposed || my !== loadSeq || limit !== clipLimit || wsId !== id) return;
     const changed = JSON.stringify(ps.find((p) => p.id === providerId)) !== JSON.stringify(activeProvider ?? undefined);
-    providers = keepSame(providers, ps);
+    providers = keepIfSame(providers, ps);
     if (changed) { if (voiceId) { pendingPresetVoice = voiceId; presetProvider = providerId; } voicesRev += 1; }
-    clips = keepSame(clips, mergeClips(before, clips, list));
+    clips = keepIfSame(clips, mergeClips(before, clips, list));
     hasMoreClips = list.length >= limit && limit < MAX_CLIPS;
     if (selectedClipId && !clips.some((c) => c.id === selectedClipId)) { selectedClipId = null; clearActiveAudio(); }
     if (!selectedClipId && clips[0]) void selectClip(clips[0]);

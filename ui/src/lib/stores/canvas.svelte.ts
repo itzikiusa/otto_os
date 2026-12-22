@@ -15,7 +15,7 @@ import { defaultAgentProvider } from '../providers';
 import { loadErrorText } from '../loadError';
 import { emptyScene, parseScene } from '../canvas/scene';
 import { safeJsonParseObject } from '../safeJson.ts';
-import { keepSame } from '../heldRow';
+import { keepIfSame } from '../quietRead';
 import type {
   AssistMode,
   AssistResult,
@@ -243,7 +243,7 @@ class CanvasStore {
     if (!quiet) { this.listLoading = true; this.listError = null; }
     try {
       const scenes = await api.get<CanvasSceneSummary[]>(`/canvas/scenes`);
-      if (current()) { this.scenes = keepSame(this.scenes, scenes); this.listError = null; }
+      if (current()) { this.scenes = keepIfSame(this.scenes, scenes); this.listError = null; }
     } catch (e) {
       if (!current() || quiet) throw e;
       this.listError = loadErrorText(e);

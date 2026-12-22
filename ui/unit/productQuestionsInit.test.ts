@@ -18,7 +18,7 @@ function open(rows = [row('q1', 'Weekly?'), row('q2', 'Per brand?')]) {
   });
   const tab = initComponent('modules/product/QuestionsTab.svelte', {
     imports: { 'lib/stores/product.svelte': { product }, 'lib/router.svelte': { router: { guard: () => () => {} } } },
-    real: ['lib/heldRow', 'lib/heldRow.svelte', 'modules/product/questionsHelpers'],
+    real: ['lib/heldRow', 'lib/quietRead', 'lib/heldRow.svelte', 'modules/product/questionsHelpers'],
     expose: ['edited', 'answered', 'filtered', 'editingId', 'editText', 'answeringId', 'answerText', 'startEdit', 'startAnswer'],
   });
   return { ...tab, product, syncers, dirty: () => dirty() };

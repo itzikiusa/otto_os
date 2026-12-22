@@ -23,7 +23,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame, savedChange } from '../../lib/heldRow';
+  import { savedChange } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
 
@@ -81,7 +82,7 @@
     try {
       const next = await browserApi.listCredentials(id);
       if (mine !== loadSeq || id !== workspaceId) return;
-      creds = keepSame(creds, next);
+      creds = keepIfSame(creds, next);
       loadError = '';
     } catch (e) {
       if (mine !== loadSeq || id !== workspaceId || (quiet && creds.length)) return;

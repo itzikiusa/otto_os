@@ -25,7 +25,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { confirmer } from '../../lib/confirm.svelte';
   import type { DiscoveryChat, RefinementThread } from './types';
 
@@ -121,7 +121,7 @@
     const current = product.captureSelection();
     const rows = await product.listRefinementThreads();
     if (destroyed || seq !== loadSeq || !current() || threads !== before) return;
-    threads = keepSame(before, rows);
+    threads = keepIfSame(before, rows);
     loadError = null;
     if (!open && rows.length > 0) open = { kind: 'thread', id: (rows.find((x) => x.status === 'active') ?? rows[0]).id };
   }

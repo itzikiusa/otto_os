@@ -12,7 +12,7 @@ import { loadErrorText } from '../loadError';
 import { touches } from '../gitLivePaths';
 import { GitLiveController } from './gitLive';
 import { GitWatch } from './gitWatch';
-import { keepRows } from '../keepRows';
+import { keepIfSame, keepRows } from '../quietRead';
 import {
   ACTIVE_AUTO_FETCH_SEC, RECENT_USE_MS, autoFetchAllowed, readAutoFetchConfig, writeAutoFetchConfig,
 } from '../gitAutoFetchConfig';
@@ -149,7 +149,7 @@ class GitStore extends GitRepoTabs {
         const mem = this.allRepos.find((r) => r.id === id);
         if (mem && !byId.has(id) && !isBroadRepo(mem)) byId.set(id, mem);
       }
-      this.allRepos = keepRows(this.allRepos, [...byId.values()]);
+      this.allRepos = keepRows(this.allRepos, [...byId.values()], (r) => r.id);
       this.allReposLoaded = true;
       this.allReposError = null;
     } catch (e) {
@@ -212,14 +212,14 @@ class GitStore extends GitRepoTabs {
     try {
       const rawRepos = await api.get<Repo[]>(`/workspaces/${encodeURIComponent(workspaceId)}/repos`);
       if (!t.current) return;
-      const repos = keepRows(this.repos, rawRepos.filter((r) => !isBroadRepo(r)));
+      const repos = keepRows(this.repos, rawRepos.filter((r) => !isBroadRepo(r)), (r) => r.id);
       this.listedHere = new Set(repos.map((r) => r.id));
       this.reposError = null;
       const kept = this.primary && !isBroadRepo(this.primary) ? this.primary : null;
       if (kept && kept.workspace_id === workspaceId && (kept.id === this.detectedRepoId || repos.some((r) => r.id === kept.id))) {
         const row = repos.find((r) => r.id === kept.id);
         this.repos = row ? repos : [...repos, kept];
-        if (row) this.primary = keepRows([kept], [row])[0]; // renamed / rebound elsewhere
+        if (row) this.primary = keepIfSame(kept, row); // renamed / rebound elsewhere
         return;
       }
       this.repos = repos;

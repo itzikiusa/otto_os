@@ -13,7 +13,7 @@
   import { product } from '../../lib/stores/product.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { keepSame } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
   import { renderMarkdown } from '../../lib/md';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import LiveWorkingDot from '../../lib/components/LiveWorkingDot.svelte';
@@ -131,7 +131,7 @@
     const target = tid, my = loadSeq, before = messages;
     const detail = await product.getRefinementThread(target);
     if (!alive || my !== loadSeq || tid !== target || messages !== before || sending) return;
-    const next = keepSame(before, detail.messages);
+    const next = keepIfSame(before, detail.messages);
     threadModel = detail.thread.model;
     loadError = null;
     if (next === before) return;

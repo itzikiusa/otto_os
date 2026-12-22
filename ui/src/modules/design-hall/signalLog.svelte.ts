@@ -3,7 +3,7 @@
 // state and keeps the older pages the person loaded.
 import { api } from '../../lib/api/client';
 import { qs } from '../../lib/api/design';
-import { keepSame } from '../../lib/heldRow';
+import { keepIfSame } from '../../lib/quietRead';
 import { loadErrorText } from '../../lib/loadError';
 import type { DesignSignal } from '../../lib/api/types';
 import type { SignalKindFilter } from './learnedHelpers';
@@ -71,7 +71,7 @@ export class SignalLog {
     if (!page || my !== this.seq || read !== this.reads) return;
     const last = page.length >= PAGE ? this.rows.findIndex((r) => r.id === page[page.length - 1].id) : -1;
     if (last < 0) this.hasMore = page.length >= PAGE;
-    this.rows = keepSame(this.rows, last < 0 ? page : [...page, ...this.rows.slice(last + 1)]);
+    this.rows = keepIfSame(this.rows, last < 0 ? page : [...page, ...this.rows.slice(last + 1)]);
     this.error = null;
   }
 }
