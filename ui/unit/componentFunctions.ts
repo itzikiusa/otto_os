@@ -4,6 +4,7 @@ import ts from 'typescript';
 import * as intlCache from '../src/lib/intlCache.ts';
 import * as safeJson from '../src/lib/safeJson.ts';
 import * as regexCache from '../src/lib/regexCache.ts';
+import * as heldRow from '../src/lib/heldRow.ts';
 
 const scriptCache = new Map<string, Script>();
 
@@ -35,6 +36,7 @@ export function componentFunctions(path: URL, names: string[], state: Record<str
     ...intlCache,
     ...safeJson,
     ...regexCache,
+    ...heldRow,
     downloadBlob(blob: Blob, filename: string) {
       const urlApi = context.URL ?? URL;
       const doc = context.document;
