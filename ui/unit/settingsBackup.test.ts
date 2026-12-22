@@ -78,8 +78,8 @@ test('cancel before saving leaves the file trigger reusable and the daemon untou
 function gitBackup() {
   const requests: string[] = [];
   const c = componentFunctions(new URL('../src/modules/settings/GitBackup.svelte', import.meta.url),
-    ['perform', 'sync', 'loadStatus', 'reset', 'chooseRepo', 'previewRestore', 'restoreSnapshot', 'previewExport', 'writeSnapshot'], {
-      asking: false, busy: false, generation: 1, remote: 'origin', repoPath: '/repo', status: { branch: 'main', head: 'first' },
+    ['perform', 'sync', 'loadStatus', 'reset', 'chooseRepo', 'previewRestore', 'restoreSnapshot', 'previewExport', 'writeSnapshot', 'commitSnapshot', 'useStatus', 'refresh', 'hasMoved'], {
+      asking: false, busy: false, generation: 1, remote: 'origin', repoPath: '/repo', status: { branch: 'main', head: 'first' }, seen: { branch: 'main', head: 'first' },
       restorePreview: { can_restore: true, preview_token: 'old' }, reviewed: true, conflicts: 'skip_existing',
       preview: { token: 'prior' }, exported: false, error: '', notice: '', browsing: false, loadErrorText: String,
       confirmer: { ask: async () => true },
@@ -120,4 +120,74 @@ test('changing the Git backup repository does not reuse an unrelated commit mess
   c.chooseRepo('/other');
   assert.equal(c.message, '');
   assert.equal(c.remote, '');
+});
+
+/** The daemon behind the page: `now` is what its repository looks like. */
+function followed() {
+  const now = { repo_path: '/repo', branch: 'main', head: 'first', remotes: ['origin', 'mirror'], dirty: false };
+  const sent: Record<string, any>[] = [];
+  const { c } = gitBackup();
+  Object.assign(c, {
+    status: { ...now }, preview: { token: 't', snapshot_digest: 'd' }, exported: true, message: 'Backup', preferenceKey: 'k',
+    localStorage: { setItem() {} },
+    api: { post: async (path: string, body: object) => {
+      if (path === '/state/git/status') return { ...now };
+      sent.push({ path, ...body });
+      return { status: { ...now } };
+    } },
+  });
+  return { c, now, sent };
+}
+
+test('Git backup: Commit, Fetch, Pull and Push name the commit the person saw, never one a background read brought', async () => {
+  for (const [act, path] of [['commit', '/state/git/commit'], ['fetch', '/state/git/sync'], ['pull', '/state/git/sync'], ['push', '/state/git/sync']]) {
+    const { c, now, sent } = followed();
+    now.head = 'theirs';
+    // The read lands while the person is already pressing the button.
+    c.status = { ...now };
+    c.hasMoved = () => false;
+    await (act === 'commit' ? c.commitSnapshot() : c.sync(act));
+    assert.deepEqual(sent.map((s) => [s.path, s.expected_head]), [[path, 'first']], act);
+  }
+});
+
+test('Git backup: a repository that moved holds the actions until it is checked again', async () => {
+  const moves: Record<string, any>[] = [{ head: 'theirs' }, { branch: 'elsewhere' }];
+  for (const move of moves) {
+    const { c, now, sent } = followed();
+    Object.assign(now, move);
+    await c.refresh();
+    assert.equal(c.status.head, now.head, 'the status line follows');
+    assert.equal(c.hasMoved(), true);
+    await c.commitSnapshot();
+    for (const action of ['fetch', 'pull', 'push']) await c.sync(action);
+    assert.equal(sent.length, 0);
+    assert.equal(c.message, 'Backup', 'and the message stays');
+    await c.loadStatus();
+    assert.equal(c.hasMoved(), false);
+    await c.sync('pull');
+    assert.equal(sent[0].expected_head, now.head);
+  }
+});
+
+test('Git backup: a commit that lands while the snapshot is written is not taken as seen', async () => {
+  const { c, now } = followed();
+  now.head = 'theirs';
+  c.api.post = async () => ({ token: 'n', snapshot_digest: 'd2', changes: [], status: { ...now } });
+  await c.writeSnapshot();
+  assert.equal(c.exported, true);
+  assert.equal(c.hasMoved(), true);
+});
+
+test('Git backup: a background read never picks another remote', async () => {
+  const { c, now, sent } = followed();
+  now.remotes = ['mirror'];
+  await c.refresh();
+  assert.equal(c.remote, '');
+  await c.sync('push');
+  assert.equal(sent.length, 0);
+  await c.previewExport();
+  assert.equal(c.remote, '', 'nor does a preview');
+  await c.loadStatus();
+  assert.equal(c.remote, 'mirror', 'Check repository offers the first one');
 });

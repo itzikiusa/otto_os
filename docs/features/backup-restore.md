@@ -66,6 +66,11 @@ exports of unchanged data are stable; capture timestamps do not manufacture diff
 Local edits to managed files are detected before replacement. Files unrelated to
 the manifest remain untouched.
 
+The branch line follows commits and branch switches made elsewhere. Commit and
+the remote actions work only on the commit and branch you last checked: when the
+repository moved since, the page says so and holds them until you choose **Check
+repository** again. If the chosen remote was removed, pick another one yourself.
+
 Remote actions are separate:
 
 - **Fetch** refreshes remote references.
