@@ -2261,6 +2261,8 @@ computer) shows in every other client without a reload.
   (paired devices, serving), `storage` (automatic clean-up settings),
   `database_storage` (compacted, or a compaction scheduled),
   `telemetry_config` (local diagnostics: collection, retention, analysis),
+  `usage_settings` (budgets, the unattended budget, retention, the engine),
+  `usage_limits` (a login's plan-limit check switched or run),
   `product_story` (a story and everything on its tabs: draft, questions, notes,
   attachments and their pins, transcripts, chats, versions, test cases,
   analyses), `product_learning`, `design_project`, `media_provider` (3D and

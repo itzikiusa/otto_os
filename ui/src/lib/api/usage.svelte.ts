@@ -119,12 +119,34 @@ class UsageStore {
     this.statusError = this.summaryError = this.reportError = this.budgetsError = this.ccusageError = null;
     this.summaryAt = null;
     this.loading = this.reportLoading = this.ccusageRunning = this.reportFull = false;
-    this.savingBudgets = this.installing = this.saving = false;
+    this.savingBudgets = this.installing = this.saving = this.owed = false;
     this.ottoOnly = true;
     this.metrics = [];
     this.metricsError = null;
     this.metricsFetching = false;
     this.lastMetricsFetch = 0;
+  }
+
+  /** Settings or budgets were saved in another window while one is saved here. */
+  private owed = false;
+  /** …otherwise read them now, with no loading state. The numbers on screen
+   *  stay, unless the change took them away (titles switched off) or brought
+   *  them (the engine was installed). */
+  async follow(): Promise<void> {
+    this.owed = this.saving || this.installing || this.savingBudgets;
+    if (this.owed) return;
+    const epoch = this.authEpoch;
+    const was = this.status?.available;
+    const report = this.report;
+    await Promise.all([this.loadStatus(true), this.admin ? this.loadBudgets(true, true) : undefined]);
+    if (epoch !== this.authEpoch || !this.readers || !this.status) return;
+    const engine = this.status.available !== was;
+    if (this.reportReaders) {
+      if (this.status.available && (engine || (report && !this.report))) await this.loadReport();
+    } else if (engine || (this.status.available && !this.summary && !this.loading)) await this.loadAll();
+  }
+  private settleOwed(): void {
+    if (this.owed) void this.follow();
   }
 
   // --- Metrics-tick throttle -----------------------------------------------
@@ -170,10 +192,10 @@ class UsageStore {
     return this.saving || this.installing || this.status?.retain_session_titles === false;
   }
 
-  async loadStatus(): Promise<void> {
+  async loadStatus(fresh = false): Promise<void> {
     const mine = ++this.statusSeq;
     try {
-      const status = await api.get<UsageStatus>('/usage/status', undefined, { noDedupe: this.requireFreshRead });
+      const status = await api.get<UsageStatus>('/usage/status', undefined, { noDedupe: fresh || this.requireFreshRead });
       if (mine !== this.statusSeq) return;
       this.acceptStatus(status);
       this.statusError = null;
@@ -297,10 +319,10 @@ class UsageStore {
     }
   }
 
-  async loadBudgets(withHistory = true): Promise<void> {
+  async loadBudgets(withHistory = true, fresh = false): Promise<void> {
     const mine = ++this.budgetsSeq;
     try {
-      const next = await api.get<UsageBudgetStatus>('/usage/budgets');
+      const next = await api.get<UsageBudgetStatus>('/usage/budgets', undefined, { noDedupe: fresh });
       if (mine !== this.budgetsSeq || this.savingBudgets) return;
       this.budgets = next;
       this.budgetsAt = Date.now();
@@ -335,6 +357,7 @@ class UsageStore {
         // Ignore refreshes begun before or during this mutation.
         ++this.budgetsSeq;
         this.savingBudgets = false;
+        this.settleOwed();
       }
     }
   }
@@ -614,7 +637,10 @@ class UsageStore {
     } catch (e) {
       toasts.error('Couldn’t install', loadErrorText(e));
     } finally {
-      if (epoch === this.authEpoch) this.installing = false;
+      if (epoch === this.authEpoch) {
+        this.installing = false;
+        this.settleOwed();
+      }
     }
   }
 
@@ -635,7 +661,10 @@ class UsageStore {
       toasts.error('Couldn’t save', loadErrorText(e));
       return false;
     } finally {
-      if (epoch === this.authEpoch) this.saving = false;
+      if (epoch === this.authEpoch) {
+        this.saving = false;
+        this.settleOwed();
+      }
     }
   }
 }

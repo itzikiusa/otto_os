@@ -36,10 +36,6 @@ const ACTION: &str = "action";
 const LIVE: &str = "live state";
 /// Public, agent-only or ingest endpoint (outside the protected router).
 const PUBLIC: &str = "public/agent";
-/// A listed resource NOT converted yet: other clients stay stale until a
-/// reload/refocus. Every entry here is a known gap — convert it by adding a
-/// rule + a UI `syncResource`, then delete the line.
-const GAP: &str = "UNCONVERTED";
 
 /// Route-prefix classification for writes that do not emit
 /// `resource_changed`. `{}` matches any param; first match wins; a route a
@@ -160,10 +156,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/containers", LIVE), // Docker state lives in the engine
     ("/state", ACTION),    // archive / git export / restore
     ("/telemetry", ACTION),
-    ("/usage/budgets", GAP),
-    ("/usage/config", GAP),
-    ("/usage/limits", GAP),
-    ("/usage", ACTION),
+    ("/usage", ACTION), // forecast, ccusage check: answers, nothing is kept
     ("/insights", ACTION), // run (its start and end are announced by otto-insights)
     ("/admin", ACTION),    // impersonate, secrets, storage clean (announces itself)
     ("/auth/provider-accounts/{}/login", ACTION),

@@ -2,7 +2,9 @@
   // Storage and retention (root): how long usage history is kept, how often
   // system load is sampled, which ClickHouse binary runs the engine — a sheet
   // opened from the Usage details card or ⋯.
+  import { untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import PathField from '../../lib/components/PathField.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { formatBytes, formatCount } from '../../lib/metric-format';
@@ -20,6 +22,30 @@
   let interval = $state(status.metrics_interval_secs);
   // svelte-ignore state_referenced_locally
   let chPath = $state(status.binary ?? '');
+  // Saved in another window: an untouched sheet takes it, unsaved edits stay and say so.
+  const keyOf = (s: UsageStatus): string => JSON.stringify([s.retention_days, s.retain_session_titles !== false, s.metrics_interval_secs, s.binary ?? '']);
+  // svelte-ignore state_referenced_locally
+  let base = keyOf(status);
+  let newer = $state(false);
+  $effect(() => {
+    const now = status;
+    if (!usage.saving) untrack(() => followSaved(now));
+  });
+  function followSaved(s: UsageStatus): void {
+    const now = keyOf(s);
+    const mine = JSON.stringify([retention, retainTitles, interval, chPath]);
+    if (now === base) newer = false;
+    else if (mine === base || mine === now) showSaved(s);
+    else newer = true;
+  }
+  function showSaved(s: UsageStatus): void {
+    retention = s.retention_days;
+    retainTitles = s.retain_session_titles !== false;
+    interval = s.metrics_interval_secs;
+    chPath = s.binary ?? '';
+    base = keyOf(s);
+    newer = false;
+  }
   const storageError = $derived(
     !Number.isInteger(retention) || retention < 1 || retention > 3650
       ? 'Keep history must be a whole number of days from 1 to 3650.'
@@ -37,6 +63,7 @@
 </script>
 
 <Modal title="Storage and retention" width={560} {onclose}>
+  {#if newer}<SavedElsewhere what="The storage policy" disabled={usage.saving} onshow={() => showSaved(status)} />{/if}
   <div class="cfg-grid">
     <label for="cfg-retention">Keep history for (days)</label>
     <input id="cfg-retention" class="input" type="number" min="1" max="3650" bind:value={retention} />

@@ -216,6 +216,29 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/telemetry/config"],
         scope: Path,
     },
+    // Budgets, retention, the engine and its binary: root writes them, and
+    // everyone who may see Usage reads what they change.
+    ResourceRule {
+        kind: "usage_settings",
+        routes: &[
+            "/usage/budgets",
+            "/usage/budgets/unattended",
+            "/usage/config",
+            "/usage/install",
+        ],
+        scope: Path,
+    },
+    // A login's plan-limit check, switched or run. The Mac's own logins are
+    // shown to every root, so the cue is bare: a person's list holds only the
+    // logins they may see.
+    ResourceRule {
+        kind: "usage_limits",
+        routes: &[
+            "/usage/limits/claude-check",
+            "/usage/limits/claude-check/run",
+        ],
+        scope: Path,
+    },
     // Daemon-wide, for root only: the public address, STUN / TURN and the local
     // recap engines. A cue says no more than "changed"; the TURN secret never
     // leaves the Keychain.
@@ -1060,6 +1083,10 @@ mod tests {
             ("/room-settings", "room_settings"),
             ("/room-recap-settings", "room_settings"),
             ("/telemetry/config", "telemetry_config"),
+            ("/usage/budgets", "usage_settings"),
+            ("/usage/budgets/unattended", "usage_settings"),
+            ("/usage/config", "usage_settings"),
+            ("/usage/limits/claude-check", "usage_limits"),
         ] {
             let c = one(Method::PUT, t, t);
             assert_eq!(
@@ -1067,6 +1094,20 @@ mod tests {
                 (kind, ResourceOp::Updated, None, None, Path),
                 "{t}"
             );
+        }
+    }
+
+    #[test]
+    fn an_engine_install_and_a_limit_check_send_cues() {
+        for (t, kind) in [
+            ("/usage/install", "usage_settings"),
+            ("/usage/limits/claude-check/run", "usage_limits"),
+        ] {
+            let c = one(Method::POST, t, t);
+            assert_eq!((c.kind, c.workspace_id, c.id), (kind, None, None), "{t}");
+        }
+        for t in ["/usage/ccusage-check", "/usage/forecast"] {
+            assert!(changes_for(&Method::POST, t, t).is_empty(), "{t}");
         }
     }
 

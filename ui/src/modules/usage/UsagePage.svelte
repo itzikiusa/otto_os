@@ -34,6 +34,7 @@
   import UsageHealthBanner from './UsageHealthBanner.svelte';
   import UsageOverview from './UsageOverview.svelte';
   import { usageUi, type UsageSubView } from './usageUiState.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   /** Root sees everything and owns the engine/budget controls; anyone else
    *  with Usage:View gets a read-only view of their own sessions. */
@@ -249,6 +250,8 @@
   ];
 
   const isPageActive = usePageActive();
+  // Budgets, retention or the engine changed in another window.
+  useResourceSync({ kinds: ['usage_settings'], ignoreOwn: true, refetch: () => (canView ? usage.follow() : undefined) });
   // ⌘K verbs while Usage is open.
   $effect(() =>
     !isPageActive() ? undefined : registry.register('usage', [

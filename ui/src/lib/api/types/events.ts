@@ -766,6 +766,8 @@ export const LIVE_RESOURCE_KINDS = [
   'storage',
   'database_storage',
   'telemetry_config',
+  'usage_settings',
+  'usage_limits',
   'product_story',
   'product_learning',
   'design_project',

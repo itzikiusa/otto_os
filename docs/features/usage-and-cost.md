@@ -660,7 +660,8 @@ after the reading shows no percent at all ("Reset since the last reading"). The 
 visible and focused. A visible window without focus can wait five minutes
 between provider reads. Reset labels still advance every minute. **Refresh**
 or a pull from the top of the overview waits for both the summary and the
-plan readings. A provider failure marks retained numbers stale. If saving
+plan readings. A Claude check switched or run in another window shows at once
+(`resource_changed`, kind `usage_limits`). A provider failure marks retained numbers stale. If saving
 fails, Otto warns that the new reading is unsaved and retries on the next
 read for that login. The daemon normally caches a limits response for 15 seconds. The Codex
 rollout scan compares reading times across recently changed files and
@@ -774,6 +775,10 @@ unavailable spend.
 `PUT /usage/budgets` replaces + persists the config and returns refreshed status. The
 UI editor (gated behind **Configure**) lets you toggle enforce / block, set the window,
 and add per-workspace / per-provider caps; blank rows are dropped on save.
+
+Budgets, the unattended budget, storage settings and an engine install saved in one
+window reach every other open Usage page (`resource_changed`, kind `usage_settings`),
+open sheets included. Unsaved edits stay, with **Show saved version**.
 
 ### Unattended work
 
