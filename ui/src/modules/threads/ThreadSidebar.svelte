@@ -38,10 +38,11 @@
   import { flowPresetName, originGroups, threadAncestors, threadOrigin, threadParentId } from './threadOrigins';
   import { inboxOrder, type FamilyRow } from './threadFamilies';
   import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass } from './threadInbox';
-  import { setContext } from 'svelte';
+  import { setContext, untrack } from 'svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { inboxLive } from './threadInbox.svelte';
+  import { threadRunStates } from './threadRunStates.svelte';
   import { labelProjectFolders } from '../../shell/remoteWorkspaceLabels';
   import { threadMeta } from './threadMeta.svelte';
   import { threadClass, threadRowState } from './threadNav.svelte';
@@ -73,6 +74,10 @@
   const searchRepo = $derived(indexRepoFolders(git.repos));
   const worktreeRepo = $derived(git.allRepos.length ? indexRepoFolders([...git.repos, ...git.allRepos]) : searchRepo);
   const onlyNeedsYou = $derived(threadsChrome.onlyNeedsYou);
+  $effect(() => {
+    const wid = ws.currentId;
+    return untrack(() => threadRunStates.watch(wid));
+  });
   const hasFilter = $derived(!!search.trim() || threads.projectFilters.length > 0 || onlyNeedsYou);
   const historyExpanded = $derived(threads.historyExpanded);
   const workingExpanded = $derived(threads.workingExpanded);

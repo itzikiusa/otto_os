@@ -41,7 +41,8 @@
   import { runtimeModeCommands, sendBlock, targetCaps } from './composerTarget';
   import RuntimeSendBlock from './RuntimeSendBlock.svelte';
   import { addComposerContext, assembleComposerMessage } from './composerContext';
-  import { availableSlash, slashSuggestions } from './hostCommands';
+  import { availableSlash, slashSuggestions, withFlows } from './hostCommands';
+  import { threadFlows } from './threadFlows.svelte';
   import RuntimeAccessChip from './RuntimeAccessChip.svelte';
   import RuntimeAskAgent from './RuntimeAskAgent.svelte';
   import { attentionItems, attentionPillText } from './attentionDock';
@@ -360,7 +361,7 @@
   let modelControl = $state<ReturnType<typeof RuntimeModelControl>>();
   let plus = $state<ReturnType<typeof RuntimeComposerPlus>>();
   let workspacePicker = $state<ReturnType<typeof RuntimeContextChips>>();
-  function submit(chosen?: PromptDelivery): void {
+  function submit(chosen?: PromptDelivery, asTyped = false): void {
     let t = draft.text.trim();
     const extCtx = typeof hasExternalContext !== 'undefined' && Boolean(hasExternalContext);
     if ((!t && !draft.images.length && !draft.context.length && !extCtx) || draft.pendingAttachments || draft.restoringTurn || draft.reopening || draft.sending || draft.recovered === false) return;
@@ -382,6 +383,7 @@
       draft.text = '';
       return;
     }
+    if (!asTyped && !intent && typeof flows !== 'undefined' && flows.opens(t)) return void flows.take(t, true, () => submit(chosen, true));
     if (blocked) return;
     if (!t && extCtx) t = 'Inspect the attached context and propose improvements.';
     if (typeof failedSend !== 'undefined') failedSend = null;
@@ -428,7 +430,9 @@
   const canSendOrQueue = $derived(hasDraftText || draft.images.length > 0 || draft.context.length > 0 || hasExternalContext);
   const composerStateArg = $derived({ key: `rt:${runtimeDrafts.epoch}:${readingScope}:${ownerId}`, hasText: draft.text.length > 0 });
   // Otto's view commands, then the agent's own (`commands.updated`, hostCommands.ts).
-  const suggestions = $derived(cmdDismissed ? [] : slashSuggestions(draft.text, SLASH, switchArmed ? NO_COMMANDS : p?.commands ?? NO_COMMANDS, agentName, hostCommands));
+  const agentCommands = $derived(switchArmed ? NO_COMMANDS : p?.commands ?? NO_COMMANDS);
+  const flows = threadFlows({ id: () => sessionId, draft, host: () => hostCommands, agent: () => agentCommands });
+  const suggestions = $derived(cmdDismissed ? [] : withFlows(draft.text, slashSuggestions(draft.text, SLASH, agentCommands, agentName, hostCommands), flows.rows));
   $effect(() => {
     void suggestions.length;
     if (untrack(() => cmdIdx) !== 0) cmdIdx = 0;
@@ -439,6 +443,7 @@
   });
 
   function acceptCmd(c: ComposerSlashCommand): void {
+    if (c.source === 'flow' && !draft.pendingAttachments) return void flows.take(`/${c.name}`, false);
     if (c.source !== 'agent' && isImmediateSlashCommand(c.name)) {
       draft.text = `/${c.name}`;
       submit();

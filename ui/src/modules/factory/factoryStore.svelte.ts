@@ -1,8 +1,9 @@
 // Factory's live store: the workspace's queue (list rows) and the work items
 // a page holds open. Event-driven, never a fast poll:
-//  - every `factory_item_updated` of the workspace on screen refetches that
-//    item; the detail carries its list row, so one GET refreshes both
-//    (`deleted: true` drops both);
+//  - every `factory_item_updated` of the workspace on screen, and of an item a
+//    page holds open (`watch`, whatever its workspace and however the page was
+//    reached), refetches that item; the detail carries its list row, so one
+//    GET refreshes both (`deleted: true` drops both);
 //  - a socket resync, and a 30 s fallback while the socket is down, come from
 //    the pages' `liveQuery`s (FactoryPage / FactoryItemPage), which call
 //    `loadList` / `loadItem`;
@@ -35,6 +36,8 @@ class FactoryStore {
   private listSeq = latestOnly();
   private itemSeq = new Map<string, Latest>();
   private off: (() => void) | null = null;
+  /** item id → how many pages show it now. */
+  private watched = new Map<string, number>();
 
   /** Subscribe to item events once, on first use. */
   private live(): void {
@@ -42,9 +45,23 @@ class FactoryStore {
     this.off = onLive(['factory_item_updated'], (ev) => this.onEvent(ev));
   }
 
+  /** A page shows this item: follow it until the returned release is called. */
+  watch(id: string): () => void {
+    this.live();
+    this.watched.set(id, (this.watched.get(id) ?? 0) + 1);
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      const n = (this.watched.get(id) ?? 1) - 1;
+      if (n > 0) this.watched.set(id, n);
+      else this.watched.delete(id);
+    };
+  }
+
   onEvent(ev: LiveEvent): void {
     const id = typeof ev.item_id === 'string' ? ev.item_id : null;
-    if (!id || ev.workspace_id !== this.listWs) return;
+    if (!id || (ev.workspace_id !== this.listWs && !this.watched.has(id))) return;
     if (ev.deleted === true) {
       this.drop(id);
       return;

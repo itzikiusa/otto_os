@@ -49,6 +49,8 @@ export interface StartMeta {
   interactionMode: InteractionMode;
   setMode: (m: InteractionMode) => void;
   openModeMenu: (anchor?: HTMLElement) => void;
+  /** An attachment is still being read: nothing can take the draft yet. */
+  attaching: boolean;
 }
 
 /** The agents the composer offers: every harness in Threads; only those that

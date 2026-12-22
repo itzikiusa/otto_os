@@ -33,7 +33,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import type { FlowShortcut } from './factoryHandoff';
+  import { askFactory, flowOfDraft, flowShortcuts, sendToFactory } from './factoryHandoff.svelte';
   import { saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
@@ -59,28 +59,24 @@
   let wtProgress = $state<string | null>(null);
   let wtError = $state<string | null>(null);
   let liveDraft = $state('');
-  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void; handoff(): { request: string; attachments: ComposerFile[] } } | null>(null);
+  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void; handoff(): { request: string; attachments: ComposerFile[] } | null } | null>(null);
   /** A send is under way (worktree, folder check, the start). */
   let launching = $state(false);
 
   // Flows run in Factory. A draft that opens with a flow's old shortcut
   // (`/feat …`) says so and offers the way there; sending it asks first.
-  let draftFlow = $state.raw<FlowShortcut | null>(null);
-  const draftToken = $derived(/^\s*\/[\w-]+(?=\s|$)/.exec(liveDraft)?.[0].trim().toLowerCase() ?? null);
+  // The `/` popup lists the shortcuts under "Send to Factory".
+  const draftFlow = $derived(flowShortcuts.match(liveDraft, ws.currentId));
+  const flowCommands = $derived(flowShortcuts.commands(ws.currentId));
+  const slashTyped = $derived(liveDraft.trimStart().startsWith('/'));
   $effect(() => {
-    const token = draftToken;
     const wid = ws.currentId;
-    draftFlow = null;
-    if (!token || !wid) return;
-    let stale = false;
-    void import('./factoryHandoff').then((m) => m.flowOfDraft(token, wid)).then((f) => { if (!stale) draftFlow = f; }).catch(() => {});
-    return () => { stale = true; };
+    if (slashTyped && wid) untrack(() => void flowShortcuts.load(wid).catch(() => { /* Otto's commands still show; sending asks again */ }));
   });
-  async function toFactory(draft: { request: string; attachments: ComposerFile[] }): Promise<void> {
+  async function toFactory(draft: { request: string; attachments: ComposerFile[] } | null | undefined): Promise<void> {
     const wid = ws.currentId;
-    if (!wid) return;
+    if (!wid || !draft) return;
     const folder = isHome ? null : cleanCwd;
-    const { flowOfDraft, sendToFactory } = await import('./factoryHandoff');
     sendToFactory({ ...draft, folder }, await flowOfDraft(draft.request, wid));
   }
 
@@ -455,14 +451,10 @@
     try {
       const wid = ws.currentId;
       if (req.withPrompt && !req.raw && wid && req.message.startsWith('/')) {
-        const { flowOfDraft, sendToFactory } = await import('./factoryHandoff');
         const flow = await flowOfDraft(req.message, wid);
         if (flow) {
           const folder = isHome ? null : cleanCwd;
-          const { value } = await confirmer.choose(`${flow.token} runs the ${flow.name} flow, which lives in Factory now. A thread would get the text as you typed it.`, {
-            title: `Send to Factory with ${flow.name}?`,
-            options: [{ label: 'Start a thread', value: 'thread', kind: 'normal' }, { label: 'Send to Factory', value: 'factory', kind: 'primary' }],
-          });
+          const value = await askFactory(flow, { label: 'Start a thread', message: 'A thread would get the text as you typed it.' });
           if (value === 'factory') sendToFactory({ request: req.message, attachments: req.attachments, folder }, flow);
           if (value !== 'thread') return false;
         }
@@ -520,6 +512,7 @@
       prefill={threads.draftText}
       onprefilled={() => (threads.draftText = null)}
       onpromptchange={(t) => (liveDraft = t)}
+      flows={flowCommands}
       onfactory={ws.currentId ? (d) => void toFactory(d) : undefined}
     >
       {#snippet above(m)}
@@ -548,7 +541,7 @@
       {#snippet below(m)}
         {#if draftFlow}
           <p class="nt-note" data-testid="new-thread-flow-note">
-            {draftFlow.token} runs in Factory now. <button type="button" class="nt-link" data-testid="new-thread-to-factory" onclick={() => composer && void toFactory(composer.handoff())}>Send to Factory with {draftFlow.name}</button>
+            {draftFlow.token} runs in Factory now. <button type="button" class="nt-link" data-testid="new-thread-to-factory" disabled={m.attaching} title={m.attaching ? 'Wait for the attachment to finish reading' : undefined} onclick={() => void toFactory(composer?.handoff())}>Send to Factory with {draftFlow.name}</button>
           </p>
         {/if}
         {#if m.accessShown}
@@ -686,6 +679,11 @@
   }
   .nt-link:hover {
     text-decoration: underline;
+  }
+  .nt-link:disabled {
+    color: var(--text-dim);
+    cursor: default;
+    text-decoration: none;
   }
   @media (max-width: 640px), (max-height: 540px) {
     .nt-stage {

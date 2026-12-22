@@ -117,6 +117,28 @@ export function slashSuggestions(
   return p.last.out;
 }
 
+/** The flows whose shortcut the agent has no command of its own for. */
+export function flowRows(flows: readonly ComposerSlashCommand[], agent: readonly ProviderCommand[]): readonly ComposerSlashCommand[] {
+  return flows.some((f) => agent.some((c) => c.name.toLowerCase() === f.name))
+    ? flows.filter((f) => !agent.some((c) => c.name.toLowerCase() === f.name))
+    : flows;
+}
+
+/** `text` opens with one of the flows' shortcuts (`/feat add x`). */
+export function opensFlow(text: string, flows: readonly ComposerSlashCommand[]): boolean {
+  const name = /^\/([\w-]+)(?=\s|$)/.exec(text)?.[1].toLowerCase();
+  return !!name && flows.some((f) => f.name === name);
+}
+
+/** The popup's rows with the flows that match, after Otto's own commands and before the agent's. */
+export function withFlows(text: string, rows: ComposerSlashCommand[], flows: readonly ComposerSlashCommand[]): ComposerSlashCommand[] {
+  const q = /^\/([\w-]*)$/.exec(text)?.[1].toLowerCase();
+  const hits = q === undefined ? [] : flows.filter((f) => f.name.includes(q));
+  if (hits.length === 0) return rows;
+  const agentAt = rows.findIndex((c) => c.source === 'agent');
+  return agentAt < 0 ? [...rows, ...hits] : [...rows.slice(0, agentAt), ...hits, ...rows.slice(agentAt)];
+}
+
 /** Hand a host-level intent to the host; `false` when it has no handler (the
  *  composer then sends the text to the agent as typed). */
 export function runHostSlash(intent: ParsedSlashIntent, sessionId: string, host: RuntimeHostCommands | undefined): boolean {
