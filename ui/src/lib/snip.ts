@@ -7,7 +7,7 @@
 // shell, an in-window `#/snip/{id}` route in a plain browser. The daemon has
 // already put the capture on the clipboard by the time the response lands.
 
-import { api, authedBlobUrl, postBlob } from './api/client';
+import { api, ApiError, authedBlob, authedBlobUrl, postBlob } from './api/client';
 import type { CaptureSnipResp, Snip, SnipCopyResp } from './api/types';
 import { router } from './router.svelte';
 import { toasts } from './toast.svelte';
@@ -44,7 +44,28 @@ export const snipApi = {
   imageUrl(id: string): Promise<string> {
     return authedBlobUrl(`/snips/${id}/image`);
   },
+  /** The snip as last saved: the annotated copy, else the original (a 404 means
+   *  the snip is gone). Both are revalidated, not downloaded again: the browser
+   *  keeps the original for good, also after the snip was deleted. */
+  async saved(id: string): Promise<Blob> {
+    const base = `/snips/${encodeURIComponent(id)}`;
+    try {
+      return await authedBlob(`${base}/annotated`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return authedBlob(`${base}/image`, 'no-cache');
+      throw e;
+    }
+  },
 };
+
+/** Same bytes? Tells a snip saved elsewhere from the cue of any other one. */
+export async function sameImage(a: Blob | null, b: Blob): Promise<boolean> {
+  if (a === b) return true;
+  if (!a || a.size !== b.size) return false;
+  const [x, y] = await Promise.all([a.arrayBuffer(), b.arrayBuffer()]);
+  const m = new Uint8Array(x), n = new Uint8Array(y);
+  return m.every((v, i) => v === n[i]);
+}
 
 /** Open the editor for an existing snip (Rune: its own window; else route). */
 export async function openSnipEditor(id: string): Promise<void> {

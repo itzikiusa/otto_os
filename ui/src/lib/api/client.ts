@@ -372,14 +372,14 @@ async function request<T>(
 export async function rawRequest(
   lane: Lane,
   path: string,
-  init: { method?: string; body?: BodyInit | null; contentType?: string; accept?: string; signal?: AbortSignal; headers?: Record<string, string> } = {},
+  init: { method?: string; body?: BodyInit | null; contentType?: string; accept?: string; signal?: AbortSignal; headers?: Record<string, string>; cache?: RequestCache } = {},
 ): Promise<Response> {
   const headers: Record<string, string> = { ...(init.headers ?? {}) };
   const token = getToken();
   if (token) headers['Authorization'] = `Bearer ${token}`;
   if (init.contentType) headers['Content-Type'] = init.contentType;
   if (init.accept) headers['Accept'] = init.accept;
-  const resp = await laneFetch(lane, path, { method: init.method ?? 'GET', headers, body: init.body, signal: init.signal });
+  const resp = await laneFetch(lane, path, { method: init.method ?? 'GET', headers, body: init.body, signal: init.signal, ...(init.cache && { cache: init.cache }) });
   if (isProviderPath(path)) serviceHealth.report(resp.status);
   if (resp.status === 401 && token && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail: { token } }));
@@ -843,9 +843,9 @@ export async function authedText(path: string): Promise<string> {
 }
 
 /** Fetch a binary resource from /api/v1<path> and return a revocable object URL (caller calls URL.revokeObjectURL). */
-export async function authedBlobUrl(path: string): Promise<string> {
-  return URL.createObjectURL(await (await rawRequest('int', path)).blob());
-}
+export const authedBlobUrl = async (path: string): Promise<string> => URL.createObjectURL(await authedBlob(path));
+/** The bytes themselves. `cache: 'no-cache'` asks the daemon even about a copy kept as immutable. */
+export const authedBlob = async (path: string, cache?: RequestCache): Promise<Blob> => (await rawRequest('int', path, { cache })).blob();
 
 /** POST a raw binary Blob to /api/v1<path> and parse the JSON reply (no base64 overhead). */
 export async function postBlob<T>(path: string, body: Blob, contentType: string): Promise<T> {

@@ -10,7 +10,11 @@
   import { onMount, tick, untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
   import { snipApi } from '../../lib/snip';
-  import { ApiError, authedBlobUrl } from '../../lib/api/client';
+  import { SnipFollow } from './snipFollow.svelte';
+  import SnipMissing from './SnipMissing.svelte';
+  import { ApiError } from '../../lib/api/client';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -18,7 +22,7 @@
   import { isDesktopApp, ui } from '../../lib/stores/ui.svelte';
   import type { Anno, Tool } from './annotations';
   import { COLOR_NAMES, FONTS, PALETTE, SIZE_NAMES, STROKES, TOOLS, countUndoPoints, isCanvasKeyboardContext, isTypingTarget } from './snipToolbar';
-  import LoadState from '../../lib/components/LoadState.svelte'; import Skeleton from '../../lib/components/Skeleton.svelte'; import { announceShown } from '../../lib/announce.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte'; import Skeleton from '../../lib/components/Skeleton.svelte';
 
   type AnnoMod = typeof import('./annotations');
   let annoMod: AnnoMod | null = null;
@@ -134,15 +138,13 @@
     try {
       // Load annotation engine in parallel with image fetch; prefer annotated copy if present.
       const modPromise = ensureAnnoMod();
-      try { acquiredUrl = await authedBlobUrl(`/snips/${encodeURIComponent(snipId)}/annotated`); }
-      catch (e) {
-        if (e instanceof ApiError && e.status === 404) acquiredUrl = await snipApi.imageUrl(snipId);
-        else throw e;
-      }
+      const blob = await snipApi.saved(snipId);
+      acquiredUrl = URL.createObjectURL(blob);
       await modPromise;
       if (stale()) { URL.revokeObjectURL(acquiredUrl); acquiredUrl = null; return; }
       const nextUrl = acquiredUrl;
       acquiredUrl = null;
+      saved.is(blob);
       if (imageUrl) URL.revokeObjectURL(imageUrl);
       imageUrl = nextUrl;
       const el = new Image();
@@ -157,6 +159,21 @@
       loading = false;
     }
   }
+
+  const saved = new SnipFollow({
+    id: snipId,
+    showing: () => !(loading || missing || loadError || deleting || destroyed),
+    untouched: () => !(annos.length || undoStack.length || redoStack.length || textDraft || dragMode),
+    settled: async () => { while (copyInFlight) await copyInFlight; },
+    show(image, url) {
+      if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
+      annos = []; undoStack = []; redoStack = []; selected = null; textDraft = null; copyState = 'idle'; savedHash = annoMod?.annosHash([]) ?? '';
+      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      imageUrl = url; img = image;
+    },
+    gone: () => { missing = true; },
+  });
+  useResourceSync({ kinds: ['snip'], ignoreOwn: true, refetch: () => saved.follow() });
 
   // The editor is a full-screen overlay on the Modal layer: register it so
   // the native browser webview hides under it (untracked: pushModal reads the
@@ -375,11 +392,12 @@
     const pending = (async () => {
       try {
         if (deleting) return true;
-        const resp = hash === null
+        const png = hash === null ? null : await flatten(img!, snapshot);
+        const resp = png === null
           ? await snipApi.copy(snipId)
-          : await snipApi.saveAnnotatedPng(snipId, await flatten(img!, snapshot));
+          : await snipApi.saveAnnotatedPng(snipId, png);
         if (deleting) return true;
-        if (hash !== null) savedHash = hash;
+        if (png !== null && hash !== null) { savedHash = hash; saved.is(png); }
         copyState = annos !== snapshot ? 'pending' : resp.copied ? 'copied' : 'failed';
         if (!resp.copied) {
           toasts.error('Couldn’t copy to the clipboard', 'Your edits are saved in Otto. Try Copy (⌘C) again.');
@@ -590,22 +608,7 @@
 
   function fitTextInImage(a: Anno): Anno {
     const ctx = canvasEl?.getContext('2d');
-    const mod = annoMod;
-    if (!img || !ctx || !mod) return a;
-    const maxW = Math.max(80, Math.min(img.width - 8, a.maxW ?? img.width - 8));
-    ctx.save();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
-    const lines = mod.wrapTextLines(ctx, a.text ?? '', maxW);
-    let width = 0;
-    for (let i = 0; i < lines.length; i++) {
-      const w = ctx.measureText(lines[i]).width;
-      if (w > width) width = w;
-    }
-    ctx.restore();
-    const x = Math.max(4, Math.min(a.x1, img.width - width - 4));
-    const y = Math.max(4, Math.min(a.y1, img.height - a.font * 1.25 * lines.length - 4));
-    return mod.moveAnno({ ...a, maxW }, x - a.x1, y - a.y1);
+    return img && ctx && annoMod ? annoMod.fitText(ctx, a, img.width, img.height) : a;
   }
 
   function commitText(): void {
@@ -923,18 +926,17 @@
     </div>
   </header>
 
+  {#if saved.elsewhere}
+    {@const changed = saved.elsewhere === 'changed'}
+    <Notice title={changed ? 'Annotated in another window' : 'Deleted in another window'} testid="snip-elsewhere" action={changed ? { label: 'Show saved version…', onclick: () => void saved.take() } : undefined}>{changed ? 'Your annotations are kept here. The next one you add replaces that version.' : 'Your annotations stay on screen, but this snip can’t be saved anymore.'}</Notice>
+  {/if}
   <div class="snip-body" bind:this={wrapEl}>
     {#if loading}
       <div class="snip-empty"><span class="spinner" style:--spinner-size="24px" aria-hidden="true"></span><Skeleton rows={0} label="the snip" /></div>
     {:else if loadError}
       <LoadState variant="compact" what="the snip" error={loadError} empty onretry={() => void loadImage()} />
     {:else if missing}
-      <div class="snip-empty snip-missing" use:announceShown={{ text: 'This snip no longer exists. It was deleted, or its image file is gone.', assertive: true }}>
-        <Icon name="image" size={26} />
-        <p class="snip-missing-title">This snip no longer exists</p>
-        <p>It was deleted, or its image file is gone. Take a new one with ⌘⇧S.</p>
-        <button class="btn" data-act="close" onclick={() => void close()}>Close</button>
-      </div>
+      <SnipMissing onclose={() => void close()} />
     {:else}
       <canvas
         class="snip-canvas"
@@ -997,8 +999,6 @@
   .snip-textentry { position: absolute; min-width: 0; box-sizing: border-box; min-height: 1.4em; background: color-mix(in srgb, var(--bg) 70%, transparent); border: 1px dashed var(--accent); border-radius: var(--radius-s); padding: 2px 4px; font-weight: 600; line-height: 1.25; resize: both; outline: none; }
   .snip-textentry:focus { border-style: solid; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .snip-empty { display: flex; flex-direction: column; gap: 8px; align-items: center; text-align: center; max-width: 360px; color: var(--text-dim); font-size: var(--fs-m); }
-  .snip-empty p { margin: 0; }
-  .snip-missing-title { color: var(--text); font-weight: 600; }
   @media (max-width: 640px) {
     .tools { display: grid; grid-template-columns: repeat(5, minmax(36px, 1fr)); width: 100%; }
     .tools .tb { justify-content: center; }
