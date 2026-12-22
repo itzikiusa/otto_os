@@ -718,7 +718,8 @@ Otto reads this from the files each CLI keeps about its agents:
 | Codex, and custom providers built on it | The `SubAgentActivity` lines in the session's rollout, then each agent's own rollout |
 | Antigravity (`agy`) | The records in `brain/<conversation>/.system_generated/subagents`, then each agent's transcript |
 | Grok | `subagents/<agent>/meta.json` in the session's folder, then the agent's own turn events |
-| OpenCode, Pi, Muse, other custom CLIs | Not seen. OpenCode keeps them only in its database, and Otto does not know which OpenCode session a terminal runs; for the others no reliable record is known. Their status follows the screen alone |
+| OpenCode, and custom providers built on it | The child sessions in OpenCode's database (`opencode.db`), read-only, and each one's last message. See [OpenCode](#opencode-which-session-a-terminal-runs) |
+| Pi, Muse, other custom CLIs | Not seen: no reliable record is known. Their status follows the screen alone |
 
 Structured threads need no files: the agent reports its background agents, and
 the thread is Working while one runs. A command or a timer alone reads
@@ -739,10 +740,33 @@ timer of its own, which wakes it; it counts as working until that is over. Three
   Working, because its answer usually starts a new turn of the session itself.
   Not for Codex, which shows the answer and starts no turn.
 
+##### OpenCode: which session a terminal runs
+
+OpenCode does not record which of its sessions a terminal runs, and every
+OpenCode process of the user shares one database. Otto works it out:
+
+1. A session named in the provider's arguments (`-s`, `--session`) is the terminal's.
+2. Otherwise the candidates are the top-level sessions in the terminal's folder
+   that were created, or got a message, since its process started. The ones that
+   got a message within 5 seconds of input to this terminal are its own, and
+   only their agents count.
+3. If somebody typed here but no candidate matches, or the terminal was kept
+   through a daemon restart, every candidate that no other Otto terminal
+   claims counts.
+
+Rule 3, and typing in two terminals of one folder within the same few seconds,
+can show a terminal as Working for an agent of another one, until that agent
+ends. Otto prefers that to showing Idle over running work. Otto reads the
+database only when its files changed. It never writes to it, and OpenCode does
+not wait for it.
+
 Known limits:
 
 - An agent that was killed without a trace keeps its session Working for up to 15 minutes.
-- An Antigravity agent that waits more than 15 minutes for its own silent command is dropped until the command wakes it.
+- One silent tool call of more than 15 minutes, in any CLI, drops a healthy agent until its files move again. The same goes for an Antigravity agent that waits that long for its own command.
+- An Antigravity agent that ends its reply and leaves a server running reads as working until the command ends, the agent is killed or 15 minutes pass without a sign of it.
+- A command that an Antigravity *session* itself left running does not make it Working, although Antigravity wakes the session when it is over: only agents count.
+- When you switch an Antigravity or Grok terminal to another conversation inside the CLI, Otto keeps following the first one until the CLI restarts: agents of the new one are not seen.
 - Antigravity can take longer than 4 seconds to take up an agent's answer: the session then reads Quiet for a moment, without a notice.
 - Claude teammates in their own tmux or iTerm panes are processes of their own and are not counted.
 - A session or thread that an agent opens in Otto (`otto.thread_open`, a delegated session) has its own row and status. It does not make the opener Working.

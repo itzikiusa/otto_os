@@ -1120,6 +1120,8 @@ pub struct SessionManager {
     waiting: Arc<DashMap<Id, crate::attention::Waiting>>,
     /// Child agents working per live session (`manager/child_agents.rs`).
     agents: child_agents::AgentsMap,
+    /// Which live OpenCode terminal runs a root session of OpenCode's.
+    opencode_roots: opencode_agents::OpencodeRoots,
     repo: SessionsRepo,
     networks: Arc<crate::network::SessionNetworks>,
     events: broadcast::Sender<Event>,
@@ -1266,6 +1268,7 @@ impl SessionManager {
             turn_marks: Default::default(),
             waiting: Default::default(),
             agents: Default::default(),
+            opencode_roots: Default::default(),
             repo,
             networks,
             events,
@@ -2990,6 +2993,7 @@ impl SessionManager {
         self.turn_marks.remove(id);
         self.waiting.remove(id);
         self.agents.remove(id);
+        self.opencode_roots.retain(|_, owner| owner != id);
     }
 
     /// Register an engine turn driver as a watcher of `id` for as long as the
@@ -6054,6 +6058,8 @@ mod input_timeout;
 use input_timeout::{input_write_timeout, INPUT_WRITE_TIMEOUT};
 #[path = "manager/mcp_sync.rs"]
 mod mcp_sync;
+#[path = "manager/opencode_agents.rs"]
+mod opencode_agents;
 #[path = "manager/otto_tools_env.rs"]
 mod otto_tools_env;
 #[path = "manager/proc_cpu.rs"]

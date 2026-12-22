@@ -16,6 +16,7 @@ use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
 use otto_transcript::children::{ChildFamily, ChildWatch};
 
+use super::opencode_agents::{named_session, OpencodeWatch};
 use super::status_classify::{Clock, QUIET_PROBE_INTERVAL};
 use super::SessionManager;
 
@@ -46,6 +47,30 @@ impl SessionManager {
     /// stopped.
     pub(super) fn engine_or_agents_busy(&self, id: &Id) -> bool {
         self.engine_turn_open(id) || self.agents.get(id).is_some_and(|a| a.working > 0)
+    }
+
+    /// The probe for the children of `session`'s process `handle`. `None` for a
+    /// CLI that leaves no trace of them.
+    pub(super) fn child_probe(
+        &self,
+        family: &str,
+        session: &Session,
+        handle: &PtyHandle,
+        adopted: bool,
+    ) -> Option<ChildProbe> {
+        let since = started_at(handle);
+        if family != "opencode" {
+            let repo = self.repo.clone();
+            return ChildProbe::new(family, session.clone(), repo, since, adopted);
+        }
+        let db = otto_transcript::roots::opencode_data_dir()?.join("opencode.db");
+        let named = session.provider_session_id.clone().or_else(|| {
+            let spec = self.providers.get(&session.provider)?;
+            named_session(&spec.args)
+        });
+        let who = (session.id.clone(), Arc::clone(&self.opencode_roots));
+        let watch = OpencodeWatch::new(db, &session.cwd, since, adopted, named, who);
+        Some(ChildProbe::opencode(watch))
     }
 
     /// The child agents that keep `id` Working after its own turn ended.
@@ -114,6 +139,18 @@ pub(super) fn with_children(
 
 /// Follows the children of one process.
 pub(super) struct ChildProbe {
+    source: Source,
+    last_poll: Option<Instant>,
+    working: usize,
+}
+
+enum Source {
+    Files(ChildFiles),
+    Opencode(OpencodeWatch),
+}
+
+/// For the CLIs that write a transcript per child.
+struct ChildFiles {
     family: ChildFamily,
     session: Session,
     repo: SessionsRepo,
@@ -124,8 +161,6 @@ pub(super) struct ChildProbe {
     /// conversations a `/clear` ended while their agents went on.
     watches: Vec<ChildWatch>,
     next_locate: Option<Instant>,
-    last_poll: Option<Instant>,
-    working: usize,
 }
 
 impl ChildProbe {
@@ -137,7 +172,7 @@ impl ChildProbe {
         since: SystemTime,
         adopted: bool,
     ) -> Option<Self> {
-        Some(Self {
+        Some(Self::of(Source::Files(ChildFiles {
             family: ChildFamily::of(family)?,
             session,
             repo,
@@ -145,9 +180,19 @@ impl ChildProbe {
             adopted,
             watches: Vec::new(),
             next_locate: None,
+        })))
+    }
+
+    pub fn opencode(watch: OpencodeWatch) -> Self {
+        Self::of(Source::Opencode(watch))
+    }
+
+    fn of(source: Source) -> Self {
+        Self {
+            source,
             last_poll: None,
             working: 0,
-        })
+        }
     }
 
     /// How many children are working. `transcript`: the session's own one, when
@@ -157,11 +202,37 @@ impl ChildProbe {
         &mut self,
         transcript: Option<PathBuf>,
         pty_moved: bool,
+        last_input: Option<Instant>,
         clock: Clock,
     ) -> usize {
+        match &mut self.source {
+            Source::Files(files) => files.follow(transcript, clock.now).await,
+            Source::Opencode(w) => {
+                let ago = last_input.map(|t| clock.now.saturating_duration_since(t));
+                w.note_input(ago.and_then(|d| clock.wall.checked_sub(d)), clock.wall);
+            }
+        }
+        let asked_lately = self
+            .last_poll
+            .is_some_and(|t| clock.now.saturating_duration_since(t) < QUIET_PROBE_INTERVAL);
+        if self.working == 0 && !pty_moved && asked_lately {
+            return 0;
+        }
+        self.last_poll = Some(clock.now);
+        self.working = match &mut self.source {
+            Source::Files(files) => files.poll(clock.wall).await,
+            Source::Opencode(w) => w.poll(clock.wall).await,
+        };
+        self.working
+    }
+}
+
+impl ChildFiles {
+    /// Follow the conversation the session runs now.
+    async fn follow(&mut self, transcript: Option<PathBuf>, now: Instant) {
         let parent = match self.family {
             ChildFamily::Claude | ChildFamily::Codex => transcript,
-            ChildFamily::Agy | ChildFamily::Grok => self.locate(clock.now).await,
+            ChildFamily::Agy | ChildFamily::Grok => self.locate(now).await,
         };
         let followed = self.watches.last().map(ChildWatch::parent);
         if let Some(parent) = parent.filter(|p| followed != Some(p.as_path())) {
@@ -169,16 +240,15 @@ impl ChildProbe {
             self.watches
                 .push(ChildWatch::new(family, parent, since, self.adopted));
         }
-        let asked_lately = self
-            .last_poll
-            .is_some_and(|t| clock.now.saturating_duration_since(t) < QUIET_PROBE_INTERVAL);
-        if self.watches.is_empty() || (self.working == 0 && !pty_moved && asked_lately) {
-            return self.working;
+    }
+
+    async fn poll(&mut self, now: SystemTime) -> usize {
+        if self.watches.is_empty() {
+            return 0;
         }
-        self.last_poll = Some(clock.now);
         let mut watches = std::mem::take(&mut self.watches);
         let polled = tokio::task::spawn_blocking(move || {
-            let counts: Vec<usize> = watches.iter_mut().map(|w| w.poll(clock.wall)).collect();
+            let counts: Vec<usize> = watches.iter_mut().map(|w| w.poll(now)).collect();
             let last = counts.len() - 1;
             let mut i = 0;
             watches.retain(|_| {
@@ -189,8 +259,9 @@ impl ChildProbe {
         })
         .await;
         // A panic loses the watches; the next tick starts new ones.
-        (self.watches, self.working) = polled.unwrap_or_default();
-        self.working
+        let working;
+        (self.watches, working) = polled.unwrap_or_default();
+        working
     }
 
     /// agy and Grok: the folder of the conversation this session runs.
@@ -220,7 +291,7 @@ impl ChildProbe {
 
 /// When the process behind `handle` started. A held one may be older than this
 /// daemon.
-pub(super) fn started_at(handle: &PtyHandle) -> SystemTime {
+fn started_at(handle: &PtyHandle) -> SystemTime {
     let held = handle
         .holder()
         .map(|h| h.started_at_ms)

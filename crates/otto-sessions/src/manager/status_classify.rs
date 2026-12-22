@@ -34,7 +34,7 @@ use otto_core::Id;
 use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
 
-use super::child_agents::{started_at, with_children, AgentsRunning, ChildProbe, Settle};
+use super::child_agents::{with_children, AgentsRunning, ChildProbe, Settle};
 use super::{read_tail, SessionManager, REAP_UNRESUMABLE_GRACE, WORKING_WINDOW};
 use crate::attention::{Waiting, WaitingKind};
 use crate::screen::{awaits_approval, blank_row_print, closing_question, screen_prints};
@@ -612,7 +612,7 @@ impl Judge {
         let working = match self.children.as_mut() {
             Some(c) => {
                 let path = self.transcript.as_ref().and_then(|t| t.path.clone());
-                c.working(path, r.moved, clock).await
+                c.working(path, r.moved, r.last_input, clock).await
             }
             None => 0,
         };
@@ -712,13 +712,7 @@ impl StatusClassifier {
                 manager.transcript_roots_for(session),
             )
         });
-        let children = ChildProbe::new(
-            &family,
-            session.clone(),
-            manager.repo.clone(),
-            started_at(&handle),
-            adopted,
-        );
+        let children = manager.child_probe(&family, session, &handle, adopted);
         Self {
             id: session.id.clone(),
             handle,
