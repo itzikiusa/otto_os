@@ -662,7 +662,7 @@
   }
   .sel select {
     height: 26px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
     background: var(--bg);
     color: var(--text);
@@ -785,7 +785,7 @@
   .form { display: flex; flex-direction: column; gap: 10px; padding: 12px; max-width: 760px; }
   .field { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-s); color: var(--text-dim); }
   .field em { font-style: normal; }
-  .field input, .field textarea { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-m); padding: 6px 8px; min-width: 0; }
+  .field input, .field textarea { border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-m); padding: 6px 8px; min-width: 0; }
   .field textarea { font-family: var(--font-mono); resize: vertical; }
   .row3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
   .kv { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; }

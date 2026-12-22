@@ -1323,7 +1323,7 @@
     width: 180px;
     height: 22px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);
@@ -1462,7 +1462,7 @@
   .ib-cond input {
     height: 24px;
     padding: 0 6px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);
@@ -1513,7 +1513,7 @@
     max-width: 320px;
     height: 24px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);

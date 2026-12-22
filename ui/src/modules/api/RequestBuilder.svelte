@@ -1369,7 +1369,7 @@
   .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .edited { flex: none; color: var(--warning); }
   .urlbar { display: flex; gap: 6px; align-items: stretch; }
-  .kind, .method { height: 32px; border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0 6px; cursor: pointer; flex-shrink: 0; }
+  .kind, .method { height: 32px; border-radius: var(--radius-s); border: 1px solid var(--control-border); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0 6px; cursor: pointer; flex-shrink: 0; }
   .kind { font-weight: 500; }
   .method { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .url-wrap { position: relative; flex: 1; min-width: 0; }

@@ -750,7 +750,7 @@
     max-inline-size: 60%;
     border-radius: var(--radius-s);
     background: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     color: var(--text);
     font: inherit;
     padding-inline: 6px;

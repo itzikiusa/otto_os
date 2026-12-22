@@ -387,7 +387,7 @@
     padding: 8px;
     color: var(--text);
     background: var(--surface-2);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
   }
   textarea {

@@ -581,7 +581,7 @@
     min-width: 0;
     padding: 6px 8px;
     font-size: var(--fs-m);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);

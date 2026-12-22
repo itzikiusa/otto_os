@@ -301,7 +301,7 @@
     inline-size: 160px;
     min-inline-size: 0;
     padding: var(--sp-1) var(--sp-2);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);

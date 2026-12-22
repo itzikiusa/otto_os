@@ -510,7 +510,7 @@
   input,
   textarea {
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 6px 8px;

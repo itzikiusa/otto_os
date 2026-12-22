@@ -422,7 +422,7 @@
     box-sizing: border-box;
     background: var(--bg);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     padding: 6px 10px;
     font: inherit;

@@ -461,7 +461,7 @@
     font-size: var(--fs-xs);
     flex-shrink: 0;
   }
-  .filters select { font: inherit; min-height: 28px; flex: 1; min-width: 0; color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-s); background: transparent; }
+  .filters select { font: inherit; min-height: 28px; flex: 1; min-width: 0; color: var(--text); border: 1px solid var(--control-border); border-radius: var(--radius-s); background: transparent; }
   @media (pointer: coarse), (max-width: 640px) {
     .filters :is(select, button), .clear { min-block-size: 44px; }
   }

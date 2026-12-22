@@ -171,7 +171,7 @@
     height: 22px;
     padding: 0 8px;
     font-size: var(--fs-s);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);

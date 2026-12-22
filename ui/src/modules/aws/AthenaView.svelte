@@ -773,7 +773,7 @@
   .bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); flex-wrap: wrap; background: var(--surface); }
   .sel { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-s); }
   .lbl { color: var(--text-dim); }
-  .sel select { height: 26px; max-width: 200px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
+  .sel select { height: 26px; max-width: 200px; border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
   .spacer { flex: 1; }
   .editor { height: 34%; min-height: 120px; max-height: 50vh; border-bottom: 1px solid var(--border); overflow: hidden; }
   .status { display: flex; align-items: center; gap: 12px; padding: 0 10px; min-height: 32px; border-bottom: 1px solid var(--border); font-size: var(--fs-s); flex-wrap: wrap; background: var(--surface); }

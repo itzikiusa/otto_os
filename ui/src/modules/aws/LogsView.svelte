@@ -851,7 +851,7 @@
   .bar select,
   .pat input {
     height: 26px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
     background: var(--bg);
     color: var(--text);
@@ -894,7 +894,7 @@
   .d-body { margin: 0; padding: 8px 12px 12px; overflow: auto; font-size: var(--fs-s); white-space: pre-wrap; word-break: break-word; }
   .spacer { flex: 1; }
   .ins { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-  .q { margin: 8px 12px 0; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font-size: var(--fs-s); padding: 6px 8px; resize: vertical; min-block-size: 70px; }
+  .q { margin: 8px 12px 0; border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font-size: var(--fs-s); padding: 6px 8px; resize: vertical; min-block-size: 70px; }
   .saved { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px 0; }
   .sq-chip { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); overflow: hidden; }
   .sq-chip button { border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-xs); cursor: pointer; }

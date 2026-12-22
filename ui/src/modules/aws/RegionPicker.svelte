@@ -70,7 +70,7 @@
   .sel select,
   .sel input {
     height: 26px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
     background: var(--bg);
     color: var(--text);
