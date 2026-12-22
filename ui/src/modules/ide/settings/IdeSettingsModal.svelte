@@ -330,6 +330,7 @@
         type="button"
         class="btn"
         disabled={!ideSettings.isDirty || applying}
+        title={ideSettings.isDirty ? undefined : 'No changes to apply'}
         onclick={() => void handleApply()}
         data-testid="ide-settings-apply"
       >
@@ -379,7 +380,7 @@
   .st-crumb-link { border: 0; background: transparent; padding: 0; color: var(--accent-text); font-size: var(--fs-s); font-weight: 500; cursor: pointer; }
   .st-crumb-link:hover { text-decoration: underline; }
   .st-crumb-cur { font-weight: 600; color: var(--text); }
-  .st-right-scroll { flex: 1; min-block-size: 0; overflow-y: auto; padding: 16px; }
+  .st-right-scroll { flex: 1; min-block-size: 0; overflow-y: scroll; padding: 16px; }
   .st-overview { display: flex; flex-direction: column; gap: 14px; }
   .st-ov-desc { margin: 0; font-size: var(--fs-s); color: var(--text-dim); line-height: 1.5; }
   .st-ov-links { display: flex; flex-direction: column; gap: 8px; }

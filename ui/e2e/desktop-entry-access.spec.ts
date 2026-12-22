@@ -32,7 +32,7 @@ for (const scheme of ['light', 'dark'] as const) {
   test('workspace setup returns focus after keyboard and touch in ' + scheme, async ({ page }, info) => {
     await open(page, 'connections', scheme);
     const add = page.locator('#app-content').getByRole('button', { name: 'Add workspace', exact: true });
-    const dialog = page.getByRole('dialog', { name: 'Add Workspace' });
+    const dialog = page.getByRole('dialog', { name: 'Add workspace' });
     for (const input of ['keyboard', 'touch']) {
       if (input === 'keyboard') await add.press('Enter');
       else await add.tap();
