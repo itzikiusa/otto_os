@@ -104,7 +104,7 @@ the token kind, and the routes.
 | **Gateway** | `ottod mcp-tools` surfaces governed downstream tools (namespaced `mcp__<server>__<tool>`) and proxies them through the same pipeline. |
 | **Persistence** | SQLite (migration **0077**): augmented `mcp_servers` + `mcp_tools`, `mcp_allowlist`, `mcp_policies`, `mcp_call_log`, `mcp_approvals`. |
 | **RBAC** | `Feature::Mcp` (`mcp`): reads = **View**, mutations/invoke = **Edit**, posture (policy writes/import, outward config, approvals) = **Admin**; stdio registration = **Admin** in-handler. |
-| **UI** | **Overview** is the default (`#/mcp`): the approvals waiting for you as inbox rows (who asks, the request, what it will do; **Approve** the one primary, **Deny** beside it; a bottom sheet on a phone), and when nothing waits four sentences — servers connected · tools agents may use · what asks first · recent denials — each with one link. **Tools** (`#/mcp/otto`) is Otto's own server: session attach, external clients, auto-approve rules and the tool catalog (collapsed by category, searchable, windowed; full descriptions behind Details). **External servers** (`#/mcp/servers`) holds every MCP server — *Direct* and *Through Otto* (§3.1.1) — and **Activity** (`#/mcp/activity`) holds the approval history, audit and per-tool stats. An outage is one notice line with one Retry. Approvals refresh on the `mcp_approval_changed` event (every approval write emits it); the poll runs only while the event socket is down. |
+| **UI** | **Overview** is the default (`#/mcp`): the approvals waiting for you as inbox rows (who asks, the request, what it will do; **Approve** the one primary, **Deny** beside it; a bottom sheet on a phone), and when nothing waits four sentences — servers connected · tools agents may use · what asks first · recent denials — each with one link. **Tools** (`#/mcp/otto`) is Otto's own server: session attach, external clients, auto-approve rules and the tool catalog (collapsed by category, searchable, windowed; full descriptions behind Details). **External servers** (`#/mcp/servers`) holds every MCP server — *Direct* and *Through Otto* (§3.1.1) — and **Activity** (`#/mcp/activity`) holds the approval history, audit and per-tool stats. An outage is one notice line with one Retry. Approvals refresh on the `mcp_approval_changed` event (every approval write emits it); the poll runs only while the event socket is down. The four sentences, the audit, the stats, the servers' tools and health, the auto-approve rules and Otto's own server settings follow changes made anywhere (`resource_changed`, one quiet read per burst); a denial reason or a filter being typed stays. |
 | **Defaults** | Outward server **off**; dangerous-tool approval **on**; health sweep every **300 s**. |
 
 ---
@@ -1030,15 +1030,15 @@ per-tool stats.
 
 ### 8.1 Live signals
 
-There is **no dedicated MCP WebSocket event** in the contract. When a **gateway**
-call lands in `pending_approval`, the daemon broadcasts a generic
-`notice` event (*"MCP approval needed"*) so a connected client is nudged toward the
-Approvals queue; otherwise the UI refreshes on demand. The background health sweep
-updates server health rows without a WS push.
-
-> **Drift note:** the design doc proposed `McpApprovalPending` / `McpServerHealth` WS
-> events; the shipped code uses the generic `notice` event for the gateway approval
-> nudge and polls for the rest.
+Every approval write emits `mcp_approval_changed`; when a **gateway** call lands
+in `pending_approval`, the daemon also broadcasts a generic `notice` event
+(*"MCP approval needed"*). Everything else travels as the id-less
+`resource_changed` cue (`docs/contracts/ws.md`): `mcp_server` (registered,
+edited, discovered, or its health flipped, also by the background sweep),
+`mcp_policy`, `mcp_auto_approve`, `mcp_otto_server` (Otto's own server settings
+and a workspace's session attach) and `mcp_audit` (audit rows written; at most
+one cue per 500 ms). The open tab reads again with the reader's own rights; the
+cues carry no tool names, arguments or reasons.
 
 ---
 

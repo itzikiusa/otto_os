@@ -23,6 +23,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { attachView, builtInToolsLine, gatewayView } from './sessionAttach';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import type {
     McpAutoApproveRule,
     McpOttoServerStatus,
@@ -218,6 +219,33 @@
       if (ok()) gatewayLoading = false;
     }
   }
+
+  /** The settings, the attach switch or the gateway's tools changed elsewhere:
+   *  the switches follow without a loading state. A save in progress here wins
+   *  (its answer is newer), and a failed read keeps what is shown. */
+  async function refreshQuietly(): Promise<void> {
+    const id = wsId;
+    const request = catalogRequest, attachSeen = attachGeneration, gatewaySeen = gatewaySeq;
+    const [s, a, g] = await Promise.allSettled([
+      mcpCpApi.cpOttoServer(),
+      id ? mcpCpExtraApi.sessionAttach(id) : Promise.reject(new Error('no workspace')),
+      id ? mcpCpExtraApi.gatewayTools(id) : Promise.reject(new Error('no workspace')),
+    ]);
+    if (s.status === 'fulfilled' && request === catalogRequest && !saving && !loading) {
+      status = s.value;
+      loadError = null;
+    }
+    if (wsId !== id) return;
+    if (a.status === 'fulfilled' && attachSeen === attachGeneration && !attachBusy) {
+      attach = a.value;
+      attachError = null;
+    }
+    if (g.status === 'fulfilled' && gatewaySeen === gatewaySeq && !gatewayLoading) {
+      gatewayTools = g.value.tools;
+      gatewayError = null;
+    }
+  }
+  useResourceSync({ kinds: ['mcp_otto_server', 'mcp_auto_approve', 'mcp_server'], workspaceId: () => wsId, refetch: refreshQuietly, ignoreOwn: true });
 
   function copyGatewayTools(): void {
     void copyWithToast(gatewayNames.join('\n'), 'tool names');

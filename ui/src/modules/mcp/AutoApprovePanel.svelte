@@ -57,17 +57,23 @@
     el?.scrollIntoView({ block: 'nearest' });
   }
 
-  async function load(): Promise<void> {
+  /** `quiet`: the rules changed elsewhere — new rows in place, no loading
+   *  state, and a failed read keeps the rules shown. */
+  async function load(quiet = false): Promise<void> {
     const generation = ++loadGeneration;
-    loading = true;
-    loadError = null;
+    if (!quiet) {
+      loading = true;
+      loadError = null;
+    }
     try {
       const fresh = await mcpCpExtraApi.autoApproveRules();
       if (generation !== loadGeneration) return;
       data = fresh;
+      loadError = null;
       onrules(fresh.rules);
     } catch (e) {
       if (generation !== loadGeneration) return;
+      if (quiet && data) return;
       onrules([]);
       loadError = loadErrorText(e);
     } finally {
@@ -80,7 +86,7 @@
     void load();
   });
   // Rules added, switched or removed from another window or device.
-  useResourceSync({ kinds: ['mcp_auto_approve'], refetch: () => load() });
+  useResourceSync({ kinds: ['mcp_auto_approve'], refetch: () => load(true) });
 
   function targetLabel(rule: McpAutoApproveRule): string {
     return rule.target_kind === 'category' ? `${rule.target} writes` : `otto.${rule.target}`;
