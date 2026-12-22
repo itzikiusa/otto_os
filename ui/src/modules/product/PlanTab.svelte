@@ -15,7 +15,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { renderMarkdown } from '../../lib/md';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { parsePlan, setItemStatus, type Status, type Task } from './plan_parse';
+  import { parsePlan, setItemStatus, statusLabel, taskCount, type Status, type Task } from './plan_parse';
   import type { ProductStoryVersion } from './types';
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
   import Icon from '../../lib/components/Icon.svelte';
@@ -269,6 +269,25 @@
 
   const story = $derived(product.detail?.story ?? null);
 
+  /** A newer plan, or boxes ticked in another window. A tick made here that is
+   *  not saved yet wins: its save carries the whole plan. */
+  async function syncPlan(): Promise<void> {
+    if (pollTimer !== null) { await pollForPlan(); return; }
+    if (loading) return;
+    const seq = loadSeq;
+    await product.loadVersions();
+    const plan = latestPlan();
+    const mine = () => saveDebounceTimer !== null || saving;
+    if (!plan || seq !== loadSeq || mine()) return;
+    const shown = body;
+    const full = await product.getVersion(plan.id);
+    if (seq !== loadSeq || mine() || body !== shown) return;
+    planVersion = full;
+    body = full.body_md ?? '';
+    loadError = null;
+  }
+  $effect(() => product.onSync(syncPlan));
+
   /** A failed first load — shown inline with Retry, never as "No plan yet". */
   let loadError = $state<string | null>(null);
 
@@ -389,17 +408,6 @@
     if (updated === body) return; // unrecognized line — no-op
     body = updated; // optimistic; `tasks` re-derives automatically
     scheduleSave(body);
-  }
-
-  function statusLabel(s: Status): string {
-    if (s === 'done') return 'done';
-    if (s === 'in_progress') return 'in progress';
-    return 'todo';
-  }
-
-  function taskCount(t: Task): string {
-    const done = t.items.filter((i) => i.status === 'done').length;
-    return `${done}/${t.items.length}`;
   }
 </script>
 

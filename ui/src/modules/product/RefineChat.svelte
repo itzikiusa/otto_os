@@ -13,6 +13,7 @@
   import { product } from '../../lib/stores/product.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { keepSame } from '../../lib/heldRow';
   import { renderMarkdown } from '../../lib/md';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import LiveWorkingDot from '../../lib/components/LiveWorkingDot.svelte';
@@ -63,6 +64,8 @@
     'Draft acceptance criteria from what we’ve discussed',
     'Rewrite the story so it is ready to publish',
   ];
+  /** Messages from another window arrived while the reader was scrolled up. */
+  let keepScroll = false;
   onDestroy(() => { alive = false; ++loadSeq; });
 
 
@@ -70,6 +73,7 @@
   $effect(() => {
     void messages.length;
     void sending;
+    if (keepScroll) { keepScroll = false; return; }
     if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
   });
 
@@ -119,6 +123,24 @@
   }
 
   // ── Send & Stop ───────────────────────────────────────────────────────────
+
+  /** The same chat used in another window (or a turn this one stopped waiting
+   *  for): show its messages. The typed text and the reading place stay. */
+  async function syncThread(): Promise<void> {
+    if (sending || stopping || loading) return;
+    const target = tid, my = loadSeq, before = messages;
+    const detail = await product.getRefinementThread(target);
+    if (!alive || my !== loadSeq || tid !== target || messages !== before || sending) return;
+    const next = keepSame(before, detail.messages);
+    threadModel = detail.thread.model;
+    loadError = null;
+    if (next === before) return;
+    const el = messagesEl;
+    keepScroll = next.length !== before.length && !!el && el.scrollHeight - el.scrollTop - el.clientHeight > 48;
+    messages = next;
+    if (backgroundTurn && next.at(-1)?.role !== 'user') backgroundTurn = false;
+  }
+  $effect(() => product.onSync(syncThread));
 
   async function stopTurn(): Promise<void> {
     if ((!sending && !stopping) || stopping || !activeTurnId) return;

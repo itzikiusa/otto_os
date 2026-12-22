@@ -868,10 +868,18 @@ validator in `crates/otto-server/src/design_scene3d.rs`.
 ### WebSocket events (`/ws/events`)
 
 - **`product_changed`** — `{ workspace_id, story_id, section:
-  "analysis"|"rewrite"|"testcases"|"plan"|"tree", status: "done"|"error"|"changed" }`.
-  Emitted at the end of every AI run (each Product tab polls once on its matching
-  section) and, with `section:"tree"`, when swarm ingest adds or updates a child
-  under an epic (the list pane refreshes).
+  "analysis"|"rewrite"|"testcases"|"plan"|"refine"|"tree", status:
+  "done"|"error"|"changed"|… }`. Emitted once at the end of every AI run, after
+  its questions, stage and history are saved; when a chat turn suggests a new
+  body (`refine`); and, with `section:"tree"`, when swarm ingest adds or updates
+  a child under an epic (the list pane refreshes).
+- **`resource_changed`** — kinds `product_story` (a story and everything on its
+  tabs) and `product_learning`: written by a person or an agent through the API,
+  or by the daemon (a chat message, a change the watcher found in Jira or
+  Confluence).
+  Open Product pages re-read the list, the open story and its tabs. A draft,
+  note, question or test case being edited keeps its text and says that the
+  saved version changed.
 - **`mockup_updated`** — `{ story_id, attachment_id, format, content: string | null }`.
   Every save of a design artifact — by the assistant, by `PUT …/content`, or a
   Blender job's outputs. Text formats carry the new source in `content`; binary /

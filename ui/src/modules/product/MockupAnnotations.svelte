@@ -13,6 +13,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { toastError } from '../../lib/toastError';
   import { loadErrorText } from '../../lib/loadError';
+  import { keepSame } from '../../lib/heldRow';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { product } from '../../lib/stores/product.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -96,6 +97,15 @@
       if (seq === loadSeq) loading = false;
     }
   }
+
+  /** Pins added, resolved or removed elsewhere; the pending one stays. */
+  async function syncNotes(): Promise<void> {
+    if (loading) return;
+    const seq = loadSeq, before = notes;
+    const next = await product.listAnnotations(attachmentId);
+    if (seq === loadSeq && notes === before) { notes = keepSame(before, next); loadError = null; }
+  }
+  $effect(() => product.onSync(syncNotes));
 
   /** Svelte action: focus the node when it mounts (replaces the `autofocus`
    *  attribute, which the a11y linter flags). */

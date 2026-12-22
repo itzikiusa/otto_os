@@ -17,7 +17,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { canonicalProductTab } from './chatActions';
-  import { nextStoryAfterDelete } from './storySelection';
+  import { nextStoryAfterDelete } from './storySelection'; import ProductSync from './ProductSync.svelte';
   import { productRouteFor, shouldResetProductTab, syncProductWorkspace } from './productPageState';
   import {
     TABS_HIDDEN_FOR_DOC as tabsHiddenForDoc,
@@ -419,16 +419,15 @@
     try {
       await product.deleteStory(s.id);
     } catch (e) {
-      toastError(`Couldn’t delete “${s.title}”`, e);
-      return;
+      toastError(`Couldn’t delete “${s.title}”`, e); return;
     }
-    if (wasOpen && !product.selectedId && next && product.stories.some((x) => x.id === next.id)) {
-      product.tab = 'overview';
-      rememberSelection('product', next.id);
-      void openStory(next.id);
-    }
+    if (wasOpen && !product.selectedId && next && product.stories.some((x) => x.id === next.id)) openNext(next);
   }
-
+  function openNext(next: ProductStory): void {
+    product.tab = 'overview';
+    rememberSelection('product', next.id);
+    void openStory(next.id);
+  }
   /** Header title: the open story (Stories view), else the module. The parent
    *  epic is the one crumb, so a child reads `Epic / Child`. */
   const headerTitle = $derived(
@@ -577,6 +576,7 @@
   {/snippet}
 </PageHeader>
 {#if product.selectedId && !routePending && ReportLink.component}<ReportLink.component />{/if}
+<ProductSync order={visibleOrder} onopen={openNext} />
 <PageBody fill padded={false}>
 <!-- .product-page and its m-*-open markers are kept for the specs that read them. -->
 <div class="product-page" class:m-list-open={mobileSection === 'list'} class:m-content-open={mobileSection === 'content'}>

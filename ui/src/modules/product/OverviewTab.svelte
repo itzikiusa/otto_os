@@ -11,6 +11,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
+  import { parseTags } from './productPageHelpers';
   // Story body, editable draft or Jira details, with metadata under a phone disclosure.
   import { untrack } from 'svelte';
   import StoryDetails from './StoryDetails.svelte';
@@ -89,6 +91,7 @@
   /** Inline validation for the title editor — Save stays disabled while empty. */
   const titleEmpty = $derived(!titleDraft.trim());
   let titleSaving = $state(false);
+  let descBase = $state(''); // the saved text the editor was opened from
   let editingDesc = $state(false);
   let descDraft = $state('');
   let descSaving = $state(false);
@@ -128,11 +131,6 @@
 
   let tagInput = $state('');
   let tagSaving = $state(false);
-
-  /** Parse comma-separated tags string → deduplicated, trimmed, non-empty array. */
-  function parseTags(csv: string): string[] {
-    return [...new Set(csv.split(',').map((t) => t.trim()).filter(Boolean))];
-  }
 
   /** Join tag array back to canonical csv. */
   function joinTags(tags: string[]): string {
@@ -321,7 +319,7 @@
 
   // ── Description edit ──────────────────────────────────────────────────────
   function beginEditDesc(): void {
-    descDraft = bodyMd;
+    descDraft = descBase = bodyMd;
     editingDesc = true;
   }
   function cancelEditDesc(): void {
@@ -403,6 +401,7 @@
     }
   }
 
+  $effect(() => product.onSync(() => (versionsLoaded ? product.loadVersions() : undefined)));
   let versionSeq = 0;
   async function selectVersion(vid: string): Promise<void> {
     const seq = ++versionSeq, s = story;
@@ -714,6 +713,7 @@
                   aria-label="Description (Markdown)"
                   onkeydown={(e) => { if (e.key === 'Escape') { e.preventDefault(); cancelEditDesc(); } }}
                 ></textarea>
+                {#if !descSaving && bodyMd !== descBase}<ChangedElsewhere change="changed" noun="description" />{/if}
                 <div class="desc-editor-actions">
                   <button class="btn small primary" onclick={saveDesc} disabled={descSaving} title="Overwrites the live Jira description — everyone with access sees it">
                     {descSaving ? 'Saving…' : `Save to ${story.source_key}`}
