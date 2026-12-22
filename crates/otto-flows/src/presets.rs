@@ -452,8 +452,9 @@ pub(crate) fn apply_override(
 
 /// One layer of flow settings over `config`; the later layer wins, key by
 /// key (objects merge, lists replace). A role the layer moves to another
-/// provider drops the model and effort picked for the old one, unless the
-/// layer names them too. A layer that chooses Quick shapes the settings below
+/// provider drops the model and effort picked for the old one, and one it
+/// moves to another model drops the effort (not every model has it), unless
+/// the layer names them too. A layer that chooses Quick shapes the settings below
 /// it ([`shape_for_depth`]) before its own keys apply, so a number it sets
 /// itself stands.
 pub(crate) fn apply_layer(config: &FlowPresetConfig, patch: &Value) -> Result<FlowPresetConfig> {
@@ -473,12 +474,15 @@ pub(crate) fn apply_layer(config: &FlowPresetConfig, patch: &Value) -> Result<Fl
             let Some(picked) = picked.as_object_mut() else {
                 continue;
             };
-            let moves = (picked.get("provider").filter(|p| !p.is_null()))
-                .is_some_and(|p| *p != value["roles"][role.as_str()]["provider"]);
-            if moves {
-                for key in ["model", "effort"] {
-                    picked.entry(key).or_insert(Value::Null);
-                }
+            let below = &value["roles"][role.as_str()];
+            let provider = (picked.get("provider").filter(|p| !p.is_null()))
+                .is_some_and(|p| *p != below["provider"]);
+            if provider {
+                picked.entry("model").or_insert(Value::Null);
+            }
+            let model = picked.get("model").is_some_and(|m| *m != below["model"]);
+            if provider || model {
+                picked.entry("effort").or_insert(Value::Null);
             }
         }
     }

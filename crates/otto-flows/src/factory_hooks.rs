@@ -15,9 +15,9 @@ use crate::service::FlowsService;
 use crate::token_opt::git;
 use crate::types::*;
 
-pub use crate::api::Reach;
+pub use crate::api::{Reach, refused_folder};
 pub use crate::plan::step_roles;
-pub use crate::service::StartBy;
+pub use crate::service::{INTERRUPTED, StartBy};
 
 /// What `POST /thread-flows/{run}/pull-request` with `dry_run` returns.
 pub async fn pull_request_preview(
@@ -53,6 +53,19 @@ pub async fn checkout_scope(
 /// The resume route's rule for `run` (its folder is still where it started).
 pub async fn resume_scope(service: &FlowsService, run: &ThreadFlowRun) -> Result<()> {
     crate::api::resume_scope(service, run).await
+}
+
+/// What a run's branch would start from for base branch `name` in `cwd`'s
+/// repository: the name itself, or `origin`'s when only that has it. `None`
+/// when the repository knows no such branch (nor tag or commit).
+pub async fn base_of(cwd: &str, name: &str) -> Option<String> {
+    for base in [name.to_string(), format!("refs/remotes/origin/{name}")] {
+        let found = crate::branch::resolve_base(Path::new(cwd), Some(&base)).await;
+        if found.is_ok() {
+            return Some(base);
+        }
+    }
+    None
 }
 
 /// The flow `id` (or its shortcut) as workspace `wid` sees it.

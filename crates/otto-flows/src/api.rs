@@ -271,6 +271,12 @@ async fn write_preset(
     auth: Option<&AuthContext>,
     ws: Option<&Id>,
 ) -> Result<()> {
+    // Other people's queued work runs what a flow says when it starts.
+    if auth.is_some_and(|a| !a.is_human()) {
+        return Err(Error::Forbidden(
+            "only a signed-in person can create, change or delete a flow".into(),
+        ));
+    }
     match ws {
         Some(wid) => workspace(ctx, user, auth, wid, WorkspaceRole::Editor).await,
         None if user.is_root
@@ -443,8 +449,29 @@ pub struct Reach<'a> {
     pub picked: Option<&'a str>,
 }
 
+/// Why agents may not be sent to work in `canonical`, for anyone: a system
+/// folder, the home folder, or one that is, holds or lies in a place with
+/// secrets. Blocking (it looks at the folders).
+pub fn refused_folder(canonical: &std::path::Path) -> Option<String> {
+    use otto_core::{paths, secret_paths};
+    let shown = canonical.display();
+    if paths::is_broad_non_project_root(canonical) {
+        return Some(format!(
+            "{shown} is not one project; pick a folder inside it"
+        ));
+    }
+    if secret_paths::in_protected_dir(canonical)
+        || secret_paths::is_denied_file(canonical)
+        || secret_paths::contains_protected_dir(canonical).is_some()
+    {
+        return Some(format!("{shown} holds credentials or Otto's own state"));
+    }
+    None
+}
+
 /// `cwd`, canonical, when it lies in the workspace folder or in what `reach`
-/// adds; anything else, and any `.git`, is refused.
+/// adds; anything else, any `.git`, and outside the workspace folder any
+/// place [`refused_folder`] names, is refused.
 pub(crate) async fn checkout_scope(
     pool: &otto_state::DbPool,
     wid: &Id,
@@ -454,24 +481,45 @@ pub(crate) async fn checkout_scope(
     let ws = otto_state::WorkspacesRepo::new(pool.clone())
         .get(wid)
         .await?;
-    let mut bases = vec![ws.root_path];
+    let mut bases = Vec::new();
     if reach.registered {
         let repos = otto_state::GitStore::new(pool.clone())
             .list_repos(wid)
             .await?;
-        // A dotfiles repository at `$HOME` would open every folder below it.
-        let broad =
-            |p: &String| otto_core::paths::is_broad_non_project_root(std::path::Path::new(p));
-        bases.extend(repos.into_iter().map(|r| r.path).filter(|p| !broad(p)));
+        bases.extend(repos.into_iter().map(|r| r.path));
     }
     bases.extend(reach.picked.map(str::to_string));
-    let mut roots = Vec::with_capacity(bases.len());
+    let mut outside = Vec::with_capacity(bases.len());
     for base in &bases {
         if let Ok(root) = tokio::fs::canonicalize(base).await {
-            roots.push(root);
+            outside.push(root);
         }
     }
-    confined_checkout(&roots, cwd).await
+    let own = tokio::fs::canonicalize(&ws.root_path).await.ok();
+    let mut roots = outside.clone();
+    roots.extend(own.clone());
+    let cwd = confined_checkout(&roots, cwd).await?;
+    if own.is_some_and(|own| std::path::Path::new(&cwd).starts_with(own)) {
+        return Ok(cwd);
+    }
+    // Registering or picking a folder does not make its secrets a place to
+    // work; nor does a repository at `$HOME` open every folder below it.
+    let checked = tokio::task::spawn_blocking(move || {
+        let path = std::path::Path::new(&cwd);
+        let mut refused = refused_folder(path);
+        if refused.is_none() {
+            let holders: Vec<_> = (outside.iter().filter(|b| path.starts_with(b)))
+                .map(|base| refused_folder(base))
+                .collect();
+            if holders.iter().all(Option::is_some) {
+                refused = holders.into_iter().flatten().next();
+            }
+        }
+        refused.map_or(Ok(cwd), |reason| Err(Error::Forbidden(reason)))
+    });
+    checked
+        .await
+        .map_err(|e| Error::Internal(format!("checking a folder: {e}")))?
 }
 
 /// Resuming works where the run was admitted: the start's rule again, with

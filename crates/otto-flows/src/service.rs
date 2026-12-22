@@ -28,6 +28,8 @@ const LEGACY_STEP_BUDGET_SECS: u64 = 600;
 pub(crate) const WAITING_ITEMS: &str = "factory-items";
 /// The run checkpoint holding the folder a person picked for it.
 pub(crate) const PICKED_FOLDER: &str = "picked_folder";
+/// Why a run is paused that a daemon restart cut short.
+pub const INTERRUPTED: &str = "Daemon restarted. Resume when ready.";
 /// A start request without its attachments: it is kept whole on the run.
 const MAX_START_BYTES: usize = 40 * 1024;
 
@@ -241,11 +243,7 @@ impl FlowsService {
                                     }
                                 }
                             } else {
-                                park(
-                                    snap,
-                                    RunStatus::Paused,
-                                    Some("Daemon restarted. Resume when ready.".into()),
-                                );
+                                park(snap, RunStatus::Paused, Some(INTERRUPTED.into()));
                             }
                             Ok(stale)
                         })

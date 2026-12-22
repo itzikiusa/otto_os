@@ -11,13 +11,50 @@ use crate::presets;
 use crate::service::FlowsService;
 use crate::types::*;
 
+/// How a depth changes the numbers below it.
+#[derive(Debug, Clone, Default)]
+pub enum Depth {
+    #[default]
+    AsIs,
+    /// At least these: a flow that asks for more keeps its own.
+    Floor(Value),
+    /// At most these. Of a list, what the flow has of it (else its first).
+    Ceiling(Value),
+}
+
+impl Depth {
+    /// The layer it is over `config`.
+    pub fn over(&self, config: &FlowPresetConfig) -> Result<Value> {
+        let (limits, raise) = match self {
+            Self::AsIs => return Ok(Value::Object(Map::new())),
+            Self::Floor(limits) => (limits, true),
+            Self::Ceiling(limits) => (limits, false),
+        };
+        let below = serde_json::to_value(config)?;
+        let mut patch = limits.clone();
+        for (key, limit) in patch.as_object_mut().into_iter().flatten() {
+            let own = &below[key.as_str()];
+            if let (Some(n), Some(m)) = (limit.as_u64(), own.as_u64()) {
+                *limit = Value::from(if raise { n.max(m) } else { n.min(m) });
+            } else if let (Some(keep), Some(has)) = (limit.as_array(), own.as_array()) {
+                let mut kept: Vec<_> = has.iter().filter(|v| keep.contains(v)).cloned().collect();
+                if kept.is_empty() {
+                    kept.extend(has.first().cloned());
+                }
+                *limit = Value::Array(if raise { has.clone() } else { kept });
+            }
+        }
+        Ok(patch)
+    }
+}
+
 /// Settings laid over a flow, in this order; the later one wins, key by key.
 /// Each is a partial [`FlowPresetConfig`] object (`{}` = nothing).
 #[derive(Debug, Clone)]
 pub struct Layers {
     /// The workspace's default models and budgets.
     pub workspace: Value,
-    pub depth: Value,
+    pub depth: Depth,
     /// The workspace's cap on agents at once: lowers the flow's and the
     /// depth's number, never one the item sets itself.
     pub max_parallel_agents: Option<usize>,
@@ -33,7 +70,7 @@ impl Default for Layers {
         let none = || Value::Object(Map::new());
         Self {
             workspace: none(),
-            depth: none(),
+            depth: Depth::AsIs,
             max_parallel_agents: None,
             autonomy: none(),
             lead: none(),
@@ -51,10 +88,10 @@ pub enum Settings {
 }
 
 /// `flow` with `layers` over it, checked like a saved flow.
-pub(crate) fn fold(flow: &FlowPresetConfig, layers: &Layers) -> Result<FlowPresetConfig> {
+pub fn fold(flow: &FlowPresetConfig, layers: &Layers) -> Result<FlowPresetConfig> {
     let base = presets::apply_override(flow, None)?;
     let mut config = presets::apply_layer(&base, &layers.workspace)?;
-    config = presets::apply_layer(&config, &layers.depth)?;
+    config = presets::apply_layer(&config, &layers.depth.over(&config)?)?;
     if let Some(cap) = layers.max_parallel_agents {
         config.max_parallel_agents = config.max_parallel_agents.min(cap.max(1));
     }
@@ -177,7 +214,8 @@ mod tests {
         layers.workspace = json!({"roles": {"planner": {"provider": "workspace"}},
             "run_budget_secs": 60, "review_fix_iterations": 1, "pause_after_planning": true});
         assert_eq!(planner(&layers).as_deref(), Some("workspace"));
-        layers.depth = json!({"review_fix_iterations": 3, "pause_after_planning": false});
+        layers.depth =
+            Depth::Floor(json!({"review_fix_iterations": 3, "pause_after_planning": false}));
         assert_eq!(fold(&flow(), &layers).unwrap().review_fix_iterations, 3);
         layers.autonomy = json!({"pause_after_planning": true, "delegate_questions_to_ai": true});
         let config = fold(&flow(), &layers).unwrap();
@@ -196,15 +234,61 @@ mod tests {
     }
 
     #[test]
+    fn a_floor_never_lowers_and_a_ceiling_never_raises() {
+        let numbers = |depth: Depth| {
+            let layers = Layers {
+                depth,
+                ..Layers::default()
+            };
+            let c = fold(&flow(), &layers).unwrap();
+            (c.max_parallel_agents, c.verify_fix_rounds, c.review_lenses)
+        };
+        let own = flow().review_lenses;
+        let want = json!({"max_parallel_agents": 4, "verify_fix_rounds": 4});
+        // The flow asks for 6 agents and 3 rounds.
+        assert_eq!(numbers(Depth::Floor(want.clone())), (6, 4, own.clone()));
+        assert_eq!(numbers(Depth::Ceiling(want)), (4, 3, own.clone()));
+        let one = |lens: &str| Depth::Ceiling(json!({"review_lenses": [lens]}));
+        assert_eq!(numbers(one("correctness")).2, ["correctness"]);
+        // A lens the flow does not have is not added.
+        assert_eq!(numbers(one("nobody")).2, own[..1]);
+    }
+
+    #[test]
+    fn another_model_without_an_effort_drops_the_old_models_effort() {
+        let mut flow = flow();
+        flow.roles.fixer = FlowRoleAssignment {
+            provider: Some("claude".into()),
+            model: Some("opus".into()),
+            effort: Some("max".into()),
+        };
+        let fixer = |pick: Value| {
+            let layers = Layers {
+                workspace: json!({"roles": {"fixer": pick}}),
+                ..Layers::default()
+            };
+            let fixer = fold(&flow, &layers).unwrap().roles.fixer;
+            (fixer.model.unwrap_or_default(), fixer.effort)
+        };
+        let haiku = json!({"provider": "claude", "model": "haiku"});
+        assert_eq!(fixer(haiku), ("haiku".into(), None));
+        assert_eq!(fixer(json!({"model": "haiku"})), ("haiku".into(), None));
+        let named = json!({"model": "haiku", "effort": "low"});
+        assert_eq!(fixer(named), ("haiku".into(), Some("low".into())));
+        let same = json!({"provider": "claude", "model": "opus"});
+        assert_eq!(fixer(same), ("opus".into(), Some("max".into())));
+    }
+
+    #[test]
     fn the_workspace_cap_lowers_the_flow_and_the_depth_but_not_the_item() {
         let mut layers = Layers {
             max_parallel_agents: Some(2),
             ..Layers::default()
         };
         assert_eq!(fold(&flow(), &layers).unwrap().max_parallel_agents, 2);
-        layers.depth = json!({"max_parallel_agents": 4});
+        layers.depth = Depth::Floor(json!({"max_parallel_agents": 4}));
         assert_eq!(fold(&flow(), &layers).unwrap().max_parallel_agents, 2);
-        layers.depth = json!({"max_parallel_agents": 1});
+        layers.depth = Depth::Ceiling(json!({"max_parallel_agents": 1}));
         assert_eq!(fold(&flow(), &layers).unwrap().max_parallel_agents, 1);
         layers.item = json!({"max_parallel_agents": 5});
         assert_eq!(fold(&flow(), &layers).unwrap().max_parallel_agents, 5);
