@@ -87,13 +87,17 @@
   }
   onDestroy(release);
   let shownPath: string | null = null;
+  // By value: a host that rebuilds its props object has not changed the file.
+  const mediaPath = $derived(path);
+  const mediaLoad = $derived(mediaUrl);
+  const mediaRev = $derived(mediaRevision);
 
   $effect(() => {
     void attempt;
-    void mediaRevision;
+    void mediaRev;
     const kk = k;
-    const p = path;
-    const load = mediaUrl;
+    const p = mediaPath;
+    const load = mediaLoad;
     const refresh = binary && !!load && shownPath === p;
     if (!refresh) {
       release();

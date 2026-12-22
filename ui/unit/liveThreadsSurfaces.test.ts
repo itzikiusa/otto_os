@@ -282,6 +282,10 @@ test('an open PDF stays as it is and offers to reload', async () => {
   f.write('', 'v2');
   await f.tick();
   assert.equal(f.probe().changed, true);
+  f.disk.stat = new Error('busy');
+  await assert.rejects(f.page.live().run(signal()));
+  assert.equal(f.probe().changed, true, 'a check that failed takes nothing back');
+  f.disk.stat = null;
   f.probe().showChanged();
   assert.notEqual(f.probe().media.revision, media.revision);
   assert.equal(f.probe().changed, false);
@@ -300,13 +304,19 @@ test('an image that could not be fetched again is tried at the next look', async
   assert.ok(!f.probe().changed, 'an image is replaced in place');
   f.disk.raw = new Error('busy');
   await assert.rejects(f.probe().rawMediaSrc('/w/shot.png'));
+  assert.equal(await f.page.live().run(signal()), false, 'false makes the poller wait longer');
+  const again = f.probe().media.revision;
+  assert.notEqual(again, revision, 'the preview fetches once more');
+  await assert.rejects(f.probe().rawMediaSrc('/w/shot.png'));
   await f.tick();
-  assert.notEqual(f.probe().media.revision, revision, 'the preview fetches once more');
+  assert.notEqual(f.probe().media.revision, again);
+  assert.equal(f.probe().media.revision.length, again.length, 'the mark does not grow with every try');
   f.disk.raw = null;
   await f.probe().rawMediaSrc('/w/shot.png');
   const done = f.probe().media.revision;
   await f.tick();
   assert.equal(f.probe().media.revision, done);
+  assert.notEqual(await f.page.live().run(signal()), false);
   f.stop();
 });
 
@@ -351,6 +361,28 @@ test('new bytes replace an image without a loading state, and a failed fetch kee
   await settle();
   assert.equal(ui.probe().media.url, 'blob:2');
   assert.deepEqual(revoked, ['blob:1']);
+  ui.stop();
+});
+
+test('the same file in a new props object is not fetched again', async (t) => {
+  t.mock.method(URL, 'revokeObjectURL', () => {});
+  let fetched = 0;
+  const props = { path: '/w/a.png', kind: undefined, text: '', root: null, mediaRevision: 'v1', mediaUrl: async () => `blob:${++fetched}`, mediaUnavailable: '', onOpenLink: null, headingOrdinal: null, htmlControls: false };
+  const ui = await mountScript(src('lib/components/FilePreview.svelte'), {
+    expose: ['media'], props,
+    imports: {
+      './filePreviewKind': { filePreviewKind, PREVIEW_LARGE_JSON_CHARS: 1 }, '../loadError': { loadErrorText: String },
+      '../render/previewText': {},
+    },
+  });
+  await settle();
+  ui.setProps({ ...props }); // the inspector switched tabs and back
+  await settle();
+  assert.equal(fetched, 1);
+  assert.equal(ui.probe().media.url, 'blob:1');
+  ui.setProps({ mediaRevision: 'v2' });
+  await settle();
+  assert.equal(fetched, 2);
   ui.stop();
 });
 

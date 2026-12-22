@@ -150,13 +150,17 @@
     focusTab(); // the button is gone
   }
 
-  async function follow(path: string, tab: OpenFileTab, signal: AbortSignal): Promise<void> {
+  let tries = 0; // of bytes that didn't come
+  /** False = the new bytes still don't come: the poller waits longer. */
+  async function follow(path: string, tab: OpenFileTab, signal: AbortSignal): Promise<void | false> {
     const stat = `/fs/stat?path=${encodeURIComponent(path)}`;
     if (binary) {
       const shown = media?.path === path ? media : null;
       let version = shown?.version ?? '';
+      let answered = false, retry = false;
       try {
         version = (await api.get<FsStat>(stat, signal)).version ?? version;
+        answered = true;
       } finally {
         if (signal.aborted) {
           // another file, or none
@@ -167,11 +171,12 @@
           else if (shown.version) newer = { tab, version, data: null };
           else media = { ...shown, version };
         } else {
-          newer = null; // put back as it was
-          if (bytes.path === path && bytes.ok && bytes.failed) media = { ...shown, revision: `${shown.revision}+` }; // the new bytes didn't come: once more
+          if (answered) newer = null; // put back as it was
+          retry = bytes.path === path && bytes.ok && bytes.failed;
+          if (retry) media = { ...shown, revision: `${version}+${++tries % 10}` }; // the new bytes didn't come: once more
         }
       }
-      return;
+      return retry ? false : undefined;
     }
     if (!fileRead && !fileError) return; // the first read is on its way
     const { version } = await api.get<FsStat>(stat, signal);
