@@ -32,7 +32,7 @@
   import ReviewView from './ReviewView.svelte';
   import ShipView from './ShipView.svelte';
   import PrSheet from './PrSheet.svelte';
-  import RunDetails from './RunDetails.svelte';
+  import ThreadFlowMonitor from './flows/ThreadFlowMonitor.svelte';
   import SetupView from './SetupView.svelte';
 
   let { id, onback }: { id: string; onback: () => void } = $props();
@@ -213,7 +213,7 @@
             {:else if view === 'setup'}
               <SetupView item={d} />
             {:else if view === 'run' && d.flow_run_id}
-              <RunDetails runId={d.flow_run_id} workspaceId={d.workspace_id} />
+              <div class="run-details" data-testid="factory-run-details"><ThreadFlowMonitor runId={d.flow_run_id} /></div>
             {/if}
           </section>
           <AgentsPane item={d} />
@@ -250,6 +250,10 @@
     flex-direction: column;
     gap: var(--sp-6);
     min-inline-size: 0;
+  }
+  /* The monitor pads itself: line it up with the column. */
+  .run-details {
+    margin-inline: calc(-1 * var(--sp-6));
   }
   .facts {
     margin: 0;

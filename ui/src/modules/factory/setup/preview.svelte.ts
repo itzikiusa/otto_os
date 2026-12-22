@@ -3,6 +3,7 @@
 // and the last good answer stays on screen while the next one loads. With
 // changes made for the item it also asks for the same item WITHOUT them:
 // what each Reset returns to.
+import { untrack } from 'svelte';
 import { previewFactoryItem } from '../../../lib/api/factory';
 import type { FactoryPreview, FactoryPreviewReq } from '../../../lib/api/types';
 import { latestOnly } from '../../../lib/latest';
@@ -29,7 +30,8 @@ export function usePreview(workspaceId: () => string, req: () => FactoryPreviewR
 
   $effect(() => {
     void again;
-    const [wid, r] = JSON.parse(key) as [string, FactoryPreviewReq | null];
+    void key;
+    const [wid, r] = untrack(() => [workspaceId(), req()] as const);
     if (!r) return;
     const t = loads.begin();
     loading = true;

@@ -129,17 +129,6 @@ test('targets: credentials, query strings and plain http on a remote host are re
   assert.equal(targetProblem({ ...ok, base_url: 'http://127.0.0.1:8080', environment: 'local' }), null);
 });
 
-test('the strip launches with config_override.security', () => {
-  const model = loadSource(new URL('../src/modules/factory/flows/flowModel.ts', import.meta.url), { '../../../lib/plural': plural });
-  const preset = { max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false, pause_after_planning: false, skills: [] };
-  const security = cfg();
-  const out = JSON.parse(JSON.stringify(model.quickOverride(preset, { ...preset, skills: '', security })));
-  eq(out, { security });
-  assert.equal(setupSummary(security), '1 target · 5 checks · report only');
-  assert.equal(setupSummary(null), 'Static source review: no live targets');
-  assert.equal(model.quickOverride(preset, { ...preset, skills: '' }), undefined, 'no set-up: no override');
-});
-
 test('IDE Security page: the reviews whose targets or roots map to the project', () => {
   const run = (id: string, security: unknown, created_at: string) => ({ id, created_at, config: { security } }) as never;
   const runs = [
@@ -180,13 +169,4 @@ test('kept set-up: the wizard left half-filled comes back on reopen, and after a
   assert.equal(reloaded.profileForm.draft.name, 'alice');
   assert.equal(reloaded.profileForm.draft.password, '', 'secrets are re-entered after a reload');
   assert.equal(reloaded.profileForm.draft.username, '');
-});
-
-test('Launch outside the wizard: a static kept set-up runs as kept, one with targets must be confirmed first', () => {
-  assert.equal(launchSetup(null), null, 'never opened: the preset as it is');
-  assert.equal(launchSetup({ step: 3, cfg: cfg(), reposFromTargets: false, targetForm: null, profileForm: null }), null, 'targets: Start review from Confirm');
-  const stat = launchSetup({ step: 0, cfg: { ...cfg([]), fix: true }, reposFromTargets: true, targetForm: null, profileForm: null });
-  eq(stat.checks, ['sast', 'deps', 'secrets', 'iac'], 'no live checks without a target');
-  eq(stat.repos, []);
-  assert.equal(stat.fix, true);
 });

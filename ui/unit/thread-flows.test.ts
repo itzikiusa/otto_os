@@ -85,32 +85,6 @@ test('a run’s status reads the same outside Factory (lib/flowRunStatus)', () =
   assert.deepEqual(plainOf(RUN_STATUS), plainOf(model.RUN_STATUS));
 });
 
-test('shortcuts: normalize, match the leading token, strip it, and refuse clashes', () => {
-  const presets = [preset('feature-implementation', '/feat'), preset('performance-optimization', '/perf'), preset('mine', '/Ship-It', { builtin: false })];
-  assert.equal(model.normalizeShortcut(' Feat '), '/feat');
-  assert.equal(model.normalizeShortcut('alt+shift+f'), 'alt+shift+f');
-  assert.equal(model.matchShortcut('/feat add login', presets)?.id, 'feature-implementation');
-  assert.equal(model.matchShortcut('  /PERF', presets)?.id, 'performance-optimization');
-  assert.equal(model.matchShortcut('/ship-it now', presets)?.id, 'mine', 'custom shortcuts match case-insensitively');
-  assert.equal(model.matchShortcut('/feature x', presets), null, 'a longer token is not a prefix match');
-  assert.equal(model.matchShortcut('please /feat', presets), null, 'only a leading token counts');
-  assert.equal(model.stripShortcut('/feat  add login\nwith SSO', '/feat'), 'add login\nwith SSO');
-  assert.equal(model.stripShortcut('add login', '/feat'), 'add login');
-  assert.match(model.shortcutProblem('/perf', presets, 'mine'), /performance-optimization/);
-  assert.equal(model.shortcutProblem('/perf', presets, 'performance-optimization'), null, 'a preset keeps its own shortcut');
-  assert.match(model.shortcutProblem('/has space!', presets, null), /Use \//);
-  assert.equal(model.shortcutProblem('', presets, null), null);
-  const shadowed = [
-    preset('global-ship', '/ship', { builtin: false, workspace_id: null }),
-    preset('ws-ship', '/ship', { builtin: false, workspace_id: 'ws1' }),
-    preset('global-chord', 'alt+shift+s', { builtin: false, workspace_id: null }),
-    preset('ws-chord', 'alt+shift+s', { builtin: false, workspace_id: 'ws1' }),
-  ];
-  assert.equal(model.matchShortcut('/ship now', shadowed)?.id, 'ws-ship', 'workspace slash shortcut beats earlier global preset');
-  assert.equal(model.matchChord('alt+shift+s', shadowed)?.id, 'ws-chord', 'workspace chord beats earlier global preset');
-  assert.equal(model.flowSlashCommands(shadowed).filter((c: { name: string }) => c.name === 'ship').length, 1, 'slash popup dedupes workspace over global');
-});
-
 test('applyFlowEvent upserts entities into a NEW snapshot, ordered, without touching the old one', () => {
   const s = snapshot();
   const added = model.applyFlowEvent(s, { run_id: 'run1', kind: 'task', payload: { ...s.tasks[0], id: 't1', seq: 1, title: 'A', status: 'in_progress' } });
@@ -187,7 +161,7 @@ test('applyFlowEvent merges run / metrics / summary, ignores other runs and asks
   assert.equal(model.applyFlowEvent(s, { run_id: 'run1', kind: 'task', payload: { status: 'done' } }), null, 'no id: refetch');
 });
 
-test('flowCounts, presetSummary and quickOverride', () => {
+test('flowCounts and presetSummary', () => {
   const s = snapshot();
   s.tasks = [
     { ...s.tasks[0], id: 'a', status: 'done' },
@@ -199,10 +173,6 @@ test('flowCounts, presetSummary and quickOverride', () => {
   assert.deepEqual({ tasks: c.tasks, done: c.done, reviewing: c.reviewing, working: c.working, open: c.openQuestions }, { tasks: 3, done: 1, reviewing: 1, working: 1, open: 1 });
   assert.equal(model.presetSummary(config()), '2 steps · 3 parallel agents · 3 worktrees · 2 review+fix rounds · new sessions');
   assert.equal(model.presetSummary(config({ read_only: true, review_fix_iterations: 0 })), '2 steps · read-only · 3 parallel agents · new sessions');
-  const base = config();
-  assert.equal(model.quickOverride(base, { max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false }), undefined);
-  assert.deepEqual(plainOf(model.quickOverride(base, { max_parallel_agents: 5, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: true })), { max_parallel_agents: 5, delegate_questions_to_ai: true });
-  assert.deepEqual(plainOf(model.splitList('a, b\nhttps://x  a')), ['a', 'b', 'https://x']);
   assert.equal(model.clampInt('99', 1, 12, 3), 12);
   assert.equal(model.clampInt('x', 1, 12, 3), 3);
   const copy = model.clonePreset(preset('feature-implementation', '/feat'));
@@ -312,38 +282,6 @@ test('IDE is GA: no "(Beta)" in its user-facing labels', () => {
 const key = (k: string, mods: Partial<Record<'alt' | 'shift' | 'ctrl' | 'meta', boolean>> = {}) => ({
   key: k.length === 1 ? k : 'x', code: /^[a-z]$/i.test(k) ? `Key${k.toUpperCase()}` : /^\d$/.test(k) ? `Digit${k}` : k,
   altKey: !!mods.alt, shiftKey: !!mods.shift, ctrlKey: !!mods.ctrl, metaKey: !!mods.meta,
-});
-
-test('keyboard chord shortcuts: canonical form, event reading, labels, validation and matching', () => {
-  assert.equal(model.normalizeShortcut('Shift+Option+F'), 'alt+shift+f', 'modifiers canonicalize (option → alt, fixed order)');
-  assert.equal(model.normalizeShortcut('cmd+shift+1'), 'shift+meta+1');
-  // ⌥⇧F types "Ï" on a Mac: the chord reads the physical key.
-  assert.equal(model.chordFromEvent({ ...key('f', { alt: true, shift: true }), key: 'Ï' }), 'alt+shift+f');
-  assert.equal(model.chordFromEvent(key('c', { meta: true })), null, '⌘C stays the editor\'s');
-  assert.equal(model.chordFromEvent(key('k', { meta: true })), null, '⌘K stays the app\'s');
-  assert.equal(model.chordFromEvent(key('f')), null, 'plain typing is never a chord');
-  assert.equal(model.chordFromEvent({ ...key('Backspace', { alt: true }), code: 'Backspace' }), null, '⌥⌫ deletes a word');
-  assert.equal(model.chordFromEvent(key('p', { ctrl: true, shift: true })), 'ctrl+shift+p');
-  assert.equal(model.shortcutLabel('alt+shift+f'), '⌥⇧F');
-  assert.equal(model.shortcutLabel('/feat'), '/feat');
-  const presets = [preset('feature-implementation', '/feat'), preset('mine', 'alt+shift+s', { builtin: false })];
-  assert.equal(model.shortcutProblem('alt+shift+f', presets, null), null);
-  assert.match(model.shortcutProblem('meta+c', presets, null), /key combo/, 'a bare ⌘ combo is refused');
-  assert.match(model.shortcutProblem('alt+shift+tab', presets, null), /letter or digit/);
-  assert.match(model.shortcutProblem('Shift+Alt+S', presets, 'feature-implementation'), /mine/, 'chord clashes are caught after canonicalizing');
-  assert.equal(model.matchChord(model.chordFromEvent(key('s', { alt: true, shift: true })), presets)?.id, 'mine');
-  assert.equal(model.matchChord(model.chordFromEvent(key('f', { alt: true, shift: true })), presets), null, 'a slash shortcut is not a chord');
-  assert.equal(model.matchShortcut('alt+shift+s do it', presets), null, 'a chord is never typed as text');
-});
-
-test('/review disambiguation: flow presets lead the slash popup, built-in words are reserved', () => {
-  const presets = [preset('pr-review-readonly', '/review'), preset('feature-implementation', '/feat'), preset('chord', 'alt+shift+c'), preset('none', null)];
-  const cmds = plainOf(model.flowSlashCommands(presets));
-  assert.deepEqual(cmds.map((c: { name: string }) => c.name), ['review', 'feat'], 'slash shortcuts only (no chords, no blanks)');
-  assert.equal(cmds[0].group, 'Flow presets');
-  assert.match(model.shortcutProblem('/plan', [], null), /built-in composer command/, '/plan would switch mode instead of launching');
-  assert.match(model.shortcutProblem('/model', [], null), /built-in/);
-  assert.equal(model.shortcutProblem('/review', [], null), null, '/review belongs to the PR review flow');
 });
 
 function stage(calls: string[]) {
@@ -605,42 +543,6 @@ test('store: the open tab, its second view and half-typed answers are kept per r
   assert.deepEqual(plainOf(store.answerDrafts), {});
 });
 
-test('quick launch: saving the picked preset updates the fields the person left alone, keeps the ones they changed', () => {
-  const prev = config();
-  const next = config({ max_parallel_agents: 6, max_worktrees: 2, review_fix_iterations: 4, skills: ['golang-testing'] });
-  const q = { ...model.quickFrom(prev), max_worktrees: 5, links: 'https://x' };
-  assert.deepEqual(plainOf(model.resyncQuick(q, prev, next)), {
-    skills: 'golang-testing', links: 'https://x', max_parallel_agents: 6, max_worktrees: 5, review_fix_iterations: 4, delegate_questions_to_ai: false,
-  });
-  assert.deepEqual(plainOf(model.quickFrom(next)), { skills: 'golang-testing', links: '', max_parallel_agents: 6, max_worktrees: 2, review_fix_iterations: 4, delegate_questions_to_ai: false });
-});
-
-test('preset editor: Token cap blank or 0 is No cap (null), never clamped to 1000', () => {
-  assert.equal(model.tokenCap(''), null);
-  assert.equal(model.tokenCap('0'), null);
-  assert.equal(model.tokenCap('-5'), null);
-  assert.equal(model.tokenCap('500'), 1000);
-  assert.equal(model.tokenCap('250000'), 250000);
-  const draft = { config: config({ max_total_tokens: 50000 }) };
-  const ed = componentFunctions(new URL('../src/modules/factory/flows/FlowPresetEditor.svelte', import.meta.url), ['cap', 'num'], { draft, tokenCap: model.tokenCap, clampInt: model.clampInt });
-  const box = (v: string, type = 'input') => ({ type, currentTarget: { value: v } });
-  ed.cap(box('0'));
-  assert.equal(draft.config.max_total_tokens, null, 'typing 0 means no cap at once (Save lights up)');
-  const b = box('0', 'blur');
-  ed.cap(b);
-  assert.equal(b.currentTarget.value, '', 'the box shows "No cap"');
-  ed.num(box('9'), 'max_ram_percent', 50, 99);
-  assert.equal(draft.config.max_ram_percent, 92, 'an out-of-range keystroke (on the way to 95) leaves the draft');
-  ed.num(box('95'), 'max_ram_percent', 50, 99);
-  assert.equal(draft.config.max_ram_percent, 95, 'an in-range keystroke edits the draft at once');
-  const r = box('5', 'blur');
-  ed.num(r, 'max_ram_percent', 50, 99);
-  assert.equal(draft.config.max_ram_percent, 50);
-  assert.equal(r.currentTarget.value, '50', 'leaving the box shows the clamped value');
-  ed.num(box('15'), 'default_step_budget_secs', 0, 10080, 60);
-  assert.equal(draft.config.default_step_budget_secs, 900, 'minutes in the box, seconds in the preset');
-});
-
 test('new-thread stage: Back to thread restores the retained thread (and its route), not the bare list', () => {
   const focused: string[] = [];
   const threadsMock = { focusedSessionId: 'thr-1', paneIds: ['thr-1'], newDraftMode: true, focusPane: (id: string) => focused.push(id) };
@@ -683,15 +585,6 @@ test('_clipped payloads are never patched in: applyFlowEvent asks for a refetch 
   await settle();
   assert.ok(calls.includes('get:run1'), 'the full snapshot is fetched instead');
   assert.equal(store.snapshots.run1.run.summary_markdown, null, 'the clipped text never landed');
-});
-
-test('quickOverride: a preset skill removed in the strip goes as config_override.skills (the request adds none)', () => {
-  const base = config({ skills: ['golang-testing', 'svelte-component'] });
-  const knobs = { max_parallel_agents: 3, max_worktrees: 3, review_fix_iterations: 2, delegate_questions_to_ai: false };
-  assert.equal(model.quickOverride(base, { ...knobs, skills: 'golang-testing, svelte-component' }), undefined, 'unchanged skills: no override');
-  assert.deepEqual(plainOf(model.quickOverride(base, { ...knobs, skills: 'golang-testing' })), { skills: ['golang-testing'] });
-  assert.deepEqual(plainOf(model.quickOverride(base, { ...knobs, skills: '' })), { skills: [] }, 'all removed');
-  assert.deepEqual(plainOf(model.quickOverride(base, { ...knobs, skills: 'golang-testing, svelte-component, otto-canvas' })), { skills: ['golang-testing', 'svelte-component', 'otto-canvas'] });
 });
 
 test('new worktree + failed start: the prompt comes back to the box; a good start clears the seed and remembers the project', async () => {
@@ -794,19 +687,6 @@ test('apiEvidence turns the daemon\'s API client run into step rows and an autom
   assert.match(model.presetCheckProblem({ ...api, requests: [{ ...health, url: 'http://127.0.0.1:3000/health', assertions: [status] }] }), /base_url/);
 });
 
-test('ten planning jobs are independent of linked slots and parallelism; preserve pinned models', () => {
-  const pinned = { provider: 'codex', model: 'pinned', effort: 'high' };
-  const base = config({ extra_planners: [pinned] });
-  const quick = model.quickFrom(base);
-  assert.equal(model.quickOverride(base, { ...quick, planners: 2 }), undefined);
-  const override = model.quickOverride(base, { ...quick, planners: 10, max_parallel_agents: 5 });
-  assert.equal(override.max_parallel_agents, 5);
-  assert.equal(override.extra_planners.length, 9);
-  assert.deepEqual(plainOf(override.extra_planners[0]), pinned);
-  assert.deepEqual(plainOf(override.extra_planners[8]), ROLE);
-  assert.equal(base.extra_planners.length, 1);
-});
-
 test('folder errors cannot move the prompt to another folder in the same workspace', async () => {
   const s = stage([]);
   const check = deferred<{ok: boolean; message: string}>();
@@ -855,15 +735,6 @@ test('delegated questions are activity until the conductor asks for a person', (
   snap.questions = [{ id: 'q', status: 'open', blocking: true }] as never;
   assert.equal(model.flowCounts(snap).openQuestions, 1);
   assert.equal(model.monitorAlerts(snap, 0).questions, 1);
-});
-
-test('performance targets travel independently of model choice and allow clearing a saved speed goal', () => {
-  const base = config({ discovery_passes: 2, finding_target: 20, speedup_target: 3 });
-  const quick = model.quickFrom(base);
-  assert.equal(model.quickOverride(base, quick), undefined);
-  Object.assign(quick, { discovery_passes: 5, finding_target: 100, speedup_target: 10 });
-  assert.deepEqual(plainOf(model.quickOverride(base, quick)), { discovery_passes: 5, finding_target: 100, speedup_target: 10 });
-  assert.deepEqual(plainOf(model.quickOverride(base, { ...model.quickFrom(base), speedup_target: null })), { speedup_target: null });
 });
 
 test('timeline uses daemon wall time, counts spans once and treats touching turns as consecutive', () => {

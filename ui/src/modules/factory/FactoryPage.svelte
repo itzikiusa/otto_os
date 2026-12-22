@@ -142,7 +142,7 @@
       <FactoryItemPage id={route.id} onback={home} />
     {/key}
   {:else if route.view === 'run' && wid}
-    {#key route.id}<RunPage id={route.id} workspaceId={wid} onback={home} />{/key}
+    {#key route.id}<RunPage id={route.id} onback={home} />{/key}
   {:else if route.view === 'new' && wid}
     {#key wid}<NewItemPage workspaceId={wid} onback={home} oncreated={open} />{/key}
   {:else}
