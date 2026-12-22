@@ -82,8 +82,8 @@ pub use agent_runtime::{
     RuntimeSessionRecord,
 };
 pub use api_client::{
-    ApiClientRepo, NewApiAutomation, NewApiCollection, NewApiEnvironment, NewApiHistory,
-    NewApiRequest,
+    stale_request, ApiClientRepo, NewApiAutomation, NewApiCollection, NewApiEnvironment,
+    NewApiHistory, NewApiRequest,
 };
 pub use audit::{AuditRepo, NewAuditEntry};
 pub use aws_accounts::{AwsAccountPatch, AwsAccountRow, AwsAccountsRepo, NewAwsAccount};
