@@ -101,7 +101,7 @@
       ? STAGES.map((s) => {
           const info = d.stage_info.find((x) => x.stage === s);
           const status = info?.status ?? d.stages.find((x) => x.stage === s)?.status ?? 'pending';
-          const w = stageStatusWord(status);
+          const w = stageStatusWord(status, isFinished(d.state));
           const secs = info?.started_at ? (Date.parse(info.finished_at ?? d.updated_at) - Date.parse(info.started_at)) / 1000 : null;
           return { id: s, label: STAGE_LABEL[s], word: w.word, tone: w.tone, glyph: w.glyph, meta: secs != null && secs > 0 ? formatDuration(secs) : null, summary: info?.summary ?? null };
         })

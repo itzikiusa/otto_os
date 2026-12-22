@@ -128,6 +128,16 @@ export const questionMeta = (s: string): StatusMeta => meta(QUESTION_STATUS, s);
 export const checkMeta = (s: string): StatusMeta => meta(CHECK_STATUS, s);
 export const priorityMeta = (s: string): StatusMeta => meta(PRIORITY, s);
 
+/** A run's stored error in words a person reads; mirrors the daemon's
+ *  `otto_flows::plain_reason`. */
+export function plainReason(reason: string): string {
+  const text = reason.trim().replace(/^(?:(?:upstream|invalid|conflict|forbidden|not found|internal): )+/, '');
+  if (text.includes('did not return the requested JSON report')) {
+    return 'An agent finished without the report Otto asked for, also when asked again. Continue runs this step once more.';
+  }
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 /** A run that can still change (the banner shows controls for it). */
 export function runIsLive(status: FlowRunStatus): boolean {
   return status === 'queued' || status === 'running' || status === 'waiting_input' || status === 'paused';

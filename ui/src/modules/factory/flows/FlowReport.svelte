@@ -5,7 +5,7 @@
   import { toastError } from '../../../lib/toastError';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import { inventory, integratedEvidence, speedGoal } from './factoryModel';
-  import { checkMeta, compactNumber, durationLabel, findingMeta, runMeta, type MonitorTab } from './flowModel';
+  import { checkMeta, compactNumber, durationLabel, findingMeta, plainReason, runMeta, type MonitorTab } from './flowModel';
   import { flowReportHtml } from './flowReport';
 
   let { snap, monitor, timeline }: { snap: FlowRunSnapshot; monitor: (tab: MonitorTab) => void; timeline: () => void } = $props();
@@ -42,7 +42,7 @@
     <button type="button" class="btn small" disabled={saving} onclick={save} data-testid="factory-export">Save HTML</button>
   </div>
   <p dir="auto">{run.goal || run.prompt}</p>
-  {#if run.error_message}<p class="warn" dir="auto">{run.error_message}</p>{/if}
+  {#if run.error_message}<p class="warn" dir="auto">{plainReason(run.error_message)}</p>{/if}
   {#if speed || info.count}
     <div class="goals" data-testid="factory-outcome">
       {#if speed}

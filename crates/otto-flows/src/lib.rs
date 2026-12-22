@@ -20,6 +20,7 @@ mod watchdog;
 
 pub use api::{FlowRepo, FlowsCtx, api_router};
 pub use engine::CheckHost;
+pub use engine::outcome::plain_reason;
 pub use executor::{FlowAgentExecutor, RuntimeFlowExecutor};
 pub use security::{SecurityHost, SecurityRunConfig};
 pub use service::FlowsService;

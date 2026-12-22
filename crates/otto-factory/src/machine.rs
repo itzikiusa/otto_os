@@ -380,7 +380,9 @@ pub fn wanted_gates(
             ],
         });
     }
-    let reason = run.error_message.clone().unwrap_or_default();
+    // The raw reason decides (its error class matters); the person reads plain words.
+    let raw = run.error_message.as_deref().unwrap_or_default();
+    let reason = crate::honest::run_reason(run).unwrap_or_default();
     match run.status {
         RunStatus::Paused if limit_reason(&reason) => push(WantedGate {
             key: "limit".into(),
@@ -435,7 +437,7 @@ pub fn wanted_gates(
                 ],
             });
         }
-        RunStatus::Failed if conflict_reason(&reason) => push(WantedGate {
+        RunStatus::Failed if conflict_reason(raw) => push(WantedGate {
             key: "conflict".into(),
             stage,
             kind: GateKind::Conflict,
@@ -611,7 +613,7 @@ pub fn derive_without_run(facts: &ItemFacts) -> Derived {
         d.finished_at = facts.finished_at;
     } else if let Some(error) = &facts.error {
         d.state = FactoryState::Failed;
-        d.now = clip(error, 200);
+        d.now = clip(&otto_flows::plain_reason(error), 200);
         d.finished_at = facts.finished_at;
     }
     d
@@ -623,7 +625,7 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
     let run = &snap.run;
     let stage = current_stage(snap);
     let blocking: Vec<&StoredGate> = open.iter().filter(|g| g.kind != GateKind::OpenPr).collect();
-    let reason = run.error_message.clone().unwrap_or_default();
+    let reason = crate::honest::run_reason(run).unwrap_or_default();
     let lock_wait = snap
         .agents
         .iter()

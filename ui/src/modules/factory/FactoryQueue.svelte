@@ -72,6 +72,10 @@
     gap: var(--sp-6);
     padding-block: var(--sp-4) var(--sp-8);
   }
+  /* The group's name starts where its rows' text does. */
+  .queue :global(.if-label) {
+    padding-inline: var(--sp-4);
+  }
   /* A waiting row's one action is always in sight, not only under the pointer. */
   .queue :global(.tr-row[data-state='queued'] .tr-actions) {
     opacity: 1;

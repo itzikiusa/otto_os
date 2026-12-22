@@ -18,6 +18,11 @@ use otto_flows::types::{CheckEvidence, CheckRunBy, ThreadFlowAgent, ThreadFlowRu
 
 use crate::types::Excerpt;
 
+/// Why the run stopped, in plain words (see [`otto_flows::plain_reason`]).
+pub fn run_reason(run: &ThreadFlowRun) -> Option<String> {
+    run.error_message.as_deref().map(otto_flows::plain_reason)
+}
+
 /// Who ran a check's latest evidence: `"otto"` (the daemon) or `"agent"`.
 pub fn check_run_by(last: Option<&CheckEvidence>) -> Option<String> {
     last.map(|e| match e.run_by {

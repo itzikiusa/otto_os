@@ -161,6 +161,12 @@ test('applyFlowEvent merges run / metrics / summary, ignores other runs and asks
   assert.equal(model.applyFlowEvent(s, { run_id: 'run1', kind: 'task', payload: { status: 'done' } }), null, 'no id: refetch');
 });
 
+test('a stored run error reads without its error class', () => {
+  assert.equal(model.plainReason('upstream: forge returned 422'), 'Forge returned 422');
+  assert.equal(model.plainReason('Paused by you'), 'Paused by you');
+  assert.match(model.plainReason('upstream: the flow agent did not return the requested JSON report'), /^An agent finished without the report/);
+});
+
 test('flowCounts and presetSummary', () => {
   const s = snapshot();
   s.tasks = [
