@@ -151,6 +151,18 @@ fn blocks_compat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<u64, 
     .map_err(serde::de::Error::custom)
 }
 
+/// What `ClaudeDriver::cost_total` holds when a turn ends.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+enum CostFrom {
+    /// This process's own running total.
+    #[default]
+    Counted,
+    /// What Otto recorded before the session was resumed.
+    Carried,
+    /// Nothing: a resumed session with no recorded total.
+    Unknown,
+}
+
 /// Every field may be missing from a snapshot an older build wrote (a
 /// deploy must never kill a live thread over a new field).
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -218,10 +230,12 @@ pub struct ClaudeDriver {
     finished: std::collections::VecDeque<String>,
     /// The background list last reported.
     reported_background: Vec<BackgroundTask>,
-    /// This process's running `result.total_cost_usd` (it sums every turn
-    /// the process ran): a turn's cost is the difference.
+    /// The running `result.total_cost_usd`: a turn's cost is the difference.
+    /// A resumed CLI goes on from the total the session had before.
     #[serde(default)]
     cost_total: f64,
+    #[serde(default)]
+    cost_from: CostFrom,
     /// The last prompt asked for plan mode (`set_permission_mode: plan`).
     #[serde(default)]
     plan: bool,
@@ -277,6 +291,7 @@ impl ClaudeDriver {
             finished: std::collections::VecDeque::new(),
             reported_background: Vec::new(),
             cost_total: 0.0,
+            cost_from: CostFrom::default(),
             plan: false,
             transcript: None,
             cwd: String::new(),
@@ -972,11 +987,8 @@ impl ClaudeDriver {
         if let Some(usage) = self.context_usage(msg) {
             step.push(DriverEvent::ContextUsage(usage));
         }
-        let cost = msg
-            .get("total_cost_usd")
-            .and_then(Value::as_f64)
-            .filter(|c| c.is_finite() && *c >= self.cost_total)
-            .map(|total| total - std::mem::replace(&mut self.cost_total, total));
+        let total = (msg.get("total_cost_usd").and_then(Value::as_f64))
+            .filter(|c| c.is_finite() && *c >= 0.0);
         if let Some(u) = msg.get("usage").filter(|u| {
             [
                 "input_tokens",
@@ -989,12 +1001,13 @@ impl ClaudeDriver {
         }) {
             let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
             let cached = n("cache_read_input_tokens");
-            step.push(DriverEvent::Usage(TurnTokenUsage {
+            let mut usage = TurnTokenUsage {
                 unreported: TurnTokenUsage::missing_counts(
                     u.get("input_tokens").and_then(Value::as_u64),
                     u.get("output_tokens").and_then(Value::as_u64),
                 ),
-                cost_usd: cost,
+                cost_usd: None,
+                session_cost_usd: total,
                 input_tokens: n("input_tokens")
                     .saturating_add(cached)
                     .saturating_add(n("cache_creation_input_tokens")),
@@ -1008,8 +1021,10 @@ impl ClaudeDriver {
                 reasoning_tokens: u
                     .pointer("/output_tokens_details/thinking_tokens")
                     .and_then(Value::as_u64),
-            }));
-        } else if let Some(c) = cost {
+            };
+            usage.cost_usd = total.and_then(|t| self.turn_cost(t, Some(&usage)));
+            step.push(DriverEvent::Usage(usage));
+        } else if let Some(c) = total.and_then(|t| self.turn_cost(t, None)) {
             step.push(DriverEvent::TurnCost(c));
         }
         step.push(DriverEvent::Terminal {
@@ -1030,6 +1045,29 @@ impl ClaudeDriver {
         if self.finished.len() > 256 {
             let excess = self.finished.len() - 256;
             self.finished.drain(..excess);
+        }
+    }
+
+    /// This turn's share of the CLI's running `total`. `None` = unknown (the
+    /// first turn after a resume with no recorded total): its tokens price it.
+    fn turn_cost(&mut self, total: f64, usage: Option<&TurnTokenUsage>) -> Option<f64> {
+        let last = std::mem::replace(&mut self.cost_total, total);
+        let since = total - last;
+        match std::mem::take(&mut self.cost_from) {
+            CostFrom::Unknown => None,
+            // The CLI started counting from zero again.
+            _ if since < 0.0 => Some(total),
+            CostFrom::Carried => {
+                // It may also have restarted and already passed the old total:
+                // the turn's tokens tell which of the two it was.
+                let priced = usage.and_then(|u| {
+                    let model = u.answered_by.as_deref().or(self.model.as_deref())?;
+                    Some(otto_usage::estimate_turn_cost(model, u)).filter(|p| *p > 0.0)
+                });
+                let restarted = priced.is_some_and(|p| (total - p).abs() < (since - p).abs());
+                Some(if restarted { total } else { since })
+            }
+            CostFrom::Counted => Some(since),
         }
     }
 
@@ -1577,6 +1615,11 @@ impl StructuredDriver for ClaudeDriver {
 
     fn snapshot_state_raw(&self) -> Box<serde_json::value::RawValue> {
         serde_json::value::to_raw_value(self).unwrap_or_default()
+    }
+
+    fn resume_cost(&mut self, total: Option<f64>) {
+        self.cost_total = total.unwrap_or_default();
+        self.cost_from = total.map_or(CostFrom::Unknown, |_| CostFrom::Carried);
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<(), DriverError> {
@@ -3157,6 +3200,61 @@ mod tests {
         );
     }
 
+    /// A turn's recorded cost and the running total recorded with it.
+    fn costs(d: &mut ClaudeDriver, total: f64) -> (Option<f64>, Option<f64>) {
+        d.prompt("t", &RuntimePromptReq::of("go")).unwrap();
+        // 2.5 M cache reads on Opus 5.5: 0.5 dollars by its tokens.
+        feed(
+            d,
+            json!({"type":"assistant","message":{"id":"m","model":"claude-opus-5-5","content":[{"type":"text","text":"x"}],
+                "usage":{"input_tokens":0,"cache_read_input_tokens":2_500_000,"output_tokens":0}},"parent_tool_use_id":null}),
+        );
+        let s = feed(
+            d,
+            json!({"type":"result","subtype":"success","is_error":false,"total_cost_usd":total,
+                "usage":{"input_tokens":0,"cache_read_input_tokens":2_500_000,"output_tokens":0}}),
+        );
+        s.events
+            .iter()
+            .find_map(|e| match e {
+                DriverEvent::Usage(u) => Some((
+                    u.cost_usd.map(|c| (c * 1e4).round() / 1e4),
+                    u.session_cost_usd,
+                )),
+                _ => None,
+            })
+            .expect("the turn's usage")
+    }
+
+    /// A resumed CLI reports the session's total so far, not this process's:
+    /// a real session's turns were recorded as 0.57, 0.78, 0.89 and 0.98.
+    #[test]
+    fn a_resumed_sessions_turn_costs_only_its_own_share() {
+        let resumed = |recorded: Option<f64>| {
+            let mut d = ClaudeDriver::new();
+            d.resume_cost(recorded);
+            d.start(&ctx(Some("abc")));
+            ready(&mut d);
+            d
+        };
+        let mut d = resumed(Some(2.0));
+        assert_eq!(costs(&mut d, 2.5), (Some(0.5), Some(2.5)), "goes on");
+        assert_eq!(costs(&mut d, 2.9), (Some(0.4), Some(2.9)), "same process");
+        // It counts from zero again: below the old total, or already past it.
+        assert_eq!(costs(&mut resumed(Some(2.0)), 0.5).0, Some(0.5));
+        assert_eq!(costs(&mut resumed(Some(0.3)), 0.5).0, Some(0.5));
+        // Nothing recorded (an older build, a session from elsewhere): the
+        // turn is priced by its tokens, and the next one by the difference.
+        let mut d = resumed(None);
+        assert_eq!(costs(&mut d, 2.5), (None, Some(2.5)));
+        assert_eq!(costs(&mut d, 3.0).0, Some(0.5));
+        // A holder adopted by a restarted app keeps its place.
+        let mut adopted = ClaudeDriver::new();
+        adopted.restore_state(&d.snapshot_state()).unwrap();
+        ready(&mut adopted);
+        assert_eq!(costs(&mut adopted, 3.2).0, Some(0.2));
+    }
+
     /// T3 Code #31370: the context meter's window is the one Claude Code
     /// reports for the model that ran (`result.modelUsage`), and its fill is
     /// the last message's context, not the turn's summed usage.
@@ -3260,7 +3358,7 @@ mod tests {
         let mut snap = d1.snapshot_state();
         assert!(snap.get("program").is_none());
         let o = snap.as_object_mut().unwrap();
-        for k in ["cost_total", "plan", "transcript", "cwd"] {
+        for k in ["cost_total", "cost_from", "plan", "transcript", "cwd"] {
             o.remove(k);
         }
         let pairs: Vec<Value> = o["blocks"]

@@ -1155,6 +1155,9 @@ impl AgentRuntime {
         crate::acp_sideband::io::seed_resume(&mut *driver, ctx.resume.as_deref(), &session.cwd)
             .await;
         swarm_resume::seed_cards(live, &ctx, &mut *driver)?;
+        if ctx.resume.is_some() {
+            driver.resume_cost(recorded_session_cost(&live.lock().proj));
+        }
         // A host that left the tail in place (tests) still gets it last.
         let mut args = spec.args;
         args.append(&mut spec.tail_args);
@@ -2190,6 +2193,14 @@ fn transcript_title(path: &std::path::Path) -> Option<String> {
     f.seek(SeekFrom::Start(0)).ok()?;
     f.read_exact(&mut head).ok()?;
     find(&head)
+}
+
+/// The provider's running cost total at the end of the newest turn that has one.
+fn recorded_session_cost(proj: &Projection) -> Option<f64> {
+    (proj.turns.values())
+        .filter_map(|t| Some((t.ordinal, t.turn_token_usage.as_ref()?.session_cost_usd?)))
+        .max_by_key(|(ordinal, _)| *ordinal)
+        .map(|(_, total)| total)
 }
 
 /// Persist and publish the queue (`queue.updated`). Returns its sequence.

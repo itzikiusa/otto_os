@@ -205,6 +205,7 @@ impl TurnTokenUsage {
         if let Some(cost) = other.cost_usd {
             self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
         }
+        self.session_cost_usd = other.session_cost_usd.or(self.session_cost_usd);
     }
 }
 
