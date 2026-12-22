@@ -35,6 +35,7 @@
   import { harnessLabel, isPlainShellSession, sessionBranch } from './threadsHelpers';
   import { threadTextPrefix } from './threadTitle';
   import { threadRepos } from './threadRepos.svelte';
+  import { projectFolder } from './projectFolder';
   import { threads } from './threadsStore.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { startThreadTerminal } from './runtime/threadTerminalStart';
@@ -219,6 +220,8 @@
       threads.startNewThread({ workspaceId: session.workspace_id, cwd: session.cwd });
       return;
     }
+    const cwd = await projectFolder(session.cwd);
+    if (!cwd) return threads.startNewThread({ workspaceId: session.workspace_id, draft: opts.prompt });
     try {
       const cfg = resolveSessionThreadConfig(session, null);
       const meta: Record<string, unknown> = {
@@ -236,7 +239,7 @@
             {
               provider: session.provider,
               title: threadTextPrefix(firstMsg.replace(/\s+/g, ' '), 56),
-              cwd: session.cwd,
+              cwd,
               prompt: firstMsg,
               meta,
             },
@@ -247,7 +250,7 @@
               kind: 'agent',
               provider: session.provider,
               title: `${harnessLabel(session.provider)} thread`,
-              cwd: session.cwd,
+              cwd,
               meta,
             },
             scratchOpts,

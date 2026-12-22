@@ -52,6 +52,10 @@ test('a child’s state: needs-you outranks work, work outranks how it ended', (
   const p = emptyProjection();
   assert.equal(ct.childState(null, null).tone, 'starting');
   assert.equal(ct.childState(row({ status: 'closed' }), p).tone, 'stopped');
+  // Closed after it finished: its work is done, not stopped.
+  assert.equal(ct.childState(row({ status: 'closed', last_turn_status: 'completed' }), null).label, 'Done');
+  assert.equal(ct.childState(row({ status: 'closed', last_turn_status: 'failed' }), null).label, 'Failed');
+  assert.equal(ct.childState(row({ status: 'closed', last_turn_status: 'interrupted' }), null).label, 'Stopped');
   assert.equal(ct.childState(row({ status: 'awaiting_permission' }), p).label, 'Needs you');
   assert.equal(ct.childState(row({ status: 'working' }), p).tone, 'working');
   assert.equal(ct.childState(row(), { ...p, turns: [turn('t1', 1, 'failed', 0, 5)] }).tone, 'failed');

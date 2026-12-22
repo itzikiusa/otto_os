@@ -9,6 +9,7 @@
 //   client-runtime/src/work-log/presentation.ts (`summarizeToolGroup`) — tool
 //   calls grouped under one summary line, approvals folded into their tool.
 
+import { flowNoticeText } from '../../../lib/flowWords.ts';
 import { safeJsonParseObject } from '../../../lib/safeJson.ts';
 import type {
   ApprovalDecision,
@@ -718,7 +719,7 @@ export function workLabel(item: TurnItem): string {
       return `Tasks ${done}/${item.steps.length}${current ? ` · ${current.text}` : ''}`;
     }
     case 'approval_request': return title ?? item.prompt ?? 'Approval requested';
-    case 'system_notice': return (runNoticeOf(item.message)?.text ?? item.message).replace(/(^|\s)#{1,6}\s+/g, '$1');
+    case 'system_notice': return (runNoticeOf(item.message)?.text ?? flowNoticeText(item.message)).replace(/(^|\s)#{1,6}\s+/g, '$1');
     case 'subagent': return title ?? item.description ?? item.subagent_type ?? 'Subagent';
     case 'error': return item.failure.class === 'usage_limit' ? 'Usage limit reached' : title || 'Provider error';
     default: return title ?? item.type.replaceAll('_', ' ');

@@ -84,6 +84,8 @@
     });
   });
 
+  /** An agent works; a command or a timer runs. */
+  const statusLabel = (t: AgentTask): string => (t.status === 'running' && (t.kind === 'agent' || t.childSessionId) ? 'Working' : STATUS[t.status].label);
   const STATUS: Record<AgentTask['status'], { icon: IconName; label: string }> = {
     queued: { icon: 'clock', label: 'Queued' },
     running: { icon: 'dot', label: 'Running' },
@@ -133,7 +135,7 @@
         <Icon name={kindIcon(t.kind)} size={12} />
         <span class="ellipsis" dir="auto" title={t.label}>{t.label}</span>
         <span class="tat-meta">
-          {STATUS[t.status].label}{e ? ` · ${e}` : ''}
+          {statusLabel(t)}{e ? ` · ${e}` : ''}
         </span>
         <span class="tat-chev" aria-hidden="true">
           <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />

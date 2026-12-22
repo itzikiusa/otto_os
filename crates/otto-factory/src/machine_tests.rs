@@ -852,7 +852,7 @@ fn the_pull_request_body_says_why_what_and_what_really_ran() {
          ## How it was tested\n\n\
          - `npm test`: The full test suite passes; The text output is unchanged\n\
          - --json prints one line\n\
-         - The names are clear (read through)\n"
+         - The names are clear (read through)"
     );
     // What is open is said, and nothing that did not run is called tested.
     let mut s = small_run();
@@ -866,7 +866,7 @@ fn the_pull_request_body_says_why_what_and_what_really_ran() {
     assert!(
         body.ends_with(
             "## Known issues\n\n- Does not pass yet: The full test suite passes\n\
-             - Not tested: The text output is unchanged\n"
+             - Not tested: The text output is unchanged"
         ),
         "{body}"
     );
