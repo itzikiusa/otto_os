@@ -241,7 +241,8 @@ open it).
   text. "Earlier person verifications are not carried over: they were for
   earlier work." The loop is then marked stopped, "Continued as a goal".
 - **Delete history…** removes the loop's record. "Its kept work on disk
-  stays."
+  stays." The list follows a history deleted in another window or on another
+  device; if it was the open one, the page returns to the list and says so.
 - **A loop that was running when Otto was updated** was paused once, with one
   notice ("Goal loop “…” was paused by the update …"). Its work is kept;
   continue it as a goal.

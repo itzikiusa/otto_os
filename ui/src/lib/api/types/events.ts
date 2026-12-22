@@ -729,6 +729,7 @@ export const LIVE_RESOURCE_KINDS = [
   'mcp_token',
   'workflow',
   'workflow_trigger',
+  'goal_loop',
   'scheduled_task',
   'agent_room',
   'skill',

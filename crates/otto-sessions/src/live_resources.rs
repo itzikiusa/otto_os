@@ -156,7 +156,16 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/workflows/{}/optimize/apply",
             "/workflows/{}/versions/{}/restore",
             "/scheduled-tasks/{}/convert-to-workflow",
+            // A goal is a workflow.
+            "/workspaces/{}/goals",
+            "/workspaces/{}/goals/from-loop",
+            "/goal-loops/{}/continue",
         ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "goal_loop",
+        routes: &["/goal-loops/{}", "/goal-loops/{}/continue"],
         scope: Path,
     },
     ResourceRule {
@@ -486,6 +495,24 @@ mod tests {
         ] {
             assert!(changes_for(&m, t, t).is_empty(), "{m} {t}");
         }
+    }
+
+    #[test]
+    fn goals_and_older_loops_are_listed() {
+        let c = one(Method::DELETE, "/goal-loops/{id}", "/goal-loops/l1");
+        assert_eq!(
+            (c.kind, c.op, c.id),
+            ("goal_loop", ResourceOp::Deleted, None)
+        );
+        let c = one(
+            Method::POST,
+            "/workspaces/{id}/goals",
+            "/workspaces/w1/goals",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref()),
+            ("workflow", Some("w1"))
+        );
     }
 
     #[test]

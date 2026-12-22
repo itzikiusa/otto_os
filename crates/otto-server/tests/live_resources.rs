@@ -140,8 +140,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/memory/search", ACTION),
     ("/workspaces/{}/memory", GAP),
     ("/workspaces/{}/memories", GAP),
-    ("/workspaces/{}/goals", GAP),
-    ("/goal-loops", GAP),
     ("/golden-tasks/{}/run", ACTION),
     ("/golden-tasks", GAP),
     ("/workspaces/{}/golden-tasks", GAP),

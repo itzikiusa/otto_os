@@ -976,7 +976,7 @@ regression-test) spawned a live, openable session:
 
 `goal_loop_updated` is no longer emitted: goals are workflow runs (`workflow_run_updated`,
 whose `overview` carries `goal` and `hold`, goal.md §7.3). The older loops' history page
-reads `GET /goal-loops/{id}` when it opens.
+reads `GET /goal-loops/{id}` when it opens and follows `resource_changed` (`goal_loop`).
 
 ## Product AI-run completion (A3)
 
@@ -2175,7 +2175,8 @@ computer) shows in every other client without a reload.
   presets), `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
   (control-plane and legacy workspace servers, tool toggles, allowlist),
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
-  `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
+  `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
+  continued as a goal), `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
