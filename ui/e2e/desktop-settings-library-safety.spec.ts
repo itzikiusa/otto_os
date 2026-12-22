@@ -36,7 +36,8 @@ test('late skill text cannot replace a soul with the same name, even when the de
   const defaults = await holdResponse(page, { path: '**/library/default-soul', scope: 'global default' });
   await page.goto(libraryUrl);
   await Promise.all([skill.pending, defaults.pending]);
-  await defaults.fail(503, 'Unavailable');
+  // A 4xx is final: the client repeats a 503 by itself just after boot.
+  await defaults.fail(424, 'Unavailable');
   await page.locator('#lib-tab-souls').click();
   await expect(editor(page)).toContainText('Reviewer voice');
   await expect(page.locator('#lib-default-soul')).toHaveCount(0);
@@ -55,7 +56,7 @@ test('an unreadable body, a case-only rename and a package rename cannot retire 
   await skill.pending;
   const name = page.locator('#lib-name');
   await expect(name).toBeDisabled();
-  await skill.fail(503, 'Unavailable');
+  await skill.fail(424, 'Unavailable');
   const retry = page.locator('.editor-box').getByRole('button', { name: 'Retry' });
   await expect(retry).toBeVisible();
   await expect(name).toBeDisabled();
@@ -150,6 +151,7 @@ test('schedule save blocks duplicate changes and a late refresh cannot undo it',
   const allow = page.locator('#si-allow');
   await expect(allow).toHaveValue('review');
   await allow.fill('review, triage');
+  // Commas are still accepted; a saved list reads one skill per line.
   const read = await holdResponse(page, { path, scope: 'background refresh' });
   const write = await holdResponse(page, { path, scope: 'schedule', method: 'PUT' });
   await page.evaluate(async () => {
@@ -169,14 +171,14 @@ test('schedule save blocks duplicate changes and a late refresh cannot undo it',
   await read.release();
   await (await delivered).finished();
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  await expect(allow).toHaveValue('review, triage');
+  await expect(allow).toHaveValue('review\ntriage');
   expect(writes).toBe(1);
   await page.setViewportSize({ width: 375, height: 780 });
-  await expect(allow).toHaveValue('review, triage');
-  const provider = page.getByRole('button', { name: 'claude', exact: true });
+  await expect(allow).toHaveValue('review\ntriage');
+  const provider = page.getByRole('button', { name: 'Claude Code', exact: true });
   await provider.click();
   await provider.click();
-  await expect(page.getByText(/first one you selected \(codex\)/)).toBeVisible();
+  await expect(page.getByText(/first one you selected \(Codex\)/)).toBeVisible();
   await expect(save(page)).toBeEnabled();
   await allow.fill('review, triage, support');
   await expect(save(page)).toBeEnabled();

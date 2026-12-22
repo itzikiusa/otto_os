@@ -21,20 +21,30 @@ async function drag(page: Page, box: Locator, dy: number): Promise<void> {
   await page.mouse.up();
 }
 
+let workspace = '';
+
 test.beforeEach(async ({ page }) => {
   const { ctx, base } = await apiCtx();
-  const ws = await seedWorkspace(ctx, base);
+  workspace = await seedWorkspace(ctx, base);
   await ctx.dispose();
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id);
     localStorage.setItem('otto_rail_expanded', '0');
-  }, ws);
+  }, workspace);
   await page.setViewportSize({ width: 1280, height: 900 });
 });
 
 test('a connection string box grows with its text, then follows a drag both ways', async ({ page }) => {
+  // One saved row, so the header's kind menu is there whatever other specs left
+  // on the shared daemon (an empty library opens the form directly).
+  await page.route('**/workspaces/*/connections', (route) => route.request().method() === 'GET'
+    ? route.fulfill({ json: [{ id: 'resize-example', workspace_id: workspace, name: 'Resize example', kind: 'mysql',
+      params: { host: 'resize.invalid' }, environment: 'dev', read_only: true, section_id: null }] })
+    : route.fallback());
   await page.goto('/#/connections');
+  await expect(page.locator('.conn-row', { hasText: 'Resize example' })).toBeVisible();
   await page.getByRole('button', { name: /New connection/ }).first().click();
+  await page.getByRole('menuitem', { name: /^Database…/ }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('button', { name: 'MongoDB', exact: true }).click();
   const box = dialog.getByLabel('Connection string', { exact: false }).and(page.locator('textarea.grow'));
