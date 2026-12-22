@@ -114,9 +114,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/vault/vaults/{}/okf/validate", ACTION),
     ("/workspaces/{}/vault/vaults/{}", GAP), // notes/files inside a vault
     // Actions and remote side effects.
-    ("/brokers/clusters/{}/lag-alerts", GAP),
-    ("/brokers", ACTION), // Kafka topics/groups/produce/consume/test
-    ("/jenkins/pins", GAP),
+    ("/brokers", ACTION),      // Kafka topics/groups/produce/consume/test
     ("/jenkins", ACTION),      // builds, input, replay, lint, logs, test
     ("/argocd", ACTION),       // sync, rollback, refresh, test
     ("/gha", ACTION),          // dispatch/re-run/cancel, downloads, test

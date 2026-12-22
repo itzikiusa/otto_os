@@ -6,6 +6,9 @@ import { jenkinsExtApi } from './jenkinsExtApi';
 import type { JenkinsJobPage } from '../../../lib/api/types';
 import { findJob, isContainer, keepLoaded, type PagedJenkinsJob } from './jenkinsModel';
 
+/** Deeper open folders one background refresh reads again, at most. */
+const DEEP_REFRESH = 6;
+
 export class JenkinsTreeStore {
   tree = $state.raw<PagedJenkinsJob[]>([]);
   loading = $state(true);
@@ -43,14 +46,15 @@ export class JenkinsTreeStore {
     this.folderErrors = next;
   }
 
-  async load(ctrlId: string, isCurrent: () => boolean, depth?: number): Promise<PagedJenkinsJob[] | null> {
+  /** `quiet`: a background re-read — no loading or "refreshing…" mark. */
+  async load(ctrlId: string, isCurrent: () => boolean, depth?: number, quiet = false): Promise<PagedJenkinsJob[] | null> {
     const my = ++this.seq;
-    this.loading = this.tree.length === 0;
+    if (!quiet) this.loading = this.tree.length === 0;
     const current = () => my === this.seq && isCurrent();
     try {
       const page = await jenkinsExtApi.jobsPage(ctrlId, {
         depth: depth || undefined,
-        onFresh: (fresh) => this.follow(fresh, (p) => current() && this.applyRoot(p, ctrlId, isCurrent)),
+        onFresh: (fresh) => this.follow(fresh, (p) => current() && this.applyRoot(p, ctrlId, isCurrent), quiet),
       });
       if (!current()) return null;
       return this.applyRoot(page, ctrlId, isCurrent);
@@ -64,9 +68,23 @@ export class JenkinsTreeStore {
 
   /** The saved copy's Jenkins answer, once it lands (a swap in place: open
    *  folders, selection and scroll stay); `refreshing` meanwhile. */
-  follow<T>(fresh: Promise<T>, apply: (v: T) => void): void {
-    this.refreshing++;
-    fresh.then(apply, () => {}).finally(() => this.refreshing--);
+  follow<T>(fresh: Promise<T>, apply: (v: T) => void, quiet = false): void {
+    if (!quiet) this.refreshing++;
+    fresh.then(apply, () => {}).finally(() => { if (!quiet) this.refreshing--; });
+  }
+
+  /** The console's background re-read: the tree and what the root read does
+   *  not reach (it stops two levels down) — open deeper folders and `selected`'s. */
+  async refresh(ctrlId: string, isCurrent: () => boolean, selected: string | null): Promise<void> {
+    if (this.loading || this.rootLoadingMore || this.folderLoading.size) return;
+    if (!(await this.load(ctrlId, isCurrent, undefined, true))) return;
+    const deep = new Set([...this.open].filter((f) => f.split('/').length >= 2));
+    const up = selected?.split('/').slice(0, -1).join('/') ?? '';
+    if (up.includes('/')) deep.add(up);
+    for (const full of [...deep].sort((a, b) => a.length - b.length).slice(0, DEEP_REFRESH)) {
+      const node = isCurrent() ? findJob(this.tree, full) : null;
+      if (node?.children) await this.loadFolder(ctrlId, node, isCurrent, true);
+    }
   }
 
   private applyRoot(page: JenkinsJobPage, ctrlId: string, isCurrent: () => boolean): PagedJenkinsJob[] {
@@ -109,11 +127,15 @@ export class JenkinsTreeStore {
     }
   }
 
-  async loadFolder(ctrlId: string, j: PagedJenkinsJob, isCurrent: () => boolean): Promise<void> {
-    if (this.folderLoading.has(j.full_name)) return;
-    this.folderLoading.add(j.full_name);
-    this.clearFolderError(j.full_name);
+  async loadFolder(ctrlId: string, node: PagedJenkinsJob, isCurrent: () => boolean, quiet = false): Promise<void> {
+    if (this.folderLoading.has(node.full_name)) return;
+    if (!quiet) {
+      this.folderLoading.add(node.full_name);
+      this.clearFolderError(node.full_name);
+    }
     const apply = (page: JenkinsJobPage): void => {
+      // A tree read meanwhile replaced the row objects: fill the one on screen.
+      const j = findJob(this.tree, node.full_name) ?? node;
       j.children = keepLoaded(page.jobs, j.children ?? []);
       j.children_has_more = page.has_more;
       j.children_next_offset = page.has_more ? (page.next_offset ?? page.jobs.length) : undefined;
@@ -122,18 +144,18 @@ export class JenkinsTreeStore {
     };
     try {
       const page = await jenkinsExtApi.jobsPage(ctrlId, {
-        folder: j.full_name,
+        folder: node.full_name,
         depth: 2,
-        onFresh: (fresh) => this.follow(fresh, (p) => isCurrent() && apply(p)),
+        onFresh: (fresh) => this.follow(fresh, (p) => isCurrent() && apply(p), quiet),
       });
       if (!isCurrent()) return;
       apply(page);
     } catch (e) {
-      if (isCurrent()) {
-        this.folderErrors = { ...this.folderErrors, [j.full_name]: loadErrorText(e) };
+      if (isCurrent() && !quiet) {
+        this.folderErrors = { ...this.folderErrors, [node.full_name]: loadErrorText(e) };
       }
     } finally {
-      if (isCurrent()) this.folderLoading.delete(j.full_name);
+      if (isCurrent() && !quiet) this.folderLoading.delete(node.full_name);
     }
   }
 

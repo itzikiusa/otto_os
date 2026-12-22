@@ -2189,7 +2189,7 @@ computer) shows in every other client without a reload.
   - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
     has one), delivered to that workspace's viewers+ (root receives all);
   - a per-user kind (`api_token`, `name_theme`, `connection_check`,
-    `api_cookie`) → `user_id` = the actor
+    `api_cookie`, `jenkins_pin`) → `user_id` = the actor
     (+ `id`), delivered to that user's own windows and devices only;
   - any other route → no `workspace_id`, no `id`: every authenticated client
     gets the bare cue and the list refetch applies visibility (as
@@ -2199,8 +2199,8 @@ computer) shows in every other client without a reload.
   table): `workspace` (create/rename/archive/members), `repo`,
   `review_comment` (a review draft edited, posted or declined; id-less),
   `review_config` (one repository's review agents; id-less), `git_account`,
-  `issue_account`, `broker_cluster`, `jenkins_controller` (incl. env links and
-  presets), `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
+  `issue_account`, `broker_cluster`, `broker_lag_alert`, `jenkins_controller`
+  (incl. env links and presets), `jenkins_pin`, `argocd_connection`, `gha_connection` (incl. pins), `mcp_server`
   (control-plane and legacy workspace servers, tool toggles, allowlist,
   discover, health),
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_otto_server` (Otto's

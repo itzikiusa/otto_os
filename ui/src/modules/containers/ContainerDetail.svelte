@@ -10,6 +10,8 @@
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import ContainerOverviewTab from './ContainerOverviewTab.svelte';
   import { api } from '../../lib/api/client';
+  import { inLane } from '../../lib/api/lane';
+  import { keepIfSame } from '../../lib/quietRead';
 
   const ContainerLogsTab = lazyComponent(() => import('./ContainerLogsTab.svelte'));
   const ContainerTerminalTab = lazyComponent(() => import('./ContainerTerminalTab.svelte'));
@@ -34,6 +36,8 @@
     busy: boolean;
     dockerCliAvailable: boolean;
     refreshTick: number;
+    /** Bumped by the page's background poll: re-inspect without a trace. */
+    liveTick?: number;
     ontabchange: (t: ContainerDetailTab) => void;
     onaction: (c: ContainerSummary, action: ContainerLifecycleAction) => void;
   }
@@ -45,6 +49,7 @@
     busy,
     dockerCliAvailable,
     refreshTick,
+    liveTick = 0,
     ontabchange,
     onaction,
   }: Props = $props();
@@ -53,6 +58,7 @@
 
   let detail = $state.raw<ContainerDetail | null>(null);
   let detailTick = $state(-1);
+  let detailLive = $state(0);
   let loading = $state(false);
   let error = $state<string | null>(null);
   let revealingSecret = $state(false);
@@ -98,6 +104,7 @@
     const seq = ++loadSeq;
     const targetId = container.id;
     const tick = refreshTick;
+    const live = liveTick;
     loading = !detail;
     error = null;
     try {
@@ -107,6 +114,7 @@
       detail = d;
       loadedForId = targetId;
       detailTick = tick;
+      detailLive = live;
     } catch (e) {
       if (seq !== loadSeq || ac.signal.aborted || container.id !== targetId) return;
       error = loadErrorText(e);
@@ -115,8 +123,35 @@
     }
   }
 
+  /** Background re-inspect: no loading state, revealed values stay, a failed
+   *  read keeps what is shown, and a normal read always wins. */
+  async function refreshDetailQuietly(): Promise<void> {
+    if (tab !== 'overview' || loading) return;
+    const seq = loadSeq;
+    const targetId = container.id;
+    const live = liveTick;
+    try {
+      const d = await inLane('bg', () => containersApi.inspect(targetId));
+      if (seq !== loadSeq || container.id !== targetId || live !== liveTick) return;
+      detail = keepIfSame(detail, d);
+      error = null;
+      loadedForId = targetId;
+      detailTick = refreshTick;
+      detailLive = live;
+    } catch {
+      // The next poll reads again.
+    }
+  }
+
   $effect(() => {
-    const id = container.id;
+    if (liveTick) untrack(() => void refreshDetailQuietly());
+  });
+
+  // The id, not the row: a poll replaces the row object ("Up 6 minutes").
+  const containerId = $derived(container.id);
+
+  $effect(() => {
+    const id = containerId;
     const tick = refreshTick;
     const activeTab = tab;
     untrack(() => {
@@ -188,7 +223,7 @@
   // Only trust cached inspect lifecycle state when it matches the latest inventory refresh;
   // otherwise prefer the freshly refreshed container summary so Logs/Stats/Header never drift.
   const freshDetail = $derived(
-    detail && detail.id === container.id && detailTick === refreshTick ? detail : null,
+    detail && detail.id === container.id && detailTick === refreshTick && detailLive === liveTick ? detail : null,
   );
   const effectiveState = $derived(freshDetail?.state ?? container.state);
   const effectiveHealth = $derived(freshDetail?.health ?? container.health);

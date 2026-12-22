@@ -13,6 +13,7 @@
   import Icon from '../../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { keepIfSame } from '../../../lib/quietRead';
   import { isAbortError } from '../../../lib/api/client';
   import { rel } from '../../../lib/stores/now.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
@@ -28,6 +29,8 @@
     connection: string;
     repo: string;
     workflow: number;
+    /** Changes when one of the workflow's runs starts, moves or ends. */
+    seen: string;
     filter: GhaHistoryFilter;
     onfilter: (f: GhaHistoryFilter) => void;
     scroll: number;
@@ -36,7 +39,7 @@
     current: number;
     onpick: (id: number) => void;
   }
-  let { connection, repo, workflow, filter, onfilter, scroll, onscroll, current, onpick }: Props = $props();
+  let { connection, repo, workflow, seen, filter, onfilter, scroll, onscroll, current, onpick }: Props = $props();
 
   const STATUS = [
     { id: '', label: 'All' },
@@ -50,25 +53,35 @@
   let search = $state(untrack(() => filter.q));
   const set = (p: Partial<GhaHistoryFilter>) => onfilter({ ...filter, ...p });
 
-  // Read on open and on every change of the query (typing debounced). No polling.
+  // Read on open, on every change of the query (typing debounced), and quietly
+  // when the pane's poll sees one of the workflow's runs change.
   const key = $derived(JSON.stringify([connection, repo, workflow, filter.status, filter.branch, filter.actor, filter.event, filter.q]));
   let ac: AbortController | null = null;
-  async function load(): Promise<void> {
+  async function load(quiet = false): Promise<void> {
     ac?.abort();
     const mine = (ac = new AbortController());
-    error = '';
+    if (!quiet) error = '';
     try {
       const { status, branch, actor, event, q } = filter;
       const next = await ghaApi.history(connection, { repo, workflow_id: workflow, status, branch, actor, event, q }, mine.signal);
-      if (ac === mine) data = next;
+      if (ac === mine) {
+        data = keepIfSame(data, next);
+        error = '';
+      }
     } catch (e) {
-      if (ac === mine && !isAbortError(e)) error = loadErrorText(e);
+      if (ac === mine && !isAbortError(e) && !(quiet && data)) error = loadErrorText(e);
     }
   }
   $effect(() => {
     void key;
     untrack(() => void load());
     return () => ac?.abort();
+  });
+  let shown = untrack(() => `${key}\n${seen}`);
+  $effect(() => {
+    const was = shown;
+    shown = `${key}\n${seen}`;
+    if (was !== shown && was.startsWith(`${key}\n`)) untrack(() => void load(true));
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   function typed(v: string): void {

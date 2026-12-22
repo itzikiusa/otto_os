@@ -1,6 +1,6 @@
 <script lang="ts">
   import { announce } from '../../lib/announce.svelte'; import { getNumberFormat } from '../../lib/intlCache';
-  import { plural } from '../../lib/plural';
+  import { plural } from '../../lib/plural'; import { keepIfSame } from '../../lib/quietRead';
   import { toastError } from '../../lib/toastError';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
@@ -13,7 +13,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { copyWithToast } from '../../lib/clipboard';
-  import { pollWhileVisible } from '../../lib/poll';
+  import { followGroups, mergeCatalog } from './groupsLive';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { TableWindow } from '../../lib/tableWindow.svelte';
@@ -112,12 +112,10 @@
     };
   });
 
-  // 5s auto-refresh for the open group's lag when toggled on (never interrupts reset draft/confirm).
+  // The list and the open group follow the cluster (5 s for the open group when toggled on); never interrupts reset draft/confirm.
   $effect(() => {
-    if (!isPageActive() || !autoRefresh || !selected) return;
-    const gid = selected;
-    const poller = pollWhileVisible(async () => { if (!detailLoading && !resetting && selected === gid) refreshDetail(gid); }, { ms: 5000, immediate: false });
-    return () => poller.stop();
+    void cluster.id; const gid = selected, fast = autoRefresh;
+    return untrack(() => followGroups({ active: isPageActive, fast, list: () => { if (!loading && !accessDenied) return loadGroups(0, true); }, detail: () => { if (gid && detail && !detailLoading && !resetting && selected === gid) return refreshDetail(gid, true); } }));
   });
 
   function scheduleLagPoll(poll: number, current: () => boolean): void {
@@ -130,13 +128,13 @@
       loadGroups(poll + 1);
     }, wait);
   }
-  function loadGroups(poll = 0): void {
+  function loadGroups(poll = 0, quiet = false): Promise<void> | void {
     clearLagTimer();
     const request = ++listRequest;
     const clusterId = cluster.id;
     const current = () => request === listRequest && cluster.id === clusterId;
-    if (poll === 0) loading = true;
-    accessDenied = false;
+    if (poll === 0 && !quiet) loading = true;
+    if (!quiet) accessDenied = false;
     if (poll > 0 && catalogGen > 0) {
       api.bg
         .get<GroupLagDeltasResp>(`/brokers/clusters/${clusterId}/groups?since=${lagSeq}&generation=${catalogGen}`)
@@ -152,13 +150,13 @@
         .finally(() => { if (current()) loading = false; });
       return;
     }
-    api
+    return api
       .get<GroupCatalogResp>(`/brokers/clusters/${clusterId}/groups?view=catalog`)
       .then((resp) => {
         if (!current()) return;
         catalogGen = resp.generation;
         lagSeq = resp.seq;
-        groups = resp.groups;
+        groups = quiet ? mergeCatalog(groups, resp.groups) : resp.groups;
         accessDenied = false;
         loadError = null;
         if (!selected && resp.groups.length > 0) open(resp.groups[0].group_id);
@@ -168,22 +166,21 @@
         if (!current()) return;
         if (e instanceof ApiError && e.status === 403 && /consumer-group access/i.test(e.message)) {
           accessDenied = true; accessMsg = e.message; groups = [];
-        } else if (poll === 0) loadError = loadErrorText(e);
+        } else if (poll === 0 && !quiet) loadError = loadErrorText(e);
       })
       .finally(() => { if (current()) loading = false; });
   }
 
-  function refreshDetail(id: string) {
+  function refreshDetail(id: string, quiet = false): Promise<void> {
     const fetchSeq = ++detailFetchSeq;
     const session = detailSession;
     const clusterId = cluster.id;
     const current = () => fetchSeq === detailFetchSeq && session === detailSession && cluster.id === clusterId && selected === id;
-    detailError = null;
-    detailLoading = true;
-    api
+    if (!quiet) { detailError = null; detailLoading = true; }
+    return api
       .get<GroupDetail>(`/brokers/clusters/${clusterId}/groups/${encodeURIComponent(id)}`)
-      .then((d) => { if (current()) detail = d; })
-      .catch((e) => { if (current()) detailError = loadErrorText(e); })
+      .then((d) => { if (current()) { detail = quiet ? keepIfSame(detail, d) : d; detailError = null; } })
+      .catch((e) => { if (current() && !quiet) detailError = loadErrorText(e); })
       .finally(() => { if (fetchSeq === detailFetchSeq && cluster.id === clusterId) detailLoading = false; });
   }
 
@@ -266,7 +263,7 @@
   );
   // A new group (or a re-sort) starts the tables at the top.
   $effect(() => {
-    void detail;
+    void detail?.group_id; // not every background read of the same group
     void sortByLag;
     offsetsTw.reset(offsetsEl);
     membersTw.reset(membersEl);

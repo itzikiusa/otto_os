@@ -235,9 +235,14 @@ class AwsStore {
       if (!current()) return;
       this.reconcileAccounts(accounts);
       this.accountsError = '';
-      // Seed the permission cache from the rows (server caches 10 min).
+      // The rows carry the daemon's last probe (it caches 10 min): take it
+      // unless this window has a newer one. A sign-in that expired, or was
+      // renewed in another window, shows without a re-check here.
       const next = { ...this.permissions };
-      for (const a of this.accounts) if (a.permissions && !next[a.id]) next[a.id] = a.permissions;
+      for (const a of this.accounts) {
+        const seen = next[a.id]?.checked_at;
+        if (a.permissions && !(seen && Date.parse(seen) >= Date.parse(a.permissions.checked_at))) next[a.id] = a.permissions;
+      }
       this.permissions = next;
     } catch (e) {
       if (current()) this.accountsError = providerErrorText(e);
@@ -484,6 +489,20 @@ class AwsStore {
       [key]: { ...cur, tables: { ...cur.tables, [database]: r.tables } },
     };
     return r.tables;
+  }
+
+  /** Databases, workgroups and the tables of the databases unfolded, read in
+   *  the background: a failure keeps what is shown. */
+  async refreshAthenaCatalog(id: Id, region: string, open: readonly string[]): Promise<boolean> {
+    try {
+      const cat = await this.loadAthenaCatalog(id, region);
+      for (const db of open.slice(0, 5)) {
+        if (cat.databases.includes(db) && cat.tables[db]) await this.loadAthenaTables(id, db, region);
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   // ── live events ──────────────────────────────────────────────────────────

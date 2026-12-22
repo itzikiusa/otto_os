@@ -1235,8 +1235,12 @@ impl AwsService {
                     .unwrap_or(Duration::MAX)
                     < PERMISSIONS_TTL
                 {
+                    // Never served from the cache: the call after `sso login`
+                    // probes again.
                     if let Ok(p) = serde_json::from_value::<AwsPermissions>(v.clone()) {
-                        return Ok(p);
+                        if !p.login_required {
+                            return Ok(p);
+                        }
                     }
                 }
             }
@@ -1361,13 +1365,11 @@ impl AwsService {
             services,
             login_required,
         };
-        // Don't cache a login-required snapshot: the next call after
-        // `sso login` should re-probe immediately.
-        if !login_required {
-            self.repo
-                .set_permissions(id, &serde_json::to_value(&perms)?)
-                .await?;
-        }
+        // An expired sign-in is kept on the row too, so every open window
+        // shows "Sign in" (the cue below makes them read the rows again).
+        self.repo
+            .set_permissions(id, &serde_json::to_value(&perms)?)
+            .await?;
         self.emit(id, false);
         Ok(perms)
     }

@@ -13,6 +13,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { keepRows } from '../../lib/quietRead';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { buildKcatSnippet } from './cliSnippet';
@@ -157,6 +159,27 @@
   }
 
   let loadSeq = 0;
+  /** Topics created or deleted elsewhere: the list alone, nothing cleared. */
+  async function refreshList(): Promise<boolean> {
+    if (loading) return true;
+    const seq = loadSeq;
+    const clusterId = cluster.id;
+    try {
+      const t = await api.get<TopicSummary[]>(`/brokers/clusters/${encodeURIComponent(clusterId)}/topics`);
+      if (seq !== loadSeq || cluster.id !== clusterId || loading) return true;
+      topics = keepRows(topics, t, (x) => x.name);
+      loadError = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  $effect(() => {
+    void cluster.id;
+    // A topic opened over the list: read again on the way back, if due.
+    const p = untrack(() => pagePollWhileVisible(refreshList, { ms: 30_000, immediate: false }, () => isPageActive() && !selected));
+    return () => p.stop();
+  });
   function load() {
     const seq = ++loadSeq;
     const clusterId = cluster.id;

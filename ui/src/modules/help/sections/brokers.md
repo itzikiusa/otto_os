@@ -194,9 +194,9 @@ keys.
 - **Missing permissions.** Consumer-group views need `DescribeGroup` access
   on the broker. Cleanup-policy details need `DESCRIBE_CONFIGS`; without it,
   that column stays empty.
-- **Lag alerts** are saved thresholds. This build lists them as Active but
-  doesn't check them against live lag or notify you. Watch **Consumer Groups**
-  for real lag.
+- **Lag alerts** are saved thresholds. Otto checks them every minute while the
+  **Lag Alerts** tab is open. Nothing watches them after you leave, and nobody
+  is notified.
 - **Access.** Clusters are shared across workspaces. Viewing needs the
   Database feature, and changes need Database edit access.
 
