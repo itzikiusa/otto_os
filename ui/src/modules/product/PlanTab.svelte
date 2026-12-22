@@ -15,6 +15,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { renderMarkdown } from '../../lib/md';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { latestPlan, mergeTicks, saveTicks } from './planTicks';
   import { parsePlan, setItemStatus, statusLabel, taskCount, type Status, type Task } from './plan_parse';
   import type { ProductStoryVersion } from './types';
   import { agentProviders, defaultAgentProvider } from '../../lib/providers';
@@ -130,16 +131,6 @@
     }
   }
 
-  function latestPlan(): ProductStoryVersion | null {
-    let best: ProductStoryVersion | null = null;
-    for (const v of product.versions) {
-      if (v.kind === 'plan') {
-        if (!best || v.version_no > best.version_no) best = v;
-      }
-    }
-    return best;
-  }
-
   /** Sequence counter bumped per story switch and load — drops stale reads. */
   let loadSeq = 0;
 
@@ -154,7 +145,7 @@
       const full = await product.getVersion(v.id);
       if (!current()) return false;
       planVersion = full;
-      body = full.body_md ?? '';
+      body = savedBody = full.body_md ?? '';
       return true;
     } catch (e) {
       if (!current()) return false;
@@ -226,7 +217,7 @@
   onStoryChange(() => product.selectedId, (sid) => {
     ++loadSeq;
     planVersion = null;
-    body = '';
+    body = savedBody = '';
     showRaw = false;
     planSessionIds = [];
     clearPoll();
@@ -283,7 +274,7 @@
     const full = await product.getVersion(plan.id);
     if (seq !== loadSeq || mine() || body !== shown) return;
     planVersion = full;
-    body = full.body_md ?? '';
+    body = savedBody = full.body_md ?? '';
     loadError = null;
   }
   $effect(() => product.onSync(syncPlan));
@@ -374,24 +365,40 @@
   let savedTickTimer: ReturnType<typeof setTimeout> | null = null;
   let savedTick = $state(false); // briefly true after a successful save
 
-  function scheduleSave(latestBody: string): void {
+  /** The saved text `body` was ticked from. */
+  let savedBody = '';
+
+  function scheduleSave(): void {
     if (saveDebounceTimer !== null) clearTimeout(saveDebounceTimer);
+    const owns = product.captureSelection();
     saveDebounceTimer = setTimeout(() => {
       saveDebounceTimer = null;
-      saving = true;
-      product.savePlan(latestBody).then(() => {
-        savedTick = true;
-        if (savedTickTimer !== null) clearTimeout(savedTickTimer);
-        savedTickTimer = setTimeout(() => { savedTickTimer = null; savedTick = false; }, 1500);
-      }).catch((e) => {
-        toastError('Couldn’t save progress', e);
-        // Best-effort reload to resync with the server.
-        const plan = latestPlan();
-        if (plan) void loadPlanBody(plan);
-      }).finally(() => {
-        saving = false;
-      });
+      if (saving && owns()) scheduleSave(); // one save at a time
+      else if (owns()) void save(owns);
     }, 500);
+  }
+  async function save(owns: () => boolean): Promise<void> {
+    const mine = body;
+    saving = true;
+    try {
+      const saved = await saveTicks(savedBody, mine, owns);
+      if (!saved || !owns()) return;
+      planVersion = saved.plan;
+      body = mergeTicks(mine, body, saved.body).body; // boxes ticked meanwhile stay
+      savedBody = saved.body;
+      if (saved.lost) toasts.warn(`Couldn’t keep ${plural(saved.lost, 'tick')}`, 'The plan was rewritten in another window.');
+      savedTick = true;
+      if (savedTickTimer !== null) clearTimeout(savedTickTimer);
+      savedTickTimer = setTimeout(() => { savedTickTimer = null; savedTick = false; }, 1500);
+    } catch (e) {
+      if (!owns()) return;
+      toastError('Couldn’t save progress', e);
+      // Best-effort reload to resync with the server.
+      const plan = latestPlan();
+      if (plan) void loadPlanBody(plan);
+    } finally {
+      saving = false;
+    }
   }
 
   // Cleanup debounce & saved-indicator timers on unmount.
@@ -407,7 +414,7 @@
     const updated = setItemStatus(body, lineIndex, next);
     if (updated === body) return; // unrecognized line — no-op
     body = updated; // optimistic; `tasks` re-derives automatically
-    scheduleSave(body);
+    scheduleSave();
   }
 </script>
 

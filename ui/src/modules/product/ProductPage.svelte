@@ -10,14 +10,16 @@
   import { onDestroy, tick, untrack } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
-  import { router } from '../../lib/router.svelte'; import { usePageActive } from '../../lib/pageActive.svelte';
+  import { router } from '../../lib/router.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { product, buildTree, type TreeNode } from '../../lib/stores/product.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { canonicalProductTab } from './chatActions';
-  import { nextStoryAfterDelete } from './storySelection'; import ProductSync from './ProductSync.svelte';
+  import { nextStoryAfterDelete } from './storySelection';
+  import ProductSync from './ProductSync.svelte';
   import { productRouteFor, shouldResetProductTab, syncProductWorkspace } from './productPageState';
   import {
     TABS_HIDDEN_FOR_DOC as tabsHiddenForDoc,
@@ -60,7 +62,8 @@
   const MockupsTabLazy = lazyComponent(() => import('./MockupsTab.svelte'));
   const ChatTabLazy = lazyComponent(() => import('./ChatTab.svelte'));
 
-  let importOpen = $state(false); const isPageActive = usePageActive();
+  const isPageActive = usePageActive();
+  let importOpen = $state(false);
   let draftCreating = $state(false);
   /** A failed story-list load (the store's `error`) — shown inline with Retry. */
   const storiesError = $derived(product.error);
@@ -68,12 +71,9 @@
    *  in the content pane with Retry. */
   const detailError = $derived(product.detailError);
 
+  /** A failure is in product.error, rendered inline. */
   async function loadStories(): Promise<void> {
-    try {
-      await product.loadStories();
-    } catch {
-      /* in product.error — rendered inline */
-    }
+    await product.loadStories().catch(() => {});
   }
   /** Open a story; a failed detail load is shown inline (Retry), not swallowed. */
   async function openStory(id: string): Promise<void> {

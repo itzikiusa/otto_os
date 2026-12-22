@@ -15,6 +15,7 @@
   import { toastError } from '../../lib/toastError';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import MockupLivePreview from './MockupLivePreview.svelte';
+  import { product } from '../../lib/stores/product.svelte';
   import { mockupAssist } from '../../lib/stores/mockup-assist.svelte';
   import type { DesignFormat, ProductAttachment } from './types';
   import { DESIGN_FORMATS } from './types';
@@ -31,6 +32,7 @@
   const { oncommit, onclose, embedded = false }: Props = $props();
 
   let draft = $state('');
+  $effect(() => product.keepText(() => !!draft.trim()));
 
   // Provider for the agent session — honored only when a NEW artifact is
   // created (a refine resumes the existing session). Sourced from the live

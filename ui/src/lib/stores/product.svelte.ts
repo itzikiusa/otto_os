@@ -174,7 +174,13 @@ class ProductStore {
 
   /** The open tab holds text nobody saved yet. */
   hasUnsavedDraft(): boolean {
-    return this.draftDirty?.() ?? false;
+    return (this.draftDirty?.() ?? false) || [...this.typed].some((dirty) => dirty());
+  }
+  private typed = new Set<() => boolean>();
+  /** One more form on the open story: `dirty` while it holds typed text. */
+  keepText(dirty: () => boolean): () => void {
+    this.typed.add(dirty);
+    return () => { this.typed.delete(dirty); };
   }
 
   async mayLeaveDraft(): Promise<boolean> {
