@@ -170,10 +170,16 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/usage/limits", GAP),
     ("/usage", ACTION),
     ("/insights", ACTION), // run (its start and end are announced by otto-insights)
-    ("/admin", ACTION),    // impersonate, secrets, storage clean (announces itself)
+    // Named one by one: a new list write under these prefixes must not pass.
+    ("/admin/impersonate/{}", ACTION),
+    ("/admin/impersonate/stop", ACTION),
+    ("/admin/secrets/secure", ACTION),
+    ("/admin/secrets/reset-store", ACTION),
+    ("/admin/storage/{}/clean", ACTION), // announces itself
     ("/auth/provider-accounts/{}/login", ACTION),
-    ("/auth", ACTION),              // login / logout
-    ("/workspaces/{}/mcp", ACTION), // context-packet, session-attach
+    ("/auth/login", ACTION),
+    ("/auth/logout", ACTION),
+    ("/workspaces/{}/mcp/context-packet", ACTION),
     ("/workspaces/{}/broadcast", ACTION),
     ("/workspaces/{}/relay", ACTION),
     ("/workspaces/{}/orchestrate", ACTION),
