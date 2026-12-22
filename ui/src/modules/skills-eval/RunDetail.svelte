@@ -34,6 +34,7 @@
   import { copyTextOrThrow, copyWithToast } from '../../lib/clipboard';
   import { latestOnly } from '../../lib/latest';
   import { pollWhileVisible } from '../../lib/poll';
+  import { appLive } from '../../lib/live';
   import {
     computeRegression,
     evalStatus,
@@ -125,15 +126,18 @@
 
   // Live refresh: a `skill_eval_updated` WS event for this run routes through
   // the same coalescing poller as the timer so snapshots never race out of order.
+  // A finished run too: it can be rated or have a validation retried elsewhere.
   let lastEvalTick = 0;
   $effect(() => {
     const t = skillEvalBus.tick;
     if (t === lastEvalTick) return;
     lastEvalTick = t;
     untrack(() => {
-      if (skillEvalBus.runId === evalId && run && isActive(run)) void poll(evalId);
+      if (skillEvalBus.runId === evalId && skillEvalBus.status !== 'deleted') void poll(evalId);
     });
   });
+
+  $effect(() => appLive.onResync(() => void poll(evalId))); // events were lost
 
   function applySnapshot(r: SkillEval, snapshotSeq: number): void {
     if (snapshotSeq < lastAppliedSeq) return;
