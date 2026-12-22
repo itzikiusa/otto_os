@@ -1,0 +1,246 @@
+<script lang="ts">
+  // "How it will run": always on screen. Which model does what and where that
+  // was decided, how many agents at once (and why fewer), rounds, budgets,
+  // when it starts. What was changed for this item is listed with a Reset each.
+  import type { Snippet } from 'svelte';
+  import type { FactoryConfigPatch, FlowPresetConfig } from '../../../lib/api/types';
+  import Icon from '../../../lib/components/Icon.svelte';
+  import LoadState from '../../../lib/components/LoadState.svelte';
+  import Notice from '../../../lib/components/Notice.svelte';
+  import { effortLabel, roleLabel } from '../flows/flowProviders';
+  import { fieldLabel, fieldWords, getPath, patchPaths } from '../flowFields';
+  import { SOURCE_WORD, type RunPlan } from './runPlan';
+
+  interface Props {
+    plan: RunPlan | null;
+    title?: string;
+    /** "Starts as soon as you create it" / "Waits: 3 of 3 running". */
+    when?: { waits: boolean; text: string } | null;
+    loading?: boolean;
+    error?: string | null;
+    onretry?: () => void;
+    /** What the item changed, over `base` (the same item unchanged). */
+    patch?: FactoryConfigPatch;
+    config?: FlowPresetConfig | null;
+    base?: FlowPresetConfig | null;
+    onreset?: (path: string) => void;
+    oncustomize?: () => void;
+    footer?: Snippet;
+  }
+  let { plan, title = 'How it will run', when = null, loading = false, error = null, onretry, patch = {}, config = null, base = null, onreset, oncustomize, footer }: Props = $props();
+  const uid = $props.id();
+  const changes = $derived(patchPaths(patch));
+  const changedKeys = $derived(new Set(changes.map((p) => p.split('.')[0])));
+  const words = (path: string, c: FlowPresetConfig | null): string => {
+    if (!c) return '';
+    return path.startsWith('roles.') ? roleLabel(getPath(c, path) as never) : fieldWords(path, c);
+  };
+</script>
+
+<section class="hw" aria-labelledby="{uid}-t" aria-busy={loading} data-testid="how-it-will-run">
+  <header>
+    <h2 id="{uid}-t">{title}</h2>
+    {#if oncustomize}<button type="button" class="btn small" disabled={!plan} data-testid="factory-customize" onclick={oncustomize}><Icon name="sliders" size={13} />Customize…</button>{/if}
+  </header>
+  <div class="hw-scroll">
+    <LoadState what="the plan for this item" variant="panel" rows={8} loading={loading && !plan} error={error && !plan ? error : null} empty={!plan} {onretry}>
+      {#if plan}
+        {#if error}<Notice tone="warn" title="Couldn’t refresh this." action={onretry ? { label: 'Retry', onclick: onretry } : undefined}>{error}</Notice>{/if}
+        {#if when}
+          <p class="hw-when" class:waits={when.waits} data-testid="factory-when"><Icon name={when.waits ? 'clock' : 'play'} size={14} /><span dir="auto">{when.text}</span></p>
+        {/if}
+        {#each plan.warnings as w (w)}<Notice tone="warn">{w}</Notice>{/each}
+
+        {#if changes.length}
+          <h3>Changed for this item</h3>
+          <ul class="hw-changes" data-testid="factory-changes">
+            {#each changes as p (p)}
+              <li>
+                <span class="hw-ch"><span>{fieldLabel(p)}</span>
+                  <span class="hw-val"><strong dir="auto">{words(p, config)}</strong>{#if base} <span class="hw-dim">was {words(p, base)}</span>{/if}</span></span>
+                {#if onreset}<button type="button" class="btn small ghost" aria-label="Reset {fieldLabel(p)}" data-testid="change-reset-{p}" onclick={() => onreset(p)}>Reset</button>{/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+
+        <h3>Models</h3>
+        <table class="hw-team" data-testid="factory-team">
+          <thead class="sr-only"><tr><th>Role</th><th>Agent and model</th><th>Set by</th></tr></thead>
+          <tbody>
+            {#each plan.team as t (t.role)}
+              <tr data-role={t.role}>
+                <th scope="row">{t.label}</th>
+                <td><span dir="auto">{t.model}</span>{#if t.effort}<span class="hw-dim"> · {effortLabel(t.effort)}</span>{/if}</td>
+                <td class="hw-src" class:mine={t.source === 'item'}>{t.source ? (SOURCE_WORD[t.source] ?? t.source) : ''}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+
+        <h3>Limits</h3>
+        <dl class="hw-limits" data-testid="factory-limits">
+          {#each plan.limits as l (l.key)}
+            <div data-limit={l.key}><dt>{l.label}</dt><dd><span class:mine={changedKeys.has(l.key)}>{l.value}</span>{#if l.note}<small dir="auto">{l.note}</small>{/if}</dd></div>
+          {/each}
+        </dl>
+
+        <h3>Steps</h3>
+        <ol class="hw-steps" data-testid="factory-steps">{#each plan.steps as s, i (i)}<li>{s}</li>{/each}</ol>
+      {/if}
+    </LoadState>
+  </div>
+  {#if footer}<footer>{@render footer()}</footer>{/if}
+</section>
+
+<style>
+  .hw {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+    min-inline-size: 0;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-4);
+    padding: var(--sp-5) var(--sp-6) var(--sp-4);
+  }
+  h2 {
+    margin: 0;
+    font-size: var(--fs-l);
+    font-weight: 600;
+  }
+  .hw-scroll {
+    flex: 1;
+    min-block-size: 0;
+    overflow-y: auto;
+    padding: 0 var(--sp-6) var(--sp-6);
+  }
+  h3 {
+    margin: var(--sp-6) 0 var(--sp-3);
+    font-size: var(--fs-s);
+    font-weight: 600;
+    color: var(--text-dim);
+  }
+  .hw-when {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-3);
+    margin: 0;
+    font-size: var(--fs-m);
+  }
+  .hw-when :global(svg) {
+    flex: none;
+    align-self: center;
+    color: var(--success);
+  }
+  .hw-when.waits :global(svg) {
+    color: var(--warning);
+  }
+  .hw-changes {
+    list-style: none;
+    margin: 0;
+    padding: var(--sp-2) var(--sp-4);
+    border-radius: var(--radius-m);
+    background: var(--accent-soft);
+    font-size: var(--fs-s);
+  }
+  .hw-changes li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding-block: var(--sp-2);
+  }
+  .hw-ch {
+    flex: 1;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow-wrap: anywhere;
+  }
+  .hw-val strong {
+    font-weight: 600;
+  }
+  .hw-dim {
+    color: var(--text-dim);
+  }
+  .hw-team {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: var(--fs-s);
+  }
+  .hw-team th[scope],
+  .hw-team td {
+    padding: var(--sp-3) 0;
+    border-block-end: 1px solid var(--separator);
+    text-align: start;
+    vertical-align: baseline;
+    font-weight: 400;
+    line-height: 1.35;
+  }
+  .hw-team th[scope] {
+    color: var(--text-dim);
+    padding-inline-end: var(--sp-5);
+    white-space: nowrap;
+  }
+  .hw-team td:nth-child(2) {
+    inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+  .hw-src {
+    color: var(--text-dim);
+    padding-inline-start: var(--sp-5) !important;
+    white-space: nowrap;
+  }
+  .mine {
+    color: var(--accent-text);
+    font-weight: 600;
+  }
+  .hw-limits {
+    margin: 0;
+    font-size: var(--fs-s);
+  }
+  .hw-limits div {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--sp-6);
+    padding-block: var(--sp-3);
+    border-block-end: 1px solid var(--separator);
+  }
+  dt {
+    color: var(--text-dim);
+    flex: none;
+  }
+  dd {
+    margin: 0;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+  dd small {
+    display: block;
+    font-size: var(--fs-s);
+    color: var(--text-dim);
+    font-weight: 400;
+  }
+  .hw-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1) var(--sp-3);
+    font-size: var(--fs-s);
+    line-height: 1.6;
+  }
+  .hw-steps li:not(:last-child)::after {
+    content: '›';
+    margin-inline-start: var(--sp-3);
+    color: var(--text-dim);
+  }
+  footer {
+    padding: var(--sp-5) var(--sp-6);
+    border-block-start: 1px solid var(--separator);
+  }
+</style>

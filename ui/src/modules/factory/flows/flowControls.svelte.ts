@@ -2,20 +2,16 @@ import { SvelteSet } from 'svelte/reactivity';
 import type { FlowControlAction, ThreadFlowRun, ThreadFlowStep } from '../../../lib/api/types';
 import { confirmer } from '../../../lib/confirm.svelte';
 import { toastError } from '../../../lib/toastError';
-import { runtimeViews } from '../../threads/runtime/runtimeView.svelte';
 import { threadFlows } from './threadFlowsStore.svelte';
 
 const pending = new SvelteSet<string>();
 export const flowControlsPending: ReadonlySet<string> = pending;
 
-/** Adoption imports a reply from the root after the flow stopped. The server
- * validates the report before it can be used to continue the failed step. */
+/** Adoption imports the lead thread's last reply after the flow stopped. The
+ * server looks the reply up and validates it before it continues the failed
+ * step, so any run with a lead thread may offer it. */
 export function hasFlowReply(run: ThreadFlowRun): boolean {
-  if (!run.root_session_id) return false;
-  const since = run.finished_at ? Date.parse(run.finished_at) : null;
-  return runtimeViews.projections[run.root_session_id]?.items.some(
-    (i) => i.type === 'assistant_message' && !i.streaming && i.text.trim() !== '' && (since === null || Date.parse(i.started_at ?? i.updated_at) > since),
-  ) ?? false;
+  return !!run.root_session_id;
 }
 
 export async function controlFlow(

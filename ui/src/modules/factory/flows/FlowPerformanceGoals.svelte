@@ -3,17 +3,21 @@
   import { clampInt } from './flowModel';
 
   type Goals = Pick<FlowPresetConfig, 'discovery_passes' | 'finding_target' | 'speedup_target' | 'verify_fix_rounds'>;
-  let { values = $bindable(), replay, attempts = false }: { values: Goals; replay: boolean; attempts?: boolean } = $props();
+  interface Props { values: Goals; replay: boolean; attempts?: boolean; /** Take each edit instead of writing into `values`. */ onedit?: (key: keyof Goals, value: number | null) => void }
+  let { values = $bindable(), replay, attempts = false, onedit }: Props = $props();
 
   function edit(box: HTMLInputElement, key: keyof Goals): void {
+    let next: number | null;
     if (key === 'speedup_target') {
       const n = Number(box.value);
-      values.speedup_target = !box.value ? null : n > 1 && n <= 10000 ? n : values.speedup_target;
+      next = !box.value ? null : n > 1 && n <= 10000 ? n : (values.speedup_target ?? null);
     } else {
       const count = key === 'finding_target';
-      values[key] = clampInt(box.value, count ? 0 : 1, count ? 500 : 10, values[key] ?? (count ? 0 : 1));
+      next = clampInt(box.value, count ? 0 : 1, count ? 500 : 10, values[key] ?? (count ? 0 : 1));
     }
-    box.value = String(values[key] ?? '');
+    if (onedit) onedit(key, next);
+    else (values as Record<string, number | null | undefined>)[key] = next;
+    box.value = String(next ?? '');
   }
 </script>
 

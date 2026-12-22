@@ -5,10 +5,10 @@
 // default → claude → any) — on its FIRST (flagship) model, never a cheaper one.
 import type { FlowRoleAssignment } from '../../../lib/api/types';
 import { effortsForModel, formatEffortLabel, formatModelLabel, modelsForProvider } from '../../../lib/providerModels';
-import { agentProviders, defaultAgentProvider, isRuntimeProvider, providerReadiness } from '../../../lib/providers';
+import { agentProviders, defaultAgentProvider, harnessLabel, isRuntimeProvider, providerReadiness } from '../../../lib/providers';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { ws } from '../../../lib/stores/workspace.svelte';
-import { harnessLabel } from '../../threads/threadsHelpers';
+
 
 const usable = (p: string): boolean => isRuntimeProvider(p, auth.meta) && providerReadiness(p).available;
 
