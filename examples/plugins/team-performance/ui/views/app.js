@@ -281,7 +281,8 @@
     // A refresh asked for here meanwhile has the newer answer.
     if (generation !== overviewGeneration || scope !== app.scopeQ()) return true;
     const figures = (o, p) => JSON.stringify([o && { ...o, scanned_at: 0, freshness: 0 }, p]);
-    const changed = edited || figures(app.overview, app.people) !== figures(overview, people.people || {});
+    // Some settings are only used here (working hours per day): no figure moves with them.
+    const changed = edited || JSON.stringify(app.config) !== JSON.stringify(config) || figures(app.overview, app.people) !== figures(overview, people.people || {});
     app.config = config;
     if (config.hours_per_day) TP.state.hpd = config.hours_per_day;
     app.overview = overview;
@@ -522,9 +523,14 @@
   let seenEdits = null, ownEdits = 0;
   /** PUT a goal or an override. The page that saves it reads it again itself. */
   app.saveEdit = async (path, body) => {
-    const own = () => { ownEdits++; seenEdits = null; };
-    own();
-    try { return await TP.put(path, body); } finally { own(); }
+    const mine = ++ownEdits, account = app.account;
+    seenEdits = null;
+    try {
+      const saved = await TP.put(path, body);
+      // The mark with this edit in it: one made elsewhere after it shows at the next look.
+      if (mine === ownEdits && account === app.account) seenEdits = saved.edits ?? null;
+      return saved;
+    } finally { ownEdits++; }
   };
   const scanning = (s) => ['running', 'stopping'].includes(s.state);
   /** Between scans, look now and then for one started elsewhere. */

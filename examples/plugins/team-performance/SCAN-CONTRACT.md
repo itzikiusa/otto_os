@@ -11,7 +11,8 @@ they are not routes on the main daemon's typed API.
   (`step`, `fetched`, `total`, `project`, timestamps) remain available. Every
   answer also carries two opaque marks: `saved` changes when somebody saves the
   settings or edits people, `edits` when somebody changes a goal or a ticket
-  override of the account. A scan changes neither. While a settings save is still
+  override of the account. `PUT /override` and `PUT /goals` answer with the
+  `edits` mark that includes their own change. A scan changes neither. While a settings save is still
   recomputing the stored figures, `saved` keeps its old value.
 - `POST /scan/stop` accepts `{ "account": "…" }`. It returns
   `200 { "state": "stopping" }` while cancellation unwinds, or the existing

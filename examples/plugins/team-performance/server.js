@@ -3120,7 +3120,7 @@ const server = http.createServer(async (req, res) => {
       o.updated_at = Date.now();
       cur.issues[key] = o;
       store.writeJsonAtomic(file, cur);
-      return send(res, 200, { key, ...o });
+      return send(res, 200, { key, ...o, edits: editsMark(account) });
     }
 
     if (u.pathname === '/goals' && req.method === 'PUT') {
@@ -3141,7 +3141,7 @@ const server = http.createServer(async (req, res) => {
         slot.goals.push({ metric: g.metric, target: Number(g.target), set_at: Date.now() });
       }
       saveDevGoals(account, file);
-      return send(res, 200, { saved: slot.goals });
+      return send(res, 200, { saved: slot.goals, edits: editsMark(account) });
     }
 
     if (u.pathname === '/goals/scope' && req.method === 'GET') {

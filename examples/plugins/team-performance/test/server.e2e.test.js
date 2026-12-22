@@ -500,8 +500,10 @@ test('scan status tells an open page that settings, people, goals or overrides c
   ];
   let last = first;
   for (const [kind, method, url, body] of steps) {
-    assert.equal((await api(method, url, body)).status, 200);
+    const put = await api(method, url, body);
+    assert.equal(put.status, 200);
     const now = await look();
+    if (url === '/override' || url === '/goals') assert.equal(put.json.edits, now.edits, 'the answer says which edits it includes');
     const other = kind === 'saved' ? 'edits' : 'saved';
     assert.notEqual(now[kind], last[kind], url);
     assert.equal(now[other], last[other], url);
