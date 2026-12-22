@@ -173,9 +173,10 @@ const NOT_REPLY: [&str; 12] = [
 ];
 
 /// The question an idle agent's reply ends with, for the CLIs whose replies are
-/// only read from the screen (`agy`, `grok`, `opencode`): the last line of
-/// reply text above the composer, when it asks something. `None` when the
-/// paragraph's first row is off screen, since it may be the user's own prompt.
+/// only read from the screen (`agy`, `grok`, `opencode`): the last paragraph
+/// above the composer, when it asks something. Its rows are joined, since the
+/// CLI wraps a long line. `None` when the paragraph's first row is off screen,
+/// since it may be the user's own prompt.
 pub fn closing_question(family: &str, rows: &[String]) -> Option<String> {
     let rows: Vec<&str> = rows.iter().map(|r| r.trim()).collect();
     let composer = composer_top(family, &rows)?;
@@ -194,17 +195,21 @@ pub fn closing_question(family: &str, rows: &[String]) -> Option<String> {
     let above = rows[..last]
         .iter()
         .rposition(|r| r.is_empty() || is_rule(r))?;
-    if rows[above + 1..=last]
+    let paragraph = &rows[above + 1..=last];
+    if paragraph
         .iter()
         .any(|r| NOT_REPLY.iter().any(|mark| r.starts_with(mark)))
     {
         return None;
     }
-    let line = match family {
-        "grok" => strip_clock(rows[last]),
-        _ => rows[last],
-    };
-    otto_transcript::turn::question_line(line)
+    let text: Vec<&str> = paragraph
+        .iter()
+        .map(|r| match family {
+            "grok" => strip_clock(r),
+            _ => r,
+        })
+        .collect();
+    otto_transcript::turn::question_line(&text.join(" "))
 }
 
 /// The first row of `family`'s composer in `rows` (trimmed), typed text or not.

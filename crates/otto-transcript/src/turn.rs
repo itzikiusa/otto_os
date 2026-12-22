@@ -232,11 +232,13 @@ fn closing_question(reply: &str) -> Option<String> {
     question_line(last)
 }
 
-/// The run of backticks or tildes that makes `line` a code fence.
+/// The run of backticks or tildes that makes `line` a code fence. With another
+/// backtick after the run it is a code span (```` ```cargo test``` ````).
 fn fence_marker(line: &str) -> Option<&str> {
     ['`', '~'].into_iter().find_map(|c| {
-        let run = &line[..line.len() - line.trim_start_matches(c).len()];
-        (run.len() >= 3).then_some(run)
+        let rest = line.trim_start_matches(c);
+        let run = &line[..line.len() - rest.len()];
+        (run.len() >= 3 && !(c == '`' && rest.contains(c))).then_some(run)
     })
 }
 
@@ -1668,6 +1670,13 @@ mod tests {
         assert_eq!(
             tail_question("claude", &claude_done("Should I run this?\n```\nrm x\n```")).as_deref(),
             Some("Should I run this?")
+        );
+        // A code span on its own line opens no fence.
+        let span = |end: &str| claude_done(&format!("Shall I run it?\n```cargo test```\n{end}"));
+        assert_eq!(tail_question("claude", &span("Done.")), None);
+        assert_eq!(
+            tail_question("claude", &span("Or skip it?")).as_deref(),
+            Some("Or skip it?")
         );
         assert_eq!(
             tail_question("claude", &claude_open("Should I continue?")),

@@ -321,12 +321,12 @@ fn a_closing_question_is_never_the_users_prompt_or_a_tool_row() {
 }
 
 #[test]
-fn a_closing_question_is_the_last_line_of_the_reply() {
+fn a_closing_question_is_the_last_paragraph_of_the_reply() {
     for family in ["agy", "grok", "opencode"] {
         let q = |reply: &[&str]| closing_question(family, &plain_with_reply(family, reply));
         assert_eq!(
             q(&["", "  All tests pass.", "  Shall I push?        8:02 AM"]).as_deref(),
-            (family == "grok").then_some("Shall I push?"),
+            (family == "grok").then_some("All tests pass. Shall I push?"),
             "{family}: only Grok prints a clock"
         );
         assert_eq!(
@@ -335,6 +335,45 @@ fn a_closing_question_is_the_last_line_of_the_reply() {
             "{family}"
         );
         assert_eq!(q(&["", "  Why? Because.", "  Done."]), None, "{family}");
+    }
+}
+
+#[test]
+fn a_wrapped_question_is_quoted_whole() {
+    for (family, indent, clock) in [
+        ("agy", "  ", ""),
+        ("grok", "     ", "    8:01 AM"),
+        ("opencode", "     ", ""),
+    ] {
+        let ask = |rows: &[&str]| {
+            let mut reply = vec![String::new()];
+            reply.extend(rows.iter().map(|r| format!("{indent}{r}")));
+            // Grok prints the time at the right edge of the first row.
+            reply[1].push_str(clock);
+            let reply: Vec<&str> = reply.iter().map(String::as_str).collect();
+            closing_question(family, &plain_with_reply(family, &reply))
+        };
+        assert_eq!(
+            ask(&[
+                "Shall I rename the setting, move the old value over and",
+                "update the documentation too?"
+            ])
+            .as_deref(),
+            Some("Shall I rename the setting, move the old value over and update the documentation too?"),
+            "{family}"
+        );
+        // Over 160 characters: the sentence that asks, here over two rows.
+        assert_eq!(
+            ask(&[
+                "The setting is renamed and every caller is changed, and the old",
+                "name still works with a warning in the log until the next release.",
+                "Shall I also update",
+                "the documentation?"
+            ])
+            .as_deref(),
+            Some("Shall I also update the documentation?"),
+            "{family}"
+        );
     }
 }
 
