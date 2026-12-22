@@ -5,6 +5,7 @@
   away under Repeats.
 -->
 <script lang="ts">
+  import SearchSelect from '../../lib/pick/SearchSelect.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
@@ -57,6 +58,10 @@
   /** The message, and the control it belongs to (`''` = the form as a whole). */
   let error = $state<{ field: string; text: string } | null>(null);
   const ZONES = timezones(initialZone);
+  const ZONE_OPTIONS = [
+    ...ZONES.top.map((z) => ({ value: z, label: z.replaceAll('_', ' '), hint: z === browserTz() ? 'yours' : undefined })),
+    ...ZONES.regions.flatMap(([, zones]) => zones.filter((z) => !ZONES.top.includes(z)).map((z) => ({ value: z, label: z.replaceAll('_', ' ') }))),
+  ];
   /** One key per open: a retry after a lost response returns the same routine. */
   const idemKey = newId();
   const timing = (): string => JSON.stringify([repeats, days, at, other, tz]);
@@ -182,13 +187,8 @@
   }
 </script>
 
-{#snippet zoneOptions()}
-  {#each ZONES.top as z (z)}<option value={z}>{z}{z === browserTz() ? ' (yours)' : ''}</option>{/each}
-  {#each ZONES.regions as [region, zones] (region)}
-    <optgroup label={region}>
-      {#each zones as z (z)}<option value={z}>{z.slice(z.indexOf('/') + 1).replaceAll('_', ' ')}</option>{/each}
-    </optgroup>
-  {/each}
+{#snippet zonePick(id: string)}
+  <SearchSelect {id} value={tz} noun="timezones" onchange={(z) => (tz = z)} options={ZONE_OPTIONS} />
 {/snippet}
 
 <Modal title={init ? 'Edit routine' : `New routine for ${agent.name}`} width={520} dismissable={!busy} {onclose}>
@@ -226,9 +226,7 @@
         </div>
         <div class="field rf-grow">
           <label for="{uid}-tz">Timezone</label>
-          <select id="{uid}-tz" class="input" bind:value={tz}>
-            {@render zoneOptions()}
-          </select>
+          {@render zonePick(`${uid}-tz`)}
         </div>
       </div>
     {:else if repeats === 'interval'}
@@ -244,9 +242,7 @@
         </div>
         <div class="field rf-grow">
           <label for="{uid}-tz2">Timezone</label>
-          <select id="{uid}-tz2" class="input" bind:value={tz}>
-            {@render zoneOptions()}
-          </select>
+          {@render zonePick(`${uid}-tz2`)}
         </div>
       </div>
     {:else}
@@ -257,9 +253,7 @@
         </div>
         <div class="field rf-grow">
           <label for="{uid}-tz3">Timezone</label>
-          <select id="{uid}-tz3" class="input" bind:value={tz}>
-            {@render zoneOptions()}
-          </select>
+          {@render zonePick(`${uid}-tz3`)}
         </div>
       </div>
     {/if}

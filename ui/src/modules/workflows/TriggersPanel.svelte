@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte'; import { formatDateTime } from '../../lib/intlCache';
+  import { onDestroy, untrack } from 'svelte'; import { formatDateTime } from '../../lib/intlCache'; import TimezoneList from '../../lib/pick/TimezoneList.svelte';
   import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -528,7 +528,7 @@
             </label>
           {/if}
         {/if}
-        <label class="fl"><span>Timezone (IANA)</span><input dir="auto" aria-invalid={fieldErrors.timezone ? 'true' : undefined} aria-describedby={errId('timezone')} bind:value={form.timezone} placeholder="Asia/Jerusalem" /></label>
+        <label class="fl"><span>Timezone (IANA)</span><input dir="auto" aria-invalid={fieldErrors.timezone ? 'true' : undefined} aria-describedby={errId('timezone')} bind:value={form.timezone} placeholder="Asia/Jerusalem" list="wf-tz-list" /></label><TimezoneList id="wf-tz-list" />
         {#if fieldErrors.timezone}<p class="field-err" id={errId('timezone')}>{fieldErrors.timezone}</p>{/if}
         <label class="fl"><span>Run prompt</span><textarea dir="auto" bind:value={form.prompt} class="grow" style:--min-rows={4}></textarea></label>
       {:else if form.kind === 'event'}

@@ -392,7 +392,8 @@
           <textarea dir="auto"
             value={draft}
             oninput={(e) => { if (selectedId) drafts[selectedId] = e.currentTarget.value; }}
-            rows="2"
+            class="grow"
+            style:--min-rows={2}
             aria-label="Message to the channel"
             placeholder="Post into the channel (visible to all member agents)…"
             onkeydown={(e) => {
@@ -403,7 +404,7 @@
               void send();
             }}
           ></textarea>
-          <button class="btn primary" disabled={sending[selectedId ?? ''] || !draft.trim()} onclick={send} title="Send (↩)">Send</button>
+          <button class="btn primary" disabled={sending[selectedId ?? ''] || !draft.trim()} onclick={send} title={draft.trim() ? 'Send (↩)' : 'Write a message first'}>Send</button>
         </div>
         {/if}
       {/if}

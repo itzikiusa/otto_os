@@ -338,7 +338,7 @@
             <nav class="agent-index" aria-label="Personal agents">
               <h2>Agents</h2>
               {#each agents as agent (agent.id)}
-                <button type="button" class="agent-row" aria-current={selected?.id === agent.id ? 'page' : undefined} onclick={() => select(agent.id)}>
+                <button type="button" class="agent-row" title={agent.name} aria-current={selected?.id === agent.id ? 'page' : undefined} onclick={() => select(agent.id)}>
                   <AgentAvatar avatar={agent.avatar} name={agent.name} size={22} state={agent.enabled ? personalAgents.presence(agent.id) : null} />
                   <span class="ellipsis" dir="auto">{agent.name}</span>
                 </button>

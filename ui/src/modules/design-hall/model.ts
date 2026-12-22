@@ -70,7 +70,7 @@ export const STUDIOS: readonly StudioInfo[] = [
     name: '3D Studio',
     blurb: 'Models, scenes and text-to-3D',
     icon: 'box',
-    note: '3D Studio 1.5: physical material presets, brand colors, environments, states, named views and a turntable. ✨ Generate runs an Otto agent turn (blockout, text or image → 3D, refine in Blender); export GLB, USDZ or PNG and optimize for the web.',
+    note: 'A 3D scene with materials, lighting, states and saved views. Generate models from text or an image, then export GLB, USDZ or PNG.',
     formats: ['scene3d'],
   },
   {

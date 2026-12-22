@@ -20,7 +20,7 @@
   {onclick}
 >
   <span class="target-name"><Icon name="folder" size={12} /> {workspace} · {destination}</span>
-  <span class="target-folder" dir="rtl"><bdi dir="ltr">{folder}</bdi></span>
+  <span class="target-folder" dir="rtl">&lrm;{folder}&lrm;</span>
 </button>
 
 <style>
