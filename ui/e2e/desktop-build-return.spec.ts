@@ -301,7 +301,8 @@ test('a Jira outage keeps the same task, branch, file and exact build usable thr
   expect(reads.issue).toBe(outage);
   await open(/^Story · FOOD-12/);
   await expect(failure).toContainText('Jira is limiting requests');
-  expect(reads.issue).toBeGreaterThan(outage);
+  // The page was kept: coming back alone asks Jira nothing, only Retry does.
+  expect(reads.issue).toBe(outage);
   const partial = { ...reads };
   const fetches = blocked.length;
   offline = false;
