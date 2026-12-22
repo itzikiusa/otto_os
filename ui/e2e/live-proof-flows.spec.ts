@@ -125,6 +125,54 @@ test('Rooms: a recap prepared elsewhere', async ({ browser }) => {
   await a.close();
 });
 
+test('Security review set-up: a target added, changed under typed text, and deleted elsewhere', async ({ browser }) => {
+  const spec = { base_url: 'http://127.0.0.1:9', repo_path: root, environment: 'local', unsafe_methods_ok: false, path_excludes: [], expected: [], rate_rps: 3 };
+  await api.post(`/workspaces/${ws}/security-targets`, { ...spec, name: 'first' });
+  const a = await openWindow(browser, 'factory/new', ws);
+  const wizard = a.page.getByTestId('security-review-setup');
+  const open = async (): Promise<void> => {
+    await a.page.getByTestId('factory-flow').click({ timeout: 45_000 });
+    await a.page.getByTestId('pick-security-audit').click();
+    await a.page.getByTestId('factory-security').getByRole('button', { name: 'Set up…' }).click();
+    await a.page.getByTestId('srs-step-1').click({ timeout: 30_000 });
+    await expect(wizard.getByText('first', { exact: true })).toBeVisible({ timeout: 30_000 });
+  };
+  await open();
+  await wizard.getByLabel('Include first').check();
+  let second = '';
+  await prove({
+    row: 'final, security targets', what: 'POST /workspaces/{id}/security-targets', a,
+    change: async () => { second = (await api.post(`/workspaces/${ws}/security-targets`, { ...spec, name: 'second' })).id; },
+    shows: async () => (await wizard.getByText('second', { exact: true }).count()) > 0,
+    reads: () => text(wizard),
+    reopen: open,
+  });
+  await expect(wizard.getByLabel('Include first')).toBeChecked();
+  await wizard.getByTestId(`srs-target-${second}`).getByRole('button', { name: 'Edit' }).click();
+  const url = wizard.getByTestId('srs-target-form').getByLabel('Base URL');
+  await url.fill('http://127.0.0.1:9/mine');
+  const notice = a.page.getByTestId('saved-elsewhere');
+  await prove({
+    row: 'final, security targets, typed text', what: 'the edited target renamed over REST', a,
+    change: () => api.put(`/security-targets/${second}`, { ...spec, name: 'renamed' }),
+    shows: async () => (await text(notice)).includes('was changed elsewhere'),
+    reads: async () => `url: "${await url.inputValue()}"; notice: ${await text(notice)}`,
+    reopen: open,
+  });
+  await expect(url).toHaveValue('http://127.0.0.1:9/mine');
+  await expect(url).toBeFocused();
+  await prove({
+    row: 'final, security targets, typed text', what: 'the edited target deleted over REST', a,
+    change: () => api.del(`/security-targets/${second}`),
+    shows: async () => (await text(notice)).includes('was deleted elsewhere'),
+    reads: () => text(notice),
+    reopen: open,
+  });
+  await expect(url).toHaveValue('http://127.0.0.1:9/mine');
+  await expect(wizard.getByTestId('srs-target-save')).toHaveText('Add target');
+  await a.close();
+});
+
 test('Older goal loops: a history deleted elsewhere, from the list and while it is open', async ({ browser }) => {
   // No API makes an older loop any more: the reads are faked and the cue is
   // handed to the window (the daemon's side is covered in Rust).

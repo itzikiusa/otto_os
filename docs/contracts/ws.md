@@ -2245,6 +2245,7 @@ computer) shows in every other client without a reload.
   context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
   vault), `ide_run_config` (environments, attached folders and run configurations),
   `ide_toolchain`, `ide_plugin`, `ide_security` (scans and their settings),
+  `security_target` (a Security Review's targets, their confirmation and accounts),
   `ide_debug_session` (per user), `thread_flow_preset`, `factory_settings`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `db_history`, `db_schema`,

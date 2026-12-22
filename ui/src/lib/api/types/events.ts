@@ -737,6 +737,7 @@ export const LIVE_RESOURCE_KINDS = [
   'ide_toolchain',
   'ide_plugin',
   'ide_security',
+  'security_target',
   'ide_debug_session',
   'thread_flow_preset',
   'factory_settings',

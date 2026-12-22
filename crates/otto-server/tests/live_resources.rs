@@ -143,12 +143,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     // IDE's, Design Hall's and Jira's projects have routes of their own.
     ("/workspaces/{}/projects", ACTION),
     ("/projects", ACTION),
-    ("/workspaces/{}/security-targets", GAP),
-    ("/security-targets/{}/confirm", ACTION),
     ("/security-targets/{}/resolve", ACTION),
-    ("/security-targets", GAP),
-    ("/security-profiles/{}/test", ACTION),
-    ("/security-profiles", GAP),
     ("/rooms", ACTION),    // …/invites
     ("/room-recaps", OWN), // the room's own socket
     ("/room-recap-settings", GAP),

@@ -349,6 +349,20 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         ],
         scope: Path,
     },
+    // The live targets a Security Review may test, and their accounts (a login
+    // test is kept on the account). Resolving a host changes nothing.
+    ResourceRule {
+        kind: "security_target",
+        routes: &[
+            "/workspaces/{}/security-targets",
+            "/security-targets/{}",
+            "/security-targets/{}/confirm",
+            "/security-targets/{}/profiles",
+            "/security-profiles/{}",
+            "/security-profiles/{}/test",
+        ],
+        scope: Path,
+    },
     // A debug session is its owner's: only their windows list it.
     ResourceRule {
         kind: "ide_debug_session",
@@ -992,6 +1006,37 @@ mod tests {
         }
         // Starting a run is announced by the run.
         let t = "/workspaces/{id}/self-improvement/run";
+        assert!(changes_for(&Method::POST, t, t).is_empty());
+    }
+
+    #[test]
+    fn security_targets_and_their_accounts_send_cues() {
+        let c = one(
+            Method::POST,
+            "/workspaces/{wid}/security-targets",
+            "/workspaces/w1/security-targets",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id.as_deref(), c.id),
+            ("security_target", ResourceOp::Created, Some("w1"), None)
+        );
+        for (m, t) in [
+            (Method::PUT, "/security-targets/{id}"),
+            (Method::DELETE, "/security-targets/{id}"),
+            (Method::POST, "/security-targets/{id}/confirm"),
+            (Method::POST, "/security-targets/{id}/profiles"),
+            (Method::PUT, "/security-profiles/{id}"),
+            (Method::DELETE, "/security-profiles/{id}"),
+            (Method::POST, "/security-profiles/{id}/test"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("security_target", None, None),
+                "{t}"
+            );
+        }
+        let t = "/security-targets/{id}/resolve";
         assert!(changes_for(&Method::POST, t, t).is_empty());
     }
 
