@@ -14,6 +14,7 @@
   import Notice from '../../lib/components/Notice.svelte';
   import StageRail from '../../lib/components/run/StageRail.svelte';
   import GateCard from '../../lib/components/run/GateCard.svelte';
+  import { plainText } from '../../lib/plainText';
   import ResultSummary from '../../lib/components/run/ResultSummary.svelte';
   import type { RunStageRow } from '../../lib/components/run/runFormat';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
@@ -108,7 +109,7 @@
   );
   const lead = $derived<RunStageRow[]>(
     d?.result
-      ? [{ id: 'result', label: 'Result', word: d.result.outcome === 'done' ? 'Finished' : d.result.outcome === 'failed' ? 'Failed' : 'Stopped', tone: d.result.outcome === 'done' ? 'success' : d.result.outcome === 'failed' ? 'danger' : '', glyph: d.result.outcome === 'done' ? 'success' : d.result.outcome === 'failed' ? 'failed' : 'idle', summary: d.result.summary }]
+      ? [{ id: 'result', label: 'Result', word: d.result.outcome === 'done' ? 'Finished' : d.result.outcome === 'failed' ? 'Failed' : 'Stopped', tone: d.result.outcome === 'done' ? 'success' : d.result.outcome === 'failed' ? 'danger' : '', glyph: d.result.outcome === 'done' ? 'success' : d.result.outcome === 'failed' ? 'failed' : 'idle', summary: (d.result.outcome === 'failed' && d.error) || plainText(d.result.summary) }]
       : [],
   );
   const word = $derived(d ? stateWord(d.state) : null);
@@ -168,7 +169,7 @@
             <StageRail label="Lifecycle" {rows} {lead} {trail} value={view} onselect={(v) => go(v as ItemView)} orientation={viewport.isPhone ? 'horizontal' : 'vertical'} testid="stage-rail" />
             {#if !viewport.isPhone}
               <dl class="facts">
-                <div><dt>Where</dt><dd class="mono" dir="ltr" title={d.branch ?? undefined}>{d.branch ? `On branch ${d.branch}` : d.state === 'queued' ? 'Gets its own branch' : 'In your checkout'}</dd></div>
+                <div><dt>Where</dt><dd class:mono={!!d.branch} dir={d.branch ? 'ltr' : undefined} title={d.branch ?? undefined}>{d.branch ? `On branch ${d.branch}` : d.state === 'queued' ? 'Gets its own branch' : 'In your checkout'}</dd></div>
                 {#if d.flow?.name ?? d.flow_name}<div><dt>Flow</dt><dd title={d.flow?.name ?? d.flow_name}>{d.flow?.name ?? d.flow_name}</dd></div>{/if}
                 <div><dt>Depth</dt><dd>{DEPTH_LABEL[d.depth]}</dd></div>
                 <div><dt>Autonomy</dt><dd>{AUTONOMY_LABEL[d.autonomy]}</dd></div>

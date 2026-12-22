@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page, type APIResponse } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,13 @@ const SHOTS = process.env.OTTO_E2E_SHOTS;
 const shot = async (page: Page, name: string): Promise<void> => {
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, animations: 'disabled' });
 };
+
+/** An API answer's body; any shape, since each test reads its own few fields. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function json(r: APIResponse): Promise<any> {
+  expect(r.ok(), await r.text()).toBe(true);
+  return r.json();
+}
 
 test('a real queued item lists, opens, stops and deletes without a page error', async ({ page }) => {
   const { ctx, base } = await apiCtx();
@@ -115,7 +122,6 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
   const f = folders();
   const name = (p: string): string => p.split('/').pop()!;
   const { ctx, base } = await apiCtx();
-  const json = async (r: Awaited<ReturnType<typeof ctx.get>>) => { expect(r.ok(), await r.text()).toBe(true); return r.json(); };
   const ws = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Factory v2', root_path: f.root } }))).id as string;
   await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/repos`, { data: { path: join(f.root, 'app'), name: 'app' } }));
   const settings = async () => (await json(await ctx.get(`${base}/api/v1/workspaces/${ws}/factory/settings`))).settings;
@@ -249,7 +255,6 @@ test('a started item: files, the workspace’s models, its fixed set-up and the 
   page.on('pageerror', (e) => errors.push(String(e)));
   const f = folders();
   const { ctx, base } = await apiCtx();
-  const json = async (r: Awaited<ReturnType<typeof ctx.get>>) => { expect(r.ok(), await r.text()).toBe(true); return r.json(); };
   const other = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Other team', root_path: f.elsewhere } }))).id as string;
   await json(await ctx.post(`${base}/api/v1/workspaces/${other}/repos`, { data: { path: f.lib, name: 'shared-lib' } }));
   const ws = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Factory run', root_path: f.root } }))).id as string;

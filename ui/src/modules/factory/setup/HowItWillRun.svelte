@@ -3,7 +3,7 @@
   // was decided, how many agents at once (and why fewer), rounds, budgets,
   // when it starts. What was changed for this item is listed with a Reset each.
   import type { Snippet } from 'svelte';
-  import type { FactoryConfigPatch, FlowPresetConfig } from '../../../lib/api/types';
+  import type { FactoryConfigPatch, FlowPresetConfig, FlowRoleAssignment } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Notice from '../../../lib/components/Notice.svelte';
@@ -33,7 +33,9 @@
   const changedKeys = $derived(new Set(changes.map((p) => p.split('.')[0])));
   const words = (path: string, c: FlowPresetConfig | null): string => {
     if (!c) return '';
-    return path.startsWith('roles.') ? roleLabel(getPath(c, path) as never) : fieldWords(path, c);
+    if (!path.startsWith('roles.')) return fieldWords(path, c);
+    const role = getPath(c, path) as FlowRoleAssignment | null | undefined;
+    return [roleLabel(role), role?.effort ? effortLabel(role.effort) : null].filter(Boolean).join(', ');
   };
 </script>
 

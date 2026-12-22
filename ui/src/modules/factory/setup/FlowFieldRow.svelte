@@ -72,7 +72,7 @@
         <span class="fr-changed">Changed from {fieldWords(f, base)}</span>
         <button type="button" class="fr-reset" {disabled} aria-label="Reset {f.label}" data-testid="reset-{f.key}" onclick={() => onchange(f.key, getPath(base, f.key) ?? null)}>Reset</button>
       {:else}
-        Default: {defaultWords(f, depth)}{#if f.zeroWord && f.kind !== 'toggle' && f.min === 0}. 0 means {f.zeroWord}.{/if}
+        Default: {defaultWords(f, depth)}{#if f.zeroWord && f.kind !== 'toggle' && f.min === 0 && defaultWords(f, depth).toLowerCase() !== f.zeroWord.toLowerCase()}. 0 means {f.zeroWord}.{/if}
       {/if}
     </p>
   </div>
