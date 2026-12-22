@@ -468,9 +468,16 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         ],
         scope: Actor,
     },
+    // A repo rule is written into its workspace's context file. Its routes name
+    // no workspace: a bare cue, and the reader compares what it reads.
     ResourceRule {
         kind: "workspace_context",
-        routes: &["/workspaces/{}/context"],
+        routes: &[
+            "/workspaces/{}/context",
+            "/findings/{}/repo-rule",
+            "/repo-rules/{}",
+            "/repo-rules/{}/toggle",
+        ],
         scope: Path,
     },
     // A memory can be private to the person who saved it.
@@ -941,6 +948,22 @@ mod tests {
         ] {
             let c = one(m, t, t);
             assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_repo_rule_changes_the_workspace_context() {
+        for (m, t) in [
+            (Method::POST, "/findings/{id}/repo-rule"),
+            (Method::POST, "/repo-rules/{id}/toggle"),
+            (Method::DELETE, "/repo-rules/{id}"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("workspace_context", None, None),
+                "{t}"
+            );
         }
     }
 

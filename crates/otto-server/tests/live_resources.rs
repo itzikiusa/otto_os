@@ -108,7 +108,10 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/vault/vaults/{}/docs-agents", OWN),
     ("/workspaces/{}/vault/vaults/{}/search", ACTION),
     ("/workspaces/{}/vault/vaults/{}/okf/validate", ACTION),
-    ("/workspaces/{}/vault/vaults/{}", GAP), // notes/files inside a vault
+    // Notes, files and folders: the open vault asks its index for its
+    // generation every 5 s and re-reads the tree, the open note or file, tags,
+    // links, search and the trash when it moved (a disk edit moves it too).
+    ("/workspaces/{}/vault/vaults/{}", OWN),
     // Actions and remote side effects.
     ("/brokers", ACTION),      // Kafka topics/groups/produce/consume/test
     ("/jenkins", ACTION),      // builds, input, replay, lint, logs, test
@@ -124,7 +127,9 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/plugins", ACTION),
     ("/db-assist", ACTION),
     ("/db", ACTION), // multi-run, widget run
-    ("/database-changes", GAP),
+    // The one page that lists them (Database › Changes) re-reads the list and
+    // the open change every 5 s while it shows: approvals run in the background.
+    ("/database-changes", OWN),
     ("/canvas/assist", ACTION),
     ("/canvas/scenes/{}/assist", OWN), // canvas_updated
     ("/canvas", OWN),                  // design_source_changed
@@ -137,8 +142,10 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/integrations/slack/me/{}/test", ACTION),
     ("/workspaces/{}/context/preview", ACTION),
     ("/workspaces/{}/context/materialize", ACTION),
-    ("/workspaces/{}/projects", GAP),
-    ("/projects", GAP),
+    // Registry projects are API-only (agents, scripts): no page lists them. The
+    // IDE's, Design Hall's and Jira's projects have routes of their own.
+    ("/workspaces/{}/projects", ACTION),
+    ("/projects", ACTION),
     ("/workspaces/{}/security-targets", GAP),
     ("/security-targets/{}/confirm", ACTION),
     ("/security-targets/{}/resolve", ACTION),
@@ -156,7 +163,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/phone/pairings", ACTION), // a new phone is announced by its poll
     // Capture, upload, copy: no page lists snips.
     ("/snips", ACTION),
-    ("/repo-rules", GAP),
     ("/scratches", LIVE),
     ("/ide", LIVE), // per-window IDE state (ide_fs_changed, LSP, DAP…)
     ("/workspaces/{}/lsp", ACTION),

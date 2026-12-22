@@ -2251,7 +2251,8 @@ computer) shows in every other client without a reload.
   cookie jar was cleared), `snip` (annotated or deleted), `network_profile`,
   `name_theme`,
   `channel` (a workspace's Slack / Telegram / webhook setup), `slack_identity`
-  (your "act as me" tokens and default workspace), `workspace_context`,
+  (your "act as me" tokens and default workspace), `workspace_context` (also a
+  repo rule added, switched or deleted: id-less, its route names no workspace),
   `memory` (remembered material: add, edit, state, forget, merge, import),
   `provider_account`, `share_link` (made, revoked), `email_sender`, `phone`
   (paired devices, serving), `storage` (automatic clean-up settings),
