@@ -29,8 +29,8 @@
     <label for="deny-reason">Reason (optional)</label>
     <textarea dir="auto"
       id="deny-reason"
-      class="input deny-reason"
-      rows="3"
+      class="grow input deny-reason"
+      style:--min-rows={3}
       bind:value={reason}
       placeholder="Not now — ask me again after lunch"
       onkeydown={(e) => {
@@ -50,9 +50,6 @@
 
 <style>
   .deny-reason {
-    height: auto;
-    min-height: 72px;
-    resize: vertical;
     padding: 6px 8px;
     font: inherit;
   }
