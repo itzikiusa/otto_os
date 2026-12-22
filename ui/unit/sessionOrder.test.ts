@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { applyOrder, reorder } from '../src/lib/stores/sessionOrder.ts';
 import { loadSource } from './sourceHarness.ts';
 
-const S = (id: string, at: string) => ({ id, last_active_at: at });
+// Activity runs against creation: a new session's place must not follow it.
+const S = (id: string, at: string) => ({ id, created_at: at, last_active_at: `20${99 - Number(at.slice(8, 10))}-01-01T00:00:00Z` });
 
 test('applyOrder puts unknown ids on top newest-first, then known in order, ignores dead ids', () => {
   const sessions = [
@@ -27,7 +28,7 @@ test('reorder pulls from and reinserts at to; unknown ids unchanged', () => {
   assert.equal(reorder(ids, 'a', 'x'), ids);
 });
 
-test('applyOrder with an empty order equals recency sort', () => {
+test('applyOrder with an empty order puts the newest created first', () => {
   const sessions = [
     S('a', '2026-09-01T00:00:00Z'),
     S('b', '2026-09-03T00:00:00Z'),

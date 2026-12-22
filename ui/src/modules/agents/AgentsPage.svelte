@@ -1,6 +1,6 @@
 <script lang="ts">
   import { computerPane } from '../../lib/stores/computerPane.svelte';
-  // Agent Mode: the inbox (AgentsInbox — every session, needs you first) beside
+  // Agent Mode: the inbox (AgentsInbox — every session, each in its place) beside
   // the canvas (tabbed split panes or the tiled grid), as a ListDetail (design.md
   // §2–§4): the list pane hides under its ⋯ or ⌘B ("Show Sessions" then sits at
   // the start of the tab strip), and with nothing at all to list the canvas's

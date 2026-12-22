@@ -1,12 +1,24 @@
+<script lang="ts" module>
+  import { ws } from '../../lib/stores/workspace.svelte';
+  import { sessionWorkspaceName } from './agentsInbox';
+
+  function shownName(id: string | null | undefined): string | null {
+    return id && ws.multiWorkspaceScope ? sessionWorkspaceName(id, ws.workspaceById) : null;
+  }
+  /** For the pane title's tooltip: a very narrow header has no room for the name. */
+  export function paneWorkspaceTip(id: string | null | undefined): string {
+    const name = shownName(id);
+    return name ? ` · Workspace: ${name}` : '';
+  }
+</script>
+
 <script lang="ts">
   // A pane's workspace, while the page shows all of them: the same badge and
   // name as the session's row in the list.
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
-  import { ws } from '../../lib/stores/workspace.svelte';
-  import { sessionWorkspaceName } from './agentsInbox';
 
   let { id }: { id: string | null | undefined } = $props();
-  const name = $derived(id && ws.multiWorkspaceScope ? sessionWorkspaceName(id, ws.workspaceById) : null);
+  const name = $derived(shownName(id));
 </script>
 
 {#if name}

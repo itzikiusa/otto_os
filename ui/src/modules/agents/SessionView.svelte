@@ -40,6 +40,7 @@
   import { tick, untrack } from 'svelte';
   import { cwdLabel, paneDetails, paneTier, tierAtMost } from '../../lib/paneHeader';
   import { observePaneTier } from './paneTierObserver';
+  import { paneWorkspaceTip } from './PaneWorkspace.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const AttachIssueView = lazyComponent(() => import('./AttachIssue.svelte'));
@@ -614,8 +615,7 @@
     <PanePhoneRow part="lead" /><!-- phone: ‹ Sessions (the session is pushed over #/agents) -->
     <PaneIdentity state={paneState} {word} hint={suspendNote} workspaceId={session?.workspace_id}>
       {#if renaming}
-        <input dir="auto"
-          class="rename-input"
+        <input dir="auto" class="rename-input"
           aria-label="Session name"
           bind:value={draftTitle}
           use:focusOnMount
@@ -633,7 +633,7 @@
           class="pane-title"
           class:draggable={gripOn}
           draggable={gripOn ? 'true' : undefined}
-          title="{session?.title ?? sessionId}{nameFull && nameFull !== session?.title ? ` (${nameFull})` : ''} — double-click to rename, right-click for options"
+          title="{session?.title ?? sessionId}{nameFull && nameFull !== session?.title ? ` (${nameFull})` : ''}{paneWorkspaceTip(session?.workspace_id)} — double-click to rename, right-click for options"
           ondragstart={gripOn ? onGripDragStart : undefined}
           ondragend={gripOn ? onGripDragEnd : undefined}
           ondblclick={startRename}
@@ -1019,7 +1019,7 @@
        full    ≥720  word · title · folder · Terminal|Chat · ⋯
        compact 420–719  the same, chip labels shortened
        minimal 200–419  word · title · ⋯   (folder, view, zoom, ✕ → ⋯)
-       micro   <200     word · title · ⋯   (tighter padding)
+       micro   <200     word · title · ⋯   (tighter padding; the workspace in the title's tooltip)
      The word, the title and ⋯ never go. */
   @container pane (width < 720px) {
     .pane-head .head-lbl {

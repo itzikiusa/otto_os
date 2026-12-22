@@ -13,14 +13,14 @@ export const LS_SESSION_ORDER = 'otto_session_order_'; // + ws key → { mode, o
 export const ALL_WORKSPACES_ORDER = 'all';
 export const SESSION_COLLATOR = getCollator();
 
-/** Manual order: ids NOT in `order` (new sessions) go on TOP, newest `last_active_at` first (string compare — ISO);
- *  then the known ids in `order`'s sequence. Ids in `order` with no session are ignored. */
-export function applyOrder<T extends { id: Id; last_active_at: string }>(sessions: T[], order: Id[]): T[] {
+/** Manual order: ids NOT in `order` (new sessions) go on TOP, newest created first (string compare — ISO), so
+ *  activity never moves them; then the known ids in `order`'s sequence. Ids in `order` with no session are ignored. */
+export function applyOrder<T extends { id: Id; created_at: string }>(sessions: T[], order: Id[]): T[] {
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const known = new Set(order.filter((id) => byId.has(id)));
   const fresh = sessions
     .filter((s) => !known.has(s.id))
-    .sort((a, b) => SESSION_COLLATOR.compare(b.last_active_at, a.last_active_at));
+    .sort((a, b) => SESSION_COLLATOR.compare(b.created_at, a.created_at));
   const seen = new Set<Id>();
   const rest: T[] = [];
   for (const id of order) {

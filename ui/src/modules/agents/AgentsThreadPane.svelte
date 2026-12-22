@@ -22,6 +22,7 @@
   import { sessionState } from '../../lib/status';
   import { sessionWord } from '../../lib/statusWords';
   import PaneIdentity from './PaneIdentity.svelte';
+  import { paneWorkspaceTip } from './PaneWorkspace.svelte';
   import { pendingKinds } from './threadFeeds.svelte';
   import { cwdLabel } from '../../lib/paneHeader';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
@@ -204,7 +205,7 @@
           class:draggable={gripOn}
           draggable={gripOn ? 'true' : undefined}
           dir="auto"
-          title="{s?.title ?? 'Thread'} — double-click to rename, right-click for options"
+          title="{s?.title ?? 'Thread'}{paneWorkspaceTip(s?.workspace_id)} — double-click to rename, right-click for options"
           ondblclick={startRename}
           ondragstart={gripOn ? onDragStart : undefined}
           ondragend={gripOn ? () => ondragpane?.('end') : undefined}

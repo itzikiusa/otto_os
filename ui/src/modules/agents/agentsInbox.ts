@@ -2,7 +2,8 @@ import { getCollator } from '../../lib/intlCache.ts';
 import { safeJsonParseObject } from '../../lib/safeJson.ts';
 import type { Repo, Session } from '../../lib/api/types';
 import type { InboxClass } from '../../lib/statusWords';
-import { SCRATCH_ID } from '../../lib/stores/sessionBuckets.ts';
+import { SCRATCH_ID, delegatedParentId } from '../../lib/stores/sessionBuckets.ts';
+import { inboxOrder } from '../threads/threadFamilies.ts'; // ui-guards: allow — shared session family ordering
 
 export const SESSION_GROUPING_LABELS = { workspace: 'Workspace', status: 'Status', none: 'None' } as const;
 export type SessionGrouping = keyof typeof SESSION_GROUPING_LABELS;
@@ -141,14 +142,36 @@ export function familyScore(sessions: readonly Session[], parentOf: (s: Session)
   };
 }
 
-/** How many listed sessions need you or are working, whatever the search. */
-export function statusCounts(groups: readonly InboxGroup[], classOf: (s: Session) => InboxClass): { needs: number; working: number } {
+export interface InboxListRow {
+  session: Session;
+  /** Nested under its parent. */
+  child: boolean;
+  /** Nested under a parent from another workspace, so it names its own. */
+  away: boolean;
+}
+
+/** Sorted sessions as rows. Workers nest under their parent, which keeps its
+ *  place (`hold`) or rises with them (`rise`). Manual order ignores the links (`flat`). */
+export function familyRows(sessions: readonly Session[], family: 'flat' | 'hold' | 'rise'): InboxListRow[] {
+  // Most groups have no workers: their rows are already in display order.
+  if (family === 'flat' || !sessions.some((s) => delegatedParentId(s))) return sessions.map((session) => ({ session, child: false, away: false }));
+  const workspaceOf = new Map(sessions.map((s) => [s.id, s.workspace_id]));
+  return inboxOrder(sessions, familyScore(sessions, delegatedParentId, family === 'hold'), delegatedParentId)
+    .map(({ session, child }) => ({ session, child, away: child && workspaceOf.get(delegatedParentId(session) ?? '') !== session.workspace_id }));
+}
+
+/** A manual or token sort orders the workspace's own terminals. The rows after
+ *  them (scratch, threads) keep their place too: newest created first. */
+export function keptOrder(own: readonly Session[], others: readonly Session[]): Session[] {
+  return [...own, ...byCreated(others)];
+}
+
+/** How many of these sessions need you or are working, whatever the search. */
+export function statusCounts(sessions: Iterable<Session>, classOf: (s: Session) => InboxClass): { needs: number; working: number } {
   const counts = { needs: 0, working: 0 };
-  for (const group of groups) {
-    for (const s of group.sessions) {
-      const cls = classOf(s);
-      if (cls === 'needs' || cls === 'working') counts[cls]++;
-    }
+  for (const s of sessions) {
+    const cls = classOf(s);
+    if (cls === 'needs' || cls === 'working') counts[cls]++;
   }
   return counts;
 }

@@ -24,7 +24,6 @@
   import { sessionState } from '../../lib/status';
   import { inboxClass, sessionWord } from '../../lib/statusWords';
   import { delegatedParentId, isForeground } from '../../lib/stores/sessionBuckets';
-  import { inboxOrder } from '../threads/threadFamilies'; // ui-guards: allow — shared session family ordering
   import { auth } from '../../lib/stores/auth.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { sessionOrder, applyOrder, applyTokenOrder, ALL_WORKSPACES_ORDER } from '../../lib/stores/sessionOrder.svelte';
@@ -45,9 +44,10 @@
   import AgentsInboxScope from './AgentsInboxScope.svelte';
   import AgentsInboxRow from './AgentsInboxRow.svelte';
   import {
-    buildRepoPathMap, familyScore, filterInboxGroups, groupAgentSessions, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
-    sessionWorkspaceName, statusCounts, visibleInboxThreads, SESSION_GROUPING_LABELS, SESSION_LIST_STATUS_LABELS, type InboxGroup, type SessionGrouping,
+    buildRepoPathMap, byCreated, familyRows, filterInboxGroups, groupAgentSessions, keptOrder, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
+    sessionWorkspaceName, statusCounts, visibleInboxThreads, SESSION_LIST_STATUS_LABELS, type InboxGroup,
   } from './agentsInbox';
+  import { sortLabel, sortMenuItems, type AgentsSort } from './agentsSort';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { ensurePendingKinds, pendingKinds, startThreadFeeds } from './threadFeeds.svelte';
 
@@ -105,12 +105,7 @@
   });
   const collapsed = $derived(new Set(preferences.collapsed));
   function isFiltering(): boolean {
-    return query.trim() !== '' || ws.needsYouFilter || agentsInboxState.workingOnly;
-  }
-  const statusFilter = $derived(ws.needsYouFilter ? 'needs' : agentsInboxState.workingOnly ? 'working' : null);
-  function setStatusFilter(next: 'needs' | 'working' | null): void {
-    ws.needsYouFilter = next === 'needs';
-    agentsInboxState.workingOnly = next === 'working';
+    return query.trim() !== '' || ws.statusFilter !== null;
   }
   function isCollapsed(group: InboxGroup): boolean {
     return group.kind === 'workspace' && collapsed.has(group.key) && !isFiltering();
@@ -168,7 +163,7 @@
   }
   const unread = (s: Session): boolean => ws.unread[s.id] === true && ws.activeSessionId !== s.id;
   const classOf = (s: Session, state = stateOf(s, false)) =>
-    nav && isThread(s) ? nav.threadClass(s, unread(s), state) : inboxClass(state.key, unread(s));
+    s.archived ? 'rest' : nav && isThread(s) ? nav.threadClass(s, unread(s), state) : inboxClass(state.key, unread(s));
   /** A thread's pending requests' kinds (Approval vs Question in its word). */
   const kindsOf = (s: Session): string[] => (isThread(s) ? pendingKinds(s.id) : []);
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
@@ -176,14 +171,14 @@
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
   const matchesText = $derived(sessionMatcher(query, wsName, branchOf));
   const matches = (s: Session): boolean =>
-    (!statusFilter || classOf(s) === statusFilter) && matchesText(s);
+    (!ws.statusFilter || classOf(s) === ws.statusFilter) && matchesText(s);
 
   // Use last-known state for ordering. Reconnecting changes the row's display
   // hint, not its position or group.
   // Sort independently of the query so typing never repeats timestamp parsing,
   // workspace comparisons, or status bucketing.
   const groups = $derived(groupAgentSessions(
-    [...ptyRows, ...threadRows],
+    manualSort || tokensSort ? keptOrder(ownPtyRows, [...ws.scratchSessions, ...threadRows]) : [...ptyRows, ...threadRows],
     (s) => {
       const state = stateOf(s, false);
       return sessionListStatus(state.key, classOf(s, state));
@@ -194,17 +189,9 @@
     (id) => wsName(id),
     recentSort ? 'recent' : 'fixed',
   ));
-  const counts = $derived(statusCounts(groups, (s) => classOf(s)));
   const inbox = $derived(isFiltering() ? filterInboxGroups(groups, matches) : groups);
-  const matchedCount = $derived(inbox.reduce((count, group) => count + group.sessions.length, 0));
-  function orderRows(sessions: readonly Session[]) {
-    // Most groups have no workers. Manual order also intentionally ignores
-    // parent links. In both cases the rows are already in display order.
-    if (manualSort || !sessions.some(delegatedParentId)) {
-      return sessions.map((session) => ({ session, child: false }));
-    }
-    return inboxOrder(sessions, familyScore(sessions, delegatedParentId, grouping === 'workspace' || !(recentSort || tokensSort)), delegatedParentId);
-  }
+  const orderRows = (sessions: readonly Session[]) =>
+    familyRows(sessions, manualSort ? 'flat' : grouping !== 'workspace' && (recentSort || tokensSort) ? 'rise' : 'hold');
   const orderedInbox = $derived(inbox.map((group) => ({ ...group, rows: orderRows(group.sessions) })));
   // Short-circuit historyRows while History fold is closed so long archived lists cost zero per delta.
   const allHistoryRows = $derived.by(() => {
@@ -213,8 +200,14 @@
     return [...ws.archivedAgentSessions, ...archivedThreads];
   });
   const historyRows = $derived(allHistoryRows.filter(matches));
-  const telegram = $derived(ws.telegramSessions.filter(matches));
-  const slack = $derived(ws.slackSessions.filter(matches));
+  const channelRows = (list: Session[]): Session[] => (recentSort ? list : byCreated(list)).filter(matches);
+  const telegram = $derived(channelRows(ws.telegramSessions));
+  const slack = $derived(channelRows(ws.slackSessions));
+  // The counts, the filter and its summary cover the same rows. A chat session
+  // can also be listed with the terminals, hence the sets.
+  const listed = $derived(new Set([...ptyRows, ...threadRows, ...ws.telegramSessions, ...ws.slackSessions]));
+  const counts = $derived(statusCounts(listed, (s) => classOf(s)));
+  const matchedCount = $derived(new Set([...inbox.flatMap((group) => group.sessions), ...telegram, ...slack]).size);
 
   const own = (s: Session): boolean => s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
   const canSelect = (s: Session): boolean => !isThread(s) && ws.canEditSession(s);
@@ -411,32 +404,15 @@
     ctxMenu.show(e, items);
   }
 
-  const sortLabel = $derived((hideThreads ? 'threads hidden · ' : '') + (grouping === 'single'
-    ? sessionOrder.mode === 'manual' ? 'Manual order' : sessionOrder.mode === 'tokens' ? 'Sorted by tokens' : recentSort ? 'Recent activity' : 'Newest first'
-    : grouping === 'none' ? (recentSort ? 'Recent activity' : 'Newest first') : `Grouped by ${SESSION_GROUPING_LABELS[grouping].toLowerCase()}`));
+  const sort = $derived<AgentsSort>({ grouping, mode: sessionOrder.mode, hideThreads });
   function sortMenu(e: MouseEvent): void {
-    const sorts: MenuItem[] = [
-      { label: 'Sort: Newest first', title: 'Rows keep their place', checked: sessionOrder.mode === 'fixed', action: () => sessionOrder.setMode('fixed') },
-      { label: 'Sort: Recent activity', title: 'Rows move when an agent starts, stops or asks', checked: sessionOrder.mode === 'recent', action: () => sessionOrder.setMode('recent') },
-    ];
-    const order: MenuItem[] = multiWorkspace
-      ? [...(Object.keys(SESSION_GROUPING_LABELS) as SessionGrouping[]).map((groupBy) => ({
-          label: `Group by ${SESSION_GROUPING_LABELS[groupBy]}`,
-          checked: grouping === groupBy,
-          action: () => agentsInboxState.patchPreferences({ groupBy }),
-        })), ...(grouping === 'workspace' ? [] : [{ separator: true }, ...sorts])]
-      : [
-          ...sorts,
-          { label: 'Sort: Manual order (drag rows)', checked: manualSort, action: () => sessionOrder.setMode('manual', shownOwn()) },
-          ...(canUsage ? [{ label: 'Sort: Tokens (most first, 30 days)', checked: sessionOrder.mode === 'tokens', action: () => sessionOrder.setMode('tokens') }] : []),
-          { label: 'Reset to newest first', icon: 'refresh', disabled: sessionOrder.mode === 'fixed', action: () => sessionOrder.reset() },
-        ];
-    ctxMenu.showAt(e.currentTarget as HTMLElement, [
-      { label: 'Only what needs you', checked: ws.needsYouFilter, action: () => setStatusFilter(ws.needsYouFilter ? null : 'needs') },
-      { label: 'Hide threads', checked: hideThreads, title: 'Show only terminal sessions in Agents', action: () => agentsInboxState.setHideThreads(!hideThreads) },
-      { separator: true },
-      ...order,
-    ]);
+    ctxMenu.showAt(e.currentTarget as HTMLElement, sortMenuItems({ ...sort, needsOnly: ws.statusFilter === 'needs', canUsage }, {
+      setMode: (mode) => sessionOrder.setMode(mode, mode === 'manual' ? shownOwn() : []),
+      reset: () => sessionOrder.reset(),
+      groupBy: (groupBy) => agentsInboxState.patchPreferences({ groupBy }),
+      needsOnly: (on) => (ws.statusFilter = on ? 'needs' : null),
+      hideThreads: (on) => agentsInboxState.setHideThreads(on),
+    }));
   }
   let searchEl = $state<HTMLInputElement | null>(null);
   let listsEl = $state<HTMLDivElement | null>(null);
@@ -451,8 +427,8 @@
       e.preventDefault();
       listsEl?.querySelector<HTMLElement>('.tr-main')?.focus();
     } else if (e.key === 'Enter') {
-      // A recent delegated worker can bring its parent to the top. Enter
-      // follows the displayed row, just like ArrowDown followed by Enter.
+      // Enter follows the displayed row, just like ArrowDown followed by Enter:
+      // by Recent activity or Tokens a worker can bring its parent to the top.
       const first = orderedInbox.find((g) => !isCollapsed(g))?.rows[0]?.session;
       if (first) {
         e.preventDefault();
@@ -478,7 +454,7 @@
     searchEl?.focus();
   }
   function clearFilters(): void {
-    setStatusFilter(null);
+    ws.statusFilter = null;
     clearSearch();
   }
   let refreshing = $state(false);
@@ -566,7 +542,7 @@
     : staleRow ? { word: 'Stale', tone: '' as const }
     : st.key === 'suspended' ? { word: st.label, tone: '' as const }
     : sessionWord(st, { unread: unread(s), kinds: kindsOf(s) })}
-  {@const cls = s.archived ? 'rest' : classOf(s, groupingState)}
+  {@const cls = classOf(s, groupingState)}
   <AgentsInboxRow
     session={s}
     {child}
@@ -620,14 +596,14 @@
           <Icon name={sel.active ? 'check' : 'square'} size={14} />
         </button>
       {/if}
-      <button type="button" class="icon-btn ai-tool" class:on={(multiWorkspace ? grouping !== 'workspace' : sessionOrder.mode !== 'fixed') || ws.needsYouFilter || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel}" data-testid="agents-sort-toggle" onclick={sortMenu}>
+      <button type="button" class="icon-btn ai-tool" class:on={(multiWorkspace ? grouping !== 'workspace' : sessionOrder.mode !== 'fixed') || ws.statusFilter === 'needs' || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel(sort)}" data-testid="agents-sort-toggle" onclick={sortMenu}>
         <Icon name="filter" size={14} />
       </button>
     </div>
   {/snippet}
   {#snippet filterRow()}
     <AgentsInboxWorkspace onremoved={() => (removedOpen = true)} />
-    <AgentsInboxScope {counts} filter={statusFilter} onfilter={setStatusFilter} />
+    <AgentsInboxScope {counts} filter={ws.statusFilter} onfilter={(next) => (ws.statusFilter = next)} />
   {/snippet}
   {#snippet footer()}
     {#if meterReady}
@@ -648,7 +624,7 @@
       </div>
     {/if}
     {#if isFiltering()}
-      {@const summary = `${statusFilter === 'needs' ? 'Only what needs you · ' : statusFilter ? 'Only working · ' : ''}${matchedCount} of ${plural(ptyRows.length + threadRows.length, 'session')}`}
+      {@const summary = `${ws.statusFilter === 'needs' ? 'Only what needs you · ' : ws.statusFilter ? 'Only working · ' : ''}${matchedCount} of ${plural(listed.size, 'session')}`}
       <div class="ai-filter-note">
         <span use:announceShown={summary} data-testid="agents-match-count">{summary}</span>
         <button type="button" class="btn small ghost" onclick={clearFilters}>Clear</button>
@@ -685,13 +661,13 @@
           </div>
         {:else if group.kind === 'status'}
           <InboxFold label={SESSION_LIST_STATUS_LABELS[group.key]} count={group.sessions.length} sticky>
-            <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/snippet}</WindowedRows>
+            <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child, away })}<div data-session-id={s.id}>{@render row(s, !child || away, child)}</div>{/snippet}</WindowedRows>
           </InboxFold>
         {:else}
-          <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, true, child)}</div>{/snippet}</WindowedRows>
+          <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child, away })}<div data-session-id={s.id}>{@render row(s, !child || away, child)}</div>{/snippet}</WindowedRows>
         {/if}
       {:else}
-        {#if isFiltering()}
+        {#if isFiltering() && matchedCount === 0}
           <div class="ai-empty">
             <p>No sessions match</p>
             <button type="button" class="btn small ghost" onclick={clearFilters}>Clear filter</button>
@@ -700,13 +676,15 @@
       {/each}
     </div>
     {#if telegram.length > 0}
-      <InboxFold label="Telegram" count={telegram.length} expanded={agentsInboxState.telegramOpen} ontoggle={() => (agentsInboxState.telegramOpen = !agentsInboxState.telegramOpen)}>
-        {#if agentsInboxState.telegramOpen}{#each telegram as s (s.id)}{@render row(s)}{/each}{/if}
+      {@const open = agentsInboxState.telegramOpen || ws.statusFilter !== null}
+      <InboxFold label="Telegram" count={telegram.length} expanded={open} ontoggle={ws.statusFilter ? undefined : () => (agentsInboxState.telegramOpen = !agentsInboxState.telegramOpen)}>
+        {#if open}{#each telegram as s (s.id)}{@render row(s)}{/each}{/if}
       </InboxFold>
     {/if}
     {#if slack.length > 0}
-      <InboxFold label="Slack" count={slack.length} expanded={agentsInboxState.slackOpen} ontoggle={() => (agentsInboxState.slackOpen = !agentsInboxState.slackOpen)}>
-        {#if agentsInboxState.slackOpen}{#each slack as s (s.id)}{@render row(s)}{/each}{/if}
+      {@const open = agentsInboxState.slackOpen || ws.statusFilter !== null}
+      <InboxFold label="Slack" count={slack.length} expanded={open} ontoggle={ws.statusFilter ? undefined : () => (agentsInboxState.slackOpen = !agentsInboxState.slackOpen)}>
+        {#if open}{#each slack as s (s.id)}{@render row(s)}{/each}{/if}
       </InboxFold>
     {/if}
     {#if ws.hasArchived || ws.archivedError || historyRows.length > 0}

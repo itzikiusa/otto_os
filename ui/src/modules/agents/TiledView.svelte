@@ -58,14 +58,14 @@
   let threadFilters = $state.raw<Awaited<ReturnType<typeof startThreadFeeds>> | null>(null);
   $effect(() => {
     // Match opened chats with the same data as the Inbox, even if its list is hidden.
-    if (threadFilters || ws.threadPanes.length === 0 || (!ws.needsYouFilter && !agentsInboxState.query.trim())) return;
+    if (threadFilters || ws.threadPanes.length === 0 || (ws.statusFilter !== 'needs' && !agentsInboxState.query.trim())) return;
     let mounted = true;
     void startThreadFeeds().then((modules) => { if (mounted) threadFilters = modules; }, () => {});
     return () => { mounted = false; };
   });
   const ordered = $derived.by(() => {
     const q = agentsInboxState.query.trim().toLowerCase();
-    const needsOnly = ws.needsYouFilter;
+    const needsOnly = ws.statusFilter === 'needs';
     if (!needsOnly && !q) return allOrdered;
     const [threads, nav] = threadFilters ?? [];
     const matchesText = sessionMatcher(
@@ -92,7 +92,7 @@
   });
   function clearFilters(): void {
     agentsInboxState.query = '';
-    ws.needsYouFilter = false;
+    ws.statusFilter = null;
     void focusAppContent();
   }
 

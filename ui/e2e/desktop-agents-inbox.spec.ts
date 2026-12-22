@@ -595,6 +595,93 @@ test('rows keep their place while an agent works and waits, in both scopes', asy
   }
 });
 
+test('in Manual order a thread keeps its place when it works', async ({ page }) => {
+  const threads: string[] = [];
+  for (const title of ['Older chat', 'Newer chat']) {
+    const t = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`, { data: { provider: 'codex', cwd: '/tmp', title } });
+    expect(t.ok(), await t.text()).toBeTruthy();
+    threads.push((await t.json()).id as string);
+  }
+  const titles = () => rows(page).locator('.tr-title').allInnerTexts();
+  const manual = ['Inzaghi', 'Seedorf', 'Pirlo', 'Newer chat', 'Older chat'];
+  try {
+    await page.goto(`/#/agents/${ids.Inzaghi}`);
+    await expect(rows(page)).toHaveCount(5, { timeout: 20_000 });
+    await page.getByTestId('agents-sort-toggle').click();
+    await page.getByRole('menuitemcheckbox', { name: /^Sort: Manual order/ }).click();
+    await expect.poll(titles).toEqual(manual);
+
+    const active = async () => ((await (await ctx.get(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`)).json()) as { id: string; last_active_at: string }[])
+      .sort((a, b) => (a.last_active_at < b.last_active_at ? 1 : -1))[0].id;
+    const p = await ctx.post(`${base}/api/v1/runtime-sessions/${threads[0]}/prompt`, { data: { text: 'hello' } });
+    expect(p.ok(), await p.text()).toBeTruthy();
+    await expect.poll(active).toBe(threads[0]);
+    await page.reload();
+    await expect(rows(page)).toHaveCount(5, { timeout: 20_000 });
+    expect(await titles()).toEqual(manual);
+  } finally {
+    for (const id of threads) await ctx.post(`${base}/api/v1/runtime-sessions/${id}/close`).catch(() => {});
+  }
+});
+
+test('a waiting Telegram session is counted, and its count shows it', async ({ page }) => {
+  const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/sessions`, {
+    data: { kind: 'agent', provider: 'shell', title: 'Telegram ticket', cwd: '/tmp', meta: { origin: 'e2e', source: 'channel', channel: 'telegram' } },
+  });
+  expect(r.ok(), await r.text()).toBeTruthy();
+  const ticket = (await r.json()).id as string;
+  const sockets: { send(frame: string): void }[] = [];
+  await page.routeWebSocket('**/ws/events*', socket => { sockets.push(socket); });
+  await page.goto(`/#/agents/${ids.Inzaghi}`);
+  await expect(rows(page)).toHaveCount(3, { timeout: 20_000 });
+  await expect(page.getByRole('region', { name: 'Telegram' })).toBeVisible();
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  const needs = page.getByTestId('agents-count-needs');
+  await expect(needs).toHaveText('0 needs you');
+  for (const socket of sockets) socket.send(JSON.stringify({ type: 'session_attention', session_id: ticket, workspace_id: wsId, reason: 'prompt_open' }));
+  await expect(needs).toHaveText('1 needs you');
+  // Its folded section opens while the filter is on: the row is what was counted.
+  await needs.click();
+  await expect(page.getByTestId(`agents-row-${ticket}`)).toBeVisible();
+  await expect(page.getByTestId('agents-match-count')).toHaveText('Only what needs you · 1 of 4 sessions');
+  await expect(page.getByText('No sessions match')).toHaveCount(0);
+  await needs.click();
+  await expect(page.getByTestId(`agents-row-${ticket}`)).toHaveCount(0);
+  await expect(rows(page)).toHaveCount(3);
+});
+
+test('a very narrow pane and a worker from another workspace still name their workspace', async ({ page }) => {
+  const other = await seedWorkspace(ctx, base, 'Worker workspace');
+  const workers: string[] = [];
+  for (const workspace of [wsId, other]) {
+    const r = await ctx.post(`${base}/api/v1/workspaces/${workspace}/sessions`, {
+      data: { kind: 'agent', provider: 'shell', title: 'Worker', cwd: '/tmp', meta: { origin: 'e2e', parent_session_id: ids.Pirlo } },
+    });
+    expect(r.ok(), await r.text()).toBeTruthy();
+    workers.push((await r.json()).id as string);
+  }
+  await page.goto(`/#/agents/${ids.Inzaghi}`);
+  await expect(rows(page)).toHaveCount(4, { timeout: 20_000 });
+  const name = await page.getByTestId('agents-current-ws').innerText();
+  const pane = page.locator(`[data-pane-key][data-session="${ids.Inzaghi}"]`).first();
+  const title = pane.locator('.pane-title');
+  await expect(title).not.toHaveAttribute('title', /Workspace:/);
+  await showAll(page).click();
+  await expect(pane.getByTestId('pane-workspace')).toBeVisible();
+  await pane.evaluate(el => { el.style.flex = 'none'; el.style.width = '190px'; });
+  await expect(pane.getByTestId('pane-workspace')).toBeHidden();
+  await expect(title).toHaveAttribute('title', new RegExp(`Workspace: ${name}`));
+
+  // Nested rows name a workspace only when it is not their parent's.
+  await page.getByTestId('agents-sort-toggle').click();
+  await page.getByRole('menuitemcheckbox', { name: 'Group by None' }).click();
+  await expect(page.getByTestId(`agents-row-${workers[1]}`)).toContainText('Worker workspace');
+  await expect(page.getByTestId(`agents-row-${workers[1]}`)).toHaveClass(/child/);
+  await expect(page.getByTestId(`agents-row-${workers[0]}`)).toHaveClass(/child/);
+  await expect(page.getByTestId(`agents-row-${workers[0]}`)).not.toContainText(name);
+  if (SHOTS) for (const s of ['light', 'dark'] as const) { await scheme(page, s); await page.getByTestId('agents-inbox').screenshot({ path: `${SHOTS}/agents-worker-workspace-${s}.png`, animations: 'disabled' }); }
+});
+
 test('a live prompt stays visible on the selected agent and clears when dismissed', async ({ page }) => {
   await page.goto('/#/agents');
   const id = ids.Pirlo;

@@ -233,8 +233,8 @@ class WorkspaceStore {
   operatorPresent = $state(true);
   activeThreadId: Id | null = $state(null);
 
-  /** Sidebar filter toggle: show only sessions that need attention. */
-  needsYouFilter = $state(false);
+  /** The Agents list shows only sessions that need you, or only working ones. */
+  statusFilter: 'needs' | 'working' | null = $state(null);
 
   /** Unread-activity flags: a background (non-active) tab's session finished a
    *  stretch of work (working → idle) or raised "needs you" while the user was

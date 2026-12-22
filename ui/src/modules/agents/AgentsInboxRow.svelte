@@ -10,6 +10,7 @@
 
   interface Props {
     session: Session;
+    /** A nested row passes it only when it differs from its parent's. */
     project: string | null;
     child?: boolean;
     status: StatusWord;
@@ -89,6 +90,8 @@
           <span aria-hidden="true">·</span>
           <span class="ai-where ellipsis" dir="auto">{where}</span>
         {/if}
+      {:else if project}
+        <span class="ai-away ellipsis" dir="auto" title="Workspace: {project}">{project}</span>
       {/if}
     {/snippet}
   </InboxRow>
@@ -123,6 +126,7 @@
   }
   /* The branch or folder gives way before the workspace's name. */
   .ai-where { flex-shrink: 1000; min-width: 0; }
+  .ai-away { flex: 0 1 auto; max-inline-size: 40%; font-size: var(--fs-xs); color: var(--text-dim); }
   @media (hover: none), (pointer: coarse) {
     .ai-check {
       inline-size: 22px;

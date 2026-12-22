@@ -46,7 +46,7 @@
 
   const working = $derived(ws.workingCount + agentRunsWorking.count);
   function showNeedsYou(): void {
-    ws.needsYouFilter = true;
+    ws.statusFilter = 'needs';
     router.go('agents');
   }
 

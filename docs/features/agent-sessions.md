@@ -487,10 +487,13 @@ Return to the bottom and clear the selection to follow output again.
   moves plus every preset are `⌘K` commands.
 - **Sessions list** — The switch above the list shows **All workspaces** or only
   the current one. Under it, **needs you** and **working** count the listed
-  sessions; press a count to show only those, and again to show everything.
+  sessions, Telegram and Slack included; press a count to show only those, and
+  again to show everything.
   Each row names its workspace unless it sits under that workspace's heading, and
-  a session without one says **No workspace**. While All workspaces is on, every
-  pane header names its workspace too.
+  a session without one says **No workspace**. A worker nested under its parent
+  names its workspace when it is not the parent's. While All workspaces is on,
+  every pane header names its workspace too; a very narrow pane has it in the
+  title's tooltip.
 - **Sidebar order** — Rows keep their place. The default order is newest created
   first in both scopes, so an agent that starts, stops or asks changes its status
   word and never its position, and a worker appears under its parent without
@@ -499,7 +502,8 @@ Return to the bottom and clear the selection to follow output again.
   With All workspaces on, the menu groups by workspace, status or nothing;
   without workspace headings it also offers *Newest first* and *Recent activity*.
   Dragging a row switches a single workspace to *Manual order*, where sessions
-  the order has never seen go on TOP by `last_active_at`, newest first.
+  the order has never seen go on TOP, newest created first. Sessions without a
+  workspace and threads follow your terminals there, also newest created first.
   *Reset to newest first* returns to the default. Telegram/Slack lists and
   the All workspaces list cannot be reordered, nor can a filtered list. Persisted
   as `otto_session_order_<ws>` (`otto_session_order_all` for All workspaces); a
