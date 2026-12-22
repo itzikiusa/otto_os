@@ -21,6 +21,9 @@
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import type { Poller } from '../../lib/poll';
+  import { containersLiveMs, containersLiveRun } from './containersLive';
   import { buildContainerCommands } from '../../lib/uiCommands/containers';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { formatBytes } from '../../lib/metric-format';
@@ -153,6 +156,28 @@
       void ctrl.refreshActiveTab();
     });
     return () => ctrl.dispose();
+  });
+
+  // The page follows the engine by itself (`containersLive`), also right after
+  // a tab switch: a list loaded earlier shows at once and refreshes behind.
+  let livePoll: Poller | null = null;
+  $effect(() => {
+    const poll = untrack(() =>
+      pagePollWhileVisible(
+        containersLiveRun(ctrl),
+        { get ms() { return containersLiveMs(ctrl); }, immediate: false },
+        isPageActive,
+      ),
+    );
+    livePoll = poll;
+    return () => {
+      poll.stop();
+      livePoll = null;
+    };
+  });
+  $effect(() => {
+    void ctrl.activeTab;
+    untrack(() => { if (ctrl.status) livePoll?.now({ background: true }); });
   });
 
   $effect(() => {
@@ -425,6 +450,7 @@
                   busy={ctrl.busyIds.has(selectedContainer.id)}
                   dockerCliAvailable={ctrl.status.docker_cli_available}
                   refreshTick={ctrl.detailRefreshTick}
+                  liveTick={ctrl.detailLiveTick}
                   ontabchange={(t) => ctrl.setDetailTab(t)}
                   onaction={(c, act) => void ctrl.handleContainerAction(c, act)}
                 />
