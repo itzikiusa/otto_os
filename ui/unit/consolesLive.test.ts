@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import { componentFunctions } from './componentFunctions.ts';
+import { resetSummary, sortOffsets } from '../src/modules/brokers/groupsUtil.ts';
 import { joinTail, keepIfSame, keepRows, stableKeys } from '../src/lib/quietRead.ts';
 
 const src = (path: string) => new URL('../src/' + path, import.meta.url);
@@ -27,6 +28,8 @@ test('a re-read log tail adds only its new lines; one that no longer meets them 
   assert.equal(joinTail(shown, ['1', '2', '3', '4']), shown);
   assert.deepEqual(joinTail(shown, ['8', '9']), ['8', '9']);
   assert.deepEqual(joinTail(shown, ['2', '3', '4', '5'], 3), ['3', '4', '5']);
+  // Lines that repeat: how many were added still counts.
+  assert.deepEqual(joinTail(['a', 'x', 'x', 'x'], ['x', 'x', 'x', 'x', 'x']), ['a', 'x', 'x', 'x', 'x', 'x']);
 });
 
 test('repeated keys stay unique and follow the item', () => {
@@ -140,7 +143,7 @@ test('a background lag-alert read shows no loading and keeps the rows on failure
   await p;
   assert.equal(s.alerts[0].breached, true);
   fail = true;
-  await s.loadAlerts(true);
+  assert.equal(await s.loadAlerts(true), false);
   assert.equal(s.loadError, null);
   assert.equal(s.alerts.length, 1);
 });
@@ -283,4 +286,191 @@ test('the console’s one timer reads the strip each tick, builds every 30 s, th
     await run!(live());
   }
   assert.deepEqual(n, { strip: 4, pins: 1, builds: 2, tree: 1 });
+});
+
+// ── A failed background read slows its poll down (one per console family) ────
+
+test('Jenkins: a failed strip backs the console off; a failing part slows only itself', async () => {
+  let now = 1_000_000;
+  let run: (s: AbortSignal) => Promise<unknown>;
+  const { startConsoleLive } = loadSource(src('modules/ci/jenkins/jenkinsFollowers.ts'), {
+    '../../../lib/api/client': {}, '../../../lib/poll': {}, './jenkinsExtApi': {}, './jenkinsModel': {},
+    '../../../lib/pagePoll.svelte': { pagePollWhileVisible: (fn: typeof run) => { run = fn; return { stop() {} }; } },
+  }, { Date: class { static now() { return now; } } }, { relative: true });
+  let strip = true;
+  const n = { builds: 0, tree: 0 };
+  startConsoleLive({ strip: async () => strip, pins: async () => true, builds: async () => { n.builds++; return false; }, tree: async () => { n.tree++; return true; } }, () => true);
+  for (let i = 0; i < 8; i++) {
+    now += 15_000;
+    assert.equal(await run!(live()), true);
+  }
+  assert.deepEqual(n, { builds: 2, tree: 2 }, 'builds after 30 s, then 60 s later; the next is due after 120 s');
+  strip = false;
+  assert.equal(await run!(live()), false);
+});
+
+function jenkinsTree(jobsPage: (id: string, o: { folder?: string; offset?: number }) => Promise<unknown>) {
+  const { JenkinsTreeStore } = loadSource(src('modules/ci/jenkins/jenkinsTreeStore.svelte.ts'), {
+    'svelte/reactivity': { SvelteSet: Set }, './jenkinsExtApi': { jenkinsExtApi: { jobsPage } }, '../../../lib/loadError': { loadErrorText: String },
+  }, {}, { relative: true });
+  return new JenkinsTreeStore();
+}
+const folder = (full: string, children?: unknown[]) => ({ name: full.split('/').pop(), full_name: full, kind: 'folder', class: 'folder', ...(children ? { children } : {}) });
+const job = (full: string) => ({ name: full.split('/').pop(), full_name: full, kind: 'pipeline', class: 'pipeline' });
+
+test('Jenkins: jobs brought by "Load more" stay after a background refresh', async () => {
+  const s = jenkinsTree(async (_id, o) => {
+    if (!o.folder) return { jobs: [folder('a', [folder('a/b')])], has_more: false };
+    return o.offset ? { jobs: [job('a/b/3')], has_more: false } : { jobs: [job('a/b/1'), job('a/b/2')], has_more: true, next_offset: 2 };
+  });
+  const names = () => s.tree[0].children[0].children.map((j: { name: string }) => j.name);
+  await s.load('c', () => true);
+  await s.expand('c', s.tree[0].children[0], () => true);
+  await s.loadMoreFolder('c', s.tree[0].children[0], () => true);
+  assert.deepEqual(plain(names()), ['1', '2', '3']);
+  assert.equal(await s.refresh('c', () => true, null), true);
+  assert.deepEqual(plain(names()), ['1', '2', '3']);
+});
+
+test('Jenkins: an open folder that fails shows no loading in the background; an unreachable controller is reported', async () => {
+  let down = false;
+  const s = jenkinsTree(async (_id, o) => {
+    if (o.folder || down) throw new Error('denied');
+    return { jobs: [folder('a')], has_more: false };
+  });
+  await s.load('c', () => true);
+  await s.expand('c', s.tree[0], () => true);
+  const shown = s.folderErrors.a;
+  assert.ok(shown);
+  let marks = 0;
+  const add = s.folderLoading.add.bind(s.folderLoading);
+  s.folderLoading.add = (v: string) => { marks++; return add(v); };
+  await s.refresh('c', () => true, null);
+  assert.equal(marks, 0);
+  assert.equal(s.folderErrors.a, shown);
+  down = true;
+  assert.equal(await s.refresh('c', () => true, null), false);
+  assert.equal(s.tree.length, 1);
+});
+
+test('Jenkins: a background builds read clears the error above the list and reports a failure', async () => {
+  let fail = false;
+  const s = componentFunctions(src('modules/ci/jenkins/JenkinsConsole.svelte'), ['loadJobBuilds'], {
+    ctrl: { id: 'c' }, selected: 'j', jobSeq: 0, jobView: { builds: [{ number: 1 }] }, jobError: 'timeout', paramsOpen: false, mounted: true, mem: {},
+    buildStore: { number: 1 }, historyStore: { open() {} }, freshJob: () => () => {}, keepJob() {}, isCtrl: () => () => true,
+    loadJob: async () => { s.jobView = { builds: [] }; s.jobError = ''; },
+    jenkinsExtApi: { job: async () => { if (fail) throw new Error('down'); return { builds: [{ number: 2 }] }; } },
+  });
+  assert.equal(await s.loadJobBuilds(true), true);
+  assert.equal(s.jobError, '');
+  fail = true;
+  assert.equal(await s.loadJobBuilds(true), false);
+  assert.equal(s.jobView.builds[0].number, 2);
+  // The first read failed, so there is no job on the page yet: read it again.
+  s.jobView = null;
+  s.jobError = 'timeout';
+  assert.equal(await s.loadJobBuilds(true), true);
+  assert.ok(s.jobView);
+});
+
+test('GitHub: failed background reads of workflows and run details are reported', async () => {
+  const wf = componentFunctions(src('modules/ci/github/GhaConsole.svelte'), ['loadWorkflows'], {
+    connId: 'g', memFor: () => wf.m, m: { workflows: new Map([['r', []]]) }, workflows: null, keepIfSame, loadErrorText: String,
+    ghaApi: { workflows: async () => { throw new Error('rate limited'); } },
+  });
+  assert.equal(await wf.loadWorkflows('g', 'r', true), false);
+  assert.deepEqual(plain(wf.m.workflows.get('r')), []);
+  const rd = componentFunctions(src('modules/ci/github/GhaReads.svelte'), ['load'], {
+    rev: 0, tab: 'summary', connection: 'g', run: { repo: 'r', id: 1 }, attempt: 1, data: { annotations: [] }, error: '', loading: false, keepIfSame, loadErrorText: String,
+    ghaApi: { annotations: async () => { throw new Error('rate limited'); } },
+  });
+  assert.equal(await rd.load(true), false);
+  assert.equal(rd.error, '');
+});
+
+test('Kafka: failed background reads are reported; an open group says so at once with "5s auto", else the second time', async () => {
+  const { showDetailError, followGroups } = loadSource(src('modules/brokers/groupsLive.ts'), {
+    '../../lib/pagePoll.svelte': { pagePollWhileVisible: (run: () => unknown) => { runs.push(run); return { stop() {} }; } },
+  }, {}, { relative: true });
+  const runs: (() => unknown)[] = [];
+  let ready = false;
+  followGroups({ active: () => true, fast: true, list: { ready: () => true, read: async () => false }, detail: { ready: () => ready, read: async () => false } });
+  assert.equal(await runs[0](), false);
+  assert.equal(await runs[1](), true, 'nothing to read is no failure');
+  ready = true;
+  assert.equal(await runs[1](), false);
+  assert.deepEqual([showDetailError(1, true), showDetailError(1, false), showDetailError(2, false)], [true, false, true]);
+
+  let fail = true;
+  const s = componentFunctions(src('modules/brokers/GroupsTab.svelte'), ['refreshDetail', 'loadGroups', 'clearLagTimer', 'scheduleLagPoll'], {
+    cluster: { id: 'c' }, selected: 'g', detail: { group_id: 'g', total_lag: 5 }, detailError: null, detailLoading: false, detailFetchSeq: 0, detailSession: 0, detailFails: 0, autoRefresh: true,
+    groups: [], listRequest: 0, catalogGen: 0, lagSeq: 0, lagTimer: null, loading: false, accessDenied: false, loadError: null, ApiError: class {}, nextLagPoll: () => null,
+    keepIfSame, showDetailError, mergeCatalog: (_: unknown, n: unknown) => n, loadErrorText: String,
+    api: { get: async () => { if (fail) throw new Error('unreachable'); return { group_id: 'g', total_lag: 6, groups: [] }; } },
+  });
+  assert.equal(await s.refreshDetail('g', true), false);
+  assert.ok(s.detailError, 'a frozen lag must not look live');
+  assert.equal(s.detail.total_lag, 5);
+  assert.equal(await s.loadGroups(0, true), false);
+  fail = false;
+  assert.equal(await s.refreshDetail('g', true), true);
+  assert.equal(s.detailError, null);
+  assert.equal(await s.loadGroups(0, true), true);
+});
+
+test('Kubernetes: a failed table, namespace or feature read is reported to its own poll', async () => {
+  const runs: (() => Promise<unknown>)[] = [];
+  const { followCluster } = loadSource(src('lib/k8s/clusterFollow.ts'), {
+    '../poll': { pollWhileVisible: (run: () => Promise<unknown>) => { runs.push(run); return { stop() {} }; } }, './resourcePoll': { resourcesPollMs: () => 10_000 },
+  }, {}, { relative: true });
+  const k = { clusterId: 'c', k9sSessionId: null, rows: [], rowsLoading: false, rowsLoadedAt: null, lastLoadMs: 0, namespacesReadAt: 0, rowsError: '', loadResources: async () => {}, loadNamespaces: async () => false, loadCapabilities: async (): Promise<unknown> => null };
+  followCluster(k);
+  assert.equal(await runs[0](), true);
+  k.rowsError = 'refused';
+  for (const run of runs) assert.equal(await run(), false);
+  k.loadCapabilities = async () => ({});
+  assert.equal(await runs[2](), true);
+
+  const { k8s } = kube({ capabilities: async () => ({ metrics_server: false }) });
+  k8s.capabilities = { c: { server_version: 'v1' } };
+  assert.equal(await k8s.loadCapabilities('c', true, true), null, 'no API server reached');
+});
+
+test('AWS: a failed sign-in check is remembered for the poll until one succeeds', async () => {
+  let fail = true;
+  const aws = loadSource(src('lib/stores/aws.svelte.ts'), {
+    '../connectionLabels': { connectionLabels: () => ({}) }, './resource-access.svelte': { resourceAccess: { subscribe() {} } },
+    '../api/aws': { awsApi: { permissions: async () => { if (fail) throw new Error('down'); return { checked_at: '', services: {} }; } } },
+    '../api/client': {}, '../lazyModule': { announceModule() {} },
+  }, {}, { relative: true }).aws;
+  await aws.loadPermissions('a');
+  assert.equal(aws.permFailed.has('a'), true);
+  fail = false;
+  await aws.loadPermissions('a');
+  assert.equal(aws.permFailed.has('a'), false);
+});
+
+test('Containers: a slow engine still updates the open container; reads never overlap', async () => {
+  let reads = 0;
+  let answer: (v: unknown) => void = () => {};
+  const s = componentFunctions(src('modules/containers/ContainerDetail.svelte'), ['refreshDetailQuietly'], {
+    tab: 'overview', loading: false, loadSeq: 0, container: { id: '1' }, liveTick: 1, refreshTick: 0, detail: { id: '1', state: 'running' }, error: null, inspecting: false, keepIfSame,
+    loadedForId: '1', detailTick: 0, detailLive: 0, inLane: (_: string, f: () => unknown) => f(),
+    containersApi: { inspect: () => { reads++; return new Promise((r) => { answer = r; }); } },
+  });
+  const p = s.refreshDetailQuietly();
+  s.liveTick = 2; // the list was read again meanwhile
+  await s.refreshDetailQuietly();
+  assert.equal(reads, 1);
+  answer({ id: '1', state: 'exited' });
+  await p;
+  assert.equal(s.detail.state, 'exited');
+});
+
+test('Kafka: the reset confirm names the target and the previewed change; offsets sort by lag without touching the answer', () => {
+  assert.equal(resetSummary('to latest', null), 'Reset to latest · Not previewed — use Preview to see the per-partition change first.');
+  assert.match(resetSummary('to latest', { partitions: [{}, {}], total_lag_before: 5, total_lag_after: 0 } as any), /^Reset to latest · 2 partitions · lag 5 → 0$/);
+  const rows = [{ lag: 1 }, { lag: 9 }] as any[];
+  assert.deepEqual(sortOffsets(rows, true).map((r) => r.lag), [9, 1]);
+  assert.deepEqual(rows.map((r) => r.lag), [1, 9]);
 });
