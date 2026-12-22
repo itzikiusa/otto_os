@@ -2,13 +2,39 @@
   // Ship: before a pull request exists, a way into the Open pull request sheet
   // (preview → confirm, always — even hands-off never opens one by itself);
   // after, the PR's number, title and state linking out. Otto never merges.
+  //
+  // Merged or closed on the Git host: nobody tells Otto, so while this view is
+  // showing it asks the host on open and every two minutes, until the pull
+  // request is merged or closed. A failed read keeps the last known state.
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
   import { openExternal } from '../../lib/external';
-  import type { FactoryItemDetail } from '../../lib/api/types';
+  import { untrack } from 'svelte';
+  import { gitApi } from '../../lib/api/git';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import type { FactoryItemDetail, FactoryPrRef } from '../../lib/api/types';
+  import { prStateOnHost } from './factoryModel';
   import PrSheet from './PrSheet.svelte';
 
   let { item }: { item: FactoryItemDetail } = $props();
   let sheet = $state(false);
+  const isPageActive = usePageActive();
+  let onHost = $state.raw<{ url: string; state: FactoryPrRef['state'] } | null>(null);
+  const prState = $derived(item.pr && onHost?.url === item.pr.url ? onHost.state : item.pr?.state);
+  const following = $derived(item.pr && prState !== 'merged' && prState !== 'closed' ? item.pr.url : null);
+  $effect(() => {
+    if (!following) return;
+    const poll = untrack(() => pagePollWhileVisible(() => readHost(), { ms: 120_000 }, isPageActive));
+    return () => poll.stop();
+  });
+  async function readHost(): Promise<boolean> {
+    const { pr, repo_id } = item;
+    if (!pr) return true;
+    const host = repo_id ? await gitApi.prs.get(repo_id, pr.number).catch(() => null) : null;
+    if (!host) return false;
+    onHost = { url: pr.url, state: prStateOnHost(pr, host) };
+    return true;
+  }
   const STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
   const ready = $derived(item.stages.find((s) => s.stage === 'review')?.status === 'done' || item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
 </script>
@@ -16,10 +42,10 @@
 <div class="ship" data-testid="view-ship">
   {#if item.pr}
     <div class="pr-card">
-      <StatusGlyph status={item.pr.state === 'merged' ? 'success' : item.pr.state === 'closed' ? 'idle' : 'running'} size={16} />
+      <StatusGlyph status={prState === 'merged' ? 'success' : prState === 'closed' ? 'idle' : 'running'} size={16} />
       <div class="pr-text">
         <button type="button" class="link" onclick={() => item.pr && void openExternal(item.pr.url)}>#{item.pr.number} {item.pr.title}</button>
-        <span class="dim">{STATE[item.pr.state]}</span>
+        <span class="dim">{STATE[prState ?? item.pr.state]}</span>
       </div>
     </div>
   {:else}

@@ -1,6 +1,7 @@
 // Factory's live store: the workspace's queue (list rows) and the work items
 // a page holds open. Event-driven, never a fast poll:
-//  - every `factory_item_updated` of the workspace on screen refetches that
+//  - every `factory_item_updated` of the workspace on screen, or of an item a
+//    page holds open (a link, a reload: no list was loaded), refetches that
 //    item; the detail carries its list row, so one GET refreshes both
 //    (`deleted: true` drops both);
 //  - a socket resync, and a 30 s fallback while the socket is down, come from
@@ -44,7 +45,8 @@ class FactoryStore {
 
   onEvent(ev: LiveEvent): void {
     const id = typeof ev.item_id === 'string' ? ev.item_id : null;
-    if (!id || ev.workspace_id !== this.listWs) return;
+    // An item opened by a link has no list behind it: follow it all the same.
+    if (!id || (ev.workspace_id !== this.listWs && !this.details[id] && !this.itemSeq.has(id))) return;
     if (ev.deleted === true) {
       this.drop(id);
       return;
