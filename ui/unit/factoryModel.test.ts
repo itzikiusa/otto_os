@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { costLabel, defaultView, groupQueue, filterItems, isNewer, itemWord, nowLine, overLimit, shownStages, stageStatusWord, startActions, stoppedLine, trackText, upsertRow, workTime, workTimeTitle } from '../src/modules/factory/factoryModel.ts';
-import { agentTime, agentTitle, checkRunBy, quietLabel, reportMarkdown } from '../src/lib/components/run/runFormat.ts';
+import { agentTime, agentTitle, checkRunBy, checkWord, quietLabel, reportMarkdown } from '../src/lib/components/run/runFormat.ts';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
 const row = (id: string, state: string, extra: Record<string, unknown> = {}) => ({ id, state, updated_at: '2026-12-21T11:00:00Z', finished_at: null, rev: 1, ...extra }) as never;
@@ -134,4 +134,11 @@ test('a check that runs no command says who judged it', () => {
   assert.equal(c({ run_by: null }), 'Checked by a person');
   assert.equal(c({ run_by: null, status: 'pending' }), 'Not checked yet');
   assert.equal(c({ kind: 'command', command: 'npm test' }), 'Run by the agent, observed by Otto');
+});
+
+test('a check that ran but waits for its verdict does not read as never run', () => {
+  assert.equal(checkWord({ status: 'pending' }).word, 'Not run');
+  assert.equal(checkWord({ status: 'pending', run_by: 'otto', exit_code: 0 }).word, 'Not judged yet');
+  assert.equal(checkWord({ status: 'pending', run_by: 'agent', exit_code: null }).word, 'Not judged yet');
+  assert.equal(checkWord({ status: 'passed', run_by: 'otto', exit_code: 0 }).word, 'Passed');
 });

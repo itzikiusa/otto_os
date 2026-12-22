@@ -57,7 +57,7 @@
     </thead>
     <tbody>
       {#each checks as c (c.id)}
-        {@const w = checkWord(c.status)}
+        {@const w = checkWord(c)}
         {@const what = proves?.(c) ?? null}
         {@const expanded = open.has(c.id)}
         <tr class="ev-row" class:focused={c.id === focusId} data-check={c.id} data-status={c.status}>
