@@ -318,7 +318,8 @@ test('jenkins: a build started by a push and a new job appear; the filter being 
   await expect(page.getByTestId('jk-history')).toContainText('#7');
   await page.getByTestId('jk-filter').fill('team/');
   w.pushed = true;
-  for (let i = 0; i < 5; i++) await pass(page, 17);
+  // One jump: several in a row would carry a read in flight past its 20 s deadline.
+  await pass(page, 70);
   await expect(page.getByTestId('jk-job-team/brand-new')).toBeVisible();
   await expect(page.getByTestId('jk-filter')).toHaveValue('team/');
   // Pinned in another window, with no pin here before.

@@ -56,7 +56,8 @@ test('X9/X10: opt-in boundary keeps default route intact, makes zero automatic c
   const forbiddenWrites: string[] = [];
   page.on('request', (req) => {
     const u = req.url();
-    if (u.includes('/api/v1/') && /\/(usage\/limits|k8s\/monitor\/overview|insights\/reports|jenkins\/pins|personal-agents)/.test(u)) {
+    // The app-wide "agents working" count is read on every page, not by the briefing.
+    if (new URL(u).pathname !== '/api/v1/personal-agents/runs/active' && u.includes('/api/v1/') && /\/(usage\/limits|k8s\/monitor\/overview|insights\/reports|jenkins\/pins|personal-agents)/.test(u)) {
       briefingFetches.push(u);
     }
     if (u.includes('/api/v1/') && req.method() !== 'GET' && /\/(run|decide|claude-check|notifications\/send|chat-session|build)/.test(u)) {
