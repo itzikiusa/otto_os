@@ -36,16 +36,20 @@ test('a report published elsewhere joins the list without a loading state or a n
   assert.equal(store.selectedKey, KEY);
 });
 
-test('a failed refresh keeps the reports and the schedule', async () => {
+test('a failed refresh keeps the reports and the schedule, and says so above them', async () => {
   let down = false;
   const answer = <T>(v: T) => async () => { if (down) throw new Error('offline'); return v; };
   const { store } = fixture({ listReports: answer([day('2026-11-23')]), getConfig: answer({ daily: true }), activeRuns: answer([]) });
   await store.load();
   down = true;
-  await store.follow(null);
+  assert.equal(await store.follow(null), false);
   assert.equal(store.reports.length, 1);
-  assert.equal(store.loadError, null);
   assert.equal(store.schedule.daily, true);
+  assert.equal(store.loading, false);
+  assert.match(store.loadError, /offline/);
+  down = false;
+  assert.equal(await store.follow(null), true);
+  assert.equal(store.loadError, null, 'gone with the next good read');
 });
 
 test('a failed refresh says so to the poll, which then backs off', async () => {
