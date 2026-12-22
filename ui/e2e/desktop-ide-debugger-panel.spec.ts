@@ -168,7 +168,11 @@ test.describe('Desktop IDE — the debugger panel during a session', () => {
       await expect(panel.locator('[data-testid="ide-debug-var-row"][data-var-name="total"]'), 'total 0 → 2 is marked changed').toHaveClass(/is-changed/);
       await shot(page, 'after-step-expansion-kept-dark.png');
 
-      // Evaluate between "tick 0" and "tick 1".
+      // Evaluate between "tick 0" and "tick 1": the program's output reaches the
+      // console on its own, so see "tick 0" there first.
+      await panel.getByTestId('ide-debug-subtab-console').click();
+      await expect(page.getByTestId('ide-debug-console-full').locator('[data-testid="ide-console-line"]', { hasText: /^tick 0$/ })).toHaveCount(1, { timeout: 10_000 });
+      await panel.getByTestId('ide-debug-subtab-debugger').click();
       const evalInput = panel.getByRole('textbox', { name: 'Evaluate expression' });
       await evalInput.fill('i * 10');
       await evalInput.press('Enter');

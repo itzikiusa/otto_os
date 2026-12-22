@@ -116,6 +116,9 @@ test.describe('Desktop IDE tree: ignored files + file nesting', () => {
   test('opening go.sum reveals it under go.mod', async ({ page }) => {
     await bootIde(page, 'go.sum');
     await expect(page.locator('.ide-tab').first()).toBeVisible({ timeout: 20_000 });
+    // The tree follows the open file only when asked to (off by default).
+    await page.getByTestId('ide-project-tree-more').click();
+    await page.getByRole('menuitemcheckbox', { name: 'Always select opened file', exact: true }).click();
     const sum = row(page, 'go.sum');
     await expect(sum).toBeVisible();
     await expect(sum).toHaveAttribute('aria-selected', 'true');

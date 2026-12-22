@@ -94,7 +94,7 @@ test.describe('Desktop IDE editor wave 2', () => {
     const rows = modal.getByTestId('ide-local-history-row');
     const revert = page.getByTestId('ide-local-history-restore');
     // The newest entry (v2) is the file itself: the modal moves on to v1.
-    await expect(rows.nth(1)).toHaveClass(/active/, { timeout: 10_000 });
+    await expect(rows.nth(1)).toHaveAttribute('aria-current', 'true', { timeout: 10_000 });
     await expect(page.getByTestId('ide-compare-identical-banner')).toHaveCount(0);
     await expect(revert).toBeEnabled();
 

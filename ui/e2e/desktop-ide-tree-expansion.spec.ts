@@ -151,14 +151,16 @@ test.describe('Desktop IDE tree: folders stay as the person left them', () => {
     await page.evaluate(() => { location.hash = '#/home'; });
     await expect(page.getByTestId('ide-project-tree')).toBeHidden({ timeout: 10_000 });
     await page.evaluate(() => { location.hash = '#/ide'; });
-    await expect(row(page, 'many')).toHaveAttribute('aria-expanded', 'true', { timeout: 20_000 });
+    // Scrolled past the folder's own row: its files show that it is open.
+    await expect(row(page, 'many/f030.ts')).toBeVisible({ timeout: 20_000 });
     await expect.poll(scrollTop).toBe(600);
     await page.evaluate((p) => { location.hash = `#/ide?root=${encodeURIComponent(p)}`; }, other);
     await expandTreeRoot(page, other);
     await expect(row(page, 'README.md', other)).toBeVisible({ timeout: 20_000 });
     await expect.poll(scrollTop).toBe(0);
     await page.evaluate((p) => { location.hash = `#/ide?root=${encodeURIComponent(p)}`; }, root);
-    await expect(row(page, 'many')).toHaveAttribute('aria-expanded', 'true', { timeout: 20_000 });
+    // Scrolled past the folder's own row: its files show that it is open.
+    await expect(row(page, 'many/f030.ts')).toBeVisible({ timeout: 20_000 });
     await expect.poll(scrollTop).toBe(600);
   });
 
