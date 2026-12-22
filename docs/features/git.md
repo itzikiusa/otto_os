@@ -74,6 +74,8 @@ surfaces a temporary **Resolve conflicts** view.
 In **History → Changes**, open a file and choose **Prepare this diff for an agent**.
 The preview includes that file's displayed diff and surrounding lines. The action
 requires a complete text diff. Summary-only and binary files stay read-only.
+**Focus** re-reads your issues every two minutes and the pull requests about
+every six while it is on screen; **Refresh** asks at once.
 In **Focus**, open an issue and choose **Prepare this issue for an agent**.
 The draft includes the key, summary, type, status and description.
 Editors with a **Send to agent** selection button use this preview too.
@@ -347,8 +349,6 @@ its path is among them, and only while the window is visible — a
 visible-but-unfocused window (the diff beside your editor) refreshes live too;
 a hidden window catches up once when it shows again.
 
-**Forge reads are cached.** PR list, PR detail (comments, reviews,
-discussions), PR commits and CI reads go through a per-account ETag cache: a
 **Every list on the page follows the repository.** Stashes, worktrees,
 submodules, remotes, tags, bisect and the reflog in **Recovery** are read again,
 quietly, when something moves them in a terminal or an agent does — also in an
@@ -362,6 +362,8 @@ live, and the daemon watches 32 at a time (least recently used first out); past
 that a row shows its last known state until it is opened. After a lost
 connection, a daemon restart or a sleep, everything on screen is read again once.
 
+**Forge reads are cached.** PR list, PR detail (comments, reviews,
+discussions), PR commits and CI reads go through a per-account ETag cache: a
 repeat within 15 s makes no request, an older entry revalidates with
 `If-None-Match` (a GitHub 304 costs no rate-limit budget), and every write Otto
 makes to a repository (comment, approve, merge, …) clears that repository's
@@ -791,7 +793,8 @@ in parallel too).
 ### Reading a PR that keeps moving
 
 - **The files follow a push.** While a PR is open its detail is re-read every
-  couple of minutes. When the head moved (someone pushed), the file list, the
+  couple of minutes, with its checks (every time while they run or fail, every
+  ten minutes once they passed). When the head moved (someone pushed), the file list, the
   Files panel and the diff are re-read at the new head right away — before,
   they stayed on the old head until **Refresh**, while the PR list's stats and
   every file opened afterwards were already read at the new one. The header

@@ -23,6 +23,7 @@
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { emptyPrList, freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
   import { fetchFocusPrs } from './focusPrLoader'; import { fmtLocalDateTime } from '../../lib/dateFmt';
+  import { workTree, type WorkNode } from './focusWork'; import { useFocusLive } from './focusLive.svelte';
 
   let prRows = $state.raw<PrRow[]>([]);
   let prsLoading = $state(true);
@@ -33,16 +34,17 @@
   let prsRevision = 0;
   let prsAbort: AbortController | null = null;
 
-  async function loadPrs(force = false): Promise<void> {
-    const hit = !force && freshPrs(prCandidateRepos(git.allRepos));
+  /** `quiet`: the background re-read — no loading state, and a failure or a
+   *  half-read list leaves the rows alone. */
+  async function loadPrs(force = false, quiet = false): Promise<void> {
+    const hit = !force && !quiet && freshPrs(prCandidateRepos(git.allRepos));
     if (hit) return void ({ rows: prRows, errors: prErrors, handles: myHandles } = hit, (prsLoading = false));
     prsAbort?.abort();
     const ctl = new AbortController();
     prsAbort = ctl;
     const rev = ++prsRevision;
     const stale = () => ctl.signal.aborted || rev !== prsRevision;
-    prsLoading = true;
-    prErrors = 0;
+    if (!quiet) { prsLoading = true; prErrors = 0; }
     try {
       if (!git.allReposLoaded) await git.loadAllRepos();
       if (stale()) return;
@@ -57,12 +59,15 @@
         isStale: stale,
         bgGet: (path, sig) => api.bg.get(path, sig),
         onIncremental: (rows, errors) => {
+          if (quiet) return;
           prRows = rows;
           prErrors = errors;
           if (rows.length > 0) prsLoading = false;
         },
       });
       if (!res || stale()) return;
+      if (quiet && res.rows.length === 0 && res.errors > 0) return;
+      if (res.stale && !quiet) live.renewing();
       prErrors = res.errors;
       prRows = res.rows;
       savePrs(candidates, res.rows, res.errors, myHandles);
@@ -89,14 +94,14 @@
   let workLoading = $state(true);
   let workError = $state<string | null>(null);
 
-  async function loadAccounts(): Promise<void> {
-    accountsError = null;
-    workLoading = true;
+  async function loadAccounts(quiet = false): Promise<void> {
+    if (!quiet) { accountsError = null; workLoading = true; }
     try {
       issueAccounts = await listIssueAccounts();
-      if (!issueAccountId && issueAccounts[0]) issueAccountId = issueAccounts[0].id;
+      accountsError = null;
+      if (!issueAccounts.some((a) => a.id === issueAccountId)) issueAccountId = issueAccounts[0]?.id ?? '';
     } catch (e) {
-      accountsError = providerErrorText(e) || 'The account service did not answer.';
+      if (!quiet) accountsError = providerErrorText(e) || 'The account service did not answer.';
     } finally {
       if (issueAccounts.length === 0) workLoading = false;
     }
@@ -104,15 +109,15 @@
 
   let workRevision = 0;
 
-  async function loadWork(accountId: string): Promise<void> {
+  async function loadWork(accountId: string, quiet = false): Promise<void> {
     const revision = ++workRevision;
-    workLoading = true;
-    workError = null;
+    if (!quiet) { workLoading = true; workError = null; }
     try {
       const next = await myWork(accountId);
-      if (revision === workRevision && accountId === issueAccountId) work = next;
+      if (revision === workRevision && accountId === issueAccountId) { work = next; workError = null; }
     } catch (e) {
       if (revision !== workRevision || accountId !== issueAccountId) return;
+      if (quiet) throw e;
       work = [];
       workError = providerErrorText(e);
     } finally {
@@ -120,6 +125,14 @@
     }
   }
 
+  const live = useFocusLive({
+    prs: () => (prsLoading ? Promise.resolve(true) : loadPrs(false, true).then(() => true, () => false)),
+    work: async () => {
+      if (!issueAccountId || workLoading) return true;
+      return Promise.all([loadWork(issueAccountId, true), refreshQuick()]).then(() => true, () => false);
+    },
+    accounts: () => loadAccounts(true),
+  });
   $effect(() => {
     // Once per mount: loadPrs reads git.allReposLoaded, whose flip re-ran both (a Retry replaced mid-click).
     untrack(() => { void loadPrs(); void loadAccounts(); });
@@ -137,66 +150,7 @@
     return () => { workRevision++; };
   });
 
-  // Hierarchy: project → (parent group | top-level issue) → children.
-  interface WorkNode {
-    issue: MyWorkIssue;
-    children: WorkNode[];
-  }
-  interface ParentGroup {
-    key: string;
-    summary: string;
-    type: string;
-    /** True when the parent itself is one of MY issues (renders as a node). */
-    children: WorkNode[];
-  }
-  interface ProjectGroup {
-    key: string;
-    name: string;
-    groups: ParentGroup[];
-    loose: WorkNode[];
-  }
-
-  const projects = $derived.by((): ProjectGroup[] => {
-    const byKey = new Map<string, WorkNode>();
-    for (const w of work) byKey.set(w.key, { issue: w, children: [] });
-
-    const projs = new Map<string, ProjectGroup>();
-    const projOf = (w: MyWorkIssue): ProjectGroup => {
-      let p = projs.get(w.project_key);
-      if (!p) {
-        p = { key: w.project_key, name: w.project_name, groups: [], loose: [] };
-        projs.set(w.project_key, p);
-      }
-      return p;
-    };
-
-    for (const w of work) {
-      const node = byKey.get(w.key)!;
-      if (w.parent_key && byKey.has(w.parent_key)) {
-        // Parent is also mine → nest directly under it.
-        byKey.get(w.parent_key)!.children.push(node);
-        continue;
-      }
-      const proj = projOf(w);
-      if (w.parent_key) {
-        // Parent exists but isn't mine → synthetic group header (epic/story).
-        let g = proj.groups.find((g) => g.key === w.parent_key);
-        if (!g) {
-          g = {
-            key: w.parent_key,
-            summary: w.parent_summary ?? w.parent_key,
-            type: w.parent_type ?? '',
-            children: [],
-          };
-          proj.groups.push(g);
-        }
-        g.children.push(node);
-      } else {
-        proj.loose.push(node);
-      }
-    }
-    return [...projs.values()];
-  });
+  const projects = $derived(workTree(work));
 
   // ── Issue quick view: the page's Detail pane (inline while the lists keep
   // their room, else a right sheet; ⌥⌘B reopens the last issue) ─────────────
@@ -226,6 +180,14 @@
     } finally {
       if (revision === quickRevision) quickLoading = false;
     }
+  }
+
+  /** The open issue follows its row; a failed read keeps what is shown. */
+  async function refreshQuick(): Promise<void> {
+    const key = quickKey, accountId = issueAccountId, revision = quickRevision;
+    if (!key || quickLoading) return;
+    const next = await getIssue(accountId, key);
+    if (revision === quickRevision && accountId === issueAccountId) { quickIssue = next; quickError = null; }
   }
 
   function closeQuick(): void {

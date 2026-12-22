@@ -33,7 +33,7 @@
   import { notePrHead, onPrWhitespaceChange, prDiffFileLoader, prDiffHead, prDiffSummary, prIgnoreWhitespace, repoDiffFileLoader } from '../../lib/diff/diff-load';
   import PrConversation from './PrConversation.svelte';
   import { providePrCommentActions } from './pr-comment-ctx';
-  import { EMPTY_CHECKS, getCachedPrChecks, setCachedPrChecks } from './prChecksCache';
+  import { checksDue, EMPTY_CHECKS, getCachedPrChecks, setCachedPrChecks } from './prChecksCache';
   import { createCommentOps } from './pr-comment-ops';
   import { withdrawMyReview } from './pr-review-ops';
   import ReviewPanel from './ReviewPanel.svelte';
@@ -238,18 +238,18 @@
     } finally { if (commitsAbort === ctl) commitsAbort = null; }
   }
 
-  let checksForKey = '', checksLoading = $state(false), checksError = $state<string | null>(null), checksSeq = 0;
+  let checksForKey = '', checksLoading = $state(false), checksError = $state<string | null>(null), checksSeq = 0, checksAt = 0;
   const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: (checksForKey === `${repoId}#${p.number}@${p.head_sha ?? ''}` ? checks?.ci.state : null) ?? p.ci_status ?? null });
-  async function loadChecks(rid: string, num: number, fresh = false): Promise<void> {
-    const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !fresh ? getCachedPrChecks(key) : null;
-    const seq = ++checksSeq; checksError = null;
-    if (hit || (!fresh && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
-    checksLoading = true; checks = null;
+  async function loadChecks(rid: string, num: number, fresh = false, quiet = false): Promise<void> { // quiet: the poll, behind what is shown
+    const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !fresh && !quiet ? getCachedPrChecks(key) : null;
+    const seq = ++checksSeq; checksAt = Date.now(); if (!quiet) checksError = null;
+    if (hit || (!fresh && !quiet && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
+    if (!quiet) { checksLoading = true; checks = null; }
     try {
       const c = await api.bg.get<PrChecksResp>(`/repos/${encodeURIComponent(rid)}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
       if (disposed || seq !== checksSeq || rid !== repoId || num !== number) return;
       setCachedPrChecks(key, c); checks = c; checksError = null; if (pr) onloaded?.(forRow(pr));
-    } catch (e) { if (!disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e); }
+    } catch (e) { if (!quiet && !disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e); }
     finally { if (!disposed && seq === checksSeq) checksLoading = false; }
   }
   $effect(() => {
@@ -278,7 +278,7 @@
         const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
         prDetailCache.set(prKey(rid, num), next);
         onloaded?.(forRow(next));
-        if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num);
+        if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num); if (!checksLoading && checksDue(checks?.ci.state, checksAt, next)) void loadChecks(rid, num, false, true);
         if (ownReviewSettled && next.state === pr.state && next.comments.length === pr.comments.length) { pr = next; pending = null; return; }
         const moved = next.updated_at !== pr.updated_at || next.state !== pr.state || next.comments.length !== pr.comments.length;
         pending = moved ? next : null;
