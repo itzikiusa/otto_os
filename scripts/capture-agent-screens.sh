@@ -39,12 +39,18 @@ command -v tmux >/dev/null || { echo "tmux is not installed" >&2; exit 1; }
 bin=$(command -v "$cli") || { echo "$cli is not on PATH" >&2; exit 1; }
 
 # A short path, so a dialog does not wrap it (a wrapped path escapes the scrub).
-root=$(cd "$(mktemp -d /tmp/screens.XXXXXX)" && pwd -P)
+# Two steps: `cd "$(mktemp …)"` would stay in the caller's directory, and the
+# cleanup would then delete that, when mktemp fails.
+tmp=$(mktemp -d /tmp/screens.XXXXXX) || exit 1
+root=$(cd "$tmp" && pwd -P)
 sock="capture-$cli-$$"
 tm() { tmux -L "$sock" -f /dev/null "$@"; }
 cleanup() {
   tm kill-server 2>/dev/null || true
-  rm -rf "$root"
+  case "$root" in
+    */screens.*) rm -rf "$root" ;;
+    *) echo "not removing unexpected folder: $root" >&2 ;;
+  esac
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
