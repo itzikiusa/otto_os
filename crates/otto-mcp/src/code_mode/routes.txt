@@ -65,7 +65,7 @@ DELETE /library/skills/{name}	root · — · 204, or 200 {kept_copies: [{copy, k
 DELETE /library/skills/{name}/file	root · ?path=<rel> · 204, or 200 {kept_copies} when an edited provider copy was moved aside (SKILL.md cannot be deleted; Otto-owned provider copies are refreshed)
 DELETE /library/souls/{name}	root · — · 204
 DELETE /mcp-servers/{id}	ws editor · — · 204
-DELETE /mcp/auto-approve/{id}	mcp:admin + human credential · — · 204 (404 unknown id)
+DELETE /mcp/auto-approve/{id}	mcp:admin + human credential; a rule for the caller's own Slack account: human credential · — · 204 (404 unknown id)
 DELETE /mcp/policies/{id}	mcp:admin · — · 204
 DELETE /mcp/profiles/{id}	mcp:admin + human credential · — · 204 (400 for Full; 404 unknown id). Deleting the default hands the default back to Full in the same transaction; sessions still naming the profile fall back to their other profiles, else the default
 DELETE /mcp/servers/{id}	mcp:edit + ws editor · — · 204
@@ -865,7 +865,7 @@ PATCH /issue/{account_id}/issues/{key}	member (owner) · UpdateIssueReq {summary
 PATCH /jenkins/controllers/{id}	ci:Admin · partial { name?, url?, username?, token?, workspace_id?, environment?, color?, allow_private? } (token absent or empty keeps the stored one; "" clears color) · JenkinsController — the URL rules are re-checked on the merged values. A url on another origin (scheme, host or port) needs token again: without one, 400 "The address changed: pas…
 PATCH /k8s/clusters/{id}	kubernetes:Admin · partial { expected_updated_at?, name?, kubeconfig_path?, context_name?, default_namespace?, environment?, color?, known_namespaces?: string[], kubeconfig_yaml? } ("" clears nullable strings; known_namespaces replaces the persisted list — namespaces offered in the picker even when the cluster forbids listing them; lowercased + ded…
 PATCH /mcp-servers/{id}	ws editor · UpdateMcpServerReq (partial; absent fields kept) · McpServer. **503** {code: "keychain_unavailable", message: "Keychain unavailable"} and nothing written when the stored secret blob can't be read or doesn't parse (PC-6); only a missing entry means "no secrets". Env keys (plain and secret) must be shell variable names [A-Za-z_][A-Za-z0-9…
-PATCH /mcp/auto-approve/{id}	mcp:admin + human credential · {name?, enabled?, allow_irreversible?, note?} · McpAutoApproveRule
+PATCH /mcp/auto-approve/{id}	mcp:admin + human credential; {enabled: false} alone on a rule for the caller's own Slack account: human credential · {name?, enabled?, allow_irreversible?, note?} · McpAutoApproveRule
 PATCH /mcp/otto-server	mcp:admin · {enabled?, tools?, code_mode_default?: boolean, code_apis?: string[], code_native?: string[], approval_exempt_tools?, rotate_token?} · status + token? (shown once)
 PATCH /mcp/policies/{id}	mcp:admin · UpdatePolicyReq · McpPolicy (same match **400** as CP14)
 PATCH /mcp/profiles/{id}	mcp:admin + human credential · same fields, all optional (missing keep their value) · McpProfile (400 for the locked Full profile — duplicate it instead, and the CP45 validation 400s: a blank or over-60-character name, an unknown group or tool; 404 unknown id; 409 when the new name duplicates another profile's, case-insensitive)

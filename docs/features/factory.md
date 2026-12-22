@@ -130,8 +130,19 @@ models per role, the budgets, and how much runs at once:
   slot: resume or stop it. An item that needs you keeps its slot, also while its finished
   run waits for a pull request: open it or finish without one to free it.
 - **Agents at once** lowers the limit of every flow. A number set on the item
-  itself still wins.
+  itself still wins, when a person set it. In an item an agent wrote, the
+  workspace's agents at once and budgets hold: it can only ask for less.
 - **Start automatically** off holds the whole queue.
+
+When the provider is away (being updated, for example), waiting items do not
+fail. The queue goes on hold, each item says why, and Otto tries one again
+after a few seconds, then less often, up to every 10 minutes. You get one
+notice, and the queue goes on by itself when a start works.
+
+Agents may keep at most 20 items waiting in a workspace in one person's name.
+Nothing starts in an archived workspace. An item works in the folder it was
+created for: when that repository's path leads elsewhere by then, it fails and
+says so.
 
 "Start now" ignores the limit, and says so first. **Run next** moves a waiting item to the front,
 and **Hold** takes it out of the queue until you queue or start it. The queue survives a daemon restart; items
@@ -199,11 +210,11 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 - **`403` on create**: you are not an Editor of the workspace, the folder is
   one agents may not work in, or an agent named a place outside the workspace
   folder. The message says which.
-- **An item stays `queued`**: `queue_reason` says why (no free slot, or
-  automatic start is off). Without a reason it was created with
+- **An item stays `queued`**: `queue_reason` says why (no free slot,
+  automatic start is off, or starts are on hold because the provider is away). Without a reason it was created with
   `start: false`: start it, or put it in the queue.
 - **The item is `failed` right after create**: the run could not start;
-  `error` says why (for example, no agent CLI). Change its Setup and try
+  `error` says why (for example, a model that does not exist). Change its Setup and try
   again.
 - **`409` on a gate**: someone resolved it already; refetch the item.
 - **The preview cannot open**: `reason` says why. Most often, files mix your

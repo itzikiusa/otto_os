@@ -1501,7 +1501,7 @@ the workspace role.
 | `PATCH /mcp/otto-server` | Enable/disable and per-tool allow; legacy-token rotation affects only `otto-mcp-server`-labelled tokens (prefer CP37) | **Admin** |
 | `GET /mcp/auto-approve` | **CP40** — auto-approve rules + the categories / irreversible tools a rule can name | View |
 | `POST /mcp/auto-approve` | **CP41** — create a rule (`{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, slack_as_me?}`) | **Admin** (human credential) |
-| `PATCH /mcp/auto-approve/{id}` · `DELETE …` | **CP42/CP43** — rename / enable / flip `allow_irreversible`; delete | **Admin** (human credential) |
+| `PATCH /mcp/auto-approve/{id}` · `DELETE …` | **CP42/CP43** — rename / enable / flip `allow_irreversible`; delete | **Admin** (human credential); turning off or deleting your own Slack "as you" rule needs no MCP access |
 | `GET /mcp/profiles` | **CP44** — MCP profiles + the tool groups they are built from + `default_id` | View |
 | `POST /mcp/profiles` | **CP45** — create (`{name, description?, all_tools?, groups?, include_tools?, exclude_tools?}`) | **Admin** (human credential) |
 | `PATCH /mcp/profiles/{id}` · `DELETE …` | **CP46/CP47** — edit / delete (the locked Full profile: `400`) | **Admin** (human credential) |

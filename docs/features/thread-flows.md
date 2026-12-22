@@ -877,7 +877,9 @@ activity and still consumes its active-time allowance.
   governed write tools are `otto.start_thread_flow`, `otto.control_thread_flow`,
   `otto.answer_flow_question`, `otto.update_flow_task`,
   `otto.update_flow_check` (add, edit or decide on a check) and
-  `otto.report_flow_finding`. A flow's verifier runs an API check's requests
+  `otto.report_flow_finding`. Only a person steers a run or settles what it
+  asks: the control, answer and check-decision routes refuse an agent, and
+  those tools always ask you first. A flow's verifier runs an API check's requests
   with `otto.run_flow_api_check` (its own run's checks only, loopback only). A Security Review's threads send their test cases with `otto.security_run_cases` (their own run only; Otto sends within the confirmed set-up). Workspace-pinned tokens supply the workspace
   constraint on run-ID calls.
   [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP Control Plane](./mcp-control-plane.md)
