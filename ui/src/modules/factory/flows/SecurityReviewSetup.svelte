@@ -388,9 +388,9 @@
                     <select class="input" bind:value={d.content_type}><option value="application/json">JSON</option><option value="application/x-www-form-urlencoded">Form</option></select>
                   </label>
                 </div>
-                <label class="srs-field"><span>Body ({'{{username}}'} and {'{{password}}'} are filled in by Otto)</span><textarea class="input mono" rows="2" dir="ltr" bind:value={d.body_template}></textarea></label>
+                <label class="srs-field"><span>Body ({'{{username}}'} and {'{{password}}'} are filled in by Otto)</span><textarea class="input mono grow" style:--min-rows={3} dir="ltr" bind:value={d.body_template}></textarea></label>
                 <div class="srs-grid">
-                  <label class="srs-field"><span>Other values (name=value per line)</span><textarea class="input" rows="2" dir="ltr" bind:value={d.vars}></textarea></label>
+                  <label class="srs-field"><span>Other values (name=value per line)</span><textarea class="input grow" style:--min-rows={3} dir="ltr" bind:value={d.vars}></textarea></label>
                   <label class="srs-field"><span>Token comes back in</span>
                     <select class="input" bind:value={d.extract_from}><option value="json">JSON body</option><option value="header">Header</option><option value="cookie">Cookie</option></select>
                     <input class="input" dir="ltr" bind:value={d.extract_name} aria-label="JSON path, header or cookie name" placeholder="$.data.token" />

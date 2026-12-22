@@ -33,8 +33,11 @@
   import ReviewView from './ReviewView.svelte';
   import ShipView from './ShipView.svelte';
   import PrSheet from './PrSheet.svelte';
-  import ThreadFlowMonitor from './flows/ThreadFlowMonitor.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import SetupView from './SetupView.svelte';
+
+  const ThreadFlowMonitor = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
 
   let { id, onback }: { id: string; onback: () => void } = $props();
 
@@ -214,7 +217,7 @@
             {:else if view === 'setup'}
               <SetupView item={d} />
             {:else if view === 'run' && d.flow_run_id}
-              <div class="run-details" data-testid="factory-run-details"><ThreadFlowMonitor runId={d.flow_run_id} /></div>
+              <div class="run-details" data-testid="factory-run-details"><LazyMount lazy={ThreadFlowMonitor} what="the run details" variant="panel" props={{ runId: d.flow_run_id }} /></div>
             {/if}
           </section>
           <AgentsPane item={d} />

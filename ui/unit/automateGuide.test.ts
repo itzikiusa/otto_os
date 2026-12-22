@@ -81,9 +81,9 @@ test('every Automate page passes its own `current`, opens the chooser on its emp
     ['personal-agents/PersonalAgentsPage', 'personal-agents', 'personal-agents/PersonalAgentsPage'],
     ['workflows/WorkflowsPage', 'workflows', 'workflows/WorkflowsPage'],
   ]) {
-    const page = src(`../src/modules/${file}.svelte`);
+    const [page, head] = [file, header].map((f) => src(`../src/modules/${f}.svelte`));
     // The ⓘ button, or the same chooser as a sheet from the header's ⋯.
-    assert.match(src(`../src/modules/${header}.svelte`), new RegExp(`<AutomateGuide(Button|Sheet) current="${current}"`), `${file} header must carry the chooser`);
+    assert.match(head, new RegExp(`<AutomateGuide(Button|Sheet) current="${current}"`), `${file} header must carry the chooser`);
     assert.match(page, new RegExp(`<AutomateGuide current="${current}" open />`), `${file} empty state shows the chooser open`);
     assert.doesNotMatch(page, new RegExp(`<AutomateGuide current="(?!${current}")`), `${file} passes no other current`);
   }

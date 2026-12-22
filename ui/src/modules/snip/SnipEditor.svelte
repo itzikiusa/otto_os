@@ -994,7 +994,7 @@
   .snip-copied.bad { color: var(--danger); }
   .snip-body { position: relative; flex: 1; overflow: auto; display: grid; place-items: center; padding: 16px; }
   .snip-canvas { max-width: 100%; max-height: 100%; box-shadow: var(--glass-shadow); border-radius: var(--radius-s); touch-action: none; }
-  .snip-textentry { position: absolute; min-width: 0; box-sizing: border-box; min-height: 1.4em; background: color-mix(in srgb, var(--bg) 70%, transparent); border: 1px dashed var(--accent); border-radius: var(--radius-s); padding: 2px 4px; font-weight: 600; line-height: 1.25; resize: both; outline: none; }
+  .snip-textentry { position: absolute; min-width: 0; box-sizing: border-box; min-height: 1.4em; background: color-mix(in srgb, var(--bg) 70%, transparent); border: 1px dashed var(--accent); border-radius: var(--radius-s); padding: 2px 4px; font-weight: 600; line-height: 1.25; resize: both; field-sizing: content; outline: none; }
   .snip-textentry:focus { border-style: solid; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .snip-empty { display: flex; flex-direction: column; gap: 8px; align-items: center; text-align: center; max-width: 360px; color: var(--text-dim); font-size: var(--fs-m); }
   .snip-empty p { margin: 0; }

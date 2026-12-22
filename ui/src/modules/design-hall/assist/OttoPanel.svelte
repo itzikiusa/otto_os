@@ -604,8 +604,8 @@
       </div>
       <div class="box">
         <textarea dir="auto"
-          class="input"
-          rows="2"
+          class="input grow"
+          style:--min-rows={2} style:--max-rows={10}
           bind:value={text}
           {placeholder}
           aria-label="Ask Otto"
