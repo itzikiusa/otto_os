@@ -4,6 +4,7 @@
   // falling back to the account's default region. `allowAll` adds the
   // "All enabled regions" option (EC2 / EKS / RDS fan out server-side).
   import { untrack } from 'svelte';
+  import PickButton from './PickButton.svelte';
   import { aws } from '../../lib/stores/aws.svelte';
   import { ALL_REGIONS } from '../../lib/api/aws';
   import type { AwsAccount } from '../../lib/api/types';
@@ -14,8 +15,10 @@
     service: string;
     region: string;
     allowAll?: boolean;
+    /** False when the view owns the region (Logs keeps it in its link). */
+    remember?: boolean;
   }
-  let { account, service, region = $bindable(), allowAll = false }: Props = $props();
+  let { account, service, region = $bindable(), allowAll = false, remember = true }: Props = $props();
 
   const key = (a: AwsAccount) => `otto.aws.region.${a.id}.${service}`;
 
@@ -23,6 +26,7 @@
   $effect(() => {
     untrack(() => {
       void aws.loadRegions();
+      if (!remember) return;
       try {
         const saved = localStorage.getItem(key(account));
         if (saved && (saved !== ALL_REGIONS || allowAll)) region = saved;
@@ -34,6 +38,7 @@
 
   function pick(v: string): void {
     region = v;
+    if (!remember) return;
     try {
       if (v === account.region) localStorage.removeItem(key(account));
       else localStorage.setItem(key(account), v);
@@ -43,19 +48,17 @@
   }
 </script>
 
-<label class="sel">
+<div class="sel">
   <span class="lbl">Region</span>
   {#if aws.regions.length}
-    <select value={region} onchange={(e) => pick((e.currentTarget as HTMLSelectElement).value)} aria-label="Region" title="Region">
-      {#if allowAll}<option value={ALL_REGIONS}>All enabled regions</option>{/if}
-      {#each aws.regions as r (r.code)}
-        <option value={r.code}>{r.code}{r.code === account.region ? ' (default)' : ''}</option>
-      {/each}
-    </select>
+    <PickButton label="Region" value={region} onpick={pick} options={[
+      ...(allowAll ? [{ value: ALL_REGIONS, label: 'All enabled regions' }] : []),
+      ...aws.regions.map((r) => ({ value: r.code, hint: r.code === account.region ? `${r.name} · default` : r.name })),
+    ]} />
   {:else}
-    <input dir="ltr" class="mono" value={region} onchange={(e) => pick((e.currentTarget as HTMLInputElement).value.trim() || account.region)} aria-label="Region" size={12} />
+    <input dir="ltr" class="mono" value={region} onchange={(e) => pick((e.currentTarget as HTMLInputElement).value.trim() || account.region)} aria-label="Region" title="The region list didn’t load. Type a region code, e.g. eu-west-1." size={14} />
   {/if}
-</label>
+</div>
 
 <style>
   .sel {
@@ -67,7 +70,6 @@
   .lbl {
     color: var(--text-dim);
   }
-  .sel select,
   .sel input {
     height: 26px;
     border: 1px solid var(--control-border);

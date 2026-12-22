@@ -165,7 +165,7 @@ for (const variant of [
 test('AWS all service routes render and retry a failed list', async ({ page }) => {
   for (const service of ['s3', 'sqs', 'ec2', 'athena', 'eks', 'rds']) {
     await openPage(page, `aws/ux-account/${service}`);
-    if (service === 'athena') await expect(page.getByRole('combobox', { name: 'Workgroup', exact: true })).toBeVisible();
+    if (service === 'athena') await expect(page.getByRole('button', { name: /^Workgroup: / })).toBeVisible();
     else await expect(page.getByRole('heading', { name: service.toUpperCase(), exact: true, level: 2 })).toBeVisible();
     await expectNoHorizontalOverflow(page);
   }

@@ -36,6 +36,7 @@
   const ResultsGridLazy = lazyComponent(() => import('../database/ResultsGrid.svelte'));
   import ViewToolbar from './ViewToolbar.svelte';
   import LogStreamPicker from './LogStreamPicker.svelte';
+  import RegionPicker from './RegionPicker.svelte';
   import { AWS_INT_FMT, awsErrorText, fmtBytes, fmtLogTimestamp, formatLogMessage, logsRoute } from './util';
   import { awsLoadText } from './loadText';
   import { buildAwsInsightsPacket, buildAwsLogEventPacket } from './agentContext';
@@ -578,18 +579,7 @@
   loading={groupsLoading || eventsLoading}
   onrefresh={() => (tab === 'events' && selected ? loadEvents() : loadGroups())}
 >
-  <label class="sel">
-    <span class="lbl">Region</span>
-    {#if aws.regions.length}
-      <select bind:value={region} aria-label="Region">
-        {#each aws.regions as r (r.code)}<option value={r.code}>{r.code}</option>{/each}
-      </select>
-    {:else}
-      <!-- Commit on change (blur / Enter), not per keystroke: every region
-           value reloads the groups. -->
-      <input dir="ltr" class="mono" value={region} aria-label="Region" size={12} onchange={(e) => { const v = e.currentTarget.value.trim(); if (v) region = v; }} />
-    {/if}
-  </label>
+  <RegionPicker {account} service="logs" bind:region remember={false} />
   <Tabs label="Logs view" size="s" tabs={VIEW_TABS} value={tab} onchange={(id) => (tab = id)} />
 </ViewToolbar>
 
@@ -779,7 +769,7 @@
               {#each saved as s (s.name)}<option value={s.name}>{s.name}</option>{/each}
             </select>
           {/if}
-          <button class="btn small" onclick={() => void saveQuery()} disabled={!query.trim()}>Save</button>
+          <button class="btn small" onclick={() => void saveQuery()} disabled={!query.trim()} title={query.trim() ? 'Save this query' : 'Write a query first'}>Save</button>
           {#if iRunning}
             {#if iPollFails >= MAX_INSIGHTS_POLL_FAILS && qid}
               <button type="button" class="btn small" onclick={resumeInsightsPoll}>Check again</button>
@@ -793,7 +783,7 @@
           {/if}
           <button class="icon-btn" onclick={exportInsights} disabled={!iResult?.result.rows.length} aria-label="Export results as CSV" title="Export results as CSV"><Icon name="download" size={13} /></button>
         </div>
-        <textarea dir="ltr" class="mono q" bind:value={query} rows="4" spellcheck="false" aria-label="Logs Insights query"></textarea>
+        <textarea dir="ltr" class="mono q grow" style:--min-rows={6} style:--max-rows={16} bind:value={query} spellcheck="false" aria-label="Logs Insights query"></textarea>
         {#if saved.length}
           <div class="saved">
             {#each saved as s (s.name)}
@@ -836,18 +826,10 @@
     padding: 4px 10px;
     border-bottom: 1px solid var(--border);
   }
-  .sel {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-  }
   .lbl {
     color: var(--text-dim);
     font-size: var(--fs-s);
   }
-  .sel select,
-  .sel input,
   .bar select,
   .pat input {
     height: 26px;
@@ -894,7 +876,7 @@
   .d-body { margin: 0; padding: 8px 12px 12px; overflow: auto; font-size: var(--fs-s); white-space: pre-wrap; word-break: break-word; }
   .spacer { flex: 1; }
   .ins { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-  .q { margin: 8px 12px 0; border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font-size: var(--fs-s); padding: 6px 8px; resize: vertical; min-block-size: 70px; }
+  .q { margin: 8px 12px 0; border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font-size: var(--fs-s); padding: 6px 8px; flex: none; }
   .saved { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px 0; }
   .sq-chip { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); overflow: hidden; }
   .sq-chip button { border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-xs); cursor: pointer; }

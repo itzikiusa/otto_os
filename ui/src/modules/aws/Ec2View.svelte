@@ -27,6 +27,7 @@
   import ViewToolbar from './ViewToolbar.svelte';
   import AwsDrawer from './AwsDrawer.svelte';
   import MetricsPanel from './MetricsPanel.svelte';
+  import PickButton from './PickButton.svelte';
   import RegionPicker from './RegionPicker.svelte';
   import RegionErrors from './RegionErrors.svelte';
   import { ALL_REGIONS } from '../../lib/api/aws';
@@ -271,20 +272,15 @@
   title="EC2"
   subtitle={instances ? `${instances.length} instances · ${counts.running ?? 0} running` : ''}
   bind:filter
-  filterPlaceholder="Filter name, id, IP, tag…"
+  filterPlaceholder="Filter instances…"
   {loading}
   bind:auto
   {region}
   onrefresh={() => load(false)}
 >
   <RegionPicker {account} service="ec2" bind:region allowAll />
-  <label class="sel">
-    <span class="lbl">State</span>
-    <select bind:value={stateFilter} aria-label="State filter">
-      <option value="">all</option>
-      {#each STATES as s (s)}<option value={s}>{s}{counts[s] ? ` (${counts[s]})` : ''}</option>{/each}
-    </select>
-  </label>
+  <PickButton label="State" value={stateFilter} onpick={(v) => (stateFilter = v)}
+    options={[{ value: '', label: 'All states' }, ...STATES.map((s) => ({ value: s, hint: counts[s] ? String(counts[s]) : undefined }))]} />
 </ViewToolbar>
 
 <div class="body">
