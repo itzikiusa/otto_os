@@ -38,10 +38,12 @@
     const was = viewWs;
     viewWs = id;
     if (was === null) return;
-    untrack(() => {
-      if (selectedId) back();
-    });
+    untrack(switched);
   });
+  function switched(): void {
+    gone = false;
+    if (selectedId) back();
+  }
 
   const list = $derived(loops.list);
 
@@ -49,6 +51,7 @@
     // LoopDetail owns loading its own detail so opening a loop never fires a
     // duplicate GET /goal-loops/{id} (Codex UX #141).
     selectedId = id;
+    gone = false;
   }
   // The history is read-only and Delete already drops the row locally: no refetch.
   function back(loopId = selectedId): void {

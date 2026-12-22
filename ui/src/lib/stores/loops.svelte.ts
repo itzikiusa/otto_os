@@ -32,12 +32,17 @@ class LoopsStore {
   listWs = $state('');
   private deletedDuringRead = new Set<string>();
   private listGeneration = 0;
-  /** A change was announced while the list was loading: read once more after it. */
-  private refreshAfterLoad = false;
+  private listRead: Promise<void> = Promise.resolve();
+  /** A change was announced while the list was loading: one read after it. */
+  private afterLoad: Promise<void> | null = null;
 
-  async loadList(workspaceId: string): Promise<void> {
+  loadList(workspaceId: string): Promise<void> {
+    return (this.listRead = this.readList(workspaceId));
+  }
+
+  private async readList(workspaceId: string): Promise<void> {
     // Another workspace's loops are not "stale data" for this one.
-    if (this.listWs !== workspaceId) { this.list = []; this.listError = null; }
+    if (this.listWs !== workspaceId) { this.list = []; this.listError = null; this.afterLoad = null; }
     const generation = ++this.listGeneration;
     this.deletedDuringRead.clear();
     this.listWs = workspaceId;
@@ -51,19 +56,25 @@ class LoopsStore {
     } catch (e) {
       if (this.listWs === workspaceId && generation === this.listGeneration) this.listError = loadErrorText(e);
     } finally {
-      if (this.listWs === workspaceId && generation === this.listGeneration) {
-        this.loadingList = false;
-        if (this.refreshAfterLoad) void this.refreshList(workspaceId);
-      }
+      if (this.listWs === workspaceId && generation === this.listGeneration) this.loadingList = false;
     }
   }
 
   /** Re-read a list already on screen (deleted or continued elsewhere): no
-   *  loading state, and a failed read keeps what is shown. */
+   *  loading state, and a failed read keeps what is shown. Resolves once the
+   *  list is newer than the call, so "is the open loop gone?" is asked of it. */
   async refreshList(workspaceId: string): Promise<void> {
     if (this.listWs !== workspaceId) return;
-    this.refreshAfterLoad = this.loadingList;
-    if (this.loadingList) return;
+    if (this.loadingList) {
+      if (!this.afterLoad) {
+        const next: Promise<void> = this.listRead.then(() => {
+          if (this.afterLoad === next) this.afterLoad = null;
+          return this.refreshList(workspaceId);
+        });
+        this.afterLoad = next;
+      }
+      return this.afterLoad;
+    }
     this.deletedDuringRead.clear();
     const generation = ++this.listGeneration;
     try {

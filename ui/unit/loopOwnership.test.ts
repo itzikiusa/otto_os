@@ -45,7 +45,7 @@ test('deleting an older loop cannot close the detail opened while waiting for th
   const result = deferred<void>();
   const loops = { remove: () => result.promise, closeDetail() {} };
   const page = componentFunctions(new URL('../src/modules/loops/LoopsPage.svelte', import.meta.url), ['open', 'back'], {
-    selectedId: 'A', loops,
+    selectedId: 'A', gone: false, loops,
   });
   const detail = componentFunctions(new URL('../src/modules/loops/LoopDetail.svelte', import.meta.url), ['del'], {
     id: 'A', loop: { name: 'A' }, loops, onback: page.back, confirmer: { ask: async () => true }, toasts: { success() {} },

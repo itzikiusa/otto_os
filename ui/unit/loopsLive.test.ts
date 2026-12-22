@@ -43,6 +43,54 @@ test('a list nobody has opened yet is not read by a cue', async () => {
   assert.equal(n, 0);
 });
 
+test('a cue while the list loads is answered after the read that follows, however many cues', async () => {
+  const answers: ReturnType<typeof deferred<unknown>>[] = [];
+  const loops = store(() => { const d = deferred<unknown>(); answers.push(d); return d.promise; });
+  const first = loops.loadList('W');
+  let seen: string[] | null = null;
+  const cue = loops.refreshList('W').then(() => { seen = loops.list.map((l: { id: string }) => l.id); });
+  const again = loops.refreshList('W');
+  answers[0].resolve([{ id: 'a' }, { id: 'b' }]);
+  await first;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(answers.length, 2, 'one read after the load');
+  assert.equal(seen, null, 'not answered from the list read before the change');
+  answers[1].resolve([{ id: 'b' }]);
+  await Promise.all([cue, again]);
+  assert.deepEqual(seen, ['b']);
+});
+
+test('a cue for the next workspace is not swallowed by one still waiting in the last', async () => {
+  const reads: string[] = [];
+  const answers: ReturnType<typeof deferred<unknown>>[] = [];
+  const loops = store((path) => { reads.push(path); const d = deferred<unknown>(); answers.push(d); return d.promise; });
+  void loops.loadList('A');
+  const old = loops.refreshList('A');
+  void loops.loadList('B');
+  const cue = loops.refreshList('B');
+  answers[0].resolve([]);
+  await old;
+  answers[1].resolve([{ id: 'b' }]);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(reads.length, 3);
+  assert.match(reads[2], /\/B\//);
+  answers[2].resolve([]);
+  await cue;
+  assert.equal(loops.list.length, 0);
+});
+
+test('the notice about a deleted history goes when another one is opened or the workspace changes', () => {
+  const page = componentFunctions(new URL('../src/modules/loops/LoopsPage.svelte', import.meta.url), ['open', 'back', 'switched'], {
+    selectedId: null, gone: true, loops: { closeDetail() {} },
+  });
+  page.open('b');
+  assert.equal(page.gone, false);
+  page.gone = true;
+  page.switched();
+  assert.equal(page.gone, false);
+  assert.equal(page.selectedId, null);
+});
+
 test('the open loop, deleted elsewhere, returns to the list with a notice', () => {
   const page = componentFunctions(new URL('../src/modules/loops/LoopsPage.svelte', import.meta.url), ['back', 'deletedElsewhere'], {
     selectedId: 'a', gone: false, loops: { closeDetail() {} },

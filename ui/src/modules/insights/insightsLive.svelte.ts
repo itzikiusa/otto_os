@@ -4,8 +4,9 @@ import { liveQuery } from '../../lib/live';
 import { usePageActive } from '../../lib/pageActive.svelte';
 import { useResourceSync } from '../../lib/resourceSync.svelte';
 
-/** Call during the page's init; `follow` re-reads without a loading state. */
-export function useInsightsLive(follow: () => Promise<void> | undefined): void {
+/** Call during the page's init; `follow` re-reads without a loading state and
+ *  resolves false when it couldn't, so the poll backs off. */
+export function useInsightsLive(follow: () => Promise<boolean> | undefined): void {
   const pageActive = usePageActive();
   useResourceSync({ kinds: ['insight_report', 'insights_config'], refetch: follow });
   $effect(() => {

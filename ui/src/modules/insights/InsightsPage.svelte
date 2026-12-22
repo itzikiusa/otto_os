@@ -114,7 +114,7 @@
   const scheduleFailures = $derived(failingSchedules(s.schedule));
   let scheduleWarnDismissed = $state(false);
 
-  function load(): Promise<void> {
+  function load(): Promise<boolean> {
     return s.load(routeKey, true, false);
   }
 
