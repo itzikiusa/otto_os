@@ -125,6 +125,11 @@ impl Factory {
             position,
             queue_reason,
             held: item.held(),
+            paused_by: c.derived.paused_by,
+            can_continue: item.flow_run_id.is_some() && matches!(item.state, FactoryState::Failed)
+                || c.derived.paused_by.is_some(),
+            can_start_over: matches!(item.state, FactoryState::Stopped | FactoryState::Failed)
+                && item.starting_run_id.is_none(),
         }
     }
 
@@ -224,6 +229,7 @@ impl Factory {
 
     pub async fn detail(&self, item: &ItemRow) -> Result<FactoryItemDetail> {
         let snap = self.snapshot(item).await?;
+        let pull_request = self.pull_request_ready(item, snap.as_ref()).await?;
         let gates = self.store.gates(&item.id).await?;
         let mut marks = self.store.marks(&item.id).await?;
         if let Some(snap) = &snap {
@@ -255,6 +261,7 @@ impl Factory {
                     .flatten()
             }),
             estimate: None,
+            pull_request,
             stage_info: Vec::new(),
             gates: gates.into_iter().map(|g| g.gate).collect(),
             criteria: Vec::new(),
@@ -298,6 +305,8 @@ impl Factory {
                     finished_at: None,
                     active_secs: 0,
                     summary: None,
+                    attempt: 0,
+                    retry_reason: None,
                 })
                 .collect();
             return Ok(out);
@@ -348,6 +357,50 @@ impl Factory {
         Ok(out)
     }
 
+    /// Whether a pull request can be opened now. When that changed since the
+    /// Ship gate was made (a remote or an account was added), so does the gate.
+    async fn pull_request_ready(
+        &self,
+        item: &ItemRow,
+        snap: Option<&FlowRunSnapshot>,
+    ) -> Result<PullRequestReady> {
+        let not = |why: &str| PullRequestReady {
+            can_open: false,
+            reason: Some(why.to_string()),
+        };
+        let Some(snap) = snap else {
+            return Ok(not("The item has no run yet"));
+        };
+        if item.folder.is_some() {
+            return Ok(not(
+                "The folder is not in Git, so there is no repository to open a pull request in",
+            ));
+        }
+        if !snap.run.pull_requests.is_empty() {
+            return Ok(not("A pull request is already open for this item"));
+        }
+        if snap.run.config.read_only {
+            return Ok(not("The flow only reads: it changed nothing"));
+        }
+        if snap.run.status != RunStatus::Completed {
+            return Ok(not("The run has not finished"));
+        }
+        let reason = self.no_pull_request(item, snap).await?;
+        let offered = |g: &crate::store::GateRow| {
+            g.gate.kind == GateKind::OpenPr && g.gate.status == GateStatus::Open
+        };
+        let gates = self.store.gates(&item.id).await?;
+        let stale = (gates.iter().find(|g| offered(g)))
+            .is_some_and(|g| (g.key == "open_pr") != reason.is_none());
+        if stale {
+            self.sync(&item.id).await?;
+        }
+        Ok(PullRequestReady {
+            can_open: reason.is_none(),
+            reason,
+        })
+    }
+
     fn pr_req(&self, item: &ItemRow, dry_run: bool) -> FlowPullRequestReq {
         FlowPullRequestReq {
             dry_run,
@@ -362,6 +415,9 @@ impl Factory {
         let snap = self.flows().snapshot(run).await?;
         let marks = mapping::decisions(&snap, self.store.marks(&item.id).await?);
         let body = mapping::pr_body(&item.request, &snap, &marks);
+        if let Some(reason) = self.no_pull_request(item, &snap).await? {
+            return Ok(no_pr(item, body, reason));
+        }
         if let Some(folder) = &item.folder {
             return Ok(no_pr(
                 item,

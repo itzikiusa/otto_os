@@ -33,6 +33,14 @@ pub fn check_run_by(last: Option<&CheckEvidence>) -> Option<String> {
     })
 }
 
+/// The verdict is an agent's reading: no command, request or value behind it.
+pub fn judged(last: &CheckEvidence) -> bool {
+    last.run_by == CheckRunBy::Agent
+        && last.command.is_none()
+        && last.exit_code.is_none()
+        && last.api.is_none()
+}
+
 /// How long the check's latest command took, in whole seconds (rounded up,
 /// so a sub-second run reads 1 s, not 0); `None` when it was not measured.
 pub fn check_duration_secs(last: Option<&CheckEvidence>) -> Option<u64> {

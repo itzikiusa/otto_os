@@ -507,12 +507,14 @@ async fn items_queue_behind_the_limit_and_start_oldest_first_to_the_end() {
     );
     assert_eq!(got["attachments"][0]["name"], "shot.png");
     assert_eq!(got["prompt"], "second");
-    // The waiting copy is gone once the run has its own.
+    // The item's copy stays while it may start over, and goes once it is done.
     let kept = h.dir.join("otto-runs/thread-flow-evidence/factory-items");
-    assert!(!kept.join(id(&second)).exists());
+    assert!(kept.join(id(&second)).exists());
 
     h.agent.permits.add_permits(5);
     h.until_state(&id(&second), "done").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!kept.join(id(&second)).exists());
     h.until_state(&id(&third), "done").await;
     // `start: false` never starts by itself.
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1266,6 +1268,39 @@ async fn the_settings_are_checked_and_saved_whole() {
     assert_eq!(fresh["limits"]["running_items"], 0);
     assert_eq!(fresh["limits"]["heavy_slots"], 1);
     assert!(fresh["limits"]["free_disk_gb"].is_number());
+    // What "the flow's own" model is, per role, whatever the workspace names.
+    let builder = |view: &Value| -> Value {
+        let roles = view["flow_roles"].as_array().unwrap();
+        (roles.iter().find(|r| r["role"] == "implementer"))
+            .unwrap()
+            .clone()
+    };
+    let own = builder(&fresh);
+    assert_eq!(own["varies"], false, "{own}");
+    let kinds: usize = (own["flows"].as_array().unwrap().iter())
+        .map(|f| f["kinds"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(kinds, 4);
+    let mine = json!({"workspace_id": h.ws.id, "name": "Mine", "description": "",
+        "category": "custom", "config": {"steps": [{"key": "b", "title": "Build",
+            "kind": "implement", "enabled": true, "skippable": true, "delegate_to_ai": false,
+            "multi_model": false, "budget_secs": 0, "description": ""}],
+            "roles": {"implementer": {"provider": "claude", "model": "opus"}}}});
+    let mine = h.ok(Method::POST, "/thread-flows/presets", mine).await;
+    let named = h
+        .settings(json!({"flow_by_kind": {"bug": mine["id"]},
+            "roles": {"implementer": {"provider": "codex", "model": "other"}}}))
+        .await;
+    let varies = builder(&named);
+    assert_eq!(varies["varies"], true, "{varies}");
+    let bug = (varies["flows"].as_array().unwrap().iter())
+        .find(|f| f["kinds"] == json!(["bug"]))
+        .unwrap();
+    assert_eq!(
+        (&bug["model"], &bug["flow_name"]),
+        (&json!("opus"), &json!("Mine"))
+    );
+    h.settings(fresh["defaults"].clone()).await;
     for bad in [
         json!({"max_running_items": 0}),
         json!({"max_running_items": 21}),
@@ -1658,28 +1693,72 @@ async fn an_item_a_restart_paused_keeps_its_slot() {
     let cut = h.create("cut short", json!({})).await;
     let next = h.create("next", json!({})).await;
     let (cut, next) = (cut["id"].as_str().unwrap(), next["id"].as_str().unwrap());
+    // Nothing was asked and all of it is there: Otto carries it on, once.
+    let ran = h.item(cut).await["flow_run_id"].clone();
     h.restart().await.spawn_recover_stale_runs();
-    h.until_state(cut, "paused").await;
+    let said = |item: &Value| -> usize {
+        let log = item["log"].as_array().unwrap();
+        (log.iter())
+            .filter(|l| l["text"] == "Otto restarted and carried it on")
+            .count()
+    };
+    let on = h
+        .until(cut, "carried on", |i| {
+            said(i) == 1 && i["state"] == "running"
+        })
+        .await;
+    assert_eq!(
+        (&on["state"], &on["flow_run_id"]),
+        (&json!("running"), &ran)
+    );
     tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(said(&h.item(cut).await), 1);
     let waits = h.item(next).await;
     assert_eq!(waits["position"], 1, "{waits}");
-    let told: Vec<(String, String)> = sqlx::query_as("SELECT title, body FROM notifications")
-        .fetch_all(&h.pool)
-        .await
-        .unwrap();
+    let told = async |h: &Host| -> Vec<(String, String)> {
+        sqlx::query_as("SELECT title, body FROM notifications")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(told(&h).await, []);
+    // Cut short again at once: maybe it is what stops the daemon.
+    h.restart().await.spawn_recover_stale_runs();
+    let item = h.until_state(cut, "paused").await;
+    assert_eq!(
+        (&item["paused_by"], &item["can_continue"]),
+        (&json!("restart"), &json!(true))
+    );
+    h.until(cut, "why not", |i| {
+        i["log"]
+            .to_string()
+            .contains("It was cut short twice in a few minutes")
+    })
+    .await;
+    let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+    let slots = ["running", "working", "waiting_for_you"].map(|k| list[k].as_u64().unwrap());
+    assert_eq!(slots, [1, 0, 1]);
     let needs = "F-1 “cut short” needs you";
     let why = "Otto restarted while it ran. Resume it to go on.";
-    assert_eq!(told, [(needs.to_string(), why.to_string())]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(told(&h).await, [(needs.to_string(), why.to_string())]);
     // A person carries it on and pauses it: that frees the slot.
     assert_eq!(h.control(cut, "resume").await.0, 200);
     h.until_state(cut, "running").await;
     assert_eq!(h.item(next).await["position"], 1);
+    let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+    assert_eq!(
+        (&list["working"], &list["waiting_for_you"]),
+        (&json!(1), &json!(0))
+    );
     assert_eq!(h.control(cut, "pause").await.0, 200);
+    assert_eq!(h.item(cut).await["paused_by"], "person");
     h.until(next, "a run", |i| i["flow_run_id"].is_string())
         .await;
     // Stopping one a restart paused frees it as well.
     let last = h.create("last", json!({})).await;
     let last = last["id"].as_str().unwrap();
+    h.sql(CARRIED_ON, next).await;
     h.restart().await.spawn_recover_stale_runs();
     h.until_state(next, "paused").await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -1687,6 +1766,185 @@ async fn an_item_a_restart_paused_keeps_its_slot() {
     assert_eq!(h.control(next, "stop").await.0, 200);
     h.until(last, "a run", |i| i["flow_run_id"].is_string())
         .await;
+}
+
+/// A restart carried this item's run on a moment ago.
+const CARRIED_ON: &str = "UPDATE factory_items SET extras_json = json_set(extras_json,
+     '$.carried_on_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE id = ?";
+
+/// What Otto does not carry on by itself after a restart, and why.
+#[tokio::test]
+async fn a_restart_leaves_to_the_person_what_is_not_safe_to_carry_on() {
+    let mut h = Host::new().await;
+    h.settings(json!({"max_running_items": 9})).await;
+    let mut items = std::collections::HashMap::new();
+    for name in ["gone copy", "own folder", "no rights", "fine", "over"] {
+        let config = if name == "gone copy" {
+            writing()
+        } else {
+            quick()
+        };
+        let item = h.create(name, json!({ "config": config })).await;
+        let id = item["id"].as_str().unwrap().to_string();
+        h.until_state(&id, "running").await;
+        items.insert(name, id);
+    }
+    h.until(&items["gone copy"], "its own copy", |i| {
+        i["branch"].is_string()
+    })
+    .await;
+    h.server.abort();
+    // Four slots for five: the newest one waits for its person.
+    h.sql(
+        "UPDATE factory_settings SET settings_json =
+           json_set(settings_json, '$.max_running_items', 4) WHERE workspace_id = ?",
+        &h.ws.id,
+    )
+    .await;
+    for (name, sql) in [
+        (
+            "gone copy",
+            "UPDATE thread_flow_runs SET worktree_path = '/nowhere/at/all' WHERE id =
+               (SELECT flow_run_id FROM factory_items WHERE id = ?)",
+        ),
+        (
+            "own folder",
+            "UPDATE thread_flow_runs SET config_json = json_set(config_json, '$.read_only',
+               json('false')) WHERE id = (SELECT flow_run_id FROM factory_items WHERE id = ?)",
+        ),
+        (
+            "no rights",
+            "UPDATE factory_items SET extras_json = json_set(extras_json, '$.start_as',
+               json('{\"user\": \"nobody\", \"person\": true, \"human\": true}')) WHERE id = ?",
+        ),
+    ] {
+        h.sql(sql, &items[name]).await;
+    }
+    h.restart().await.spawn_recover_stale_runs();
+    let fine = &items["fine"];
+    h.until(fine, "carried on", |i| {
+        i["log"].to_string().contains("carried it on")
+    })
+    .await;
+    for (name, why) in [
+        ("gone copy", "Its own copy of the repository is gone"),
+        ("own folder", "It works in your own folder"),
+        ("no rights", "no longer here"),
+    ] {
+        let item = h
+            .until(&items[name], why, |i| i["log"].to_string().contains(why))
+            .await;
+        assert_eq!(
+            (&item["state"], &item["paused_by"]),
+            (&json!("paused"), &json!("restart"))
+        );
+    }
+    let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+    assert_eq!(list["waiting_for_you"], 3, "{list}");
+}
+
+/// Stopped for good is not the end of the request.
+#[tokio::test]
+async fn a_stopped_item_starts_over_from_its_request() {
+    let h = Host::new().await;
+    let shot = json!([{"mime": "image/png", "data_base64": PNG, "name": "shot.png"}]);
+    let item = h
+        .create(
+            "again please",
+            json!({"attachments": shot, "config": writing()}),
+        )
+        .await;
+    let id = item["id"].as_str().unwrap();
+    let first = h.until_state(id, "running").await["flow_run_id"].clone();
+    assert_eq!(h.item(id).await["can_start_over"], false);
+    assert_eq!(h.control(id, "start_over").await.0, 409);
+    h.until(id, "its branch", |i| i["branch"].is_string()).await;
+    assert_eq!(h.control(id, "stop").await.0, 200);
+    let stopped = h.until_state(id, "stopped").await;
+    assert_eq!(
+        (&stopped["can_start_over"], &stopped["can_continue"]),
+        (&json!(true), &json!(false))
+    );
+    let said = stopped["result"]["summary"].as_str().unwrap();
+    assert!(
+        !said.contains("thread-flow-worktrees"),
+        "a folder that is gone: {said}"
+    );
+    assert!(!said.contains("Start a new run"), "{said}");
+    let agent = h.agent_token().await;
+    let path = format!("/factory/items/{id}/control");
+    let body = json!({"action": "start_over"});
+    assert_eq!(h.send(&agent, Method::POST, &path, body).await.0, 403);
+    let (status, again) = h.control(id, "start_over").await;
+    assert_eq!(status, 200, "{again}");
+    let again = h.until(id, "a run", |i| i["flow_run_id"].is_string()).await;
+    assert_ne!(again["flow_run_id"], first);
+    assert_eq!(again["request"], "again please");
+    assert_eq!(again["finished_at"], Value::Null);
+    h.agent.permits.add_permits(9);
+    h.until_state(id, "needs_you").await;
+    let files: Vec<String> = sqlx::query_scalar("SELECT attachments_json FROM thread_flow_runs")
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|a| a.contains("image/png")), "{files:?}");
+    let runs = h.ok(Method::GET, &h.in_ws("runs"), Value::Null).await;
+    assert_eq!(
+        runs["runs"][0]["run_id"], first,
+        "kept among the earlier ones"
+    );
+}
+
+/// The button is not offered to fail.
+#[tokio::test]
+async fn a_pull_request_that_cannot_be_opened_says_why_before_the_button() {
+    let h = Host::new().await;
+    h.agent.permits.add_permits(9);
+    let item = h.create("ship it", json!({"config": writing()})).await;
+    let id = item["id"].as_str().unwrap();
+    assert_eq!(item["pull_request"]["reason"], "The run has not finished");
+    let done = h.until_state(id, "needs_you").await;
+    let offers = |item: &Value| -> Vec<String> {
+        let gates = item["gates"].as_array().unwrap();
+        let open = gates.iter().find(|g| g["status"] == "open").unwrap();
+        let actions = open["actions"].as_array().unwrap();
+        (actions.iter())
+            .map(|a| a["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let why = "The repository has no remote named origin to send a pull request to";
+    assert_eq!(
+        done["pull_request"],
+        json!({"can_open": false, "reason": why})
+    );
+    assert_eq!(offers(&done), ["finish"], "{done}");
+    let path = format!("/factory/items/{id}/pull-request/preview");
+    let preview = h.ok(Method::GET, &path, Value::Null).await;
+    assert_eq!(
+        (&preview["can_open"], &preview["reason"]),
+        (&json!(false), &json!(why))
+    );
+    // A remote, but nobody to send it as.
+    let url = "https://github.com/acme/app.git";
+    git(Path::new(&h.repo.path), &["remote", "add", "origin", url]);
+    h.sql(
+        "UPDATE repos SET provider = 'github' WHERE id = ?",
+        &h.repo.id,
+    )
+    .await;
+    let item = h.item(id).await;
+    let reason = item["pull_request"]["reason"].as_str().unwrap();
+    assert!(reason.contains("No Git account"), "{reason}");
+    // With an account the gate offers it.
+    h.sql(
+        "INSERT INTO git_accounts (id, user_id, provider, label, username, token_ref, created_at)
+         VALUES ('a', ?, 'github', 'me', 'me', 'none', '2026-01-01T00:00:00Z')",
+        &h.owner.id,
+    )
+    .await;
+    assert_eq!(h.item(id).await["pull_request"]["can_open"], true);
+    assert_eq!(offers(&h.item(id).await), ["open_pr", "finish"]);
 }
 
 #[tokio::test]
@@ -1729,7 +1987,7 @@ async fn a_person_reorders_and_holds_what_waits() {
     );
     // The order and the hold outlive the daemon.
     h.restart().await.spawn_recover_stale_runs();
-    h.until_state(busy["id"].as_str().unwrap(), "paused").await;
+    h.until_state(busy["id"].as_str().unwrap(), "running").await;
     assert_eq!(places(&h).await, [(b, false), (None, true), (a, false)]);
     let agent = h.agent_token().await;
     for action in ["hold", "run_next"] {
@@ -1748,8 +2006,11 @@ async fn a_person_reorders_and_holds_what_waits() {
     // They start in that order, and a held one does not.
     h.control(&ids[2], "hold").await;
     // (The daemon before the restart still has its turn of "busy".)
+    let busy = busy["id"].as_str().unwrap();
+    assert_eq!(h.control(busy, "stop").await.0, 200);
+    h.until_state(busy, "stopped").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     h.agent.permits.add_permits(2);
-    h.control(busy["id"].as_str().unwrap(), "stop").await;
     h.until(&ids[0], "a run", |i| i["flow_run_id"].is_string())
         .await;
     assert_eq!(h.runs().await, ["a", "b", "busy"]);

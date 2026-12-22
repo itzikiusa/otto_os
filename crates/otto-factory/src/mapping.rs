@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use otto_flows::types::*;
 
 use crate::honest::{self, clip};
-use crate::machine::{Derived, Mark, severity, stage_of, step_kind};
+use crate::machine::{Derived, Mark, severity, step_kind};
 use crate::types::*;
 
 pub fn questions(snap: &FlowRunSnapshot, names: &HashMap<String, String>) -> Vec<FactoryQuestion> {
@@ -65,7 +65,10 @@ pub fn plan(snap: &FlowRunSnapshot) -> FactoryPlan {
                 .rev()
                 .find(|a| a.task_id.as_ref() == Some(&t.id))
                 .map_or_else(|| "lead".to_string(), |a| a.label.clone());
+            let (attempt, retry_reason) = crate::attempts::of_task(snap, &t.id);
             FactoryTask {
+                attempt,
+                retry_reason,
                 id: t.id.clone(),
                 title: t.title.clone(),
                 files: t.owned_files.clone(),
@@ -122,6 +125,7 @@ pub fn checks(snap: &FlowRunSnapshot) -> Vec<FactoryCheck> {
                     .or_else(|| last.and_then(|e| e.command.clone())),
                 status: check_status(c.status).into(),
                 run_by: honest::check_run_by(last),
+                judged: last.is_some_and(honest::judged),
                 exit_code: last.and_then(|e| e.exit_code),
                 duration_secs: honest::check_duration_secs(last),
                 output_tail: last
@@ -322,8 +326,9 @@ pub fn stage_info(snap: &FlowRunSnapshot, derived: &Derived) -> Vec<FactoryStage
     (derived.stages.iter())
         .map(|cell| {
             let steps: Vec<&ThreadFlowStep> = (snap.steps.iter())
-                .filter(|s| step_kind(&snap.run, s).map(stage_of) == Some(cell.stage))
+                .filter(|s| crate::machine::step_stage(snap, s) == cell.stage)
                 .collect();
+            let (attempt, retry_reason) = crate::attempts::of_stage(snap, cell.stage);
             let done = matches!(cell.status, StageStatus::Done | StageStatus::Skipped);
             FactoryStageInfo {
                 stage: cell.stage,
@@ -336,6 +341,8 @@ pub fn stage_info(snap: &FlowRunSnapshot, derived: &Derived) -> Vec<FactoryStage
                 summary: (steps.iter().rev())
                     .find_map(|s| s.output_summary.clone().filter(|o| !o.trim().is_empty()))
                     .map(|s| clip(s.trim(), 400)),
+                attempt,
+                retry_reason,
             }
         })
         .collect()
@@ -412,6 +419,11 @@ pub fn result(
         _ => return None,
     };
     let summary = match (&run.summary_markdown, outcome) {
+        // The item gives the reason on its own line.
+        (Some(s), "failed" | "stopped") if !s.trim().is_empty() => {
+            let lines = (s.lines()).filter(|l| !l.starts_with("**Why it stopped:**"));
+            clip(lines.collect::<Vec<_>>().join("\n").trim(), 6_000)
+        }
         (Some(s), _) if !s.trim().is_empty() => clip(s.trim(), 6_000),
         (_, "failed") => crate::honest::run_reason(run).unwrap_or_else(|| "The run failed.".into()),
         (_, "stopped") => "Stopped by a person.".into(),
@@ -472,6 +484,7 @@ pub fn pr_body(request: &str, snap: &FlowRunSnapshot, marks: &HashMap<String, Ma
             };
             let by = match c.run_by.as_deref() {
                 Some("otto") => " (run by Otto)",
+                Some(_) if c.judged => " (judged by the agent; no command ran)",
                 Some(_) => " (run by the agent, observed by Otto)",
                 None => "",
             };

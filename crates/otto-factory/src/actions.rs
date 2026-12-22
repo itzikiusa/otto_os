@@ -237,7 +237,7 @@ impl Factory {
 
     /// Resume, with the thread-flows route's guard: the run's folder must
     /// still be one it may work in.
-    async fn resume_run(&self, item: &ItemRow) -> Result<()> {
+    pub(crate) async fn resume_run(&self, item: &ItemRow) -> Result<()> {
         let run = run_of(item)?;
         let flows = self.flows().clone();
         let snap = flows.snapshot(run).await?;
@@ -256,13 +256,14 @@ impl Factory {
     ) -> Result<()> {
         let name = self.name_of(&who.user.id).await;
         if let Some(run) = &item.flow_run_id
+            && req.action != ControlVerb::StartOver
             && !self.store.run_exists(run).await?
         {
             // Settled when it was read: there is nothing left to stop.
             return match req.action {
                 ControlVerb::Stop => Ok(()),
                 _ => Err(Error::Conflict(
-                    "its run was cleaned up; create a new item to do the work again".into(),
+                    "its run was cleaned up; start the item over to do the work again".into(),
                 )),
             };
         }
@@ -274,8 +275,12 @@ impl Factory {
             ControlVerb::Resume => "Resumed",
             ControlVerb::Stop => "Stopped",
             ControlVerb::Retry => "Retried",
+            ControlVerb::StartOver => "Started over",
         };
         match (&item.flow_run_id, req.action) {
+            (_, ControlVerb::StartOver) => {
+                return self.start_over(item, who, name.as_deref()).await;
+            }
             (None, ControlVerb::Hold) => {
                 if item.held() {
                     return Ok(());
@@ -356,7 +361,6 @@ impl Factory {
                         "the item is starting; stop it in a moment".into(),
                     ));
                 }
-                self.drop_files(&item.id).await;
                 self.announce_queue(&item.workspace_id).await;
             }
             (None, ControlVerb::Pause) => {

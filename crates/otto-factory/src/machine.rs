@@ -23,6 +23,8 @@ pub struct ItemFacts {
     pub finished_at: Option<DateTime<Utc>>,
     /// Works in a folder outside Git: there is no pull request to open.
     pub outside_git: bool,
+    /// Why no pull request can be opened for a finished run.
+    pub no_pr: Option<String>,
 }
 
 /// A person's stored call on a finding.
@@ -133,7 +135,7 @@ pub fn stage_of(kind: StepKind) -> FactoryStage {
     }
 }
 
-fn step_stage(snap: &FlowRunSnapshot, step: &ThreadFlowStep) -> FactoryStage {
+pub(crate) fn step_stage(snap: &FlowRunSnapshot, step: &ThreadFlowStep) -> FactoryStage {
     step_kind(&snap.run, step).map_or(FactoryStage::Build, stage_of)
 }
 
@@ -471,11 +473,17 @@ pub fn wanted_gates(
             .filter(|c| c.status == CheckStatus::Passed)
             .count();
         let accepted = crate::mapping::known_issues(snap, marks).len();
+        let no_pr = match &facts.no_pr {
+            _ if facts.outside_git => Some(
+                "The folder is not in Git, so there is no repository to open a pull request in",
+            ),
+            reason => reason.as_deref(),
+        };
         out.push(WantedGate {
-            key: "open_pr".into(),
+            key: if no_pr.is_some() { "finish" } else { "open_pr" }.into(),
             stage: FactoryStage::Ship,
             kind: GateKind::OpenPr,
-            title: if facts.outside_git {
+            title: if no_pr.is_some() {
                 "Ready for you to look at".into()
             } else {
                 "Ready for a pull request".into()
@@ -485,44 +493,44 @@ pub fn wanted_gates(
                 snap.checks.len(),
                 plural(snap.checks.len()),
                 plural(accepted),
-                if facts.outside_git {
-                    " The folder is not in Git, so there is no repository to open a pull request in."
-                } else {
-                    ""
-                }
+                no_pr.map(|why| format!(" {why}.")).unwrap_or_default()
             ),
             reference: None,
-            actions: if facts.outside_git {
+            actions: if no_pr.is_some() {
+                let place = match snap.run.branch.as_deref() {
+                    Some(branch) => format!("on branch {branch}"),
+                    None => "in your folder".into(),
+                };
                 vec![action(
                     "finish",
                     "Finish",
                     "primary",
-                    Some("Marks the item done; the changes are in your folder".into()),
+                    Some(format!("Marks the item done; the changes are {place}")),
                 )]
             } else {
                 vec![
-                action(
-                    "open_pr",
-                    "Open pull request…",
-                    "primary",
-                    Some("Shows the preview first; nothing is sent until you confirm".into()),
-                ),
-                action(
-                    "finish",
-                    "Finish without a pull request",
-                    "default",
-                    Some(match snap.run.branch.as_deref() {
-                        Some(branch) => format!(
-                            "Marks the item done; the changes stay on branch {branch} \
+                    action(
+                        "open_pr",
+                        "Open pull request…",
+                        "primary",
+                        Some("Shows the preview first; nothing is sent until you confirm".into()),
+                    ),
+                    action(
+                        "finish",
+                        "Finish without a pull request",
+                        "default",
+                        Some(match snap.run.branch.as_deref() {
+                            Some(branch) => format!(
+                                "Marks the item done; the changes stay on branch {branch} \
                              (your checkout is untouched): apply them to your checkout or \
                              open a pull request later"
-                        ),
-                        None => "Marks the item done; the changes stay uncommitted in your \
+                            ),
+                            None => "Marks the item done; the changes stay uncommitted in your \
                                  checkout"
-                            .into(),
-                    }),
-                ),
-            ]
+                                .into(),
+                        }),
+                    ),
+                ]
             },
         });
     }
@@ -588,6 +596,8 @@ pub struct Derived {
     pub stages: Vec<StageCell>,
     pub active_secs: u64,
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub paused_by: Option<PausedBy>,
 }
 
 impl Default for Derived {
@@ -605,6 +615,7 @@ impl Default for Derived {
                 .to_vec(),
             active_secs: 0,
             finished_at: None,
+            paused_by: None,
         }
     }
 }
@@ -638,6 +649,7 @@ pub fn derive_run_gone(last: &Derived, facts: &ItemFacts, now: DateTime<Utc>) ->
         (FactoryState::Stopped, text.into())
     };
     d.waiting_on = None;
+    d.paused_by = None;
     d.finished_at = facts.finished_at.or(Some(now));
     for cell in &mut d.stages {
         if !matches!(cell.status, StageStatus::Done | StageStatus::Skipped) {
@@ -718,15 +730,31 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
         FactoryState::Failed => clip(if reason.is_empty() { "Failed" } else { &reason }, 200),
         FactoryState::Running | FactoryState::Failing => {
             let step = current_step_title(snap).unwrap_or_else(|| "Working".into());
-            let live = (snap.agents.iter())
-                .filter(|a| a.finished_at.is_none())
-                .find_map(crate::honest::agent_activity);
-            match live {
+            let live = (snap.agents.iter()).filter(|a| a.finished_at.is_none());
+            let again = (live.clone().filter_map(|a| a.task_id.as_ref()))
+                .map(|task| crate::attempts::of_task(snap, task).0)
+                .max();
+            let step = match again {
+                Some(n) if n > 1 => format!("{step} · attempt {n}"),
+                _ => step,
+            };
+            match live.clone().find_map(crate::honest::agent_activity) {
                 Some(line) => clip(&format!("{step} · {line}"), 200),
                 None => step,
             }
         }
     };
+    let paused_by = (run.status == RunStatus::Paused).then(|| {
+        if limit_reason(&reason) || reason.starts_with("Budget reached") {
+            PausedBy::Limit
+        } else if reason == otto_flows::factory_hooks::INTERRUPTED {
+            PausedBy::Restart
+        } else if reason.is_empty() || reason == "Paused." {
+            PausedBy::Person
+        } else {
+            PausedBy::Problem
+        }
+    });
     let finished_at = match state {
         FactoryState::Done => pr
             .map(|p| p.created_at)
@@ -743,6 +771,7 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
         stages: track(facts, snap, open, state),
         active_secs: run.metrics.active_secs,
         finished_at,
+        paused_by,
     }
 }
 
@@ -810,6 +839,12 @@ fn stage_status(
     }
     let settled =
         |s: &&ThreadFlowStep| matches!(s.status, StepStatus::Completed | StepStatus::Skipped);
+    // Its table shows them: a task's own checks run while it is built.
+    let failed = |c: &ThreadFlowCheck| c.status == CheckStatus::Failed && !c.evidence.is_empty();
+    if stage == FactoryStage::Verify && !steps.iter().all(settled) && snap.checks.iter().any(failed)
+    {
+        return StageStatus::Failing;
+    }
     if steps.iter().all(settled) {
         return if steps.iter().all(|s| s.status == StepStatus::Skipped) {
             StageStatus::Skipped

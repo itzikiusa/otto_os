@@ -447,6 +447,172 @@ fn only_a_merge_conflict_is_called_one() {
     assert_eq!(gates(&s), [GateKind::Conflict]);
 }
 
+fn turn(
+    task: Option<&str>,
+    role: &str,
+    status: &str,
+    label: &str,
+    activity: &str,
+) -> ThreadFlowAgent {
+    let now = Utc::now();
+    serde_json::from_value(serde_json::json!({
+        "id": label, "run_id": "r", "role": role, "label": label, "provider": "claude",
+        "model": null, "session_id": null, "task_id": task, "lens": null, "worktree_path": null,
+        "status": status, "activity": activity, "budget_secs": 0, "active_secs": 5,
+        "lock_wait_secs": 0, "tokens_in": 0, "tokens_out": 0, "tokens_cached": 0,
+        "last_heartbeat_at": now, "started_at": now, "finished_at": now
+    }))
+    .unwrap()
+}
+
+/// A task built again says how often and why; so does its stage.
+#[test]
+fn a_retry_shows_its_number_and_its_reason() {
+    let mut s = snap(RunStatus::Running);
+    s.tasks = vec![
+        serde_json::from_value(serde_json::json!({
+            "id": "t", "run_id": "r", "seq": 1, "title": "Add the gate", "description": "",
+            "owned_files": [], "status": "in_progress", "assigned_provider": null,
+            "assigned_model": null, "assigned_session_id": null, "worktree_path": null,
+            "required_skills": [], "skill_checks": [], "review_notes": null, "fix_attempts": 0,
+            "tokens_used": 0, "created_at": Utc::now(), "updated_at": Utc::now(), "bet": null
+        }))
+        .unwrap(),
+    ];
+    let shown = |s: &FlowRunSnapshot| {
+        let task = mapping::plan(s).tasks.remove(0);
+        (task.attempt, task.retry_reason)
+    };
+    assert_eq!(shown(&s), (0, None));
+    let build = |status, label, activity| turn(Some("t"), "implementer", status, label, activity);
+    s.agents.push(build(
+        "failed",
+        "Build · task-t-0",
+        "upstream: the network went away",
+    ));
+    assert_eq!(shown(&s), (1, None));
+    s.agents
+        .push(build("done", "Build · task-t-0", "Turn settled"));
+    assert_eq!(shown(&s), (2, Some("The network went away".into())));
+    s.agents
+        .push(build("done", "Build · task-t-0-own-1-fix", "Turn settled"));
+    assert_eq!(shown(&s), (3, Some("Its own checks failed".into())));
+    s.agents.push(turn(
+        Some("t"),
+        "task_reviewer",
+        "done",
+        "Build · review-t-0",
+        "Turn settled",
+    ));
+    s.agents
+        .push(turn(Some("t"), "fixer", "running", "Build · task-t-1", ""));
+    assert_eq!(shown(&s), (4, Some("Its review asked for changes".into())));
+    let (tries, why) = crate::attempts::of_stage(&s, FactoryStage::Build);
+    assert_eq!(
+        (tries, why.as_deref()),
+        (4, Some("Add the gate: Its review asked for changes"))
+    );
+}
+
+#[test]
+fn verify_is_failing_while_its_table_has_failed_checks() {
+    let mut s = snap(RunStatus::Running);
+    let build = s
+        .steps
+        .iter()
+        .position(|x| step_stage(&s, x) == FactoryStage::Build);
+    s.steps[build.unwrap()].status = StepStatus::Running;
+    let verify = |s: &FlowRunSnapshot| {
+        let track = derive(&ItemFacts::default(), s, &[]).stages;
+        (track
+            .iter()
+            .find(|c| c.stage == FactoryStage::Verify)
+            .unwrap())
+        .status
+    };
+    s.checks.push(check("c", CheckStatus::Failed));
+    assert_eq!(verify(&s), StageStatus::Pending, "planned, not run");
+    s.checks[0].evidence.push(evidence(CheckRunBy::Agent, None));
+    assert_eq!(verify(&s), StageStatus::Failing);
+}
+
+fn evidence(run_by: CheckRunBy, command: Option<&str>) -> CheckEvidence {
+    serde_json::from_value(serde_json::json!({
+        "round": 0, "kind": "command", "passed": false, "summary": "", "command": command,
+        "exit_code": null, "output_tail": "", "value": null, "files": [], "session_id": null,
+        "at": Utc::now(), "run_by": run_by
+    }))
+    .unwrap()
+}
+
+/// Nobody observed a run of a check an agent judged by reading.
+#[test]
+fn a_judged_check_is_not_called_run() {
+    let mut s = snap(RunStatus::Completed);
+    for (id, run_by, command) in [
+        ("read", CheckRunBy::Agent, None),
+        ("ran", CheckRunBy::Agent, Some("cargo test")),
+        ("otto", CheckRunBy::Otto, Some("cargo test")),
+    ] {
+        let mut c = check(id, CheckStatus::Passed);
+        c.title = id.into();
+        c.evidence.push(evidence(run_by, command));
+        s.checks.push(c);
+    }
+    let body = mapping::pr_body("r", &s, &HashMap::new());
+    for line in [
+        "read (judged by the agent; no command ran)",
+        "ran (run by the agent, observed by Otto)",
+        "otto (run by Otto)",
+    ] {
+        assert!(body.contains(line), "{body}");
+    }
+    assert!(mapping::checks(&s)[0].judged && !mapping::checks(&s)[1].judged);
+}
+
+#[test]
+fn a_pause_says_who_or_what_paused_it() {
+    let mut s = snap(RunStatus::Paused);
+    for (reason, by) in [
+        (None, PausedBy::Person),
+        (
+            Some(otto_flows::factory_hooks::INTERRUPTED),
+            PausedBy::Restart,
+        ),
+        (
+            Some("Budget reached: 3 h. Resume grants one more."),
+            PausedBy::Limit,
+        ),
+        (
+            Some("Provider usage limit (Build): resets at 16:00"),
+            PausedBy::Limit,
+        ),
+        (Some("Parked: heavy lock timed out"), PausedBy::Problem),
+    ] {
+        s.run.error_message = reason.map(Into::into);
+        let got = derive(&ItemFacts::default(), &s, &[]).paused_by;
+        assert_eq!(got, Some(by), "{reason:?}");
+    }
+    s.run.status = RunStatus::Running;
+    assert_eq!(derive(&ItemFacts::default(), &s, &[]).paused_by, None);
+}
+
+/// The reason has a line of its own; the summary does not repeat it.
+#[test]
+fn a_failed_result_gives_the_reason_once() {
+    let mut s = snap(RunStatus::Failed);
+    s.run.summary_markdown =
+        Some("## Run failed\n\n**Why it stopped:** The disk is full\n\n**Next:** Continue".into());
+    let derived = derive(&ItemFacts::default(), &s, &[]);
+    let result = mapping::result(&s, &derived, &HashMap::new()).unwrap();
+    assert!(
+        !result.summary.contains("The disk is full"),
+        "{}",
+        result.summary
+    );
+    assert!(result.summary.contains("**Next:** Continue"));
+}
+
 #[test]
 fn an_item_without_a_run_is_queued_stopped_or_failed() {
     assert_eq!(
