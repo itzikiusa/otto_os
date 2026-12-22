@@ -20,6 +20,8 @@ class RuntimeWorking {
   /** Not in the caller's list: an engine's thread. */
   private unlisted = new Set<Id>();
   private unread = new Set<Id>();
+  /** The newest event of threads that are not in `known`. */
+  private newest = new Map<Id, number>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private generation = 0;
   private working = $state.raw<Record<Id, Row>>({});
@@ -31,6 +33,16 @@ class RuntimeWorking {
 
   count(needsYou: Readonly<Record<Id, boolean>>): number {
     return this.list(needsYou).length;
+  }
+
+  /** Every listed thread and whether it waits on a person, newest known state. */
+  threads(): { id: Id; title: string; waiting: boolean }[] {
+    return [...this.known.values()].map(({ row, work }) => ({ id: row.id, title: row.title, waiting: work.status === 'awaiting_permission' }));
+  }
+
+  /** The sequence of the last event about a thread the list leaves out. */
+  heard(id: Id): number {
+    return this.newest.get(id) ?? 0;
   }
 
   private publish(id: Id): void {
@@ -90,7 +102,10 @@ class RuntimeWorking {
     if (ev.type === 'session.deleted' || ev.type === 'session.closed') return this.drop(id);
     if (ev.type !== 'provider_session.updated' && ev.type !== 'turn.terminal') return;
     const k = this.known.get(id);
-    if (!k) return this.readSoon(id);
+    if (!k) {
+      this.newest.set(id, ev.sequence);
+      return this.readSoon(id);
+    }
     if (ev.sequence < k.seq) return;
     if (ev.type === 'turn.terminal') {
       this.known.set(id, { ...k, seq: ev.sequence, work: { ...k.work, status: 'idle' } });
@@ -109,6 +124,7 @@ class RuntimeWorking {
     this.known.clear();
     this.unlisted.clear();
     this.unread.clear();
+    this.newest.clear();
     this.working = {};
   }
 }

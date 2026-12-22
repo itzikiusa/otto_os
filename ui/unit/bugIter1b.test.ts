@@ -652,6 +652,7 @@ test('secretRequests.load never resurrects settled requests or overwrites newer 
         post: async () => ({}),
       },
     },
+    '../live': { appLive: { onResync: () => () => {} } },
   });
   const store = mod.secretRequests;
   const loadP = store.load();

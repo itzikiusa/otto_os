@@ -295,19 +295,21 @@ impl SessionManager {
             self.runtime_mcp.insert(session.id.clone(), status);
             return launch_args;
         }
-        if let Err(e) = self
-            .repo
-            .merge_meta(
-                &session.id,
-                &serde_json::json!({
-                    "mcp_servers": delivered,
-                    "mcp_skipped": skipped,
-                    "mcp_servers_error": lookup_error,
-                }),
-            )
-            .await
-        {
-            tracing::warn!(session = %session.id, "record MCP server snapshot: {e}");
+        let snapshot = serde_json::json!({
+            "mcp_servers": delivered,
+            "mcp_skipped": skipped,
+            "mcp_servers_error": lookup_error,
+        });
+        let changed = ["mcp_servers", "mcp_skipped", "mcp_servers_error"]
+            .iter()
+            .any(|k| session.meta.get(*k).unwrap_or(&serde_json::Value::Null) != &snapshot[*k]);
+        match self.repo.merge_meta(&session.id, &snapshot).await {
+            // An open "MCP tools" dialog lists what this start left out.
+            Ok(()) if changed => self.announce_meta_of(&session.id).await,
+            Ok(()) => {}
+            Err(e) => {
+                tracing::warn!(session = %session.id, "record MCP server snapshot: {e}");
+            }
         }
         launch_args
     }

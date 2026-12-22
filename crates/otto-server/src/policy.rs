@@ -859,9 +859,9 @@ fn personal_agents_policy(p: &str, get: bool) -> Option<PolicyDecision> {
         | "/personal-agents/{id}/chat-session"
         | "/agent-rooms/{id}/members"
         | "/agent-rooms/{id}/members/{agent_id}" => Some(Require(ScheduledTasks, Edit)),
-        "/personal-agents/{id}/runs" | "/personal-agents/runs/{run_id}/report" => {
-            Some(Require(ScheduledTasks, View))
-        }
+        "/personal-agents/{id}/runs"
+        | "/personal-agents/runs/active"
+        | "/personal-agents/runs/{run_id}/report" => Some(Require(ScheduledTasks, View)),
         _ => None,
     }
 }

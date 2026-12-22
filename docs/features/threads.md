@@ -79,7 +79,10 @@ page.
   structured and terminal threads; the tooltip says "Working: 2 agents
   running". A background command or timer does not: the thread then reads
   "Background task running". Every "N working" (sidebar, status bar, Home,
-  menu bar) counts these threads, also before you open Threads.
+  menu bar) counts these threads, also before you open Threads. The counts
+  and "waiting on you" are read again after a lost connection.
+- **Other windows:** a closed thread that is reopened, messaged or renamed
+  somewhere else changes in this list too.
 - **Subagents** (threads started from a thread) fold under it by default;
   the row says "N subagents" (or "N compared" for compared models) and, when one of them needs you, the
   thread's own word becomes **Needs you** (the tooltip names it). Opened,
@@ -100,7 +103,8 @@ page.
   up where it stopped.
 - **Group by project** in the filter menu brings back the per-project
   folders (IDE projects first, pinned projects first, each foldable with a
-  "1 needs you" note when folded); remembered on this device.
+  "1 needs you" note when folded); remembered on this device. A worktree's
+  threads file under its repository, also when git made it a moment ago.
 - **Undo, not confirm** (`threadUndo.ts`). Pin / unpin, Move to History /
   back and dismissing a side chat act at once with one "… · Undo" notice
   for 5 s; a newer action replaces it, and ⌘Z / Ctrl+Z runs it while focus
@@ -653,7 +657,8 @@ into that tool call's result. It is never put in the composer, a draft, the
 timeline or Otto's database: the request lives in the daemon's memory for up
 to about 3 minutes, and the thread masks the value as `••••••` in everything
 it shows or stores afterwards (values shorter than 4 characters are not
-masked). The agent CLI's own transcript on disk still records the tool
+masked). A request raised or answered while this window had no connection
+shows, or goes, when it is back. The agent CLI's own transcript on disk still records the tool
 result, as it does for any tool. Threads only (T3 Code #15907, #30257).
 
 ## Details card and git
@@ -743,7 +748,11 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   automatically. Tabs belong to the current machine, project and thread.
   Use Left and Right on the tab strip, Delete to close a file and Escape
   to leave the panel. Markdown and HTML switch between preview and source.
-  HTML previews disable scripts. Source accepts `file:line:column` links,
+  HTML previews disable scripts. When an agent or an editor writes the open
+  file, its new content appears within a few seconds (`GET /fs/stat` names
+  the file's version). Your place stays; while you have text selected in a
+  preview, the new content waits. A deleted file keeps what was read.
+  Source accepts `file:line:column` links,
   keeps code left to right and shares **Wrap lines** with Changes and Git.
   To review the design later, choose **File actions → Save mockup to
   Scratches** on an HTML or ZIP tab. For linked pages and local assets,
@@ -765,7 +774,9 @@ When the thread panel has no tabs, press the letter beside a section to open it.
   Changes holds the quoted lines steady until you save or cancel it.
 - **Pull request:** The branch's open PR and its review conversations,
   including replies and outdated/resolved markers. **Add to chat** attaches
-  a conversation with its author, PR URL and file/line location.
+  a conversation with its author, PR URL and file/line location. While it is
+  on screen Otto asks the forge again every 2 minutes, as it does for the
+  **Pull requests** list; a pull request merged meanwhile stays, marked merged.
 - **Side chat:** ask about the focused thread without interrupting it —
   `/btw <question>` in its composer, the thread ⋯ menu, or this tab. The
   side chat is a normal agent session tagged `meta.side_of = <main id>`

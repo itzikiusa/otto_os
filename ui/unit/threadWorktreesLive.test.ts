@@ -9,6 +9,7 @@ const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve()
 test('worktree branches are re-read when the repo revision moves, and only then', async () => {
   let branch = 'one';
   let reads = 0;
+  let burst: (() => void) | null = null;
   const { worktreeProjects } = loadSource(new URL('../src/modules/threads/worktreeProjects.svelte.ts', import.meta.url), {
     '../../lib/api/client': { api: { get: async () => {
       reads++;
@@ -17,9 +18,10 @@ test('worktree branches are re-read when the repo revision moves, and only then'
         { path: '/src/wt', branch, is_main: false, prunable: false },
       ];
     } } },
+    '../../lib/live': { onLive: () => () => {}, appLive: { onResync: () => () => {} } },
     '../../lib/storage': { lsGet: () => null, lsSet: () => {} },
     '../../lib/safeJson.ts': { safeJsonParse: (_v: unknown, d: unknown) => d },
-  });
+  }, { setTimeout: (fn: () => void) => { burst = fn; return 1; } });
   const repo = { id: 'r1', path: '/src/app' };
   worktreeProjects.ensure(repo, 0);
   worktreeProjects.ensure(repo, 0);
@@ -28,6 +30,9 @@ test('worktree branches are re-read when the repo revision moves, and only then'
   assert.equal(worktreeProjects.of('/src/wt/sub').branch, 'one');
   branch = 'two';
   worktreeProjects.ensure(repo, 1);
+  worktreeProjects.ensure(repo, 2);
+  assert.equal(reads, 1, 'a burst of changes waits for its end');
+  (burst as (() => void) | null)?.();
   await flush();
   assert.equal(reads, 2, 'the 15 s cache does not hide the change');
   assert.equal(worktreeProjects.of('/src/wt').branch, 'two');

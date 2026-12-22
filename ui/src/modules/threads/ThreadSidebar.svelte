@@ -143,21 +143,26 @@
 
   // A worktree thread files under its main checkout (worktreeProjects): learn
   // the worktrees of each repo a thread works in, once per repo and again when
-  // one is added, removed or switched in a terminal.
+  // one is added, removed or switched in a terminal. A folder no repo explains
+  // may be a worktree git just made.
   const worktreeRepos = $derived.by(() => {
     const seen = new Map<string, Repo>();
+    const unknown: string[] = [];
     // A busy project may have hundreds of
     // conversations in the same checkout.
     const folders = new Set(allLiveThreads.map((s) => s.cwd));
     for (const cwd of folders) {
       const r = cwd ? worktreeRepo(cwd) : null;
       if (r) seen.set(r.id, r);
+      else if (cwd && !worktreeProjects.of(cwd)) unknown.push(cwd);
     }
-    return [...seen.values()];
+    return { repos: [...seen.values()], unknown, any: folders.size > 0 };
   });
-  useRepoStatuses(() => worktreeRepos.map((r) => r.id));
+  useRepoStatuses(() => worktreeRepos.repos.map((r) => r.id));
   $effect(() => {
-    for (const r of worktreeRepos) worktreeProjects.ensure(r, git.sideRev[r.id] ?? 0);
+    for (const r of worktreeRepos.repos) worktreeProjects.ensure(r, git.sideRev[r.id] ?? 0);
+    const { unknown, any } = worktreeRepos;
+    if (any && git.allRepos.length) untrack(() => worktreeProjects.unknown(unknown));
   });
 
   // Distinct project roots across workspaces, repos and threads for the filter pill.

@@ -269,7 +269,8 @@ full provider list in `providers`.
    launcher could not attach (an env key that isn't a shell variable name, no
    free Codex-safe name, a failed env-file write) is listed in
    `meta.mcp_skipped: {server, reason}[]` (cleared on the next spawn where
-   everything attached) and shown in the session's ⋯ → Session settings → MCP tools dialog. All
+   everything attached) and shown in the session's ⋯ → Session settings → MCP tools dialog, also
+   when a restart elsewhere changes it (`session_meta_updated`). All
    opt-in, best-effort, never blocks the spawn.
 6. Runs the context pre-spawn hook (materializes skills/soul/context) — skipped
    for review sessions.
@@ -900,7 +901,9 @@ longer existed even though nothing had been lost. Two things now happen instead
   created — for claude, the `<id>.jsonl` under `~/.claude/projects/<encoded
   cwd>/` *born* during that launch. The id is stored in the row's
   `provider_session_id` (so the session shows as **suspended / resumable**, like
-  any other) plus `meta.nested_provider` / `nested_cwd` / `nested_pid`.
+  any other) plus `meta.nested_provider` / `nested_cwd` / `nested_pid`, sent
+  to every window (`session_meta_updated`): the row takes the agent's name and
+  icon and offers the chat.
   Reopening then respawns the shell and types the provider's own resume command
   into it — `claude --resume <id>`, `codex resume <id>`, `agy --conversation
   <id>`, preceded by a `cd` when the agent was launched elsewhere.

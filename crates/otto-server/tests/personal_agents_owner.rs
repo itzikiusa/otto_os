@@ -13,8 +13,8 @@ use chrono::Utc;
 use otto_core::domain::{Capability, Feature};
 use otto_rbac::AuthRepo;
 use otto_state::{
-    AgentAutonomy, AgentRule, DbPool, GrantsRepo, NewPersonalAgent, PersonalAgentsRepo,
-    StandingGoal,
+    AgentAutonomy, AgentRule, DbPool, GrantsRepo, NewAgentRun, NewPersonalAgent,
+    PersonalAgentsRepo, StandingGoal,
 };
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -948,4 +948,43 @@ async fn duplicate_agent_names_of_one_owner_are_refused() {
         )
         .await;
     assert_eq!(s, 200, "another owner may use the name");
+}
+
+/// "N working" after a reload or a daemon restart: which agents run right now,
+/// in the workspaces the caller can see.
+#[tokio::test]
+async fn running_runs_are_listed_for_viewers_only() {
+    let d = boot().await;
+    let repo = PersonalAgentsRepo::new(d.pool.clone());
+    let agent = d.agent(Some("alice")).await;
+    let run = repo
+        .create_run(NewAgentRun {
+            agent_id: agent.clone(),
+            schedule_id: None,
+            workspace_id: "ws1".into(),
+            trigger: "manual".into(),
+        })
+        .await
+        .unwrap();
+    let path = "/personal-agents/runs/active";
+    let want = json!([{ "run_id": run.id, "agent_id": agent, "workspace_id": "ws1" }]);
+    for token in [&d.alice, &d.bob, &d.root] {
+        let (st, body) = d.send("GET", token, path, Value::Null).await;
+        assert_eq!((st, &body), (200, &want));
+    }
+    // Not a member any more: nothing of it.
+    sqlx::query("DELETE FROM workspace_members WHERE user_id = 'bob'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let (st, body) = d.send("GET", &d.bob, path, Value::Null).await;
+    assert_eq!((st, body), (200, json!([])));
+    // It ended.
+    sqlx::query("UPDATE personal_agent_runs SET status = 'ok' WHERE id = ?")
+        .bind(&run.id)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let (st, body) = d.send("GET", &d.alice, path, Value::Null).await;
+    assert_eq!((st, body), (200, json!([])));
 }

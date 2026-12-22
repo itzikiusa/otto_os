@@ -9,6 +9,7 @@ function fixture(stored: string | null = null) {
   const saved: Record<string, string> = {};
   const { worktreeProjects } = loadSource(new URL('../src/modules/threads/worktreeProjects.svelte.ts', import.meta.url), {
     '../../lib/api/client': { api: { get: (path: string) => { const response = deferred<any>(); gets.push({ path, response }); return response.promise; } } },
+    '../../lib/live': { appLive: { onResync: () => () => {} }, onLive: () => () => {} },
     '../../lib/storage': { lsGet: () => stored, lsSet: (k: string, v: string) => { saved[k] = v; } },
   });
   return { wp: worktreeProjects, gets, saved };

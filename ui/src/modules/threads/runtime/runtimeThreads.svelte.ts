@@ -500,7 +500,15 @@ class RuntimeThreads {
       return;
     }
     if (ev.type === 'provider_session.updated') {
-      const status = sessionStatusOf(ev.provider_session.status, prior?.status);
+      let status = sessionStatusOf(ev.provider_session.status, prior?.status);
+      // A closed thread has no agent: a rename says "stopped" again and leaves
+      // it closed. Any other status means it was opened or messaged elsewhere.
+      if (held?.status === 'closed') {
+        if (status === 'dormant') status = 'closed';
+        else this.adopt(ev.session_id);
+        const title = ev.provider_session.title;
+        if (status === 'closed') this.setRow({ ...held, title: title ?? held.title, last_sequence: ev.sequence });
+      }
       this.seen[ev.session_id] = {
         status, ts: ev.ts, seq: ev.sequence,
         outcome: status === 'working' || status === 'starting' ? { last_turn_status: null, last_error_class: null } : prior?.outcome,

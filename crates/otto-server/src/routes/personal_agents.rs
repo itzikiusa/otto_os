@@ -88,6 +88,7 @@ pub fn routes() -> Router<ServerCtx> {
         )
         .route("/personal-agents/{id}/run", post(run_now))
         .route("/personal-agents/{id}/runs", get(list_runs))
+        .route("/personal-agents/runs/active", get(active_runs))
         .route("/personal-agents/runs/{run_id}/report", get(report))
         .route("/personal-agents/runs/{run_id}/cancel", post(cancel_run))
         .route("/personal-agents/{id}/chat-session", post(chat_session))
@@ -582,6 +583,30 @@ async fn run_now(
         .await
         .map(Json)
         .map_err(ApiError)
+}
+
+/// `GET /personal-agents/runs/active` — the runs in flight in the workspaces the
+/// caller can view, ids only: the status bar's "N working" at start and after a
+/// gap in the events.
+async fn active_runs(
+    State(ctx): State<ServerCtx>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<Vec<Value>>> {
+    let runs = agents(&ctx).running_runs().await?;
+    if runs.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let mine: std::collections::HashSet<String> = otto_state::WorkspacesRepo::new(ctx.pool.clone())
+        .ids_for_role(&user, WorkspaceRole::Viewer)
+        .await?
+        .into_iter()
+        .collect();
+    let shown = runs.into_iter().filter(|(_, _, ws)| mine.contains(ws));
+    Ok(Json(
+        shown
+            .map(|(run, agent, ws)| json!({ "run_id": run, "agent_id": agent, "workspace_id": ws }))
+            .collect(),
+    ))
 }
 
 /// `GET /personal-agents/{id}/runs`
