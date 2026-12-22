@@ -43,7 +43,7 @@ test('a queue row says what it waits on once', () => {
 
 test('result view offers only what the daemon accepts: retry a failed run, nothing for done or stopped', () => {
   assert.deepEqual(resultRetry({ state: 'failed', flow_run_id: 'r' }), { action: 'retry', label: 'Retry from the failed step' });
-  assert.equal(resultRetry({ state: 'failed', flow_run_id: null }), null);
+  assert.deepEqual(resultRetry({ state: 'failed', flow_run_id: null }), { action: 'retry', label: 'Try again' }, 'its start failed');
   assert.equal(resultRetry({ state: 'done', flow_run_id: 'r' }), null);
   assert.equal(resultRetry({ state: 'stopped', flow_run_id: 'r' }), null);
 });

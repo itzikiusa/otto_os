@@ -244,7 +244,7 @@ export type ItemView = FactoryStage | 'result' | 'setup' | 'run';
  *  item's state. A failed run resumes from its failed step (flows resume only
  *  Paused or Failed runs); a done or stopped run cannot be restarted. */
 export function resultRetry(d: Pick<FactoryItemDetail, 'state' | 'flow_run_id'>): { action: 'retry'; label: string } | null {
-  return d.state === 'failed' && d.flow_run_id ? { action: 'retry', label: 'Retry from the failed step' } : null;
+  return d.state === 'failed' ? { action: 'retry', label: d.flow_run_id ? 'Retry from the failed step' : 'Try again' } : null;
 }
 
 /** The open gate the item waits on, if any. */

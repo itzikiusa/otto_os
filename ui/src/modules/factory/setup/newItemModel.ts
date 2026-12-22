@@ -50,7 +50,8 @@ export function defaultFlowId(kind: FactoryKind, s: Defaults, presets: readonly 
 
 /** What a preview asks about: everything but the request's words and files. */
 export function previewReq(f: NewItemForm, s: Defaults): FactoryPreviewReq {
-  const base = f.base.trim() || s?.base_branch || '';
+  // Only a branch picked here: the daemon adds the workspace's, and falls back where that one is not there.
+  const base = f.base.trim();
   return {
     kind: f.kind,
     depth: depthOf(f, s),
