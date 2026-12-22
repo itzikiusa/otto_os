@@ -225,7 +225,7 @@
 
         <label class="sec-field">
           <span>Excludes, one relative glob per line</span>
-          <textarea dir="ltr" rows="3" bind:value={excludes}></textarea>
+          <textarea class="grow mono" style:--min-rows={5} dir="ltr" bind:value={excludes}></textarea>
         </label>
 
         {#if roots.length > 1}
@@ -242,8 +242,9 @@
             <label class="sec-field">
               <span>Globs for {repoDisplayName(selectedExcludeRoot)} (one per line)</span>
               <textarea
+                class="grow mono"
+                style:--min-rows={5}
                 dir="ltr"
-                rows="2"
                 placeholder="vendor/**&#10;generated/**"
                 value={currentRootExcludesText}
                 oninput={(event) => updateRootExcludes(event.currentTarget.value)}
