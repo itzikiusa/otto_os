@@ -2027,7 +2027,7 @@ class WorkspaceStore {
         this.recordListUpdate(ev.session_id, { status: ev.status, last_active_at: at, ...statusEnds(ev.status) });
         this.queueStatus(ev.session_id, { status: ev.status, at });
         // Resolving, restarting or leaving the process ends any active prompt or question.
-        if (this.attention.isPrompting(ev.session_id) || this.sessionById.get(ev.session_id)?.working_agents) this.patchSession(ev.session_id, s => ({ ...s, ...statusEnds(ev.status) }));
+        if (this.attention.isPrompting(ev.session_id) || this.sessionById.get(ev.session_id)?.working_agents || this.sessionById.get(ev.session_id)?.waits_for_command) this.patchSession(ev.session_id, s => ({ ...s, ...statusEnds(ev.status) }));
         if (ev.status !== 'idle') this.attention.resolve(ev.session_id);
         // R11: a finished workflow STEP session (PTY suspended → reconnectable, or
         // exited) no longer needs a tab. Auto-close it to declutter — but KEEP the

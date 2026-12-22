@@ -89,8 +89,10 @@ struct Child {
     /// agy: its own background commands and timers, which wake it when they
     /// are over ([`agy_tasks`]).
     tasks: BTreeMap<String, bool>,
-    /// The time of the last line that said something about the turn.
+    /// The time of the last line that said something about the turn, and of the
+    /// file when it was read. A step carries the time it began.
     said_at: Option<SystemTime>,
+    heard_at: Option<SystemTime>,
     stopped_at: Option<SystemTime>,
     /// The parent's record of it, and the time of that file when it was read.
     record: Option<(PathBuf, Option<SystemTime>)>,
@@ -133,8 +135,15 @@ impl Child {
 
     /// Read what the transcript gained. `whole`: from its first line, also on
     /// the first look (a Codex child names its own children anywhere, and an
-    /// agy child its tasks).
-    fn read(&mut self, family: ChildFamily, meta: &Metadata, whole: bool, found: &mut Vec<String>) {
+    /// agy child its tasks). `since`: the start of the process.
+    fn read(
+        &mut self,
+        family: ChildFamily,
+        meta: &Metadata,
+        since: SystemTime,
+        whole: bool,
+        found: &mut Vec<String>,
+    ) {
         let (Some(path), Ok(mtime)) = (self.path.clone(), meta.modified()) else {
             return;
         };
@@ -154,7 +163,7 @@ impl Child {
                     last = said(family, line).or(last);
                     found.extend(codex_child(family, line));
                     if family == ChildFamily::Agy {
-                        agy_tasks(line, tasks);
+                        agy_tasks(line, since, tasks);
                     }
                 }) else {
                     return;
@@ -171,6 +180,7 @@ impl Child {
                 at: None,
             };
             self.hear(last.unwrap_or(none));
+            self.heard_at = Some(mtime);
         } else {
             let mut heard = Vec::new();
             let tasks = &mut self.tasks;
@@ -178,12 +188,15 @@ impl Child {
                 heard.extend(said(family, line));
                 found.extend(codex_child(family, line));
                 if family == ChildFamily::Agy {
-                    agy_tasks(line, tasks);
+                    agy_tasks(line, since, tasks);
                 }
             }) else {
                 return;
             };
             self.offset = next;
+            if !heard.is_empty() {
+                self.heard_at = Some(mtime);
+            }
             heard.into_iter().for_each(|s| self.hear(s));
         }
         self.seen = Some((len, mtime));
@@ -192,6 +205,16 @@ impl Child {
 
 fn codex_child(family: ChildFamily, line: &[u8]) -> Option<String> {
     (family == ChildFamily::Codex).then(|| codex_agent(line))?
+}
+
+/// The session's own turn, as its transcript tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnTurn {
+    pub open: bool,
+    /// Open: when its files last moved. Closed: when that was written.
+    pub at: SystemTime,
+    /// It handed a command to the background and is woken when that is over.
+    pub waits: bool,
 }
 
 /// The children of one session's process, followed incrementally.
@@ -211,6 +234,8 @@ pub struct ChildWatch {
     parent_offset: Option<u64>,
     /// Claude: open TaskStop calls, by tool id.
     stop_calls: HashMap<String, String>,
+    /// agy: the session itself, read like a child of it.
+    own: Child,
 }
 
 impl ChildWatch {
@@ -224,6 +249,7 @@ impl ChildWatch {
             listed: HashMap::new(),
             parent_offset: None,
             stop_calls: HashMap::new(),
+            own: Child::default(),
         }
     }
 
@@ -250,6 +276,9 @@ impl ChildWatch {
         // A file that moved exactly at the start belongs to this process.
         let start = self.since.checked_sub(Duration::from_nanos(1));
         let oldest = silent.max(start).unwrap_or(self.since);
+        if self.family == ChildFamily::Agy {
+            self.read_own();
+        }
         // A Codex child names its own children while it is read.
         let mut turn: Vec<String> = self.children.keys().cloned().collect();
         while !turn.is_empty() {
@@ -260,6 +289,53 @@ impl ChildWatch {
             turn = self.add(found);
         }
         self.children.values().filter(|c| c.working(oldest)).count()
+    }
+
+    /// agy: the session's own turn, as of the last [`Self::poll`]. `None` while
+    /// this process has written nothing about it. agy moves a long command to
+    /// the background by itself, ends its reply ("Waiting for the build") and
+    /// goes on when the command is over.
+    pub fn own_turn(&self, now: SystemTime) -> Option<OwnTurn> {
+        let own = &self.own;
+        if !lines::written_since(own.said_at?, self.since) {
+            return None;
+        }
+        let silent = now.checked_sub(CHILD_SILENCE);
+        Some(OwnTurn {
+            open: !own.closed,
+            at: if own.closed {
+                own.heard_at
+            } else {
+                own.touched
+            }?,
+            waits: !own.tasks.is_empty() && own.touched > silent,
+        })
+    }
+
+    fn read_own(&mut self) {
+        let brain = self.parent.parent();
+        let id = self.parent.file_name().and_then(|n| n.to_str());
+        let (Some(brain), Some(id)) = (brain, id) else {
+            return;
+        };
+        let own = &mut self.own;
+        if own.path.is_none() {
+            own.path = crate::roots::agy_transcript_path_under(brain, id);
+        }
+        let Some(path) = own.path.as_deref() else {
+            return;
+        };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        own.touched = own.touched.max(meta.modified().ok());
+        for beside in written_beside(self.family, &self.parent, id, path) {
+            own.touched = own.touched.max(modified(&beside));
+        }
+        // An old conversation in a process Otto adopts: it may have started a
+        // command anywhere.
+        let whole = self.adopted || born_since(&meta, self.since);
+        own.read(self.family, &meta, self.since, whole, &mut Vec::new());
     }
 
     /// Add the children not known yet, and return them.
@@ -330,7 +406,7 @@ impl ChildWatch {
         }
         let whole = matches!(family, ChildFamily::Codex | ChildFamily::Agy);
         let whole = whole && born_since(&meta, since);
-        child.read(family, &meta, whole, found);
+        child.read(family, &meta, since, whole, found);
     }
 
     /// Claude: the child files in `dir`.

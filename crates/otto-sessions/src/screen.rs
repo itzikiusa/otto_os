@@ -119,6 +119,16 @@ fn agy_agent_waits(rows: &[String]) -> bool {
     false
 }
 
+/// What the last row of an agy screen says about its own turn. `None` for a row
+/// that is neither of the two footers (a menu, a dialog).
+pub fn agy_turn_runs(rows: &[String]) -> Option<bool> {
+    let footer = rows.iter().map(|r| r.trim()).rfind(|r| !r.is_empty())?;
+    if footer.starts_with("esc to cancel") {
+        return Some(true);
+    }
+    footer.starts_with("? for shortcuts").then_some(false)
+}
+
 /// True when the bottom of an agent PTY screen holds an interactive
 /// permission / approval / question prompt (as opposed to an idle composer).
 /// Shared by the status task (an agent blocked on approval is not working,
@@ -647,6 +657,18 @@ mod tests {
         let mut reply = rows(works);
         reply.insert(0, "⚑ 1 needs you".into());
         assert!(!awaits_approval(&reply));
+    }
+
+    #[test]
+    fn agys_footer_says_whether_its_turn_runs() {
+        let says =
+            |rows: &[&str]| agy_turn_runs(&rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        let runs = "esc to cancel                                 auto · Gemini Neon · high";
+        let rests = "? for shortcuts        auto · Gemini Neon · high · 1 task(s) · /tasks";
+        assert_eq!(says(&[rests, ">", runs, ""]), Some(true));
+        assert_eq!(says(&[runs, ">", rests]), Some(false));
+        assert_eq!(says(&[runs, "↑/↓ navigate · enter select"]), None);
+        assert_eq!(says(&[]), None);
     }
 
     /// 80 columns cut the footer before its count.

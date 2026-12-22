@@ -73,7 +73,7 @@ export type OttoEvent =
    *  daemon's event filter reads the owner from the event itself). */
   | { type: 'session_removed'; session_id: Id; workspace_id: Id; owner_id: Id }
   /** The session row's `working_agents` changed; 0 = none. */
-  | { type: 'session_agents'; session_id: Id; workspace_id: Id; working_agents: number }
+  | { type: 'session_agents'; session_id: Id; workspace_id: Id; working_agents: number; waits_for_command?: boolean }
   /** Confirmed turn end, prompt notice or a change in a visible PTY
    *  prompt (independent of notices). Sent whatever the notification
    *  settings say — it drives the session list's "needs you" flag. */

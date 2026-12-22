@@ -768,7 +768,7 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 
 ```json
 {"type":"session_status","session_id":"…","workspace_id":"…","status":{…SessionStatus…}}
-{"type":"session_agents","session_id":"…","workspace_id":"…","working_agents":2}
+{"type":"session_agents","session_id":"…","workspace_id":"…","working_agents":2,"waits_for_command":false}
 {"type":"session_created","session":{…Session…}}
 {"type":"session_archive_changed","session":{…Session…}}
 {"type":"session_meta_updated","session_id":"…","workspace_id":"…","meta":{…}}
@@ -779,10 +779,13 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 
 - `session_status` — a session's live status changed (`SessionStatus` enum). `working` =
   its own turn runs, or an agent it started (a background agent, a teammate, an agent of
-  those) is still working. A background command is not an agent.
+  those) is still working. A background command is not an agent; only Antigravity, which
+  goes on by itself when its command is over, is `working` while one runs.
 - `session_agents` — how many child agents keep a `working` session working after its own
   turn ended: the list/get field `working_agents`. `0` = none (its own turn runs, or nothing
-  does). Sent on a change only; a `session_status` other than `working` also means none.
+  does). `waits_for_command` (the row field of that name; absent from an older daemon) = its
+  turn is over and it goes on when its own background command ends (Antigravity only). Sent
+  on a change of either; a `session_status` other than `working` also means none and false.
 - `session_archive_changed` — archive or restore committed; carries the complete authoritative
   session row (including `archived` and `status`). Clients update active/archive membership
   idempotently in every window. It has the same session-owner/workspace visibility as

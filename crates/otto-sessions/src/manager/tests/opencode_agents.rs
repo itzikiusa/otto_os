@@ -179,6 +179,82 @@ async fn the_probe_tells_the_watch_when_somebody_typed() {
     assert_eq!(probe.working(None, true, typed, clock(23)).await, 1);
 }
 
+/// A recorded run with the plugin whose task tool returns at once: the parent's
+/// turn ends at 17 s, its child works on until 64 s and wakes it. Times are in
+/// milliseconds after the prompt.
+#[tokio::test]
+async fn a_session_works_without_a_gap_while_its_agent_does() {
+    use crate::manager::child_agents::ChildProbe;
+    use crate::manager::status_classify::{tests::Ticks, Judge};
+    use otto_core::domain::SessionStatus::{Idle, Working};
+    const PROMPT: i64 = 50;
+    // Session, message, when it began, when it was done, its finish.
+    let user = |s, id, t| (t, s, id, t, None);
+    let turns = [
+        user("root", "r0", 165),
+        (401, "root", "r1", 14336, Some("tool-calls")),
+        user("kid", "k0", 14110),
+        (14242, "kid", "k1", 62402, Some("tool-calls")),
+        (14343, "root", "r2", 16989, Some("stop")),
+        (62403, "kid", "k2", 64375, Some("stop")),
+        user("root", "r3", 64387),
+        (64399, "root", "r4", 66815, Some("tool-calls")),
+        (66821, "root", "r5", 68418, Some("stop")),
+    ];
+    // Both phases of the 2 s tick.
+    for phase in [0, 1] {
+        let mut db = Db::new().await;
+        let children = ChildProbe::opencode(db.watch("a"));
+        let judge = Judge::new("opencode", None, Some(children));
+        let mut t = Ticks::new(judge, at(0));
+        let mut done = Vec::new();
+        for s in (phase..140).step_by(2) {
+            let now = (s - PROMPT) * 1000;
+            if now >= 0 && !done.contains(&"root") {
+                t.input = Some(PROMPT as u64);
+                db.session("root", None, PROMPT).await;
+                done.push("root");
+            }
+            if now >= 14004 && !done.contains(&"kid") {
+                db.session("kid", Some("root"), PROMPT + 14).await;
+                done.push("kid");
+            }
+            for (began, session, id, end, finish) in turns {
+                if began > now {
+                    continue;
+                }
+                let (over, wall) = (end <= now, |t: i64| ms(at(PROMPT)) + t);
+                let mut data =
+                    serde_json::json!({"role": "user", "time": {"created": wall(began)}});
+                if let Some(finish) = finish {
+                    data["role"] = "assistant".into();
+                    if over {
+                        data["finish"] = finish.into();
+                        data["time"]["completed"] = wall(end).into();
+                    }
+                }
+                sqlx::query("INSERT OR REPLACE INTO message VALUES (?, ?, ?, ?, ?)")
+                    .bind(id)
+                    .bind(session)
+                    .bind(wall(began))
+                    .bind(wall(if over { end } else { began }))
+                    .bind(data.to_string())
+                    .execute(&mut db.db)
+                    .await
+                    .unwrap();
+            }
+            // The screen moves while the parent's own turn runs.
+            let own = (0..=17_000).contains(&now) || (64_387..=68_500).contains(&now);
+            let v = t.tick(s as u64, own).await;
+            if (0..=68_500).contains(&now) {
+                assert_eq!(v.status, Working, "{now} ms after the prompt");
+            } else if !(0..80_000).contains(&now) {
+                assert_eq!(v.status, Idle, "{now} ms after the prompt");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_child_of_a_child_counts() {
     let mut db = Db::new().await;

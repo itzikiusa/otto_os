@@ -63,6 +63,10 @@ export interface Session {
    *  working after its own turn ended. Absent when there are none, and on an
    *  older daemon. Updated by `session_agents`. */
   working_agents?: number;
+  /** Transient (list/get only): the turn of a `working` Antigravity session is
+   *  over, and it goes on by itself when its own background command ends.
+   *  Absent when false. Updated by `session_agents`. */
+  waits_for_command?: boolean;
 }
 
 /** `text` is the question; null for an approval dialog. */

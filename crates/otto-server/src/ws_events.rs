@@ -1295,6 +1295,7 @@ mod tests {
                 session_id: "s1".into(),
                 workspace_id: "ws1".into(),
                 working_agents: 1,
+                waits_for_command: false,
             },
             Event::SessionAttention {
                 session_id: "s1".into(),

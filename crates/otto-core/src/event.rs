@@ -78,11 +78,14 @@ pub enum Event {
     /// How many child agents keep a session Working after its own turn ended
     /// (background agents, teammates and the agents those started). Sent when
     /// the number changes; `0` when they are done, or when the session works or
-    /// waits for its own reasons.
+    /// waits for its own reasons. `waits_for_command`: the same for a command
+    /// of its own, which an Antigravity session goes on after.
     SessionAgents {
         session_id: Id,
         workspace_id: Id,
         working_agents: usize,
+        #[serde(default)]
+        waits_for_command: bool,
     },
     /// An agent changed its attention state: `"turn_end"` (confirmed idle),
     /// `"prompt"` (a permission / question notice), `"prompt_open"` /
@@ -1025,6 +1028,7 @@ mod tests {
                 session_id: "s".into(),
                 workspace_id: "w".into(),
                 working_agents: 2,
+                waits_for_command: false,
             },
             Event::SessionAttention {
                 session_id: "s".into(),

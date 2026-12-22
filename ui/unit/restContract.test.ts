@@ -114,7 +114,7 @@ const DTOS: { rust: string; ts?: string; extraTs?: string[] }[] = [
   { rust: 'User' },
   { rust: 'Workspace' },
   // SessionOut adds transient columns on list/get, checked below.
-  { rust: 'Session', extraTs: ['live', 'viewers', 'held', 'prompt_waiting', 'waiting', 'status_source', 'working_agents'] },
+  { rust: 'Session', extraTs: ['live', 'viewers', 'held', 'prompt_waiting', 'waiting', 'status_source', 'working_agents', 'waits_for_command'] },
   { rust: 'Notice' },
   { rust: 'Repo', extraTs: ['forge'] },
 ];

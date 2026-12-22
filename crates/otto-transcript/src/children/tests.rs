@@ -666,6 +666,86 @@ fn an_agy_timer_is_over_when_it_fires_or_is_cancelled() {
     assert_eq!(w.poll(f.at(82)), 0);
 }
 
+impl Files {
+    /// One step of the session itself.
+    fn own(&self, s: u64, kind: &str, status: &str, extra: serde_json::Value) {
+        let mut v = json!({"type":kind,"status":status,"created_at":self.stamp(s)});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let file = format!("{CONV}/.system_generated/logs/transcript.jsonl");
+        self.line(&file, s, v);
+    }
+
+    fn own_starts(&self, s: u64, task: &str) {
+        let text = format!("Tool is running as a background task with task id: own/{task}\n");
+        self.own(s, "GENERIC", "RUNNING", json!({"content":text}));
+    }
+
+    fn own_hears(&self, s: u64, task: &str) {
+        let text = format!("Task id \"own/{task}\" finished with result: 0");
+        self.own(s, "SYSTEM_MESSAGE", "DONE", json!({"content":text}));
+    }
+
+    fn own_says(&self, s: u64) {
+        self.own(s, "PLANNER_RESPONSE", "DONE", json!({"content":"Text."}));
+    }
+}
+
+/// agy moved a command to the background by itself. The steps are a recorded
+/// session's.
+#[test]
+fn an_agy_session_waits_for_its_own_command() {
+    let f = Files::new();
+    let mut w = f.agy();
+    let mut look = |s: u64| {
+        assert_eq!(w.poll(f.at(s)), 0, "it is no agent");
+        w.own_turn(f.at(s)).map(|t| (t.open, t.waits, t.at))
+    };
+    assert_eq!(look(1), None);
+    f.own(2, "USER_INPUT", "DONE", json!({"content":"Run it."}));
+    assert_eq!(look(3), Some((true, false, f.at(2))));
+    let call = json!({"tool_calls":[{"name":"run_command"}]});
+    f.own(2, "PLANNER_RESPONSE", "DONE", call);
+    f.own_starts(10, "task-2");
+    assert_eq!(look(11), Some((true, true, f.at(10))));
+    f.own_says(20);
+    assert_eq!(look(21), Some((false, true, f.at(20))));
+    assert_eq!(look(69), Some((false, true, f.at(20))));
+    f.own_hears(70, "task-2");
+    assert_eq!(look(71), Some((true, false, f.at(70))));
+    f.own_says(72);
+    assert_eq!(look(73), Some((false, false, f.at(72))));
+    // agy sums a finished conversation up later.
+    f.own(90, "CHECKPOINT", "DONE", json!({}));
+    assert_eq!(look(91), Some((false, false, f.at(72))));
+    // A server it leaves running.
+    f.own_starts(100, "task-9");
+    f.own_says(101);
+    let silence = CHILD_SILENCE.as_secs();
+    assert_eq!(look(100 + silence).map(|t| t.1), Some(true));
+    assert_eq!(look(101 + silence).map(|t| t.1), Some(false));
+}
+
+#[test]
+fn an_agy_command_of_an_earlier_process_is_gone() {
+    let f = Files::new();
+    f.own_starts(5, "task-2");
+    f.own_says(6);
+    for adopted in [false, true] {
+        let family = ChildFamily::Agy;
+        let mut w = ChildWatch::new(family, f.path(CONV), f.at(60), adopted);
+        w.poll(f.at(61));
+        assert_eq!(w.own_turn(f.at(61)), None, "an old turn");
+    }
+    let mut w = ChildWatch::new(ChildFamily::Agy, f.path(CONV), f.at(60), false);
+    f.own(62, "USER_INPUT", "DONE", json!({"content":"Hello again."}));
+    f.own_says(64);
+    w.poll(f.at(65));
+    let own = w.own_turn(f.at(65)).unwrap();
+    assert_eq!((own.open, own.waits), (false, false));
+}
+
 #[test]
 fn a_killed_agy_child_has_ended() {
     let f = Files::new();

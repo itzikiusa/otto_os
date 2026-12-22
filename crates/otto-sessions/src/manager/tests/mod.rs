@@ -720,6 +720,8 @@ async fn create_refuses_while_the_daemon_shuts_down() {
 
 #[path = "agent_cwd.rs"]
 mod agent_cwd;
+#[path = "agy_turns.rs"]
+mod agy_turns;
 #[path = "archive.rs"]
 mod archive;
 #[path = "child_agents.rs"]
