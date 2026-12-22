@@ -30,6 +30,7 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { designBus } from '../../lib/events.svelte';
+  import LearnedSync from './LearnedSync.svelte';
   import { api, ApiError } from '../../lib/api/client';
   import { downloadText } from '../../lib/components/exporters';
   import { qs } from '../../lib/api/design';
@@ -38,13 +39,8 @@
   import { library } from './library.svelte';
   import { extractRules, getLearned, listDesignMemories, setLearningMode } from './assist/api';
   import {
-    assistSignalSummary,
-    candidateKindLabel,
-    candidateProgress,
-    editHeadline,
-    editStatusLabel,
-    exportRulesMarkdown,
-    signalKindLabel,
+    assistSignalSummary, candidateKindLabel, candidateProgress, editHeadline, editStatusLabel,
+    exportRulesMarkdown, signalKindLabel,
   } from './assist/model';
   import { approveRule, rejectRule, rollbackRule } from './assist/ruleActions';
   import {
@@ -159,7 +155,6 @@
 
   $effect(() => {
     void wsId;
-    void designBus.resyncTick;
     untrack(() => {
       void load();
       signals = [];
@@ -185,6 +180,13 @@
     const missing = sel.evidence.filter((id) => !byId[id]);
     if (missing.length) untrack(() => void loadEvidenceByIds(missing));
   });
+  // Quiet: what is shown stays until the new rows are here.
+  async function reread(): Promise<void> {
+    if (tab === 'signals') void loadSignals();
+    else signalsLoaded = false;
+    await Promise.all([load(), tab === 'memory' ? loadMemory() : Promise.resolve()]);
+    if (tab !== 'memory') memories = null;
+  }
   let seen = designBus.seq;
   $effect(() => {
     const now = designBus.seq;
@@ -192,10 +194,7 @@
       const evs = designBus.since(seen);
       seen = now;
       const mine = evs.filter((e) => e.type === 'design_learning_update' && e.workspace_id === wsId);
-      if (!mine.length) return;
-      if (tab === 'signals') void loadSignals();
-      else signalsLoaded = false;
-      void load();
+      if (mine.length) void reread();
     });
   });
 
@@ -303,6 +302,7 @@
   const withEvidence = $derived((tab === 'pending' || tab === 'rules') && !!selection);
 </script>
 
+<LearnedSync {reread} />
 <PageHeader title={sub ?? 'Team design rules'}
   crumbs={viewport.isPhone ? [] : [{ label: 'Design Hall', onclick: () => router.go('design') }, ...(sub ? [{ label: 'Team design rules', onclick: () => go('pending') }] : [])]}>
   {#snippet leading()}

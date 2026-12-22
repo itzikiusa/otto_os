@@ -9,6 +9,7 @@
   import type { AudioJob, TtsClip } from '../../../lib/api/types';
   import { pollWhileVisible, type Poller } from '../../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { router } from '../../../lib/router.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
@@ -57,13 +58,21 @@
     return () => stopPoller();
   });
 
+  // Sounds made or deleted in another window, by an agent or by a job.
+  useResourceSync({
+    kinds: ['media_clip'],
+    active: isPageActive,
+    refetch: () => (ws.currentId ? loadClips(ws.currentId) : undefined),
+  });
+
+  /** A failed read keeps the sounds already shown. */
   async function loadClips(wsId: string): Promise<void> {
     const seq = ++clipsSeq;
     const [s, m] = await Promise.all([
-      mapi.listTtsClips({ workspace_id: wsId, kind: 'sound', limit: 30 }).catch(() => []),
-      mapi.listTtsClips({ workspace_id: wsId, kind: 'music', limit: 30 }).catch(() => []),
+      mapi.listTtsClips({ workspace_id: wsId, kind: 'sound', limit: 30 }).catch(() => null),
+      mapi.listTtsClips({ workspace_id: wsId, kind: 'music', limit: 30 }).catch(() => null),
     ]);
-    if (seq !== clipsSeq || destroyed || ws.currentId !== wsId) return;
+    if (seq !== clipsSeq || destroyed || ws.currentId !== wsId || !s || !m) return;
     clips = [...s, ...m].sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
   }
 

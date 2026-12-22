@@ -17,6 +17,7 @@
   import type { Poller } from '../../../lib/poll';
   import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -156,10 +157,9 @@
   });
 
   let metaSeq = 0;
-  async function loadProviders(): Promise<void> {
+  async function loadProviders(quiet = false): Promise<void> {
     const my = ++metaSeq;
-    loadingProviders = true;
-    providersError = null;
+    if (!quiet) { loadingProviders = true; providersError = null; }
     try {
       const ps = await mapi.list3dProviders();
       if (my !== metaSeq) return;
@@ -167,9 +167,9 @@
       const pool = stage !== 'generate' ? ps.filter((p) => p.capabilities?.supported_stages?.includes(stage)) : ps;
       const picked = pickDefault3dProvider(pool);
       const isPickedLocal = selectedId === LOCAL_ID || selectedId === LOCAL_FORMA_ID;
-      if (selectedId === OTTO_FORGE_ID || (!isPickedLocal && !pool.some((p) => p.id === selectedId))) selectedId = picked;
+      if ((!quiet && selectedId === OTTO_FORGE_ID) || (!isPickedLocal && !pool.some((p) => p.id === selectedId))) selectedId = picked;
     } catch (e) {
-      if (my === metaSeq) providersError = loadErrorText(e);
+      if (my === metaSeq && !(quiet && providers.length)) providersError = loadErrorText(e);
     } finally {
       if (my === metaSeq) loadingProviders = false;
     }
@@ -198,6 +198,7 @@
   $effect(() => {
     untrack(() => void loadProvidersAndPresets());
   });
+  useResourceSync({ kinds: ['media_provider'], refetch: () => loadProviders(true) });
 
   $effect(() => {
     const existing = createStore.activeJobForArtifact(artifact.id);

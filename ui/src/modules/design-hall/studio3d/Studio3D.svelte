@@ -20,6 +20,7 @@
   import { listTurns, startAssist as startTurn } from '../assist/api';
   import { designAssistBus } from '../../../lib/events.svelte';
   import { loadErrorText as errText } from '../../../lib/loadError';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import type {
     CommentPin3d,
     DesignArtifact,
@@ -378,6 +379,7 @@
     const wid = artifact.workspace_id;
     untrack(() => void createStore.resume(wid));
   });
+  useResourceSync({ kinds: ['media_job'], refetch: () => createStore.resume(artifact.workspace_id) }); // started elsewhere
 
   async function startAssist(prompt: string, mode: 'generate' | 'refine', label: string): Promise<void> {
     try {

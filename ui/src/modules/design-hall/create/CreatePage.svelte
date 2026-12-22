@@ -14,6 +14,8 @@
   import { auth } from '../../../lib/stores/auth.svelte';
   import { canEditAudio } from '../../../lib/design/audioAccess';
   import { ws } from '../../../lib/stores/workspace.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { createStore } from './createStore.svelte';
   import { createHref, parseCreateRoute } from './plan';
   import SmartHome from './SmartHome.svelte';
@@ -38,6 +40,23 @@
       void createStore.loadEngine();
       if (id) void createStore.resume(id);
     });
+  });
+
+  // Work started, or a provider set up, in another window or by an agent. A
+  // running job's own progress keeps coming from the store's 2 s poll.
+  const isPageActive = usePageActive();
+  useResourceSync({
+    kinds: ['media_job'],
+    active: isPageActive,
+    refetch: async () => {
+      const id = ws.currentId;
+      await Promise.all([id ? createStore.resume(id) : null, createStore.loadInProgress()]);
+    },
+  });
+  useResourceSync({
+    kinds: ['media_provider'],
+    active: isPageActive,
+    refetch: () => createStore.syncEngine(),
   });
 
   const back = (): void => router.back();
