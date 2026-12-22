@@ -167,6 +167,7 @@ test('ThreadFileTabs.rawMediaSrc uses authedBlobUrl with no token in query strin
   const paths: string[] = [];
   const state = componentFunctions(new URL('../src/modules/threads/ThreadFileTabs.svelte', import.meta.url), ['rawMediaSrc'], {
     resolveFilePath: (p: string) => `/repo/${p}`,
+    media: null,
     authedBlobUrl: async (route: string) => {
       paths.push(route);
       return 'blob:http://127.0.0.1:7700/abc';

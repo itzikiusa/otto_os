@@ -1,8 +1,8 @@
 <script lang="ts">
   import { announceShown } from '../../lib/announce.svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { api, authedBlobUrl, isAbortError } from '../../lib/api/client';
-  import type { FsRead } from '../../lib/api/types';
+  import type { FsRead, FsStat } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -13,6 +13,8 @@
   import Tabs from '../../lib/components/Tabs.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import { router } from '../../lib/router.svelte';
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -37,7 +39,11 @@
   let treeOpen = $state(false);
   let treeMounted = $state(false);
   let folder = $state.raw<{ path: string } | null>(null);
-  let fileRead = $state.raw<{ requested: string; tab: OpenFileTab; selection: object; data: FsRead } | null>(null);
+  /** `reader` is new when the reader is to be built again; content that changed
+   *  on disk goes into the one on screen, which keeps its scroll and selection. */
+  let fileRead = $state.raw<{ requested: string; tab: OpenFileTab; selection: object; data: FsRead; reader: object } | null>(null);
+  /** The version of the image or PDF on screen; null until it is known. */
+  let media = $state.raw<{ path: string; version: string } | null>(null);
   let fileError = $state<string | null>(null);
   let fileRetry = $state(0);
 
@@ -105,15 +111,58 @@
         if (ctl.signal.aborted) return;
         const same = matchedRead?.content === data.content && matchedRead?.truncated === data.truncated
           && matchedRead?.path === data.path && matchedRead?.language === data.language;
-        fileRead = { requested: path, tab, selection, data: same ? matchedRead! : data };
+        const kept = matchedRead && (same || (preview && matchedRead.content === data.content)) ? fileRead!.reader : {};
+        fileRead = { requested: path, tab, selection, data: same ? { ...matchedRead!, version: data.version } : data, reader: kept };
       })
       .catch((e) => { if (!ctl.signal.aborted && !isAbortError(e)) fileError = loadErrorText(e); });
     return () => ctl.abort();
   });
 
+  // An agent or an editor writes the file while it is open: ask for its version
+  // now and then, and read it again when that moved.
+  const FILE_POLL_MS = 4_000;
+  const pageActive = usePageActive();
+  $effect(() => {
+    const path = requested;
+    const tab = activeTab;
+    if (!visible || !threads.inspectorVisible || !tab || !path) return;
+    const poller = pagePollWhileVisible((signal) => untrack(() => follow(path, tab, signal)), { ms: FILE_POLL_MS, immediate: binary }, pageActive);
+    return () => poller.stop();
+  });
+
+  async function follow(path: string, tab: OpenFileTab, signal: AbortSignal): Promise<void> {
+    const stat = `/fs/stat?path=${encodeURIComponent(path)}`;
+    if (binary) {
+      let version = media?.path === path ? media.version : '';
+      try {
+        version = (await api.get<FsStat>(stat, signal)).version ?? version;
+      } finally {
+        // Unknown (gone, busy, an older daemon): show what can be read.
+        if (!signal.aborted && (media?.path !== path || media.version !== version)) media = { path, version };
+      }
+      return;
+    }
+    if (!fileRead && !fileError) return; // the first read is on its way
+    const { version } = await api.get<FsStat>(stat, signal);
+    if (!version || version === matchedRead?.version || selecting()) return;
+    const data = await api.get<FsRead>(`/fs/read?path=${encodeURIComponent(path)}`, signal);
+    if (signal.aborted || requested !== path || activeTab !== tab) return;
+    fileError = null;
+    fileRead = { requested: path, tab, selection: tabState, data, reader: matchedRead ? fileRead!.reader : {} };
+  }
+
+  /** Text is selected in the preview: wait, new content would drop it. */
+  function selecting(): boolean {
+    if (!preview) return false;
+    const s = document.getSelection();
+    return !!s && !s.isCollapsed && !!s.anchorNode && !!wrapEl?.contains(s.anchorNode);
+  }
+
   function rawMediaSrc(path: string): Promise<string> {
     const resolved = resolveFilePath(path);
-    return authedBlobUrl(`/fs/raw?path=${encodeURIComponent(resolved)}`);
+    // The version makes the browser cache tell one content from the next.
+    const v = resolved === media?.path && media.version ? `&v=${encodeURIComponent(media.version)}` : '';
+    return authedBlobUrl(`/fs/raw?path=${encodeURIComponent(resolved)}${v}`);
   }
 
   function focusTab(): void {
@@ -245,9 +294,9 @@
          only needs its tab and scroll offsets, not a live CodeMirror view. -->
     {#if visible || preview}
       {#key activeTab}
-        {#key binary ? tabState : preview ? matchedRead?.content : matchedRead}
+        {#key preview}{#key binary ? tabState : matchedRead && fileRead?.reader}
           <div class="tf-reader" hidden={browsing} use:fileReading={{ tab: activeTab, preview }}>
-            <LoadState what="file contents" variant="panel" loading={!binary && !matchedRead && !fileError}
+            <LoadState what="file contents" variant="panel" loading={binary ? media?.path !== requested : !matchedRead && !fileError}
               error={binary ? null : fileError} empty={false} onretry={() => fileRetry++}>
               {#if matchedRead?.truncated && !matchedRead.content}
                 <EmptyState variant="panel" icon="file" title="No text preview" body="This file contains binary data." />
@@ -258,6 +307,7 @@
                 {#if preview}
                   <LazyMount lazy={FilePreview} what="the preview" variant="panel" props={{
                     path: requested, text: matchedRead?.content ?? '', root: rootPath, mediaUrl: rawMediaSrc,
+                    mediaRevision: binary ? (media?.version ?? '') : '',
                     htmlControls: false, onOpenLink: (p: string) => threads.openFileTab(wsKey, p, { pin: true }),
                   }} />
                 {:else if matchedRead}
@@ -274,7 +324,7 @@
               {/if}
             </LoadState>
           </div>
-        {/key}
+        {/key}{/key}
       {/key}
     {/if}
   {/if}
