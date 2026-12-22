@@ -35,34 +35,40 @@ export class TimerBag {
   }
 }
 
+/** Each read resolves `false` when it failed. */
 export interface ConsoleLiveParts {
   strip: (signal: AbortSignal) => Promise<unknown>;
-  pins: () => unknown;
+  pins: () => Promise<unknown>;
   /** The open job's build list. */
-  builds: () => unknown;
+  builds: () => Promise<unknown>;
   /** The job tree. */
-  tree: () => unknown;
+  tree: () => Promise<unknown>;
 }
 
 /** The open console's one timer, while its page and window show: the strip
  *  every 15 s, the open job's builds every 30 s, pins and the tree every
  *  minute. Builds start on a push, from another person or window, and Jenkins
- *  tells nobody. Back on the page, whatever is overdue is read at once. */
+ *  tells nobody. Back on the page, whatever is overdue is read at once.
+ *  A failed strip (Jenkins is down) slows the timer itself; another part that
+ *  fails (no permission on one job) slows only that part, up to 8 times. */
 export function startConsoleLive(parts: ConsoleLiveParts, isActive: () => boolean): Poller {
   const at = { pins: Date.now(), builds: Date.now(), tree: Date.now() };
-  const due = (part: keyof typeof at, ms: number): boolean => {
-    if (Date.now() - at[part] < ms * 0.85) return false; // under the poller's jitter
+  const failures = { pins: 0, builds: 0, tree: 0 };
+  const read = async (part: keyof typeof at, ms: number): Promise<void> => {
+    const wait = ms * Math.min(2 ** failures[part], 8);
+    if (Date.now() - at[part] < wait * 0.85) return; // under the poller's jitter
     at[part] = Date.now();
-    return true;
+    const ok = await parts[part]();
+    failures[part] = ok === false ? failures[part] + 1 : 0;
   };
   return pagePollWhileVisible(
     (signal) =>
       Promise.all([
         parts.strip(signal),
-        due('pins', 60_000) && parts.pins(),
-        due('builds', 30_000) && parts.builds(),
-        due('tree', 60_000) && parts.tree(),
-      ]).then(() => true),
+        read('pins', 60_000),
+        read('builds', 30_000),
+        read('tree', 60_000),
+      ]).then(([strip]) => strip !== false),
     { ms: 15_000, immediate: false },
     isActive,
   );

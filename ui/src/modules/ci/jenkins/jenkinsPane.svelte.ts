@@ -34,7 +34,7 @@ export class JenkinsPane {
   private pinRevision = 0;
   private pinWrites = new Map<string, Promise<void>>();
   /** Settles when the pins read started by `loadPins` has answered. */
-  pinsReady: Promise<void> = Promise.resolve();
+  pinsReady: Promise<unknown> = Promise.resolve();
 
   readonly collapsedSet = $derived(new Set(this.collapsed));
   readonly pinnedHere = $derived(new Set(this.pins.filter((p) => p.controller_id === this.ctrl().id).map((p) => p.job)));
@@ -82,18 +82,18 @@ export class JenkinsPane {
 
   /** Every connection's pins (the Pinned group shows them all, others
    *  labelled); `refresh` on the strip's existing 15 s tick refreshes the
-   *  pinned jobs' facts in the daemon. */
-  loadPins(refresh = false): Promise<void> {
+   *  pinned jobs' facts in the daemon. False when the read failed. */
+  loadPins(refresh = false): Promise<boolean> {
     const revision = ++this.pinRevision;
-    this.pinsReady = jenkinsApi
+    const read = jenkinsApi
       .pins(undefined, refresh)
       .then((p) => {
         if (revision === this.pinRevision && !this.pinWrites.size) this.pins = pinMemory.pins = p;
+        return true;
       })
-      .catch(() => {
-        /* keep the last list; the group is a convenience */
-      });
-    return this.pinsReady;
+      .catch(() => false); // keep the last list; the group is a convenience
+    this.pinsReady = read;
+    return read;
   }
 
   async togglePin(full: string, on: boolean): Promise<void> {

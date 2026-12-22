@@ -46,7 +46,8 @@
   const key = $derived(`${tab}|${run.repo}|${run.id}|${attempt}`);
   const progress = $derived(`${ended}|${jobs.filter((j) => j.status === 'completed').length}`);
   let rev = 0;
-  async function load(quiet = false): Promise<void> {
+  /** False when the read failed. */
+  async function load(quiet = false): Promise<boolean> {
     const r = ++rev;
     if (!quiet) {
       loading = true;
@@ -58,8 +59,10 @@
         data = keepIfSame(data, next);
         error = '';
       }
+      return true;
     } catch (e) {
       if (r === rev && !(quiet && data)) error = loadErrorText(e);
+      return false;
     } finally {
       if (r === rev) loading = false;
     }
