@@ -12,7 +12,6 @@
   import { transcript } from '../../lib/stores/transcript.svelte';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
-  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { ACCESS } from './runtime/accessModes';
   import { accessCaution, canonicalPath, defaultStageFolder, folderLabel, stageAccess, threadsInCheckout } from './newThreadDefaults';
   import { buildFolderMenuItems, buildWorkspaceMenuItems } from './newThreadMenus';
@@ -34,7 +33,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import type { FlowShortcut } from './factoryHandoff';
+  import { askFactory, flowOfDraft, flowShortcuts, sendToFactory } from './factoryHandoff.svelte';
   import { saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
@@ -66,26 +65,18 @@
 
   // Flows run in Factory. A draft that opens with a flow's old shortcut
   // (`/feat …`) says so and offers the way there; sending it asks first.
-  let draftFlow = $state.raw<FlowShortcut | null>(null);
-  /** Bumps when a flow is added, changed or deleted: its shortcut is looked up again. */
-  let flowsRev = $state(0);
-  useResourceSync({ kinds: ['thread_flow_preset'], refetch: () => { flowsRev++; } });
-  const draftToken = $derived(/^\s*\/[\w-]+(?=\s|$)/.exec(liveDraft)?.[0].trim().toLowerCase() ?? null);
+  // The `/` popup lists the shortcuts under "Send to Factory".
+  const draftFlow = $derived(flowShortcuts.match(liveDraft, ws.currentId));
+  const flowCommands = $derived(flowShortcuts.commands(ws.currentId));
+  const slashTyped = $derived(liveDraft.trimStart().startsWith('/'));
   $effect(() => {
-    const token = draftToken;
     const wid = ws.currentId;
-    void flowsRev;
-    draftFlow = null;
-    if (!token || !wid) return;
-    let stale = false;
-    void import('./factoryHandoff').then((m) => m.flowOfDraft(token, wid)).then((f) => { if (!stale) draftFlow = f; }).catch(() => {});
-    return () => { stale = true; };
+    if (slashTyped && wid) untrack(() => void flowShortcuts.load(wid).catch(() => { /* Otto's commands still show; sending asks again */ }));
   });
   async function toFactory(draft: { request: string; attachments: ComposerFile[] } | null | undefined): Promise<void> {
     const wid = ws.currentId;
     if (!wid || !draft) return;
     const folder = isHome ? null : cleanCwd;
-    const { flowOfDraft, sendToFactory } = await import('./factoryHandoff');
     sendToFactory({ ...draft, folder }, await flowOfDraft(draft.request, wid));
   }
 
@@ -460,14 +451,10 @@
     try {
       const wid = ws.currentId;
       if (req.withPrompt && !req.raw && wid && req.message.startsWith('/')) {
-        const { flowOfDraft, sendToFactory } = await import('./factoryHandoff');
         const flow = await flowOfDraft(req.message, wid);
         if (flow) {
           const folder = isHome ? null : cleanCwd;
-          const { value } = await confirmer.choose(`${flow.token} runs the ${flow.name} flow, which lives in Factory now. A thread would get the text as you typed it.`, {
-            title: `Send to Factory with ${flow.name}?`,
-            options: [{ label: 'Start a thread', value: 'thread', kind: 'normal' }, { label: 'Send to Factory', value: 'factory', kind: 'primary' }],
-          });
+          const value = await askFactory(flow, { label: 'Start a thread', message: 'A thread would get the text as you typed it.' });
           if (value === 'factory') sendToFactory({ request: req.message, attachments: req.attachments, folder }, flow);
           if (value !== 'thread') return false;
         }
@@ -525,6 +512,7 @@
       prefill={threads.draftText}
       onprefilled={() => (threads.draftText = null)}
       onpromptchange={(t) => (liveDraft = t)}
+      flows={flowCommands}
       onfactory={ws.currentId ? (d) => void toFactory(d) : undefined}
     >
       {#snippet above(m)}

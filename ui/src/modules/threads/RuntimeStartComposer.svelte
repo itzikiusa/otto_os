@@ -33,6 +33,7 @@
   import CouncilStagePicker from './runtime/CouncilStagePicker.svelte';
   import { council, councilAgentLabel } from './runtime/councilStage.svelte';
   import { handleSlashMenuKey } from './runtime/runtimeComposer';
+  import { withFlows } from './runtime/hostCommands';
   import { modelCommand } from './runtime/modelCommand';
   import RuntimeAccessChip from './runtime/RuntimeAccessChip.svelte';
 
@@ -58,7 +59,7 @@
 
   let {
     cwd, pickerStart = '', draftKey, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
-    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange, onfactory,
+    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange, onfactory, flows = [],
   }: RuntimeStartComposerProps = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
@@ -385,7 +386,7 @@
   const commands = $derived(runtime
     ? runtimeModeCommands(STAGE_SLASH_COMMANDS, planSupported, accessShown).filter((c) => c.name !== 'effort' || takesEffort)
     : STAGE_SLASH_COMMANDS);
-  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : commands.filter((c) => c.name.toLowerCase().includes(cmdPrefix)));
+  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : withFlows(prompt, commands.filter((c) => c.name.toLowerCase().includes(cmdPrefix)), flows));
   const cmdOpen = $derived(slashSuggestions.length > 0);
   $effect(() => {
     void slashSuggestions.length;
@@ -631,6 +632,10 @@
 {/if}
 
 <style>
+  @media (min-width: 641px) {
+    /* Tall enough for "Send to Factory" to show under Otto's own commands. */
+    .nt-composer { --pop-max: min(340px, 36dvh); }
+  }
   .nt-composer {
     position: relative;
     display: flex;

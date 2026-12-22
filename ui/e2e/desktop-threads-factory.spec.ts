@@ -12,6 +12,8 @@ import type { FlowPreset, FlowRunSnapshot } from '../src/lib/api/types';
 // threads fold into one group and link to their run, and the new-thread stage
 // hands a draft over. The last tests use the REAL daemon with scripted agents.
 
+const SHOTS = process.env.OTTO_E2E_SHOTS;
+
 test.beforeEach(async ({}, info) => {
   test.skip(!isDesktopProject(info.project.name), 'desktop fixture');
 });
@@ -183,8 +185,20 @@ test('real daemon: the stage starts threads only; a draft and an old flow shortc
   await expect(page).toHaveURL(/#\/factory\/new/);
   await expect(page.getByLabel('What should change?')).toHaveValue('Add single sign-on');
 
-  // An old shortcut says where it runs now.
+  // `/` lists the flows, under where they run; choosing one fills its shortcut.
   await page.goto('/#/threads/new');
+  await input.fill('/');
+  const popup = page.getByRole('listbox', { name: 'Slash commands' });
+  await expect(popup.getByTestId('slash-group')).toHaveText('Send to Factory');
+  await expect(popup.getByTestId('slash-group')).toBeInViewport();
+  const feat = popup.getByRole('option', { name: /^\/feat / });
+  await expect(feat).toContainText('Feature Implementation');
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/stage-slash.png` });
+  await feat.click();
+  await expect(input).toHaveValue('/feat ');
+  await expect(popup).toHaveCount(0);
+
+  // An old shortcut says where it runs now.
   await input.fill('/feat Add single sign-on');
   await expect(page.getByTestId('new-thread-flow-note')).toContainText('/feat runs in Factory now');
   await expect(page.getByTestId('new-thread-to-factory')).toHaveText('Send to Factory with Feature Implementation');
@@ -215,6 +229,8 @@ test('real daemon: the stage starts threads only; a draft and an old flow shortc
   expect(tidy.ok(), await tidy.text()).toBe(true);
   await expect(page.getByTestId('new-thread-to-factory')).toHaveText('Send to Factory with Tidy up');
 
+  const presetName = (shortcut: string): string => flows.find((p) => p.shortcut === shortcut)!.name;
+
   // A plain draft still starts a thread.
   await page.goto('/#/threads/new');
   await input.fill('Explain the index');
@@ -222,6 +238,23 @@ test('real daemon: the stage starts threads only; a draft and an old flow shortc
   await expect(page.locator('[data-testid^="runtime-thread-"]').first()).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('thread-run-line')).toHaveCount(0);
   expect(await sessions()).toHaveLength(1);
+
+  // In a running thread the same group opens New work item: from the popup at
+  // once, from a sent message after asking.
+  const box = page.locator('[data-testid^="runtime-thread-"]').first().getByRole('textbox');
+  await box.fill('/bugf');
+  await popup.getByRole('option', { name: /^\/bugfix / }).click();
+  await expect(page).toHaveURL(/#\/factory\/new/);
+  await expect(page.getByTestId('factory-flow')).toContainText(presetName('/bugfix'));
+  await page.goBack();
+  await expect(box).toHaveValue('');
+  await box.fill('/feat Rank exact matches first');
+  await box.press('Enter');
+  await expect(ask).toContainText('The agent here would get the text');
+  await ask.getByRole('button', { name: 'Send to Factory' }).click();
+  await expect(page).toHaveURL(/#\/factory\/new/);
+  await expect(page.getByLabel('What should change?')).toHaveValue('Rank exact matches first');
+  await expect(page.getByTestId('factory-flow')).toContainText('Feature Implementation');
   expect(errors).toEqual([]);
   await ctx.dispose();
 });

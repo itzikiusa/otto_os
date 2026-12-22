@@ -2,6 +2,7 @@
 import type { Snippet } from 'svelte';
 import type { RuntimeAccessMode, TurnItem } from '../../../lib/api/types';
 import type { RuntimeComposerTestIds, RuntimeHostCommands } from '../../../lib/runtimeThreadPort';
+import type { ComposerSlashCommand } from '../../../lib/slashActions';
 import type { ComposerFile } from '../../../lib/stores/runtimeDrafts.svelte';
 import type { StartLaunch, StartMeta } from '../startComposer';
 
@@ -47,6 +48,8 @@ export interface RuntimeStartComposerProps {
   onpromptchange?: (text: string) => void;
   /** Offer "Send to Factory…" in the + menu (Threads): the draft moves to a new work item. */
   onfactory?: (draft: { request: string; attachments: ComposerFile[] }) => void;
+  /** Flow shortcuts for the `/` popup's "Send to Factory" group. */
+  flows?: readonly ComposerSlashCommand[];
 }
 
 export interface RuntimeThreadProps {
