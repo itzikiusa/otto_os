@@ -569,7 +569,7 @@
     border-radius: var(--radius-s);
     color: var(--text);
     font-size: var(--fs-s);
-    padding: 4px 8px;
+    padding: 4px 8px; block-size: 26px;
   }
 
   /* ── Select-all row ──────────────────────────────────────────────── */

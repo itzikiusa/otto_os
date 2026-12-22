@@ -66,7 +66,7 @@ export function buildGenerateMenuItems(opts: {
   return [
     { label: 'Generate 3D asset…', title: 'Otto Forge on this Mac; other generators are under Advanced', icon: 'sparkle', disabled: !opts.canGen, action: opts.onText },
     { label: 'Image → 3D model…', icon: 'image', disabled: !opts.canGen, action: opts.onImage },
-    ...(!opts.isModelArtifact ? [{ label: 'Blockout from prompt (scene JSON)…', icon: 'box' as const, disabled: opts.readonly, action: opts.onBlockout }] : []),
+    ...(!opts.isModelArtifact ? [{ label: 'Blockout from prompt…', title: 'A fresh scene of simple shapes from a brief', icon: 'box' as const, disabled: opts.readonly, action: opts.onBlockout }] : []),
     { separator: true },
     { label: 'Manage 3D providers…', icon: 'gear', action: opts.onManageProviders },
     ...(!opts.isModelArtifact ? [{ label: 'Refine in Blender (MCP)…', icon: 'layers' as const, disabled: opts.readonly, action: opts.onRefineBlender }] : []),

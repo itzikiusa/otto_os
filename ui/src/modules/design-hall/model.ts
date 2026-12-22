@@ -790,7 +790,7 @@ export function contrastRatio(a: string, b: string): number | null {
   const lb = lum(b);
   if (la == null || lb == null) return null;
   const [hi, lo] = la > lb ? [la, lb] : [lb, la];
-  return Math.round(((hi + 0.05) / (lo + 0.05)) * 10) / 10;
+  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
 }
 
 /** The "a newer version exists" head to flag after a load that raced the

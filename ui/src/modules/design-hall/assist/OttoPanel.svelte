@@ -459,7 +459,7 @@
       <ProviderIcon provider={effectiveProvider} size={18} />
       <button class="picker" onclick={() => (pickerOpen = !pickerOpen)} aria-expanded={pickerOpen} title="Choose the agent for the next turn"
         data-testid="design-otto-agent">
-        <strong>Otto</strong> <span class="dim">{effectiveProvider}{model ? ` · ${model}` : ''}</span>
+        <strong>Otto</strong> <span class="dim">{harnessLabel(effectiveProvider)}{model ? ` · ${model}` : ''}</span>
         <Icon name={pickerOpen ? 'chevronUp' : 'chevronDown'} size={12} />
       </button>
       <span class="grow"></span>
@@ -475,7 +475,7 @@
         <LiveWorkingDot /> {runningRun && !running ? 'Drawing variants' : running?.status === 'starting' ? 'Starting' : 'Working'} on
         {head ? `v${head.seq}` : 'this design'}
       {:else}
-        <StatusDot status="idle" /> {`Ready${storedProvider ? ` · resumes its ${storedProvider} session` : ''}`}
+        <StatusDot status="idle" /> {`Ready${storedProvider ? ` · resumes its ${harnessLabel(storedProvider)} session` : ''}`}
       {/if}
     </div>
     {#if pickerOpen}
@@ -834,17 +834,17 @@
     flex-wrap: wrap;
     gap: 4px;
   }
-  /* One row of quick actions that scrolls sideways, so the thread keeps the
-     height (the mockup's chip rail). */
-  .quick {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding-block-end: 2px;
+  /* Every action in sight where there is room; one sideways row on a short
+     window, so the thread keeps the height. */
+  @media (max-height: 640px), (max-width: 640px) {
+    .quick {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      padding-block-end: 2px;
+    }
   }
   .quick .chip {
     flex: none;
-  }
-  .quick .chip {
     display: inline-flex;
     align-items: center;
     gap: 4px;

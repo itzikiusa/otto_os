@@ -162,6 +162,7 @@
 <style>
   .qform { display: flex; flex-direction: column; gap: var(--sp-3); }
   .q { display: flex; flex-direction: column; gap: var(--sp-2); margin: 0; padding: 0; border: 0; min-inline-size: 0; }
+  .q > legend { padding: 0; margin-block-end: var(--sp-3); }
   .opts { display: flex; flex-direction: column; gap: var(--sp-1); }
   .opt { display: flex; align-items: flex-start; gap: var(--sp-2); font-size: var(--fs-m); cursor: pointer; }
   .opt input { margin-block-start: 2px; }

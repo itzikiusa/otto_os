@@ -98,54 +98,39 @@
 
     <!-- ── Action bar ────────────────────────────────────────────────────── -->
     <div class="action-bar card">
-      <button
-        class="btn primary"
-        onclick={buildPreview}
-        disabled={loading}
-      >
-        <Icon name="zap" size={13} />
-        {loading ? 'Building…' : bundle ? 'Rebuild' : 'Build / Preview'}
-      </button>
-
-      {#if bundle}
-        <button
-          class="btn"
-          onclick={copyMarkdown}
-          disabled={copying}
-          title="Copy inject bundle markdown to clipboard"
-        >
-          <Icon name="copy" size={13} />
-          {copying ? 'Copying…' : 'Copy'}
+      <div class="where">
+        <label class="field">
+          <span class="field-label">Agent</span>
+          <select id="inject-provider" class="input" bind:value={provider} disabled={launching}>
+            {#each PROVIDERS as p (p)}
+              <option value={p}>{harnessLabel(p)}</option>
+            {/each}
+          </select>
+        </label>
+        <div class="field">
+          <label class="field-label" for="inject-cwd">Working folder (optional)</label>
+          <PathField bind:value={cwd} disabled={launching}><input dir="ltr"
+            id="inject-cwd"
+            class="input mono"
+            type="text"
+            placeholder="The workspace folder"
+            bind:value={cwd}
+            disabled={launching}
+          /></PathField>
+        </div>
+      </div>
+      <div class="acts">
+        <button class="btn primary" onclick={buildPreview} disabled={loading}>
+          <Icon name="zap" size={13} />
+          {loading ? 'Building…' : bundle ? 'Rebuild' : 'Build / Preview'}
         </button>
-      {/if}
-
-      <span class="divider"></span>
-
-      <!-- Open in agent -->
-      <div class="agent-row">
-        <label class="field-label" for="inject-provider">Provider</label>
-        <select id="inject-provider" class="mini-select" bind:value={provider} disabled={launching}>
-          {#each PROVIDERS as p (p)}
-            <option value={p}>{harnessLabel(p)}</option>
-          {/each}
-        </select>
-
-        <label class="field-label" for="inject-cwd">cwd</label>
-        <PathField bind:value={cwd} disabled={launching}><input dir="ltr"
-          id="inject-cwd"
-          class="cwd-input"
-          type="text"
-          placeholder="optional working dir"
-          bind:value={cwd}
-          disabled={launching}
-        /></PathField>
-
-        <button
-          class="btn"
-          onclick={openInAgent}
-          disabled={launching}
-          title="Create an agent session seeded with this inject bundle"
-        >
+        {#if bundle}
+          <button class="btn" onclick={copyMarkdown} disabled={copying} title="Copy inject bundle markdown to clipboard">
+            <Icon name="copy" size={13} />
+            {copying ? 'Copying…' : 'Copy'}
+          </button>
+        {/if}
+        <button class="btn" onclick={openInAgent} disabled={launching} title="Create an agent session seeded with this inject bundle">
           <Icon name="play" size={13} />
           {launching ? 'Creating…' : 'Open in agent'}
         </button>
@@ -230,56 +215,26 @@
   /* Action bar */
   .action-bar {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 12px;
   }
-  .divider {
-    width: 1px;
-    height: 20px;
-    background: var(--border);
-    flex-shrink: 0;
+  .where {
+    display: grid;
+    grid-template-columns: minmax(140px, 200px) minmax(0, 1fr);
+    gap: 12px;
   }
-  .agent-row {
+  .where .field {
+    margin: 0;
+  }
+  .acts {
     display: flex;
-    align-items: center;
-    gap: 6px;
     flex-wrap: wrap;
-    flex: 1;
+    gap: 8px;
   }
-  .field-label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: .06em;
-    color: var(--text-dim);
-    white-space: nowrap;
-  }
-  .mini-select {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 2px 6px;
-  }
-  .cwd-input {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 4px 8px;
-    min-width: 160px;
-    max-width: 280px;
-    font-family: var(--font-mono);
-  }
-  .cwd-input::placeholder {
-    color: var(--text-dim);
-  }
-  .cwd-input:focus {
-    outline: none;
-    border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong)
+  @media (max-width: 640px) {
+    .where {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   /* Sections */
