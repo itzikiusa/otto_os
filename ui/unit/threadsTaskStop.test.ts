@@ -96,9 +96,11 @@ test('asThreadSession preserves delegation links and prefers the actual opener o
   assert.equal(asThreadSession({ ...row, meta: { delegated_by: 'legacy-parent' } }).meta.delegated_by, 'legacy-parent');
 });
 
-test('a child busy only on background work says so (its Stop stops that work)', () => {
-  const row = { id: 'k', status: 'idle', background_tasks: [{ id: 'b', kind: 'command', label: 'x', started_at: 'x' }] } as never;
-  const st = ct.childState(row, null);
+test('a child whose agents work says so (its Stop stops them); a command is no work', () => {
+  const row = (kind: string) => ({ id: 'k', status: 'idle', last_turn_status: 'completed', background_tasks: [{ id: 'b', kind, label: 'x', started_at: 'x' }] }) as never;
+  for (const kind of ['command', 'timer']) assert.equal(ct.childState(row(kind), null).tone, 'done', kind);
+  assert.equal(ct.childState(row('swarm'), null).tone, 'background');
+  const st = ct.childState(row('agent'), null);
   assert.equal(st.tone, 'background');
   assert.equal(st.label, 'Working', 'one vocabulary for subagents');
   assert.equal(ct.rowTone('background'), 'live');

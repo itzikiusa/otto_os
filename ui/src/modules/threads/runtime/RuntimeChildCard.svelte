@@ -120,8 +120,8 @@
     if (stopping) return;
     stopping = true;
     try {
-      // A child busy only on background work has no turn to interrupt.
-      await stopThreadWork(id, { turnRunning: st.tone !== 'background', taskIds: (s?.background_tasks ?? []).map((b) => b.id) });
+      // Only background work left (a finished child's server too): no turn to interrupt.
+      await stopThreadWork(id, { turnRunning: live && st.tone !== 'background', taskIds: (s?.background_tasks ?? []).map((b) => b.id) });
     } catch (e) {
       toastError('Couldn’t stop that thread', e);
     } finally {
@@ -161,7 +161,7 @@
     result={line}
     expanded={open}
     ontoggle={answer || (!p && !live && !isGone && !loadError && !!s) ? () => { disclosure.open = !open; if (open) threadMeta.markSeen(id); } : undefined}
-    onstop={live && !isGone && !loadError && s?.status !== 'closed' && !stopping && !readOnly?.() ? () => void stop() : undefined}
+    onstop={(live || s?.background_tasks?.length) && !isGone && !loadError && s?.status !== 'closed' && !stopping && !readOnly?.() ? () => void stop() : undefined}
     onrow={isGone || loadError || (!hostOpen && readOnly?.()) ? undefined : (e) => (hostOpen ? hostOpen(id) : openChildThread(id, mainViewKey(e)))}
     testid="runtime-child-row-{id}"
   />
