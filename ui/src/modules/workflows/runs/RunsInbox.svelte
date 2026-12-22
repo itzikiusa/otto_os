@@ -215,8 +215,9 @@
     return inboxFolds([...live, ...filteredRecent], isUnread);
   });
   const failed = $derived(folds.recent.filter(r => r.state === 'failed'));
-  const finished = $derived(folds.recent.filter(r => r.state !== 'failed'));
-  const allRows = $derived([...folds.needs, ...folds.running, ...failed, ...finished]);
+  const canceled = $derived(folds.recent.filter(r => r.state === 'canceled'));
+  const finished = $derived(folds.recent.filter(r => r.state !== 'failed' && r.state !== 'canceled'));
+  const allRows = $derived([...folds.needs, ...folds.running, ...failed, ...finished, ...canceled]);
   const selected = $derived(split ? allRows.find(r => r.id === selectedId) ?? allRows[0] : undefined);
   const focusedIdx = $derived(focusedRunId ? allRows.findIndex((r) => r.id === focusedRunId) : -1);
   const filtered = $derived(!!q || statusFilter !== 'all' || !!workflowFilter);
@@ -389,6 +390,13 @@
         </InboxFold>
       {/if}
     </div>
+    {#if canceled.length}
+      <div data-testid="wf-runs-canceled">
+        <InboxFold label="Canceled" count={canceled.length} actions={nothingMore}>
+          {#each canceled as run (run.id)}<RunRow {run} unread={isUnread(run)} now={calmNow} focused={focusedRunId === run.id} selected={selected?.id === run.id} onopen={openRow} ondetail={openDetail} {menu} />{/each}
+        </InboxFold>
+      </div>
+    {/if}
     </LoadState>
     {#if moreError}
       <LoadState what="more runs" variant="compact" error={moreError} empty onretry={() => void more()} />

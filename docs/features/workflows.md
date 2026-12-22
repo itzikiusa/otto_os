@@ -1905,7 +1905,7 @@ The inbox keeps the search, filters and position when you return.
   criterion you check, a usage limit) and goals held **Blocked** or **Out of
   budget**, the oldest wait first. The tab shows how many.
 - **Running** — working, waiting and paused runs; queued ones last.
-- **Failed** and **Completed** group finished runs. Use **Search runs**
+- **Failed**, **Completed** and **Canceled** group finished runs. Use **Search runs**
   (the workflow's name, the ask, repository, branch, PR, step names and
   errors), a **Failed** chip and a workflow filter ("Runs of this workflow"
   sets it).
