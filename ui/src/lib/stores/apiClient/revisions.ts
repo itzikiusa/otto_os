@@ -6,7 +6,7 @@
 
 import type { ApiAuth, ApiKeyVal, ApiRequest, UpsertApiRequestReq } from '../../api/types';
 import { draftToExtras, extrasToDraft, type ApiDraft, type SavedBase } from './model';
-import { refillCredentials } from '../../api/apiSecretShapes';
+import { refillCredentials, stillLost } from '../../api/apiSecretShapes';
 import { newId } from '../../id';
 
 /** Reason marker for clean saved requests whose >200 KB body was omitted from
@@ -128,7 +128,10 @@ export function followRow(tab: ApiDraft, row: ApiRequest, next: SavedBase = save
   const sameVersion = base?.version === next.version;
   let kept = bodyPending(tab) ? { ...tab, body: row.body, historyReplay: undefined } : tab;
   if (tab.lostCredentials && base && (sameVersion || sameContent(base, next))) {
-    kept = { ...refillCredentials(kept, tab.lostCredentials, row), lostCredentials: undefined };
+    kept = refillCredentials(kept, tab.lostCredentials, row);
+    // Typed here and never saved: that version doesn't hold them either.
+    const missing = stillLost(kept, tab.lostCredentials);
+    kept.lostCredentials = missing.length ? missing : undefined;
   }
   if (sameVersion) return kept === tab ? tab : { ...kept, base: next };
   if (base && !editedSince(tab, base)) return { ...rowDraft(row), tabId: tab.tabId };

@@ -616,6 +616,19 @@ test('a tab written before its saved request was read back is whole again once i
   }
 });
 
+test('a typed credential the saved request does not hold stays named after a reload', async () => {
+  for (const headers of [[], [key('')]]) {
+    const d = daemon();
+    d.seed('r1', { headers });
+    let w = await openWith(d, 'r1');
+    w.type({ headers: [key('typed-key')] });
+    w = await reload(d, w);
+    assert.equal(w.v.draft.headers[0].value, '');
+    assert.deepEqual([...w.v.lostCredentials(w.v.draft)], ['X-Api-Key'], JSON.stringify(headers));
+    assert.doesNotMatch(JSON.stringify([...w.disk]), /typed-key/);
+  }
+});
+
 test('Save right after a reload does not write credentials blank that are only not read back yet', async () => {
   const d = daemon();
   d.seed('r1', { headers: [key('v1key')] });

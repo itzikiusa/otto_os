@@ -65,7 +65,7 @@ export function stripSecretsForStorage<T extends SecretBearing>(
 ): T & { lost: LostCredential[] } {
   const lost: LostCredential[] = [];
   const storable = (where: LostCredential['in'], key: string, value: string, stored: unknown): unknown => {
-    if (stored !== undefined && (sameVersion || stored === value)) return stored;
+    if (stored !== undefined && stored !== '' && (sameVersion || stored === value)) return stored;
     lost.push({ in: where, key });
     return '';
   };
