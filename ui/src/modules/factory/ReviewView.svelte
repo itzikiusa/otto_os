@@ -49,7 +49,7 @@
             <div class="code mono" dir="ltr">{#each f.excerpt.lines as line, i (i)}<div class="c-line" class:at={from + i === f.line}><span class="c-n" aria-hidden="true">{from + i}</span><code>{line || ' '}</code></div>{/each}</div>
           {/if}
           <p class="claim" dir="auto">{f.claim}</p>
-          {#if f.status_note}<p class="claim" dir="auto"><strong>{FINDING_STATE[f.status]}:</strong> {f.status_note}</p>{/if}
+          {#if f.status_note && f.status_note !== FINDING_STATE[f.status]}<p class="claim" dir="auto"><strong>{FINDING_STATE[f.status]}:</strong> {f.status_note}</p>{/if}
           {#if f.reviewer}<p class="by">{by(f.reviewer)}</p>{/if}
         </article>
       {/each}

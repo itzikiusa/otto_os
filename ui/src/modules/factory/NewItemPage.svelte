@@ -68,14 +68,17 @@
     void factorySettings.load(workspaceId);
   });
   // A hand-over fills the form once; otherwise start on a repository.
+  // Taking it empties the store, which runs this again: that is no new start.
+  let handed = false;
   $effect(() => {
     const d = factoryDraft.value;
     untrack(() => {
       if (d) {
         factoryDraft.value = null;
+        handed = true;
         void takeDraft(workspaceId, d).then((why) => (handover = why));
         more = !!d.skills?.length;
-      } else void pickFirstRepo(workspaceId);
+      } else if (!handed) void pickFirstRepo(workspaceId);
     });
   });
   $effect(() => { if (canEdit) keepForm(workspaceId); });

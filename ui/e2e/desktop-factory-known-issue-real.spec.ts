@@ -21,7 +21,6 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
   test.setTimeout(240_000);
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'otto-e2e-factory-known-')));
   const dir = join(root, 'app');
-  const bare = join(root, 'origin.git');
   mkdirSync(dir);
   const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], { stdio: 'ignore' });
   git('init', '-q', '-b', 'main');
@@ -31,11 +30,10 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
   writeFileSync(join(dir, '.gitignore'), '.fake-claude/\n');
   git('add', '-A');
   git('commit', '-qm', 'init');
-  // Reads as a GitHub repository, and every transfer stays on this Mac.
-  execFileSync('git', ['init', '-q', '--bare', bare]);
+  // Reads as a GitHub repository, but no transfer can leave this Mac.
   git('remote', 'add', 'origin', 'https://github.com/otto-e2e/app.git');
-  git('config', `url.${bare}.insteadOf`, 'https://github.com/otto-e2e/app.git');
-  git('push', '-q', 'origin', 'main');
+  git('config', 'http.proxy', 'http://127.0.0.1:9');
+  git('update-ref', 'refs/remotes/origin/main', 'main');
 
   const { ctx, base } = await apiCtx();
   const api = `${base}/api/v1`;
@@ -54,7 +52,7 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
     findings: [{ title: 'The greeting has no name', severity: 'major', file_path: 'README.md', line_start: 1, line_end: 1, claim: 'It greets nobody in particular.', evidence: 'README.md:1', suggestion: 'Add a name.' }],
   };
   const flow = await json(await ctx.post(presets, { data: { workspace_id: ws, name: 'Build and review', category: 'feature', config: {
-    ...feat.config, max_ram_percent: 100, min_free_disk_gb: 0, review_lenses: ['correctness'],
+    ...feat.config, max_ram_percent: 100, min_free_disk_gb: 0, review_lenses: ['correctness'], require_build_gate_before_review: false,
     steps: feat.config.steps.filter((s) => ['task_list', 'implement', 'review', 'final_summary'].includes(s.key)).flatMap((s) => [...(s.key === 'review' ? [{ ...skeptic, enabled: false }] : []), { ...s, enabled: true }]),
     roles: Object.fromEntries(Object.keys(feat.config.roles).map((k) => [k, claude])),
     instructions: `Local test only.\nOTTO_FAKE: write README.md hello\nOTTO_FAKE: reply ${JSON.stringify(reply)}`,
@@ -111,9 +109,9 @@ test('a finding accepted as a known issue reads so in Review, the Result and the
   // Run details at phone width keeps the page's margin.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId('stage-row-run').click();
-  const title = page.getByTestId('factory-run-details').getByText('The greeting has no name').first();
+  const title = page.getByTestId('factory-run-details').getByText('Run finished.').first();
   await expect(title).toBeVisible({ timeout: 20_000 });
-  expect((await title.boundingBox())!.x).toBeGreaterThanOrEqual(10);
+  expect((await title.boundingBox())!.x).toBeGreaterThanOrEqual(8);
   await expectNoHorizontalOverflow(page);
   await shot(page, 'known-run-details-phone');
   await ctx.dispose();

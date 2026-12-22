@@ -108,7 +108,6 @@
     try {
       await factorySettings.addRoot(workspaceId, folder);
       toasts.success(`Searching ${shortenHomePath(folder)} too`, 'Factory › Settings lists the folders that are searched.');
-      held.delete(workspaceId);
       resp = null;
       await load();
     } catch (e) {
@@ -191,7 +190,7 @@
         {#if searched}<span data-testid="factory-repo-searched">{searched}</span>{/if}
         {#if unread}<span data-testid="factory-repo-guarded">{unread}</span>{/if}
         <button type="button" class="btn small" data-testid="factory-repo-add-folder" onclick={() => { open = false; adding = true; }}>Add a folder to search…</button>
-        <span>You can also paste a repository’s path, or use Browse….</span>
+        <span>You can also paste a repository’s path, or choose its folder with Browse.</span>
       {/if}
     {/snippet}
     {#snippet footer()}
