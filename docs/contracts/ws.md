@@ -2163,7 +2163,7 @@ computer) shows in every other client without a reload.
 - **Scope:**
   - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
     has one), delivered to that workspace's viewers+ (root receives all);
-  - a per-user kind (`api_token`, `name_theme`) → `user_id` = the actor
+  - a per-user kind (`api_token`, `name_theme`, `room`, `room_recap`) → `user_id` = the actor
     (+ `id`), delivered to that user's own windows and devices only;
   - any other route → no `workspace_id`, no `id`: every authenticated client
     gets the bare cue and the list refetch applies visibility (as
@@ -2177,7 +2177,7 @@ computer) shows in every other client without a reload.
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
   `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
   continued as a goal), `insights_config` (the report schedule and agent),
-  `insight_report`, `scheduled_task`, `agent_room` (rooms and their
+  `insight_report`, `room`, `room_recap`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
@@ -2186,7 +2186,12 @@ computer) shows in every other client without a reload.
   with `op: updated` and no `id`:
   - `insight_report` — an Insights run (scheduled or manual) started, or ended
     with or without a report (`otto-insights` `run_insights`). Every client gets
-    the bare cue. `insight_ready` stays the "a scheduled report is ready" notice.
+    the bare cue. `insight_ready` stays the "a scheduled report is ready" notice;
+  - `room` — to the room owner only (`user_id`): someone was admitted or left,
+    or the room ended without a REST call (its session exited, the host was gone
+    past the grace period, it expired, or it was ended from the room window);
+  - `room_recap` — to the recap owner only: capture started, paused or stopped,
+    or a draft summary finished or failed.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window

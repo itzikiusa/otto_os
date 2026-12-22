@@ -180,6 +180,18 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/insights/runs/{}/cancel"],
         scope: Path,
     },
+    // The lobby and the recap archives list the caller's own rooms only. What
+    // the daemon changes by itself goes through `RoomsCtx::owner_cue`.
+    ResourceRule {
+        kind: "room",
+        routes: &["/sessions/{}/room", "/rooms/{}"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "room_recap",
+        routes: &["/rooms/{}/recaps", "/room-recaps/{}/summary"],
+        scope: Actor,
+    },
     ResourceRule {
         kind: "workflow_trigger",
         routes: &["/workflows/{}/triggers", "/workflow-triggers/{}"],
@@ -506,6 +518,23 @@ mod tests {
             (Method::POST, "/git/accounts/{id}/test"),
         ] {
             assert!(changes_for(&m, t, t).is_empty(), "{m} {t}");
+        }
+    }
+
+    #[test]
+    fn rooms_and_recaps_are_their_owners_alone() {
+        for (m, t, kind) in [
+            (Method::POST, "/sessions/{id}/room", "room"),
+            (Method::DELETE, "/rooms/{id}", "room"),
+            (Method::POST, "/rooms/{id}/recaps", "room_recap"),
+            (Method::POST, "/room-recaps/{id}/summary", "room_recap"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
+        }
+        // A recap in progress uploads audio and screen samples all the time.
+        for t in ["audio", "screen", "gap"].map(|p| format!("/room-recaps/{{id}}/{p}")) {
+            assert!(changes_for(&Method::POST, &t, &t).is_empty(), "{t}");
         }
     }
 

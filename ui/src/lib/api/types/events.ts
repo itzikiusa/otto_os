@@ -732,6 +732,8 @@ export const LIVE_RESOURCE_KINDS = [
   'goal_loop',
   'insights_config',
   'insight_report',
+  'room',
+  'room_recap',
   'scheduled_task',
   'agent_room',
   'skill',
