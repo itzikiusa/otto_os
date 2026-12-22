@@ -356,9 +356,12 @@ impl TranscriptProbe {
         }
     }
 
-    /// Catch up with the agent's hooks before a [`Self::mark`].
+    /// Catch up with the agent's hooks before a [`Self::mark`]. Only Claude
+    /// moves to another transcript on `/clear`; from another CLI's session the
+    /// hook is not its own.
     fn heed(&mut self, hooks: &HookMarks, now: Instant) {
-        if let Some(to) = &hooks.cleared_to {
+        let cleared_to = hooks.cleared_to.as_ref();
+        if let Some(to) = cleared_to.filter(|_| self.family == "claude") {
             if self.session.provider_session_id.as_ref() != Some(to) {
                 self.session.provider_session_id = Some(to.clone());
                 self.forget_file();
@@ -1066,6 +1069,55 @@ mod tests {
         ));
         p.mark(true, now).await;
         assert_eq!(asked(&p), None);
+    }
+
+    /// A `/clear` hook names Claude's new transcript. Any session can send that
+    /// hook, so it says nothing about a Codex one.
+    #[tokio::test]
+    async fn transcript_probe_follows_a_cleared_session_for_claude_only() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let cleared = HookMarks {
+            cleared_to: Some("sid-other".into()),
+            ..Default::default()
+        };
+        for (family, followed) in [("codex", None), ("claude", Some("sid-other"))] {
+            let mut p = probe(family, file.path()).await;
+            p.heed(&cleared, Instant::now());
+            assert_eq!(p.session.provider_session_id.as_deref(), followed);
+            assert_eq!(p.path.is_none(), followed.is_some(), "{family}");
+        }
+    }
+
+    /// The id in that hook becomes a file name: it must not leave the session's
+    /// own transcript folder.
+    #[tokio::test]
+    async fn transcript_probe_opens_no_file_outside_the_project_for_a_cleared_id() {
+        let config = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize("/tmp").unwrap();
+        let project = otto_transcript::roots::encode_cwd(&cwd.to_string_lossy());
+        let projects = config.path().join("projects");
+        std::fs::create_dir_all(projects.join(&project)).unwrap();
+        let own = projects.join(project).join("sid-new.jsonl");
+        std::fs::write(&own, "{}\n").unwrap();
+        std::fs::write(projects.join("outside.jsonl"), "{}\n").unwrap();
+        let absolute = projects.join("outside").to_string_lossy().into_owned();
+        for (id, opened) in [
+            ("sid-new", Some(own)),
+            ("../outside", None),
+            (absolute.as_str(), None),
+            ("", None),
+        ] {
+            let mut p = probe("claude", config.path()).await;
+            p.roots = otto_transcript::roots::TranscriptRoots::default()
+                .with_custom_claude_config_dir("test", config.path());
+            let cleared = HookMarks {
+                cleared_to: Some(id.into()),
+                ..Default::default()
+            };
+            p.heed(&cleared, Instant::now());
+            p.mark(true, Instant::now()).await;
+            assert_eq!(p.path, opened, "{id:?}");
+        }
     }
 
     #[test]
