@@ -8,6 +8,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { toastError } from '../../../lib/toastError';
+  import { canEditIn } from '../factoryAccess';
   import FlowBadge from './FlowBadge.svelte';
   import { questionMeta } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
@@ -85,7 +86,7 @@
         {#if q.step_key}<span class="fqv-step">Step · {q.step_key.replace(/_/g, ' ')}</span>{/if}
         {#if q.context}<p class="fqv-ctx" dir="auto">{q.context}</p>{/if}
         {#if countdown(q)}<span class="fqv-step" data-testid="flow-question-countdown-{q.id}">{countdown(q)}</span>{/if}
-        {#if q.status === 'open' && !delegated}
+        {#if q.status === 'open' && !delegated && canEditIn(snap.run.workspace_id)}
           {#if q.options.length > 0}
             <div class="fqv-opts">
               {#each q.options as o, i (`${i}:${o}`)}

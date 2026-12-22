@@ -18,7 +18,7 @@
   import { safeJsonClone } from '../../lib/safeJson';
   import { toasts } from '../../lib/toast.svelte';
   import { factorySettings } from './factorySettings.svelte';
-  import { ROLE_INFO, sameValue, type FieldMeta } from './flowFields';
+  import { fieldProblem, ROLE_INFO, sameValue, type FieldMeta } from './flowFields';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import { BUILTIN_FOR_KIND } from './setup/newItemModel';
   import FlowFieldRow from './setup/FlowFieldRow.svelte';
@@ -69,11 +69,12 @@
     { key: 'run_budget_secs', group: 'limits', label: 'Time for a whole run', hint: 'The run pauses with its result when it has worked this long.', kind: 'minutes', min: 0, max: 100_000, zeroWord: 'no limit', nullable: true, nullWord: 'By depth', def: null },
     { key: 'run_budget_tokens', group: 'limits', label: 'New tokens for a whole run', hint: 'Input not served from cache, plus output.', kind: 'tokens', min: 0, zeroWord: 'no limit', nullable: true, nullWord: 'By depth', def: null },
   ];
+  const wrong = $derived(LIMITS.find((f) => draft && fieldProblem(f, (draft as unknown as Record<string, unknown>)[f.key])));
   const START: FieldMeta = { key: 'auto_start', group: 'limits', label: 'Start new items by themselves', hint: 'Off: every new item waits until you press Start.', kind: 'toggle', def: true };
   const asConfig = (s: FactorySettings): FlowPresetConfig => s as unknown as FlowPresetConfig;
 
   async function save(): Promise<void> {
-    if (!draft || busy) return;
+    if (!draft || busy || wrong) return;
     busy = true;
     failure = null;
     try {
@@ -130,7 +131,7 @@
               <span class="hint">{AUTONOMIES.find((a) => a.id === d.autonomy)?.hint}</span></div>
             <div class="field"><label for="{uid}-b">Base branch</label>
               <input id="{uid}-b" class="input fs-select" dir="ltr" placeholder="The repository’s current branch" value={d.base_branch ?? ''} disabled={off} data-testid="settings-base" oninput={(e) => set({ base_branch: e.currentTarget.value.trim() || null })} />
-              <span class="hint">Used in every repository unless a work item names another.</span></div>
+              <span class="hint">The branch runs are built from. A repository without it uses its own default branch, and a work item can name another.</span></div>
             <div class="fs-rows"><FlowFieldRow field={START} config={asConfig(d)} base={asConfig(base)} disabled={off} onchange={(k, v) => set({ [k]: v })} /></div>
           </section>
 
@@ -171,9 +172,9 @@
   </PageBody>
   {#if dirty}
     <footer class="fs-bar">
-      <div class="fs-status">{#if failure}<Notice tone="danger" title="Couldn’t save the settings.">{failure}</Notice>{:else}<span use:announceShown={'Unsaved changes'}>Unsaved changes</span>{/if}</div>
+      <div class="fs-status">{#if failure}<Notice tone="danger" title="Couldn’t save the settings.">{failure}</Notice>{:else}<span use:announceShown={'Unsaved changes'}>{wrong ? `Check “${wrong.label}” before saving` : 'Unsaved changes'}</span>{/if}</div>
       <button type="button" class="btn" disabled={busy} onclick={() => { draft = base && safeJsonClone(base); failure = null; }}>Discard</button>
-      <button type="button" class="btn primary" disabled={busy} data-testid="settings-save" onclick={() => void save()}>{busy ? 'Saving…' : 'Save settings'}</button>
+      <button type="button" class="btn primary" disabled={busy || !!wrong} data-testid="settings-save" onclick={() => void save()}>{busy ? 'Saving…' : 'Save settings'}</button>
     </footer>
   {/if}
 </div>

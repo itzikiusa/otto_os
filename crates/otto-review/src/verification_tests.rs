@@ -503,3 +503,63 @@ fn a_real_payload_with_one_broken_element_keeps_the_rest() {
     // batch:5:claim:2 was in the unreadable item: carried forward, not lost.
     assert_eq!((s.accounted, s.total, s.unverified), (5, 6, 1));
 }
+
+/// The shape of a real run: every claim ruled on, but the rejected ones named
+/// their id in the text and left `source_ids` out. All of them count.
+#[test]
+fn a_rejected_claim_that_names_its_id_in_the_text_is_accounted_for() {
+    let kept = json!({"path":"a.go","line":1,"severity":"warn","body":"b","evidence":"a.go:1 traced",
+        "disposition":"verified","source_ids":["batch:1:claim:1"]});
+    let note = |body: &str, d: &str| json!({"body": body, "disposition": d, "evidence": "a.go:9"});
+    let batches = vec![(0..4)
+        .map(|j| finding("a.go", j + 1, "warn", "c"))
+        .collect()];
+    let settled = |items: serde_json::Value| {
+        settle(
+            parse_draft_comments(&"r".into(), &items.to_string()),
+            &batches,
+            None,
+        )
+    };
+    let s = settled(json!([
+        kept,
+        note("Claim batch:1:claim:2: HEAD also gets the rewrite", "not_relevant"),
+        note("[batch:1:claim:3] same fix as batch:1:claim:1", "duplicate"),
+        {"body":"batch:1:claim:4 could not be checked","disposition":"Unverified","evidence":"no access","source_ids":[]},
+    ]));
+    assert_eq!((s.accounted, s.total, s.unverified), (4, 4, 0));
+    assert!(!s.incomplete);
+
+    // Still not a verdict: an id that is only mentioned, invented, claimed
+    // twice, or attached to a `verified` item without `source_ids`.
+    let verified =
+        json!({"body":"Claim batch:1:claim:4: real","disposition":"verified","evidence":"a.go:4"});
+    for last in [
+        note("Same as claim batch:1:claim:4", "duplicate"),
+        note("Claim batch:1:claim:9: made up", "not_relevant"),
+        note("Claim batch:1:claim:3: again", "not_relevant"),
+        verified,
+    ] {
+        let s = settled(json!([
+            kept,
+            note("Claim batch:1:claim:2: x", "not_relevant"),
+            note("Claim batch:1:claim:3: y", "not_relevant"),
+            last.clone(),
+        ]));
+        assert!(s.incomplete, "{last}");
+        assert_eq!((s.accounted, s.unverified), (3, 1), "{last}");
+    }
+}
+
+/// The example is what the verifier copies, so it must not put ids in text.
+#[test]
+fn the_example_answer_keeps_claim_ids_out_of_the_text() {
+    let example = crate::contract::VERIFIER_OUTPUT_EXAMPLE;
+    for c in draft_comments_from_json(example).unwrap() {
+        assert!(
+            !c.source_ids.is_empty() && !c.body.contains("batch:"),
+            "{}",
+            c.body
+        );
+    }
+}

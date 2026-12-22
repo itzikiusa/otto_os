@@ -9,7 +9,7 @@ function picker() {
   const stored = { favorites: [] as string[], recents: [] as string[] };
   const c = componentFunctions(new URL('../src/lib/components/FolderPicker.svelte', import.meta.url),
     ['load', 'favoriteCurrent', 'setFavorite', 'updateShortcuts'], {
-      gridElement: null, filter: 'old', files: false, requestSeq: 0, requestController: null,
+      gridElement: null, filter: 'old', chosen: null, files: false, requestSeq: 0, requestController: null,
       view: { path: '/one' }, loading: false, error: null, storageKey: 'test', lastAttempt: null,
       localStorage: {
         getItem: () => JSON.stringify(stored),

@@ -3,6 +3,7 @@
   // stalled), agent · model, lens, active vs lock-wait time, what it is doing
   // now, and a jump into its thread.
   import type { ThreadFlowAgent } from '../../../lib/api/types';
+  import { agentTitle } from '../../../lib/components/run/runFormat';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { agentMeta, agentRole, durationLabel } from './flowModel';
@@ -10,15 +11,16 @@
 
   let { a }: { a: ThreadFlowAgent } = $props();
   const role = $derived(agentRole(a));
+  const title = $derived(agentTitle(a.label));
 </script>
 
 <li class="fac" data-testid="flow-agent-{a.id}" data-status={a.status}>
   <div class="fac-row">
-    <strong class="ellipsis" title={a.label}>{a.label}</strong>
+    <strong class="ellipsis" {title}>{title}</strong>
     <FlowBadge meta={agentMeta(a.status)} testid="flow-agent-status-{a.id}" />
   </div>
   <div class="fac-meta">
-    {#if role.toLowerCase() !== a.label.toLowerCase()}<span>{role}</span>{/if}
+    {#if !title.toLowerCase().includes(role.toLowerCase())}<span>{role}</span>{/if}
     <span>{harnessLabel(a.provider)}{a.model ? ` · ${modelLabel(a.provider, a.model)}` : ''}</span>
     {#if a.lens}<span>{a.lens}</span>{/if}
     <span title="Active time vs heavy-lock wait">{durationLabel(a.active_secs)} active{a.lock_wait_secs || a.status === 'waiting_lock' ? ` · ${durationLabel(a.lock_wait_secs)} lock wait` : ''}</span>

@@ -173,7 +173,7 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
   await page.getByTestId('factory-create-hold').click();
 
   // The item opens; its Setup shows the same, and is edited while it waits.
-  await expect(page.getByTestId('item-state')).toHaveText('Queued', { timeout: 20_000 });
+  await expect(page.getByTestId('item-state')).toHaveText('On hold', { timeout: 20_000 });
   const first = page.url().split('/').pop()!;
   await page.getByTestId('stage-row-setup').click();
   const changes = page.getByTestId('item-setup').getByTestId('factory-changes');
@@ -190,6 +190,7 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
   await page.goto('/#/factory/flows');
   await expect(page.getByTestId('flow-detail')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('flow-new').click();
+  await page.getByTestId('flow-from-feature-implementation').click();
   await expect(page.getByTestId('flow-edit-name')).toBeFocused();
   await expect(page.getByTestId('flow-edit-name')).toHaveValue('My flow');
   await page.keyboard.type('Careful fixes');
@@ -204,10 +205,10 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
   await expect(page.getByTestId('factory-flow')).toContainText('Careful fixes', { timeout: 15_000 });
   await expect(page.locator('[data-limit="max_parallel_agents"]')).toContainText('2', { timeout: 15_000 });
 
-  // Browse… opens beside the repository picked last and takes any folder.
+  // Browse… opens around the repository picked last, with it selected, and takes any folder.
   await page.getByTestId('factory-repo-browse').click();
   const browse = page.getByRole('dialog').filter({ hasText: 'Use this folder' });
-  await browse.getByRole('button', { name: '.. up' }).click();
+  await expect(browse.getByTestId('folder-target')).toContainText(name(f.lib));
   await browse.getByRole('gridcell').filter({ hasText: name(f.tool) }).locator('button.row').click();
   await expect(browse.getByRole('navigation', { name: 'Folder path' })).toHaveAttribute('data-path', f.tool);
   await browse.getByRole('button', { name: 'Use this folder' }).click();
@@ -228,8 +229,7 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
 
   // The held one joins behind it.
   await page.goto(`/#/factory/${first}`);
-  await page.getByRole('button', { name: 'More actions' }).or(page.getByTestId('page-more')).first().click();
-  await page.getByRole('menuitem', { name: 'Add to the queue' }).click();
+  await page.getByTestId('item-queue').click();
   await expect.poll(async () => (await item(first)).position).toBe(2);
   await page.goto('/#/factory');
   await expect(page.getByTestId('queue-row-F-1')).toContainText('2nd in the queue', { timeout: 15_000 });
@@ -366,4 +366,143 @@ test('a security review is set up in the form, and its run gets the confirmed ta
     target.close();
     await ctx.dispose();
   }
+});
+
+/** The page's event socket, still the daemon's own, that a test can cut. */
+async function cuttableSocket(page: Page): Promise<{ cut: () => Promise<void>; mend: () => void }> {
+  const open = new Set<{ close: () => Promise<void> }>();
+  let down = false;
+  await page.routeWebSocket('**/ws/events*', (socket) => {
+    if (down) return void socket.close();
+    socket.connectToServer();
+    open.add(socket);
+  });
+  return {
+    cut: async () => {
+      down = true;
+      await Promise.all([...open].map((s) => s.close()));
+      open.clear();
+    },
+    mend: () => (down = false),
+  };
+}
+
+test('an open item follows the daemon from every way in: a link, the form, another workspace, after a lost socket', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const f = folders();
+  const { ctx, base } = await apiCtx();
+  const api = `${base}/api/v1`;
+  const ws = (await json(await ctx.post(`${api}/workspaces`, { data: { name: 'Live items', root_path: f.root } }))).id as string;
+  const elsewhere = (await json(await ctx.post(`${api}/workspaces`, { data: { name: 'Another one', root_path: f.elsewhere } }))).id as string;
+  const repo = (await json(await ctx.post(`${api}/workspaces/${ws}/repos`, { data: { path: join(f.root, 'app'), name: 'app' } }))).id as string;
+  const held = async (title: string): Promise<string> =>
+    (await json(await ctx.post(`${api}/workspaces/${ws}/factory/items`, { data: { request: title, title, repo_id: repo, start: false } }))).id;
+  const control = async (id: string, action: string) => json(await ctx.post(`${api}/factory/items/${id}/control`, { data: { action } }));
+  const rename = async (id: string, title: string) => json(await ctx.patch(`${api}/factory/items/${id}`, { data: { title } }));
+  // Events, not the 30 s poll of a page whose socket is down, must bring each change.
+  const soon = { timeout: 8_000 };
+  const state = page.getByTestId('item-state');
+  const socket = await cuttableSocket(page);
+  await page.addInitScript((w) => { if (!localStorage.getItem('otto_workspace')) localStorage.setItem('otto_workspace', w as string); }, ws);
+
+  // A link opened (or the page reloaded): no queue was ever on screen.
+  const linked = await held('Opened from a link');
+  await page.goto(`/#/factory/${linked}`);
+  await expect(page.getByTestId('item-start')).toBeVisible({ timeout: 20_000 });
+  await control(linked, 'stop');
+  await expect(state).toHaveText('Stopped', soon);
+
+  // Created from the form, opened straight away.
+  await page.goto('/#/factory/new');
+  await page.reload();
+  await expect(page.getByTestId('factory-repo')).toContainText('app', { timeout: 20_000 });
+  await page.getByLabel('What should change?').fill('Made in the form');
+  await expect(page.getByTestId('factory-create-hold')).toBeEnabled({ timeout: 15_000 });
+  await page.getByTestId('factory-create-hold').click();
+  await expect(page.getByTestId('item-start')).toBeVisible({ timeout: 20_000 });
+  const made = page.url().split('/').pop()!;
+  await control(made, 'stop');
+  await expect(state).toHaveText('Stopped', soon);
+
+  // An item of one workspace while another one is current, its queue on screen before.
+  await page.evaluate((w) => localStorage.setItem('otto_workspace', w), elsewhere);
+  await page.goto('/#/factory');
+  await page.reload();
+  await expect(page.getByText('No work items yet')).toBeVisible({ timeout: 20_000 });
+  const foreign = await held('Of another workspace');
+  await page.goto(`/#/factory/${foreign}`);
+  await expect(page.getByRole('heading', { name: 'Of another workspace' })).toBeVisible({ timeout: 20_000 });
+  await rename(foreign, 'Renamed meanwhile');
+  await expect(page.getByRole('heading', { name: 'Renamed meanwhile' })).toBeVisible(soon);
+
+  // A change made while the socket was down shows once it is back.
+  await socket.cut();
+  await expect(page.locator('.statusbar')).toContainText('Reconnecting', { timeout: 15_000 });
+  await rename(foreign, 'Renamed while offline');
+  socket.mend();
+  await expect(page.getByRole('heading', { name: 'Renamed while offline' })).toBeVisible({ timeout: 25_000 });
+  await expect(page.locator('.statusbar')).not.toContainText('Reconnecting', { timeout: 25_000 });
+  await control(foreign, 'stop');
+  await expect(state).toHaveText('Stopped', soon);
+
+  await ctx.dispose();
+  expect(errors, errors.join('\n')).toEqual([]);
+});
+
+test('the queue is managed from its rows: run next, hold, put back, and Start now over the limit', async ({ page }) => {
+  test.setTimeout(120_000);
+  const f = folders();
+  const { ctx, base } = await apiCtx();
+  const ws = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Factory queue', root_path: f.root } }))).id as string;
+  const repo = (await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/repos`, { data: { path: join(f.root, 'app'), name: 'app' } }))).id as string;
+  const items = `${base}/api/v1/workspaces/${ws}/factory/items`;
+  const { settings } = await json(await ctx.get(`${base}/api/v1/workspaces/${ws}/factory/settings`));
+  await json(await ctx.put(`${base}/api/v1/workspaces/${ws}/factory/settings`, { data: { ...settings, max_running_items: 1 } }));
+  // The first one works for as long as the test; the others wait for its slot.
+  const ids: string[] = [];
+  for (const title of ['Holds the slot', 'Second', 'Third', 'Fourth'])
+    ids.push((await json(await ctx.post(items, { data: { title, request: `${title}\nOTTO_FAKE: sleep 100000`, repo_id: repo, config: { max_ram_percent: 100, min_free_disk_gb: 0 } } }))).id);
+  const item = async (n: number) => json(await ctx.get(`${base}/api/v1/factory/items/${ids[n - 1]}`));
+  const waiting = page.getByTestId('queue-group-waiting');
+  const held = page.getByTestId('queue-group-held');
+  const order = (keys: string[]) => expect(waiting.locator('[data-testid^="queue-row-"]')).toHaveText(keys.map((k) => new RegExp(`${k} `)), { timeout: 15_000 });
+
+  await page.addInitScript((w) => localStorage.setItem('otto_workspace', w as string), ws);
+  await page.goto('/#/factory');
+  await expect(page.getByTestId('queue-row-F-1')).toContainText('Working', { timeout: 30_000 });
+  await order(['F-2', 'F-3', 'F-4']);
+  // The first in line is already next; the others can be moved there.
+  await expect(page.getByTestId('queue-run_next-F-2')).toHaveCount(0);
+  await page.getByTestId('queue-run_next-F-4').click();
+  await order(['F-4', 'F-2', 'F-3']);
+  expect((await item(4)).position).toBe(1);
+
+  // Hold is in the row's menu: the item leaves the line, and says so.
+  await page.getByTestId('queue-more-F-2').click();
+  await page.getByRole('menuitem', { name: 'Hold' }).click();
+  await expect(held.getByTestId('queue-row-F-2')).toContainText('On hold', { timeout: 15_000 });
+  await order(['F-4', 'F-3']);
+  expect(await item(2)).toMatchObject({ held: true, position: null });
+  await shot(page, 'real-queue-managed');
+  await page.getByTestId('queue-queue-F-2').click();
+  await order(['F-4', 'F-3', 'F-2']);
+  await expect(held).toHaveCount(0);
+
+  // The same from the item's page, which says what Start now would go over.
+  await expect(page.getByTestId('queue-start-F-3')).toHaveAttribute('title', /1 of 1 item is running/);
+  await page.goto(`/#/factory/${ids[2]}`);
+  await expect(page.getByTestId('item-queued')).toContainText('Start now would go over that limit', { timeout: 20_000 });
+  await page.getByTestId('item-run_next').click();
+  await expect.poll(async () => (await item(3)).position).toBe(1);
+  await expect(page.getByTestId('item-run_next')).toHaveCount(0);
+  await shot(page, 'real-item-waiting');
+  await page.getByTestId('item-start').click();
+  await expect(page.getByTestId('item-state')).toHaveText('Working', { timeout: 20_000 });
+  // Both work now, one over the limit, and the status bar counts them.
+  await expect(page.locator('.statusbar')).toContainText('2 working', { timeout: 20_000 });
+
+  for (const id of ids) await ctx.post(`${base}/api/v1/factory/items/${id}/control`, { data: { action: 'stop' } });
+  await ctx.dispose();
 });

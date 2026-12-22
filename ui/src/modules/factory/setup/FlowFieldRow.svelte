@@ -1,10 +1,12 @@
 <script lang="ts">
   // One setting of a flow: its name and one-line meaning, its control, and
   // Otto's default. A value that differs from `base` is marked in words and
-  // has its own Reset. In-range typing applies at once; leaving a box clamps.
+  // has its own Reset. The range is on screen, and a number outside it is said
+  // here and stops Save: it is never changed behind the person's back.
   import Switch from '../../../lib/components/Switch.svelte';
   import type { FlowPresetConfig } from '../../../lib/api/types';
-  import { defaultWords, emptyWords, fieldWords, getPath, sameValue, type FieldMeta } from '../flowFields';
+  import { announceShown } from '../../../lib/announce.svelte';
+  import { defaultWords, emptyWords, fieldProblem, fieldWords, getPath, rangeWords, sameValue, type FieldMeta } from '../flowFields';
 
   interface Props {
     field: FieldMeta;
@@ -21,31 +23,35 @@
   const changed = $derived(!sameValue(value, getPath(base, f.key)));
   const depth = $derived(config.depth ?? 'standard');
   const scale = $derived(f.kind === 'minutes' ? 60 : 1);
-  const whole = $derived(f.kind === 'count' || f.kind === 'tokens');
-  const shown = $derived(value == null ? '' : String(Math.round((Number(value) / scale) * 100) / 100));
+  const plain = $derived(value == null || Number.isNaN(value) ? '' : String(Math.round((Number(value) / scale) * 100) / 100));
   const placeholder = $derived(f.nullable ? emptyWords(f, depth) : '');
   const unit = $derived(f.kind === 'minutes' ? 'min' : f.kind === 'tokens' ? 'tokens' : (f.unit ?? ''));
 
-  function parse(raw: string): number | null | undefined {
+  /** null = left empty, NaN = not a number. */
+  function parse(raw: string): number | null {
     const t = raw.trim().replace(/[,_\s]/g, '');
-    if (!t) return f.nullable ? null : undefined;
+    if (!t) return f.nullable ? null : NaN;
     // 5M / 200k: long token counts are typed the short way.
-    const m = /^(\d+(?:\.\d+)?)([km])?$/i.exec(t);
-    if (!m) return undefined;
-    const n = Number(m[1]) * (m[2]?.toLowerCase() === 'm' ? 1e6 : m[2] ? 1e3 : 1);
-    if (whole && !Number.isInteger(n)) return undefined;
-    return n;
+    const m = /^(-?\d+(?:\.\d+)?)([km])?$/i.exec(t);
+    if (!m) return NaN;
+    const n = Number(m[1]) * (m[2]?.toLowerCase() === 'm' ? 1e6 : m[2] ? 1e3 : 1) * scale;
+    return f.kind === 'minutes' ? Math.round(n) : n; // Budgets are whole seconds.
   }
-  function edit(e: Event & { currentTarget: HTMLInputElement }): void {
-    const box = e.currentTarget;
-    const n = parse(box.value);
-    const inRange = n == null || (n >= (f.min ?? 0) && n <= (f.max ?? 1e12));
-    if (n !== undefined && inRange) onchange(f.key, n === null ? null : Math.round(n * scale * 1000) / 1000);
-    if (e.type !== 'blur') return;
-    if (n !== undefined && n !== null && !inRange) {
-      onchange(f.key, Math.min(f.max ?? 1e12, Math.max(f.min ?? 0, n)) * scale);
-    }
-    queueMicrotask(() => (box.value = shown));
+  /** What is in the box, as typed, while it still says the value ("5M", "12x"). */
+  let typed = $state<string | null>(null);
+  let focused = $state(false);
+  const shown = $derived(typed !== null && sameValue(parse(typed), value) ? typed : plain);
+  const problem = $derived(fieldProblem(f, value));
+  // Half a number is not an error yet; one already too large is.
+  const said = $derived(problem && (!focused || Number(value) / scale > (f.max ?? Infinity)) ? problem : null);
+  const range = $derived(rangeWords(f));
+  function edit(raw: string): void {
+    typed = raw;
+    onchange(f.key, parse(raw));
+  }
+  function leave(): void {
+    focused = false;
+    if (!problem) typed = null;
   }
 </script>
 
@@ -63,16 +69,17 @@
       </select>
     {:else}
       <span class="fr-num">
-        <input id="{uid}-c" class="input" inputmode="decimal" dir="ltr" autocomplete="off" value={shown} {placeholder} {disabled} aria-describedby="{uid}-h {uid}-d" data-testid="field-{f.key}" oninput={edit} onblur={edit} />
+        <input id="{uid}-c" class="input" inputmode="decimal" dir="ltr" autocomplete="off" value={shown} {placeholder} {disabled} aria-describedby="{uid}-h {uid}-d{said ? ` ${uid}-p` : ''}" aria-invalid={!!said} data-testid="field-{f.key}" oninput={(e) => edit(e.currentTarget.value)} onfocus={() => (focused = true)} onblur={leave} />
         {#if unit && (shown || !f.nullable)}<span class="fr-unit">{unit}</span>{/if}
       </span>
     {/if}
+    {#if said}<p class="field-error fr-problem" id="{uid}-p" use:announceShown={{ text: `${f.label}: ${said}`, assertive: true }} data-testid="problem-{f.key}">{said}</p>{/if}
     <p class="fr-default" id="{uid}-d">
       {#if changed}
-        <span class="fr-changed">Changed from {fieldWords(f, base)}</span>
+        <span class="fr-changed">Changed from {fieldWords(f, base)}</span>{range ? `. ${range}.` : ''}
         <button type="button" class="fr-reset" {disabled} aria-label="Reset {f.label}" data-testid="reset-{f.key}" onclick={() => onchange(f.key, getPath(base, f.key) ?? null)}>Reset</button>
       {:else}
-        Default: {defaultWords(f, depth)}{#if f.zeroWord && f.kind !== 'toggle' && f.min === 0 && defaultWords(f, depth).toLowerCase() !== f.zeroWord.toLowerCase()}. 0 means {f.zeroWord}.{/if}
+        {range ? `${range}. ` : ''}Default: {defaultWords(f, depth)}{#if f.zeroWord && f.kind !== 'toggle' && f.min === 0 && defaultWords(f, depth).toLowerCase() !== f.zeroWord.toLowerCase()}. 0 means {f.zeroWord}.{/if}
       {/if}
     </p>
   </div>
@@ -98,6 +105,11 @@
     font-size: var(--fs-s);
     color: var(--text-dim);
     line-height: 1.45;
+  }
+  .fr-problem {
+    font-size: var(--fs-s);
+    color: var(--danger);
+    margin: var(--sp-1) 0 0;
   }
   .fr-num {
     display: flex;

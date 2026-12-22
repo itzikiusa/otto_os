@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import { downloadText } from '../../../lib/components/exporters';
+  import { reportMarkdown } from '../../../lib/components/run/runFormat';
   import { plural } from '../../../lib/plural';
   import { toastError } from '../../../lib/toastError';
   import Markdown from '../../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
@@ -142,7 +143,7 @@
   {#if snap.agents.length}<button class="btn small" type="button" onclick={timeline} data-testid="factory-report-timeline">View timeline</button>{/if}
   {#if run.summary_markdown}
     <h4>Agent summary</h4>
-    <div class="summary" dir="auto"><Markdown md={run.summary_markdown} small emoji={false} /></div>
+    <div class="summary" dir="auto"><Markdown md={reportMarkdown(run.summary_markdown)} small emoji={false} /></div>
   {:else if run.status === 'completed'}
     <p>The run ended without a written summary. Each stage’s output is available in History.</p>
   {:else if run.status !== 'cancelled' && run.status !== 'failed'}

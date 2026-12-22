@@ -3,6 +3,7 @@
 // the count, the tone or the words a screen reader hears. A session waiting on
 // you outranks "working" for the same entry.
 import type { RunState } from './api/types';
+import { factoryNeeds } from './stores/factoryNeeds.svelte';
 import { ws } from './stores/workspace.svelte';
 
 /** Run states that wait on a person (a held run blocked or out of budget too). */
@@ -31,6 +32,8 @@ export function navBadge(id: string): NavBadge | null {
   } else if (id === 'threads') {
     if (ws.threadsNeedsYouCount > 0) return badge(ws.threadsNeedsYouCount, 'needs', 'waiting on you');
     if (ws.threadsWorkingCount > 0) return badge(ws.threadsWorkingCount, 'working', 'working');
+  } else if (id === 'factory') {
+    if (factoryNeeds.count > 0) return badge(factoryNeeds.count, 'needs', 'waiting on you');
   } else if (id === 'workflows') {
     // Active runs: the ones waiting on you outrank the running ones; a paused
     // run is neither (an older daemon sends no overview: its approval flag).

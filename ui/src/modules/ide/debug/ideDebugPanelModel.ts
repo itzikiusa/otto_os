@@ -59,6 +59,12 @@ export function debugErrorCard(
       : null;
   if (!src) return null;
   const message = (src.message || 'The debugger couldn’t start.').replace(PREFIX, '');
+  // `tool_outdated:<ecosystem>:dap — …`: installing again brings a build that fits.
+  const outdated = /^tool_outdated:(\w+):dap\s*[—-]\s*(.*)$/s.exec(message);
+  if (outdated) {
+    const name = adapterName(outdated[1]);
+    return { title: `${name} is out of date`, message: outdated[2], primary: { id: 'install', label: `Update ${name}` }, canRetry: false, ecosystem: outdated[1] };
+  }
   const inferred = src.kind ? null : inferErrorKind(src.message || '', session?.language);
   const kind = src.kind ?? inferred?.kind ?? null;
   const ecosystem = src.ecosystem ?? inferred?.ecosystem ?? null;

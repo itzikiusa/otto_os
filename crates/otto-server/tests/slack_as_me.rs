@@ -33,17 +33,17 @@ async fn file_pool(dir: &std::path::Path) -> DbPool {
     pool.into()
 }
 
-struct Daemon {
+pub(crate) struct Daemon {
     base: String,
-    human: String,
+    pub human: String,
     http: reqwest::Client,
-    pool: DbPool,
-    ctx: ServerCtx,
+    pub pool: DbPool,
+    pub ctx: ServerCtx,
     tmp: tempfile::TempDir,
 }
 
 impl Daemon {
-    async fn send(
+    pub async fn send(
         &self,
         method: &str,
         token: &str,
@@ -65,7 +65,7 @@ impl Daemon {
     }
 
     /// An agent session of alice in ws1 with `meta`, and its managed token.
-    async fn agent_session(&self, meta: Value) -> String {
+    pub async fn agent_session(&self, meta: Value) -> String {
         let s = SessionsRepo::new(self.pool.clone())
             .create(NewSession {
                 workspace_id: "ws1".into(),
@@ -87,7 +87,7 @@ impl Daemon {
             .0
     }
 
-    async fn invoke(&self, token: &str, tool: &str, args: Value) -> Value {
+    pub async fn invoke(&self, token: &str, tool: &str, args: Value) -> Value {
         let (st, body) = self
             .send(
                 "POST",
@@ -114,7 +114,7 @@ impl Daemon {
     }
 }
 
-async fn boot() -> Daemon {
+pub(crate) async fn boot() -> Daemon {
     let tmp = tempfile::tempdir().unwrap();
     let pool = file_pool(tmp.path()).await;
     let now = Utc::now().to_rfc3339();

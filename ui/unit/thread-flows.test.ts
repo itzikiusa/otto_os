@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { deferred, loadSource } from './sourceHarness.ts';
 import { componentFunctions } from './componentFunctions.ts';
+import * as runFormat from '../src/lib/components/run/runFormat.ts';
 
 // Thread Flows (v0.7.7): semantic status maps, shortcut matching, the live
 // event patcher + store (zero polling; resync refetches), preset helpers, and
@@ -767,6 +768,7 @@ test('portable reports omit the recorder command with local paths and avoid a ch
     './flowModel': model,
     './factoryModel': loadSource(new URL('../src/modules/factory/flows/factoryModel.ts', import.meta.url), {}),
     './flowReportStyle': { reportStyle: '' },
+    '../../../lib/components/run/runFormat': runFormat,
     '../../../lib/plural': plural,
   });
   const snap = snapshot();

@@ -139,7 +139,7 @@ test('the controls: pause, resume, stop asks first, a stopped run says why, and 
   await monitor.getByTestId('thread-flow-pause').click();
   await expect(status).toHaveText('Paused');
   await monitor.getByTestId('thread-flow-resume').click();
-  await expect(status).toHaveText('Running');
+  await expect(status).toHaveText('Working');
 
   // Out of agents' hands: the reason, copyable, with Continue and the lead thread's reply.
   const why = 'Build failed: `go test ./...` exited with status 1';
@@ -149,7 +149,7 @@ test('the controls: pause, resume, stop asks first, a stopped run says why, and 
   await expect(monitor.getByTestId('thread-flow-retry')).toHaveText('Continue');
   await monitor.getByTestId('thread-flow-more').click();
   await page.getByRole('menuitem', { name: 'Use last reply' }).click();
-  await expect(status).toHaveText('Running');
+  await expect(status).toHaveText('Working');
   expect(sent.at(-1)).toMatchObject({ action: 'resume', adopt_reply: true });
   await expect(monitor.getByTestId('flow-monitor-error')).toHaveCount(0);
 

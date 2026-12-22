@@ -28,7 +28,7 @@
       ...(oncontext ? [{ label: 'Add workspace context…', icon: 'folder', action: oncontext }] : []),
       { label: 'Insert emoji…', icon: 'smile', hint: ':', action: onemoji },
       ...(onfactory || onterminal ? [{ separator: true }] : []),
-      ...(onfactory ? [{ label: 'Send to Factory…', icon: 'layers', title: 'Open a new work item with this draft: agents take it from spec to pull request', action: onfactory }] : []),
+      ...(onfactory ? [{ label: 'Send to Factory…', icon: 'layers', disabled: files.pending > 0, title: files.pending ? 'Wait for the attachment to finish reading' : 'Open a new work item with this draft: agents take it from spec to pull request', action: onfactory }] : []),
       ...(onterminal ? [{ label: 'Start in terminal…', icon: 'terminal', action: onterminal }] : []),
     ]);
   }

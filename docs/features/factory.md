@@ -63,7 +63,8 @@ that does the work.
    the item also gets one notification while it needs them, and one when it
    fails. It opens the item. Pausing or stopping it yourself sends none.
 4. **Steer.** Send directions to the lead at any time while the run is open,
-   or pause, resume, stop and retry.
+   or pause, resume and stop. A failed item has **Continue**: the failed step
+   runs again and finished work is kept. A stopped item cannot be resumed.
 5. **Ship.** "Open pull request…" shows the preview: the repository and the
    base, the branch, the files, files that mix your own edits with the run's
    (these block creation), and who will see it. The body lists the request,
@@ -78,7 +79,9 @@ that does the work.
 
 - **A repository of the workspace**, wherever its folder is.
 - **Any other repository on this Mac.** The picker lists those of your other
-  workspaces and the ones it finds on disk; you can also type a path. Otto
+  workspaces and the ones it finds on disk; you can also paste an absolute or
+  `~` path there or in **Browse…**, and it says when the path does not exist,
+  is not allowed or is not in Git. Otto
   adds a repository it does not know to this workspace. One that belongs to
   another workspace stays there: only this item works in it.
 - **A folder outside Git.** Agents change its files directly, one at a time.
@@ -130,7 +133,7 @@ models per role, the budgets, and how much runs at once:
   itself still wins.
 - **Start automatically** off holds the whole queue.
 
-"Start now" ignores the limit. **Run next** moves a waiting item to the front,
+"Start now" ignores the limit, and says so first. **Run next** moves a waiting item to the front,
 and **Hold** takes it out of the queue until you queue or start it. The queue survives a daemon restart; items
 that were queued before this version stay where they are until you start them.
 
@@ -151,7 +154,7 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 
 | Page | Address | What it is for |
 |------|---------|----------------|
-| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits and **Start now**. **Earlier flow runs** lists runs that were not started from a work item. |
+| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits, **Start now** and **Run next**; held items have a group of their own (**On hold**) with **Put in the queue**; a failed row has **Continue**. Times are the agents' working time. **Earlier flow runs** lists runs that were not started from a work item; the filter searches them too. |
 | New work item | `#/factory/new` | The request with files, the repository, the flow, and **How it will run** beside it. |
 | Flows | `#/factory/flows/<id>` | Every flow, built in and yours, with the full editor. |
 | Settings | `#/factory/settings` | What is in force right now, the workspace's defaults and limits, and the folders searched for repositories. |
@@ -166,8 +169,12 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 - **Setup** shows the same panel on the item. It can be edited until the item
   starts. After that it shows the settings the run was started with; the run
   does not record who chose each model, so none is named.
-- **Your own flow**: open Flows, then **+**, or duplicate a built-in flow.
-  An edited built-in flow can be reset to its default.
+- **Your own flow**: open Flows, then **New flow**, and choose the flow it
+  starts from. An edited built-in flow can be reset to its default.
+- **Shortcut**: a word such as `/feat` that starts the flow from a thread's
+  message. It is set on the flow and must be unique.
+- **The draft** of a new work item stays in this browser over a reload, per
+  workspace, until the item is created. Files are not kept.
 - `#/factory?new=1` opens New work item, prefilled when another page left a
   draft (`ui/src/lib/stores/factoryDraft.svelte.ts`).
 

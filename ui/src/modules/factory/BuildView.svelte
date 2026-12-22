@@ -11,6 +11,7 @@
   import { copyWithToast } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
   import { latestOnly } from '../../lib/latest';
+  import { shortenHomePath } from '../../lib/homePath';
   import { router } from '../../lib/router.svelte';
   import * as factoryApi from '../../lib/api/factory';
   import type { DiffResp, FactoryFileChange, FactoryItemDetail } from '../../lib/api/types';
@@ -18,6 +19,8 @@
 
   let { item, focus = null }: { item: FactoryItemDetail; focus?: string | null } = $props();
   const files = $derived(item.changes.files);
+  /** Built, and still nothing to list: the daemon could not read the change. */
+  const unread = $derived(!files.length && !!item.branch && item.stages.find((s) => s.stage === 'build')?.status === 'done');
   const tree = $derived(fileTree(files));
   // The page is keyed by item id, so the ticks are read once per item.
   let viewed = $state(untrack(() => readViewed(item.id)));
@@ -66,7 +69,7 @@
 <div class="build" data-testid="view-build">
   <div class="where">
     <span>
-      {#if item.branch}On branch <code class="mono" dir="ltr">{item.branch}</code>{:else}In your checkout{/if}
+      {#if item.folder}In <code class="mono" dir="ltr">{shortenHomePath(item.folder)}</code>, changed directly (not in Git){:else if item.branch}On branch <code class="mono" dir="ltr">{item.branch}</code>{:else}In your checkout{/if}
       {#if item.changes.base}<span class="dim">{' · '}compared with <code class="mono" dir="ltr">{item.changes.base}</code></span>{/if}
     </span>
     <span class="where-actions">
@@ -75,7 +78,7 @@
     </span>
   </div>
   {#if !files.length}
-    <p class="dim">No files changed yet.</p>
+    <p class="dim" data-testid="build-empty">{#if unread}Otto can’t list the changed files of this run. Its work is on branch <code class="mono" dir="ltr">{item.branch}</code>.{:else}No files changed yet.{/if}</p>
   {:else}
     <div class="split">
       <nav class="tree" aria-label="Changed files">

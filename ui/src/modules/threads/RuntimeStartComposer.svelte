@@ -33,6 +33,7 @@
   import CouncilStagePicker from './runtime/CouncilStagePicker.svelte';
   import { council, councilAgentLabel } from './runtime/councilStage.svelte';
   import { handleSlashMenuKey } from './runtime/runtimeComposer';
+  import { withFlows } from './runtime/hostCommands';
   import { modelCommand } from './runtime/modelCommand';
   import RuntimeAccessChip from './runtime/RuntimeAccessChip.svelte';
 
@@ -58,7 +59,7 @@
 
   let {
     cwd, pickerStart = '', draftKey, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
-    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange, onfactory,
+    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange, onfactory, flows = [],
   }: RuntimeStartComposerProps = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
@@ -238,9 +239,10 @@
     return prompt;
   }
 
-  /** What "Send to Factory" takes along: the text with its context, and the files. */
-  export function handoff(): { request: string; attachments: ComposerFile[] } {
-    return { request: assembleComposerMessage(prompt.trim(), files.context), attachments: files.picked };
+  /** What "Send to Factory" takes along: the text with its context, and the files;
+   *  null while one is still being read (it would be left behind). */
+  export function handoff(): { request: string; attachments: ComposerFile[] } | null {
+    return files.pending ? null : { request: assembleComposerMessage(prompt.trim(), files.context), attachments: files.picked };
   }
 
   /** Replace the composer draft and focus it (used by prompt starter chips). */
@@ -384,7 +386,7 @@
   const commands = $derived(runtime
     ? runtimeModeCommands(STAGE_SLASH_COMMANDS, planSupported, accessShown).filter((c) => c.name !== 'effort' || takesEffort)
     : STAGE_SLASH_COMMANDS);
-  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : commands.filter((c) => c.name.toLowerCase().includes(cmdPrefix)));
+  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : withFlows(prompt, commands.filter((c) => c.name.toLowerCase().includes(cmdPrefix)), flows));
   const cmdOpen = $derived(slashSuggestions.length > 0);
   $effect(() => {
     void slashSuggestions.length;
@@ -460,7 +462,7 @@
   const shownError = $derived(ownError || error);
   // A council's seats are read-only by design, and a terminal agent takes the
   // meta row's mode menu instead.
-  const startMeta = $derived({ modeSupported, accessShown, planSupported, interactionMode,
+  const startMeta = $derived({ attaching: files.pending > 0, modeSupported, accessShown, planSupported, interactionMode,
     setMode: (m: InteractionMode) => (interactionMode = m), openModeMenu });
 </script>
 
@@ -551,7 +553,7 @@
   <div class="nt-foot">
     <StageAttach part="picker" {files} {busy} onmention={insertMention} onemoji={() => void emojiEl?.openPicker()}
       oncontext={workspaceId ? () => { workspacePicker?.choose(); } : undefined}
-      onfactory={onfactory ? () => onfactory(handoff()) : undefined}
+      onfactory={onfactory ? () => { const draft = handoff(); if (draft) onfactory(draft); } : undefined}
       onterminal={canTerminal ? () => { if (!workspacePicker?.choose(prompt)) terminalReview = true; } : undefined} />
     <span class="nt-spacer"></span>
     {#if allowCouncil}
@@ -630,6 +632,10 @@
 {/if}
 
 <style>
+  @media (min-width: 641px) {
+    /* Tall enough for "Send to Factory" to show under Otto's own commands. */
+    .nt-composer { --pop-max: min(340px, 36dvh); }
+  }
   .nt-composer {
     position: relative;
     display: flex;

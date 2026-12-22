@@ -302,7 +302,7 @@
         <Skeleton rows={1} height={27} label="skills" />
       {:else}
         <SearchSelect id="se-source" value={String(sourceSel)} disabled={!loaded} noun="skills"
-          options={[...sources.map((s, i) => ({ value: String(i), label: sourceLabel(s), title: s.description || undefined })), { value: 'custom', label: 'Custom path or archive (.zip / .gz / .tgz)…' }]}
+          options={[...sources.map((s, i) => ({ value: String(i), label: sourceLabel(s), title: s.description || undefined })), { value: 'custom', label: 'Custom path or archive (.zip / .gz / .tgz)…', pinned: true }]}
           onchange={(v) => { missingInitial = null; sourceSel = v === 'custom' ? v : Number(v); }} />
       {/if}
 

@@ -31,6 +31,20 @@ pub struct CreateAutoApproveReq {
     /// these values (per-tool rules only).
     #[serde(default)]
     pub args_match: Option<BTreeMap<String, String>>,
+    /// Let this Slack tool act as the signed-in person everywhere
+    /// ([`super::personal::everywhere_rule`]): the host reads the account from
+    /// their own connections and never takes it from the request.
+    #[serde(default)]
+    pub slack_as_me: Option<SlackAsMeReq>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackAsMeReq {
+    /// Which of the person's connected Slack teams (id, name or subdomain).
+    /// Needed only when several are connected.
+    #[serde(default)]
+    pub team: Option<String>,
 }
 
 fn yes() -> bool {

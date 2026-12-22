@@ -9,26 +9,31 @@
   import { formatBytes } from '../../lib/metric-format';
   import { loadErrorText } from '../../lib/loadError';
   import { openExternal } from '../../lib/external';
+  import { READ_ONLY } from './factoryAccess';
   import { factorySettings } from './factorySettings.svelte';
   import { factory } from './factoryStore.svelte';
   import { AUTONOMY_LABEL, DEPTH_LABEL } from './factoryModel';
-  import { applyPatch, diffConfig, patchFromChanges, withoutPath } from './flowFields';
+  import { applyPatch, diffConfig, patchFromChanges, withoutPath, withPath } from './flowFields';
   import { roleLabel } from './flows/flowProviders';
   import { threadFlows } from './flows/threadFlowsStore.svelte';
   import ChipList from './setup/ChipList.svelte';
+  import SkillsField from './setup/SkillsField.svelte';
   import CustomizeModal from './setup/CustomizeModal.svelte';
   import FlowPicker from './setup/FlowPicker.svelte';
   import HowItWillRun from './setup/HowItWillRun.svelte';
   import { configForFlow, defaultFlowId, isHttp } from './setup/newItemModel';
   import { usePreview } from './setup/preview.svelte';
-  import { planFromConfig, planFromPreview } from './setup/runPlan';
+  import { depthNote, planFromConfig, planFromPreview } from './setup/runPlan';
   import Segments from './setup/Segments.svelte';
   import { AUTONOMIES, DEPTHS } from './setup/words';
 
-  let { item: d }: { item: FactoryItemDetail } = $props();
+  let { item: d, canEdit = true }: { item: FactoryItemDetail; canEdit?: boolean } = $props();
   const uid = $props.id();
+  /** Its start failed, so nothing ran yet: it can still be changed. */
   const failed = $derived(d.state === 'failed' && !d.flow_run_id);
-  const queued = $derived(d.state === 'queued' || failed);
+  const waits = $derived(d.state === 'queued' || failed);
+  /** It waits, and this person may change it. */
+  const queued = $derived(waits && canEdit);
   let busy = $state(false);
   let failure = $state<string | null>(null);
   let customizing = $state(false);
@@ -69,10 +74,10 @@
   const plan = $derived(queued ? (asked.preview ? planFromPreview(asked.preview) : null) : d.config ? planFromConfig(d.config, d.config_changes ?? [], roleLabel) : null);
   const config = $derived(queued && asked.base ? applyPatch(asked.base.config, patch) : (d.config ?? null));
   const when = $derived(
-    !queued ? null
+    !waits ? null
       : failed ? { waits: true, text: 'It did not start. Change what is wrong, then try again.' }
       : d.position ? { waits: true, text: `Number ${d.position} in the queue. ${d.queue_reason ?? ''}`.trim() }
-      : { waits: true, text: d.queue_reason ?? 'Waits until you start it' },
+      : { waits: true, text: d.queue_reason ?? 'On hold: waits until you start it' },
   );
 
   async function save(change: FactoryPatchReq): Promise<void> {
@@ -99,7 +104,7 @@
       <FlowPicker presets={threadFlows.presets} loading={threadFlows.presetsLoading} error={threadFlows.presetsError} value={d.flow?.id ?? null} {defaultFlow} defaultLabel="Default for this kind" disabled={busy} testid="setup-flow"
         onchange={(id) => { const to = id ?? defaultFlow?.id; if (to && to !== d.flow?.id) void save({ flow_id: to, config: configForFlow(patch).config }); }} /></div>
     <div class="sv-two">
-      <Segments label="Depth" options={DEPTHS} value={d.depth} disabled={busy} testid="setup-depth" onchange={(v: FactoryDepth) => void save({ depth: v })} />
+      <Segments label="Depth" options={DEPTHS} value={d.depth} disabled={busy} note={depthNote(plan)} testid="setup-depth" onchange={(v: FactoryDepth) => void save({ depth: v })} />
       <div class="field"><label for="{uid}-a">Autonomy</label>
         <select id="{uid}-a" class="input" value={d.autonomy} disabled={busy} data-testid="setup-autonomy" onchange={(e) => void save({ autonomy: e.currentTarget.value as FactoryAutonomy })}>{#each AUTONOMIES as a (a.id)}<option value={a.id}>{a.label}</option>{/each}</select>
         <span class="hint">{AUTONOMIES.find((a) => a.id === d.autonomy)?.hint}</span></div>
@@ -113,17 +118,19 @@
   {/if}
 
   <div class="sv-plan">
-    <HowItWillRun title={queued ? 'How it will run' : 'How it runs'} {plan} {when} loading={queued && asked.loading} error={queued ? asked.error : d.config ? null : 'This item has no recorded settings.'} onretry={queued ? asked.retry : undefined}
+    <HowItWillRun title={waits ? 'How it will run' : 'How it runs'} {plan} {when} loading={queued && asked.loading} error={queued ? asked.error : d.config ? null : 'This item has no recorded settings.'} onretry={queued ? asked.retry : undefined}
       {patch} {config} base={queued ? (asked.base?.config ?? null) : null}
-      onreset={queued ? (p) => void saveConfig(withoutPath(patch, p)) : undefined} oncustomize={queued ? () => (customizing = true) : undefined} />
+      onreset={queued ? (p) => void saveConfig(withoutPath(patch, p)) : undefined} oncustomize={queued ? () => (customizing = true) : undefined}
+      onraise={queued && !busy ? (n) => void saveConfig(withPath(patch, 'max_worktrees', n)) : undefined} />
   </div>
-  {#if !queued}<p class="sv-note">These settings were fixed when the run started.{#if d.config_changes?.includes('roles')} Some of its models were picked for this item.{/if}</p>{/if}
+  {#if waits && !canEdit}<p class="sv-note">{READ_ONLY}</p>{:else if !queued}<p class="sv-note">These settings were fixed when the run started.{#if d.config_changes?.includes('roles')} Some of its models were picked for this item.{/if}</p>{/if}
 
   <section>
     <h3>Where and with what</h3>
     <dl class="sv-facts">
       <div><dt>{d.folder ? 'Folder' : 'Repository'}</dt><dd class="mono" dir="ltr" title={d.folder ?? undefined}>{d.folder ? shortenHomePath(d.folder) : (d.repo_name ?? 'None')}</dd></div>
-      <div><dt>Base branch</dt><dd class="mono" dir="ltr">{d.base_branch ?? 'The current branch'}</dd></div>
+      {#if d.folder}<div data-testid="setup-no-git"><dt>Where changes go</dt><dd>Straight into the files of this folder. It is not in Git, so there is no branch to go back to.</dd></div>
+      {:else}<div><dt>Base branch</dt><dd class="mono" dir="ltr">{d.base_branch ?? 'The current branch'}</dd></div>{/if}
     </dl>
     {#if d.attachments?.length}
       <div class="sv-line" data-testid="setup-files"><span>Files</span>
@@ -132,7 +139,7 @@
     {/if}
     {#if queued}
       <div class="field"><span class="field-label">Links</span><ChipList values={d.links ?? []} label="Links" placeholder="Paste a link" splitOn={/\s+/} check={(v) => (isHttp(v) ? null : 'A link starts with https:// or http://.')} disabled={busy} onchange={(v) => void save({ links: v })} /></div>
-      <div class="field"><span class="field-label">Skills</span><ChipList values={d.skills ?? []} label="Skills" placeholder="Type a skill name and press Return" disabled={busy} onchange={(v) => void save({ skills: v })} /></div>
+      <div class="field"><span class="field-label">Skills</span><SkillsField values={d.skills ?? []} disabled={busy} testid="setup-skills" onchange={(v) => void save({ skills: v })} /></div>
       <div class="field"><label for="{uid}-i">Instructions for every agent</label><textarea id="{uid}-i" class="input grow" style:--min-rows={3} dir="auto" value={d.instructions ?? ''} disabled={busy} onchange={(e) => void save({ instructions: e.currentTarget.value.trim() })}></textarea></div>
     {:else}
       {#if d.links?.length}<p class="sv-line"><span>Links</span>{#each d.links as l (l)}<button type="button" class="sv-link ellipsis" dir="ltr" onclick={() => void openExternal(l)}>{l}</button>{/each}</p>{/if}

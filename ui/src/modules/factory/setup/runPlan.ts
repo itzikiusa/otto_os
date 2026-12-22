@@ -3,10 +3,11 @@
 // where that came from, how many at once and why fewer, rounds, budgets.
 import type { FactoryPreview, FactoryValueSource, FlowPresetConfig } from '../../../lib/api/types';
 import { formatCount } from '../../../lib/metric-format.ts';
+import { plural } from '../../../lib/plural.ts';
 import { DEPTH_FILL, durationWords, fieldLabel, ROLE_INFO } from '../flowFields.ts';
 
 export interface PlanTeamRow { role: string; label: string; model: string; effort: string | null; /** Who decided it; '' = not recorded. */ source: FactoryValueSource | '' }
-export interface PlanLimit { key: string; label: string; value: string; note?: string }
+export interface PlanLimit { key: string; label: string; value: string; note?: string; /** More worktrees would let more agents build: the number that matches. */ raiseWorktrees?: number }
 export interface RunPlan {
   steps: string[];
   team: PlanTeamRow[];
@@ -29,8 +30,9 @@ interface Numbers { agents: number; effective: number; reasons: string[]; worktr
 function limitRows(n: Numbers, readOnly: boolean): PlanLimit[] {
   const fewer = n.effective < n.agents;
   const row = (key: string, value: string, note?: string): PlanLimit => ({ key, label: fieldLabel(key), value, note });
+  const raise = !readOnly && n.worktrees > 0 && n.worktrees < n.effective ? { raiseWorktrees: n.effective } : {};
   return [
-    row('max_parallel_agents', fewer ? `${n.effective} of ${n.agents}` : String(n.agents), n.reasons.join('. ') || undefined),
+    { ...row('max_parallel_agents', fewer ? `${n.effective} of ${n.agents}` : String(n.agents), n.reasons.join('. ') || undefined), ...raise },
     row('max_worktrees', readOnly ? 'None, it only reads' : n.worktrees ? String(n.worktrees) : 'None'),
     row('review_fix_iterations', rounds(n.review)),
     row('verify_fix_rounds', rounds(n.verify)),
@@ -83,4 +85,19 @@ export function planFromConfig(c: FlowPresetConfig, changes: readonly string[], 
     }, c.read_only),
     warnings: [],
   };
+}
+
+/** What a depth comes to for THIS flow, beside its hint: "6 steps · 2 agents at
+ *  once · up to 2 review rounds". Read from the plan, so it never promises a
+ *  step or a round the flow does not have. '' until the plan is known. */
+export function depthNote(p: RunPlan | null): string {
+  if (!p) return '';
+  const value = (key: string): number => Number.parseInt(p.limits.find((l) => l.key === key)?.value ?? '', 10) || 0;
+  const [agents, review, verify] = [value('max_parallel_agents'), value('review_fix_iterations'), value('verify_fix_rounds')];
+  return [
+    plural(p.steps.length, 'step'),
+    agents ? `${plural(agents, 'agent')} at once` : '',
+    review ? `up to ${plural(review, 'review round')}` : 'no review rounds',
+    verify ? `up to ${plural(verify, 'verify round')}` : '',
+  ].filter(Boolean).join(' · ');
 }

@@ -5,8 +5,12 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import type { FactoryItemDetail } from '../../lib/api/types';
 
-  let { item, focus = null }: { item: FactoryItemDetail; focus?: string | null } = $props();
+  let { item, focus = null, open = null }: { item: FactoryItemDetail; focus?: string | null; open?: string | null } = $props();
   const gateOpen = $derived(item.gates.some((g) => g.status === 'open' && g.stage === 'verify'));
+  // Rounds are worth a list only once something failed: a run that passed
+  // each time has nothing to tell.
+  const failedOnce = $derived(item.attempts.some((a) => a.failing_check_ids.length > 0));
+  const round = (s: string): string => s.replace(/^Round \d+:\s*/, '');
   const proves = (c: { id: string }) => {
     const cid = item.checks.find((x) => x.id === c.id)?.criterion_id;
     return cid ? (item.criteria.find((k) => k.id === cid)?.text ?? null) : null;
@@ -14,19 +18,19 @@
 </script>
 
 <div class="verify" data-testid="view-verify">
-  {#if item.attempts.length}
+  {#if failedOnce}
     <section class="attempts" aria-label="Attempts">
       <h2 class="h">Attempts</h2>
       <p class="rule" data-testid="stop-rule">When a check fails, Otto goes back to Build and tries again. It stops when an attempt makes no progress on the failing checks, or when the depth’s fix rounds run out, and then asks you{gateOpen ? ' — your options are above' : ''}.</p>
       <ol class="a-list">
         {#each item.attempts as a (a.n)}
-          <li data-testid="attempt-{a.n}"><span class="a-n">Attempt {a.n}</span>{#if a.metric}<span class="a-metric mono" dir="ltr">{a.metric}</span>{/if}<span dir="auto">{a.summary}</span>{#if a.failing_check_ids.length}<span class="a-metric">{a.failing_check_ids.length} failing</span>{/if}</li>
+          <li data-testid="attempt-{a.n}"><span class="a-n">Attempt {a.n}</span>{#if a.metric}<span class="a-metric mono" dir="ltr">{a.metric}</span>{/if}<span dir="auto">{round(a.summary)}</span>{#if a.failing_check_ids.length}<span class="a-metric">{a.failing_check_ids.length} failing</span>{/if}</li>
         {/each}
       </ol>
     </section>
   {/if}
   {#if item.checks.length}
-    <EvidenceTable checks={item.checks} {proves} focusId={focus} />
+    <EvidenceTable checks={item.checks} {proves} focusId={focus} openId={open} />
   {:else}
     <EmptyState variant="panel" icon="check" title="No checks yet" body="Checks run once the change is built." headingLevel={2} />
   {/if}

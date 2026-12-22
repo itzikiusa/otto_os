@@ -5,7 +5,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
-  import SearchSelect from '../../../lib/components/SearchSelect.svelte';
+  import SearchSelect from '../../../lib/pick/SearchSelect.svelte';
   import type {
     PassiveAuditCandidate,
     PassiveAuditTarget,
@@ -249,6 +249,7 @@
               <SearchSelect
                 id="sec-exclude-repo"
                 noun="repositories"
+                missing="not in this project"
                 value={selectedExcludeRoot}
                 options={roots.map((root) => {
                   const n = rootExcludeRuleCount(root);

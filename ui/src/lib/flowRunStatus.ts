@@ -13,7 +13,7 @@ export interface FlowRunStatusMeta {
 
 export const RUN_STATUS: Record<FlowRunStatus, FlowRunStatusMeta> = {
   queued: { label: 'Queued', tone: 'neutral' },
-  running: { label: 'Running', tone: 'info', pulse: true },
+  running: { label: 'Working', tone: 'info', pulse: true },
   waiting_input: { label: 'Needs your input', tone: 'warning' },
   paused: { label: 'Paused', tone: 'neutral' },
   completed: { label: 'Completed', tone: 'success' },

@@ -25,6 +25,13 @@ const ROWS = [
   row('i4', 'F-131', 'Fewer git spawns in branches and refs', 'waiting', 'ship', 'Waiting for CI'),
   row('i5', 'F-128', 'API client: keep open tabs across restarts', 'done', 'ship', 'Pull request opened'),
 ];
+/** Items only some tests list. */
+const MORE = [
+  row('i6', 'F-120', 'Rename the export command', 'failed', 'plan', 'An agent finished without the report Otto asked for, also when asked again.'),
+  row('i7', 'F-119', 'Drop the legacy importer', 'stopped', 'build', 'Stopped'),
+  row('i9', 'F-117', 'Export: add a dry run', 'needs_you', 'verify', 'A check needs your decision'),
+  row('i8', 'F-118', 'Tidy the meeting notes', 'queued', 'spec', 'Queued: not started yet'),
+];
 const SUMMARY: Record<string, string> = {
   spec: 'Agreed: one context per cluster after an edit.',
   plan: 'Two tasks: write-then-rename, and a regression test.',
@@ -60,13 +67,44 @@ const EXTRA: Record<string, Record<string, unknown>> = {
     gates: [{ id: 'g3', stage: 'verify', kind: 'check_decision', title: 'p95 is still 11 ms over the target', body: 'Two attempts got it from 68 ms to 61 ms.', ref: null,
       actions: [{ id: 'again', label: 'Try once more', style: 'primary', effect: 'One more build and verify round (≈6 min)' }, { id: 'waive', label: 'Accept 61 ms', style: 'default', effect: 'Listed as a known issue' }], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null }],
   },
-  i4: { gates: [{ id: 'g4', stage: 'ship', kind: 'open_pr', title: 'Ready to open a pull request', body: 'Review is clean.', ref: null, actions: [], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null }] },
+  i4: { gates: [{ id: 'g4', stage: 'ship', kind: 'open_pr', title: 'Ready to open a pull request', body: 'Review is clean.', ref: null, actions: [{ id: 'open_pr', label: 'Open pull request…', style: 'primary', effect: 'Shows the preview first; nothing is sent until you confirm' }], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null }] },
   i5: { pr: { number: 319, url: 'https://example.com/pr/319', state: 'open', title: 'API client: keep open tabs' },
     result: { outcome: 'done', summary: 'Open API client tabs now come back after a restart.', criteria_met: 3, criteria_total: 3, checks_passed: 6, checks_total: 6, findings_fixed: 2, findings_accepted: 1, findings_open: 0, known_issues: ['Tabs over 2 MB are not restored.'], not_done: [], how_to_try: 'Open two tabs, quit Otto, open it again.', finished_at: TS } },
 };
 
+const RESULT = { criteria_met: 0, criteria_total: 0, checks_passed: 0, checks_total: 0, findings_fixed: 0, findings_accepted: 0, findings_open: 0, known_issues: [], not_done: [], how_to_try: null, finished_at: TS };
+Object.assign(EXTRA, {
+  // As the daemon reports a run that asked, planned and is stuck on a check.
+  i9: {
+    changes: { base: 'main', files: [], additions: 0, deletions: 0 },
+    questions: [
+      { id: 'q1', text: 'Count the rows in a dry run?', why: 'It needs one query.', blocking: true, status: 'open', answer: null, answered_by: null, answered_by_name: null, asked_at: TS },
+      { id: 'q2', text: 'Review the checklist, then continue', why: 'Pause after planning is on.', blocking: true, status: 'answered', answer: 'Continue', answered_by: 'you', answered_by_name: 'Dana', asked_at: TS },
+    ],
+    plan: { approach: '**Goal:** show what it would write.\n\n1. Export\n2. Command line', risks: [], tasks: [{ id: 't1', title: 'Add the flag', files: ['src/export.js'], owner: 'lead', provider: null, status: 'pending' }, { id: 't2', title: 'Fix review findings', files: ['.'], owner: 'Review · task-1-0', provider: 'claude', status: 'done' }] },
+    checks: [
+      { id: 'k1', title: 'A dry run writes nothing', criterion_id: null, task_ids: [], kind: 'command', command: 'node test/export.test.js', status: 'blocked', run_by: 'otto', exit_code: 1, duration_secs: 1, output_tail: 'Error: ENOENT, mkdir /nowhere', preexisting: false, blocked_reason: 'Needs a decision', at: TS },
+      { id: 'k2', title: 'The flag is checked first', criterion_id: null, task_ids: [], kind: 'manual', command: null, status: 'passed', run_by: 'agent', exit_code: null, duration_secs: null, output_tail: null, preexisting: false, blocked_reason: null, at: TS },
+    ],
+    attempts: [{ n: 1, at: TS, summary: 'Round 1: 1 of 2 checks passed', failing_check_ids: ['k1'], metric: null }],
+    findings: [{ id: 'f1', severity: 'major', title: 'The folder is still created', claim: 'mkdir runs first.', file: 'src/export.js', line: 6, excerpt: { start_line: 5, lines: ['', '  fs.mkdirSync(dir);'] }, status: 'fixed', status_note: 'The flag is checked first now.', reviewer: 'correctness · claude · opus' }],
+    gates: [
+      { id: 'g9', stage: 'verify', kind: 'check_decision', title: 'A check needs your decision: A dry run writes nothing', body: '', ref: { type: 'check', id: 'k1' }, actions: [{ id: 'fix', label: 'Keep fixing', style: 'primary' }], status: 'open', created_at: TS, resolved_at: null, resolved_by: null, resolution: null },
+      { id: 'g8', stage: 'plan', kind: 'approve_plan', title: 'Approve the plan', body: '', ref: { type: 'question', id: 'q2' }, actions: [], status: 'resolved', created_at: TS, resolved_at: TS, resolved_by: 'Dana', resolution: 'Approve plan' },
+    ],
+  },
+  i6: { error: 'An agent finished without the report Otto asked for, also when asked again.', result: { ...RESULT, outcome: 'failed', summary: "Markdown\n\n---\n\n## Run failed\n\n**Why it stopped:** An agent finished without the report Otto asked for.\n\n**Next:** Fix the cause above and start a new run; the integrated work stays on `factory/F-120`." } },
+  i7: {
+    stages: STAGES.map((stage, i) => ({ stage, status: i < 2 ? 'done' : 'skipped' })),
+    stage_info: STAGES.map((stage, i) => ({ stage, status: i < 2 ? 'done' : 'skipped', started_at: i < 3 ? TS : null, finished_at: TS, active_secs: i < 3 ? 60 : 0, summary: null })),
+    log: [{ at: TS, by: 'you', by_name: 'Dana', text: 'Stopped: not needed any more', stage: null }],
+    elapsed_secs: 7200, active_secs: 180, result: { ...RESULT, outcome: 'stopped', summary: 'Stopped by a person.' },
+  },
+  i8: { folder: '/tmp/meeting-notes', repo_id: null, repo_name: 'meeting-notes', branch: null, base_branch: null, flow_run_id: null, held: true, stage_info: STAGES.map((stage) => ({ stage, status: 'pending', started_at: null, finished_at: null, active_secs: 0, summary: null })) },
+});
+
 interface Mock { gateCalls: unknown[]; prCalls: unknown[]; failList: boolean; send(ev: Record<string, unknown>): void }
-async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocked?: boolean } = {}): Promise<Mock> {
+async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocked?: boolean; more?: boolean } = {}): Promise<Mock> {
   const { ctx, base } = await apiCtx();
   await seedWorkspace(ctx, base);
   await ctx.dispose();
@@ -75,9 +113,9 @@ async function setup(page: Page, opts: { fail?: boolean; empty?: boolean; blocke
   const m: Mock = { gateCalls: [], prCalls: [], failList: !!opts.fail, send: (ev) => sockets.forEach((x) => x.send(JSON.stringify(ev))) };
   const resolved = new Set<string>();
   const json = (r: Route, body: unknown, status = 200) => r.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-  await page.route(/\/api\/v1\/workspaces\/[^/]+\/factory\/items(\?.*)?$/, (r) => (m.failList ? json(r, { error: 'The daemon is restarting' }, 503) : json(r, { items: opts.empty ? [] : ROWS })));
+  await page.route(/\/api\/v1\/workspaces\/[^/]+\/factory\/items(\?.*)?$/, (r) => (m.failList ? json(r, { error: 'The daemon is restarting' }, 503) : json(r, { items: opts.empty ? [] : opts.more ? [...ROWS, ...MORE.map((r) => ({ ...r, ...(r.id === 'i8' ? { held: true } : {}) }))] : ROWS })));
   const item = (id: string) => {
-    const d = detail(ROWS.find((x) => x.id === id) ?? ROWS[0]) as Record<string, any>;
+    const d = detail([...ROWS, ...MORE].find((x) => x.id === id) ?? ROWS[0]) as Record<string, any>;
     if (resolved.has(id)) { d.gates = []; d.state = 'running'; d.rev = 9; }
     return d;
   };
@@ -180,7 +218,9 @@ test('the pull request sheet says where, what and who, then opens with the head 
   const m = await setup(page);
   await page.goto('/#/factory/i4');
   await page.getByTestId('stage-row-ship').click();
-  await page.getByTestId('ship-open-sheet').click();
+  // One way in: the gate's own button, not a second one under it.
+  await expect(page.getByTestId('ship-open-sheet')).toHaveCount(0);
+  await page.getByTestId('gate-action-open_pr').click();
   const sheet = page.getByTestId('pr-sheet');
   await expect(sheet).toContainText('main ← factory/F-131');
   await expect(sheet).toContainText('Everyone with access to itzik/otto_os');
@@ -203,7 +243,7 @@ test('files that mix your edits with the run\'s block the pull request, with the
   const m = await setup(page, { blocked: true });
   await page.goto('/#/factory/i4');
   await page.getByTestId('stage-row-ship').click();
-  await page.getByTestId('ship-open-sheet').click();
+  await page.getByTestId('gate-action-open_pr').click();
   const blocked = page.getByTestId('pr-blocked');
   await expect(blocked).toContainText('mix your own edits with the run’s');
   await expect(blocked).toContainText('crates/otto-git/src/refs.rs');
@@ -221,7 +261,7 @@ test('a finished item opens on its Result', async ({ page }) => {
   await expect(r).toContainText('6 of 6');
   await expect(r).toContainText('Tabs over 2 MB are not restored.');
   // A done run cannot be restarted: the Result offers no retry.
-  await expect(page.getByTestId('result-retry')).toHaveCount(0);
+  await expect(page.getByTestId('result-continue')).toHaveCount(0);
   await shot(page, 'item-result-light');
 });
 
@@ -270,3 +310,120 @@ for (const scheme of ['light', 'dark'] as const) {
     expect(it.filter((v) => v.impact === 'serious' || v.impact === 'critical').map((v) => `${v.id}: ${v.nodes.map((n) => n.target).join(' ')}`)).toEqual([]);
   });
 }
+
+test('a failed item: its report is drawn, one verb continues it, on the row and in the Result', async ({ page }) => {
+  await setup(page, { more: true });
+  const controls: unknown[] = [];
+  await page.route(/\/api\/v1\/factory\/items\/i6\/control$/, (r) => { controls.push(r.request().postDataJSON()); return r.fulfill({ status: 409, contentType: 'application/json', body: '{"error":"no"}' }); });
+  await page.goto('/#/factory');
+  await page.getByTestId('queue-continue-F-120').click({ timeout: 20_000 });
+  await expect.poll(() => controls).toEqual([{ action: 'retry' }]);
+  await openRow(page, 'F-120');
+  const result = page.getByTestId('result-summary');
+  await expect(result.getByRole('heading', { name: 'Run failed' })).toBeVisible();
+  await expect(result.getByTestId('result-continue')).toHaveText('Continue');
+  const report = result.getByTestId('result-report');
+  await expect(report).toContainText('then press Continue');
+  await expect(report).not.toContainText('**');
+  await expect(report).not.toContainText('start a new run');
+  expect((await report.innerText()).trim().startsWith('Markdown')).toBe(false);
+  await shot(page, 'item-failed-light');
+});
+
+test('a stopped item says who stopped it, calmly, and which stage it stood in', async ({ page }) => {
+  await setup(page, { more: true });
+  await page.goto('/#/factory/i7');
+  const reason = page.getByTestId('result-reason');
+  await expect(reason).toHaveText('Dana stopped this: not needed any more', { timeout: 20_000 });
+  await expect(reason).toHaveClass(/calm/);
+  await expect(page.getByTestId('result-summary')).not.toContainText('No reason was recorded');
+  await expect(page.getByTestId('stage-row-build')).toContainText('Stopped');
+  await expect(page.getByTestId('stage-row-review')).toContainText('Not started');
+  await expect(page.getByTestId('stage-rail')).not.toContainText('Skipped');
+  // The time agents worked, not the two hours since it was created.
+  await expect(page.locator('.facts')).toContainText('Working time');
+  await expect(page.locator('.facts')).toContainText('3m');
+  await shot(page, 'item-stopped-light');
+});
+
+test('a folder outside Git: no branch and no pull request are promised', async ({ page }) => {
+  await setup(page, { more: true });
+  await page.goto('/#/factory/i8');
+  await expect(page.locator('.facts')).toContainText('Changes files directly', { timeout: 20_000 });
+  await expect(page.locator('.facts')).not.toContainText('branch');
+  await page.getByTestId('stage-row-ship').click();
+  await expect(page.getByTestId('view-ship')).toContainText('not in Git');
+  await expect(page.getByTestId('ship-open-sheet')).toHaveCount(0);
+});
+
+for (const [width, height] of [[1100, 800], [917, 750], [760, 700]] as const) {
+  test(`at ${width} px the content starts at the top, beside or under the stages`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await setup(page);
+    await page.goto('/#/factory/i2');
+    const view = page.getByTestId('view-build');
+    await expect(view).toBeVisible({ timeout: 20_000 });
+    const top = (await view.boundingBox())!.y;
+    expect(top).toBeLessThan(height / 3);
+    await expectNoHorizontalOverflow(page);
+    await shot(page, `item-${width}-light`);
+  });
+}
+
+test('the arrow keys walk the queue, and Return opens a row', async ({ page }) => {
+  await setup(page);
+  await page.goto('/#/factory');
+  const main = (key: string) => page.getByTestId(`queue-row-${key}`).locator('button.tr-main');
+  await main('F-142').focus({ timeout: 20_000 });
+  await page.keyboard.press('ArrowDown');
+  await expect(main('F-137')).toBeFocused();
+  await page.keyboard.press('End');
+  await expect(main('F-128')).toBeFocused();
+  await page.keyboard.press('Home');
+  await expect(main('F-142')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('gate-card')).toBeVisible();
+});
+
+test('a run with real content: each stage says what it holds, and why it asks', async ({ page }) => {
+  await setup(page, { more: true });
+  await page.setViewportSize({ width: 1200, height: 750 });
+  await page.goto('/#/factory/i9');
+  // The gate says why it asks, and the check it is about is open below it.
+  await expect(page.getByTestId('gate-card')).toContainText('“node test/export.test.js” ended with exit code 1');
+  const verify = page.getByTestId('view-verify');
+  await expect(verify).toContainText('Error: ENOENT, mkdir /nowhere');
+  await expect(verify).toContainText('Judged by an agent');
+  await expect(verify).not.toContainText('Checked by a person');
+  await expect(verify).toContainText('Attempt 1');
+  await expect(verify).not.toContainText('Round 1');
+  await shot(page, 'real-verify');
+
+  // The rail stays in reach, and another view starts at its top.
+  const body = page.locator('.item-body');
+  await body.evaluate((el) => { el.scrollTop = 400; });
+  await expect(page.getByTestId('stage-row-spec')).toBeInViewport();
+  await page.getByTestId('stage-row-spec').click();
+  await expect.poll(() => body.evaluate((el) => el.scrollTop)).toBe(0);
+  const spec = page.getByTestId('view-spec');
+  await expect(spec).toContainText('Count the rows in a dry run?');
+  await expect(spec).not.toContainText('Review the checklist');
+
+  await page.getByTestId('stage-row-plan').click();
+  const plan = page.getByTestId('view-plan');
+  await expect(plan.locator('strong', { hasText: 'Goal:' })).toBeVisible();
+  await expect(plan.getByTestId('plan-checks')).toContainText('node test/export.test.js');
+  await expect(plan).not.toContainText('lead');
+  await expect(plan).toContainText('Any file of the repository');
+
+  // Built, but the daemon lists no files: never "nothing changed".
+  await page.getByTestId('stage-row-build').click();
+  await expect(page.getByTestId('build-empty')).toContainText('Its work is on branch factory/F-142');
+
+  await page.getByTestId('stage-row-review').click();
+  const review = page.getByTestId('view-review');
+  await expect(review.locator('.c-line.at')).toHaveText(/6\s*fs\.mkdirSync/);
+  await expect(review).toContainText('Raised by the correctness review · Claude Code · opus');
+  await expect(review).toContainText('The flag is checked first now.');
+  await shot(page, 'real-review');
+});

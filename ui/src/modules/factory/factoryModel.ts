@@ -3,9 +3,11 @@
 // the time / cost / agent lines. Import-free apart from the shared word and
 // number helpers, so node:test covers it (unit/factoryModel.test.ts).
 import type { WordTone } from '../../lib/statusWords.ts';
+import { formatDuration } from '../../lib/components/run/runFormat.ts';
 import { formatCount, formatUsd } from '../../lib/metric-format.ts';
 import type {
   FactoryAutonomy,
+  FactoryControlAction,
   FactoryCost,
   FactoryDepth,
   FactoryEstimate,
@@ -50,6 +52,16 @@ export function stateWord(state: FactoryState): StateWord {
   return STATE_WORDS[state] ?? { word: state, tone: '', glyph: 'idle' };
 }
 
+/** Queued, but out of the start queue: nothing starts it but a person. */
+export function isHeld(it: Pick<FactoryItemSummary, 'state' | 'now'> & Partial<Pick<FactoryItemSummary, 'held' | 'position'>>): boolean {
+  return it.state === 'queued' && (it.held ?? (!it.position && it.now !== 'Starting'));
+}
+const HELD: StateWord = { word: 'On hold', tone: '', glyph: 'idle' };
+/** An item's state word: its state, and "On hold" for one that waits outside the queue. */
+export function itemWord(it: Parameters<typeof isHeld>[0]): StateWord {
+  return isHeld(it) ? HELD : stateWord(it.state);
+}
+
 const STAGE_STATUS_WORDS: Record<StageStatus, StateWord> = {
   pending: { word: 'Not started', tone: '', glyph: 'idle' },
   running: { word: 'Working', tone: '', glyph: 'running' },
@@ -64,16 +76,33 @@ export function stageStatusWord(s: StageStatus, ended = false): StateWord {
   return STAGE_STATUS_WORDS[s] ?? { word: s, tone: '', glyph: 'idle' };
 }
 
+type StageCell = { stage: FactoryStage; status: StageStatus };
+/** What the track and the lifecycle show per stage. A person stopped the item:
+ *  the stage it was in is "Stopped", and the ones after it never started; the
+ *  daemon marks all of them skipped (or failing). */
+export function shownStages(it: { state: FactoryState; stage: FactoryStage; stages: readonly StageCell[] }): { stage: FactoryStage; status: StageStatus | 'stopped'; word: StateWord }[] {
+  const track = it.stages.filter((s) => s.stage !== 'deploy');
+  const open = (s: StageCell | undefined): boolean => !!s && s.status !== 'done';
+  const at = it.state !== 'stopped' ? null : (open(track.find((s) => s.stage === it.stage)) ? it.stage : (track.find(open)?.stage ?? null));
+  const from = track.findIndex((s) => s.stage === at);
+  return track.map((s, i) => {
+    if (at === null || i < from || s.status === 'done') return { ...s, word: stageStatusWord(s.status, isFinished(it.state)) };
+    if (i === from) return { ...s, status: 'stopped', word: STATE_WORDS.stopped };
+    return { ...s, status: 'pending', word: STAGE_STATUS_WORDS.pending };
+  });
+}
+
 export const FINISHED: ReadonlySet<FactoryState> = new Set(['done', 'stopped', 'failed']);
 export const isFinished = (s: FactoryState): boolean => FINISHED.has(s);
 
 // ── Queue ────────────────────────────────────────────────────────────────
 
-export type QueueGroupId = 'needs' | 'progress' | 'waiting' | 'finished' | 'stopped';
+export type QueueGroupId = 'needs' | 'progress' | 'waiting' | 'held' | 'finished' | 'stopped';
 export const QUEUE_GROUPS: readonly { id: QueueGroupId; label: string }[] = [
   { id: 'needs', label: 'Needs you' },
   { id: 'progress', label: 'In progress' },
   { id: 'waiting', label: 'Waiting' },
+  { id: 'held', label: 'On hold' },
   { id: 'stopped', label: 'Stopped or failed' },
   { id: 'finished', label: 'Finished this week' },
 ];
@@ -89,8 +118,9 @@ export function queueGroup(it: FactoryItemSummary, nowMs: number): QueueGroupId 
       return 'progress';
     case 'waiting':
     case 'paused':
-    case 'queued':
       return 'waiting';
+    case 'queued':
+      return isHeld(it) ? 'held' : 'waiting';
     case 'stopped':
     case 'failed':
       return 'stopped';
@@ -108,8 +138,10 @@ function rowOrder(a: FactoryItemSummary, b: FactoryItemSummary): number {
   const fa = a.state === 'failing' ? 0 : 1;
   const fb = b.state === 'failing' ? 0 : 1;
   if (fa !== fb) return fa - fb;
-  // Queued items stand in the order they will start.
-  if (a.position && b.position) return a.position - b.position;
+  // Queued items stand in the order they will start, after the started ones.
+  const pa = a.position ?? 0;
+  const pb = b.position ?? 0;
+  if (pa !== pb) return pa - pb;
   return b.updated_at < a.updated_at ? -1 : b.updated_at > a.updated_at ? 1 : 0;
 }
 
@@ -130,14 +162,18 @@ export function groupQueue(items: readonly FactoryItemSummary[], nowMs: number):
   });
 }
 
+/** Every word of `q` occurs in `text`, in any order. */
+export function matchesWords(text: string, q: string): boolean {
+  const t = text.toLowerCase();
+  return q.toLowerCase().split(/\s+/).every((w) => t.includes(w));
+}
+
 export interface QueueFilter { repo: string | null; mine: boolean; me: string | null; q: string }
 export function filterItems(items: readonly FactoryItemSummary[], f: QueueFilter): FactoryItemSummary[] {
-  const q = f.q.trim().toLowerCase();
   return items.filter((it) => {
     if (f.repo && it.repo_id !== f.repo) return false;
     if (f.mine && f.me && it.created_by !== f.me) return false;
-    if (q && !`${it.key} ${it.title} ${it.now} ${it.repo_name ?? ''}`.toLowerCase().includes(q)) return false;
-    return true;
+    return matchesWords(`${it.key} ${it.title} ${it.repo_name ?? ''} ${KIND_LABEL[it.kind]} ${it.flow_name ?? ''} ${itemWord(it).word} ${it.now}`, f.q);
   });
 }
 
@@ -177,11 +213,41 @@ export function boardColumns(items: readonly FactoryItemSummary[], nowMs: number
 // ── Track ────────────────────────────────────────────────────────────────
 
 /** The six-step track's text alternative: "Spec done, Plan done, Build working, …". */
-export function trackText(stages: readonly { stage: FactoryStage; status: StageStatus }[]): string {
-  return stages
-    .filter((s) => s.stage !== 'deploy')
-    .map((s) => `${STAGE_LABEL[s.stage]} ${stageStatusWord(s.status).word.toLowerCase()}`)
-    .join(', ');
+export function trackText(stages: readonly { stage: FactoryStage; word: StateWord }[]): string {
+  return stages.map((s) => `${STAGE_LABEL[s.stage]} ${s.word.word.toLowerCase()}`).join(', ');
+}
+
+/** What "On hold" means, in one line. */
+export const HELD_LINE = 'Waits until you start it';
+
+// ── The start queue ──────────────────────────────────────────────────────
+
+/** The items that run now and the workspace's limit; null = not known. */
+export interface Slots { running: number; max: number }
+export const isFull = (s: Slots | null | undefined): boolean => !!s && s.running >= s.max;
+/** What "Start now" does to the limit, when it goes over it. */
+export function overLimit(s: Slots | null | undefined): string | null {
+  if (!s || !isFull(s)) return null;
+  return `${s.running} of ${s.max} ${s.max === 1 ? 'item is' : 'items are'} running, so this one goes over the limit.`;
+}
+
+export interface ItemAction { id: 'start' | 'run_next' | 'hold' | 'queue' | 'continue'; control: FactoryControlAction; label: string; hint: string }
+/** What moves an item that does not run: a waiting, held or failed one. */
+export function startActions(it: Pick<FactoryItemSummary, 'state' | 'now' | 'stages'> & Partial<Pick<FactoryItemDetail, 'held' | 'position' | 'flow_run_id'>>, slots?: Slots | null): ItemAction[] {
+  if (it.state === 'failed') {
+    const run = it.flow_run_id !== undefined ? !!it.flow_run_id : it.stages.some((s) => s.status !== 'pending');
+    return [{ id: 'continue', control: 'retry', ...(run
+      ? { label: 'Continue', hint: 'Runs the failed step again and goes on from there. Finished work is kept.' }
+      : { label: 'Try again', hint: 'It never started. Starts it now, with its set-up as it is.' }) }];
+  }
+  if (it.state !== 'queued' || (!it.position && !isHeld(it))) return [];
+  const start: ItemAction = { id: 'start', control: 'resume', label: 'Start now', hint: overLimit(slots) ?? 'Starts it now, ahead of the queue.' };
+  if (isHeld(it)) return [start, { id: 'queue', control: 'queue', label: 'Put in the queue', hint: 'It starts by itself when a slot is free.' }];
+  return [
+    start,
+    ...((it.position ?? 0) > 1 ? [{ id: 'run_next', control: 'run_next', label: 'Run next', hint: 'Moves it to the front: it takes the next free slot.' } satisfies ItemAction] : []),
+    { id: 'hold', control: 'hold', label: 'Hold', hint: 'Takes it out of the queue until you put it back or start it.' },
+  ];
 }
 
 /** Where a queued item stands: "2nd in the queue · Waiting for a free slot: 3 of 3 running". */
@@ -197,7 +263,8 @@ function ordinal(n: number): string {
 /** A queue row's "now" line, saying the wait once: the daemon's `now`, plus
  *  what it waits on — unless `now` already names it, or `now` is itself a
  *  "Waiting…" line, which the more specific `waiting_on` replaces. */
-export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'> & Partial<Pick<FactoryItemSummary, 'state' | 'position' | 'queue_reason'>>): string {
+export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'> & Partial<Pick<FactoryItemSummary, 'state' | 'held' | 'position' | 'queue_reason'>>): string {
+  if (it.state && isHeld({ ...it, state: it.state })) return HELD_LINE;
   const queue = it.state === 'queued' ? queueLine(it) : null;
   if (queue) return queue;
   const w = it.waiting_on?.trim();
@@ -208,11 +275,17 @@ export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'> & Par
 
 // ── Numbers ──────────────────────────────────────────────────────────────
 
+/** An item's time is the time agents worked on it; the wait shows in its tooltip. */
+export const workTime = (it: Pick<FactoryItemSummary, 'active_secs'>): string => formatDuration(it.active_secs);
+export const workTimeTitle = (it: Pick<FactoryItemSummary, 'active_secs' | 'elapsed_secs' | 'finished_at'>): string =>
+  `Agents worked for ${formatDuration(it.active_secs)}. ${formatDuration(it.elapsed_secs)} in all, waiting included${it.finished_at ? '' : ', since it was created'}.`;
+
 export { formatDuration, agentTime, quietLabel, agentIsLive, checkRunBy } from '../../lib/components/run/runFormat.ts';
 
 /** "≈$1.40" when estimated, "$1.40" when exact, "12.3k tokens" with no price. */
 export function costLabel(c: FactoryCost | null | undefined): string {
-  if (!c) return '';
+  // Nothing was spent yet: no "≈$0".
+  if (!c || (!c.usd && !c.tokens_in && !c.tokens_out)) return '';
   if (c.usd == null) {
     const t = c.tokens_in + c.tokens_out;
     return t > 0 ? `${formatCount(t)} tokens` : '';
@@ -240,11 +313,15 @@ export function estimateLabel(e: FactoryEstimate | null | undefined): string {
 /** The stages, the Result, and the item's own two pages: its settings and the full run. */
 export type ItemView = FactoryStage | 'result' | 'setup' | 'run';
 
-/** What the Result view may offer: only what the daemon accepts for the
- *  item's state. A failed run resumes from its failed step (flows resume only
- *  Paused or Failed runs); a done or stopped run cannot be restarted. */
-export function resultRetry(d: Pick<FactoryItemDetail, 'state' | 'flow_run_id'>): { action: 'retry'; label: string } | null {
-  return d.state === 'failed' ? { action: 'retry', label: d.flow_run_id ? 'Retry from the failed step' : 'Try again' } : null;
+/** Who stopped the item, from its log: "You stopped this", "Dana stopped this:
+ *  not needed any more", or just that it was. */
+export function stoppedLine(d: Pick<FactoryItemDetail, 'state' | 'log'>, mine: readonly (string | null | undefined)[]): string | null {
+  if (d.state !== 'stopped') return null;
+  const e = d.log.findLast((x) => x.by === 'you' && /^Stopped(:|$)/.test(x.text));
+  if (!e) return 'This was stopped';
+  const why = e.text.slice('Stopped'.length).replace(/^:\s*/, '').trim();
+  const who = !e.by_name ? 'Someone' : mine.includes(e.by_name) ? 'You' : e.by_name;
+  return `${who} stopped this${why ? `: ${why}` : ''}`;
 }
 
 /** The open gate the item waits on, if any. */
@@ -297,9 +374,9 @@ export function upsertRow(list: readonly FactoryItemSummary[], row: FactoryItemS
 /** The list row a detail carries (the detail extends the summary). */
 export function summaryOf(d: FactoryItemDetail): FactoryItemSummary {
   const { id, key, workspace_id, title, kind, source, repo_id, repo_name, stage, state, now, waiting_on, open_gates, stages,
-    created_by, created_at, updated_at, finished_at, elapsed_secs, active_secs, cost, pr, rev, flow_name, position, queue_reason } = d;
+    created_by, created_at, updated_at, finished_at, elapsed_secs, active_secs, cost, pr, rev, flow_name, position, queue_reason, held } = d;
   return { id, key, workspace_id, title, kind, source, repo_id, repo_name, stage, state, now, waiting_on, open_gates, stages,
     created_by, created_at, updated_at, finished_at, elapsed_secs, active_secs, cost, pr, rev,
     // The detail names its flow in full; the row carries the name.
-    flow_name: flow_name ?? d.flow?.name ?? null, position, queue_reason };
+    flow_name: flow_name ?? d.flow?.name ?? null, position, queue_reason, held };
 }

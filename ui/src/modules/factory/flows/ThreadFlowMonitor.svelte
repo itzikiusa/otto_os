@@ -19,6 +19,7 @@
   import { copyWithToast } from '../../../lib/clipboard';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import type { GraphTarget } from './factoryModel';
+  import { canEditIn } from '../factoryAccess';
   import FlowAgentsView from './FlowAgentsView.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowChecklistView from './FlowChecklistView.svelte';
@@ -58,6 +59,8 @@
   const error = $derived(threadFlows.errorFor(runId));
   const alerts = $derived(snap ? monitorAlerts(snap, threadFlows.seenFindings[snap.run.id]) : null);
   const failed = $derived(snap?.run.status === 'failed');
+  /** Run controls need edit access in the run's own workspace. */
+  const canEdit = $derived(canEditIn(snap?.run.workspace_id));
   const live = $derived(!!snap && runIsLive(snap.run.status));
   const busy = $derived(!!runId && flowControlsPending.has(runId));
   const activity = $derived(snap ? flowActivity(snap) : '');
@@ -134,14 +137,14 @@
     const root = run.root_session_id;
     const items: MenuItem[] = [];
     if (root) items.push({ label: 'Open lead thread', icon: 'threads', action: () => openFlowThread(root) });
-    if (failed && hasFlowReply(run)) {
+    if (canEdit && failed && hasFlowReply(run)) {
       items.push({
         label: 'Use last reply', icon: 'download',
         title: 'Take the failed step’s report from the last reply in the lead thread, then continue',
         action: () => void controlFlow(run, 'resume', { adoptReply: true }),
       });
     }
-    if (live || failed) {
+    if (canEdit && (live || failed)) {
       if (items.length) items.push({ separator: true });
       if (current && skippable) items.push({ label: 'Skip step…', title: current.title, icon: 'stepOver', danger: true, action: () => void controlFlow(run, 'skip_step', { step: current }) });
       items.push({ label: failed ? 'Discard run…' : 'Stop run…', icon: 'stop', danger: true, action: () => void controlFlow(run, 'cancel') });
@@ -168,18 +171,20 @@
             <Icon name="hand" size={13} />{waiting} {waiting === 1 ? 'needs' : 'need'} you
           </button>
         {/if}
-        {#if live}
-          <button type="button" class="btn small" title="Give the agents a new direction" data-testid="factory-redirect" onclick={() => (redirect = true)}>Redirect…</button>
+        {#if live && canEdit}
+          <button type="button" class="btn small" title="Give the agents a new direction" data-testid="factory-redirect" onclick={() => (redirect = true)}>Tell the lead…</button>
         {/if}
-        {#if failed || run.status === 'paused'}
+        {#if !canEdit}
+          <span class="tfm-look">Read-only</span>
+        {:else if failed || run.status === 'paused'}
           <button type="button" class="btn small primary" disabled={busy} data-testid={failed ? 'thread-flow-retry' : 'thread-flow-resume'}
-            title={failed ? 'Retry the failed step with a fresh budget' : 'Continue the run'} onclick={() => void controlFlow(run, 'resume')}>
+            title={failed ? 'Runs the failed step again with a fresh budget. Finished work is kept.' : 'Continue the run'} onclick={() => void controlFlow(run, 'resume')}>
             <Icon name="play" size={12} />{failed ? 'Continue' : 'Resume'}
           </button>
         {:else if live}
           <button type="button" class="btn small" disabled={busy} data-testid="thread-flow-pause" onclick={() => void controlFlow(run, 'pause')}><Icon name="pause" size={12} />Pause</button>
         {/if}
-        {#if live || failed || run.root_session_id}
+        {#if (canEdit && (live || failed)) || run.root_session_id}
           <button type="button" class="icon-btn" disabled={busy} aria-haspopup="menu" aria-label="More run actions" title="More run actions" data-testid="thread-flow-more" onclick={moreMenu}><Icon name="more" size={14} /></button>
         {/if}
       </span>
@@ -252,6 +257,10 @@
     gap: var(--sp-4);
     min-inline-size: 0;
     padding: var(--sp-3) var(--sp-6);
+  }
+  .tfm-look {
+    font-size: var(--fs-s);
+    color: var(--text-dim);
   }
   .tfm-counts {
     flex: 1 1 0;
