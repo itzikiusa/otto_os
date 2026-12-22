@@ -12,18 +12,23 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { openExternal } from '../../lib/external';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import { router } from '../../lib/router.svelte';
   import { rel } from '../../lib/stores/now.svelte';
   import { branchPrs as threadPrs } from '../../lib/stores/branchPrs.svelte';
+  import { FORGE_POLL_MS } from './prRefresh';
   import { forgeLabel } from './threadsHelpers';
 
   interface Props {
     repo: Repo | null;
     branch: string | null;
     threadId?: string | null;
+    /** On screen (a surface behind another tab asks the forge nothing). */
+    visible?: boolean;
     oncontext?: (context: ComposerContext, threadId: string) => void;
   }
-  let { repo, branch, threadId = null, oncontext }: Props = $props();
+  let { repo, branch, threadId = null, visible = true, oncontext }: Props = $props();
 
   const cachedPr = $derived(threadPrs.prFor(repo, branch));
   const forge = $derived(forgeLabel(repo));
@@ -82,7 +87,15 @@
     return () => { alive = false; };
   });
 
-  const pr = $derived(cachedPr ?? lookedUpPr);
+  /** Merged or closed while it was shown: it stays, with its new state. */
+  let ended = $state.raw<PrSummary | null>(null);
+  $effect(() => {
+    void repo?.id;
+    void branch;
+    ended = null;
+  });
+  const pr = $derived(cachedPr ?? lookedUpPr ?? ended);
+  const prNumber = $derived(pr?.number);
   const needsAccount = $derived(lookupNoAccount || threadPrs.needsAccount(repo, branch));
   let detail = $state.raw<PrDetail | null>(null);
   let loading = $state(false);
@@ -90,7 +103,7 @@
   let retry = $state(0);
   $effect(() => {
     const rid = repo?.id;
-    const number = pr?.number;
+    const number = prNumber;
     // Re-fetch on thread changes even when two threads share a branch. A late
     // response from the previous owner must never become selectable here.
     void threadId;
@@ -106,6 +119,34 @@
       .catch((e) => { if (!ctl.signal.aborted && !isAbortError(e)) error = loadErrorText(e); })
       .finally(() => { if (!ctl.signal.aborted) loading = false; });
     return () => ctl.abort();
+  });
+
+  /** The same again, quietly: state, checks and conversations change in place
+   *  and a failed read keeps them. Without a pull request: is there one now? */
+  async function refreshShown(signal: AbortSignal): Promise<void> {
+    const r = repo;
+    const b = branch;
+    const was = pr;
+    if (!r || !b || !forge || needsAccount || lookupLoading || loading) return;
+    if (was) {
+      const fresh = await api.get<PrDetail>(`/repos/${encodeURIComponent(r.id)}/prs/${was.number}`, signal);
+      if (signal.aborted || repo?.id !== r.id || branch !== b || prNumber !== was.number) return;
+      detail = fresh;
+      error = null;
+      ended = fresh.state === 'open' ? null : fresh;
+      if (fresh.state !== 'open') lookedUpPr = null;
+      threadPrs.put(r, b, fresh);
+      if (fresh.state === 'open') return;
+    }
+    await threadPrs.refresh(r, b);
+  }
+
+  // The forge tells Otto nothing: ask again while the surface is on screen.
+  const pageActive = usePageActive();
+  $effect(() => {
+    if (!visible) return;
+    const poller = pagePollWhileVisible(refreshShown, { ms: FORGE_POLL_MS, immediate: false }, pageActive);
+    return () => poller.stop();
   });
 </script>
 

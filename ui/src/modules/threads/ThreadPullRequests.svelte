@@ -15,8 +15,11 @@
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { openExternal } from '../../lib/external';
   import { loadErrorText } from '../../lib/loadError';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import { router } from '../../lib/router.svelte';
   import { rel } from '../../lib/stores/now.svelte';
+  import { FORGE_POLL_MS, rereadPages } from './prRefresh';
   import { forgeLabel } from './threadsHelpers';
 
   interface Props {
@@ -136,6 +139,28 @@
     void prState;
     void retry;
     untrack(() => void load(true));
+  });
+
+  /** The pages shown, again and quietly: search, filters and scroll stay, and
+   *  a failed read leaves the list as it is. */
+  async function refreshShown(): Promise<void> {
+    const target = repo;
+    if (!target || loading || noAccount || loadedRepoId !== target.id || loadedState !== prState) return;
+    const seq = loadSeq;
+    const state = prState;
+    const r = await rereadPages((n) => gitApi.prs.list(target.id, state, n, 50), page);
+    if (seq !== loadSeq || repo?.id !== target.id) return;
+    items = r.items;
+    hasMore = r.has_more;
+    page = r.page;
+    error = null;
+  }
+
+  // The forge tells Otto nothing: ask again while the list is on screen.
+  const pageActive = usePageActive();
+  $effect(() => {
+    const poller = pagePollWhileVisible(refreshShown, { ms: FORGE_POLL_MS, immediate: false }, pageActive);
+    return () => poller.stop();
   });
 
   const shown = $derived.by(() => {
