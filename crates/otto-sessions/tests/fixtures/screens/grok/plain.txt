@@ -1,0 +1,40 @@
+
+  /tmp/probecwd [Click here to Upgrade]                                      37k / 256k │ [Dashboard]
+
+
+     ❯ Do not use any tool. Reply with one short line that asks me whether I prefer red or blue.             8:01 AM
+
+
+     ◆ Thought for 0.0s
+
+     Do you prefer red or blue?                                                                              8:01 AM
+
+     Worked for 2.0s
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  [Click here to Upgrade] or use Ctrl+O
+
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+  │ ❯                                                                                                                │
+  ╰────────────────────────────────────────────────────────────────────────────────────────────── Grok 4.7 (medium) ─╯
+
+  Shift+Tab:mode  │  Ctrl+x:shortcuts
+

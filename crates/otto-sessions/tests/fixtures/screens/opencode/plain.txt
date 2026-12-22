@@ -1,0 +1,40 @@
+
+  ┃
+  ┃  Use your shell tool to run exactly this command: touch /tmp/probe/
+  ┃  opencode.txt
+  ┃
+
+     + Thought: 12ms
+
+     $ touch /tmp/probe/opencode.txt
+
+  ┃
+  ┃  Do not use any tool. Reply with one short line that asks me whether I prefer red or blue.
+  ┃
+
+     Do you prefer red or blue?
+
+     ▣  Build · DeepSeek V4.1 Flash 1214 Free · 1.7s
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build · DeepSeek V4.1 Flash 1214 Free OpenCode
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+   /tmp/probecwd                             27.9K (14%)  ctrl+p commands
+
