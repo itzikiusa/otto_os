@@ -81,6 +81,7 @@ test('paneDetails keeps only the facts that exist, in a stable order', () => {
     ['Folder', '/repo'],
   ]);
   assert.equal(paneDetailsTitle(rows.slice(0, 2)), 'Agent: claude\nName: Cristiano Ronaldo');
+  assert.deepEqual(paneDetails({ idle: '4m quiet', idleWord: 'Quiet' }), [['Quiet', '4m quiet']]);
   assert.deepEqual(paneDetails({ tasks: { done: 0, total: 0 } }), [], 'an empty roll-up is not a fact');
 });
 

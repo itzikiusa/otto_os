@@ -661,7 +661,7 @@ ticks every **2 s** (`STATUS_TICK`):
 |---|---|
 | `running` | Child alive; no recent output classified yet (initial state on spawn/resume). |
 | `working` | An active turn or meaningful terminal activity indicates work. |
-| `idle` | No active work was detected, or an agent is waiting for a decision. |
+| `idle` | No active work was detected, or an agent is waiting for a decision. Shown as **Idle**, or **Quiet** for an agent that doesn't report when it finishes. |
 | `exited` | Child process exited. The terminal WS stays open so you can read the final output. |
 | `reconnectable` | The PTY is gone (idle-suspend, or a daemon restart of a session that was not kept running) but the conversation can be resumed on demand — **0 RAM**. |
 
@@ -677,6 +677,30 @@ the session then shows **Needs you** until its next turn, and the status dot's
 tooltip quotes the question ("Asks: …"). Otto reads the question from the
 transcript (Claude, Codex) or the screen (Antigravity, Grok, OpenCode). It sends
 no extra notification, and you can message the session as usual. **Reconnecting…** means live updates are paused.
+
+#### What Otto knows about each agent
+
+Claude and Codex report when a turn starts or ends, so **Idle** means the turn
+is over. For every other agent Otto only sees that the terminal shows nothing
+new, and says **Quiet** instead: it may have finished, or be busy without
+printing anything. Quiet sessions count and filter as idle. The API field is
+`status_source` (`turns` or `screen`). Shells and connections are not agents and
+stay Idle.
+
+| Agent in a terminal session | Working / finished | Permission dialog | Multiple choice question | Plain question at the end |
+|---|---|---|---|---|
+| Claude, and custom providers built on it | Turn hooks and transcript | Screen | Screen | Transcript |
+| Codex, and custom providers built on it | Finish hook and transcript | Screen | Transcript | Transcript |
+| Antigravity (`agy`) | Estimated from the screen | Screen, also the folder trust prompt | Screen | Screen |
+| Grok | Estimated from the screen | Screen, also the folder trust prompt | Screen | Screen |
+| OpenCode | Estimated from the screen | Screen | Screen | Screen |
+| Pi, Muse, other custom CLIs | Estimated from the screen | Not tested | Not tested | Not detected |
+
+Known limits:
+
+- A question stays until the session's next turn, also when you have dealt with it elsewhere.
+- Otto follows Claude to its new conversation after `/clear`, but not after Claude's own `/resume`: working and finished still show, but a plain question asked there is missed.
+- After a daemon restart, a question Claude asked before `/clear` can show again until the next turn.
 
 ### Sessions survive daemon restarts
 

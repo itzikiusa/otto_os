@@ -7,11 +7,11 @@
 
 import type { MetaResp, Session, SessionStatus } from './api/types';
 import type { ChoiceOption } from './confirm.svelte';
-import { harnessLabel } from './providerRegistry.ts';
+import { harnessLabel, type ProviderFamilyMeta } from './providerRegistry.ts';
 
 export type RestartChoice = 'restart' | 'save' | 'cancel';
 
-type ResumeMeta = Pick<MetaResp, 'provider_resumable'> | null | undefined;
+type ResumeMeta = (Pick<MetaResp, 'provider_resumable'> & Partial<ProviderFamilyMeta>) | null | undefined;
 type SessionLike = Pick<Session, 'kind' | 'provider' | 'provider_session_id'>;
 
 /** The dialog surface used here (`confirmer` in the app). */

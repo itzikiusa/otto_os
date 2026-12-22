@@ -7,7 +7,7 @@ test('every word has exactly one tone; Working and the calm words have none', ()
   for (const w of ['Approval', 'Question', 'Needs you', 'Limited', 'Needs sign-in']) assert.equal(wordTone(w), 'warning', w);
   for (const w of ['Failed', 'Can’t connect']) assert.equal(wordTone(w), 'danger', w);
   for (const w of ['Done', 'Connected']) assert.equal(wordTone(w), 'success', w);
-  for (const w of ['Working', 'Working 18s', 'Idle', 'Stopped', 'Reachable', 'Not checked', null, '']) assert.equal(wordTone(w), '', String(w));
+  for (const w of ['Working', 'Working 18s', 'Idle', 'Quiet', 'Stopped', 'Reachable', 'Not checked', null, '']) assert.equal(wordTone(w), '', String(w));
 });
 
 test('a session row always says a word: needs you, failed, limited, working, done, idle, stopped', () => {
@@ -20,6 +20,8 @@ test('a session row always says a word: needs you, failed, limited, working, don
   assert.equal(sessionWord({ key: 'working' }).word, 'Working');
   assert.deepEqual(sessionWord({ key: 'idle' }, { unread: true }), { word: 'Done', tone: 'success' });
   assert.equal(sessionWord({ key: 'idle' }).word, 'Idle');
+  assert.deepEqual(sessionWord({ key: 'idle', label: 'Quiet' }), { word: 'Quiet', tone: '' });
+  assert.equal(sessionWord({ key: 'idle', label: 'Quiet' }, { kinds: ['approval'] }).word, 'Approval');
   assert.equal(sessionWord({ key: 'running' }).word, 'Idle');
   assert.equal(sessionWord({ key: 'suspended' }).word, 'Idle');
   assert.equal(sessionWord({ key: 'stopped' }).word, 'Stopped');

@@ -53,6 +53,11 @@ export interface Session {
    *  usual, so only an `approval` also sets `prompt_waiting`. Updated by
    *  session_attention prompt_* / question_*. */
   waiting?: SessionWaiting | null;
+  /** Transient (list/get only): how an agent's working / idle is known.
+   *  `turns` = it reports them; `screen` = estimated from terminal output, so
+   *  an idle one reads "Quiet". Absent for shells and connections, and from an
+   *  older daemon. */
+  status_source?: 'turns' | 'screen';
 }
 
 /** `text` is the question; null for an approval dialog. */

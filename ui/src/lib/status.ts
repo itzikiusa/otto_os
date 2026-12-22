@@ -65,6 +65,16 @@ export interface SessionLike {
   meta?: Record<string, unknown> | null;
   /** What a live PTY agent waits on its owner for (`Session.waiting`). */
   waiting?: { kind: 'approval' | 'question'; text: string | null } | null;
+  /** How the status is known (`Session.status_source`). */
+  status_source?: StatusSource;
+}
+
+export type StatusSource = 'turns' | 'screen' | null;
+
+/** The word for an idle session. Otto can't tell that a `screen` agent has
+ *  finished, only that its terminal shows nothing new. */
+export function idleWord(source: StatusSource | undefined): 'Idle' | 'Quiet' {
+  return source === 'screen' ? 'Quiet' : 'Idle';
 }
 
 /** How the latest turn of a structured thread ended, as a state — null when
@@ -144,6 +154,8 @@ export function asksQuestion(session: SessionLike | null | undefined, liveStatus
  *   the question its last turn ended with (the hint quotes it).
  * - `stale`: while the events socket is down a "working"/"running" claim may
  *   be minutes old — say "Reconnecting…" and stop pulsing (patterns.md §1).
+ * - `session.status_source`: an idle agent Otto only reads from the screen is
+ *   "Quiet". The key stays `idle`: filters and counts treat it as idle.
  * - A structured thread's `meta` (see {@link SessionLike}): a pending request
  *   is needs-you; an idle thread whose last turn failed reads Failed (Usage
  *   limit / Not signed in), one stopped mid-turn reads Stopped. Working and
@@ -196,7 +208,9 @@ export function sessionState(
         typeof meta?.last_turn_status === 'string' ? meta.last_turn_status : null,
         typeof meta?.last_error_class === 'string' ? meta.last_error_class : null,
       );
-      return ended ?? { ...base, key: 'idle', label: 'Idle', tone: 'neutral', hint: 'Idle' };
+      const label = idleWord(session?.status_source);
+      const hint = label === 'Quiet' ? 'No new output. This agent doesn’t report when it finishes.' : label;
+      return ended ?? { ...base, key: 'idle', label, tone: 'neutral', hint };
     }
   }
 }

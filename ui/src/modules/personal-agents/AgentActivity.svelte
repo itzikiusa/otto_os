@@ -13,6 +13,7 @@
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { openAgentSession } from '../../lib/openAgentSession';
+  import { ws } from '../../lib/stores/workspace.svelte';
   import { personalAgents } from '../../lib/stores/personalAgents.svelte';
   import { router } from '../../lib/router.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -179,14 +180,14 @@
     return 'Directed';
   }
 
-  function sessionLabel(raw: string): string {
+  function sessionLabel(raw: string, id: string | null | undefined): string {
     switch (raw) {
       case 'idle':
       case 'working':
       case 'running':
       case 'exited':
       case 'reconnectable':
-        return sessionState(null, raw).label;
+        return sessionState(ws.getAnySession(id), raw).label;
       default:
         return runStatus(raw).label;
     }
@@ -250,7 +251,7 @@
           <Badge label={modeLabel(run)} />
           {#if run.read_only}<Badge><Icon name="lock" size={12} /> Read-only</Badge>{/if}
           <span class="meta">Started <RelTime iso={run.started_at} /></span>
-          {#if data.now.session_status}<span class="meta">Session: {sessionLabel(data.now.session_status)}</span>{/if}
+          {#if data.now.session_status}<span class="meta">Session: {sessionLabel(data.now.session_status, run.session_id)}</span>{/if}
           {#if run.session_id}
             <button class="btn small" onclick={() => void openAgentSession(run.session_id ?? '')}>Watch</button>
           {/if}

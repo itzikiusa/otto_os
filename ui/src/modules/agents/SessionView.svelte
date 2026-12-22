@@ -9,7 +9,7 @@
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import { PRIMARY_SCROLLBACK } from '../../lib/components/termFlow';
   import { events } from '../../lib/events.svelte';
-  import { sessionState } from '../../lib/status';
+  import { idleWord, sessionState } from '../../lib/status';
   import { elapsed, sessionWord, type StatusWord } from '../../lib/statusWords';
   import { loadPtyConversationView, type PtyConversationViewProps } from '../../lib/runtimeThreadPort';
   import { lsGet, lsRemove, lsSet } from '../../lib/storage';
@@ -114,7 +114,7 @@
     const leftMs = graceSecs > 0 ? graceSecs * 1000 - (untrack(() => now()) - lastActiveMs) : Infinity;
     // Subscribe to 1s `now()` only within 90s of auto-suspend; else 60s `nowMinute()`.
     if (leftMs > 0 && leftMs < 90_000) now(); else nowMinute();
-    return suspendHint(Date.now() - lastActiveMs, userStarted, policy);
+    return suspendHint(Date.now() - lastActiveMs, userStarted, policy, idleWord(session.status_source));
   });
   const readOnly = $derived(ws.myRole === 'viewer');
 
@@ -448,7 +448,7 @@
       account: typeof session?.meta?.account_label === 'string' ? session.meta.account_label : null,
       state: suspendNote ?? (paneState.key === 'needs-you' || paneState.key === 'suspended' || paneState.key === 'stale' ? paneState.label : null),
       usage: usageLabel,
-      idle: idleHint?.label,
+      idle: idleHint?.label, idleWord: idleWord(session?.status_source),
       tasks: summary && summary.total > 0 ? { done: summary.done, total: summary.total } : null,
       now: summary?.in_progress,
       handoverFrom: handoverFromId ? (handoverFrom?.title ?? 'another session') : null,

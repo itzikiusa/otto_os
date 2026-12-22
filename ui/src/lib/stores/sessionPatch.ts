@@ -1,6 +1,7 @@
 // Session-list patching — the PURE half (no runes) so `node --test` can
 // exercise it; used by the workspace store's session events.
 import type { Id, Session, WorkspaceWithRole } from '../api/types';
+import { statusSourceOf, type ProviderFamilyMeta } from '../providerRegistry.ts';
 
 /** Events received after one session read started. A complete row may
  *  create membership. A field update never creates or revives a session. */
@@ -24,6 +25,13 @@ export function waitingChange(ev: { reason: string; text?: string }): WaitingFie
     default:
       return null;
   }
+}
+
+/** `s` with its `status_source`: create, resume and archive answers (and their
+ *  events) carry the bare row, which would read Idle until the next list load. */
+export function withStatusSource(s: Session, meta: Partial<ProviderFamilyMeta> | null | undefined): Session {
+  const status_source = s.status_source ?? statusSourceOf(s, meta);
+  return status_source === s.status_source ? s : { ...s, status_source };
 }
 
 export function recordSessionChange(updates: SessionUpdates, id: Id, change: SessionChange): void {

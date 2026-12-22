@@ -55,7 +55,7 @@ In Agents you can open a **Terminal** session or a **Thread** in a pane. A termi
 - Options: a focus note, include git state, review the brief before sending, fast summary, and archive the source once you confirm the target received it. Failed deliveries keep the brief and can be retried.
 
 **Session lifecycle**
-- Status dots: running, working, idle, exited, suspended (resumable). A **Needs you** badge marks a session waiting for your input or a permission, or whose last reply ended with a question.
+- Status dots: running, working, idle, exited, suspended (resumable). **Quiet** is idle for an agent that doesn't report when it finishes (every agent except Claude and Codex): it shows no new output, and may be done or still busy. A **Needs you** badge marks a session waiting for your input or a permission, or whose last reply ended with a question.
 - Sessions resume on open after a daemon restart. `claude`, `codex` and `agy` conversations resume when their conversation id was captured. A `shell` always comes back as a fresh shell, and an agent you started inside it is resumed with its own resume command.
 - Sessions you start here are never auto-suspended. Background sessions (workflows, reviews, channels…) are suspended after 5 idle minutes to free memory, and the pane header's details chip shows the countdown (hover it, or click it for the full details). **Pin (keep alive)** stops that.
 - **Restart session** respawns the process (resuming the conversation when possible). It's in the pane's ⋯ menu and, while an agent is running, in the sidebar row menu (for a stuck process). If the agent is mid-turn, Otto asks first.

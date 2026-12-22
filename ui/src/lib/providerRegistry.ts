@@ -72,7 +72,7 @@ export type ProviderFamilyMeta = Pick<MetaResp, 'provider_models'> &
  *  never false-matches `'pi'`), then `/meta.provider_models` catalog signatures. */
 export function inferProviderFamily(
   provider: string,
-  meta?: ProviderFamilyMeta | null,
+  meta?: Partial<ProviderFamilyMeta> | null,
 ): string {
   const trimmed = provider.trim();
   const p = trimmed.toLowerCase();
@@ -249,6 +249,17 @@ export function attachmentSupport(caps: TakesCaps | null | undefined): { images:
 /** Whether `f` is an attachment the agent takes. */
 export function takesFile(caps: TakesCaps | null | undefined, f: Pick<File, 'type'>): boolean {
   return (!!caps?.images && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type)) || (!!caps?.files && f.type === 'application/pdf');
+}
+
+/** `Session.status_source` for a row that arrived without it; mirrors
+ *  `SessionManager::status_source` (crates/otto-sessions). */
+export function statusSourceOf(
+  s: { kind: string; provider: string },
+  meta?: Partial<ProviderFamilyMeta> | null,
+): Session['status_source'] {
+  const family = s.kind === 'agent' && s.provider ? inferProviderFamily(s.provider, meta) : '';
+  if (!family || family === SHELL_PROVIDER) return undefined;
+  return family === 'claude' || family === 'codex' ? 'turns' : 'screen';
 }
 
 /** Whether a session is a raw interactive shell PTY (not a coding-agent CLI). */

@@ -2,7 +2,7 @@
 // "Inbox rows, status words"): one vocabulary app-wide on top of lib/status.ts,
 // so a row never shows a bare dot or colour alone.
 //   Thread / session rows: Approval · Question (or Needs you) · Failed ·
-//     Limited · Working 18s · Done · Idle · Stopped.
+//     Limited · Working 18s · Done · Idle (Quiet) · Stopped.
 //   Resources (connections, accounts, clusters): Connected · Reachable ·
 //     Can’t connect · Needs sign-in · Not checked.
 // Each word carries one tone (the semantic tokens --warning / --danger /
@@ -104,7 +104,8 @@ export interface StateLike {
 /**
  * The word a session row shows on a page that is not the Threads sidebar
  * (Home, Agents): like {@link statusWord}, but a calm row still says what it
- * is — Idle, or Stopped once its process has ended — instead of a time.
+ * is — Idle (Quiet when lib/status.ts says so), or Stopped once its process
+ * has ended — instead of a time.
  * `unread`: it finished while you looked elsewhere (Done). `kinds`: the
  * pending requests' kinds (Approval vs Question); none known → Needs you.
  */
@@ -117,7 +118,7 @@ export function sessionWord(
   const cls = inboxClass(state.key, opts.unread === true, opts.kinds?.length ?? 0);
   let word: string;
   if (cls === 'needs') word = opts.kinds?.length ? waitingWord(opts.kinds) : 'Needs you';
-  else if (cls === 'rest') word = state.key === 'stopped' || state.key === 'ended' ? 'Stopped' : 'Idle';
+  else if (cls === 'rest') word = state.key === 'stopped' || state.key === 'ended' ? 'Stopped' : state.label === 'Quiet' ? 'Quiet' : 'Idle';
   else word = statusWord(cls, { workingSince: opts.workingSince, now: opts.now, limited }) ?? 'Idle';
   return { word, tone: wordTone(word) };
 }

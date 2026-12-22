@@ -168,6 +168,9 @@ struct SessionOut {
     /// What a live agent waits on its owner for. Also served as
     /// `prompt_waiting`, which is true only for an approval dialog.
     waiting: Option<crate::attention::Waiting>,
+    /// How the status is known ([`SessionManager::status_source`]); left out
+    /// for a session that is no agent.
+    status_source: Option<&'static str>,
 }
 
 impl serde::Serialize for SessionOut {
@@ -189,7 +192,7 @@ impl serde::Serialize for SessionOut {
             archived,
             meta,
         } = &self.session;
-        let mut s = serializer.serialize_struct("SessionOut", 19)?;
+        let mut s = serializer.serialize_struct("SessionOut", 20)?;
         s.serialize_field("id", id)?;
         s.serialize_field("workspace_id", workspace_id)?;
         s.serialize_field("kind", kind)?;
@@ -210,6 +213,10 @@ impl serde::Serialize for SessionOut {
         let prompt_waiting = self.waiting.as_ref().is_some_and(|w| w.is_approval());
         s.serialize_field("prompt_waiting", &prompt_waiting)?;
         s.serialize_field("waiting", &self.waiting)?;
+        match self.status_source {
+            Some(status_source) => s.serialize_field("status_source", &status_source)?,
+            None => s.skip_field("status_source")?,
+        }
         s.end()
     }
 }
@@ -439,6 +446,7 @@ async fn visible_out(
             let viewers = mgr.attached_count(&session.id) as u32;
             SessionOut {
                 waiting: mgr.waiting(&session.id).filter(|_| live),
+                status_source: mgr.status_source(&session),
                 session,
                 live,
                 viewers,
@@ -531,6 +539,7 @@ async fn get_session(
     let viewers = mgr.attached_count(&session.id) as u32;
     Ok(Json(SessionOut {
         waiting: mgr.waiting(&session.id).filter(|_| live),
+        status_source: mgr.status_source(&session),
         session,
         live,
         viewers,
@@ -1027,54 +1036,108 @@ mod list_query_tests {
         assert!(!public.public_message().contains('\0'));
     }
 
+    struct FixedRole(Option<WorkspaceRole>);
+    impl RoleChecker for FixedRole {
+        fn check<'a>(
+            &'a self,
+            _user: &'a User,
+            _ws: &'a Id,
+            min_role: WorkspaceRole,
+        ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<()>> {
+            let allowed = match (self.0, min_role) {
+                (None, _) => false,
+                (Some(WorkspaceRole::Viewer), WorkspaceRole::Viewer) => true,
+                (Some(WorkspaceRole::Viewer), _) => false,
+                (Some(WorkspaceRole::Editor), WorkspaceRole::Admin) => false,
+                (Some(WorkspaceRole::Editor), _) => true,
+                (Some(WorkspaceRole::Admin), _) => true,
+            };
+            Box::pin(async move {
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(Error::Forbidden("workspace role".into()))
+                }
+            })
+        }
+    }
+
+    struct StubCtx {
+        mgr: Arc<SessionManager>,
+        roles: Arc<dyn RoleChecker>,
+        workspaces: WorkspacesRepo,
+    }
+    impl SessionsCtx for StubCtx {
+        fn manager(&self) -> &Arc<SessionManager> {
+            &self.mgr
+        }
+        fn roles(&self) -> &Arc<dyn RoleChecker> {
+            &self.roles
+        }
+        fn workspaces(&self) -> &WorkspacesRepo {
+            &self.workspaces
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_say_how_their_status_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let (events, _rx) = tokio::sync::broadcast::channel(16);
+        let custom = serde_json::json!({
+            "claudework": {"cmd": "claude-work"},
+            "acme": {"cmd": "acme-agent"},
+        });
+        let ctx = StubCtx {
+            mgr: Arc::new(SessionManager::new(
+                otto_state::SessionsRepo::new(pool.clone()),
+                events,
+                crate::providers::ProviderRegistry::new(Some(&custom)),
+            )),
+            roles: Arc::new(FixedRole(Some(WorkspaceRole::Admin))),
+            workspaces: WorkspacesRepo::new(pool),
+        };
+        let user: User = serde_json::from_value(serde_json::json!({
+            "id": "u1", "username": "alice", "display_name": "Alice", "is_root": false,
+            "disabled": false, "created_at": "2026-12-22T10:00:00Z",
+        }))
+        .unwrap();
+        for (kind, provider, source) in [
+            ("agent", "claude", Some("turns")),
+            ("agent", "claudework", Some("turns")),
+            ("agent", "codex", Some("turns")),
+            ("agent", "agy", Some("screen")),
+            ("agent", "grok", Some("screen")),
+            ("agent", "opencode", Some("screen")),
+            ("agent", "pi", Some("screen")),
+            ("agent", "muse", Some("screen")),
+            ("agent", "acme", Some("screen")),
+            // Not agents: a shell and a connection have no turns to report.
+            ("agent", "shell", None),
+            ("connection", "mysql", None),
+        ] {
+            let session: Session = serde_json::from_value(serde_json::json!({
+                "id": "s1", "workspace_id": "ws1", "kind": kind, "provider": provider,
+                "title": "t", "status": "idle", "cwd": "/tmp", "provider_session_id": null,
+                "connection_id": null, "created_by": "u1", "created_at": "2026-12-22T10:00:00Z",
+                "last_active_at": "2026-12-22T10:00:00Z", "archived": false, "meta": {},
+            }))
+            .unwrap();
+            let rows = visible_out(&ctx, &user, vec![session]).await;
+            let row = serde_json::to_value(&rows).unwrap()[0].take();
+            // Left out, not null, when there is nothing to say.
+            assert_eq!(
+                row.get("status_source"),
+                source.map(serde_json::Value::from).as_ref(),
+                "{kind} {provider}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn creator_removed_or_demoted_to_viewer_is_blocked_by_workspace_role_check() {
         use chrono::Utc;
-        use otto_core::auth::BoxFuture;
         use otto_core::domain::{SessionKind, SessionStatus};
-
-        struct FixedRole(Option<WorkspaceRole>);
-        impl RoleChecker for FixedRole {
-            fn check<'a>(
-                &'a self,
-                _user: &'a User,
-                _ws: &'a Id,
-                min_role: WorkspaceRole,
-            ) -> BoxFuture<'a, otto_core::Result<()>> {
-                let allowed = match (self.0, min_role) {
-                    (None, _) => false,
-                    (Some(WorkspaceRole::Viewer), WorkspaceRole::Viewer) => true,
-                    (Some(WorkspaceRole::Viewer), _) => false,
-                    (Some(WorkspaceRole::Editor), WorkspaceRole::Admin) => false,
-                    (Some(WorkspaceRole::Editor), _) => true,
-                    (Some(WorkspaceRole::Admin), _) => true,
-                };
-                Box::pin(async move {
-                    if allowed {
-                        Ok(())
-                    } else {
-                        Err(Error::Forbidden("workspace role".into()))
-                    }
-                })
-            }
-        }
-
-        struct StubCtx {
-            mgr: Arc<SessionManager>,
-            roles: Arc<dyn RoleChecker>,
-            workspaces: WorkspacesRepo,
-        }
-        impl SessionsCtx for StubCtx {
-            fn manager(&self) -> &Arc<SessionManager> {
-                &self.mgr
-            }
-            fn roles(&self) -> &Arc<dyn RoleChecker> {
-                &self.roles
-            }
-            fn workspaces(&self) -> &WorkspacesRepo {
-                &self.workspaces
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();

@@ -34,6 +34,11 @@ export function workState(row: WorkRow, runtime?: RuntimeSession | null) {
 
 export type WorkState = ReturnType<typeof workState>;
 
+/** What the log prints for `state`: an idle session reads as its row does. */
+export function workWord(state: WorkState, row: WorkRow): string {
+  return state === 'Idle' && row.status === 'Quiet' ? 'Quiet' : state;
+}
+
 // Snapshot scalar values before confirmation. A live runtime projection
 // may mutate in place while the user is still deciding what to do.
 export function workTarget(t: RuntimeSession) {

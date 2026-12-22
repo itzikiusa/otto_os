@@ -396,6 +396,19 @@ test('late launch response cannot undo a working event during prompt handoff', (
   assert.equal(ws.getSession('new').status, 'working');
 });
 
+test('a created, resumed or restored session keeps saying how its status is known', async () => {
+  // These answers and events carry the bare row, without the list's extras.
+  const { ws, api } = fixture(async () => []);
+  const agy = { ...row('s'), provider: 'agy' };
+  ws.applyEvent({type: 'session_created', session: agy});
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  api.post = async () => ({ ...agy });
+  await ws.resumeSession('s');
+  assert.equal(ws.getSession('s').status_source, 'screen');
+  ws.applyEvent({type: 'session_archive_changed', session: { ...agy, status: 'reconnectable' }});
+  assert.equal(ws.getSession('s').status_source, 'screen');
+});
+
 test('replayed creation respects each workspace and drops rows deleted during the same read', async () => {
   const { ws } = fixture(async () => []);
   ws.workspaces = [{id: 'w'}, {id: 'w2'}];

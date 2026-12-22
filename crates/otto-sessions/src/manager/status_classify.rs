@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use dashmap::DashMap;
-use otto_core::domain::{Session, SessionStatus};
+use otto_core::domain::{Session, SessionKind, SessionStatus};
 use otto_core::Id;
 use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
@@ -547,6 +547,28 @@ pub(super) struct StatusClassifier {
     adopted: bool,
 }
 
+/// The CLI families that tell Otto when a turn starts or ends (module docs, 1).
+fn reports_turns(family: &str) -> bool {
+    matches!(family, "claude" | "codex")
+}
+
+impl SessionManager {
+    /// How `session`'s working / idle is known: `"turns"` when its agent
+    /// reports them, `"screen"` when Otto only sees the terminal go quiet.
+    /// `None` for a session that is no agent (a shell, a connection).
+    pub(crate) fn status_source(&self, session: &Session) -> Option<&'static str> {
+        let family = self.cli_family(&session.provider);
+        if session.kind != SessionKind::Agent || family == "shell" {
+            return None;
+        }
+        Some(if reports_turns(&family) {
+            "turns"
+        } else {
+            "screen"
+        })
+    }
+}
+
 impl StatusClassifier {
     /// A classifier for `session`'s new process `handle`. A new process starts
     /// with no hook mark (a resume's old turn is not this process's).
@@ -558,7 +580,7 @@ impl StatusClassifier {
     ) -> Self {
         manager.turn_marks.remove(&session.id);
         let family = manager.cli_family(&session.provider);
-        let transcript = matches!(family.as_str(), "claude" | "codex").then(|| {
+        let transcript = reports_turns(&family).then(|| {
             TranscriptProbe::new(
                 family.clone(),
                 session.clone(),

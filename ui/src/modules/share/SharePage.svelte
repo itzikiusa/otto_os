@@ -23,6 +23,7 @@
   import { getSharedSession, getShareWhoami, verifyShareOtp, extendShare } from '../../lib/api/share';
   import { forgetStoredShareToken, getShareToken } from '../../lib/router.svelte';
   import type { Session, SessionStatus } from '../../lib/api/types';
+  import { idleWord } from '../../lib/status';
   import { ApiError } from '../../lib/api/client';
   import { ui } from '../../lib/stores/ui.svelte';
 
@@ -366,13 +367,13 @@
   // says Editor (enforcement is in the daemon either way).
   let isViewer = $state(true);
 
-  const statusLabel: Record<SessionStatus, string> = {
+  const statusLabel: Record<SessionStatus, string> = $derived({
     running: 'Running',
     working: 'Working',
-    idle: 'Idle',
+    idle: idleWord(session?.status_source),
     exited: 'Ended',
     reconnectable: 'Disconnected',
-  };
+  });
 
   // Allow submitting OTP form via Enter key.
   function onOtpKeydown(e: KeyboardEvent): void {

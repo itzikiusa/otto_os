@@ -12,6 +12,7 @@
   // sessions (insights, analysis, …) that otherwise accumulate without bound.
   import { api } from '../../lib/api/client';
   import type { AdminSessionRow, AdminSessionsResp } from '../../lib/api/types';
+  import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -20,7 +21,8 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { sentenceCase, type Tone } from '../../lib/status';
+  import { idleWord, sentenceCase, type Tone } from '../../lib/status';
+  import { statusSourceOf } from '../../lib/providerRegistry';
 
   let sessions: AdminSessionRow[] = $state.raw([]);
   let loading = $state(true);
@@ -245,7 +247,7 @@
     const st = s.status.toLowerCase();
     if (s.live && st === 'working') return { tone: 'success', label: 'Working' };
     if (s.live && st === 'running') return { tone: 'info', label: 'Running' };
-    if (s.live && st === 'idle') return { tone: 'neutral', label: 'Idle' };
+    if (s.live && st === 'idle') return { tone: 'neutral', label: idleWord(statusSourceOf(s, auth.meta)) };
     if (st === 'reconnectable') return { tone: 'neutral', label: 'Suspended' };
     if (st === 'exited' || !s.live) return { tone: 'neutral', label: 'Ended' };
     return { tone: 'neutral', label: sentenceCase(st) };

@@ -81,6 +81,7 @@ test('home briefing/timeline + cadence: Intl.DateTimeFormat cached per timezone 
     {
       '../../../lib/api/types.ts': {},
       '../../../lib/workAttention.ts': { collectWork: () => [] },
+      '../../../lib/status.ts': { idleWord: () => 'Idle' },
       '../../../lib/receipts/model.ts': { describe: () => '', outcomes: {}, verbs: {} },
       '../../../lib/workspaceTasks.ts': { linkIdentity: () => '' },
       '../homeWorkflowRun.ts': { homeWorkflowRun: () => null },

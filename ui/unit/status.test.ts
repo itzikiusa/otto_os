@@ -150,3 +150,20 @@ test('restartSummaryText reports kept vs suspended sessions, or nothing', () => 
   assert.equal(restartSummaryText({ kept_running: 0, suspended: 0 }), null);
   assert.equal(restartSummaryText(null), null);
 });
+
+test('sessionState: an idle agent whose status is only read from the screen says Quiet', () => {
+  assert.equal(sessionState({ status: 'idle', status_source: 'turns' }).label, 'Idle');
+  assert.equal(sessionState({ status: 'idle', status_source: 'screen' }).label, 'Quiet');
+  assert.equal(sessionState({ status: 'idle', status_source: 'screen' }).hint, 'No new output. This agent doesn’t report when it finishes.');
+  assert.equal(sessionState({ status: 'idle' }).label, 'Idle'); // older daemon
+  // Filters, counts and specs go by the key.
+  assert.equal(sessionState({ status: 'idle', status_source: 'screen' }).key, 'idle');
+});
+
+test('sessionState: only a calm row says Quiet', () => {
+  const screen = { ...agent, status_source: 'screen' } as const;
+  assert.equal(sessionState({ ...screen, waiting: { kind: 'question', text: 'Which port?' } }, 'idle').label, 'Needs you');
+  assert.equal(sessionState(screen, 'idle', true).label, 'Needs you');
+  assert.equal(sessionState(screen, 'working').label, 'Working');
+  assert.equal(sessionState(screen, 'reconnectable').label, 'Suspended');
+});

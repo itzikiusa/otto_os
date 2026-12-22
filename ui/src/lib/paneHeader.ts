@@ -60,6 +60,8 @@ export interface PaneDetailsInput {
   /** The session state's words ("Suspended", "Needs you"…), when not plain running/idle. */
   state?: string | null;
   idle?: string | null;
+  /** The word the session shows for idle (lib/status.ts `idleWord`). */
+  idleWord?: 'Idle' | 'Quiet';
   tasks?: { done: number; total: number } | null;
   now?: string | null;
   handoverFrom?: string | null;
@@ -79,7 +81,7 @@ export function paneDetails(d: PaneDetailsInput): [string, string][] {
   put('Name', d.nameFull);
   put('Account', d.account);
   put('State', d.state);
-  put('Idle', d.idle);
+  put(d.idleWord ?? 'Idle', d.idle);
   put('Usage', d.usage);
   if (d.tasks && d.tasks.total > 0) put('Tasks', `${d.tasks.done}/${d.tasks.total} done`);
   put('Now', d.now);

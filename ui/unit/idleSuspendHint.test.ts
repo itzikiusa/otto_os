@@ -30,6 +30,12 @@ test('user-started sessions count down on the 24-h manual grace, engine ones on 
   assert.equal(suspendHint(-1, true, p), null);
 });
 
+test('the hint uses the word the session shows', () => {
+  const hint = suspendHint(4 * MIN, false, DEFAULT_IDLE_SUSPEND_POLICY, 'Quiet')!;
+  assert.equal(hint.label, '4m quiet · suspends in 1m');
+  assert.match(hint.title, /^Session is quiet\./);
+});
+
 test('durations read naturally at every scale', () => {
   assert.equal(formatLeft(26 * MIN), '26m');
   assert.equal(formatLeft(89 * MIN), '89m');

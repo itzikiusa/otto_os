@@ -7,7 +7,7 @@ import { router } from '../router.svelte';
 import type { ActiveWorkflowRun, AttachedIssue, CreateSessionReq, Id, OpenAgentSessionReq, OpenAgentSessionResp, OttoEvent, Session, SessionStatus, Workspace, WorkspaceSettings, WorkspaceWithRole } from '../api/types';
 import { toasts } from '../toast.svelte';
 import { confirmer } from '../confirm.svelte';
-import { respawnChoice, type RestartChoice } from '../freshRestart';
+import { currentMeta, respawnChoice, type RestartChoice } from '../freshRestart';
 import { ui, clientId } from './ui.svelte';
 import { winKey } from '../win';
 import { lsGet, lsRemove, lsSet } from '../storage';
@@ -17,7 +17,7 @@ import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
-import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, NOT_WAITING, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, waitingChange, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
+import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, NOT_WAITING, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, waitingChange, withStatusSource, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
 import { BUCKET_COLLATOR, bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
@@ -1174,7 +1174,7 @@ class WorkspaceStore {
       const change = updates.get(session.id);
       if (token !== getToken() || change === null || (change && 'id' in change && change.archived !== archived))
         throw new SupersededSession('The session is no longer available.');
-      return change ? { ...session, ...change } : session;
+      return withStatusSource(change ? { ...session, ...change } : session, currentMeta());
     } finally {
       this.lifecycleUpdates.delete(updates);
     }
@@ -1979,7 +1979,7 @@ class WorkspaceStore {
   applyEvent(ev: OttoEvent): void {
     switch (ev.type) {
       case 'session_archive_changed': {
-        this.applyArchiveState(ev.session);
+        this.applyArchiveState(withStatusSource(ev.session, currentMeta()));
         break;
       }
       case 'session_attention': {
@@ -2056,7 +2056,7 @@ class WorkspaceStore {
         break;
       }
       case 'session_created':
-        this.rememberCreated(ev.session, true);
+        this.rememberCreated(withStatusSource(ev.session, currentMeta()), true);
         break;
       case 'session_meta_updated': {
         this.recordListUpdate(ev.session_id, { meta: ev.meta });
