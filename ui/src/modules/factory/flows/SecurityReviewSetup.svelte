@@ -66,6 +66,7 @@
 
   /** The open form's target or account was changed or deleted in another window. */
   let formNote = $state<FormNote>(null);
+  let profileNote = $state<FormNote>(null);
   /** Picked targets that were deleted in another window, by name. */
   let gone = $state('');
 
@@ -135,15 +136,16 @@
       const f = followDraft(targetForm, formNote, saved(was), saved(next));
       targetForm = f.draft;
       formNote = f.note;
-    } else if (profileForm) {
+    }
+    if (profileForm) {
       const { targetId, draft } = profileForm;
       const saved = (list: SecurityTarget[]): ProfileDraft | null => { const p = list.find((x) => x.id === targetId)?.profiles.find((x) => x.id === draft.id); return p ? profileDraft(p) : null; };
-      const f = followDraft(draft, formNote, saved(was), saved(next));
+      const f = followDraft(draft, profileNote, saved(was), saved(next));
       // Made again, an account needs its secret again.
       if (f.note === 'deleted') f.draft = { ...f.draft, has_secret: false, username_hint: null };
       if (!next.some((t) => t.id === targetId)) profileForm = null; // its target is gone, as `gone` says
       else if (f.draft !== draft) profileForm = { targetId, draft: f.draft };
-      formNote = profileForm ? f.note : null;
+      profileNote = profileForm ? f.note : null;
     }
     // The addresses under review belong to the host as it was.
     const open = confirming?.target;
@@ -152,10 +154,13 @@
   }
   function showSaved(): void {
     const tf = targetForm;
-    const pf = profileForm;
     if (tf) targetForm = targetDraft(targets.find((t) => t.id === tf.id));
-    else if (pf) profileForm = { targetId: pf.targetId, draft: profileDraft(targets.find((t) => t.id === pf.targetId)?.profiles.find((p) => p.id === pf.draft.id)) };
     formNote = null;
+  }
+  function showSavedProfile(): void {
+    const pf = profileForm;
+    if (pf) profileForm = { targetId: pf.targetId, draft: profileDraft(targets.find((t) => t.id === pf.targetId)?.profiles.find((p) => p.id === pf.draft.id)) };
+    profileNote = null;
   }
 
   const replace = (t: SecurityTarget): void => {
@@ -196,7 +201,7 @@
   }
   function editProfile(targetId: string, draft: ProfileDraft): void {
     failure = null;
-    formNote = null;
+    profileNote = null;
     profileForm = { targetId, draft };
   }
 
@@ -243,7 +248,7 @@
       const rt = cfg.targets.find((x) => x.target_id === targetId);
       if (rt && !d.id) rt[p.role] ??= p.id;
       profileForm = null;
-      formNote = null;
+      profileNote = null;
     });
 
   async function removeProfile(t: SecurityTarget, id: string, name: string): Promise<void> {
@@ -288,8 +293,8 @@
   {#if failure?.at === at}<p class="srs-err" dir="auto" use:announceShown={{ text: failure.text, assertive: true }} data-testid="srs-error">{failure.text}</p>{/if}
 {/snippet}
 
-{#snippet elsewhere(what: string)}
-  {#if formNote}<SavedElsewhere {what} deleted={formNote === 'deleted'} disabled={busy} onshow={showSaved} />{/if}
+{#snippet elsewhere(what: string, note: FormNote, onshow: () => void)}
+  {#if note}<SavedElsewhere {what} deleted={note === 'deleted'} disabled={busy} {onshow} />{/if}
 {/snippet}
 
 <Modal title="Set up security review" width={680} height={620} {onclose} dismissable={!busy}>
@@ -380,7 +385,7 @@
       {#if targetForm}
         {@const d = targetForm}
         <form class="srs-panel" data-testid="srs-target-form" onsubmit={(e) => { e.preventDefault(); if (!formProblem) void saveTarget(d); }}>
-          {@render elsewhere('This target')}
+          {@render elsewhere('This target', formNote, showSaved)}
           <div class="srs-grid">
             <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="svc-gateway" /></label>
             <label class="srs-field"><span>Base URL</span><input class="input" dir="ltr" bind:value={d.base_url} placeholder="https://api.example.com" /></label>
@@ -455,7 +460,7 @@
           {#if profileForm?.targetId === t.id}
             {@const d = profileForm.draft}
             <form class="srs-panel" data-testid="srs-profile-form" onsubmit={(e) => { e.preventDefault(); if (!formProblem) void saveProfile(t.id, d); }}>
-              {#if !targetForm}{@render elsewhere('This account')}{/if}
+              {@render elsewhere('This account', profileNote, showSavedProfile)}
               <div class="srs-grid">
                 <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="alice" /></label>
                 <label class="srs-field"><span>Kind</span>
@@ -506,7 +511,7 @@
               {#if formProblem}<p class="srs-dim">{formProblem}</p>{/if}
               {@render fail(`profile-form:${t.id}`)}
               <div class="srs-actions">
-                <button type="button" class="btn small ghost" onclick={() => { profileForm = null; formNote = null; failure = null; }}>Cancel</button>
+                <button type="button" class="btn small ghost" onclick={() => { profileForm = null; profileNote = null; failure = null; }}>Cancel</button>
                 <button type="submit" class="btn small primary" disabled={busy || !!formProblem} data-testid="srs-profile-save">{d.id ? 'Save account' : 'Add account'}</button>
               </div>
             </form>
