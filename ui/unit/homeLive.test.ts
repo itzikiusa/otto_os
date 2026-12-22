@@ -203,6 +203,31 @@ function offline() {
   return { host, client: { api: { bg: { get }, get }, ApiError: class extends Error {} } };
 }
 
+test('receipts and work updates hide a first failed read too, and mark the second', async () => {
+  let down = false;
+  const notifications = { error: null as string | null, notices: [] };
+  const { fetchTimelineData } = loadSource(new URL('../src/modules/home/timeline/sources.ts', import.meta.url), {
+    ...stubs(api(() => '', [])),
+    'lib/receipts/send': { receiptScope: () => 'scope' },
+    'lib/receipts/store': { receipts: async () => { if (down) throw new Error('offline'); return { rows: [{ id: 'x' }] }; } },
+    'lib/stores/notifications.svelte': { notifications },
+  }, {}, { relative: true });
+  const first = await fetchTimelineData('W', new AbortController().signal);
+  const page = timeline([], { fetchTimelineData, loaded: { scope: 'k', data: first } });
+  const bad = () => page.loaded.data.sources.filter((s: { status: string }) => s.status === 'error').map((s: { id: string }) => s.id).join();
+  down = true;
+  notifications.error = 'offline';
+  await page.follow();
+  assert.equal(bad(), '');
+  assert.equal(page.loaded.data.receipts.length, 1, 'the rows stay');
+  await page.follow();
+  assert.equal(bad(), 'receipts,notices');
+  down = false;
+  notifications.error = null;
+  await page.follow();
+  assert.equal(bad(), '');
+});
+
 test('a new commit shows although the pull request host is unreachable, and the outage is marked the second time', async () => {
   const { host, client } = offline();
   const { fetchTimelineData } = loadSource(new URL('../src/modules/home/timeline/sources.ts', import.meta.url), stubs(client), {}, { relative: true });

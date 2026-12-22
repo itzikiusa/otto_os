@@ -161,7 +161,7 @@ export async function fetchTimelineData(
 
   const [receipts, wfRes, gitRes] = await Promise.all([receiptsTask, workflowsTask, gitTask]);
   out.receipts = receipts.rows;
-  if (receipts.error) out.sources.push({ id: 'receipts', label: 'Action receipts', status: 'error', detail: receipts.error });
+  out.sources.push({ id: 'receipts', label: 'Action receipts', status: receipts.error ? 'error' : 'ok', detail: receipts.error, failed: !!receipts.error });
 
   out.sources.push({ id: 'sessions', label: 'Sessions & threads', status: featureAllowed('agents') ? 'ok' : 'disabled' });
   if (wfRes.status === 'ok') {
@@ -189,7 +189,7 @@ export async function fetchTimelineData(
     out.sources.push(keptPrs ?? { id: 'prs', label: 'Pull requests', status: gitRes.status, detail, failed });
   }
 
-  out.sources.push({ id: 'notices', label: 'Work updates', status: notifications.error ? 'error' : 'ok', detail: notifications.error ?? undefined });
+  out.sources.push({ id: 'notices', label: 'Work updates', status: notifications.error ? 'error' : 'ok', detail: notifications.error ?? undefined, failed: !!notifications.error });
   return out;
 }
 
