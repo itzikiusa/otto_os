@@ -1,6 +1,6 @@
 <script lang="ts">
   import { keyAt } from '../../lib/eachKeys';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { NO_WORKSPACE } from '../../lib/labels';
@@ -22,6 +22,7 @@
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
   import type { Session } from '../../lib/api/types';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   // ── State ──────────────────────────────────────────────────────────────────
 
@@ -60,21 +61,32 @@
   // ── Load ───────────────────────────────────────────────────────────────────
 
   $effect(() => {
-    void load();
+    untrack(() => void load());
   });
+  // Servers are installed in a terminal, which tells nobody. The daemon
+  // answers from the detection it repeats at most once a minute.
+  usePagePoll(() => load(true), 30_000);
 
-  async function load(): Promise<void> {
+  /** `background`: no loading state, and a failed read keeps the list. */
+  async function load(background = false): Promise<boolean> {
+    const quiet = background && !loading;
+    if (quiet && checking) return true;
     const seq = ++loadSeq;
-    loading = true;
-    checking = '';
-    checkingError = '';
-    error = '';
+    if (!quiet) {
+      loading = true;
+      checking = '';
+      checkingError = '';
+      error = '';
+    }
     try {
       const next = await api.get<LspCapabilities>('/lsp/capabilities');
-      if (destroyed || seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return true;
       caps = next;
+      error = '';
+      return true;
     } catch (e) {
-      if (!destroyed && seq === loadSeq) error = loadErrorText(e);
+      if (!quiet && !destroyed && seq === loadSeq) error = loadErrorText(e);
+      return false;
     } finally {
       if (!destroyed && seq === loadSeq) loading = false;
     }

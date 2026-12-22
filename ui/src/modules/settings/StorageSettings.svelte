@@ -28,6 +28,7 @@
   import { sectionLabel } from './sections';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import {
     CLEAN_DAYS, GROUPS, RETENTION_DAYS, cleanSummary, daysFor, groupCategories, groupSummary, incompleteCategory,
     loadStorageView, saveStorageView, storageCache, unlistedBytes,
@@ -69,6 +70,32 @@
       if (typeof loadSeq !== 'number' || seq === loadSeq) loading = false;
     }
   }
+
+  /** A clean-up or a setting changed elsewhere, or while an action ran here. */
+  let missed = $state(false);
+  /** Follow the settings and the daemon's last figures. It never measures:
+   *  figures from before a clean-up are marked, and Refresh measures again. */
+  async function follow(): Promise<void> {
+    if (busy || loading) { missed = true; return; }
+    const seq = loadSeq;
+    let next: StorageReport | null;
+    try { next = await api.get<StorageReport | null>('/admin/storage?cached=true'); }
+    catch { return; }
+    if (!next || !report || seq !== loadSeq) return;
+    if (busy || loading) { missed = true; return; }
+    // Fill the rows in place: an open question or preview keeps its row.
+    const rows = report.categories;
+    const same = rows.length === next.categories.length && next.categories.every((c, i) => c.id === rows[i].id);
+    if (same) next.categories.forEach((c, i) => Object.assign(rows[i], c));
+    report = same ? { ...next, categories: rows } : next;
+    storageCache.report = report;
+  }
+  $effect(() => {
+    if (!missed || busy || loading) return;
+    missed = false;
+    void follow();
+  });
+  useResourceSync({ kinds: ['storage'], refetch: follow });
 
   onMount(() => {
     // The page body scrolls; keep its position across visits (restored once
@@ -235,7 +262,7 @@
     {:else}
       <p class="summary" data-testid="storage-summary">
         {#if loadError}<strong>Stale measurement</strong> · {/if}
-        {formatBytes(report.data_dir_bytes)} in Otto’s data folder · measured {measuredAt}
+        {formatBytes(report.data_dir_bytes)} in Otto’s data folder · measured {measuredAt}{report.outdated ? ', before the last clean-up' : ''}
         {#if report.usage_store_note}<strong> · Partial breakdown. Usage tables are unavailable.</strong>{/if}
       </p>
       {#if loadError}

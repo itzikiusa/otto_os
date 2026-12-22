@@ -16,6 +16,7 @@
   import { sectionLabel } from './sections';
   import SectionIntro from './SectionIntro.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   const providers = $derived([...new Set([...agentProviders(), 'codex', 'claude'])]);
   let provider = $state(defaultAgentProvider());
@@ -37,23 +38,28 @@
     datesAbort?.abort();
     datesAbort = null;
   });
-  async function loadDates(): Promise<void> {
+  async function loadDates(background = false): Promise<boolean> {
     const seq = ++datesSeq;
     datesAbort?.abort();
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     datesAbort = ctl;
-    failed = false;
+    if (!background) failed = false;
     try {
       const dates = await api.get<{ providers: NonNullable<typeof fetched> }>('/providers/models', ctl?.signal);
-      if (destroyed || seq !== datesSeq || ctl?.signal.aborted) return;
+      if (destroyed || seq !== datesSeq || ctl?.signal.aborted) return true;
       fetched = dates.providers;
+      failed = false;
+      return true;
     } catch {
-      if (!destroyed && seq === datesSeq && !ctl?.signal.aborted) failed = true;
+      if (!background && !destroyed && seq === datesSeq && !ctl?.signal.aborted) failed = true;
+      return false;
     } finally {
       if (datesAbort === ctl) datesAbort = null;
     }
   }
   $effect(() => { void loadDates(); });
+  // The daemon refreshes model lists on its own schedule; this reads its table.
+  usePagePoll(() => loadDates(true), 60_000);
   const models = $derived(catalog.meta?.provider_models?.[provider] ?? []);
   const delivery = accountDelivery(() => provider, () => account, () => !!caps?.steer);
   const connected = $derived(delivery.connected);

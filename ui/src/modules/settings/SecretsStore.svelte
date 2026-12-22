@@ -17,6 +17,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { daemonStatus } from './daemonStatus.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   let status = $state<SecretsStatus | null>(null);
   let loading = $state(true);
@@ -30,27 +31,31 @@
   let destroyed = false;
   onDestroy(() => { destroyed = true; ++loadSeq; });
 
-  async function load(): Promise<boolean> {
+  /** `background`: no loading state, and a failed read keeps the status. */
+  async function load(background = false): Promise<boolean> {
+    const quiet = background && !loading;
     const seq = ++loadSeq;
-    loading = true;
-    loadError = '';
+    if (!quiet) { loading = true; loadError = ''; }
     try {
       const next = await api.get<SecretsStatus>('/admin/secrets/status');
       if (destroyed || seq !== loadSeq) return false;
       status = next;
+      loadError = '';
       // The status bar chip and the nav dot read the shared copy: a Secure
       // here clears them without another read.
       daemonStatus.setSecrets(next);
       return true;
     } catch (e) {
-      if (destroyed || seq !== loadSeq) return false;
+      if (destroyed || seq !== loadSeq || quiet) return false;
       loadError = loadErrorText(e);
       return false;
     } finally {
       if (!destroyed && seq === loadSeq) loading = false;
     }
   }
-  onMount(load);
+  onMount(() => void load());
+  // Encrypted in another window, or the Keychain was unlocked.
+  usePagePoll(() => (loading || securing || resetting ? true : load(true)), 30_000);
 
   const MODE_LABEL: Record<SecretsStatus['mode'], string> = {
     plaintext: 'Plaintext file (not encrypted)',
