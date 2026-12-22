@@ -47,6 +47,13 @@ test('Phone access: a phone paired elsewhere and the serving state show without 
   assert.equal(c.devices.length, 2);
 });
 
+test('Phone access: a paired phone reads its own name again, and nothing it may not see', async () => {
+  let own = 0;
+  const c = phone({ phoneDevice: { isPairedPhone: true, refresh: async () => { own++; return true; } }, phoneApi: { status: offline, devices: offline } });
+  assert.equal(await c.refresh(), true);
+  assert.equal(own, 1);
+});
+
 test('Phone access: a failed read keeps the list; a change made here wins', async () => {
   const c = phone();
   c.phoneApi = { status: offline, devices: offline };
@@ -175,9 +182,9 @@ function storage(over: Record<string, unknown> = {}) {
   const asked: string[] = [];
   const cat = { id: 'logs', bytes: 10, retention_days: 0 };
   const c = componentFunctions(page('StorageSettings'), ['follow'], {
-    loading: false, busy: false, missed: false, loadError: '', preview: { items: [] }, storageCache: { report: null }, loadSeq: 1,
+    loading: false, busy: false, missed: false, owed: false, loadError: '', preview: { items: [] }, storageCache: { report: null }, loadSeq: 1,
     report: { computed_at: '1', outdated: false, categories: [cat] },
-    api: { get: async (url: string) => (asked.push(url), { computed_at: '1', outdated: true, categories: [{ id: 'logs', bytes: 10, retention_days: 30 }] }) },
+    api: { get: async (url: string) => (asked.push(url), { retention: { logs: 30 }, report: { computed_at: '1', outdated: true, categories: [{ id: 'logs', bytes: 10, retention_days: 30 }] } }) },
     ...over,
   });
   return { c, asked, cat };
@@ -193,11 +200,23 @@ test('Storage: follows the settings and last figures without measuring', async (
   assert.ok(c.preview, 'the preview stays');
 });
 
-test('Storage: nothing measured yet keeps what is shown; under an action it waits', async () => {
-  const { c } = storage();
-  c.api.get = async () => null;
+test('Storage: with no figures to give, the settings still show and the figures are asked for later', async () => {
+  const { c, cat } = storage();
+  c.report.categories.push({ id: 'caches', bytes: 1, retention_days: 7 });
+  c.api.get = async () => ({ retention: { logs: 30 }, report: null });
+  assert.equal(await c.follow(), true);
+  assert.equal(c.report.categories.length, 2);
+  assert.equal(cat.retention_days, 30);
+  assert.equal(c.report.categories[1].retention_days, 0, 'switched off elsewhere');
+  assert.equal(c.owed, true);
+  c.api.get = async () => ({ retention: { logs: 30 }, report: { computed_at: '2', outdated: false, categories: plain(c.report.categories) } });
   await c.follow();
-  assert.equal(c.report.categories.length, 1);
+  assert.equal(c.owed, false);
+  c.api.get = offline;
+  assert.equal(await c.follow(), false, 'and the next read waits longer');
+});
+
+test('Storage: under an action it waits', async () => {
   const busy = storage({ busy: true });
   await busy.c.follow();
   assert.equal(busy.asked.length, 0);
@@ -321,7 +340,7 @@ test('Database storage: size and run history follow quietly', async () => {
 function backup(over: Record<string, unknown> = {}) {
   const status = { repo_path: '/r', branch: 'main', head: 'a', ahead: 0, remotes: ['origin'] };
   return componentFunctions(page('GitBackup'), ['refresh'], {
-    generation: 1, busy: false, browsing: false, asking: false, repoPath: '/r', status, remote: 'origin', preview: { token: 't' }, restorePreview: null, error: 'kept',
+    generation: 1, busy: false, browsing: false, asking: false, repoPath: '/r', status, seen: status, remote: 'origin', preview: { token: 't' }, restorePreview: null, error: 'kept',
     api: { post: async () => ({ ...status, head: 'b', ahead: 1 }) },
     ...over,
   });
@@ -342,5 +361,56 @@ test('Git backup: nothing is read before a repository is shown, or while asking 
     const c = backup({ ...over, api: { post: async () => { asked++; return {}; } } });
     await c.refresh();
     assert.equal(asked, 0);
+  }
+});
+
+// ---- Providers ------------------------------------------------------------
+
+function providers(over: Record<string, unknown> = {}) {
+  const tools = (version: string) => ({ tools: [{ name: 'claude', found: true, version }] });
+  const c = componentFunctions(page('Providers'), ['follow', 'held', 'loadSettings'], {
+    formOpen: false, saving: false, savingAuto: false, savingSkip: false, missed: false, settingsLoadSeq: 0, destroyed: false, loading: false, loadError: '', loadErrorText,
+    allSettings: {}, custom: {}, defaultProvider: '', disabled: new Set(), autoUpdate: {}, lastRun: 'yesterday', skipPermissions: true, draftModel: '',
+    AUTO_UPDATE_DEFAULTS: { enabled: true },
+    api: { get: async () => ({ cli_auto_update_last_run: 'today' }) },
+    ...over,
+  });
+  c.auth = { isRoot: true, meta: tools('1.0'), followMeta: async () => { c.auth.meta = tools('2.0'); return true; }, ...(over.auth as object) };
+  return c;
+}
+
+test('Providers: after the nightly update both the run and the new CLI versions show', async () => {
+  const c = providers();
+  await c.follow();
+  assert.equal(c.lastRun, 'today');
+  assert.equal(c.auth.meta.tools[0].version, '2.0');
+  const admin = providers({ auth: { isRoot: false } });
+  await admin.follow();
+  assert.equal(admin.auth.meta.tools[0].version, '2.0', 'versions show to everyone who may open the page');
+  assert.equal(admin.lastRun, 'yesterday', 'the settings only to the owner');
+});
+
+test('Providers: a failed background read keeps the page and says nothing', async () => {
+  const c = providers({ api: { get: offline } });
+  const pending = c.follow();
+  assert.equal(c.loading, false);
+  await pending;
+  assert.equal(c.loadError, '');
+  assert.equal(c.lastRun, 'yesterday');
+  const shown = providers({ loadError: 'offline', api: { get: offline } });
+  await shown.follow();
+  assert.equal(shown.loadError, 'offline', 'an error on screen stays until a read succeeds');
+  const first = providers({ loading: true, api: { get: offline } });
+  await first.follow();
+  assert.equal(first.loadError, 'offline', 'a read that overtakes the first load reports for it');
+  assert.equal(first.loading, false);
+});
+
+test('Providers: under an open form or a save it waits, and says it is owed', async () => {
+  for (const over of [{ formOpen: true }, { saving: true }, { savingAuto: true }, { savingSkip: true }]) {
+    const c = providers(over);
+    await c.follow();
+    assert.equal(c.lastRun, 'yesterday');
+    assert.equal(c.missed, true);
   }
 });

@@ -337,6 +337,7 @@ test('AdminSessions: stale loadMore after refresh/archive toggle does not toast 
       PAGE: 200,
       MAX_PAGE: 1000,
       refreshing: false,
+      missed: false,
       sessions: [{ id: 's1' }],
       nextCursor: 'cur-1',
       loading: false,

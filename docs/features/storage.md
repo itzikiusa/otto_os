@@ -8,8 +8,9 @@ the categories where deleting old data is safe.
 
 Sizes are measured when you open the page (and when you press **Refresh**);
 nothing measures in the background, at start-up or for another page. A page
-left open follows **Automatic clean-up** settings changed in another window. When
-something was cleaned up elsewhere it keeps the last sizes and says they are
+left open follows **Automatic clean-up** settings changed in another window, also
+when Otto has no measurement to show them with (after a restart, or while it is
+measuring); the sizes on screen then stay until there is one. When something was cleaned up elsewhere it keeps the last sizes and says they are
 from before the clean-up; **Refresh** measures again. The daemon reads three
 things off its request thread and keeps the result until the next refresh or
 clean-up:

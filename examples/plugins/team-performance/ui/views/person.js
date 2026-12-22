@@ -4,7 +4,7 @@
 'use strict';
 (function () {
   const TP = window.TP;
-  const { esc, M, fmtD, fmtPct, fmtNum, fmtX, fmtDate, isNum, api, put, section, table, jiraLink, info, badge, modal, toast, sparkline, notAvailable } = TP;
+  const { esc, M, fmtD, fmtPct, fmtNum, fmtX, fmtDate, isNum, api, section, table, jiraLink, info, badge, modal, toast, sparkline, notAvailable } = TP;
 
   const GOAL_LABEL = {
     median_cycle_days: 'Median cycle (days)',
@@ -54,7 +54,7 @@
   }
 
   async function saveOverride(app, t, patch) {
-    await put('/override', { account: app.account, project: t.project || t.key.split('-')[0], key: t.key, ...patch });
+    await app.saveEdit('/override', { account: app.account, project: t.project || t.key.split('-')[0], key: t.key, ...patch });
   }
 
   function taskDialog(app, t, reload) {
@@ -205,7 +205,7 @@
               .map((tr) => ({ metric: tr.dataset.metric, target: parseFloat(tr.querySelector('.goal-target').value) }))
               .filter((g) => Number.isFinite(g.target) && g.target > 0);
             try {
-              await put('/goals', { account: app.account, assignee: id, goals });
+              await app.saveEdit('/goals', { account: app.account, assignee: id, goals });
               toast('Goals saved.', 'success');
               reload();
             } catch (e) {

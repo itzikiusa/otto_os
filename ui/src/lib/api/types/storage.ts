@@ -34,6 +34,14 @@ export interface StorageReport {
   outdated: boolean;
 }
 
+/** `GET /admin/storage?cached=true`: what a page can follow without a measurement. */
+export interface StorageCached {
+  /** Category id → days of automatic clean-up; 0 or absent = off. */
+  retention: Record<string, number>;
+  /** The last measurement, however old; `null` when there is none or one is running. */
+  report: StorageReport | null;
+}
+
 export interface StorageCleanReq {
   older_than_days: number;
   dry_run?: boolean;

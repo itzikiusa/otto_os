@@ -87,7 +87,8 @@
     if (!quiet) { allMembersLoading = true; allMembersError = ''; }
     try {
       const pairs = await Promise.all(ws.workspaces.map(async (w) => [w.id, await readMembers(w.id)] as const));
-      if (read !== membershipRead || (quiet && allMembers !== before)) return true;
+      if (read !== membershipRead) return true;
+      if (quiet && allMembers !== before) return (accessMissed = true);
       allMembers = Object.fromEntries(pairs);
       allMembersError = '';
       return true;
@@ -192,8 +193,11 @@
   // Users added/changed/removed elsewhere; a picked user removed elsewhere falls back to the first one.
   useResourceSync({ kinds: ['user'], refetch: () => loadUsers(true), openId: () => grantUserId || memberUserId, has: (id) => users.some((u) => u.id === id), onOpenDeleted: () => { grantUserId = ''; memberUserId = ''; } });
 
-  /** Grants or workspace roles changed elsewhere. */
+  /** Grants or workspace roles changed elsewhere. During a save here they are read once it ends. */
+  let accessMissed = $state(false);
+  $effect(() => { if (accessMissed && !grantSaving && !savingRoles) { accessMissed = false; void refreshAccess(); } });
   async function refreshAccess(): Promise<boolean> {
+    if (grantSaving || savingRoles) accessMissed = true;
     const read = await Promise.all([
       !grantUserId || !auth.isRoot || grantSaving || loadGrants(grantUserId, true),
       savingRoles || (membershipAxis === 'user' ? loadAllMembers(true) : !matrixWs || loadMatrix(matrixWs, true)),
@@ -202,9 +206,7 @@
   }
   usePageLiveQuery({ run: refreshAccess, on: ['resource_access_changed'], fallbackMs: 60_000 });
 
-  $effect(() => {
-    if (matrixWs === '' && ws.workspaces.length > 0) matrixWs = ws.workspaces[0].id;
-  });
+  $effect(() => { if (matrixWs === '' && ws.workspaces.length > 0) matrixWs = ws.workspaces[0].id; });
 
   $effect(() => {
     if (membershipAxis === 'workspace') {
@@ -222,7 +224,8 @@
     if (!quiet) { matrixLoading = true; matrixError = ''; }
     try {
       const m = await readMembers(id);
-      if (read !== membershipRead || matrixWs !== id || (quiet && members !== before)) return true;
+      if (read !== membershipRead || matrixWs !== id) return true;
+      if (quiet && members !== before) return (accessMissed = true);
       members = m;
       matrixError = '';
       if (allMembers[id]) allMembers = { ...allMembers, [id]: m };
@@ -246,13 +249,7 @@
   });
 
   // Moving to another user or view also dismisses the previous save receipt.
-  $effect(() => {
-    void grantUserId;
-    void membershipAxis;
-    void memberUserId;
-    void matrixWs;
-    savedIn = null;
-  });
+  $effect(() => { void [grantUserId, membershipAxis, memberUserId, matrixWs]; savedIn = null; });
 
   // Reload the grant map whenever the selected grant user changes.
   $effect(() => {
@@ -274,7 +271,8 @@
     const before = quiet ? grantMap : null;
     try {
       const resp = await api.get<UserGrantsResp>(`/users/${encodeURIComponent(id)}/grants`, undefined, { noDedupe: true });
-      if (!active() || (quiet && grantMap !== before)) return true;
+      if (!active()) return true;
+      if (quiet && grantMap !== before) return (accessMissed = true);
       const m: Record<string, Capability> = {};
       for (const g of resp.grants) m[g.feature] = g.capability as Capability;
       grantMap = m;

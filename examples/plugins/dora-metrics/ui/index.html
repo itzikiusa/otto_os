@@ -108,6 +108,7 @@
         <button class="primary" id="save-config">Save</button>
         <span class="dim">A deploy = a git tag whose name contains the pattern (case-insensitive). Prefixes are comma-separated.</span>
       </div>
+      <div id="cfg-note" class="dim" role="status"></div>
       <div id="cfg-err" class="err"></div>
     </div>
     <div id="err" class="err" role="alert"></div>
@@ -341,6 +342,7 @@
         for (const t of trends) {
           const div = document.createElement('div');
           div.className = 'card trend-chart';
+          div.dataset.key = t.key;
           div.innerHTML = `<h2>${esc(t.label)} <button class="toggle-table">table</button></h2><div class="plot"></div><div class="twin" style="display:none"></div>` +
             (t.band ? '<div class="legend"><span><i class="sw" style="background:' + t.color + '"></i>weekly median</span><span><i class="sw" style="background:' + t.color + ';opacity:.25"></i>median→p90 (window)</span></div>' : '');
           $('trends').appendChild(div);
@@ -390,38 +392,75 @@
 
       // ---- config ---------------------------------------------------------
       let cfgCache = { deploy_tag_pattern: 'deploy', branch_prefixes: { feature: [], release: [], hotfix: [] } };
-      async function loadConfig() {
-        cfgCache = await api('/config');
+      let saves = 0;
+      let formCfg = '', formFilled = ''; // the settings the form was filled with, and its text then
+      const formText = () => JSON.stringify(['tag-pattern', 'scan-depth', 'pfx-feature', 'pfx-release', 'pfx-hotfix'].map((id) => String($(id).value)));
+      function fillForm(cfg) {
+        cfgCache = cfg;
         $('tag-pattern').value = cfgCache.deploy_tag_pattern;
         $('scan-depth').value = cfgCache.scan_depth;
         $('pfx-feature').value = (cfgCache.branch_prefixes.feature || []).join(', ');
         $('pfx-release').value = (cfgCache.branch_prefixes.release || []).join(', ');
         $('pfx-hotfix').value = (cfgCache.branch_prefixes.hotfix || []).join(', ');
+        formCfg = JSON.stringify(cfg);
+        formFilled = formText();
+        $('cfg-note').textContent = '';
+      }
+      /** Settings as they are now: an open form, or one with typed text, stays. */
+      function followConfig(cfg) {
+        const untouched = !$('config-card').classList.contains('open') && formText() === formFilled;
+        if (!formCfg || untouched) return fillForm(cfg);
+        cfgCache = cfg;
+        const note = JSON.stringify(cfg) === formCfg ? '' : 'Settings were saved in another window. What you typed here is kept; saving replaces those changes.';
+        if ($('cfg-note').textContent !== note) $('cfg-note').textContent = note;
       }
       $('gear').onclick = () => $('config-card').classList.toggle('open');
       $('save-config').onclick = async () => {
         $('cfg-err').textContent = '';
+        saves++; // a look under way still has the settings from before
         const list = (id) => $(id).value.split(',').map((s) => s.trim()).filter(Boolean);
         try {
-          cfgCache = await api('/config', { method: 'PUT', body: JSON.stringify({
+          fillForm(await api('/config', { method: 'PUT', body: JSON.stringify({
             deploy_tag_pattern: $('tag-pattern').value.trim(),
             scan_depth: parseInt($('scan-depth').value, 10) || 5000,
             branch_prefixes: { feature: list('pfx-feature'), release: list('pfx-release'), hotfix: list('pfx-hotfix') },
-          }) });
+          }) }));
           $('config-card').classList.remove('open');
-          run();
+          await run();
         } catch (e) { $('cfg-err').textContent = e.message; }
       };
 
       // ---- actions --------------------------------------------------------
+      let runs = 0;       // a read the person asked for wins over any other
+      let failed = false; // the last one of those
+      let took = 0;       // ms, of the last metrics read
+      let shown = '';     // what is on screen
+      const NO_REPOS = '<p class="dim">No git repos registered. Add one in Git first.</p>';
+      async function readMetrics(repo, days) {
+        const started = Date.now();
+        const m = await api(`/metrics?repo=${encodeURIComponent(repo)}&days=${days}`);
+        took = Date.now() - started;
+        return m;
+      }
+      const mark = (m) => JSON.stringify([m, cfgCache.deploy_tag_pattern]);
       async function run() {
+        const mine = ++runs;
+        failed = false;
         err('');
         const repo = $('repo').value, days = $('days').value;
         if (!repo) return;
         $('out').classList.add('loading'); // hold previous render, no skeleton flash
         try {
-          render(await api(`/metrics?repo=${encodeURIComponent(repo)}&days=${days}`));
-        } catch (e) { $('out').classList.remove('loading'); err(e.message); }
+          const m = await readMetrics(repo, days);
+          if (mine !== runs) return;
+          shown = mark(m);
+          render(m);
+        } catch (e) {
+          if (mine !== runs) return;
+          failed = true;
+          $('out').classList.remove('loading');
+          err(e.message);
+        }
       }
       async function analyze() {
         err('');
@@ -430,7 +469,7 @@
         $('analyze').disabled = true;
         try {
           const r = await api('/analyze', { method: 'POST', body: JSON.stringify({ repo, days: parseInt(days, 10) }) });
-          $('out').insertAdjacentHTML('afterbegin', `<div class="card"><h2>AI analysis</h2><pre>${esc(r.summary)}</pre></div>`);
+          $('out').insertAdjacentHTML('afterbegin', `<div class="card analysis"><h2>AI analysis</h2><pre>${esc(r.summary)}</pre></div>`);
         } catch (e) { err(e.message); }
         $('analyze').disabled = false;
       }
@@ -439,7 +478,70 @@
       $('days').onchange = run;
       $('repo').onchange = run;
       let resizeT = null;
-      window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => LAST && render(LAST), 200); });
+      window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => LAST && redraw(LAST), 200); });
+
+      // ---- changes made elsewhere -----------------------------------------
+      // New tags and merges, settings saved in another window, repos added in
+      // Otto. The metrics come from `git log` over up to "scan depth" commits of
+      // each repo, so the next look waits a minute or 50 times as long as the
+      // last read took, longer after a failure, and until the page is visible.
+      let lookT = null, fails = 0, due = false;
+      function plan() {
+        clearTimeout(lookT);
+        lookT = setTimeout(follow, Math.max(60000, took * 50) * 2 ** Math.min(fails, 3));
+      }
+      async function follow() {
+        due = document.hidden;
+        if (due) return;
+        try { await look(); fails = 0; } catch { fails++; }
+        plan();
+      }
+      document.addEventListener('visibilitychange', () => (due && !document.hidden ? follow() : undefined));
+      async function look() {
+        const asked = runs + saves;
+        const [repos, cfg] = await Promise.all([api('/repos'), api('/config')]);
+        if (asked !== runs + saves) return;
+        showRepos(repos);
+        followConfig(cfg);
+        const repo = $('repo').value, days = $('days').value;
+        if (!repo) return;
+        const m = await readMetrics(repo, days);
+        if (asked !== runs + saves) return;
+        if (failed) { failed = false; err(''); }
+        // Selected text would be lost: the next look tries again.
+        if (mark(m) === shown || !window.getSelection().isCollapsed) return;
+        shown = mark(m);
+        redraw(m);
+      }
+      function showRepos(repos) {
+        const select = $('repo');
+        const html = repos.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('') +
+          (repos.length > 1 ? '<option value="all">All repos</option>' : '');
+        if (!repos.length) { LAST = null; shown = ''; $('out').innerHTML = NO_REPOS; }
+        if (html === reposHtml || document.activeElement === select) return;
+        const chosen = select.value;
+        select.innerHTML = reposHtml = html;
+        if (chosen && (chosen === 'all' ? repos.length > 1 : repos.some((r) => String(r.id) === chosen))) select.value = chosen;
+      }
+      let reposHtml = '';
+      /** Draw again around the reader: the AI analysis, the charts shown as
+       *  tables, focus and scroll position stay. */
+      function redraw(m) {
+        const out = $('out'), page = document.scrollingElement, at = page.scrollTop;
+        const analyses = [...out.querySelectorAll('.analysis')];
+        const cards = () => [...out.querySelectorAll('.trend-chart')];
+        const tables = cards().filter((c) => c.querySelector('.plot').style.display === 'none').map((c) => c.dataset.key);
+        const focused = cards().find((c) => c.contains(document.activeElement));
+        $('tip').style.display = 'none';
+        render(m);
+        for (const c of cards()) {
+          const toggle = c.querySelector('.toggle-table');
+          if (tables.includes(c.dataset.key)) toggle.onclick();
+          if (focused && focused.dataset.key === c.dataset.key) toggle.focus({ preventScroll: true });
+        }
+        out.prepend(...analyses);
+        page.scrollTop = at;
+      }
 
       // ---- boot -----------------------------------------------------------
       window.addEventListener('message', async (ev) => {
@@ -451,12 +553,11 @@
         if (window.parent !== window) window.parent.postMessage({ type: 'otto:ready' }, '*');
         try {
           const repos = await api('/repos');
-          $('repo').innerHTML = repos.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('') +
-            (repos.length > 1 ? '<option value="all">All repos</option>' : '');
-          await loadConfig();
-          if (repos.length) run();
-          else $('out').innerHTML = '<p class="dim">No git repos registered. Add one in Git first.</p>';
-        } catch (e) { err(e.message); }
+          showRepos(repos);
+          followConfig(await api('/config'));
+          if (repos.length) await run();
+        } catch (e) { failed = true; err(e.message); }
+        plan();
       });
     </script>
   </body>

@@ -16,10 +16,11 @@ const plain = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 function sessions(loaded: number) {
   const urls: string[] = [];
   const row = (i: number) => ({ id: `s${i}`, title: `T${i}`, status: 'idle', live: true });
-  const c = componentFunctions(page('AdminSessions'), ['load', 'onSessionEvent', 'overviewUrl'], {
+  const c = componentFunctions(page('AdminSessions'), ['load', 'follow', 'act', 'terminate', 'remove', 'onSessionEvent', 'overviewUrl'], {
     sessions: Array.from({ length: loaded }, (_, i) => row(i)), selected: new Set(['s1']),
     generation: 0, moreSeq: 0, loadingMore: false, loading: false, loadError: '', nextCursor: 'c', includeArchived: false,
-    refreshing: false, busy: new Set(), bulkBusy: false, URLSearchParams, loadErrorText,
+    refreshing: false, missed: false, destroyed: false, busy: new Set(), bulkBusy: false, URLSearchParams, loadErrorText,
+    confirmer: { ask: async () => true }, toasts: { success() {} }, toastError() {},
     PAGE: 200, MAX_PAGE: 1000,
     api: { get: async (url: string) => (urls.push(url), { sessions: [row(99), ...Array.from({ length: loaded }, (_, i) => row(i))], next_cursor: 'c2' }) },
   });
@@ -60,6 +61,25 @@ test('Sessions: a background read that overtakes the first load finishes it', as
   await c.load(true);
   assert.equal(c.loading, false);
   assert.equal(c.sessions.length, 1);
+});
+
+test('Sessions: a change that arrives under an action is read once the action ends, also when it fails', async () => {
+  const { c, urls } = sessions(3);
+  const slow = deferred<object>();
+  c.api.post = () => slow.promise;
+  const pending = c.terminate('s1', 'T1');
+  await new Promise((r) => setImmediate(r)); // past the question
+  assert.equal(c.busy.size, 1);
+  assert.equal(await c.follow(), true);
+  assert.equal(urls.length, 0, 'not under the action');
+  slow.reject(new Error('refused'));
+  await pending;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(urls.length, 1);
+  assert.equal(c.sessions.length, 4);
+  c.api.post = async () => { throw new Error('refused'); };
+  await c.terminate('s1', 'T1');
+  assert.equal(urls.length, 1, 'nothing was missed');
 });
 
 test('Sessions: a status change is applied in place; an end is read again', () => {
@@ -266,7 +286,7 @@ function users(over: Record<string, unknown> = {}) {
     auth: { isRoot: true }, grantUserId: 'u1', grantRead: 0, grantLoading: false, grantError: '', grantSaving: false, grantMap: { git: 'view' },
     membershipAxis: 'workspace', matrixWs: 'w1', membershipRead: 0, matrixLoading: false, matrixError: '', members: [], allMembers: {},
     allMembersLoading: false, allMembersError: '', savingRoles: false, ws: { workspaces: [{ id: 'w1' }] }, loadErrorText,
-    users: [], usersSeq: 0, loading: false, loadError: '',
+    users: [], usersSeq: 0, loading: false, loadError: '', accessMissed: false,
     readMembers: async () => [{ user_id: 'u1', role: 'editor' }],
     api: { get: async () => ({ grants: [{ feature: 'git', capability: 'edit' }] }) },
     ...over,
@@ -293,6 +313,18 @@ test('Users: a background read never replaces a list that a save here just chang
   slow.resolve({ grants: [] });
   await pending;
   assert.equal(c.grantMap.git, 'admin');
+  assert.equal(c.accessMissed, true, 'the dropped answer is owed');
+});
+
+test('Users: access changed elsewhere during a save here is read once the save is done', async () => {
+  for (const over of [{ grantSaving: true }, { savingRoles: true }]) {
+    const c = users(over);
+    await c.refreshAccess();
+    assert.equal(c.accessMissed, true);
+  }
+  const idle = users();
+  await idle.refreshAccess();
+  assert.equal(idle.accessMissed, false);
 });
 
 test('Users: a failed background read keeps the grants and shows no error', async () => {

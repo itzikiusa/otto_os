@@ -482,6 +482,42 @@ test('scope goals: PUT team + role goals, overview evaluates them directionally'
   assert.equal(bad.status, 400);
 });
 
+test('scan status tells an open page that settings, people, goals or overrides changed', async () => {
+  const look = async () => {
+    const { json } = await api('GET', '/scan/status?account=acc1');
+    return { saved: json.saved, edits: json.edits };
+  };
+  const first = await look();
+  assert.ok(first.saved && first.edits);
+  assert.deepEqual(await look(), first, 'reading changes nothing');
+
+  const steps = [
+    ['saved', 'PUT', '/config', { hours_per_day: 7 }],
+    ['saved', 'PUT', '/people', { account: 'acc1', people: { 'u-bob': { role: 'QA' } } }],
+    ['edits', 'PUT', '/override', { account: 'acc1', project: 'TP', key: 'TP-2', outlier: true }],
+    ['edits', 'PUT', '/goals', { account: 'acc1', assignee: 'u-bob', goals: [{ metric: 'median_cycle_days', target: 2 }] }],
+    ['edits', 'PUT', '/goals/scope', { account: 'acc1', team: [{ metric: 'median_cycle_days', target: 9 }], roles: {} }],
+  ];
+  let last = first;
+  for (const [kind, method, url, body] of steps) {
+    assert.equal((await api(method, url, body)).status, 200);
+    const now = await look();
+    const other = kind === 'saved' ? 'edits' : 'saved';
+    assert.notEqual(now[kind], last[kind], url);
+    assert.equal(now[other], last[other], url);
+    last = now;
+  }
+
+  // A scan writes people and goal snapshots of its own: nobody edited those.
+  await api('POST', '/scan', { account: 'acc1', projects: ['TP'] });
+  await waitScanDone();
+  assert.deepEqual(await look(), last);
+
+  await api('PUT', '/config', { hours_per_day: 8 });
+  await api('PUT', '/people', { account: 'acc1', people: { 'u-bob': { role: '' } } });
+  await api('PUT', '/override', { account: 'acc1', project: 'TP', key: 'TP-2', outlier: false });
+});
+
 test('3-level estimates flow into tasks (AI estimate -> per-dev -> actual)', async () => {
   const { json: v } = await api('GET', '/assignee?account=acc1&projects=TP&assignee=u-alice');
   const done = v.completed.find((x) => x.key === 'TP-1');
