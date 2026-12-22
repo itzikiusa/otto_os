@@ -6,6 +6,7 @@
 // pane's default selection per run state (§4.4). The ring (runOrbit.ts) is
 // built from the same entries, so the two never disagree. Pure; unit-tested in
 // ui/unit/workflowStepOrder.test.ts.
+import { workingAgents } from '../../../lib/runtimeAgents.ts';
 import type { ChildThread, ChildThreadStatus, NodeRunState, RunState, RuntimeSession, WorkflowCheckpoint, WorkflowGraph } from '../../../lib/api/types';
 
 /** A step's time bar inside the run's clock, in percent; clamped so a retry
@@ -310,7 +311,7 @@ export function runtimeChildStatus(
 ): ChildThreadStatus {
   if (s.status === 'awaiting_permission') return 'needs_you';
   if (s.status === 'working' || s.status === 'starting') return 'running';
-  if (s.status !== 'closed' && (s.background_tasks?.length ?? 0) > 0) return 'running';
+  if (s.status !== 'closed' && workingAgents(s.background_tasks) > 0) return 'running';
   if (s.last_turn_status === 'failed') return 'error';
   if (s.last_turn_status === 'interrupted') return 'skipped';
   if (s.last_turn_status === 'completed' || s.status === 'closed') return 'success';

@@ -448,12 +448,15 @@ fn a_child_whose_file_is_missing_is_looked_for_less_and_less_often() {
     f.turn(ROOT, 1, "task_started");
     let mut w = f.codex(true);
     f.activity(ROOT, 2, "started", KID);
+    // Its id says when it began: for a minute it counts without a file.
     for s in (2..=100).step_by(2) {
-        assert_eq!(w.poll(f.at(s)), 0);
+        assert_eq!(w.poll(f.at(s)), usize::from(s < 60), "{s} s");
     }
     f.turn(KID, 101, "task_started");
     assert_eq!(w.poll(f.at(102)), 0, "looked for a moment ago");
-    assert_eq!(w.poll(f.at(162)), 1);
+    assert_eq!(w.poll(f.at(104)), 0);
+    w.look_again();
+    assert_eq!(w.poll(f.at(106)), 1, "asked to look now");
 }
 
 #[test]

@@ -14,7 +14,7 @@ fn at(s: i64) -> SystemTime {
 struct Db {
     dir: tempfile::TempDir,
     db: SqliteConnection,
-    claims: OpencodeRoots,
+    shared: OpencodeRoots,
     n: i64,
 }
 
@@ -37,11 +37,11 @@ impl Db {
         ] {
             sqlx::query(sql).execute(&mut db).await.unwrap();
         }
-        let claims = OpencodeRoots::default();
+        let shared = OpencodeRoots::default();
         Self {
             dir,
             db,
-            claims,
+            shared,
             n: 0,
         }
     }
@@ -50,14 +50,14 @@ impl Db {
         self.dir.path().join("opencode.db")
     }
 
-    fn watch(&self, owner: &str) -> OpencodeWatch {
-        self.watch_as(owner, false, None)
+    fn watch(&self) -> OpencodeWatch {
+        self.watch_as(false, None)
     }
 
-    fn watch_as(&self, owner: &str, adopted: bool, named: Option<&str>) -> OpencodeWatch {
-        let who = (Id::from(owner), Arc::clone(&self.claims));
+    fn watch_as(&self, adopted: bool, named: Option<&str>) -> OpencodeWatch {
+        let shared = Arc::clone(&self.shared);
         let named = named.map(str::to_string);
-        OpencodeWatch::new(self.path(), CWD, at(0), adopted, named, who)
+        OpencodeWatch::new(self.path(), CWD, at(0), adopted, named, shared)
     }
 
     async fn session_in(&mut self, id: &str, parent: Option<&str>, dir: &str, s: i64) {
@@ -89,9 +89,29 @@ impl Db {
             .unwrap();
     }
 
+    /// A person's message.
     async fn prompt(&mut self, session: &str, s: i64) {
+        let text = serde_json::json!({"type": "text", "text": "Go."});
+        self.user(session, s, text).await;
+    }
+
+    async fn user(&mut self, session: &str, s: i64, part: serde_json::Value) {
         self.message(session, s, serde_json::json!({"role": "user"}))
             .await;
+        let message = format!("msg_{:04}", self.n);
+        self.part_of(&message, session, s, part).await;
+    }
+
+    /// What wakes the parent when its agent is done: OpenCode's own form, and
+    /// that of the plugin whose task tool returns at once.
+    async fn machine_message(&mut self, session: &str, s: i64, form: usize) {
+        let part = [
+            serde_json::json!({"type": "text", "synthetic": true, "text": "Done."}),
+            serde_json::json!({"type": "text", "text":
+                "<system-reminder>\nDone.\n</system-reminder>\n<!-- OMO_INTERNAL_INITIATOR -->"}),
+            serde_json::json!({"type": "compaction", "auto": true}),
+        ];
+        self.user(session, s, part[form].clone()).await;
     }
 
     /// A finished reply; "tool-calls" goes on after the tools ran.
@@ -104,12 +124,18 @@ impl Db {
     }
 
     async fn part(&mut self, session: &str, s: i64) {
+        self.part_of("m", session, s, serde_json::json!({})).await;
+    }
+
+    async fn part_of(&mut self, message: &str, session: &str, s: i64, data: serde_json::Value) {
         self.n += 1;
-        sqlx::query("INSERT INTO part VALUES (?, 'm', ?, ?, ?, '{}')")
+        sqlx::query("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)")
             .bind(format!("prt_{:04}", self.n))
+            .bind(message)
             .bind(session)
             .bind(ms(at(s)))
             .bind(ms(at(s)))
+            .bind(data.to_string())
             .execute(&mut self.db)
             .await
             .unwrap();
@@ -117,17 +143,27 @@ impl Db {
 
     /// Somebody sends a message from `w`'s terminal, which starts `root`.
     async fn send(&mut self, w: &mut OpencodeWatch, root: &str, s: i64) {
-        w.note_input(None, at(s - 1));
+        w.note_input(None, None, at(s - 1));
         self.session(root, None, s).await;
         self.prompt(root, s).await;
-        w.note_input(Some(at(s)), at(s + 1));
+        enters(w, s, s + 1);
     }
+}
+
+/// The tick at second `s`: nobody ever typed.
+fn rests(w: &mut OpencodeWatch, s: i64) {
+    w.note_input(None, None, at(s));
+}
+
+/// The tick at second `s`: Enter was pressed at second `enter`.
+fn enters(w: &mut OpencodeWatch, enter: i64, s: i64) {
+    w.note_input(Some(at(enter)), Some(at(enter)), at(s));
 }
 
 #[tokio::test]
 async fn a_child_works_until_its_last_reply() {
     let mut db = Db::new().await;
-    let mut w = db.watch("a");
+    let mut w = db.watch();
     assert_eq!(w.poll(at(1)).await, 0);
     db.send(&mut w, "root", 5).await;
     assert_eq!(w.poll(at(6)).await, 0);
@@ -158,25 +194,44 @@ async fn a_child_works_until_its_last_reply() {
 #[tokio::test]
 async fn the_probe_tells_the_watch_when_somebody_typed() {
     use crate::manager::child_agents::ChildProbe;
-    use crate::manager::status_classify::Clock;
+    use crate::manager::status_classify::{Clock, Reading};
     let mut db = Db::new().await;
-    let mut probe = ChildProbe::opencode(db.watch("a"));
+    let mut probe = ChildProbe::opencode(db.watch());
     let zero = std::time::Instant::now();
     let clock = |s: i64| Clock {
         now: zero + Duration::from_secs(s as u64),
         wall: at(s),
     };
-    assert_eq!(probe.working(None, true, None, clock(1)).await, 0);
+    let reading = |moved, enter| Reading {
+        current: otto_core::domain::SessionStatus::Idle,
+        moved,
+        last_input: enter,
+        last_enter: enter,
+        quiet_for: Duration::ZERO,
+        burst: false,
+        touched: true,
+    };
+    assert_eq!(probe.working(None, &reading(true, None), clock(1)).await, 0);
     db.session("other", None, 2).await;
     db.prompt("other", 2).await;
     db.session("stranger", Some("other"), 2).await;
-    assert_eq!(probe.working(None, true, None, clock(3)).await, 0);
+    assert_eq!(probe.working(None, &reading(true, None), clock(3)).await, 0);
     db.session("root", None, 20).await;
     db.prompt("root", 20).await;
     let typed = Some(clock(20).now);
-    assert_eq!(probe.working(None, false, typed, clock(21)).await, 0);
+    assert_eq!(
+        probe.working(None, &reading(true, None), clock(19)).await,
+        0
+    );
+    let r = reading(false, typed);
+    assert_eq!(probe.working(None, &r, clock(21)).await, 0, "not read");
     db.session("kid", Some("root"), 22).await;
-    assert_eq!(probe.working(None, true, typed, clock(23)).await, 1);
+    let r = reading(true, typed);
+    assert_eq!(
+        probe.working(None, &r, clock(25)).await,
+        1,
+        "not other's too"
+    );
 }
 
 /// A recorded run with the plugin whose task tool returns at once: the parent's
@@ -204,7 +259,7 @@ async fn a_session_works_without_a_gap_while_its_agent_does() {
     // Both phases of the 2 s tick.
     for phase in [0, 1] {
         let mut db = Db::new().await;
-        let children = ChildProbe::opencode(db.watch("a"));
+        let children = ChildProbe::opencode(db.watch());
         let judge = Judge::new("opencode", None, Some(children));
         let mut t = Ticks::new(judge, at(0));
         let mut done = Vec::new();
@@ -258,7 +313,7 @@ async fn a_session_works_without_a_gap_while_its_agent_does() {
 #[tokio::test]
 async fn a_child_of_a_child_counts() {
     let mut db = Db::new().await;
-    let mut w = db.watch("a");
+    let mut w = db.watch();
     db.send(&mut w, "root", 5).await;
     db.session("kid", Some("root"), 6).await;
     db.session("grandkid", Some("kid"), 7).await;
@@ -270,18 +325,227 @@ async fn a_child_of_a_child_counts() {
 #[tokio::test]
 async fn two_terminals_in_one_folder_are_told_apart() {
     let mut db = Db::new().await;
-    let (mut a, mut b) = (db.watch("a"), db.watch("b"));
+    let (mut a, mut b) = (db.watch(), db.watch());
     db.send(&mut a, "root-a", 5).await;
-    b.note_input(None, at(6));
+    rests(&mut b, 6);
     db.session("kid", Some("root-a"), 7).await;
     assert_eq!((a.poll(at(8)).await, b.poll(at(8)).await), (1, 0));
     // Both have a session now.
     db.send(&mut b, "root-b", 30).await;
-    a.note_input(Some(at(5)), at(31));
+    enters(&mut a, 5, 31);
     assert_eq!((a.poll(at(32)).await, b.poll(at(32)).await), (1, 0));
     db.session("kid-b", Some("root-b"), 33).await;
     db.reply("kid", 34, "stop").await;
     assert_eq!((a.poll(at(35)).await, b.poll(at(35)).await), (0, 1));
+}
+
+/// Somebody types in one terminal for a minute. Meanwhile an agent of the other
+/// one ends, and a message no person wrote wakes its parent.
+#[tokio::test]
+async fn typing_here_does_not_take_another_terminals_session() {
+    for form in 0..3 {
+        let mut db = Db::new().await;
+        let (mut a, mut b) = (db.watch(), db.watch());
+        db.send(&mut a, "root-a", 5).await;
+        db.send(&mut b, "root-b", 20).await;
+        db.session("kid-b", Some("root-b"), 22).await;
+        for s in (28..160).step_by(2) {
+            // A letter every tick, and Enter right before that message.
+            let typed = (40..=100).contains(&s).then(|| at(s));
+            let enter = [5, 40, 68][usize::from(s >= 40) + usize::from(s >= 68)];
+            a.note_input(typed, Some(at(enter)), at(s));
+            enters(&mut b, 20, s);
+            if s == 70 {
+                db.machine_message("root-b", 69, form).await;
+            }
+            let counts = (a.poll(at(s)).await, b.poll(at(s)).await);
+            assert_eq!(counts, (0, 1), "form {form}, {s} s");
+        }
+    }
+}
+
+/// The same right after a daemon restart, before anyone types in the other
+/// terminal: it must not read idle while its agent works.
+#[tokio::test]
+async fn a_kept_terminal_does_not_lose_its_agents_to_typing_elsewhere() {
+    for form in 0..3 {
+        let mut db = Db::new().await;
+        for root in ["root-a", "root-b"] {
+            db.session(root, None, 5).await;
+            db.prompt(root, 5).await;
+        }
+        db.session("kid-b", Some("root-b"), 6).await;
+        let mut a = db.watch_as(true, None);
+        let mut b = db.watch_as(true, None);
+        for s in (28..160).step_by(2) {
+            let typed = (40..=100).contains(&s).then(|| at(s));
+            a.note_input(typed, typed, at(s));
+            rests(&mut b, s);
+            if s == 70 {
+                db.machine_message("root-b", 69, form).await;
+            }
+            a.poll(at(s)).await;
+            assert_eq!(b.poll(at(s)).await, 1, "form {form}, {s} s");
+        }
+    }
+}
+
+/// Both get their prompt at almost the same time.
+#[tokio::test]
+async fn prompts_a_moment_apart_are_told_apart() {
+    let ms_at = |t: i64| at(0) + Duration::from_millis(t as u64);
+    // A's Enter comes at 5000 ms, B's message 100 ms after its own Enter.
+    for (enter_b, message_a, told) in [
+        (5_300, 5_100, true),
+        (5_100, 5_050, true),
+        (5_100, 5_400, false),
+    ] {
+        let mut db = Db::new().await;
+        let (mut a, mut b) = (db.watch(), db.watch());
+        for (root, t) in [("root-a", message_a), ("root-b", enter_b + 100)] {
+            db.session(root, None, 5).await;
+            db.prompt(root, 5).await;
+            sqlx::query("UPDATE message SET time_created = ? WHERE session_id = ?")
+                .bind(ms(ms_at(t)))
+                .bind(root)
+                .execute(&mut db.db)
+                .await
+                .unwrap();
+        }
+        for (w, enter) in [(&mut a, 5_000), (&mut b, enter_b)] {
+            rests(w, 4);
+            w.note_input(Some(ms_at(enter)), Some(ms_at(enter)), at(6));
+        }
+        db.session("kid-b", Some("root-b"), 7).await;
+        for s in (8..40).step_by(2) {
+            let what = format!("B {enter_b}, message {message_a}, {s} s");
+            assert_eq!(b.poll(at(s)).await, 1, "{what}");
+            let counted = a.poll(at(s)).await;
+            if s >= 12 {
+                assert_eq!(counted, usize::from(!told), "{what}");
+            }
+        }
+        // The next message settles it.
+        db.prompt("root-b", 50).await;
+        enters(&mut b, 50, 51);
+        enters(&mut a, 5, 51);
+        assert_eq!(b.poll(at(56)).await, 1);
+        assert_eq!(a.poll(at(56)).await, 0);
+    }
+}
+
+/// OpenCode can open the session of another terminal. One message proves
+/// little, two that the other terminal did not send do.
+#[tokio::test]
+async fn a_terminal_that_goes_on_in_anothers_session_counts_its_agents() {
+    let mut db = Db::new().await;
+    let (mut a, mut b) = (db.watch(), db.watch());
+    db.send(&mut a, "root-a", 5).await;
+    db.send(&mut b, "root-b", 20).await;
+    enters(&mut a, 5, 24);
+    assert_eq!((a.poll(at(25)).await, b.poll(at(25)).await), (0, 0));
+    db.session("kid", Some("root-a"), 26).await;
+    for (s, seen) in [(30, 0), (50, 1)] {
+        db.prompt("root-a", s).await;
+        enters(&mut b, s, s + 1);
+        enters(&mut a, 5, s + 1);
+        assert_eq!(b.poll(at(s + 6)).await, seen, "{s} s");
+    }
+    assert_eq!(a.poll(at(60)).await, 1, "it may still show it");
+    // A terminal that is gone claims nothing.
+    drop(b);
+    assert_eq!(db.shared.claims.len(), 0);
+}
+
+/// A row in Otto's own database.
+async fn row() -> (SessionsRepo, Session) {
+    let (_, repo, ws, user) = crate::manager::tests::test_manager().await;
+    let new = otto_state::NewSession {
+        workspace_id: ws.id,
+        kind: otto_core::domain::SessionKind::Agent,
+        provider: "opencode".into(),
+        title: "t".into(),
+        cwd: CWD.into(),
+        provider_session_id: None,
+        connection_id: None,
+        created_by: user,
+        meta: serde_json::json!({}),
+    };
+    let session = repo.create(new).await.unwrap();
+    (repo, session)
+}
+
+/// A daemon restart: the process goes on, and nobody types afterwards.
+#[tokio::test]
+async fn a_kept_terminal_still_knows_its_session() {
+    let mut db = Db::new().await;
+    let ((repo_a, row_a), (repo_b, row_b)) = (row().await, row().await);
+    let mut a = db.watch().kept_in(&repo_a, &row_a);
+    let mut b = db.watch().kept_in(&repo_b, &row_b);
+    db.send(&mut a, "root-a", 5).await;
+    db.send(&mut b, "root-b", 20).await;
+    enters(&mut a, 5, 22);
+    db.session("kid-b", Some("root-b"), 22).await;
+    assert_eq!((a.poll(at(26)).await, b.poll(at(26)).await), (0, 1));
+
+    db.shared = OpencodeRoots::default();
+    let row_a = repo_a.get(&row_a.id).await.unwrap();
+    let row_b = repo_b.get(&row_b.id).await.unwrap();
+    let mut a = db.watch_as(true, None).kept_in(&repo_a, &row_a);
+    let mut b = db.watch_as(true, None).kept_in(&repo_b, &row_b);
+    assert_eq!((a.poll(at(60)).await, b.poll(at(60)).await), (0, 1));
+    // Another process of the same session starts without them.
+    let new = Arc::clone(&db.shared);
+    let new = OpencodeWatch::new(db.path(), CWD, at(70), false, None, new);
+    assert!(new.kept_in(&repo_b, &row_b).own.is_empty());
+}
+
+/// Otto's own threads run in the same database, and in no terminal.
+#[tokio::test]
+async fn the_agents_of_a_structured_thread_are_not_a_terminals() {
+    let mut db = Db::new().await;
+    db.session("ses_thread", None, 5).await;
+    db.prompt("ses_thread", 5).await;
+    db.session("kid", Some("ses_thread"), 6).await;
+    let (repo, row) = row().await;
+    let mut w = db.watch_as(true, None).kept_in(&repo, &row);
+    assert_eq!(w.poll(at(8)).await, 1);
+    sqlx::query(
+        "INSERT INTO agent_runtime_sessions (id, workspace_id, provider, title, cwd, \
+         native_thread_id, created_by, created_at, last_active_at) \
+         VALUES ('t', ?, 'opencode', 't', ?, 'ses_thread', ?, '', '')",
+    )
+    .bind(&row.workspace_id)
+    .bind(CWD)
+    .bind(&row.created_by)
+    .execute(&repo.pool())
+    .await
+    .unwrap();
+    db.reply("ses_thread", 9, "stop").await;
+    assert_eq!(w.poll(at(10)).await, 0);
+}
+
+/// The terminal stands still from the last answer on, and the agent appears a
+/// moment later: it is seen before the row may leave Working.
+#[tokio::test]
+async fn the_last_look_before_idle_is_a_fresh_one() {
+    use crate::manager::child_agents::ChildProbe;
+    use crate::manager::status_classify::{tests::Ticks, Judge};
+    use otto_core::domain::SessionStatus::Working;
+    let mut db = Db::new().await;
+    let children = ChildProbe::opencode(db.watch());
+    let mut t = Ticks::new(Judge::new("opencode", None, Some(children)), at(0));
+    t.tick(2, false).await;
+    t.input = Some(4);
+    db.session("root", None, 4).await;
+    db.prompt("root", 4).await;
+    for s in (4..=20).step_by(2) {
+        assert_eq!(t.tick(s, true).await.status, Working);
+    }
+    db.session("kid", Some("root"), 21).await;
+    for s in (22..60).step_by(2) {
+        assert_eq!(t.tick(s, false).await.status, Working, "{s} s");
+    }
 }
 
 /// Typed something that no message follows: it may be the one that started the
@@ -289,16 +553,16 @@ async fn two_terminals_in_one_folder_are_told_apart() {
 #[tokio::test]
 async fn a_terminal_otto_cannot_place_counts_the_child_nobody_claims() {
     let mut db = Db::new().await;
-    let mut a = db.watch("a");
+    let mut a = db.watch();
     db.session("root", None, 40).await;
     db.prompt("root", 40).await;
     db.session("kid", Some("root"), 41).await;
     assert_eq!(a.poll(at(42)).await, 0, "nobody typed here");
-    a.note_input(Some(at(10)), at(43));
+    enters(&mut a, 10, 43);
     assert_eq!(a.poll(at(44)).await, 1);
-    let mut b = db.watch("b");
-    b.note_input(None, at(39));
-    b.note_input(Some(at(40)), at(41));
+    let mut b = db.watch();
+    rests(&mut b, 39);
+    enters(&mut b, 40, 41);
     assert_eq!(b.poll(at(45)).await, 1);
     assert_eq!(a.poll(at(46)).await, 0, "it is the other terminal's");
 }
@@ -309,7 +573,7 @@ async fn a_terminal_kept_through_a_daemon_restart_still_counts_its_children() {
     db.session("root", None, 5).await;
     db.prompt("root", 5).await;
     db.session("kid", Some("root"), 6).await;
-    let mut w = db.watch_as("a", true, None);
+    let mut w = db.watch_as(true, None);
     assert_eq!(w.poll(at(100)).await, 1);
 }
 
@@ -320,10 +584,10 @@ async fn a_resumed_session_counts_only_what_this_process_started() {
     db.session("root", None, -9000).await;
     db.session("old", Some("root"), -8000).await;
     db.prompt("old", -8000).await;
-    let mut w = db.watch("a");
-    w.note_input(None, at(3));
+    let mut w = db.watch();
+    rests(&mut w, 3);
     db.prompt("root", 4).await;
-    w.note_input(Some(at(4)), at(5));
+    enters(&mut w, 4, 5);
     assert_eq!(w.poll(at(6)).await, 0);
     db.session("kid", Some("root"), 7).await;
     assert_eq!(w.poll(at(8)).await, 1);
@@ -341,15 +605,15 @@ async fn a_session_named_on_the_command_line_is_the_terminals() {
     db.session("kid", Some("ses_1"), 5).await;
     db.session("other", None, 5).await;
     db.session("stranger", Some("other"), 6).await;
-    let mut w = db.watch_as("a", false, Some("ses_1"));
+    let mut w = db.watch_as(false, Some("ses_1"));
     assert_eq!(w.poll(at(7)).await, 1);
 }
 
 #[tokio::test]
 async fn a_session_in_another_folder_is_not_the_terminals() {
     let mut db = Db::new().await;
-    let mut w = db.watch("a");
-    w.note_input(Some(at(5)), at(6));
+    let mut w = db.watch();
+    enters(&mut w, 5, 6);
     db.session_in("root", None, "/work/other", 5).await;
     db.prompt("root", 5).await;
     db.session_in("kid", Some("root"), "/work/other", 6).await;
@@ -359,7 +623,7 @@ async fn a_session_in_another_folder_is_not_the_terminals() {
 #[tokio::test]
 async fn a_silent_child_is_let_go_and_an_unchanged_database_is_not_read() {
     let mut db = Db::new().await;
-    let mut w = db.watch("a");
+    let mut w = db.watch();
     db.send(&mut w, "root", 5).await;
     db.session("kid", Some("root"), 6).await;
     // Only its parts move while it works.
@@ -376,7 +640,7 @@ async fn a_silent_child_is_let_go_and_an_unchanged_database_is_not_read() {
 #[tokio::test]
 async fn the_database_stays_the_clis() {
     let mut db = Db::new().await;
-    let mut w = db.watch("a");
+    let mut w = db.watch();
     db.send(&mut w, "root", 5).await;
     db.session("kid", Some("root"), 6).await;
     sqlx::query("BEGIN IMMEDIATE")
@@ -389,7 +653,7 @@ async fn the_database_stays_the_clis() {
     assert_eq!(w.poll(at(9)).await, 0);
 
     // No CLI runs: reading leaves nothing beside the database.
-    let mut w = db.watch_as("a", true, None);
+    let mut w = db.watch_as(true, None);
     let Db { dir, db, .. } = db;
     db.close().await.unwrap();
     assert_eq!(w.poll(at(9)).await, 0);
@@ -398,9 +662,15 @@ async fn the_database_stays_the_clis() {
         assert!(!dir.path().join(beside).exists(), "{beside}");
     }
 
-    let who = (Id::from("x"), OpencodeRoots::default());
     let none = dir.path().join("none.db");
-    let mut w = OpencodeWatch::new(none.clone(), CWD, at(0), true, None, who);
+    let mut w = OpencodeWatch::new(
+        none.clone(),
+        CWD,
+        at(0),
+        true,
+        None,
+        OpencodeRoots::default(),
+    );
     assert_eq!(w.poll(at(9)).await, 0);
     assert!(!none.exists());
 }
