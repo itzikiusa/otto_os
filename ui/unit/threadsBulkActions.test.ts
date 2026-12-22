@@ -72,9 +72,6 @@ function fixture(opts: {
       'modules/threads/threadsStore.svelte': { threads: state },
       'modules/threads/threadMeta.svelte': { threadMeta: { overlay: {} } },
       'modules/threads/threadMenu': { reviveLegacyThread: async (s: Session, show: boolean) => { calls.push(`reopen-legacy:${s.id}:${show}`); return true; } },
-      'modules/factory/flows/flowRunState.svelte': {
-        flowRunState: { forSession: (id: string) => id === opts.attachedRoot ? { rootSessionId: id, runId: 'flow-run' } : null },
-      },
     },
     {},
     { relative: true },
@@ -112,7 +109,8 @@ test('bulk delete limits requests to four across runtimes and PTYs, and keeps fa
 });
 
 test('flow worker opt-in includes closed and unlisted workers once and skips unrelated threads', async () => {
-  const root = runtime('flow-root');
+  // A person’s own thread attached to a run, and an engine-made lead, both name it.
+  const root = runtime('flow-root', { meta: { flow_root: true, run_id: 'flow-run' } });
   const workerMeta = { source: 'thread_flow', flow_root: false, root_session_id: root.id };
   const selected = runtime('already-selected', { meta: workerMeta });
   const fetched = [
@@ -123,15 +121,15 @@ test('flow worker opt-in includes closed and unlisted workers once and skips unr
     selected,
   ];
   for (const includeAgents of [false, true]) {
-    const f = fixture({ fetched, held: [fetched[0], selected], attachedRoot: root.id, includeAgents });
+    const f = fixture({ fetched, held: [fetched[0], selected], includeAgents });
     assert.equal(await f.bulkDeleteThreads([root, selected]), true);
-    assert.equal(f.messages[1], 'Also delete its 2 flow agents');
+    assert.equal(f.messages[1], 'Also delete its 2 agents');
     assert.deepEqual(f.calls.filter((call) => call.startsWith('runtime:')), [
       'runtime:flow-root', 'runtime:already-selected',
       ...(includeAgents ? ['runtime:closed-worker', 'runtime:unlinked-worker'] : []),
     ]);
   }
-  const cancelled = fixture({ fetched, attachedRoot: root.id, includeAgents: true, cancel: true });
+  const cancelled = fixture({ fetched, includeAgents: true, cancel: true });
   assert.equal(await cancelled.bulkDeleteThreads([root]), false);
   assert.ok(!cancelled.calls.some((call) => call.startsWith('runtime:')));
 });

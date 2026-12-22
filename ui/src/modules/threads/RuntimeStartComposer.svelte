@@ -25,6 +25,7 @@
   import { isImmediateSlashCommand, parseInteractiveSlashInput, type ComposerSlashCommand } from '../../lib/slashActions';
   import { auth } from '../../lib/stores/auth.svelte';
   import { composerViewState, getTransientComposerDraft, getTransientComposerMode, saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
+  import type { ComposerFile } from '../../lib/stores/runtimeDrafts.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { STAGE_SLASH_COMMANDS } from './newThreadMenus';
   import { addComposerContext, assembleComposerMessage, fileMentionContext } from './runtime/composerContext';
@@ -48,7 +49,7 @@
   import RuntimeSendBlock from './runtime/RuntimeSendBlock.svelte';
   import { readStartAccount, readStartPick, startPickStore, writeStartPick } from '../../lib/startPick';
   import StartAccountChip from './StartAccountChip.svelte';
-  import { autoGrow, initialProvider, isFlowCommand, stageSlashItems, startHarnesses } from './startComposer';
+  import { autoGrow, initialProvider, startHarnesses } from './startComposer';
   import { MentionMenuView, StageSlashView } from './threadLazy.svelte';
   import { buildModeMenu } from './threadPickerMenus';
   import { harnessLabel } from './threadsHelpers';
@@ -57,8 +58,7 @@
 
   let {
     cwd, pickerStart = '', draftKey, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
-    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange,
-    flowSlash = [], flowActive = false,
+    accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange, onfactory,
   }: RuntimeStartComposerProps = $props();
 
   const ready = (p: string): boolean => providerReadiness(p).available;
@@ -66,8 +66,7 @@
   const harnesses = $derived(topLevelProviders(allHarnesses, auth.meta));
   const councilOn = $derived(allowCouncil && council.on);
   const councilReady = $derived(allowCouncil && council.ready);
-  /** Send asks several agents (never while a flow takes the send). */
-  const asking = $derived(councilReady && !flowActive);
+  const asking = $derived(councilReady);
 
   let provider = $state('');
   let selectedModel = $state<string | null>(null);
@@ -91,21 +90,21 @@
   // its agent reports (`MetaResp.runtime_capabilities`), never from its name.
   const stageCaps = $derived(capsOf(null, runtimeBaselineCaps(provider, auth.meta)));
   function newAttachments(): StageAttachments {
-    return new StageAttachments(() => stageCaps, () => runtime && (!councilOn || flowActive));
+    return new StageAttachments(() => stageCaps, () => runtime && !councilOn);
   }
   let files = $state(newAttachments());
   const modeSupported = $derived(supportsInteractionMode(provider, auth.meta) && !runtime);
-  const accessShown = $derived(!!accessMode && runtime && !councilOn && !flowActive);
-  const planSupported = $derived(runtime && !councilOn && !flowActive && !!stageCaps.plan);
+  const accessShown = $derived(!!accessMode && runtime && !councilOn);
+  const planSupported = $derived(runtime && !councilOn && !!stageCaps.plan);
   const takesEffort = $derived(runtime ? (stageCaps.efforts?.length ?? 0) > 0 : terminalTakesEffort(provider, auth.meta, supportsEffortSelection(provider, auth.meta)));
   const planShown = $derived(interactionMode === 'plan' && (modeSupported || planSupported));
   const blocked = $derived(sendBlock(
-    councilOn ? 'Ask several' : flowActive ? 'This flow' : harnessLabel(provider),
+    councilOn ? 'Ask several' : harnessLabel(provider),
     { ...files.can, plan: modeSupported || planSupported }, interactionMode === 'plan', files.picked,
   ));
   const viewStateArg = $derived({ key: draftKey, hasText: prompt.length > 0 });
   const stageExtrasByKey = new Map<string, StageAttachments>();
-  const canTerminal = $derived(allowTerminal && runtime && !runtimeOnly && !councilOn && !flowActive);
+  const canTerminal = $derived(allowTerminal && runtime && !runtimeOnly && !councilOn);
   let hydratedKey = '';
   $effect(() => hydrateDraft(draftKey));
   function hydrateDraft(nextKey: string): void {
@@ -239,6 +238,11 @@
     return prompt;
   }
 
+  /** What "Send to Factory" takes along: the text with its context, and the files. */
+  export function handoff(): { request: string; attachments: ComposerFile[] } {
+    return { request: assembleComposerMessage(prompt.trim(), files.context), attachments: files.picked };
+  }
+
   /** Replace the composer draft and focus it (used by prompt starter chips). */
   export function setDraft(text: string, restoreFrom?: string): void {
     // A failed launch may have moved the stage into its new worktree.
@@ -315,8 +319,7 @@
     if (busy || files.pending) return;
     const rawPrompt = overridePrompt ?? (withPrompt ? prompt.trim() : '');
     if (withPrompt && overridePrompt === undefined && typeof workspacePicker !== 'undefined' && workspacePicker?.choose(prompt)) return;
-    // A flow preset's shortcut is sent as typed, never read as a built-in.
-    const slash = withPrompt && overridePrompt === undefined && !isFlowCommand(rawPrompt, flowSlash) ? parseInteractiveSlashInput(rawPrompt) : null;
+    const slash = withPrompt && overridePrompt === undefined ? parseInteractiveSlashInput(rawPrompt) : null;
     switch (slash?.kind) {
       case 'open-model-picker':
       case 'open-effort-picker': // one picker holds model and effort
@@ -361,10 +364,9 @@
     const rawTrimmed = rawPrompt.trim();
     if (withPrompt && !rawTrimmed && files.list.length === 0 && files.context.length === 0) {
       composerEl?.focus();
-      if (flowActive) toasts.info('Describe the work first', 'Type what the flow should do, then launch.');
       return;
     }
-    if (withPrompt && councilOn && !councilReady && !flowActive) {
+    if (withPrompt && councilOn && !councilReady) {
       ownError = 'Pick at least two agents to ask, or turn Ask several off.';
       return;
     }
@@ -382,7 +384,7 @@
   const commands = $derived(runtime
     ? runtimeModeCommands(STAGE_SLASH_COMMANDS, planSupported, accessShown).filter((c) => c.name !== 'effort' || takesEffort)
     : STAGE_SLASH_COMMANDS);
-  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : stageSlashItems(cmdPrefix, flowSlash, commands));
+  const slashSuggestions = $derived(cmdPrefix == null || cmdDismissed ? [] : commands.filter((c) => c.name.toLowerCase().includes(cmdPrefix)));
   const cmdOpen = $derived(slashSuggestions.length > 0);
   $effect(() => {
     void slashSuggestions.length;
@@ -394,8 +396,8 @@
   });
 
   function acceptStageCmd(c: ComposerSlashCommand): void {
-    // A built-in that acts at once runs now; anything else (a flow preset too) waits for its text.
-    const now = isImmediateSlashCommand(c.name) && !flowSlash.includes(c);
+    // A command that acts at once runs now; anything else waits for its text.
+    const now = isImmediateSlashCommand(c.name);
     prompt = now ? `/${c.name}` : `/${c.name} `;
     cmdDismissed = true;
     if (now) void launch(true);
@@ -549,19 +551,19 @@
   <div class="nt-foot">
     <StageAttach part="picker" {files} {busy} onmention={insertMention} onemoji={() => void emojiEl?.openPicker()}
       oncontext={workspaceId ? () => { workspacePicker?.choose(); } : undefined}
+      onfactory={onfactory ? () => onfactory(handoff()) : undefined}
       onterminal={canTerminal ? () => { if (!workspacePicker?.choose(prompt)) terminalReview = true; } : undefined} />
     <span class="nt-spacer"></span>
-    {#if allowCouncil && !flowActive}
+    {#if allowCouncil}
       <CouncilStagePicker {accountId} part="toggle" {provider} model={selectedModel} effort={selectedEffort} disabled={busy} />
     {/if}
     <button
       bind:this={agentEl}
       type="button"
       class="nt-agent"
-      class:nt-flow-off={flowActive}
       aria-haspopup="menu"
-      aria-label="Agent: {harnessLabel(displayProv)}, {agentLabel}{flowActive ? ' (not used by the flow)' : ''}"
-      title={flowActive ? 'The flow preset picks each role’s agent and model (Options › Edit preset); this agent isn’t used' : 'Harness, model and effort (/model · /effort)'}
+      aria-label="Agent: {harnessLabel(displayProv)}, {agentLabel}"
+      title="Harness, model and effort (/model · /effort)"
       data-testid="picker-agent"
       onpointerenter={() => ModelPicker.prefetch()}
       disabled={busy}
@@ -575,7 +577,7 @@
       {/if}
       <span class="ellipsis">{agentLabel}</span>
     </button>
-    <StartAccountChip bind:provider hidden={flowActive} disabled={busy} bind:value={accountId} onchange={resetModel} />
+    <StartAccountChip bind:provider disabled={busy} bind:value={accountId} onchange={resetModel} />
     {#if accessShown}
       <span class="nt-access">
         <RuntimeAccessChip mode={accessMode!} agent={harnessLabel(provider)} cwd={cwd || pickerStart} disabled={busy} onpick={(m) => onaccess?.(m)} />
@@ -585,8 +587,8 @@
       type="button"
       class="nt-send"
       class:ask={asking}
-      aria-label={files.pending ? 'Reading attachments' : busy ? 'Starting thread' : flowActive ? 'Launch flow' : asking ? `Ask ${council.seats.length} agents` : 'Start thread'}
-      title={flowActive ? 'Launch the flow (↵)' : asking ? 'Ask every agent (↵) — ⌘↵ starts them in the background' : 'Start thread (↵) — ⌘↵ with no text opens an empty one'}
+      aria-label={files.pending ? 'Reading attachments' : busy ? 'Starting thread' : asking ? `Ask ${council.seats.length} agents` : 'Start thread'}
+      title={asking ? 'Ask every agent (↵) — ⌘↵ starts them in the background' : 'Start thread (↵) — ⌘↵ with no text opens an empty one'}
       data-testid="new-thread-send-btn"
       disabled={busy || !!blocked || !!files.pending || (!prompt.trim() && files.context.length === 0 && files.list.length === 0)}
       onclick={() => void launch(true)}
@@ -716,10 +718,6 @@
   }
   .nt-agent:hover:not(:disabled) {
     background: var(--hover);
-  }  /* A picked flow preset chooses its own agents: this one reads as set aside. */
-  .nt-agent.nt-flow-off {
-    color: var(--text-dim);
-    text-decoration: line-through;
   }
   .nt-access {
     display: inline-flex;

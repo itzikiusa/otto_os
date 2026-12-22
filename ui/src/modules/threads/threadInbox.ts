@@ -16,12 +16,9 @@ export { elapsed, inboxClass, statusWord, subagentWord, waitingWord, type InboxC
 
 const RANK: Record<InboxClass, number> = { needs: 0, working: 1, failed: 2, done: 3, rest: 4 };
 
-export function threadInboxClass(cls: InboxClass, flowStatus: string | undefined, hasAgentWork: boolean): InboxClass {
-  if (flowStatus === 'waiting_input') return 'needs';
-  if (flowStatus === 'failed') return 'failed';
-  if (cls === 'needs') return cls;
-  return hasAgentWork || flowStatus === 'running' || flowStatus === 'queued'
-    ? 'working' : cls;
+/** A thread whose own turn ended while an agent it started still works is working. */
+export function threadInboxClass(cls: InboxClass, hasAgentWork: boolean): InboxClass {
+  return hasAgentWork && cls !== 'needs' ? 'working' : cls;
 }
 
 /** The main list's sort key (lower first; ties go to the most recent). */

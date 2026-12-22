@@ -87,7 +87,7 @@ test('a running flow turn opens its entry and says what a message does then; a f
   const lens1 = s.stages[2].items.find((i: { key: string }) => i.key === 'lens1');
   assert.equal(lens2.live, true);
   assert.equal(lens1.live, false);
-  assert.match(story.storyComposer(lens2), /flow then asks the agent for its report/);
+  assert.match(story.storyComposer(lens2), /run then asks the agent for its report/);
   assert.equal(story.storyComposer(lens1), null);
   assert.equal(story.storyComposer({ live: false, sessionId: null }), 'No thread yet.');
   // A turn the engine settled with a question has finished: the thread is free.

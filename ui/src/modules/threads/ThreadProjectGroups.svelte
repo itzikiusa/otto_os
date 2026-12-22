@@ -37,7 +37,6 @@
   interface Props {
     live: Session[];
     mainPool: Session[];
-    projectCwd: (s: Session) => Session['cwd'];
     folderLabel: (cwd: string, fallback?: string) => string;
     score: (s: Session) => number;
     cameBack: (s: Session) => string;
@@ -53,20 +52,13 @@
     onselect?: () => void;
   }
   let {
-    live, mainPool, projectCwd, folderLabel, score, cameBack, empty, isFolded, rows,
+    live, mainPool, folderLabel, score, cameBack, empty, isFolded, rows,
     ontogglefamily, onnewthread, onprojectmenu, onrowclick, onreopen, onmenu, onselect,
   }: Props = $props();
   const search = $derived(threads.sidebarSearch);
 
   const ideDiscoveredProjects = $derived(ideProjects.projectsFor(live));
-  const ideGrouping = $derived.by(() => {
-    const byId = new Map(mainPool.map((s) => [s.id, s]));
-    const result = groupThreadsByIdeProject(ideDiscoveredProjects, mainPool.map((s) => {
-      const cwd = projectCwd(s);
-      return cwd === s.cwd ? s : { ...s, cwd };
-    }));
-    return { ...result, groups: result.groups.map((g) => ({ ...g, items: g.items.map((s) => byId.get(s.id) ?? s) })) };
-  });
+  const ideGrouping = $derived(groupThreadsByIdeProject(ideDiscoveredProjects, mainPool));
 
   const ideGroups = $derived.by((): OrderedIdeProjectGroup[] => {
     const q = search.trim().toLowerCase();
@@ -109,7 +101,7 @@
     };
     for (const s of mainPool) {
       if (ideGrouping.matchedSessionIds.has(s.id)) continue;
-      ensure(worktreeProjects.root(projectCwd(s) ?? ws.current?.root_path ?? '~') || '~').items.push(s);
+      ensure(worktreeProjects.root(s.cwd ?? ws.current?.root_path ?? '~') || '~').items.push(s);
     }
     if (!search.trim()) {
       // First open with no threads: the open workspace's project, ready for one.

@@ -28,6 +28,10 @@
   import FactoryBoard from './FactoryBoard.svelte';
   import FactoryItemPage from './FactoryItemPage.svelte';
   import NewItemModal from './NewItemModal.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
+
+  const RunMonitor = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
 
   const VIEW_KEY = 'otto.factory.view';
   let view = $state<'queue' | 'board'>(readView());
@@ -52,7 +56,9 @@
   let mine = $state(false);
   let creating = $state(false);
 
-  const openId = $derived(router.module === 'factory' ? (router.parts[1] ?? null) : null);
+  /** `#/factory/run/<runId>`: a flow run no work item started. */
+  const runId = $derived(router.module === 'factory' && router.parts[1] === 'run' ? (router.parts[2] ?? null) : null);
+  const openId = $derived(router.module === 'factory' && !runId ? (router.parts[1] ?? null) : null);
   const wid = $derived(ws.currentId);
   const loadedHere = $derived(factory.listWs === wid);
   const items = $derived(loadedHere ? factory.items : []);
@@ -117,7 +123,10 @@
 </script>
 
 <div class="factory">
-  {#if openId}
+  {#if runId}
+    <PageHeader title="Run" icon="layers" />
+    {#key runId}<LazyMount lazy={RunMonitor} what="the run" variant="panel" props={{ runId }} />{/key}
+  {:else if openId}
     {#key openId}
       <FactoryItemPage id={openId} onback={() => router.go('factory')} />
     {/key}

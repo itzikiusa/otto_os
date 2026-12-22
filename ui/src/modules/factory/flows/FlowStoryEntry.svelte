@@ -1,5 +1,11 @@
+<script module lang="ts">
+  import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { loadRuntimeThreadView } from '../../../lib/runtimeThreadPort';
+  const ThreadView = lazyComponent(loadRuntimeThreadView);
+</script>
+
 <script lang="ts">
-  // One worker thread in the flow's story: who, for what, how it went, and
+  // One agent's thread in the run's history: who, for what, how it went, and
   // — open — the thread itself through the Threads embed (its timeline and its
   // own composer, open even while a flow turn runs there: the engine asks for
   // the report again after a person's message). A worker starting or finishing
@@ -8,14 +14,14 @@
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
   import { plural } from '../../../lib/plural';
-  import EmbeddedRuntimeThread from '../../threads/runtime/EmbeddedRuntimeThread.svelte';
+  import LazyMount from '../../../lib/components/LazyMount.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import FlowThreadLink from './FlowThreadLink.svelte';
   import { agentMeta, agentRole, compactNumber, durationLabel, runIsLive, taskMeta } from './flowModel';
   import { harnessLabel, modelLabel } from './flowProviders';
   import { storyComposer, type StoryEntry } from './flowStory';
 
-  let { entry, snap, workspaceId, adopts }: { entry: StoryEntry; snap: FlowRunSnapshot; workspaceId: string | null; adopts: boolean } = $props();
+  let { entry, snap, adopts }: { entry: StoryEntry; snap: FlowRunSnapshot; adopts: boolean } = $props();
   const first = $derived(entry.turns[0]);
   const last = $derived(entry.turns[entry.turns.length - 1]);
   const task = $derived(first.task_id ? snap.tasks.find((t) => t.id === first.task_id) : undefined);
@@ -36,8 +42,8 @@
   const note = $derived(storyComposer(entry));
   const rule = $derived(
     note ?? (adopts
-      ? 'The flow failed here. Continue takes this thread’s reply after the failure as the step’s result, if it is the JSON report.'
-      : runIsLive(snap.run.status) ? 'Your message starts a normal turn in this thread; the flow does not read it.' : null),
+      ? 'The run failed here. Continue takes this thread’s reply after the failure as the step’s result, if it is the JSON report.'
+      : runIsLive(snap.run.status) ? 'Your message starts a normal turn in this thread; the run does not read it.' : null),
   );
   let open = $state(false);
   let gone = $state(false);
@@ -71,9 +77,9 @@
       {#if rule}<p class="fse-rule" data-testid="flow-story-rule-{first.id}"><Icon name="info" size={12} />{rule}</p>{/if}
       {#if gone}
         <p class="fse-rule">This thread is no longer kept.</p>
-      {:else if entry.sessionId && workspaceId}
+      {:else if entry.sessionId}
         <div class="fse-thread" data-testid="flow-story-thread-{first.id}">
-          <EmbeddedRuntimeThread sessionId={entry.sessionId} {workspaceId} compact hideEmbedBarWhenUnlinked onunavailable={() => (gone = true)} />
+          <LazyMount lazy={ThreadView} what="the thread" props={{ sessionId: entry.sessionId, workspaceId: snap.run.workspace_id, compact: true, hideEmbedBarWhenUnlinked: true, onunavailable: () => (gone = true) }} />
         </div>
       {/if}
     </div>

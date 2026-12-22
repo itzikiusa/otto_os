@@ -33,12 +33,11 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
-  import type { FlowBarHandle } from '../factory/flows/flowModel';
-  import type { ComposerSlashCommand } from '../../lib/slashActions';
+  import type { FlowShortcut } from './factoryHandoff';
   import { saveTransientComposerDraft } from '../../lib/stores/runtimeDraftCursor';
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
+  import type { ComposerFile } from '../../lib/stores/runtimeDrafts.svelte';
   import { harnessLabel, isThreadSession } from './threadsHelpers';
   import { threads } from './threadsStore.svelte';
 
@@ -60,14 +59,30 @@
   let wtProgress = $state<string | null>(null);
   let wtError = $state<string | null>(null);
   let liveDraft = $state('');
-  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void } | null>(null);
-  // Thread Flows: the preset strip (lazy). While a preset is picked, send starts the flow.
-  const FlowBar = lazyComponent(() => import('../factory/flows/FlowPresetBar.svelte'));
-  let flowBar: FlowBarHandle | null = null;
-  let flowSlash = $state.raw<ComposerSlashCommand[]>([]);
-  let flowSelected = $state(false);
-  /** A send is under way (worktree, folder check, the start): the flow strip's Launch shows it. */
+  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void; handoff(): { request: string; attachments: ComposerFile[] } } | null>(null);
+  /** A send is under way (worktree, folder check, the start). */
   let launching = $state(false);
+
+  // Flows run in Factory. A draft that opens with a flow's old shortcut
+  // (`/feat …`) says so and offers the way there; sending it asks first.
+  let draftFlow = $state.raw<FlowShortcut | null>(null);
+  const draftToken = $derived(/^\s*\/[\w-]+(?=\s|$)/.exec(liveDraft)?.[0].trim().toLowerCase() ?? null);
+  $effect(() => {
+    const token = draftToken;
+    const wid = ws.currentId;
+    draftFlow = null;
+    if (!token || !wid) return;
+    let stale = false;
+    void import('./factoryHandoff').then((m) => m.flowOfDraft(token, wid)).then((f) => { if (!stale) draftFlow = f; }).catch(() => {});
+    return () => { stale = true; };
+  });
+  async function toFactory(draft: { request: string; attachments: ComposerFile[] }): Promise<void> {
+    const wid = ws.currentId;
+    if (!wid) return;
+    const folder = isHome ? null : cleanCwd;
+    const { flowOfDraft, sendToFactory } = await import('./factoryHandoff');
+    sendToFactory({ ...draft, folder }, await flowOfDraft(draft.request, wid));
+  }
 
   const PROMPT_TEMPLATES = [
     { label: 'Review changes', text: 'Review the uncommitted changes and point out bugs, regressions, or missing tests.' },
@@ -340,12 +355,6 @@
     let launchKey: string | null = submittedDraftKey;
     const current = () => composer === submittedComposer && targetWs === launchWs && stageDraftKey === launchKey;
     const submittedSeats = req.council ? council.seats : undefined;
-    // A picked flow preset takes this send (composer Enter and its own Launch alike).
-    // Capture its workspace, preset, and quick overrides BEFORE any await so
-    // switching workspaces during worktree/folder checks cannot retarget the flow.
-    const flow = flowBar?.active() && req.withPrompt ? flowBar : null;
-    const runFlow = flow ? (flow.prepare ? flow.prepare(req.message, launchWs, req.attachments, current) : flow.check(req.message) ? (d: string) => flow.launch(req.message, d, req.attachments) : null) : null;
-    if (flow && !runFlow) return false;
     // A made worktree moves the stage onto it (its own draft: an empty box),
     // so a start that fails after that puts the prompt back — never lost.
     const text = composer?.draftText() ?? '';
@@ -372,11 +381,6 @@
         if (current()) cwdError = check.message;
         return keep();
       }
-    }
-    if (runFlow) {
-      if (!(await runFlow(dir))) return keep();
-      started(launchWs, launchScratch, dir, current());
-      return true;
     }
     // A foreground council may already have unmounted the stage by the
     // time the request settles. Read its derived draft key while still here.
@@ -431,7 +435,7 @@
     }
   }
 
-  /** A thread or flow started from `dir`: the seeded folder is used up and the project remembered. */
+  /** A thread started from `dir`: the seeded folder is used up and the project remembered. */
   function started(launchWs: string, launchScratch: boolean, dir: string, here: boolean): void {
     if (!here) {
       if (targetWs !== launchWs) threadsChrome.rememberProject(launchWs, dir || null);
@@ -445,10 +449,24 @@
     threadsChrome.rememberProject(launchWs, dir || null);
   }
 
-  /** `launch`, with the flow strip's Launch showing it busy meanwhile. */
+  /** A flow's old shortcut never becomes a plain message unasked. */
   async function send(req: StartLaunch): Promise<boolean> {
     launching = true;
     try {
+      const wid = ws.currentId;
+      if (req.withPrompt && !req.raw && wid && req.message.startsWith('/')) {
+        const { flowOfDraft, sendToFactory } = await import('./factoryHandoff');
+        const flow = await flowOfDraft(req.message, wid);
+        if (flow) {
+          const folder = isHome ? null : cleanCwd;
+          const { value } = await confirmer.choose(`${flow.token} runs the ${flow.name} flow, which lives in Factory now. A thread would get the text as you typed it.`, {
+            title: `Send to Factory with ${flow.name}?`,
+            options: [{ label: 'Start a thread', value: 'thread', kind: 'normal' }, { label: 'Send to Factory', value: 'factory', kind: 'primary' }],
+          });
+          if (value === 'factory') sendToFactory({ request: req.message, attachments: req.attachments, folder }, flow);
+          if (value !== 'thread') return false;
+        }
+      }
       return await launch(req);
     } finally {
       launching = false;
@@ -502,8 +520,7 @@
       prefill={threads.draftText}
       onprefilled={() => (threads.draftText = null)}
       onpromptchange={(t) => (liveDraft = t)}
-      {flowSlash}
-      flowActive={flowSelected}
+      onfactory={ws.currentId ? (d) => void toFactory(d) : undefined}
     >
       {#snippet above(m)}
         <NewThreadMetaRow
@@ -529,6 +546,11 @@
         />
       {/snippet}
       {#snippet below(m)}
+        {#if draftFlow}
+          <p class="nt-note" data-testid="new-thread-flow-note">
+            {draftFlow.token} runs in Factory now · <button type="button" class="nt-link" data-testid="new-thread-to-factory" onclick={() => composer && void toFactory(composer.handoff())}>Send to Factory with {draftFlow.name}</button>
+          </p>
+        {/if}
         {#if m.accessShown}
           <p class="nt-note" data-testid="new-thread-access-summary">
             {pickedAccess ? 'This draft' : threadAccessDefault.skipPermissions == null ? 'Safe default' : 'Provider settings'} · {ACCESS[accessMode].description}
@@ -552,13 +574,7 @@
         {/if}
       {/snippet}
     </RuntimeStartComposer>
-    <LazyMount
-      lazy={FlowBar}
-      what="flow presets"
-      quiet
-      props={{ draft: liveDraft, workspaceId: targetWs, draftKey: stageDraftKey, launching, onready: (h: FlowBarHandle | null) => (flowBar = h), onslash: (c: ComposerSlashCommand[]) => (flowSlash = c), onsubmit: () => composer?.retry(), onselected: (active: boolean) => (flowSelected = active) }}
-    />
-    {#if !liveDraft.trim() && !flowSelected}
+    {#if !liveDraft.trim()}
       <div class="nt-starters" data-testid="new-thread-starters">
         {#each PROMPT_TEMPLATES as tpl (tpl.label)}
           <button type="button" class="nt-chip" onclick={() => composer?.setDraft(tpl.text)}>
@@ -566,7 +582,7 @@
           </button>
         {/each}
       </div>
-    {:else if !flowSelected}
+    {:else}
       <div class="nt-starters">
         <button type="button" class="nt-chip" aria-haspopup="menu" data-testid="append-template"
           onclick={(e) => showTemplates(e.currentTarget)}>
