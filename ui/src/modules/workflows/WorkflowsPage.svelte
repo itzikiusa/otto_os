@@ -17,6 +17,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Notice from '../../lib/components/Notice.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { liveQuery, onLive, type LiveEvent } from '../../lib/live';
   import { ui } from '../../lib/stores/ui.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -44,6 +45,7 @@
   import { openGoal } from './goal/goalLauncher.svelte';
   import { EditorLazy, NewWorkflowLazy, OlderLoopsLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
   import type { LibraryPosition } from './list/workflowRows';
+  import { RunCues } from './list/runCues';
   import type { RunQueuePosition, RunStatusFilter } from './runs/inboxFilter';
   import RunsInbox from './runs/RunsInbox.svelte';
   import { stopRun } from './runs/runActions';
@@ -96,7 +98,9 @@
   let loadedWs = '';
   let loadedAt = 0;
   onDestroy(() => loadAc?.abort());
-  async function load(force = false): Promise<void> {
+  /** `quiet`: a background refresh shows no loading state and, when it fails,
+   *  keeps what is on screen (resolves false, so its poller backs off). */
+  async function load(force = false, quiet = false): Promise<boolean | void> {
     const wsId = ws.currentId;
     if (!wsId) return;
     if (!force && loadedWs === wsId && error === null && Date.now() - loadedAt < WORKFLOWS_SWR_MS) return;
@@ -104,7 +108,7 @@
     const ac = new AbortController();
     loadAc = ac;
     const seq = ++loadSeq;
-    loading = true;
+    if (!quiet) loading = true;
     try {
       const rows = await api.get<Workflow[]>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, ac.signal);
       if (seq !== loadSeq || ac.signal.aborted || ws.currentId !== wsId) return;
@@ -113,7 +117,9 @@
       loadedWs = wsId;
       loadedAt = Date.now();
     } catch (e) {
-      if (seq === loadSeq && !ac.signal.aborted && ws.currentId === wsId) error = loadErrorText(e);
+      if (seq !== loadSeq || ac.signal.aborted || ws.currentId !== wsId) return;
+      if (!quiet || loadedWs !== wsId) error = loadErrorText(e);
+      return false;
     } finally {
       if (seq === loadSeq && !ac.signal.aborted) loading = false;
     }
@@ -146,11 +152,29 @@
   useResourceSync({
     kinds: ['workflow'],
     workspaceId: () => ws.currentId,
-    refetch: () => (ws.currentId ? load(true) : undefined),
+    refetch: () => (ws.currentId ? load(true, true) : undefined),
     openId: () => (route.view === 'editor' || route.view === 'optimize' ? route.workflowId : null),
     // Only a list read for this workspace can say the open workflow is gone.
     has: (id) => loadedWs !== ws.currentId || workflows.some((w) => w.id === id),
     onOpenDeleted: () => { goneNotice = true; router.go('workflows/all'); },
+  });
+
+  // The Workflows tab shows each workflow's running count and last result: read
+  // the list again when a run starts, waits or ends anywhere. Off the tab the
+  // list is only marked stale, and showing the tab reads it.
+  const runCues = new RunCues();
+  $effect(() => {
+    const id = ws.currentId;
+    if (!id) return;
+    const match = (ev: LiveEvent): boolean => ev.workspace_id === id && runCues.changed(ev);
+    if (!isPageActive() || route.view !== 'list') {
+      return onLive(['workflow_run_updated'], (ev) => { if (match(ev)) loadedAt = 0; });
+    }
+    const poller = liveQuery({
+      on: ['workflow_run_updated'], match, run: () => load(true, true),
+      fallbackMs: 60_000, minIntervalMs: 3_000, immediate: false,
+    });
+    return () => poller.stop();
   });
 
   function refreshActiveView(tab: 'runs' | 'list'): void {

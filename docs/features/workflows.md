@@ -1502,6 +1502,11 @@ only ever copied by you. Cancel sends nothing.
 - **Save** (⌘S) validates first (`POST /workflows/{id}/validate`; problems show
   in one line above the canvas) and saves with `expected_version`; a save made
   elsewhere meanwhile asks **Reload theirs** or **Overwrite with mine**.
+- **Saved elsewhere** (another window or device, an agent, the API) while the
+  editor is open: with no unsaved edits the new version replaces the canvas by
+  itself and the selected step stays selected. Unsaved edits are kept, on the
+  version they started from, and a *Changed elsewhere* notice offers
+  **Compare**. Nothing is replaced during a save or under an open dialog.
 - **⋯** holds Runs of this workflow · Optimize… · Triggers · Instructions ·
   Versions (newest first, **Show older**, **Restore**) · Validate · Rename… ·
   Duplicate · Delete workflow…. Triggers, Instructions and Versions open in the

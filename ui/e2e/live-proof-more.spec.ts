@@ -32,7 +32,6 @@ test('Rooms: a room started elsewhere', async ({ browser }) => {
     change: async () => { room = (await api.post(`/sessions/${id}/room`, { name: 'E2E' })).room_id; },
     shows: async () => (await page.innerText()).includes('Shared session'),
     reads: async () => `${await rows.count()} rooms`,
-    gap: 'A/Rooms: the lobby reads its list once',
   });
   await api.del(`/rooms/${room}`).catch(() => undefined);
   await a.close();

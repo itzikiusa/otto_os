@@ -186,8 +186,41 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/workflows/{}/optimize/apply",
             "/workflows/{}/versions/{}/restore",
             "/scheduled-tasks/{}/convert-to-workflow",
+            // A goal is a workflow.
+            "/workspaces/{}/goals",
+            "/workspaces/{}/goals/from-loop",
+            "/goal-loops/{}/continue",
         ],
         scope: Path,
+    },
+    ResourceRule {
+        kind: "goal_loop",
+        routes: &["/goal-loops/{}", "/goal-loops/{}/continue"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "insights_config",
+        routes: &["/insights/config"],
+        scope: Path,
+    },
+    // A run's start and end are announced by the engine itself, because the
+    // schedule starts runs too (`otto_insights::run_insights`).
+    ResourceRule {
+        kind: "insight_report",
+        routes: &["/insights/runs/{}/cancel"],
+        scope: Path,
+    },
+    // The lobby and the recap archives list the caller's own rooms only. What
+    // the daemon changes by itself goes through `RoomsCtx::owner_cue`.
+    ResourceRule {
+        kind: "room",
+        routes: &["/sessions/{}/room", "/rooms/{}"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "room_recap",
+        routes: &["/rooms/{}/recaps", "/room-recaps/{}/summary"],
+        scope: Actor,
     },
     ResourceRule {
         kind: "workflow_trigger",
@@ -867,6 +900,53 @@ mod tests {
             assert_eq!(c.kind, kind, "{template}");
             assert_eq!((c.workspace_id, c.id), (None, None), "{template}");
         }
+    }
+
+    #[test]
+    fn rooms_and_recaps_are_their_owners_alone() {
+        for (m, t, kind) in [
+            (Method::POST, "/sessions/{id}/room", "room"),
+            (Method::DELETE, "/rooms/{id}", "room"),
+            (Method::POST, "/rooms/{id}/recaps", "room_recap"),
+            (Method::POST, "/room-recaps/{id}/summary", "room_recap"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
+        }
+        // A recap in progress uploads audio and screen samples all the time.
+        for t in ["audio", "screen", "gap"].map(|p| format!("/room-recaps/{{id}}/{p}")) {
+            assert!(changes_for(&Method::POST, &t, &t).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn goals_and_older_loops_are_listed() {
+        let c = one(Method::DELETE, "/goal-loops/{id}", "/goal-loops/l1");
+        assert_eq!(
+            (c.kind, c.op, c.id),
+            ("goal_loop", ResourceOp::Deleted, None)
+        );
+        let c = one(
+            Method::POST,
+            "/workspaces/{id}/goals",
+            "/workspaces/w1/goals",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref()),
+            ("workflow", Some("w1"))
+        );
+    }
+
+    #[test]
+    fn insights_runs_and_schedule_are_listed() {
+        let c = one(Method::PUT, "/insights/config", "/insights/config");
+        assert_eq!((c.kind, c.id), ("insights_config", None));
+        let c = one(
+            Method::POST,
+            "/insights/runs/{id}/cancel",
+            "/insights/runs/s1/cancel",
+        );
+        assert_eq!((c.kind, c.id), ("insight_report", None));
     }
 
     #[test]

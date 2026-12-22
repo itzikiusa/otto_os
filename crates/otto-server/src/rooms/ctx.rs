@@ -2,8 +2,12 @@
 //! secrets through the Keychain store, room authority through the session
 //! manager.
 use crate::ServerCtx;
-use otto_core::{secrets::SecretStore, Id, Result};
-use otto_rooms::{Authority, BoxFut, RoomAudit, RoomRegistry, RoomsCtx};
+use otto_core::{
+    event::{Event, ResourceOp},
+    secrets::SecretStore,
+    Id, Result,
+};
+use otto_rooms::{Authority, BoxFut, OwnerCue, RoomAudit, RoomRegistry, RoomsCtx};
 use std::{path::Path, sync::Arc};
 
 impl RoomsCtx for ServerCtx {
@@ -63,6 +67,19 @@ impl RoomsCtx for ServerCtx {
                 },
             )
             .await;
+        })
+    }
+    fn owner_cue(&self) -> OwnerCue {
+        let events = self.events.clone();
+        Arc::new(move |owner, kind| {
+            let _ = events.send(Event::ResourceChanged {
+                kind: kind.to_string(),
+                op: ResourceOp::Updated,
+                workspace_id: None,
+                id: None,
+                user_id: Some(Id::from(owner)),
+                origin: None,
+            });
         })
     }
     fn live_handle(&self, session: &str) -> Option<Arc<otto_pty::PtyHandle>> {

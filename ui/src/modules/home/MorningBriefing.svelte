@@ -15,6 +15,9 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { liveQuery } from '../../lib/live';
+  import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
+  import { BRIEFING_LIVE, briefingCue } from './briefing/live';
   import { today } from './today.svelte';
   import {
     composeBriefing,
@@ -87,41 +90,106 @@
   const isCurrent = (expected: string, source: BriefingSourceId, seq: number, signal: AbortSignal) =>
     !signal.aborted && scopeKey === expected && sourceSeq[source] === seq;
 
-  async function loadOne(id: BriefingSourceId, expected: string, fullReviews = false): Promise<void> {
+  /** Background reads that failed in a row, per source. */
+  const misses: Partial<Record<BriefingSourceId, number>> = {};
+  /** Show this answer? One failed background read is not worth a word; the
+   *  second marks the source (its data stays, with Retry). */
+  function settle(id: BriefingSourceId, quiet: boolean, was: string, now: string): boolean {
+    const bad = (status: string): boolean => status === 'error' || status === 'stale';
+    misses[id] = bad(now) ? (misses[id] ?? 0) + 1 : 0;
+    return !bad(now) || !quiet || bad(was) || (misses[id] ?? 0) > 1;
+  }
+
+  // Pull request lists come from a remote, rate-limited host: never more often
+  // than this, whatever happens locally ("Check all repos" reads many more).
+  const PR_GAP_MS = 120_000;
+  const PR_GAP_ALL_MS = 900_000;
+  let prsAt = 0;
+  let allRepos = false;
+
+  /** Resolves false when the source couldn't be read. */
+  async function loadOne(id: BriefingSourceId, expected: string, fullReviews = false, quiet = false): Promise<boolean> {
     const seq = ++sourceSeq[id];
     const signal = abortSource(id);
     const wsId = ws.currentId ?? '';
+    const show = (was: string, ...now: string[]): boolean =>
+      isCurrent(expected, id, seq, signal) && settle(id, quiet, was, now.find((s) => s === 'error' || s === 'stale') ?? now[0]);
     if (id === 'approvals') {
       const next = await fetchBriefingApprovals(wsId, canFeature('mcp', 'mcp'), snap.approvals.data, signal);
-      if (isCurrent(expected, id, seq, signal)) snap.approvals = next;
+      if (show(snap.approvals.status, next.status)) snap.approvals = next;
     } else if (id === 'updates') {
       const next = await fetchBriefingUpdates();
-      if (isCurrent(expected, id, seq, signal)) snap.notices = next;
+      if (show(snap.notices.status, next.status)) snap.notices = next;
     } else if (id === 'routines') {
       const next = await fetchBriefingRoutines(wsId, canFeature('scheduled_tasks', 'scheduled-tasks'), snap.scheduled.data, snap.agents.data, signal);
-      if (isCurrent(expected, id, seq, signal)) { snap.scheduled = next.scheduled; snap.agents = next.agents; }
+      const was = snap.scheduled.status === 'error' ? 'error' : snap.agents.status;
+      if (show(was, next.scheduled.status, next.agents.status)) { snap.scheduled = next.scheduled; snap.agents = next.agents; }
     } else if (id === 'reviews') {
-      const next = await fetchBriefingReviews(wsId, canFeature('git', 'git'), snap.reviews.data, signal, fullReviews);
-      if (isCurrent(expected, id, seq, signal)) snap.reviews = next;
+      const keepPrs = quiet && Date.now() - prsAt < (fullReviews ? PR_GAP_ALL_MS : PR_GAP_MS);
+      if (!keepPrs) prsAt = Date.now();
+      const next = await fetchBriefingReviews(wsId, canFeature('git', 'git'), snap.reviews.data, signal, fullReviews, keepPrs);
+      if (show(snap.reviews.status, next.status)) snap.reviews = next;
     } else if (id === 'builds') {
       const next = await fetchBriefingBuilds(canFeature('ci', 'ci'), snap.builds.data, signal);
-      if (isCurrent(expected, id, seq, signal)) { snap.builds = next.builds; snap.receipts = next.receipts; }
+      if (show(snap.builds.status, next.builds.status)) { snap.builds = next.builds; snap.receipts = next.receipts; }
     } else if (id === 'incidents') {
       const next = await fetchBriefingIncidents(canFeature('kubernetes', 'kubernetes'), snap.incidents.data, signal);
-      if (isCurrent(expected, id, seq, signal)) snap.incidents = next;
+      if (show(snap.incidents.status, next.status)) snap.incidents = next;
     } else if (id === 'insights') {
       const next = await fetchBriefingInsights(canFeature('insights', 'insights'), snap.insights.data);
-      if (isCurrent(expected, id, seq, signal)) snap.insights = next;
+      if (show(snap.insights.status, next.status)) snap.insights = next;
     } else if (id === 'usage') {
       const next = await fetchBriefingUsage(canFeature('usage', 'usage'), snap.usage.data, signal);
-      if (isCurrent(expected, id, seq, signal)) snap.usage = next;
+      if (show(snap.usage.status, next.status)) snap.usage = next;
     }
+    return !misses[id];
   }
+
+  // The open briefing keeps itself current, source by source (briefing/live.ts):
+  // no busy state and no announcement. A cue that lands during a refresh the
+  // person asked for is read right after it.
+  let owed = $state.raw<ReadonlySet<BriefingSourceId>>(new Set());
+  async function follow(id: BriefingSourceId): Promise<boolean | void> {
+    if (!scope.user || !scope.workspace) return;
+    if (loading || busySource === 'all' || busySource === id) { owed = new Set([...owed, id]); return; }
+    const expected = scopeKey;
+    const focused = rootEl?.contains(document.activeElement) ? document.activeElement : null;
+    const ok = await loadOne(id, expected, id === 'reviews' && allRepos, true);
+    if (scopeKey !== expected) return;
+    if (ok) lastRefreshedAt = Date.now();
+    await tick();
+    // The row being used was resolved elsewhere and is gone: stay in the panel.
+    if (focused && !focused.isConnected && document.activeElement === document.body) void focusAfterRemoval();
+    return ok;
+  }
+  $effect(() => {
+    if (!owed.size || loading || busySource) return;
+    untrack(() => {
+      const ids = [...owed];
+      owed = new Set();
+      for (const id of ids) void follow(id);
+    });
+  });
+  const pageActive = usePageActive();
+  $effect(() => {
+    const pollers = BRIEFING_LIVE.map((source) => liveQuery({
+      run: () => follow(source.id),
+      on: source.on,
+      match: (ev) => briefingCue(source, ev, ws.currentId),
+      fallbackMs: source.everyMs,
+      safetyMs: source.everyMs,
+      minIntervalMs: source.gapMs,
+      immediate: false,
+    }));
+    const offs = pollers.map((poller) => syncPollerWithPageActive(poller, pageActive));
+    return () => { for (const off of offs) off(); for (const poller of pollers) poller.stop(); };
+  });
 
   async function retrySource(id: BriefingSourceId, fullReviews = false): Promise<void> {
     const expected = scopeKey;
     busySource = id;
     actionError = '';
+    if (id === 'reviews') allRepos = fullReviews;
     try {
       await loadOne(id, expected, fullReviews);
       if (scopeKey === expected) {
@@ -140,6 +208,7 @@
     const mine = ++runSeq;
     busySource = 'all';
     actionError = '';
+    allRepos = false;
     try {
       const ids: BriefingSourceId[] = ['approvals', 'updates', 'routines', 'reviews', 'builds', 'incidents', 'insights', 'usage'];
       await Promise.all(ids.map((id) => loadOne(id, expected)));
@@ -166,6 +235,7 @@
       busySource = 'all';
       actionError = statusNotice = prefError = '';
       snap = emptySnapshots();
+      owed = new Set();
       const now = Date.now();
       const loaded = readBriefingPrefs(currentScope, now);
       sinceAt = loaded.lastOpenedAt ?? (now - 24 * 60 * 60 * 1000);

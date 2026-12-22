@@ -59,6 +59,7 @@
     summarizeActions,
   } from './insightsListHelpers';
   import { insightsStore as s, type InsightsFilter } from './insightsStore.svelte';
+  import { useInsightsLive } from './insightsLive.svelte';
 
   // Routing
   const tab = $derived(router.parts[1] === 'health' ? 'health' : 'reports');
@@ -107,6 +108,7 @@
     mountedReports = true;
     s.mount(untrack(() => routeKey));
   });
+  useInsightsLive(() => (mountedReports ? s.follow(routeKey) : undefined));
 
   const emptySchedule = $derived(scheduleCopy(s.schedule));
   const scheduleFailures = $derived(failingSchedules(s.schedule));
@@ -382,9 +384,6 @@
   function runNow(choice = s.runChoice): Promise<void> {
     return s.runNow(canRun, choice);
   }
-  function stopRun(): Promise<void> {
-    return s.stopRun();
-  }
 
   // ---------------------------------------------------------------------------
   // ⌘K
@@ -540,7 +539,7 @@
               </span>
               <span class="dim" aria-hidden="true">{Math.floor(pollElapsed / 60)}:{String(pollElapsed % 60).padStart(2, '0')} elapsed</span>
               <button class="btn small" onclick={() => s.pollRunId && ws.navigateToSession(s.pollRunId)}><Icon name="terminal" size={12} /> View live session</button>
-              {#if canRun}<button class="btn small" disabled={s.stoppingRun} aria-busy={s.stoppingRun} onclick={() => void stopRun()}><Icon name="stop" size={12} /> {s.stoppingRun ? 'Stopping…' : 'Stop'}</button>{/if}
+              {#if canRun}<button class="btn small" disabled={s.stoppingRun} aria-busy={s.stoppingRun} onclick={() => void s.stopRun()}><Icon name="stop" size={12} /> {s.stoppingRun ? 'Stopping…' : 'Stop'}</button>{/if}
             </div>
           {/if}
         </div>

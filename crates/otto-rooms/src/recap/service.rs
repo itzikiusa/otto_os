@@ -363,6 +363,7 @@ fn persist_summary_outcome(
                 s.metadata.clone()
             };
             let _ = persist_metadata_checked(archive, generation, snapshot);
+            archive.announce();
         }
         Err(e) => {
             let snapshot = {
@@ -375,6 +376,7 @@ fn persist_summary_outcome(
                 s.metadata.clone()
             };
             let _ = persist_metadata_checked(archive, generation, snapshot);
+            archive.announce();
         }
     }
 }
@@ -473,6 +475,27 @@ mod tests {
             summary_error: None,
             summary_through_seq: None,
         }
+    }
+
+    #[test]
+    fn a_finished_draft_is_announced_and_a_superseded_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let cues = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = cues.clone();
+        let store = archive::Store::open_with(
+            dir.path().join("archives"),
+            std::sync::Arc::new(move |owner: &str, kind| {
+                seen.lock().unwrap().push((owner.to_owned(), kind))
+            }),
+        )
+        .unwrap();
+        let arch = store.create(sample_metadata("alice")).unwrap();
+        arch.state.lock().unwrap().summary_generation = 2;
+        let failed = || Err(Error::Internal("engine".into()));
+        persist_summary_outcome(&arch, 1, 0, failed());
+        assert!(cues.lock().unwrap().is_empty(), "superseded");
+        persist_summary_outcome(&arch, 2, 0, failed());
+        assert_eq!(*cues.lock().unwrap(), [("alice".to_string(), "room_recap")]);
     }
 
     #[tokio::test]

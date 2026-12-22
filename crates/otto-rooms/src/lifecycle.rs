@@ -282,6 +282,8 @@ mod tests {
         ending_room_id: String,
         live_session: String,
         live_room_id: String,
+        cues: Arc<Mutex<Vec<(String, &'static str)>>>,
+        process: Option<Arc<otto_pty::PtyHandle>>,
     }
 
     impl RoomsCtx for RaceListCtx {
@@ -313,8 +315,12 @@ mod tests {
         fn audit(&self, _: RoomAudit) -> BoxFut<'_, ()> {
             Box::pin(async {})
         }
+        fn owner_cue(&self) -> crate::OwnerCue {
+            let cues = self.cues.clone();
+            Arc::new(move |owner, kind| cues.lock().unwrap().push((owner.to_owned(), kind)))
+        }
         fn live_handle(&self, _: &str) -> Option<Arc<otto_pty::PtyHandle>> {
-            None
+            self.process.clone()
         }
         fn begin_authority<'a>(
             &'a self,
@@ -369,6 +375,70 @@ mod tests {
         }
     }
 
+    /// Wait (bounded) until the owner was told `n` times.
+    async fn told(cues: &Mutex<Vec<(String, &'static str)>>, n: usize) {
+        for _ in 0..60 {
+            if cues.lock().unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("told {:?}, expected {n}", cues.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_owner_is_told_when_people_join_and_when_the_room_ends_by_itself() {
+        let handle = Arc::new(
+            otto_pty::PtyHandle::spawn(&otto_pty::CommandSpec {
+                program: "/bin/sleep".into(),
+                args: vec!["30".into()],
+                cwd: None,
+                env: vec![],
+            })
+            .unwrap(),
+        );
+        let rooms = Arc::new(RoomRegistry::default());
+        let host = rooms
+            .create("sess-live", "alice", "Alice", "Live", "claude")
+            .await
+            .unwrap();
+        let id = host.room_id.clone();
+        let shared = rooms.get(&id).await.unwrap();
+        shared.lock().await.spawn_seq = handle.spawn_seq();
+        let cues: Arc<Mutex<Vec<(String, &'static str)>>> = Arc::default();
+        let ctx = RaceListCtx {
+            rooms: rooms.clone(),
+            secrets: Arc::new(NoopSecrets),
+            ending_session: String::new(),
+            ending_room_id: String::new(),
+            live_session: "sess-live".into(),
+            live_room_id: id.clone(),
+            cues: cues.clone(),
+            process: Some(handle.clone()),
+        };
+        authority::maintain(ctx, shared);
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(cues.lock().unwrap().is_empty(), "nothing changed yet");
+
+        let invite = rooms.invite(&id, "alice", RoomRole::Viewer).await.unwrap();
+        let guest = rooms.join(&id, &invite, "Bob").await.unwrap();
+        rooms
+            .admit(&id, &host.member_id, &guest.member_id, RoomRole::Viewer)
+            .await
+            .unwrap();
+        told(&cues, 1).await;
+        // Chat and presence inside the room are not a change of the lobby.
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert_eq!(*cues.lock().unwrap(), [("alice".to_string(), "room")]);
+
+        // The shared process exits: no REST call ends the room.
+        let _ = handle.kill();
+        told(&cues, 2).await;
+        assert!(rooms.get(&id).await.is_err(), "gone before it is announced");
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert_eq!(cues.lock().unwrap().len(), 2, "announced once");
+    }
+
     #[tokio::test]
     async fn list_skips_room_that_ends_before_authority_lookup() {
         let rooms = Arc::new(RoomRegistry::default());
@@ -387,6 +457,8 @@ mod tests {
             ending_room_id: ending.room_id.clone(),
             live_session: "sess-live".into(),
             live_room_id: live.room_id.clone(),
+            cues: Default::default(),
+            process: None,
         };
         let listed = list(&ctx, "alice").await.expect("list must not fail");
         assert_eq!(listed.len(), 1);

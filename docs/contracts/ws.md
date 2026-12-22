@@ -990,7 +990,7 @@ regression-test) spawned a live, openable session:
 
 `goal_loop_updated` is no longer emitted: goals are workflow runs (`workflow_run_updated`,
 whose `overview` carries `goal` and `hold`, goal.md §7.3). The older loops' history page
-reads `GET /goal-loops/{id}` when it opens.
+reads `GET /goal-loops/{id}` when it opens and follows `resource_changed` (`goal_loop`).
 
 ## Product AI-run completion (A3)
 
@@ -2199,7 +2199,8 @@ computer) shows in every other client without a reload.
     has one), delivered to that workspace's viewers+ (root receives all);
   - a per-user kind (`api_token`, `name_theme`, `connection_check`,
     `api_cookie`, `jenkins_pin`, `slack_identity`, `provider_account`,
-    `share_link`, `email_sender`, `phone`, `ide_debug_session`) → `user_id` =
+    `share_link`, `email_sender`, `phone`, `ide_debug_session`,
+    `room`, `room_recap`) → `user_id` =
     the actor (+ `id`), delivered to that user's own windows and devices only;
   - `memory` → `workspace_id` and never an `id`: a workspace's list also holds
     private entries, so its viewers learn only that the list changed;
@@ -2218,7 +2219,9 @@ computer) shows in every other client without a reload.
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_otto_server` (Otto's
   own MCP server settings, a workspace's session attach), `mcp_audit`,
   `mcp_token`, `workflow`,
-  `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
+  `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
+  continued as a goal), `insights_config` (the report schedule and agent),
+  `insight_report`, `room`, `room_recap`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
   vault), `ide_run_config` (environments and run configurations),
@@ -2240,6 +2243,16 @@ computer) shows in every other client without a reload.
   `settings` after the nightly CLI update records its run, `storage` after a
   clean-up (asked for or automatic) removed something, and `phone` to the
   owner when a phone finishes pairing.
+- **Insights and rooms, also from the daemon itself**, always
+  with `op: updated` and no `id`:
+  - `insight_report` — an Insights run (scheduled or manual) started, or ended
+    with or without a report (`otto-insights` `run_insights`). Every client gets
+    the bare cue. `insight_ready` stays the "a scheduled report is ready" notice;
+  - `room` — to the room owner only (`user_id`): someone was admitted or left,
+    or the room ended without a REST call (its session exited, the host was gone
+    past the grace period, it expired, or it was ended from the room window);
+  - `room_recap` — to the recap owner only: capture started, paused or stopped,
+    or a draft summary finished or failed.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window

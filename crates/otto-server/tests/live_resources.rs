@@ -133,8 +133,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/canvas", GAP),
     ("/workspaces/{}/memory/recall", ACTION),
     ("/workspaces/{}/memory/search", ACTION),
-    ("/workspaces/{}/goals", GAP),
-    ("/goal-loops", GAP),
     ("/golden-tasks/{}/run", ACTION),
     ("/golden-tasks", GAP),
     ("/workspaces/{}/golden-tasks", GAP),
@@ -153,7 +151,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/security-targets", GAP),
     ("/security-profiles/{}/test", ACTION),
     ("/security-profiles", GAP),
-    ("/rooms", GAP),
+    ("/rooms", ACTION),    // …/invites
     ("/room-recaps", OWN), // the room's own socket
     ("/room-recap-settings", GAP),
     ("/room-settings", GAP),
@@ -177,9 +175,8 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/usage/config", GAP),
     ("/usage/limits", GAP),
     ("/usage", ACTION),
-    ("/insights/config", GAP),
-    ("/insights", ACTION),
-    ("/admin", ACTION), // impersonate, secrets, storage clean (announces itself)
+    ("/insights", ACTION), // run (its start and end are announced by otto-insights)
+    ("/admin", ACTION),    // impersonate, secrets, storage clean (announces itself)
     ("/auth/provider-accounts/{}/login", ACTION),
     ("/auth", ACTION),              // login / logout
     ("/workspaces/{}/mcp", ACTION), // context-packet, session-attach
@@ -386,6 +383,7 @@ async fn writes_reach_other_clients_with_access_only() {
     let member_tok = auth.issue(&member.id).await.unwrap();
     let outsider_tok = auth.issue(&outsider.id).await.unwrap();
 
+    let tell_owner = otto_rooms::RoomsCtx::owner_cue(&ctx);
     let (api, extra) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api, extra);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -428,6 +426,8 @@ async fn writes_reach_other_clients_with_access_only() {
         .await
         .unwrap();
     assert!(token.status().is_success(), "token: {}", token.status());
+    // A room of the member's that the daemon itself changed.
+    tell_owner(&member.id, "room");
     // A failed write (a member may not create here → not 2xx) sends nothing.
     let failed = http
         .post(format!("{base}/workspaces/{}/db/dashboards", ws.id))
@@ -456,10 +456,15 @@ async fn writes_reach_other_clients_with_access_only() {
             .collect()
     };
     // The member sees the shared workspace's change (with id + origin) and
-    // the global user cue — not the private workspace's, not root's token.
+    // the global user cue — not the private workspace's, not root's token —
+    // and is the only one told about their room (root is not).
     assert_eq!(
         kinds(&member_got),
-        vec![format!("db_dashboard@{}", ws.id), "user@-".to_string()],
+        vec![
+            format!("db_dashboard@{}", ws.id),
+            "user@-".to_string(),
+            "room@-".to_string(),
+        ],
         "{member_got:?}"
     );
     let shared_ev = &member_got[0];

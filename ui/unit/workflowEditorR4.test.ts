@@ -31,7 +31,7 @@ test('a slower, older Validate never overwrites a newer answer', async () => {
 });
 
 test('undo keeps the invalid raw JSON of steps that still exist', () => {
-  const ctx = componentFunctions(EDITOR, ['restoreGraphSnapshot'], {
+  const ctx = componentFunctions(EDITOR, ['restoreGraphSnapshot', 'dropGoneSelection'], {
     histVer: 0, editSeq: 0, dirty: false, selectedId: null, selectedEdgeId: null, graph: null,
     rawDrafts: { a: { text: '{', error: 'bad' }, b: { text: '[', error: 'bad' } },
   });

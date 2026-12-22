@@ -25,6 +25,10 @@ terminal input, presenting permissions and moderation.
 5. **End room** disconnects participants and ends sharing. The underlying
    session and agent continue running.
 
+The Rooms lobby keeps itself current on every window and device you are signed
+in to: a room started or ended elsewhere, one that ended by itself, and the
+number of people in it. Only the room's owner is told.
+
 A room shares one already-running local process. Connection terminals, remote
 SSH/database sessions and resource-bound agents are ineligible. A process exit
 or replacement ends sharing instead of silently attaching guests to a new
@@ -219,6 +223,7 @@ Local speech recognition and screen OCR do not send media to a transcription API
 
 Archives are local to the host under Otto's data directory, `room-recaps/`, and
 remain after the room ends. Owner-only APIs provide paginated browsing and export.
+The archive list shows a recap started or finished elsewhere without a refresh.
 No automatic archive deletion is performed. Capture stops at the per-archive
 512 MiB quota. Participants do not receive access to host archives merely by
 joining a room. Export/copy is a deliberate host action.
