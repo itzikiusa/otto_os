@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
 
 test.use({ serviceWorkers: 'block' });
-test('schedule refresh failure retains cadence and Retry recovers in light, dark and phone layouts', async ({ page }) => {
+test('schedule refresh failure retains cadence and Retry recovers in light, dark and phone layouts', async ({ page }, info) => {
   const { ctx, base } = await apiCtx();
   const workspace = await seedWorkspace(ctx, base); await ctx.dispose();
   await page.addInitScript(id => { localStorage.setItem('otto_workspace', id); localStorage.setItem('otto_scheme', 'light'); }, workspace);
@@ -35,7 +35,7 @@ test('schedule refresh failure retains cadence and Retry recovers in light, dark
     await reread;
     await page.evaluate(s => { document.documentElement.dataset.scheme = s; }, scheme);
     await expect(page.getByTestId('load-stale').getByRole('button', { name: 'Retry' })).toBeVisible();
-    await page.screenshot({ path: `../docs/reviews/quality-20261008/evidence/R09-schedules-${scheme}-${width}.png` });
+    await page.screenshot({ path: info.outputPath(`R09-schedules-${scheme}-${width}.png`) });
   }
   fail = false;
   await page.getByTestId('load-stale').getByRole('button', { name: 'Retry' }).click();
