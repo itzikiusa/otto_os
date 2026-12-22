@@ -95,10 +95,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/users/{}/grants", OWN),
     ("/users/{}/plugin-grants", OWN),
     ("/mcp/approvals", OWN), // mcp_approval_changed
-    ("/improvement", OWN),   // improvement_*
-    ("/self-improvement", GAP),
-    ("/workspaces/{}/self-improvement/run", OWN),
-    ("/workspaces/{}/self-improvement", GAP),
+    ("/workspaces/{}/self-improvement/run", OWN), // improvement_*
     ("/browser", OWN), // browser_tab_updated / browser_live_session_updated
     ("/workspaces/{}/browser", OWN),
     ("/repos", OWN), // repo_status_changed (git operations on a repo)

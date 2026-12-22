@@ -193,6 +193,36 @@ test('Settings > Workspace context: typed text stays; remembered material follow
   await a.close();
 });
 
+test('Settings > Self-improvement: the schedule saved elsewhere, with and without typed text', async ({ browser }) => {
+  const saved = { cadence_minutes: 120, lookback_hours: 24, skill_allowlist: [], autonomy: 'propose', providers: ['claude'], live_evolve: false };
+  const put = (over: Record<string, unknown>): Promise<unknown> => api.put(`/workspaces/${ws}/self-improvement`, { ...saved, ...over });
+  await put({ enabled: false });
+  const a = await openWindow(browser, 'settings/self-improvement', ws);
+  await expect(a.page.getByText('Self-improvement is off')).toBeVisible({ timeout: 30_000 });
+  const every = a.page.locator('#si-cadence');
+  await prove({
+    row: 'final, self-improvement', what: 'PUT /workspaces/{id}/self-improvement turns it on', a,
+    change: () => put({ enabled: true }),
+    shows: async () => (await every.count()) > 0 && (await every.inputValue()) === '120',
+    reads: async () => ((await every.count()) ? `every ${await every.inputValue()} minutes` : 'off'),
+  });
+  await every.fill('45');
+  const notice = a.page.getByTestId('saved-elsewhere');
+  await prove({
+    row: 'final, self-improvement, typed text', what: 'the look-back changed over REST', a,
+    change: () => put({ enabled: true, lookback_hours: 72 }),
+    shows: async () => (await notice.count()) > 0,
+    reads: async () => `every: "${await every.inputValue()}"; notice: ${await text(notice)}`,
+  });
+  await expect(every).toHaveValue('45');
+  await expect(every).toBeFocused();
+  await notice.getByRole('button', { name: 'Show saved version' }).click();
+  await expect(every).toHaveValue('120');
+  await expect(a.page.locator('#si-lookback')).toHaveValue('72');
+  await put({ enabled: false });
+  await a.close();
+});
+
 test('Settings > Agent accounts: an account added elsewhere', async ({ browser }) => {
   const a = await openWindow(browser, 'settings/agent-accounts', ws);
   const tool = a.page.getByLabel('Provider', { exact: true });

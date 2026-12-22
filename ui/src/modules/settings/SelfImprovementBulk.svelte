@@ -11,6 +11,7 @@
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import { latestOnly } from '../../lib/latest';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { bulkResultText, rejectAllMessage, turnOffAllMessage } from './selfImprovementBulk';
 
   // `watch`: the page's own state (workspace, its pending count, on/off);
@@ -39,6 +40,9 @@
     const _deps = [improvementBus.tick, watch];
     void refresh();
   });
+
+  // The counts span every workspace: a change in another one matters too.
+  useResourceSync({ kinds: ['self_improvement'], ignoreOwn: true, refetch: () => refresh() });
 
   async function run(
     kind: 'reject' | 'off',

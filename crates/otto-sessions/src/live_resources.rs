@@ -210,6 +210,20 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/insights/runs/{}/cancel"],
         scope: Path,
     },
+    // The settings of one workspace, and an edit decided by a person: the runs
+    // themselves send `improvement_*`, a decision sends nothing else.
+    ResourceRule {
+        kind: "self_improvement",
+        routes: &[
+            "/self-improvement",
+            "/workspaces/{}/self-improvement",
+            "/improvement/edits/reject",
+            "/improvement/edits/{}/approve",
+            "/improvement/edits/{}/reject",
+            "/improvement/edits/{}/rollback",
+        ],
+        scope: Path,
+    },
     // The lobby and the recap archives list the caller's own rooms only. What
     // the daemon changes by itself goes through `RoomsCtx::owner_cue`.
     ResourceRule {
@@ -949,6 +963,36 @@ mod tests {
             let c = one(m, t, t);
             assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
         }
+    }
+
+    #[test]
+    fn self_improvement_settings_and_decisions_send_cues() {
+        let c = one(
+            Method::PUT,
+            "/workspaces/{id}/self-improvement",
+            "/workspaces/w1/self-improvement",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref(), c.id),
+            ("self_improvement", Some("w1"), None)
+        );
+        for (m, t) in [
+            (Method::PUT, "/self-improvement"),
+            (Method::POST, "/improvement/edits/reject"),
+            (Method::POST, "/improvement/edits/{eid}/approve"),
+            (Method::POST, "/improvement/edits/{eid}/reject"),
+            (Method::POST, "/improvement/edits/{eid}/rollback"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("self_improvement", None, None),
+                "{t}"
+            );
+        }
+        // Starting a run is announced by the run.
+        let t = "/workspaces/{id}/self-improvement/run";
+        assert!(changes_for(&Method::POST, t, t).is_empty());
     }
 
     #[test]

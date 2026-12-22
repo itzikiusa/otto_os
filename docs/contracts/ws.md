@@ -2239,7 +2239,8 @@ computer) shows in every other client without a reload.
   `mcp_token`, `workflow`,
   `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
   continued as a goal), `insights_config` (the report schedule and agent),
-  `insight_report`, `room`, `room_recap`, `scheduled_task`, `agent_room` (rooms and their
+  `insight_report`, `self_improvement` (its settings, and a suggested edit
+  approved, rejected or rolled back), `room`, `room_recap`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
   vault), `ide_run_config` (environments, attached folders and run configurations),
