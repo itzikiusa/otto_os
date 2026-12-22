@@ -21,7 +21,8 @@
   import { copyWithToast } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
   import { announce, announceShown } from '../../../lib/announce.svelte';
-  import { pollWhileVisible, type Poller } from '../../../lib/poll';
+  import type { Poller } from '../../../lib/poll';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { usePageActive } from '../../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { viewport } from '../../../lib/stores/viewport.svelte';
@@ -33,9 +34,9 @@
   import { primeJenkinsLog } from './log/logModel.svelte';
   import { JenkinsPane } from './jenkinsPane.svelte';
   import { runAbort, runRebuild, runRepoScan, runStartBuild, whereText } from './jenkinsActions';
-  import { startBuildCorrelate, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
+  import { startBuildCorrelate, startConsoleLive, startQueueFollow, TimerBag, type ScopedQueue } from './jenkinsFollowers';
   import BuildPage from './BuildPage.svelte';
-  import { hasEnvironments, loadLinkEditor } from './env';
+  import { hasEnvironments, loadLinkEditor, reloadEnvConfig } from './env';
   import JobsPane from './JobsPane.svelte';
   import ParamsModal from './ParamsModal.svelte';
   import QueuePopover from './QueuePopover.svelte';
@@ -85,7 +86,7 @@
   let selected = $state<string | null>(null);
   let jobView = $state.raw<JenkinsJobViewExt | null>(null);
   let jobError = $state('');
-  const freshJob = (id: string, full: string) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full) { jobView = v; keepJob(mem, full, v); } }); // a saved copy's Jenkins answer, in place
+  const freshJob = (id: string, full: string, quiet = false) => (p: Promise<JenkinsJobViewExt>) => treeStore.follow(p, (v) => { if (mounted && ctrl.id === id && selected === full && !(quiet && paramsOpen)) { jobView = v; keepJob(mem, full, v); } }, quiet); // a saved copy's Jenkins answer, in place
   let canBuildRetrying = $state(false);
   let buildTab = $state<JenkinsBuildTab>('log');
   let queued = $state.raw<ScopedQueue | null>(null);
@@ -330,13 +331,16 @@
     if (d && isBuild(id, full, n)()) pane.touch({ job: full, number: d.number, result: d.result ?? null, building: d.building });
   }
 
-  async function loadJobBuilds(): Promise<void> {
+  async function loadJobBuilds(quiet = false): Promise<void> {
+    // In the background: never over a job still opening or a parameters form.
+    if (quiet && (!jobView || paramsOpen || (buildStore.number === null && jobView.builds.length))) return;
     const id = ctrl.id, full = selected, seq = ++jobSeq;
     if (!full) return;
     try {
-      const v = await jenkinsExtApi.job(id, full, freshJob(id, full));
-      if (mounted && seq === jobSeq && ctrl.id === id && selected === full) {
+      const v = await jenkinsExtApi.job(id, full, freshJob(id, full, quiet));
+      if (mounted && seq === jobSeq && ctrl.id === id && selected === full && !(quiet && paramsOpen)) {
         jobView = v;
+        if (quiet && buildStore.number === null && v.builds[0]) void openBuild(v.builds[0].number, false); // the job's first build
         keepJob(mem, full, v);
         void historyStore.open(id, full, () => isCtrl(id)() && selected === full, false);
       }
@@ -362,14 +366,14 @@
     return () => clearTimeout(t);
   });
 
-  // Strip every 15 s while visible (counts; details with the popover open); pinned facts every 4th tick.
+  // While visible: the strip (details with the popover open), the open job's builds, the tree and the pins.
   $effect(() => {
-    if (!isPageActive()) return;
     const id = ctrlKey;
-    let tick = 0;
-    const p = pollWhileVisible((signal) => Promise.all([statusStore.load(id, !!popAnchor, isCtrl(id), signal), pane.pins.length && ++tick % 4 === 0 ? pane.loadPins(true) : null]).then(() => true), { ms: 15_000, immediate: false });
+    const p = startConsoleLive({ strip: (signal) => statusStore.load(id, !!popAnchor, isCtrl(id), signal), pins: () => pane.loadPins(true), builds: () => loadJobBuilds(true), tree: () => treeStore.refresh(id, isCtrl(id), selected) }, isPageActive);
     return () => p.stop();
   });
+  useResourceSync({ kinds: ['jenkins_pin'], refetch: () => pane.loadPins() });
+  useResourceSync({ kinds: ['jenkins_controller'], refetch: () => reloadEnvConfig(ctrl.id), ignoreOwn: true });
 
   function startBuild(): void {
     if (!selected || !jobView) return;

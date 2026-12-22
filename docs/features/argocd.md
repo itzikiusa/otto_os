@@ -41,8 +41,8 @@ Changing the URL to another origin needs the token again.
 - **Rollouts** — each Argo Rollout's strategy, step, pause / abort state,
   replica counts and the actions Argo CD offers for it.
 
-The page refreshes by polling while it is visible; the Argo CD watch stream is
-not used.
+The page refreshes by polling while it is visible, the open tab included; the
+Argo CD watch stream is not used.
 
 ## Actions
 

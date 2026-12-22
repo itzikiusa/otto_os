@@ -182,7 +182,8 @@ the next read fetches what it needs again.
 - The build number and source commit come from the version's shape
   (`<release>-<build>-<commit>`); other shapes show the version without them.
 - Otto refreshes Environments when a deployment stage finishes, including
-  a nested stage. You can also refresh manually.
+  a nested stage, and re-reads its saved copy every minute while the tab is
+  open. You can also refresh manually.
 - The source card does not show a branch's last build (that needs the
   build-facts cache). Its first read of a big repository with an empty filter
   fetches the history of up to 500 refs (commits only); past the 30 s budget

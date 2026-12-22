@@ -44,7 +44,8 @@
 
   const key = $derived(`${job}\n${search.trim()}\n${result}`);
   // A new build of the job, or its newest one finishing (the page re-reads
-  // the job's newest page then): read the list again — no polling of its own.
+  // the job's newest page then, and every 30 s while it is open): read the
+  // list again — no polling of its own.
   const newest = $derived.by(() => {
     const r = store.job === job ? store.recent?.rows[0] : undefined;
     return r ? `${r.number}:${r.building}` : '';

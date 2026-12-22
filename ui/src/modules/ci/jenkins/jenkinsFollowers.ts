@@ -2,6 +2,7 @@
 // build correlation, plus a cleanup-safe timer bag (items 6, 9, 10, 12, 13, 14).
 import { isAbortError } from '../../../lib/api/client';
 import { pollWhileVisible, type Poller } from '../../../lib/poll';
+import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
 import type { JenkinsQueueState } from '../../../lib/api/types';
 import { jenkinsExtApi } from './jenkinsExtApi';
 import { isRebuildCauseFor } from './jenkinsModel';
@@ -32,6 +33,39 @@ export class TimerBag {
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
   }
+}
+
+export interface ConsoleLiveParts {
+  strip: (signal: AbortSignal) => Promise<unknown>;
+  pins: () => unknown;
+  /** The open job's build list. */
+  builds: () => unknown;
+  /** The job tree. */
+  tree: () => unknown;
+}
+
+/** The open console's one timer, while its page and window show: the strip
+ *  every 15 s, the open job's builds every 30 s, pins and the tree every
+ *  minute. Builds start on a push, from another person or window, and Jenkins
+ *  tells nobody. Back on the page, whatever is overdue is read at once. */
+export function startConsoleLive(parts: ConsoleLiveParts, isActive: () => boolean): Poller {
+  const at = { pins: Date.now(), builds: Date.now(), tree: Date.now() };
+  const due = (part: keyof typeof at, ms: number): boolean => {
+    if (Date.now() - at[part] < ms * 0.85) return false; // under the poller's jitter
+    at[part] = Date.now();
+    return true;
+  };
+  return pagePollWhileVisible(
+    (signal) =>
+      Promise.all([
+        parts.strip(signal),
+        due('pins', 60_000) && parts.pins(),
+        due('builds', 30_000) && parts.builds(),
+        due('tree', 60_000) && parts.tree(),
+      ]).then(() => true),
+    { ms: 15_000, immediate: false },
+    isActive,
+  );
 }
 
 export interface QueueFollowHandlers {

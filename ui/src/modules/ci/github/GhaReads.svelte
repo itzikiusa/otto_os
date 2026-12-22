@@ -11,6 +11,9 @@
   import { copyWithToast } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
   import { loadErrorText } from '../../../lib/loadError';
+  import { keepIfSame } from '../../../lib/quietRead';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { toastError } from '../../../lib/toastError';
   import { plural } from '../../../lib/plural';
   import { ghaApi } from '../../../lib/api/gha';
@@ -37,19 +40,26 @@
   let data = $state.raw<GhaAnnotations | GhaArtifacts | GhaChanges | null>(null);
   let error = $state('');
   let loading = $state(true);
-  // Read on open, again when the run, attempt or tab changes (and when a running run ends).
+  // Read on open and when the run, attempt or tab changes; quietly again as a
+  // running run's jobs finish, once a minute until it ends, and when it ends.
   const ended = $derived(run.status === 'completed');
-  const key = $derived(`${tab}|${run.repo}|${run.id}|${attempt}|${ended}`);
+  const key = $derived(`${tab}|${run.repo}|${run.id}|${attempt}`);
+  const progress = $derived(`${ended}|${jobs.filter((j) => j.status === 'completed').length}`);
   let rev = 0;
-  async function load(): Promise<void> {
+  async function load(quiet = false): Promise<void> {
     const r = ++rev;
-    loading = true;
-    error = '';
+    if (!quiet) {
+      loading = true;
+      error = '';
+    }
     try {
       const next = tab === 'summary' ? await ghaApi.annotations(connection, run.repo, run.id, attempt) : tab === 'artefacts' ? await ghaApi.artifacts(connection, run.repo, run.id) : await ghaApi.changes(connection, run.repo, run.id);
-      if (r === rev) data = next;
+      if (r === rev) {
+        data = keepIfSame(data, next);
+        error = '';
+      }
     } catch (e) {
-      if (r === rev) error = loadErrorText(e);
+      if (r === rev && !(quiet && data)) error = loadErrorText(e);
     } finally {
       if (r === rev) loading = false;
     }
@@ -61,6 +71,18 @@
       data = null;
       void load();
     });
+  });
+  let was = untrack(() => `${key}|${progress}`);
+  $effect(() => {
+    const prev = was;
+    was = `${key}|${progress}`;
+    if (prev !== was && prev.startsWith(`${key}|`)) untrack(() => void load(true));
+  });
+  const isPageActive = usePageActive();
+  $effect(() => {
+    if (ended) return;
+    const p = untrack(() => pagePollWhileVisible(() => load(true), { ms: 60_000, immediate: false }, isPageActive));
+    return () => p.stop();
   });
 
   const notes = $derived(data && 'annotations' in data ? data : null);
