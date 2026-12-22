@@ -404,7 +404,7 @@
     <div class="catalog-status" data-testid={`catalog-${provider}`}>
       <span>
         {harnessLabel(provider)} · {plural(entry?.models.length ?? 0, 'model')} · {entry?.fetched_at ? `Updated ${rel(entry.fetched_at)}` : 'Never refreshed'}
-        {#if entry?.stale || error}<span class="field-err"> · Stale{error ? ` · ${error}` : ''}</span>{/if}
+        {#if entry?.stale || error}<span class="field-err">{' · '}Stale{error ? ` · ${error}` : ''}</span>{/if}
       </span>
       <button type="button" class="btn small" disabled={refreshingModels !== null || catalogLoading} onclick={() => refreshModels(provider)}>
         {refreshingModels === provider ? 'Refreshing…' : entry?.stale || error ? 'Refresh this catalog' : 'Refresh models'}

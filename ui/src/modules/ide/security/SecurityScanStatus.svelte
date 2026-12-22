@@ -210,9 +210,9 @@
           <strong>{incomplete?.headline ?? scopeLabel}</strong>
           {#if detail.scan.skipped?.length} · Partial coverage{/if}
           {#if incomplete}
-            {#if incomplete.missing}<span class="sec-muted"> · {incomplete.missing}</span>{/if}
+            {#if incomplete.missing}<span class="sec-muted">{' · '}{incomplete.missing}</span>{/if}
           {:else if scannedScope.inlinePreview && !nameInHeadline}
-            <span class="sec-muted preview"> · {scannedScope.inlinePreview}</span>
+            <span class="sec-muted preview">{' · '}{scannedScope.inlinePreview}</span>
           {/if}
         </summary>
         {#if scopeOpen && !isLive}

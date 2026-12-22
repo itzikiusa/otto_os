@@ -228,7 +228,7 @@
         </select>
       </div>
 
-      <div class="ab-preview-head">Preview{#if firstError}<span class="ab-err"> · {firstError}</span>{/if}</div>
+      <div class="ab-preview-head">Preview{#if firstError}<span class="ab-err">{' · '}{firstError}</span>{/if}</div>
       <pre class="ab-preview mono">{preview || '— name the collection to see the statement —'}</pre>
     </div>
 

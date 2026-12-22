@@ -421,7 +421,7 @@
 {:else}
   <div class="auto">
     <header class="view-head">
-      <h2>{automation.name}{#if dirty}<span class="unsaved" title="Unsaved changes"> · edited</span>{/if}</h2>
+      <h2>{automation.name}{#if dirty}<span class="unsaved" title="Unsaved changes">{' · '}edited</span>{/if}</h2>
       <div class="vh-actions">
         {#if showRun}
           {@const chipRunning = !historyRun && apiClient.running}

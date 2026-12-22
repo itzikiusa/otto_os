@@ -86,7 +86,7 @@
       {:else if last}
         <!-- The relative time ticks every second for a minute: kept out of the
              live region's spoken text, so only a new action is announced. -->
-        <span class="adb-last">Last: {last.label}{last.ok === false ? ' (failed)' : ''}<span aria-hidden="true"> · {rel(last.at)}</span></span>
+        <span class="adb-last">Last: {last.label}{last.ok === false ? ' (failed)' : ''}<span aria-hidden="true">{' · '}{rel(last.at)}</span></span>
       {/if}
     </span>
     <span class="adb-grow"></span>

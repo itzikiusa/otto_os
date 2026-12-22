@@ -224,7 +224,7 @@
         {#each CHECKS as c (c.key)}
           <label class="srs-check">
             <input type="checkbox" checked={cfg.checks.includes(c.key)} onchange={() => (cfg.checks = toggle(cfg.checks, c.key))} data-testid="srs-check-{c.key}" />
-            {c.label}{#if c.live}<span class="srs-dim"> · needs a target</span>{/if}
+            {c.label}{#if c.live}<span class="srs-dim">{' · '}needs a target</span>{/if}
           </label>
         {/each}
       </fieldset>
@@ -233,7 +233,7 @@
         {#each LANES as l (l.key)}
           <label class="srs-check">
             <input type="checkbox" checked={cfg.lanes.includes(l.key)} onchange={() => (cfg.lanes = toggle(cfg.lanes, l.key))} />
-            {l.label}{#if l.off}<span class="srs-dim"> · state-changing, needs unsafe methods</span>{/if}
+            {l.label}{#if l.off}<span class="srs-dim">{' · '}state-changing, needs unsafe methods</span>{/if}
           </label>
         {/each}
       </fieldset>

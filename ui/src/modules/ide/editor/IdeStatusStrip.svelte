@@ -235,7 +235,7 @@
   {#if tab}
     <div class="st-group end">
       <button type="button" class="st-item mono" title="Go to line (⌘G)" onclick={() => openGoToLine()} data-testid="ide-status-cursor" dir="ltr">
-        Ln {ide.cursorInfo.line}, Col {ide.cursorInfo.col}{#if selectedChars > 0}<span class="st-dim"> ({selectedChars} selected)</span>{/if}{#if ide.cursorInfo.cursors > 1}<span class="st-dim"> · {plural(ide.cursorInfo.cursors, 'cursor')}</span>{/if}
+        Ln {ide.cursorInfo.line}, Col {ide.cursorInfo.col}{#if selectedChars > 0}<span class="st-dim"> ({selectedChars} selected)</span>{/if}{#if ide.cursorInfo.cursors > 1}<span class="st-dim">{' · '}{plural(ide.cursorInfo.cursors, 'cursor')}</span>{/if}
       </button>
       <button type="button" class="st-item" title="Indentation width — click to change" aria-haspopup="menu" onclick={openIndentMenu} data-testid="ide-status-indent">
         Spaces: {editorPrefs.tabSize}

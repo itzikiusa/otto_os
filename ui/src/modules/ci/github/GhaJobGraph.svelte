@@ -47,7 +47,7 @@
       {@const st = ghaStatus(s)}
       <li>
         <button type="button" class="step" title="{s.name} · {st.label}" onclick={() => onstep(j, s)} data-testid="gha-step">
-          {@render glyph(s)}<span class="nm" dir="auto">{s.name}</span><span class="dur">{took(s)}</span><span class="sr-only"> · {st.label}</span>
+          {@render glyph(s)}<span class="nm" dir="auto">{s.name}</span><span class="dur">{took(s)}</span><span class="sr-only">{' · '}{st.label}</span>
         </button>
       </li>
     {/each}
@@ -88,7 +88,7 @@
                   {@const js = ghaStatus(j)}
                   <li>
                     <button type="button" class="job" class:sel={j.id === job} aria-pressed={j.id === job} onclick={() => onjob(j)} data-testid="gha-job">
-                      {@render glyph(j)}<span class="nm" dir="auto">{j.name}</span><span class="dur">{took(j)}</span><span class="sr-only"> · {js.label}</span>
+                      {@render glyph(j)}<span class="nm" dir="auto">{j.name}</span><span class="dur">{took(j)}</span><span class="sr-only">{' · '}{js.label}</span>
                     </button>
                     {#if j.id === job}{@render steps(j)}{/if}
                   </li>
