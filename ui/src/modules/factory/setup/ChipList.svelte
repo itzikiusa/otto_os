@@ -9,6 +9,8 @@
     label: string;
     placeholder: string;
     suggestions?: readonly string[];
+    /** `typing`: a long list, offered only as the matches of what is typed. */
+    suggest?: 'always' | 'typing';
     /** Why a new entry can't be taken, or null. */
     check?: (v: string) => string | null;
     /** Turn a typed entry into the stored one (lowercase a lens). */
@@ -19,11 +21,25 @@
     testid?: string;
     onchange: (next: string[]) => void;
   }
-  let { values, label, placeholder, suggestions = [], check, clean = (v) => v.trim(), splitOn = /[\s,]+/, disabled = false, testid, onchange }: Props = $props();
+  let { values, label, placeholder, suggestions = [], suggest = 'always', check, clean = (v) => v.trim(), splitOn = /[\s,]+/, disabled = false, testid, onchange }: Props = $props();
   const uid = $props.id();
   let text = $state('');
   let problem = $state<string | null>(null);
-  const offer = $derived(suggestions.filter((s) => !values.includes(s)));
+  const MATCHES = 8;
+  const offer = $derived.by(() => {
+    const free = suggestions.filter((s) => !values.includes(s));
+    if (suggest === 'always') return free;
+    const w = text.trim().toLowerCase();
+    if (!w) return [];
+    // Names that start with it first.
+    const hits = free.filter((s) => s.toLowerCase().includes(w));
+    return [...hits.filter((s) => s.toLowerCase().startsWith(w)), ...hits.filter((s) => !s.toLowerCase().startsWith(w))].slice(0, MATCHES);
+  });
+  let root = $state<HTMLElement>();
+  /** Leaving the field takes what was typed; going to one of its own suggestions does not. */
+  function leave(e: FocusEvent): void {
+    if (text.trim() && !root?.contains(e.relatedTarget as Node | null)) add(text);
+  }
 
   function add(raw: string): void {
     const next = [...values];
@@ -50,7 +66,7 @@
   }
 </script>
 
-<div class="cl" data-testid={testid}>
+<div class="cl" bind:this={root} data-testid={testid}>
   {#if values.length}
     <ul class="cl-list" aria-label={label}>
       {#each values as v (v)}
@@ -59,10 +75,10 @@
       {/each}
     </ul>
   {/if}
-  <input class="input" dir="auto" aria-label={label} aria-describedby={problem ? `${uid}-p` : undefined} aria-invalid={!!problem} {placeholder} {disabled} bind:value={text} onkeydown={onkey} oninput={() => (problem = null)} onblur={() => { if (text.trim()) add(text); }} />
+  <input class="input" dir="auto" aria-label={label} aria-describedby={problem ? `${uid}-p` : undefined} aria-invalid={!!problem} {placeholder} {disabled} bind:value={text} onkeydown={onkey} oninput={() => (problem = null)} onblur={leave} />
   {#if problem}<span class="field-error" id="{uid}-p" use:announceShown={{ text: problem, assertive: true }}>{problem}</span>{/if}
   {#if offer.length}
-    <div class="cl-offer">{#each offer as s (s)}<button type="button" class="btn small ghost" {disabled} onclick={() => add(s)}><Icon name="plus" size={12} />{s}</button>{/each}</div>
+    <div class="cl-offer">{#each offer as s (s)}<button type="button" class="btn small ghost" {disabled} onpointerdown={(e) => e.preventDefault()} onclick={() => add(s)}><Icon name="plus" size={12} />{s}</button>{/each}</div>
   {/if}
 </div>
 
@@ -93,6 +109,10 @@
     border-radius: var(--radius-m);
     background: var(--surface-2);
     font-size: var(--fs-s);
+  }
+  .field-error {
+    font-size: var(--fs-s);
+    color: var(--danger);
   }
   .cl-offer {
     gap: var(--sp-1);

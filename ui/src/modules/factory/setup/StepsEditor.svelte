@@ -3,7 +3,8 @@
   // several planners side by side, and its own time.
   import type { FlowPresetConfig, FlowStepSpec } from '../../../lib/api/types';
   import Switch from '../../../lib/components/Switch.svelte';
-  import { durationWords, sameValue } from '../flowFields';
+  import { announceShown } from '../../../lib/announce.svelte';
+  import { durationWords, fieldProblem, sameValue, STEP_TIME } from '../flowFields';
 
   interface Props {
     config: FlowPresetConfig;
@@ -15,17 +16,16 @@
   const fallback = $derived(config.default_step_budget_secs > 0 ? durationWords(config.default_step_budget_secs) : 'No limit');
   const set = (i: number, patch: Partial<FlowStepSpec>): void => onchange('steps', config.steps.map((s, j) => (j === i ? { ...s, ...patch } : s)));
   const was = (s: FlowStepSpec): FlowStepSpec | undefined => base.steps.find((b) => b.key === s.key);
-  function time(e: Event & { currentTarget: HTMLInputElement }, i: number): void {
-    const raw = e.currentTarget.value.trim();
-    const n = raw === '' ? 0 : Number(raw);
-    if (Number.isFinite(n) && n >= 0 && n <= 10_080) set(i, { budget_secs: Math.round(n * 60) });
-    else if (e.type === 'blur') e.currentTarget.value = config.steps[i].budget_secs ? String(config.steps[i].budget_secs / 60) : '';
-  }
+  const secs = (raw: string): number => Math.round(Number(raw.trim().replace(/,/g, '')) * 60);
+  /** The one box being typed in, as typed. */
+  let typed = $state<{ key: string; raw: string } | null>(null);
+  const shown = (s: FlowStepSpec): string => (typed?.key === s.key && sameValue(secs(typed.raw), s.budget_secs) ? typed.raw : s.budget_secs ? String(s.budget_secs / 60) : '');
 </script>
 
 <ol class="se" data-testid="flow-edit-steps">
   {#each config.steps as s, i (s.key)}
     {@const b = was(s)}
+    {@const late = fieldProblem(STEP_TIME, s.budget_secs ?? 0)}
     <li class="se-row" class:off={!s.enabled}>
       <div class="se-head">
         <Switch checked={s.enabled} label="Run {s.title}" disabled={disabled || (!s.skippable && s.enabled)} title={!s.skippable ? 'Every flow needs this step' : undefined} onchange={(v) => set(i, { enabled: v })} />
@@ -40,9 +40,10 @@
           {#if s.kind === 'plan' || s.kind === 'scan'}
             <label class="checkbox-row"><input type="checkbox" checked={s.multi_model} {disabled} onchange={(e) => set(i, { multi_model: e.currentTarget.checked })} />Several planners</label>
           {/if}
-          <label class="se-time">Time <input class="input" inputmode="decimal" dir="ltr" value={s.budget_secs ? s.budget_secs / 60 : ''} placeholder={fallback} {disabled} aria-label="{s.title}: time in minutes" onchange={(e) => time(e, i)} onblur={(e) => time(e, i)} />{#if s.budget_secs}<span>min</span>{/if}</label>
+          <label class="se-time">Time <input class="input" inputmode="decimal" dir="ltr" value={shown(s)} placeholder={fallback} {disabled} aria-label="{s.title}: time in minutes" aria-invalid={!!late} oninput={(e) => { typed = { key: s.key, raw: e.currentTarget.value }; set(i, { budget_secs: secs(e.currentTarget.value) }); }} />{#if s.budget_secs}<span>min</span>{/if}</label>
           {#if b && !sameValue(b, s)}<button type="button" class="btn small ghost" {disabled} aria-label="Reset {s.title}" onclick={() => set(i, b)}>Reset step</button>{/if}
         </div>
+        {#if late}<p class="field-error" use:announceShown={{ text: late, assertive: true }}>{late}</p>{/if}
       {:else if b?.enabled}
         <div class="se-opts"><span class="se-changed">Skipped here</span></div>
       {/if}
@@ -52,6 +53,11 @@
 <p class="se-note">“Several planners” uses the extra planners on the Models tab. Steps marked required can’t be turned off.</p>
 
 <style>
+  .field-error {
+    margin: 0;
+    font-size: var(--fs-s);
+    color: var(--danger);
+  }
   .se {
     list-style: none;
     margin: 0;

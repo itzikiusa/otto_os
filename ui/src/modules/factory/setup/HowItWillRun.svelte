@@ -25,9 +25,11 @@
     base?: FlowPresetConfig | null;
     onreset?: (path: string) => void;
     oncustomize?: () => void;
+    /** Offered where too few worktrees keep builders waiting. */
+    onraise?: (worktrees: number) => void;
     footer?: Snippet;
   }
-  let { plan, title = 'How it will run', when = null, loading = false, error = null, onretry, patch = {}, config = null, base = null, onreset, oncustomize, footer }: Props = $props();
+  let { plan, title = 'How it will run', when = null, loading = false, error = null, onretry, patch = {}, config = null, base = null, onreset, oncustomize, onraise, footer }: Props = $props();
   const uid = $props.id();
   const changes = $derived(patchPaths(patch));
   const changedKeys = $derived(new Set(changes.map((p) => p.split('.')[0])));
@@ -51,7 +53,7 @@
         {#if when}
           <p class="hw-when" class:waits={when.waits} data-testid="factory-when"><Icon name={when.waits ? 'clock' : 'play'} size={14} /><span dir="auto">{when.text}</span></p>
         {/if}
-        {#each plan.warnings as w (w)}<Notice tone="warn">{w}</Notice>{/each}
+        {#if plan.warnings.length}<div class="hw-warn">{#each plan.warnings as w (w)}<Notice tone="warn">{w}</Notice>{/each}</div>{/if}
 
         {#if changes.length}
           <h3>Changed for this item</h3>
@@ -69,7 +71,7 @@
         <h3>Limits</h3>
         <dl class="hw-limits" data-testid="factory-limits">
           {#each plan.limits as l (l.key)}
-            <div data-limit={l.key}><dt>{l.label}</dt><dd><span class:mine={changedKeys.has(l.key)}>{l.value}</span>{#if l.note}<small dir="auto">{l.note}</small>{/if}</dd></div>
+            <div data-limit={l.key}><dt>{l.label}</dt><dd><span class:mine={changedKeys.has(l.key)}>{l.value}</span>{#if l.note}<small dir="auto">{l.note}</small>{/if}{#if onraise && l.raiseWorktrees}<button type="button" class="btn small hw-raise" data-testid="factory-raise-worktrees" onclick={() => onraise(l.raiseWorktrees!)}>Raise worktrees to {l.raiseWorktrees}</button>{/if}</dd></div>
           {/each}
         </dl>
 
@@ -140,6 +142,12 @@
   }
   .hw-when.waits :global(svg) {
     color: var(--warning);
+  }
+  .hw-warn {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    margin-block-start: var(--sp-4);
   }
   .hw-changes {
     list-style: none;
@@ -231,6 +239,9 @@
     margin: 0;
     text-align: end;
     font-variant-numeric: tabular-nums;
+  }
+  .hw-raise {
+    margin-block-start: var(--sp-2);
   }
   dd small {
     display: block;

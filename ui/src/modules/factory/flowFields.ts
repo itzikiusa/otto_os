@@ -60,7 +60,7 @@ export const FIELDS: readonly FieldMeta[] = [
   { key: 'session_mode', group: 'limits', section: 'Parallel work', label: 'Agent threads', hint: 'A fresh thread per task keeps context small; reusing one keeps what it learned.', kind: 'choice', choices: [{ value: 'new', label: 'New for each task' }, { value: 'reuse', label: 'Reuse' }], def: 'new' },
   { key: 'review_fix_iterations', group: 'limits', section: 'Rounds', label: 'Review and fix rounds', hint: 'How often reviewers look again after their findings are fixed.', kind: 'count', min: 0, max: 20, zeroWord: 'no fix rounds', def: 2 },
   { key: 'verify_fix_rounds', group: 'limits', section: 'Rounds', label: 'Verify and fix rounds', hint: 'How often a failing check is retried before it asks you.', kind: 'count', min: 0, max: 20, def: 3 },
-  { key: 'depth', group: 'limits', section: 'Budgets', label: 'Depth', hint: 'Fills in every budget you leave empty.', kind: 'choice', choices: DEPTH_CHOICES, def: 'standard' },
+  { key: 'depth', group: 'limits', section: 'Budgets', label: 'Depth', hint: 'Quick only lowers this flow’s numbers, Deep only raises them. Each fills in the budgets you leave empty.', kind: 'choice', choices: DEPTH_CHOICES, def: 'standard' },
   { key: 'run_budget_secs', group: 'limits', section: 'Budgets', label: 'Time for the whole run', hint: 'The run pauses with its result when it has worked this long.', kind: 'minutes', min: 0, max: 100_000, zeroWord: 'no limit', nullable: true, def: null },
   { key: 'run_budget_tokens', group: 'limits', section: 'Budgets', label: 'New tokens for the whole run', hint: 'Input not served from cache, plus output. The run pauses when they are used.', kind: 'tokens', min: 0, zeroWord: 'no limit', nullable: true, def: null },
   { key: 'max_total_tokens', group: 'limits', section: 'Budgets', label: 'Hard token cap', hint: 'Counts every token, cached ones too. Leave empty for none.', kind: 'tokens', min: 1000, nullable: true, nullWord: 'No cap', def: null },
@@ -256,7 +256,8 @@ export function sameValue(a: unknown, b: unknown): boolean {
     const keys = new Set([...Object.keys(a as Obj), ...Object.keys(b as Obj)]);
     return [...keys].every((k) => sameValue((a as Obj)[k], (b as Obj)[k]));
   }
-  return a === b;
+  // NaN is what a box holding no number is worth: the same as itself.
+  return Object.is(a, b);
 }
 
 /** The paths at which `edited` differs from `base`. */
@@ -325,9 +326,41 @@ export function withoutPath(patch: FactoryConfigPatch, path: string): FactoryCon
   return out as FactoryConfigPatch;
 }
 
+/** A field's value in the unit the person types. */
+const typedValue = (f: FieldMeta, v: number): number => (f.kind === 'minutes' ? v / 60 : v);
+const isNumeric = (f: FieldMeta): boolean => f.kind === 'count' || f.kind === 'number' || f.kind === 'minutes' || f.kind === 'tokens';
+const num = (n: number): string => n.toLocaleString('en-US');
+
+/** "1 to 20", "At least 1,000 tokens"; '' when anything goes. */
+export function rangeWords(f: FieldMeta): string {
+  if (!isNumeric(f)) return '';
+  const unit = f.kind === 'minutes' ? ' min' : f.kind === 'tokens' ? ' tokens' : f.unit ? (f.unit === 'GB' ? ' GB' : f.unit) : '';
+  if (f.max === undefined) return f.min ? `At least ${num(f.min)}${unit}` : '';
+  return `${num(f.min ?? 0)} to ${num(f.max)}${unit}`;
+}
+/** Why a field's value can't be saved, or null. NaN = the box holds no number. */
+export function fieldProblem(f: FieldMeta, v: unknown): string | null {
+  if (!isNumeric(f) || (v == null && f.nullable)) return null;
+  const range = rangeWords(f);
+  if (typeof v !== 'number' || Number.isNaN(v)) return `Enter a number${range ? `, ${range.replace(/^At/, 'at')}` : ''}.`;
+  const n = typedValue(f, v);
+  if (n < (f.min ?? 0) || n > (f.max ?? 1e12)) return range ? `Out of range. Use ${range.replace(/^At/, 'at')}.` : 'This number is out of range.';
+  if ((f.kind === 'count' || f.kind === 'tokens') && !Number.isInteger(n)) return 'Use a whole number.';
+  return null;
+}
+/** A step's own time, as a field. */
+export const STEP_TIME: FieldMeta = { key: 'budget_secs', group: 'steps', label: 'Time', hint: '', kind: 'minutes', min: 0, max: 10_080 };
+
 /** Why the config can't be used (the daemon refuses the same), or null. */
 export function configProblem(c: FlowPresetConfig): string | null {
   if (!c.steps.some((s) => s.enabled)) return 'Turn on at least one step.';
+  const late = c.steps.find((s) => fieldProblem(STEP_TIME, s.budget_secs ?? 0));
+  if (late) return `Time of “${late.title}”: ${fieldProblem(STEP_TIME, late.budget_secs)}`;
+  for (const f of FIELDS) {
+    const v = getPath(c, f.key);
+    const why = v === undefined ? null : fieldProblem(f, v);
+    if (why) return `${fieldLabel(f.key)}: ${why}`;
+  }
   const lens = c.review_lenses.find((l) => !/^[a-z0-9_-]{1,80}$/.test(l));
   if (lens !== undefined) return `The lens “${lens}” can use only lowercase letters, digits, - and _.`;
   return null;
