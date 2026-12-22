@@ -35,6 +35,8 @@
   /** When the shown lag was read (the list fetch evaluates it). */
   let evaluatedAt = $state.raw<Date | null>(null);
   let topicNames = $state.raw<string[]>([]);
+  /** The suggestion lists that failed to load, e.g. “topic”: the fields still take a typed name. */
+  let noNames = $state.raw<string[]>([]);
   let groupNames = $state.raw<string[]>([]);
 
   // New alert form fields.
@@ -66,6 +68,7 @@
     let alive = true;
     alerts = [];
     topicNames = [];
+    noNames = [];
     groupNames = [];
     evaluatedAt = null;
     loadAlerts();
@@ -77,7 +80,7 @@
           topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => ALERT_COLLATOR.compare(a, b));
         }
       })
-      .catch(() => {});
+      .catch(() => { if (alive && !destroyed) noNames = [...noNames, 'topic']; });
     void api
       .get<GroupSummary[]>(`/brokers/clusters/${encCid}/groups`)
       .then((list) => {
@@ -85,7 +88,7 @@
           groupNames = list.map((g) => g.group_id).sort((a, b) => ALERT_COLLATOR.compare(a, b));
         }
       })
-      .catch(() => {});
+      .catch(() => { if (alive && !destroyed) noNames = [...noNames, 'consumer group']; });
     return () => {
       alive = false;
       ++alertsSeq;
@@ -232,6 +235,9 @@
 
   {#if alerts.length > 0 || (!loading && !loadError)}
     <h5 class="create-head">Add alert</h5>
+    {#if noNames.length > 0}
+      <p class="muted">Couldn’t load the {noNames.join(' and ')} suggestions. Type the exact name.</p>
+    {/if}
     <datalist id="lag-alert-topics-{cluster.id}">
       {#each topicNames as t (t)}<option value={t}></option>{/each}
     </datalist>

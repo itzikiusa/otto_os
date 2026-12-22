@@ -516,7 +516,7 @@
             {#if orderedSectionList.length > 0}
               <label class="prev-section">
                 <span>Import into</span>
-                <select aria-label="Target section for imported connections" bind:value={targetSectionId} disabled={creating}>
+                <select class="input" aria-label="Target section for imported connections" bind:value={targetSectionId} disabled={creating}>
                   <option value="">Ungrouped</option>
                   {#each orderedSectionList as sec (sec.id)}
                     <option value={sec.id}>{sectionPath(connectionList.sections, sec.id)}</option>
@@ -601,13 +601,13 @@
                     {/if}
                   </span>
                   {#if c.supported}
-                    <select aria-label={`Action for ${c.name}`} bind:value={actions[i]} disabled={!keep[i] || creating}>
+                    <select class="input" aria-label={`Action for ${c.name}`} bind:value={actions[i]} disabled={!keep[i] || creating}>
                       <option value="create">Create new</option>
                       <option value="skip">Skip</option>
                       <option value="update" disabled={!hasUpdateTargets}>{hasUpdateTargets ? 'Update existing' : 'Update existing (none of this kind)'}</option>
                     </select>
                     {#if actions[i] === 'create'}
-                      <select class="env-select" class:prod={envs[i] === 'prod'} aria-label={`Environment for ${c.name}`} bind:value={envs[i]} disabled={!keep[i] || creating}>
+                      <select class="input env-select" class:prod={envs[i] === 'prod'} aria-label={`Environment for ${c.name}`} bind:value={envs[i]} disabled={!keep[i] || creating}>
                         {#each ['dev', 'staging', 'prod'] as const as env (env)}<option value={env}>{formatEnvLabel(env)}</option>{/each}
                       </select>
                     {/if}

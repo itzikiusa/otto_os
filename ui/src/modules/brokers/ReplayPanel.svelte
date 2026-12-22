@@ -37,6 +37,7 @@
 
   const guarded = $derived(cluster.read_only || cluster.environment === 'prod');
   let topicNames = $state.raw<string[]>([]);
+  let noNames = $state(false);
 
   let sourceTopic = $state('');
   let targetTopic = $state('');
@@ -82,6 +83,7 @@
       result = saved.result;
     }
     topicNames = [];
+    noNames = false;
     void api
       .get<TopicSummary[]>(`/brokers/clusters/${encodeURIComponent(cid)}/topics`)
       .then((list) => {
@@ -89,7 +91,7 @@
           topicNames = list.filter((t) => !t.internal).map((t) => t.name).sort((a, b) => TOPIC_COLLATOR.compare(a, b));
         }
       })
-      .catch(() => {});
+      .catch(() => { if (alive) noNames = true; });
     return () => { alive = false; };
   });
 
@@ -219,6 +221,7 @@
     Select up to 5000 messages or offsets and 16 MiB per replay. An evidence record is saved for auditing.
   </p>
 
+  {#if noNames}<p class="muted small">Couldn’t load the topic suggestions. Type the exact topic names.</p>{/if}
   <datalist id="replay-topics-{cluster.id}">
     {#each topicNames as t (t)}<option value={t}></option>{/each}
   </datalist>

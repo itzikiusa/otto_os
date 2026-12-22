@@ -120,6 +120,7 @@
     gap: 12px;
   }
   .field {
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;

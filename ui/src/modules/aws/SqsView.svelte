@@ -492,7 +492,7 @@
         <div class="tab-body" role="tabpanel" id="sqs-panel-{tab}" aria-labelledby="sqs-tab-{tab}">
           {#if tab === 'messages'}
             <div class="bar">
-              <label>Peek <select bind:value={peekN}>{#each [1, 2, 5, 10] as n (n)}<option value={n}>{n}</option>{/each}</select></label>
+              <label>Peek <select class="input" title="How many messages to read at once" bind:value={peekN}>{#each [1, 2, 5, 10] as n (n)}<option value={n}>{n}</option>{/each}</select></label>
               <button class="btn primary small" onclick={() => void peek()} disabled={!canReceive || peeking} title={canReceive ? undefined : 'Needs Edit on SQS'}>{peeking ? 'Peeking…' : 'Peek'}</button>
               <span class="dim">Messages stay visible (visibility timeout 0), but each peek raises their receive count — on a queue with a redrive policy, repeated peeks can move them to the dead-letter queue. Order is not guaranteed.</span>
             </div>
