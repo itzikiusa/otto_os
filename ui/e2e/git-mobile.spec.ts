@@ -629,11 +629,14 @@ test('conflict: a branch made elsewhere leaves the open resolver alone', async (
   const resolver = page.locator('.resolver');
   await expect(resolver).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('conflict-file').first()).toBeVisible({ timeout: 10_000 });
-  // An agent or a terminal moves a ref: the page reads the refs again.
-  const reread = page.waitForResponse((r) => new URL(r.url()).pathname.endsWith(`/repos/${conflictRepoId}/refs`), { timeout: 20_000 });
-  execFileSync('git', ['-C', conflictDir, 'branch', `made-elsewhere-${Date.now()}`], { stdio: 'ignore' });
-  await (await reread).finished();
-  await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+  // An agent or a terminal moves a ref, twice: each time the page reads the
+  // repository again.
+  for (const n of [1, 2]) {
+    const reread = page.waitForRequest((r) => new URL(r.url()).pathname.endsWith(`/repos/${conflictRepoId}/status`), { timeout: 20_000 });
+    execFileSync('git', ['-C', conflictDir, 'branch', `made-elsewhere-${n}-${Date.now()}`], { stdio: 'ignore' });
+    await (await (await reread).response())!.finished();
+    await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+  }
   await expect(resolver).toBeVisible();
   await expect(page.getByTestId('conflict-file').first()).toBeVisible();
 });
