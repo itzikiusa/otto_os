@@ -17,7 +17,8 @@
 //!    A session whose own turn is closed is still `Working` while an agent it
 //!    started is ([`super::child_agents`]). agy's transcript tells its turns
 //!    too. It lags behind the terminal and stays open after an interrupt, so it
-//!    counts only while agy's footer does not say the opposite.
+//!    counts only while agy's footer does not say the opposite. When the footer
+//!    goes on saying so, the turn was interrupted.
 //! 2. **Otherwise the screen content**: the visible text, with spinner glyphs
 //!    and clock / elapsed-time digits masked ([`crate::screen::mask_volatile`]),
 //!    must have changed — a repaint changes nothing.
@@ -36,11 +37,12 @@ use otto_core::Id;
 use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
 
-use super::child_agents::{with_children, AgentsRunning, ChildProbe, Settle};
+use super::child_agents::{with_children, AgentsRunning, ChildProbe, Settle, CHILD_SETTLE};
 use super::{read_tail, SessionManager, REAP_UNRESUMABLE_GRACE, WORKING_WINDOW};
 use crate::attention::{Waiting, WaitingKind};
 use crate::screen::{
-    agy_turn_runs, awaits_approval, blank_row_print, closing_question, screen_prints,
+    agy_shows_command, agy_turn_runs, awaits_approval, blank_row_print, closing_question,
+    screen_prints,
 };
 #[cfg(test)]
 use crate::screen::{busy_prints, row_prints};
@@ -75,6 +77,10 @@ const RESIZE_SETTLE: Duration = Duration::from_secs(4);
 /// sweep's window: it runs every tick the file moved. A tail that holds no
 /// parseable message (one huge tool result) is "unknown", never "idle".
 const STATUS_TAIL_BYTES: u64 = 64 * 1024;
+
+/// How much a rollout may grow between two looks and still be read whole: one
+/// line can hold the output of a command, and must not hide the turn's mark.
+const CODEX_GROWTH_BYTES: u64 = 1024 * 1024;
 
 /// How often a session whose transcript is not located yet (codex mints its
 /// id a few seconds after spawn) retries the lookup.
@@ -192,20 +198,21 @@ fn question_is_current(hook: Option<TurnMark>, asked: Instant) -> bool {
 }
 
 /// The newest turn mark ([`newer`]) as "is the turn open?"
-/// (`None` = unknown). A CLOSED verdict is void once input reached the PTY
-/// after it when `input_reopens` (codex: no hook announces the next turn);
+/// (`None` = unknown). A CLOSED verdict is void once Enter reached the PTY
+/// after it when `enter_reopens` (codex: no hook announces the next turn, and
+/// after its `/new` the rollout Otto follows does not either);
 /// an OPEN one is void once nothing renewed it for [`REAP_UNRESUMABLE_GRACE`]
 /// (the idle sweep's freshness bound for the same record).
 pub(super) fn effective_turn(
     mark: Option<TurnMark>,
-    last_input: Option<Instant>,
-    input_reopens: bool,
+    last_enter: Option<Instant>,
+    enter_reopens: bool,
     now: Instant,
 ) -> Option<bool> {
     let mark = mark?;
     if mark.open {
         (now.saturating_duration_since(mark.at) < REAP_UNRESUMABLE_GRACE).then_some(true)
-    } else if input_reopens && last_input.is_some_and(|i| i > mark.at) {
+    } else if enter_reopens && last_enter.is_some_and(|i| i > mark.at) {
         None
     } else {
         Some(false)
@@ -286,6 +293,8 @@ pub(super) struct ScreenTracker {
     pub awaiting_approval: bool,
     /// Whether agy's footer says that a turn runs ([`crate::screen::agy_turn_runs`]).
     pub turn_runs: Option<bool>,
+    /// Whether agy shows a command of its own ([`crate::screen::agy_shows_command`]).
+    pub shows_command: bool,
 }
 
 impl ScreenTracker {
@@ -336,6 +345,12 @@ impl ScreenTracker {
         self.busy = Some(busy);
     }
 
+    /// What agy's screen says about its turn and its commands.
+    pub fn read_agy(&mut self, rows: &[String]) {
+        self.turn_runs = agy_turn_runs(rows);
+        self.shows_command = agy_shows_command(rows);
+    }
+
     /// A tick with no new bytes: nothing changed on screen.
     pub fn quiet_tick(&mut self) {
         self.prev_changed = false;
@@ -356,7 +371,7 @@ pub(super) struct TranscriptProbe {
     /// File length at last probe (combined with `mtime` to skip unchanged files).
     file_len: u64,
     /// Complete-line byte offset already folded; subsequent appends read only
-    /// `offset..file_len` (bounded to `STATUS_TAIL_BYTES`).
+    /// `offset..file_len` (bounded, see [`Self::mark`]).
     offset: u64,
     mark: Option<TurnMark>,
     /// The question the last closed turn ended with, and when it was written.
@@ -446,6 +461,11 @@ impl TranscriptProbe {
         let seen_len = self.file_len;
         let seen_offset = self.offset;
         let codex = self.family == "codex";
+        let growth = if codex {
+            CODEX_GROWTH_BYTES
+        } else {
+            STATUS_TAIL_BYTES
+        };
         let probe = tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek, SeekFrom};
             let meta = std::fs::metadata(&path).ok()?;
@@ -455,15 +475,14 @@ impl TranscriptProbe {
                 return Some((mtime, len, seen_offset, None, false));
             }
             // Append-only fast path: read only newly appended bytes when the
-            // delta fits within `STATUS_TAIL_BYTES`; fall back to full tail
+            // delta fits within `growth`; fall back to full tail
             // read on initial probe, truncation, or oversized jump.
             let (tail, next_offset, incremental) =
-                if seen_offset > 0 && len > seen_offset && (len - seen_offset) <= STATUS_TAIL_BYTES
-                {
+                if seen_offset > 0 && len > seen_offset && (len - seen_offset) <= growth {
                     let mut file = std::fs::File::open(&path).ok()?;
                     file.seek(SeekFrom::Start(seen_offset)).ok()?;
                     let mut buf = Vec::with_capacity((len - seen_offset) as usize);
-                    file.take(STATUS_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+                    file.take(growth).read_to_end(&mut buf).ok()?;
                     let complete_len = buf
                         .iter()
                         .rposition(|&b| b == b'\n')
@@ -477,7 +496,8 @@ impl TranscriptProbe {
                     let mut text = String::from_utf8_lossy(&buf).into_owned();
                     // Codex names the turn, and asks its multiple-choice
                     // question, on lines before the one that ends the turn.
-                    if codex && text.contains("\"task_complete\"") {
+                    let ends = |m: &&str| text.contains(m);
+                    if codex && ["\"task_complete\"", "\"turn_aborted\""].iter().any(ends) {
                         text = read_tail(&path, STATUS_TAIL_BYTES).unwrap_or(text);
                     }
                     (Some(text), seen_offset + complete_len as u64, true)
@@ -599,7 +619,9 @@ impl Look {
 pub(super) struct Judge {
     pub transcript: Option<TranscriptProbe>,
     pub children: Option<ChildProbe>,
-    input_reopens: bool,
+    enter_reopens: bool,
+    /// agy: since when its footer rests although the transcript's turn is open.
+    cut_at: Option<Instant>,
     /// An open mark already outlived [`OPEN_TURN_SILENCE`]: ignored from then
     /// on, so a later stray repaint cannot revive it (a flap every repaint).
     spent_open: Option<Instant>,
@@ -617,7 +639,8 @@ impl Judge {
         Self {
             transcript,
             children,
-            input_reopens: family != "claude",
+            enter_reopens: family != "claude",
+            cut_at: None,
             spent_open: None,
             settle: Settle::of(family),
             held: None,
@@ -647,9 +670,20 @@ impl Judge {
             None => 0,
         };
         let own = self.children.as_ref().and_then(|c| c.own);
-        let waits = own.is_some_and(|t| t.waits);
+        // agy writes nothing about an interrupt: the last step stays open, and a
+        // command goes on without agy waiting for it. The end of a normal turn
+        // can be on the screen a moment before it is in the transcript.
+        let rests = screen.turn_runs == Some(false);
+        let cut = rests && own.is_some_and(|t| t.open);
+        self.cut_at = cut.then(|| self.cut_at.unwrap_or(now));
+        let cut_at = self.cut_at;
+        let cut = cut_at.is_some_and(|t| now.saturating_duration_since(t) >= CHILD_SETTLE);
+        let waits = own.is_some_and(|t| {
+            let goes_on = !t.open && (t.timer || screen.shows_command);
+            t.waits && (goes_on || !rests)
+        });
         let own = own.map(|t| TurnMark {
-            open: t.open,
+            open: t.open && !cut,
             at: clock.instant_of(t.at),
         });
         let agrees = |m: &TurnMark| screen.turn_runs.is_none_or(|runs| runs == m.open);
@@ -678,7 +712,7 @@ impl Judge {
         let age = |t: Instant| now.saturating_duration_since(t);
         classify(&Observation {
             current: held.unwrap_or(r.current),
-            turn: effective_turn(mark, r.last_input, self.input_reopens, now),
+            turn: effective_turn(mark, r.last_enter, self.enter_reopens, now),
             awaiting_approval: screen.awaiting_approval,
             quiet_for: r.quiet_for,
             content_age: screen.changed_at.map(age),
@@ -868,7 +902,7 @@ impl StatusClassifier {
             if let Ok((size, rows)) = sample {
                 self.screen.awaiting_approval = self.interactive_agent && awaits_approval(&rows);
                 if self.family == "agy" {
-                    self.screen.turn_runs = agy_turn_runs(&rows);
+                    self.screen.read_agy(&rows);
                 }
                 let settling = self
                     .handle
@@ -1035,7 +1069,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn status_classify_newer_turn_mark_wins_and_input_reopens_codex() {
+    fn status_classify_newer_turn_mark_wins_and_enter_reopens_codex() {
         let now = Instant::now();
         let t0 = now - Duration::from_secs(60);
         let t1 = now - Duration::from_secs(30);
@@ -1058,12 +1092,12 @@ pub(super) mod tests {
             Some(true)
         );
         assert_eq!(effective_turn(None, None, false, now), None);
-        // Typing after codex's turn-complete: unknown, the screen decides.
-        let typed = Some(now - Duration::from_secs(5));
-        assert_eq!(effective_turn(Some(closed_hook), typed, true, now), None);
-        // Claude announces its next turn itself: input does not void Stop.
+        // Enter after codex's turn-complete: unknown, the screen decides.
+        let enter = Some(now - Duration::from_secs(5));
+        assert_eq!(effective_turn(Some(closed_hook), enter, true, now), None);
+        // Claude announces its next turn itself: Enter does not void Stop.
         assert_eq!(
-            effective_turn(Some(closed_hook), typed, false, now),
+            effective_turn(Some(closed_hook), enter, false, now),
             Some(false)
         );
         // An open mark nothing renewed for the sweep's bound is stale.
@@ -1278,6 +1312,8 @@ pub(super) mod tests {
         /// The second of the last tick, input and change of the screen.
         pub secs: u64,
         pub input: Option<u64>,
+        /// The last key that is not Enter.
+        pub key: Option<u64>,
         moved: Option<u64>,
     }
 
@@ -1294,6 +1330,7 @@ pub(super) mod tests {
                 },
                 secs: 0,
                 input: None,
+                key: None,
                 moved: None,
             }
         }
@@ -1310,7 +1347,7 @@ pub(super) mod tests {
             let reading = Reading {
                 current: self.status,
                 moved: moves,
-                last_input: self.input.map(instant),
+                last_input: self.input.max(self.key).map(instant),
                 last_enter: self.input.map(instant),
                 quiet_for: Duration::from_secs(secs - self.moved.unwrap_or(0)),
                 burst: moves,

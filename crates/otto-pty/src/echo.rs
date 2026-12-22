@@ -83,7 +83,8 @@ impl EchoClock {
         let stamp = self.now_us() + 1;
         self.last_input_us.store(stamp, Ordering::Relaxed);
         // A pasted line break is inside the paste's brackets, not at the end.
-        if data.ends_with(b"\r") {
+        // Shift+Enter comes as ESC CR.
+        if data.ends_with(b"\r") && !data.ends_with(b"\x1b\r") {
             self.last_enter_us.store(stamp, Ordering::Relaxed);
         }
         let _ = self
@@ -187,6 +188,8 @@ mod tests {
         assert!(c.last_enter_at().is_none(), "a letter");
         c.input_written(b"\x1b[200~one\rtwo\x1b[201~");
         assert!(c.last_enter_at().is_none(), "a pasted line break");
+        c.input_written(b"\x1b\r");
+        assert!(c.last_enter_at().is_none(), "Shift+Enter");
         c.input_written(b"hello\r");
         assert!(c.last_enter_at().is_some_and(|enter| enter >= at));
         assert!(at <= Instant::now());

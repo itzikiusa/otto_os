@@ -390,48 +390,87 @@ async fn a_kept_terminal_does_not_lose_its_agents_to_typing_elsewhere() {
     }
 }
 
-/// Both get their prompt at almost the same time.
+/// Two terminals of one folder, `cwds`, get their prompts in turn: Enter in A
+/// at 5000 ms and in B at `enter_b`. The `messages` of both come some time
+/// after. `told`: it is clear which terminal sent which.
+async fn two_prompts(cwds: [&str; 2], enter_b: i64, messages: [i64; 2], told: bool) {
+    let ms_at = |t: i64| at(0) + Duration::from_millis(t as u64);
+    let mut db = Db::new().await;
+    let [mut a, mut b] = cwds.map(|cwd| {
+        let shared = Arc::clone(&db.shared);
+        OpencodeWatch::new(db.path(), cwd, at(0), false, None, shared)
+    });
+    // Both tick from the start, long before the first Enter.
+    assert_eq!((a.poll(at(1)).await, b.poll(at(1)).await), (0, 0));
+    for (root, t) in [("root-a", messages[0]), ("root-b", messages[1])] {
+        db.session_in(root, None, cwds[1], 5).await;
+        db.prompt(root, 5).await;
+        sqlx::query("UPDATE message SET time_created = ? WHERE session_id = ?")
+            .bind(ms(ms_at(t)))
+            .bind(root)
+            .execute(&mut db.db)
+            .await
+            .unwrap();
+    }
+    for (w, enter) in [(&mut a, 5_000), (&mut b, enter_b)] {
+        rests(w, 4);
+        w.note_input(Some(ms_at(enter)), Some(ms_at(enter)), at(8));
+    }
+    db.session_in("kid-b", Some("root-b"), cwds[1], 9).await;
+    for s in (10..40).step_by(2) {
+        let what = format!("Enter {enter_b}, messages {messages:?}, {s} s");
+        assert_eq!(b.poll(at(s)).await, 1, "{what}");
+        let counted = a.poll(at(s)).await;
+        if s >= 14 {
+            assert_eq!(counted, usize::from(!told), "{what}");
+        }
+    }
+    // The next message settles it.
+    db.prompt("root-b", 50).await;
+    enters(&mut b, 50, 51);
+    enters(&mut a, 5, 51);
+    assert_eq!(b.poll(at(56)).await, 1);
+    assert_eq!(a.poll(at(56)).await, 0);
+}
+
 #[tokio::test]
 async fn prompts_a_moment_apart_are_told_apart() {
-    let ms_at = |t: i64| at(0) + Duration::from_millis(t as u64);
-    // A's Enter comes at 5000 ms, B's message 100 ms after its own Enter.
-    for (enter_b, message_a, told) in [
-        (5_300, 5_100, true),
-        (5_100, 5_050, true),
-        (5_100, 5_400, false),
+    for (enter_b, messages) in [
+        (5_300, [5_100, 5_400]),
+        (5_100, [5_050, 5_200]),
+        (5_700, [5_165, 5_865]),
     ] {
-        let mut db = Db::new().await;
-        let (mut a, mut b) = (db.watch(), db.watch());
-        for (root, t) in [("root-a", message_a), ("root-b", enter_b + 100)] {
-            db.session(root, None, 5).await;
-            db.prompt(root, 5).await;
-            sqlx::query("UPDATE message SET time_created = ? WHERE session_id = ?")
-                .bind(ms(ms_at(t)))
-                .bind(root)
-                .execute(&mut db.db)
-                .await
-                .unwrap();
-        }
-        for (w, enter) in [(&mut a, 5_000), (&mut b, enter_b)] {
-            rests(w, 4);
-            w.note_input(Some(ms_at(enter)), Some(ms_at(enter)), at(6));
-        }
-        db.session("kid-b", Some("root-b"), 7).await;
-        for s in (8..40).step_by(2) {
-            let what = format!("B {enter_b}, message {message_a}, {s} s");
-            assert_eq!(b.poll(at(s)).await, 1, "{what}");
-            let counted = a.poll(at(s)).await;
-            if s >= 12 {
-                assert_eq!(counted, usize::from(!told), "{what}");
-            }
-        }
-        // The next message settles it.
-        db.prompt("root-b", 50).await;
-        enters(&mut b, 50, 51);
-        enters(&mut a, 5, 51);
-        assert_eq!(b.poll(at(56)).await, 1);
-        assert_eq!(a.poll(at(56)).await, 0);
+        two_prompts([CWD, CWD], enter_b, messages, true).await;
     }
+}
+
+/// A's message comes after B's Enter: it can be from either terminal.
+#[tokio::test]
+async fn a_late_message_does_not_swap_two_terminals() {
+    for (enter_b, messages) in [
+        (5_100, [5_400, 5_200]),
+        (5_700, [5_750, 6_450]),
+        (5_700, [5_800, 5_900]),
+        (6_500, [7_000, 8_500]),
+    ] {
+        two_prompts([CWD, CWD], enter_b, messages, false).await;
+    }
+}
+
+/// One folder under two names.
+#[cfg(unix)]
+#[tokio::test]
+async fn terminals_of_a_linked_folder_know_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = tokio::fs::canonicalize(dir.path())
+        .await
+        .unwrap()
+        .join("repo");
+    let link = real.with_file_name("link");
+    tokio::fs::create_dir(&real).await.unwrap();
+    tokio::fs::symlink(&real, &link).await.unwrap();
+    let cwds = [link.to_str().unwrap(), real.to_str().unwrap()];
+    two_prompts(cwds, 5_700, [5_800, 6_500], false).await;
 }
 
 /// OpenCode can open the session of another terminal. One message proves

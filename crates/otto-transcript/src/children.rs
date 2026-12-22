@@ -29,7 +29,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use lines::{agy_tasks, claude_stop, codex_agent, said, Said, StopLine};
+use lines::{agy_tasks, claude_stop, codex_agent, said, Said, StopLine, Task};
 
 /// A child whose files have not moved for this long is not counted, whatever
 /// its last line says: it crashed, or it was cut off without a trace. The
@@ -89,7 +89,7 @@ struct Child {
     closed: bool,
     /// agy: its own background commands and timers, which wake it when they
     /// are over ([`agy_tasks`]).
-    tasks: BTreeMap<String, bool>,
+    tasks: BTreeMap<String, Task>,
     /// The time of the last line that said something about the turn, and of the
     /// file when it was read. A step carries the time it began.
     said_at: Option<SystemTime>,
@@ -216,6 +216,8 @@ pub struct OwnTurn {
     pub at: SystemTime,
     /// It handed a command to the background and is woken when that is over.
     pub waits: bool,
+    /// A timer or a cron is among what it waits for.
+    pub timer: bool,
 }
 
 /// The children of one session's process, followed incrementally.
@@ -316,6 +318,7 @@ impl ChildWatch {
                 own.touched
             }?,
             waits: !own.tasks.is_empty() && own.touched > silent,
+            timer: own.tasks.values().any(|t| *t != Task::Command),
         })
     }
 
