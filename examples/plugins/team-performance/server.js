@@ -538,6 +538,29 @@ function seedPeopleFromRecords(records) {
   return reg;
 }
 
+// ---- what people changed, for pages open elsewhere ----------------------------
+
+const digest = (v) => require('crypto').createHash('sha1').update(JSON.stringify(v)).digest('hex').slice(0, 12);
+let settingsHeld = null; // the answer from before a save whose figures are still being recomputed
+let settingsSaves = 0;
+
+/** Changes with the settings and with what a person entered about people. A scan
+ *  adds people of its own; those carry nothing entered and do not count. */
+function settingsMark() {
+  if (settingsHeld) return settingsHeld;
+  const entered = Object.entries(loadPeople().people)
+    .map(([id, p]) => [id, p.role || '', p.included !== false, p.aliases || [], p.time_off || [], p.merged_into || null])
+    .filter(([, role, included, aliases, off, merged]) => role || !included || aliases.length || off.length || merged);
+  return digest([loadConfig(), entered]);
+}
+
+/** Changes with the account's goals and ticket overrides (goal snapshots are the scan's). */
+function editsMark(account) {
+  const goals = Object.entries(loadDevGoals(account).assignees).map(([id, s]) => [id, s.goals || []]).filter(([, g]) => g.length);
+  const overrides = store.listProjects(DATA_DIR, account).map((p) => store.readJson(store.overridesPath(DATA_DIR, account, p), null));
+  return digest([goals, loadScopeGoals(account), overrides]);
+}
+
 // ---- scan job (one per account; loops the selected projects) -----------------
 
 const jobs = new Map(); // account -> status object
@@ -2773,8 +2796,13 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         return send(res, 400, { error: e.message });
       }
-      store.writeJsonAtomic(store.configPath(DATA_DIR), cfg);
-      await recomputeCorpora(cfg); // status-map edits re-derive phases locally — no Jira refetch
+      if (!settingsSaves++) settingsHeld = settingsMark();
+      try {
+        store.writeJsonAtomic(store.configPath(DATA_DIR), cfg);
+        await recomputeCorpora(cfg); // status-map edits re-derive phases locally — no Jira refetch
+      } finally {
+        if (!--settingsSaves) settingsHeld = null;
+      }
       return send(res, 200, cfg);
     }
 
@@ -2889,14 +2917,15 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/scan/status' && req.method === 'GET') {
       const account = q.get('account') || '';
       const job = jobs.get(account);
-      if (job) return send(res, 200, job);
+      const marks = { saved: settingsMark(), edits: editsMark(account) };
+      if (job) return send(res, 200, { ...job, ...marks });
       const scanned = store.listProjects(DATA_DIR, account).filter((p) => p !== '__features__');
       let last = null;
       for (const p of scanned) {
         const at = corpusScannedAt(store.corpusPath(DATA_DIR, account, p));
         if (at && (!last || at > last)) last = at;
       }
-      return send(res, 200, { state: 'idle', last_scan: last });
+      return send(res, 200, { state: 'idle', last_scan: last, ...marks });
     }
 
     const sinceParam = () => {

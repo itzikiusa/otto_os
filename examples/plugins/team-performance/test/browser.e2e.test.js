@@ -556,6 +556,52 @@ test('a scan run elsewhere (or by auto-scan) reaches the open page by itself', a
   } finally { await ctx.close(); }
 });
 
+test('settings, goals and overrides saved in another window reach the open page; a form keeps its edits', async (t) => {
+  if (skipReason) return t.skip(skipReason);
+  const { ctx, page } = await openUi({ width: 1280, scheme: 'light' });
+  try {
+    await page.waitForFunction(() => TP.app.overview && TP.app.scan);
+    await page.evaluate(() => { TP.app.goTab('settings'); TP.app.watchMs = 100; TP.app.watchScan(); });
+    await page.waitForSelector('#save-config');
+    const hours = page.locator('#cfg-hpd');
+    const typed = page.locator('#cfg-stale');
+    const before = await hours.inputValue();
+    await typed.fill('33');
+    await api('PUT', '/config', { hours_per_day: 6 });
+    await page.waitForSelector('#show-saved', { timeout: 5000 });
+    assert.equal(await typed.inputValue(), '33');
+    assert.equal(await hours.inputValue(), before, 'the form is not replaced');
+    assert.ok(await typed.evaluate((el) => el === document.activeElement), 'focus stays');
+    assert.equal(await page.evaluate(() => TP.state.hpd), 6, 'figures use the new hours');
+
+    // The draft and the note come back with the tab; dropping the draft asks first.
+    await page.evaluate(() => { TP.app.goTab('people'); TP.app.goTab('settings'); });
+    await page.waitForSelector('#show-saved');
+    assert.equal(await typed.inputValue(), '33');
+    await page.click('#show-saved');
+    await page.locator('.modal-backdrop button', { hasText: 'Discard edits' }).click();
+    await page.waitForFunction(() => document.querySelector('#cfg-hpd')?.value === '6');
+    assert.equal(await page.locator('#show-saved').count(), 0);
+
+    // Saving here says nothing about another window.
+    await hours.fill('8');
+    await page.click('#save-config');
+    await page.waitForFunction(() => document.querySelector('.toasts')?.textContent.includes('Settings saved'));
+    await page.waitForTimeout(400);
+    assert.equal(await page.locator('#show-saved').count(), 0);
+
+    // An override set elsewhere redraws the open page.
+    await page.evaluate(() => { TP.app.goTab('people'); document.querySelector('#view').firstElementChild.dataset.old = '1'; });
+    await page.waitForTimeout(400);
+    await page.evaluate(() => { document.querySelector('#view').firstElementChild.dataset.old = '1'; });
+    await api('PUT', '/override', { account: 'acc1', project: 'TP', key: 'TP-1', outlier: true });
+    await page.waitForFunction(() => !document.querySelector('#view').firstElementChild.dataset.old, null, { timeout: 5000 });
+  } finally {
+    await api('PUT', '/override', { account: 'acc1', project: 'TP', key: 'TP-1', outlier: false });
+    await ctx.close();
+  }
+});
+
 test('quality: unreachable scan status shows stale progress and Retry recovers', async (t) => {
   if (skipReason) return t.skip(skipReason);
   const { ctx, page } = await openUi({ width: 1280, scheme: 'light' });

@@ -184,7 +184,7 @@
     clearTimeout(pollT);
     pollAbort?.abort();
     clearTimeout(app._projT);
-    lastStatus = seenScan = null;
+    lastStatus = seenScan = seenEdits = null;
     app.scan = null;
     app.overview = null;
     app.people = {};
@@ -262,14 +262,16 @@
   app.refresh = refresh;
   app.writeHash = writeHash;
 
-  /** A scan nobody started here (auto-scan, another window) finished: take the
-   *  new figures with no loading state. A failed read keeps what is shown and
-   *  the next look tries again. False = nothing was read. */
-  async function followScan() {
+  /** A scan nobody started here (auto-scan, another window) finished, or someone
+   *  changed settings, goals or a ticket there (`edited`): take the new figures
+   *  with no loading state. A failed read keeps what is shown and the next look
+   *  tries again. False = nothing was read. */
+  async function followScan(edited) {
     const generation = overviewGeneration, scope = app.scopeQ(), account = app.account;
-    let overview, people;
+    let config, overview, people;
     try {
-      [overview, people] = await Promise.all([
+      [config, overview, people] = await Promise.all([
+        api('/config'),
         api(`/overview?${scope}`).catch((e) => { if (e.status === 404) return null; throw e; }),
         api(`/people?account=${encodeURIComponent(account)}`),
       ]);
@@ -279,7 +281,9 @@
     // A refresh asked for here meanwhile has the newer answer.
     if (generation !== overviewGeneration || scope !== app.scopeQ()) return true;
     const figures = (o, p) => JSON.stringify([o && { ...o, scanned_at: 0, freshness: 0 }, p]);
-    const changed = figures(app.overview, app.people) !== figures(overview, people.people || {});
+    const changed = edited || figures(app.overview, app.people) !== figures(overview, people.people || {});
+    app.config = config;
+    if (config.hours_per_day) TP.state.hpd = config.hours_per_day;
     app.overview = overview;
     app.overviewErr = null;
     app.people = people.people || {};
@@ -513,7 +517,15 @@
   }
   /** Which scan the figures on screen are from. */
   let seenScan = null;
-  const scanSig = (s) => [s.state, s.started_at, s.finished_at, s.last_scan].join('|');
+  const scanSig = (s) => [s.state, s.started_at, s.finished_at, s.last_scan, s.saved].join('|');
+  /** Which goals and ticket overrides they are from; null = take the next answer. */
+  let seenEdits = null, ownEdits = 0;
+  /** PUT a goal or an override. The page that saves it reads it again itself. */
+  app.saveEdit = async (path, body) => {
+    const own = () => { ownEdits++; seenEdits = null; };
+    own();
+    try { return await TP.put(path, body); } finally { own(); }
+  };
   const scanning = (s) => ['running', 'stopping'].includes(s.state);
   /** Between scans, look now and then for one started elsewhere. */
   app.watchMs = 15000;
@@ -523,16 +535,23 @@
     const current = () => generation === scanGeneration && account === app.account;
     const look = async () => {
       if (!current()) return;
+      const form = TP.views.settings, formSaves = form.saves, edits = ownEdits;
       const s = document.hidden ? null : await api(`/scan/status?account=${encodeURIComponent(account)}`).catch(() => null);
       if (!current()) return;
       if (s && scanning(s)) return pollScan(true);
-      if (s && scanSig(s) !== seenScan && (await followScan())) {
+      if (s) form.follow(s.saved, formSaves);
+      const edited = Boolean(s) && edits === ownEdits && seenEdits !== null && s.edits !== seenEdits;
+      if (s && (edited || scanSig(s) !== seenScan) && (await followScan(edited))) {
         if (!current()) return;
+        if (edits === ownEdits) seenEdits = s.edits;
         seenScan = scanSig(s);
         app.scan = s;
         lastStatus = s.state;
         paintScan(s);
-      } else renderQuietly();
+      } else {
+        if (s && edits === ownEdits) seenEdits ??= s.edits;
+        renderQuietly();
+      }
       if (current()) pollT = setTimeout(look, app.watchMs);
     };
     pollT = setTimeout(look, app.watchMs);
@@ -548,6 +567,7 @@
     if (!passive) $('scan').disabled = true;
     const tick = async () => {
       if (!current()) return;
+      const form = TP.views.settings, formSaves = form.saves;
       let s;
       const controller = new AbortController();
       pollAbort = controller;
@@ -564,6 +584,7 @@
       } finally { clearTimeout(deadline); }
       if (!current()) return;
       lastUpdate = Date.now();
+      form.follow(s.saved, formSaves);
       app.scan = s;
       const running = ['running', 'stopping'].includes(s.state);
       $('scan').disabled = running;

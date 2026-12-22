@@ -19,6 +19,7 @@ class El {
     this.style = {};
     this.dataset = {};
     this.className = '';
+    this.isConnected = true;
   }
   set innerHTML(v) {
     this._html = String(v);
@@ -77,7 +78,7 @@ global.fetch = (...a) => fetchImpl(...a);
 global.addEventListener = () => {};
 
 const UI = path.join(__dirname, '..', 'ui');
-for (const f of ['components.js', 'views/overview.js', 'views/flow.js', 'views/quality.js', 'views/investment.js', 'views/people.js', 'views/person.js', 'views/estimates.js', 'views/reports.js']) {
+for (const f of ['components.js', 'views/overview.js', 'views/flow.js', 'views/quality.js', 'views/investment.js', 'views/people.js', 'views/person.js', 'views/estimates.js', 'views/reports.js', 'views/settings.js']) {
   vm.runInThisContext(fs.readFileSync(path.join(UI, f), 'utf8'), { filename: f });
 }
 const TP = global.TP;
@@ -280,6 +281,52 @@ test('reports: masking badge is consistent and comments render', () => {
   assert.match(TP.views.reports.maskBadge({ masked: true }), /badge info.*names masked/);
   assert.match(TP.views.reports.commentsHtml([]), /No comments yet/);
   assert.match(TP.views.reports.commentsHtml([{ author: 'lead', text: 'Check <b>' , at: 0 }]), /Check &lt;b&gt;/);
+});
+
+test('settings: saved in another window says so and keeps the form; a save here does not', async () => {
+  let saved = 's1';
+  let shown = 0;
+  fetchImpl = async (url, opts) => {
+    const body = /\/scan\/status/.test(url) ? { state: 'done', saved } : /\/people/.test(url) ? { people: {} } : /\/(repos|statuses)/.test(url) ? [] : (shown++, { roles: [], hours_per_day: 8 });
+    if (opts && opts.method === 'PUT') saved = 's3';
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const host = new El('div');
+  const ctx = { app: { ...app, tab: 'settings', selected: ['TP'], providers: ['claude'], refreshPeople: async () => {}, refresh: async () => {} } };
+  const view = TP.views.settings;
+  view.render(host, ctx);
+  await tick(12);
+  const body = host.children[0].body;
+  const note = () => body.querySelector('#saved-elsewhere').innerHTML || '';
+  view.follow('s1', view.saves);
+  assert.equal(note(), '');
+  view.follow('s2', view.saves);
+  assert.match(note(), /another window/);
+  assert.match(note(), /Show saved version/);
+  assert.equal(shown, 1, 'the form is not replaced');
+  view.follow('s1', view.saves);
+  assert.equal(note(), '', 'changed back');
+
+  // Saving here is not "another window", also not for a status asked for before it.
+  const asked = view.saves;
+  const value = { value: '' };
+  const q = body.querySelector.bind(body);
+  body.querySelector = (sel) => Object.assign(q(sel) || {}, sel.startsWith('#cfg') ? value : {});
+  const create = document.createElement;
+  const later = global.setTimeout;
+  document.createElement = (t) => Object.assign(new El(t), { querySelector: () => ({}) }); // the toast
+  global.setTimeout = () => 0; // and its dismissal
+  await q('#save-config').onclick();
+  document.createElement = create;
+  global.setTimeout = later;
+  assert.equal(saved, 's3');
+  view.follow('s1', asked);
+  view.follow('s3', view.saves);
+  assert.equal(note(), '');
+  view.follow('s4', view.saves);
+  assert.match(note(), /another window/);
+  view.capture();
+  fetchImpl = respond({});
 });
 
 test('reports list: empty, error + Retry, loaded with Regenerate/Delete', async () => {
