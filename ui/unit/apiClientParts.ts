@@ -29,6 +29,7 @@ const PARTS = {
   tabLabels: '../src/lib/stores/apiClient/tabLabels.ts',
   'tabs.svelte': '../src/lib/stores/apiClient/tabs.svelte.ts',
   'cookies.svelte': '../src/lib/stores/apiClient/cookies.svelte.ts',
+  'storage.svelte': '../src/lib/stores/apiClient/storage.svelte.ts',
   'execute.svelte': '../src/lib/stores/apiClient/execute.svelte.ts',
   saves: '../src/lib/stores/apiClient/saves.ts',
   'drafts.svelte': '../src/lib/stores/apiClient/drafts.svelte.ts',

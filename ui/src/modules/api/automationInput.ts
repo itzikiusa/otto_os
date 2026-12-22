@@ -40,6 +40,21 @@ export function editableSteps(steps: ApiAutomationStep[]): EditableStep[] {
   }));
 }
 
+/** The rows for a definition saved elsewhere, over the unedited rows on screen:
+ *  a row at the same place keeps its key, so its field keeps the focus. */
+export function followSteps(shown: readonly EditableStep[], saved: ApiAutomationStep[]): EditableStep[] {
+  return editableSteps(saved).map((step, i) => {
+    const old = shown[i];
+    if (!old || old.request_id !== step.request_id) return step;
+    return {
+      ...step,
+      key: old.key,
+      assertions: step.assertions.map((a, j) => ({ ...a, key: old.assertions[j]?.key ?? a.key })),
+      extract: step.extract.map((e, j) => ({ ...e, key: old.extract[j]?.key ?? e.key })),
+    };
+  });
+}
+
 /** The wire shape for Save: keys stripped, and incomplete "save a value" rows
  *  (both path and variable name are required) dropped. */
 export function savedSteps(steps: EditableStep[]): ApiAutomationStep[] {

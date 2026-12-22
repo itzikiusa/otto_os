@@ -555,7 +555,8 @@ client, records a history entry, and returns the response.
 
 - **Headers** — full response header table (with a count on the tab).
 - **Cookies** — present when the response set cookies: name, value and
-  attributes parsed from `Set-Cookie`.
+  attributes parsed from `Set-Cookie`. An open **Cookie jar…** dialog follows
+  the jar: it reads it again after a send or a clear, from any window.
 - **Timeline** — per-phase steps: Request → Sent → Waiting (TTFB, incl. connect +
   TLS) → Redirected (if any) → Downloaded → Completed, each with timings.
 - **Tests** — present when a post-response script ran: per-test *Passed* /
@@ -619,8 +620,9 @@ recorded per-workspace.
   refresh over existing rows is a toast and keeps the rows).
 - History is bounded server-side: default **100**, max **500** entries returned.
 - **Storage gauge.** `GET …/storage` reports how much history and automation
-  run reports hold (rows and stored bytes, cached 60 s); the list's status
-  line shows the history size. Past 5,000 requests, 50 MB, or 200 runs of one
+  run reports hold (rows and stored bytes, cached 60 s, or 10 s after a send
+  is recorded); the list's status line shows the history size and follows new
+  rows about 11 s after a burst of sends while History is on screen. Past 5,000 requests, 50 MB, or 200 runs of one
   automation — with no limit set for that part — an inline notice offers
   **Keep 1,000 / Keep 5,000 / Keep 30 days / Custom…** (Editors; dismissible
   per workspace). Retention is still opt-in: a preset is applied only after a
@@ -634,7 +636,8 @@ recorded per-workspace.
   (another window, an agent's `otto.api_upsert_request`) push an
   `api_client_changed` WebSocket event. The loaded workspace patches the one
   request (`GET …/requests/{id}`) or reloads that list, coalesced over 300 ms;
-  another workspace's 60 s reuse window is expired instead.
+  another workspace's 60 s reuse window is expired instead. After the event
+  connection was down, all four lists and the open history are read again.
 - Agent executions carry `request.source = {kind:"agent", session_id}` and show an
   *Agent* chip. Use the **Agent runs only** filter to show only those rows.
 - New rows refresh live through the workspace-scoped `api_history_appended`
@@ -711,6 +714,8 @@ Use **Run once per data row (advanced)** to provide an array of objects. Each ro
 
 **Run history** lists the latest 50 reports as summaries (status, step count) with **Load older runs** pagination; selecting one loads the full report with request versions at start, row indices, status, assertions and errors. Each completed step also gets a correlated request-history row. Completed results are saved before the next request starts. **Cancel run** stops waiting on the active request and skips remaining work; a request already sent may have reached its server. After daemon restart unfinished runs become `interrupted`, retain completed steps, and are never automatically replayed. Cancellation and restarting are separate actions.
 
+The list follows runs started anywhere (another window, an agent, a workflow), including their step counts, at most about once a second; pages loaded with **Load older runs** stay. An automation saved elsewhere replaces the open one when it has no edits here; with edits, yours stay and a notice offers the saved version.
+
 Run reports are kept indefinitely by default. A workspace can opt in to
 retention with `settings.api_client.automation_runs_keep` (keep the newest N
 finished runs per automation, pruned when a run ends; a running run is never
@@ -748,7 +753,7 @@ mutations and execution require Editor.** Cross-workspace IDs 404
 | `GET /history` (`?limit&q&status&request_id&source=agent\|human`) | Viewer | → filtered `ApiHistoryEntry[]` |
 | `GET /history/{id}` | Viewer | → `ApiHistoryEntry` |
 | `DELETE /history` | Editor | → 204 |
-| `GET /storage` | Viewer | → `ApiClientStorage {history_rows, history_bytes, run_rows, step_rows, run_bytes, max_runs_per_automation}` (cached 60 s) |
+| `GET /storage` | Viewer | → `ApiClientStorage {history_rows, history_bytes, run_rows, step_rows, run_bytes, max_runs_per_automation}` (cached 60 s, 10 s after a history write) |
 | `POST /storage/prune` | Editor | → `ApiClientStorage`; applies the configured (opt-in) retention now |
 | `POST /execute` | Editor | `ExecuteApiReq` → `ApiResponse` |
 | `POST /requests/{id}/execute` | Editor | `{environment_id?, vars?, timeout_ms?, confirm?, confirm_new_host?, shape?, decode_jwt?}` → `{history_id, request_id, name, response, resolved, jwt_claims?, warnings, script_tests}`; nested `{{` vars → 400, unsafe method/new host without its confirm flag → 409, send failure → 502 |
