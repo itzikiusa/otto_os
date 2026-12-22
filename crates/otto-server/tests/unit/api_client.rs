@@ -852,6 +852,128 @@ async fn saves_record_the_bound_url_and_stamp_agents_by_credential() {
     );
 }
 
+/// A PATCH that names the version its edit started from (`expected_updated_at`)
+/// never replaces a newer save: 409, and neither the row, the Keychain item nor
+/// the clients hear of it. A PATCH that names none saves as it always did.
+#[tokio::test]
+async fn a_versioned_save_never_replaces_a_newer_one() {
+    use crate::routes::browser::tests::{mem_pool, root_user, seed_workspace, test_ctx};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    let wid: Id = "ws-versioned".into();
+    seed_workspace(&pool, &wid).await;
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    let user = root_user();
+    let body = |url: &str, token: Value, version: Value| -> UpsertApiRequestReq {
+        serde_json::from_value(json!({
+            "name": "r", "method": "GET", "url": url,
+            "auth": {"type": "bearer", "token": token}, "expected_updated_at": version,
+        }))
+        .expect("upsert dto")
+    };
+    let Json(v1) = create_request(
+        Path(wid.clone()),
+        State(ctx.clone()),
+        CurrentUser(user.clone()),
+        CurrentAuthContext(auth_for(&user)),
+        HeaderMap::new(),
+        Json(body("https://a.example/1", json!("tk-1"), Value::Null)),
+    )
+    .await
+    .unwrap();
+    let marker = v1.auth["token"].clone();
+    // The version as a client holds it: the string the API answered with.
+    let version = |r: &ApiRequest| serde_json::to_value(r).unwrap()["updated_at"].clone();
+    let patch = |req: UpsertApiRequestReq| {
+        update_request(
+            Path((wid.clone(), v1.id.clone())),
+            State(ctx.clone()),
+            CurrentUser(user.clone()),
+            CurrentAuthContext(auth_for(&user)),
+            HeaderMap::new(),
+            Json(req),
+        )
+    };
+
+    let Json(v2) = patch(body("https://a.example/2", marker.clone(), version(&v1)))
+        .await
+        .expect("the current version saves");
+    assert_eq!(v2.url, "https://a.example/2");
+    assert!(v2.updated_at > v1.updated_at, "every save is a new version");
+
+    let mut rx = ctx.events.subscribe();
+    let blob_ref = api_secrets::request_ref(&v1.id);
+    let blob = api_secrets::load_blob_async(&ctx.secrets, &blob_ref).await;
+    let refused = patch(body("https://a.example/old", json!("tk-old"), version(&v1)))
+        .await
+        .expect_err("an edit of the first version must not replace the second");
+    assert!(matches!(refused.0, Error::Conflict(_)), "{}", refused.0);
+    let text = refused.0.to_string();
+    assert!(
+        !text.contains("tk-") && !text.contains("a.example"),
+        "{text}"
+    );
+    let stored = repo(&ctx).get_request(&v1.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&stored).unwrap(),
+        serde_json::to_value(&v2).unwrap()
+    );
+    assert_eq!(
+        api_secrets::load_blob_async(&ctx.secrets, &blob_ref).await,
+        blob
+    );
+    assert!(rx.try_recv().is_err(), "nothing changed, nothing announced");
+
+    let Json(v3) = patch(body("https://a.example/3", marker, Value::Null))
+        .await
+        .expect("a caller that names no version saves as before");
+    assert_eq!(v3.url, "https://a.example/3");
+}
+
+/// Two saves that started from the same version: exactly one is stored.
+#[tokio::test]
+async fn concurrent_saves_from_one_version_let_one_through() {
+    use crate::routes::browser::tests::{mem_pool, root_user, seed_workspace, test_ctx};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pool = mem_pool().await;
+    let wid: Id = "ws-versioned-race".into();
+    seed_workspace(&pool, &wid).await;
+    let ctx = test_ctx(&pool, tmp.path().to_path_buf()).await;
+    let user = root_user();
+    let Json(v1) = create_request(
+        Path(wid.clone()),
+        State(ctx.clone()),
+        CurrentUser(user.clone()),
+        CurrentAuthContext(auth_for(&user)),
+        HeaderMap::new(),
+        Json(upsert_req("r", "https://a.example/1")),
+    )
+    .await
+    .unwrap();
+    let save = |url: &str| {
+        let req = serde_json::from_value(json!({
+            "name": "r", "method": "GET", "url": url, "expected_updated_at": v1.updated_at,
+        }))
+        .unwrap();
+        update_request(
+            Path((wid.clone(), v1.id.clone())),
+            State(ctx.clone()),
+            CurrentUser(user.clone()),
+            CurrentAuthContext(auth_for(&user)),
+            HeaderMap::new(),
+            Json(req),
+        )
+    };
+    let (a, b) = tokio::join!(save("https://a.example/a"), save("https://a.example/b"));
+    let (won, lost) = match (a, b) {
+        (Ok(Json(won)), Err(lost)) | (Err(lost), Ok(Json(won))) => (won, lost),
+        (a, b) => panic!("one save each way: {:?} / {:?}", a.is_ok(), b.is_ok()),
+    };
+    assert!(matches!(lost.0, Error::Conflict(_)), "{}", lost.0);
+    let stored = repo(&ctx).get_request(&v1.id).await.unwrap();
+    assert_eq!(stored.url, won.url);
+}
+
 /// perf N4: every saved-request write (the agent's `api_upsert_request`
 /// goes through these same routes) tells the workspace's clients, so the
 /// UI's 60 s list cache can't serve a stale tree.

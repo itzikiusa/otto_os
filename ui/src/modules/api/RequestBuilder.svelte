@@ -35,6 +35,7 @@
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import SaveRequestDialog from './SaveRequestDialog.svelte';
+  import NewerSavedNotice from './NewerSavedNotice.svelte';
   import ImportDialog from './LazyImport.svelte';
   import VarChipsBar from './VarChipsBar.svelte';
   import { composeDisplayUrl, syncUrlToParams } from './urlParams';
@@ -156,14 +157,11 @@
   // ── Bidirectional URL <-> Params + {{variables}} ───────────────────────────
   let editingUrl = $state<string | null>(null);
   let urlHighlightEl = $state<HTMLDivElement | null>(null);
-  let lastUrlTabId: string | undefined = undefined;
-  let lastUrlReqId: string | null = null;
+  let lastUrlOwner = '';
   $effect(() => {
-    const tid = draft.tabId;
-    const rid = draft.requestId;
-    if (tid !== lastUrlTabId || rid !== lastUrlReqId) {
-      lastUrlTabId = tid;
-      lastUrlReqId = rid;
+    const owner = JSON.stringify([draft.tabId, draft.requestId, apiClient.tabSet.loads]);
+    if (owner !== lastUrlOwner) {
+      lastUrlOwner = owner;
       untrack(() => { editingUrl = null; });
     }
   });
@@ -844,6 +842,8 @@
       {/if}
     </div>
   {/if}
+
+  <NewerSavedNotice />
 
   {#if envMismatch}
     <div class="env-mismatch" role="note">
