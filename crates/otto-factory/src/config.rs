@@ -126,8 +126,12 @@ pub struct Choices {
 impl Choices {
     /// Everything over the flow, in the order it applies.
     pub fn layers(&self, settings: &FactorySettings) -> Layers {
+        // Otto runs an item's command checks itself: what a pull request says
+        // passed is what Otto saw. An item that sets it to false keeps that.
+        let mut workspace = workspace_patch(settings);
+        workspace["checks_run_by_daemon"] = json!(true);
         Layers {
-            workspace: workspace_patch(settings),
+            workspace,
             depth: depth_patch(self.depth),
             max_parallel_agents: settings.max_parallel_agents,
             autonomy: autonomy_patch(self.autonomy),
@@ -162,6 +166,30 @@ mod tests {
     use otto_flows::types::FlowRoleAssignment;
 
     use super::*;
+
+    #[test]
+    fn otto_runs_an_items_commands_unless_the_item_says_no() {
+        let flow = (otto_flows::presets::builtins().into_iter())
+            .find(|p| p.id == preset_for(FactoryKind::Feature))
+            .unwrap()
+            .config;
+        let runs = |config: Option<Value>| {
+            let choices = Choices {
+                kind: FactoryKind::Feature,
+                depth: FactoryDepth::Quick,
+                autonomy: FactoryAutonomy::AskEveryGate,
+                provider: None,
+                model: None,
+                flow_id: None,
+                config,
+                by_agent: false,
+            };
+            let layers = choices.layers(&FactorySettings::default());
+            (otto_flows::plan::fold(&flow, &layers).unwrap()).checks_run_by_daemon
+        };
+        assert!(runs(None));
+        assert!(!runs(Some(json!({"checks_run_by_daemon": false}))));
+    }
 
     #[test]
     fn quick_only_lowers_and_deep_only_raises() {

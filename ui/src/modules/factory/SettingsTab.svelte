@@ -23,6 +23,9 @@
   import { BUILTIN_FOR_KIND } from './setup/newItemModel';
   import FlowFieldRow from './setup/FlowFieldRow.svelte';
   import FlowPicker from './setup/FlowPicker.svelte';
+  import { slotLine } from './factoryModel';
+  import { factory } from './factoryStore.svelte';
+  import { flowsOwn } from './setup/roleDefaults';
   import ModelPick from './setup/ModelPick.svelte';
   import Segments from './setup/Segments.svelte';
   import { AUTONOMIES, DEPTHS, KINDS } from './setup/words';
@@ -42,7 +45,10 @@
   // Limits move while agents work: re-read on item changes, and on a resync.
   $effect(() => {
     const wid = workspaceId;
-    const poll = liveQuery({ run: () => factorySettings.load(wid), on: ['factory_item_updated'], fallbackMs: 30_000 });
+    const poll = liveQuery({ run: async () => {
+        void factory.loadSlots(wid);
+        return factorySettings.load(wid);
+      }, on: ['factory_item_updated'], fallbackMs: 30_000 });
     return () => poll.stop();
   });
   $effect(() => void threadFlows.loadPresets(workspaceId));
@@ -88,11 +94,12 @@
       busy = false;
     }
   }
+  const slots = $derived(factory.slots[workspaceId] ?? null);
   const of = (n: number | null | undefined, max: number | null | undefined): string => (n == null ? 'Not known' : max == null ? String(n) : `${n} of ${max}`);
   const force = $derived(
     now
       ? [
-          { id: 'items', label: 'Work items running', value: of(now.running_items, now.max_running_items), note: now.queued_items ? `${now.queued_items} waiting in the queue` : 'None waiting', full: now.running_items != null && now.max_running_items != null && now.running_items >= now.max_running_items },
+          { id: 'items', label: 'Work items running', value: of(now.running_items, now.max_running_items), note: [slots?.asks ? slotLine(slots) : '', now.queued_items ? `${now.queued_items} in the queue` : 'None in the queue'].filter(Boolean).join(' · '), full: now.running_items != null && now.max_running_items != null && now.running_items >= now.max_running_items },
           { id: 'agents', label: 'Agents open', value: of(now.open_agents, now.max_linked_open), note: 'Shared by Factory and Threads', full: now.open_agents != null && now.max_linked_open != null && now.open_agents >= now.max_linked_open },
           { id: 'heavy', label: 'Heavy builds at once', value: now.heavy_slots == null ? 'Not known' : String(now.heavy_slots), note: 'Others wait their turn', full: false },
           { id: 'disk', label: 'Free disk space', value: now.free_disk_gb == null ? 'Not known' : `${Math.round(now.free_disk_gb)} GB`, note: now.min_free_disk_gb == null ? '' : `No new agent under ${Math.round(now.min_free_disk_gb)} GB`, full: now.free_disk_gb != null && now.min_free_disk_gb != null && now.free_disk_gb < now.min_free_disk_gb },
@@ -147,8 +154,9 @@
             <p class="fs-note">Used by every flow in this workspace, unless the work item picks another.</p>
             <div class="fs-rows">
               {#each ROLE_INFO as r (r.role)}
-                <div class="fs-role"><div><span class="fs-rname">{r.label}</span><p>{r.hint}</p></div>
-                  <ModelPick label={r.label} value={d.roles[r.role]} fallback="the flow’s own" disabled={off} testid="settings-role-{r.role}" onchange={(v) => set({ roles: { ...d.roles, [r.role]: sameValue(v, NONE) ? null : v } })} /></div>
+                {@const own = flowsOwn(resp?.flow_roles?.find((x) => x.role === r.role))}
+                <div class="fs-role"><div><span class="fs-rname">{r.label}</span><p>{r.hint}</p>{#if !d.roles[r.role]?.provider && own.by}<p data-testid="settings-own-{r.role}">{own.by}</p>{/if}</div>
+                  <ModelPick label={r.label} value={d.roles[r.role]} fallback={own.label} disabled={off} testid="settings-role-{r.role}" onchange={(v) => set({ roles: { ...d.roles, [r.role]: sameValue(v, NONE) ? null : v } })} /></div>
               {/each}
             </div>
           </section>

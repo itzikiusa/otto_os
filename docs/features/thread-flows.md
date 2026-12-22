@@ -205,14 +205,24 @@ file or to open binary evidence in a compatible app.
 ### Run by Otto
 
 A preset can have command checks run by Otto itself instead of a verifier
-agent (the preset's `checks_run_by_daemon`, off by default: Otto runs them
-under the verifier's sandbox only, not the strictest of the run's agents,
-and also runs a check an agent added, so it is opt-in). A pass then costs seconds
+agent (the preset's `checks_run_by_daemon`, off by default; Factory turns it
+on for its items). A pass then costs seconds
 of machine time and no agent turn; the evidence says **Run by Otto · 6s**
 (an agent-run check says **Run by the agent**).
 
+- **Once per tree.** What Otto ran on a tree is not run again on that same
+  tree, whichever step asks: a task's check answers for Verify when the merged
+  tree is the same. The evidence then says "earlier on this same code". Only
+  Otto's own runs count, never what an agent says it ran. **Fix it** and
+  reopening a check always run it again.
+- **Not what an agent wrote later.** A command an agent added or changed after
+  the plan stays with the verifier agent.
+- **Missing packages are not a failure.** Otto's checkout is fresh. A command
+  that fails because a tool or package is not installed goes to the verifier
+  agent, which can install it.
 - **Same confinement as a session.** The command runs as `/bin/sh -c` with
-  the Seatbelt profile a session of the verifier's provider would get in that
+  the Seatbelt profile a session of the verifier's provider (else of the
+  run's other providers, the first that is confined) would get in that
   folder (Settings → process sandbox). With the sandbox off for sessions it
   runs unconfined, as an agent would — never with more than an agent's
   privileges. The daemon's environment is scrubbed; `PATH` is the cached
@@ -278,14 +288,25 @@ question: **Fix more** or **Accept as known issue**.
 ## Depth, budgets and stopped runs
 
 Every preset has a **depth**: Quick, Standard (default) or Deep. Depth sets
-the time each agent's turn gets, the run's whole budget and how many checks a
-task carries:
+the time each agent's turn gets, the run's whole budget and how many checks an
+agent has to judge a task carries (a check decided by its command is cheap and
+not counted):
 
-| | Planner | Plan reviewer | Builder | Verifier | Reviewer | Summary | Run | Checks per task |
+| | Planner | Plan reviewer | Builder | Verifier | Reviewer | Summary | Run | Judged checks per task |
 |---|---|---|---|---|---|---|---|---|
 | Quick | 10 min | none | 15 min | 8 min | 8 min | 3 min | 1 h · 5 M tokens | 2 |
 | Standard | 10 min | 5 min | 20 min | 8 min | 8 min | 3 min | 3 h · 20 M tokens | 4 |
 | Deep | 20 min | 15 min | 40 min | 15 min | 15 min | 5 min | 8 h · 60 M tokens | 8 |
+
+The plan is fitted to that number before you are asked to approve it: repeats
+are merged, then the least important are left out and named in the Blueprint
+step's summary. Nothing is dropped after the approval. As many judged checks
+again may cover the change as a whole.
+
+At Quick, a preset's unchanged built-in Plan step and the Blueprint right after
+it are one agent turn: the Plan step says so and shows the plan. A step you
+changed, or put between them, runs as usual. With a single task, Verify is the
+one that checks it; the task has no checker of its own before the merge.
 
 Quick also runs one lead (no extra planners, no Plan Review step, no
 blueprint coverage reviewer), one fix round and one review pass. Any value
@@ -864,7 +885,7 @@ activity and still consumes its active-time allowance.
   decide with `PATCH /thread-flows/{run_id}/checks/{cid}`), evidence files
   (`GET /thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}`), the
   pull request (`POST /thread-flows/{run_id}/pull-request`, previewed with
-  `dry_run`), finding reports and transitions, and heavy-lock acquire,
+  `dry_run`; only a signed-in person opens it), finding reports and transitions, and heavy-lock acquire,
   release and status. Snapshots carry the run's `checks`.
   [Thread Flows REST contract](../contracts/api.md#thread-flows)
 - **WebSocket** publishes `thread_flow_updated` on `/ws/events` after the row and

@@ -101,15 +101,18 @@ test('a slow, then failing repository list offers nothing until a successful ret
     await expect(prepare).toBeDisabled();
     await expect(draft.getByRole('textbox', { name: 'Title' })).toBeDisabled();
     await taskEvidence(page, 'forge-loading', true);
-    // The delayed reply fails: an inline error with Retry, still no choice.
+    // The delayed reply fails, and so does every read until the service is back
+    // (the client repeats a 503 right after a boot): an inline error with
+    // Retry, still no choice.
+    mode = 'fail';
     release();
     await expect(draft.getByRole('button', { name: 'Retry' })).toBeVisible();
     await expect(draft).toContainText('Repository list temporarily unavailable');
     await expect(draft.getByRole('button', { name: /^Review PR · / })).toHaveCount(0);
     await taskEvidence(page, 'forge-failed', true);
-    mode = 'fail';
+    const failed = reads;
     await draft.getByRole('button', { name: 'Retry' }).click();
-    await expect.poll(() => reads).toBe(2);
+    await expect.poll(() => reads).toBeGreaterThan(failed);
     await expect(draft.getByRole('button', { name: 'Retry' })).toBeVisible();
     await expect(draft.getByRole('button', { name: /^Review PR · / })).toHaveCount(0);
     mode = 'ok';

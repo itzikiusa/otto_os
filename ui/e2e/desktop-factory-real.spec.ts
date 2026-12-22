@@ -491,7 +491,7 @@ test('the queue is managed from its rows: run next, hold, put back, and Start no
   await expect(held).toHaveCount(0);
 
   // The same from the item's page, which says what Start now would go over.
-  await expect(page.getByTestId('queue-start-F-3')).toHaveAttribute('title', /1 of 1 item is running/);
+  await expect(page.getByTestId('queue-start-F-3')).toHaveAttribute('title', /over the limit of 1: 1 working/);
   await page.goto(`/#/factory/${ids[2]}`);
   await expect(page.getByTestId('item-queued')).toContainText('Start now would go over that limit', { timeout: 20_000 });
   await page.getByTestId('item-run_next').click();

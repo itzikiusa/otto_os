@@ -2,7 +2,7 @@
 // Otto connection. Keep developer tools discoverable without making HOME a
 // real profile. The Rust launcher also pins built-ins to OTTO_E2E_AGENT_BIN.
 import { realpathSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { basename, join, sep } from 'node:path';
 
 // Many shell fixtures open /tmp. The session guard rejects a directory that
 // contains HOME, and on Linux tmpdir() is usually /tmp itself. Keep the
@@ -11,6 +11,14 @@ export function fixtureDataParent(temp: string): string {
   const shell = realpathSync('/tmp');
   const parent = realpathSync(temp);
   return parent === shell || parent.startsWith(shell + sep) ? realpathSync('/var/tmp') : parent;
+}
+
+/** The daemon's throwaway HOME, named after its data dir. It must not sit under
+ *  a temp folder agents may write to: the macOS sandbox drops every writable
+ *  root that contains HOME, so with HOME in $TMPDIR no sandboxed reviewer could
+ *  write its result file there. `/var/tmp` is not such a root (nor `/tmp`). */
+export function fixtureHomeFor(dataDir: string): string {
+  return join(realpathSync('/var/tmp'), basename(dataDir) + '-home');
 }
 
 export function fixtureAgentEnv(

@@ -351,6 +351,7 @@ test('Manual refresh shows an unconfirmed Otto connection after simulated servic
     last_sequence: 3, meta: {}, capabilities: { efforts: [] },
   };
   let serviceAvailable = true;
+  let eventsAvailable = true;
   let wsConnections = 0;
   let eventReplays = 0;
   const requests: { id: string; method: string; body: string | null }[] = [];
@@ -370,7 +371,7 @@ test('Manual refresh shows an unconfirmed Otto connection after simulated servic
     ? route.fulfill({ json: { tools: [] } })
     : route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Simulated service outage.' } }));
   await page.routeWebSocket('**/ws/events*', socket => {
-    if (!serviceAvailable) {
+    if (!eventsAvailable) {
       socket.close();
       return;
     }
@@ -442,6 +443,7 @@ test('Manual refresh shows an unconfirmed Otto connection after simulated servic
   await sheet.getByRole('button', { name: 'Done', exact: true }).click();
   await expect(sheet).toBeHidden();
   serviceAvailable = false;
+  eventsAvailable = false;
   for (const socket of sockets.splice(0)) socket.close();
   await page.getByTestId('details-mcp').first().click();
   await expect(sheet).toBeVisible();
@@ -450,12 +452,16 @@ test('Manual refresh shows an unconfirmed Otto connection after simulated servic
   await expect(stale).toContainText('Simulated service outage.');
   expect(requests).toHaveLength(0);
 
-  // Simulate service return: the socket and workspace reads recover without
-  // automatically reconnecting or confirming Otto's MCP connection.
+  // Simulate service return: workspace reads, then the socket, recover without
+  // automatically reconnecting or confirming Otto's MCP connection. The reads
+  // come first: a returned socket refreshes this list by itself (resource
+  // sync), which would take the Retry button away before it is pressed.
   serviceAvailable = true;
+  await stale.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(stale).toHaveCount(0);
+  eventsAvailable = true;
   await expect.poll(() => wsConnections).toBeGreaterThanOrEqual(2);
   await expect.poll(() => eventReplays).toBeGreaterThanOrEqual(1);
-  await stale.getByRole('button', { name: 'Retry', exact: true }).click();
   await expect(stale).toHaveCount(0);
   expect(requests).toHaveLength(0);
   await expect(status).toHaveText('');

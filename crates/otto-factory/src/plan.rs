@@ -13,7 +13,7 @@ use crate::store::{ItemRow, StartAs};
 use crate::types::*;
 
 /// The roles a flow's settings name, as people read them.
-const ROLES: [(&str, &str); 9] = [
+pub(crate) const ROLES: [(&str, &str); 9] = [
     ("planner", "Lead and planner"),
     ("plan_reviewer", "Plan reviewer"),
     ("implementer", "Builder"),
@@ -25,7 +25,7 @@ const ROLES: [(&str, &str); 9] = [
     ("summarizer", "Summarizer"),
 ];
 
-fn assigned<'a>(roles: &'a FlowRoles, role: &str) -> &'a FlowRoleAssignment {
+pub(crate) fn assigned<'a>(roles: &'a FlowRoles, role: &str) -> &'a FlowRoleAssignment {
     match role {
         "plan_reviewer" => &roles.plan_reviewer,
         "implementer" => &roles.implementer,

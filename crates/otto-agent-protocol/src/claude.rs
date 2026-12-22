@@ -965,6 +965,10 @@ impl ClaudeDriver {
         self.last_reply = None;
         self.tools.clear();
         self.end_turn_tasks(step);
+        // `<synthetic>` is the CLI's own message (an API error), not a model.
+        let answered_by = (self.last_usage.as_ref())
+            .and_then(|(m, _)| m.clone())
+            .filter(|m| !m.starts_with('<'));
         if let Some(usage) = self.context_usage(msg) {
             step.push(DriverEvent::ContextUsage(usage));
         }
@@ -997,6 +1001,10 @@ impl ClaudeDriver {
                 output_tokens: n("output_tokens"),
                 cached_input_tokens: u.get("cache_read_input_tokens").and_then(Value::as_u64),
                 cache_write_tokens: u.get("cache_creation_input_tokens").and_then(Value::as_u64),
+                cache_write_1h_tokens: u
+                    .pointer("/cache_creation/ephemeral_1h_input_tokens")
+                    .and_then(Value::as_u64),
+                answered_by,
                 reasoning_tokens: u
                     .pointer("/output_tokens_details/thinking_tokens")
                     .and_then(Value::as_u64),
@@ -3167,7 +3175,8 @@ mod tests {
         let s = feed(
             &mut d,
             json!({"type":"result","subtype":"success","is_error":false,
-            "usage":{"input_tokens":2500,"cache_read_input_tokens":360000,"output_tokens":80},
+            "usage":{"input_tokens":2500,"cache_read_input_tokens":360000,"output_tokens":80,
+                "cache_creation_input_tokens":700,"cache_creation":{"ephemeral_1h_input_tokens":600}},
             "modelUsage":{
                 "claude-opus-5-5":{"inputTokens":2500,"contextWindow":200000},
                 "claude-haiku-5-5":{"inputTokens":90,"contextWindow":1000000}
@@ -3184,6 +3193,18 @@ mod tests {
         assert_eq!(ctx.max_tokens, Some(200_000), "the enforced window");
         assert_eq!(ctx.used_tokens, 1500 + 180_000 + 40, "the last message");
         assert_eq!(ctx.cached_input_tokens, Some(180_000));
+        // The turn's usage names the model that answered and how long its
+        // cache writes are kept: both decide its price.
+        let turn = s.events.iter().find_map(|e| match e {
+            DriverEvent::Usage(u) => Some(u.clone()),
+            _ => None,
+        });
+        let turn = turn.expect("the turn's usage");
+        assert_eq!(turn.answered_by.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            (turn.cache_write_tokens, turn.cache_write_1h_tokens),
+            (Some(700), Some(600))
+        );
         // No message usage this turn: no reading, rather than a stale one.
         d.prompt("t2", &RuntimePromptReq::of("go")).unwrap();
         let s = feed(

@@ -21,10 +21,12 @@
     onaction?: (action: RunGateAction, answer?: string) => void;
     /** Strip: "Go to <jumpLabel>". */
     jumpLabel?: string;
+    /** "1 of 2", when more than one decision waits. */
+    count?: string | null;
     onjump?: () => void;
     testid?: string;
   }
-  let { gate, variant = 'full', asker = 'Otto', busy = false, readonly = null, onaction, jumpLabel, onjump, testid }: Props = $props();
+  let { gate, variant = 'full', asker = 'Otto', busy = false, readonly = null, count = null, onaction, jumpLabel, onjump, testid }: Props = $props();
   const uid = $props.id();
 
   /** The action whose answer field is open. */
@@ -64,7 +66,7 @@
       <StatusGlyph status="needs" size={16} />
       <div class="gc-titles">
         <h3 id="{uid}-t" class="gc-title" dir="auto">{gate.title}</h3>
-        <span class="gc-meta">{asker} asks · <RelTime iso={gate.created_at} /></span>
+        <span class="gc-meta">{asker} asks{count ? ` · decision ${count}` : ''} · <RelTime iso={gate.created_at} /></span>
       </div>
     </header>
     {#if gate.body}<p class="gc-body" dir="auto">{gate.body}</p>{/if}

@@ -35,7 +35,7 @@ pub(crate) fn store_key(provider: Provider, path: &Path) -> String {
 /// per-transcript store, cost priced exactly like the Usage module. Owned
 /// (`'static`) so a live tail can keep it across polls.
 pub(crate) fn fold_opts(ctx: &ServerCtx, provider: Provider, path: &Path) -> FoldOpts<'static> {
-    let price: otto_transcript::PriceFn<'static> = &otto_usage::estimate_cost;
+    let price: otto_transcript::PriceFn<'static> = &otto_usage::estimate_cost_with_1h;
     FoldOpts {
         images: Some(image_store(ctx, &store_key(provider, path))),
         price: Some(price),

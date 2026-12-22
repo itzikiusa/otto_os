@@ -182,24 +182,31 @@ pub(crate) fn build(
         .filter(|c| matches!(c.status, CheckStatus::Pending | CheckStatus::NeedsDecision))
         .count();
     let live = snap.findings.iter().filter(|f| f.duplicate_of.is_none());
+    let findings_accepted = live.clone().filter(|f| f.accepted()).count();
     let findings_fixed = live
         .clone()
         .filter(|f| matches!(f.status, FindingStatus::Fixed | FindingStatus::Reverified))
         .count();
     let findings_open = live
         .filter(|f| {
-            matches!(
-                f.status,
-                FindingStatus::Unverified | FindingStatus::Verified | FindingStatus::Assigned
-            )
+            !f.accepted()
+                && matches!(
+                    f.status,
+                    FindingStatus::Unverified | FindingStatus::Verified | FindingStatus::Assigned
+                )
         })
         .count();
-    let mut work_paths = vec![work_root(
-        snap.run.branch.as_deref(),
-        snap.run.worktree_path.as_deref(),
-        &snap.run.cwd,
-    )];
-    for t in &snap.tasks {
+    let cancelled = snap.run.status == RunStatus::Cancelled;
+    let mut work_paths = Vec::new();
+    // A cancelled run's worktrees are removed: its branch holds the work.
+    if !(cancelled && snap.run.branch.is_some()) {
+        work_paths.push(work_root(
+            snap.run.branch.as_deref(),
+            snap.run.worktree_path.as_deref(),
+            &snap.run.cwd,
+        ));
+    }
+    for t in snap.tasks.iter().filter(|_| !cancelled) {
         if let Some(path) = &t.worktree_path
             && t.status != TaskStatus::Done
             && !work_paths.contains(path)
@@ -220,7 +227,9 @@ pub(crate) fn build(
     lock_waits.truncate(5);
     let kept = kept_in(snap.run.branch.as_deref());
     let next_action = match kind {
-        "cancelled" => format!("Start a new run; the integrated work stays {kept}."),
+        "cancelled" => format!(
+            "To do the work again, start it over from its request. The integrated work stays {kept}."
+        ),
         _ if stop.resume.is_empty() => {
             format!(
                 "Fix the cause above, then press Continue: the failed step runs again. The integrated work stays {kept}."
@@ -230,7 +239,7 @@ pub(crate) fn build(
     };
     let outcome = FlowOutcome {
         kind: kind.into(),
-        reason: stop.reason.clone(),
+        reason: plain_reason(&stop.reason),
         next_action: next_action.clone(),
         resume: stop.resume.clone(),
         recoverable: !stop.resume.is_empty(),
@@ -241,6 +250,7 @@ pub(crate) fn build(
         checks_pending: pending,
         findings_open,
         findings_fixed,
+        findings_accepted,
         work_paths,
         lock_waits,
         written_by: "deterministic".into(),
@@ -269,9 +279,8 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
     let done: Vec<_> = o.tasks.iter().filter(|t| t.state == "integrated").collect();
     let _ = writeln!(
         md,
-        "### Finished ({} of {} tasks integrated)",
-        done.len(),
-        o.tasks.len()
+        "### Finished ({})",
+        integrated(done.len(), o.tasks.len())
     );
     for t in &done {
         let _ = writeln!(md, "- {}. {}", t.seq, t.title);
@@ -311,11 +320,11 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
     {
         let _ = writeln!(md, "- ✗ {}", c.title);
     }
-    if o.findings_open + o.findings_fixed > 0 {
+    if o.findings_open + o.findings_fixed + o.findings_accepted > 0 {
         let _ = writeln!(
             md,
-            "\n### Findings\n{} fixed · {} open",
-            o.findings_fixed, o.findings_open
+            "\n### Findings\n{} fixed · {} open · {} accepted as known issues",
+            o.findings_fixed, o.findings_open, o.findings_accepted
         );
     }
     let _ = writeln!(md, "\n### Where the work is");
@@ -332,6 +341,12 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
         }
     }
     md
+}
+
+/// "1 of 1 task integrated".
+fn integrated(done: usize, all: usize) -> String {
+    let s = if all == 1 { "" } else { "s" };
+    format!("{done} of {all} task{s} integrated")
 }
 
 /// Where an own-branch run's integrated work is: its branch; `None` (a
@@ -500,6 +515,12 @@ mod where_tests {
     }
 
     #[test]
+    fn one_task_is_not_tasks() {
+        assert_eq!(integrated(1, 1), "1 of 1 task integrated");
+        assert_eq!(integrated(0, 2), "0 of 2 tasks integrated");
+    }
+
+    #[test]
     fn an_own_branch_run_names_its_branch_and_worktree() {
         assert_eq!(
             kept_in(Some("otto/flow-1")),
@@ -542,10 +563,13 @@ pub fn plain_reason(reason: &str) -> String {
         "not found: ",
         "internal: ",
     ];
-    let mut text = reason.trim();
-    while let Some(rest) = CLASSES.iter().find_map(|c| text.strip_prefix(c)) {
-        text = rest;
+    // In front, and after what a layer put before it ("Parked: ", the step
+    // an older run named: "Build · task: ").
+    let mut text = format!(": {}", reason.trim());
+    while let Some(class) = CLASSES.iter().find(|c| text.contains(&format!(": {c}"))) {
+        text = text.replace(&format!(": {class}"), ": ");
     }
+    let text = text.split_off(2);
     if text.contains("did not return the requested JSON report") {
         return "An agent finished without the report Otto asked for, also when asked again. \
                 Continue runs this step once more."
@@ -568,6 +592,17 @@ mod plain_reason_tests {
             plain_reason("upstream: forge returned 422"),
             "Forge returned 422"
         );
+        assert_eq!(
+            plain_reason("upstream: Build · Add the gate: upstream: the task broke"),
+            "Build · Add the gate: the task broke"
+        );
+        for raw in [
+            "Parked: conflict: the branch moved",
+            "Parked: upstream: conflict: the branch moved",
+        ] {
+            assert_eq!(plain_reason(raw), "Parked: the branch moved");
+        }
+        assert_eq!(plain_reason("A conflict: twice"), "A conflict: twice");
         assert_eq!(plain_reason("Paused by you"), "Paused by you");
         assert_eq!(plain_reason(""), "");
         let report =

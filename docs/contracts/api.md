@@ -8552,21 +8552,22 @@ agent's or MCP credential, which could otherwise approve its own work).
 
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
-| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[], running, max_running}` (the items that hold a slot now, which "start now" may take over the limit, and the limit): active items first, then items finished within the last 7 days, each group newest change first. |
+| GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[], running, max_running, working, waiting_for_you}` (`running` = the slots taken = `working` + `waiting_for_you`, the items that need their person or that a restart or a limit paused) (the items that hold a slot now, which "start now" may take over the limit, and the limit): active items first, then items finished within the last 7 days, each group newest change first. |
 | POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`: `request`, `repo_id` **or** `path` (see [Where an item works](#where-an-item-works)), and optionally `title`, `kind`, `depth`, `autonomy`, `base_branch`, `source`, `provider`, `model`, `start` and the set-up `flow_id`, `config`, `skills`, `links`, `instructions`, `attachments` (see [Flow and configuration](#an-items-flow-and-configuration)). The item starts, or waits in the [start queue](#the-start-queue), unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set; it can be changed and tried again. Body limit 28 MiB. Returns `201` and `FactoryItemDetail`. |
 | POST | `/workspaces/{wid}/factory/preview` | Workspace Editor. A create body; `request` may be empty and the place left out. Returns `FactoryPreview` `{flow, config, steps, team, limits, starts: "now"\|"queued", queue_reason, running, max_running, warnings}` and creates nothing. It resolves the configuration with the function the start uses, so `config` is what would run. `team` lists the roles the enabled steps use, with `source: "item"\|"flow"\|"workspace"\|"default"`; `limits.reasons` says why fewer agents would work at once than `parallel_agents`; `limits.worktrees` is 0 outside Git. |
-| GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning: false, truncated, roots}`; see [the picker](#where-an-item-works). |
-| GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits}`. `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
+| GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning, truncated, roots, not_searched}`; see [the picker](#where-an-item-works). |
+| GET | `/workspaces/{wid}/factory/branches` | `path`: a folder on this Mac. Returns `BranchInfo[]` (the rows of `/repos/{id}/branches`, at most 2000) of the repository that holds it, without registering it. For an Editor, with the folder rules of a create and a preview (`403` with the reason for a folder with secrets, `400` for one that is missing or not in Git). Reads only: no fetch, no hooks. |
+| GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits, flow_roles}`. `flow_roles` is what each role runs with when `settings.roles` names nothing for it: `[{role, label, varies, flows: [{flow_id, flow_name, kinds, provider, provider_name, model, model_label, effort}]}]` over the flows of the four kinds (`varies`: they do not agree). `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
 | PUT | `/workspaces/{wid}/factory/settings` | Workspace Editor and a signed-in person (`403` for an agent's or MCP credential). A whole `FactorySettings`; a missing field gets its default. `400` for a value out of range, an unknown role or flow, or a folder that cannot be searched. Returns the same as GET, fills free slots, and sends `resource_changed` (kind `factory_settings`). |
 | GET | `/workspaces/{wid}/factory/runs` | Returns `{runs: [{run_id, title, flow_name, status, created_at, finished_at, root_session_id}]}`: the workspace's flow runs that no Factory item stands for, newest first, at most 200. |
 | GET | `/factory/items/{id}` | Returns `FactoryItemDetail`. |
 | PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?, depth?, flow_id?, config?, skills?, links?, instructions?, attachments?}`; `null` clears a set-up field. The title can always change. `kind` and `autonomy` of a started item are stored only: its run keeps its settings. `depth` and the set-up need an item without a run: one that waits, or whose start failed (`409` otherwise). An agent's credential cannot change how a person's item runs, `kind` and `autonomy` included, until it has a run (`403`). Whoever changes what runs is who the run [starts for](#the-start-queue). Returns `FactoryItemDetail`. |
-| POST | `/factory/items/{id}/control` | `{action: "queue"\|"run_next"\|"hold"\|"pause"\|"resume"\|"stop"\|"retry", reason?}`. On an item without a run (it waits, or its start failed), `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it at the end of the start queue and `run_next` at its front (one that is in the queue already keeps who it starts for); `hold` takes one that waits out of the queue until `queue`, `run_next` or a start, and `stop` stops it. While the daemon is still starting, a start waits up to 20 s for its recovery, then answers `409`. When the item's run was removed by Settings → Storage, `stop` does nothing and the others are `409`. Otherwise these map to the run's Pause / Resume / Cancel / Resume, and `queue`, `run_next` and `hold` are a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
+| POST | `/factory/items/{id}/control` | `{action: "queue"\|"run_next"\|"hold"\|"pause"\|"resume"\|"stop"\|"retry"\|"start_over", reason?}`. `start_over` puts a `stopped` or `failed` item (`409` for another) in the start queue as if it had never run: same request, set-up and files, a new run on a branch of its own, starting for the caller; the old run stays under `/factory/runs`. The files added to an item are kept until it is done or deleted. On an item without a run (it waits, or its start failed), `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it at the end of the start queue and `run_next` at its front (one that is in the queue already keeps who it starts for); `hold` takes one that waits out of the queue until `queue`, `run_next` or a start, and `stop` stops it. While the daemon is still starting, a start waits up to 20 s for its recovery, then answers `409`. When the item's run was removed by Settings → Storage, `stop` does nothing and the others are `409`. Otherwise the rest map to the run's Pause / Resume / Cancel / Resume, and `queue`, `run_next` and `hold` are a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
 | POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
-| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], patch?}`. `files` are the files the run's integrations wrote, counted from the run's starting tree to its recorded end tree (or to the working tree while it runs). `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
+| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], missing, patch?}`. For a run on its own branch `files` is everything on that branch, from the run's starting tree to its recorded end tree, or to the branch itself while the run has none (it works, failed or was stopped); the person's checkout is never read. For a run in the checkout it is what the run's integrations wrote. A renamed file is a deleted and an added one. `missing` (also in `FactoryItemDetail.changes`) says why there is no list, else `null`; asking for a `path` is then a `409`. `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
 | GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
-| POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
+| POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; a signed-in person's own credential only (`403` otherwise), whatever the item's autonomy. `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
 | DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
 
 ### Where an item works
@@ -8626,13 +8627,30 @@ name, one entry per folder:
 - `other_workspace`: registered in another workspace the caller can view.
   `id` is null: create with its `path`;
 - `disk`: Git work trees found on disk, only for a person who may browse
-  folders. The search covers the workspace folder, the parents of the
-  repositories above and `scan_roots`, three levels deep. It never follows
-  symlinks nor opens hidden folders, `node_modules`, `target`, `vendor`,
-  `Library` or a folder with secrets, stops after 2 seconds or 2000
-  repositories (`truncated`), and is kept for 60 seconds. Below `$HOME` it
-  leaves out Desktop, Documents, Downloads and the media folders unless
-  `scan_roots` names them, so macOS does not ask for access to them.
+  folders.
+
+`q` is words in any order: each one must be in the name or the path. Names
+that start with one come first, then names with all of them, then names with
+some, then paths.
+
+The search of the disk covers the workspace folder, the parents of the
+repositories above and `scan_roots`. For a person at this Mac it also covers
+the folders of the other workspaces they can open and the home folder. It
+goes three levels deep and not into a repository, never follows a symlink,
+and never opens a hidden folder, `node_modules`, `target`, `vendor`,
+`Library` and the like, a folder with secrets or Otto's own worktrees.
+Folders macOS asks about (Desktop, Documents, Downloads, Movies, Music,
+Pictures, Public, iCloud) and other volumes (network, removable) are left out
+unless `scan_roots` names them; `not_searched` lists those it met, `roots`
+the folders it searched.
+
+One search takes at most 8 seconds, 60,000 folders or 2,000 repositories, and
+its answer is kept. A picker gets that answer at once; when it is older than
+60 seconds a new search runs beside it and `scanning` is true: ask again. The
+first picker waits up to 1.2 seconds, then gets what is found so far.
+`scanning` always ends: a search that failed, hit a limit or hangs answers
+`scanning: false` with `truncated: true` (so does a list longer than
+`limit`).
 
 An agent's credential gets the `workspace` entries only.
 
@@ -8679,7 +8697,23 @@ flow was deleted), `config` (the run's once started, else what would run now;
 null when that does not resolve), `config_changes` (the keys the item set),
 `skills`, `links`, `instructions`, `folder` and `attachments` `{name, mime,
 bytes}[]`. A summary carries `flow_name`, `position`,
-`queue_reason` and `held`.
+`queue_reason` and `held`, and:
+
+- `paused_by`: `restart` (Otto restarted and did not carry it on by itself),
+  `limit` (a provider limit or a budget), `person`, `problem` (the run parked
+  itself; `now` says why); null when it is not paused. `restart` and `limit`
+  wait for the person like `needs_you`;
+- `can_continue` (`resume` or `retry` goes on where it stopped) and
+  `can_start_over`.
+
+A detail's `pull_request` is `{can_open, reason}`: `reason` says why not (not
+in Git, no remote named `origin`, not registered, no Git account for its
+provider, not finished, open already). `stage_info[]` and `plan.tasks[]` carry
+`attempt` (1 = the first try, 0 = not started) and `retry_reason`, why the
+last try was needed. A task also carries `max_attempts`, the most `attempt` can
+reach before Otto gives up on it (null once the task is over; Continue can
+raise it). A check's `judged` is true when an agent decided it by
+reading: no command ran, and the pull request says so.
 
 ### The start queue
 
@@ -8689,13 +8723,20 @@ without `start: false` starts when a slot is free, otherwise it stays
 itself, oldest first:
 
 - a slot is held from the start until the item settles, stops or is paused by
-  a person. One a daemon restart paused keeps its slot until somebody resumes
-  or stops it, so waiting items do not overtake it. `needs_you` and
+  a person. One a daemon restart paused keeps its slot until it is resumed
+  or stopped, so waiting items do not overtake it. `needs_you` and
   `waiting` keep it, also while a finished run waits for its
   pull request;
 - the queue moves when a slot frees, when the settings change and when the
   daemon starts, after its recovery. An item whose start a restart cut short
   goes back to its place. Until then `queue_reason` is "Otto is starting";
+- a run that was working when the daemon stopped is resumed at the next start,
+  once, before the queue opens. A person has to do it (`paused_by: restart`,
+  with the reason in the log) when it had asked something, its worktree is
+  gone, it writes in the person's own folder, more items hold a slot than
+  `max_running_items`, who it runs for lost the workspace or the Agents grant,
+  or it was already carried on in the last 10 minutes. In an archived
+  workspace it stays paused;
 - a run removed by Settings → Storage frees the slot: its item settles as
   `stopped`, or `done` when it was finished without a pull request;
 - an item is claimed in the database before it starts, so it starts once. If
@@ -8741,7 +8782,7 @@ over about 0.4 s.
 
 **Notices.** The item's creator, and nobody else, gets a
 [notification](#notifications-notification-center) when the item starts to need them (`needs_you`
-or `waiting`, or paused by a daemon restart) and when it fails, its start
+or `waiting`, or paused by a daemon restart that did not carry it on) and when it fails, its start
 included. So does the person who started a flow run that no item stands for,
 when it waits for an answer or fails. There is one notice per item or run
 (`source_key` `factory:item:<id>` / `factory:run:<id>`), with an `open_route`
@@ -8759,14 +8800,14 @@ raised, and what its actions do:
 
 | `kind` | Raised when | `actions[].id` → effect |
 |---|---|---|
-| `question` | a blocking question of the run is open | `option:<n>` / `answer` → answer it; `skip` → dismiss it (the agent decides) |
+| `question` | a blocking question of the run is open | `option:<n>` / `answer` → answer it; `skip` → dismiss it (the agent decides); `stop` |
 | `approve_plan` | autonomy `ask_every_gate` paused the run after planning | `approve` → continue; `change` → send the note as a direction, then continue; `stop` |
 | `finding` | a verified finding has no fixer and review has stopped working on it | `fix` (only while the run is open) → direct the lead; `accept` → stored `accepted`, listed under Known issues in the PR body; `dismiss` → stored `dismissed` (and refuted in an open run) |
 | `check_decision` | a check needs a decision | `fix` / `skip` / `not_relevant` → the check decision |
 | `resume` | the run is paused (by a person, a daemon restart, or a rethink) | `resume`, `stop` |
 | `limit` | the run is paused at a provider rate or usage limit (`state` is `waiting`) | `resume`, `stop` |
-| `conflict` | the run failed on a conflict | `retry`, `stop` |
-| `open_pr` | the run completed with nothing else open and no PR | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR |
+| `conflict` | the run failed because a merge did not go through | `retry`, `stop` |
+| `open_pr` | the run completed with nothing else open and no PR | `open_pr` → `400`: use the preview route, then confirm; `finish` → done without a PR. Only `finish`, with the reason in `body`, when no pull request can be opened |
 
 A record gate (`question`, `approve_plan`, `finding`, `check_decision`) is
 never raised again after it is resolved. A condition gate is raised again
@@ -8793,9 +8834,11 @@ marked `expired`. `gates` lists open gates first, newest first.
   follow the PR afterwards.
 - `FactoryTask.status` adds `skipped` (a task set aside by a stop or a
   dropped stage) to the contract's values.
-- `cost.usd` is the sum of each agent's tokens × its model price
-  (`estimated: true`), and null when any agent that used tokens has no known
-  price.
+- `cost.usd` is the sum of each agent's turns: what the provider said the turn
+  cost, else its tokens × the price of the model that answered (not of the
+  alias it was asked for), with fresh input, cache reads and 5-minute and
+  1-hour cache writes each at their own rate (`estimated: true`). It is null
+  when an agent that used tokens has neither a reported cost nor a known price.
 - A finding's `excerpt` is read from the repository (±3 lines), only for a
   relative path that stays inside it after symlinks are resolved.
 - When Settings → Storage removes the run, the item keeps its last cached
@@ -8824,10 +8867,10 @@ gives every user implicit membership.
 | POST | `/thread-flows/{run_id}/directions` | `{message, rethink?: boolean}`. A signed-in workspace editor with Agents Edit can redirect future turns. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/questions/{qid}/answer` | A signed-in person's own credential, as for control. `{answer?: string, dismiss?: boolean}`. `answer` is required unless `dismiss: true`. Returns the question. |
 | PATCH | `/thread-flows/{run_id}/tasks/{tid}` | `{status?, review_notes?, skill_checks?}`. Returns the task. |
-| POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`). |
+| POST | `/thread-flows/{run_id}/checks` | `AddFlowCheckReq`. Returns `201` and the check (source `user`, or `agent` when an agent's credential added it; an agent that changes a check's kind, command or requests makes its source `agent` too. The daemon never runs the command of such a check itself). |
 | PATCH | `/thread-flows/{run_id}/checks/{cid}` | `UpdateFlowCheckReq`; `decision` and `status` need a signed-in person's own credential, as for control. Returns the check. |
 | POST | `/thread-flows/checks/{cid}/api-run` | Agents Edit, and API Client Edit since it writes there (403 otherwise). `{base_url}`. Runs an `api` check's `requests` through the API client and returns `ApiCheckRun`. Only a worker session of the run that owns the check may call it (403 otherwise, and for a person's token). `base_url` must be `http(s)://127.0.0.1`, `localhost` or `[::1]` (400 otherwise) on the port the daemon chose for the check's latest verifier turn and gave it in the prompt (400 on another port, 409 before any verifier turn); 400 for a check without requests, or with a request url that puts anything but a path, query or fragment right after `{{base_url}}`. |
-| POST | `/thread-flows/{run_id}/pull-request` | Agents Edit. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?, repo?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo, repos, repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing. A run in a folder holding several repositories side by side (the flow folder is not itself in Git) has one pull request per repository: `repo` names the repository's folder (`400` listing them when it is missing or unknown; omit it, `""`, when the flow folder is inside the repository), every field below is about that repository, and `repos` lists the folders of every repository the run wrote to. `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>` (for an own-branch run: the run's own branch); `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. **Own-branch runs** (`ThreadFlowRun.branch` set): the pull request is the run's branch as it is — `head` is the branch's tip, `files` are the files it changed since `base_sha`, `commits_ahead` are the branch's commits the target lacks (the run's own commits included), `blocked_files` is always `[]`, and creation pushes that branch from the repository (no temporary worktree, no new commit); it works after the run ended and its worktree was removed; `409` when `head` is given and the branch moved since. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR for that repository (the recorded `FlowPullRequest` carries `repo` when it is not `""`), wrote no files, has `blocked_files`, or its repository is not registered. |
+| POST | `/thread-flows/{run_id}/pull-request` | Agents Edit; opening it (`dry_run: false`) needs a signed-in person's own credential (`403` otherwise), and Code Mode does not offer the route. `FlowPullRequestReq` `{dry_run, title?, description?, target_branch?, draft?, head?, repo?}`. With `dry_run: true` returns `FlowPullRequestPreview` `{repo, repos, repo_id, repository, target_branch, branch, commit_message, title, description, draft, files, commits_ahead, blocked_files, head, target_missing}` and sends nothing. A run in a folder holding several repositories side by side (the flow folder is not itself in Git) has one pull request per repository: `repo` names the repository's folder (`400` listing them when it is missing or unknown; omit it, `""`, when the flow folder is inside the repository), every field below is about that repository, and `repos` lists the folders of every repository the run wrote to. `repo_id`/`repository` are null when the folder's Git root is not a repository registered in Otto that the caller can edit; `branch` is `flow/<slug>` (for an own-branch run: the run's own branch); `files` are the files the run's integrations wrote into the checkout that differ between the run's starting tree and the tree recorded when it ended (never other edits in the checkout); `commits_ahead` (`"<sha> <subject>"`, at most 50) are HEAD's commits the target lacks, which the PR includes; `blocked_files` are changed files that mix the person's edits with the run's: they already had uncommitted edits when the run started, or their end differs from what the run last wrote there (edited after the run wrote it, or a later task built on the person's edit); `head` is the checkout's HEAD the branch is cut from; `target_missing` is true when the target is neither on origin nor local (`commits_ahead` is then empty and unknown). Title defaults to the run title, description to the goal and final report, target to the repository's default branch. Without `dry_run` it creates the branch from HEAD in a temporary worktree, commits only those files (no hooks, no AI attribution), pushes it (with a lease when an earlier attempt already pushed that flow-owned branch), opens the PR and returns `201` with the `FlowPullRequest` recorded on the run (`thread_flow_updated` kind `run`). The person's checkout is never committed in or switched; the run's changes stay uncommitted there. **Own-branch runs** (`ThreadFlowRun.branch` set): the pull request is the run's branch as it is — `head` is the branch's tip, `files` are the files it changed since `base_sha`, `commits_ahead` are the branch's commits the target lacks (the run's own commits included), `blocked_files` is always `[]`, and creation pushes that branch from the repository (no temporary worktree, no new commit); it works after the run ended and its worktree was removed; `409` when `head` is given and the branch moved since. `409` when `head` is given and HEAD moved since, the target is missing, the run has no recorded end tree (finished before this build, or without its Summary) or its tasks landed before the files they wrote were recorded, is not completed, already has a PR for that repository (the recorded `FlowPullRequest` carries `repo` when it is not `""`), wrote no files, has `blocked_files`, or its repository is not registered. |
 | POST | `/thread-flows/{run_id}/apply` | Agents Edit; a real apply needs a signed-in person (`403` otherwise). `FlowApplyReq` `{dry_run?, repo?}` (`repo`: the repository's folder in a multi-repository run, `400` listing them when unknown). Brings an own-branch run's branch into the person's checkout, never forced: returns `FlowApplyResult` `{repo, branch, checkout, checkout_branch, mode, files, blocked, applied, head}` where `mode` is `up_to_date` (nothing to do), `fast_forward` (HEAD is behind the branch) or `merge` (both moved: a merge commit `Merge Otto flow branch <branch>`, hooks off, only when `git merge-tree` finds no conflict); `files` are what the branch changes relative to HEAD; `head` is the checkout's HEAD after the call. Refused (`blocked` set on a dry run, `409` with the same reason otherwise) when the checkout has uncommitted tracked changes, is mid-merge, has no commits, or the branch conflicts with it (the conflicting files are named); nothing is stashed, reset or forced, and a failed merge is aborted. `409` for a run without its own branch. |
 | GET | `/thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}` | Agents View. One evidence file the verifier produced for that check and round (a name listed in that round's `CheckEvidence.files`; a task's own verification, round 0, names its files `folder/name`, one folder per verification, sent percent-encoded as one segment): PNG, JPEG, GIF, WebP, JSON or text at most 5 MB, or HTML (`.html`/`.htm`, `text/html`) at most 2 MB, served with its content type, `nosniff` and `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:` for every file, so a file opened directly never runs script or reaches the daemon's origin. A `ui` check passes on an image or an HTML snapshot. `404` for any other name. Files are kept with the run. |
 | GET | `/thread-flows/{run_id}/attachments/{n}` | Agents View. Attachment `n` (0-based, the order of `ThreadFlowRun.attachments`) of the run's request, served with its content type, `nosniff` and the evidence files' `Content-Security-Policy`. `404` past the list. |
@@ -8913,8 +8956,9 @@ the preceding Git source checkpoint.
 (0..=500, default 0), `speedup_target` (null or a multiplier greater than 1
 up to 10000), `verify_fix_rounds` (0..=20, default 3),
 `pause_after_planning` (default false), `checks_run_by_daemon` (default
-false; true: the daemon runs command checks itself, under the verifier
-provider's session sandbox), `explore_on_miss` and
+false, true for a Factory item; true: the daemon runs command checks itself,
+once per tree, under the session sandbox of the verifier's provider, else of
+the run's other providers), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4), `depth` (`quick` | `standard` |
 `deep`, default `standard`), `turn_budgets` (`{planner, plan_reviewer,
@@ -8924,7 +8968,7 @@ plan reviewer and a 900 s builder; Deep doubles), `run_budget_secs` and
 `run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
 20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` or
 `0` = wait for the person, the default; a number of seconds lets the lead
-answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (`null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
+answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (checks an agent has to judge that the plan may give one task; `null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
 command?, how?, expect?, metric?, requests?, method?}`, validated like a check a
 person adds (a `command` or `metric` check needs its command, an `api` check
@@ -9000,8 +9044,26 @@ irreversible (push, merge, deploy, publish, release, force, reset, revert,
 drop, production, credentials, secrets, tokens, …), or is the
 pause-after-planning gate never gets a deadline, even when delegated, and
 says so in its `context`. Quick depth skips the
-blueprint's coverage reviewer, and every depth sets aside a task's checks
-over `max_checks_per_task` (`not_relevant`, decided by `plan`).
+blueprint's coverage reviewer and, when the Plan step and the blueprint
+right after it are the built-in's own, does both in the blueprint: the Plan
+step completes without an agent and its `output_summary` says so, followed by
+the plan. A Quick run of one task has no check of its own before Verify.
+The checklist is fitted to the depth before `pause_after_planning` asks, and
+nothing is dropped afterwards: checks decided by a command are not capped,
+repeats are merged, and of the ones an agent judges the least important over
+`max_checks_per_task` are left out (not recorded; the blueprint's
+`output_summary` names them).
+
+**Files outside a task's list.** Up to 10 files a task's agent changed beyond
+`owned_files` join it without a question (added to `owned_files`, named in
+`review_notes`). One that another task owns, a deletion, a hidden path or more
+than 10 files ask a blocking question of that task: `Allow the change` or
+`Retry the task without it` (also what a dismissal does).
+
+**Accepted findings.** `meta.accepted` = `{by, at}` on a finding: a person took
+it as a known issue, in the engine's question or in Factory. It is the one
+record the fix rounds, the outcome, Factory's gate, result and pull request
+read.
 
 **Stopped runs.** A run that stops is parked (`paused`) when Resume can fix
 it without changing the plan (the caller's branch moved, a provider limit, a
@@ -9011,6 +9073,7 @@ Every failed, cancelled or paused run gets `outcome` (`{kind, reason,
 next_action, resume, recoverable, tasks: [{task_id, seq, title, state,
 detail, fix_rounds_used, fix_round_cap, budget_exhausted}], files_changed,
 checks_passed, checks_failed, checks_pending, findings_open, findings_fixed,
+findings_accepted,
 work_paths, lock_waits: [{label, secs}], written_by, at}`) and, unless an
 agent already wrote one, a Markdown `summary_markdown` from the store. Resume
 clears both. A task whose builder finished stays `in_progress` when the run

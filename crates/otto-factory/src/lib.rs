@@ -13,6 +13,8 @@
 //! with, `queue` when it starts (`hold` when nothing can), `settings` holds the workspace's defaults.
 
 mod actions;
+mod again;
+mod attempts;
 mod base;
 pub mod config;
 mod detail;
@@ -31,6 +33,8 @@ pub mod service;
 mod settings;
 pub mod store;
 pub mod types;
+
+pub use place::search_home_for_tests;
 
 use std::sync::Arc;
 

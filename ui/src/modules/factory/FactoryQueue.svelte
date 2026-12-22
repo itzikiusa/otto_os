@@ -12,7 +12,7 @@
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
   import { listNav } from '../../lib/components/side/listNav';
   import type { FactoryItemSummary } from '../../lib/api/types';
-  import { costLabel, costTitle, itemWord, KIND_LABEL, nowLine, startActions, workTime, workTimeTitle, type ItemAction, type QueueGroup, type Slots } from './factoryModel';
+  import { asksYou, costLabel, costTitle, isGo, itemWord, KIND_LABEL, nowLine, startActions, workTime, workTimeTitle, type ItemAction, type QueueGroup, type Slots } from './factoryModel';
   import StageTrack from './StageTrack.svelte';
 
   interface Props {
@@ -28,7 +28,7 @@
   }
   let { groups, onopen, onmenu, onaction, slots = null, canEdit }: Props = $props();
   /** The two actions a row shows; Hold, and the rest, are in ⋯. */
-  const onRow = (it: FactoryItemSummary): ItemAction[] => (canEdit ? startActions(it, slots).filter((a) => a.id !== 'hold') : []);
+  const onRow = (it: FactoryItemSummary): ItemAction[] => (canEdit ? startActions(it, slots).filter((a, i) => a.id !== 'hold' && !(a.id === 'start_over' && i > 0)) : []);
   const label = (it: FactoryItemSummary, a: ItemAction): string =>
     a.id === 'start' ? `Start ${it.key} now` : a.id === 'queue' ? `Put ${it.key} in the queue` : a.id === 'run_next' ? `Run ${it.key} next` : `${a.label}: ${it.key}`;
 </script>
@@ -45,7 +45,7 @@
             project={it.repo_name}
             word={w.word}
             tone={w.tone}
-            strong={it.state === 'needs_you' || it.state === 'failing' || it.state === 'failed'}
+            strong={asksYou(it) || it.state === 'failing' || it.state === 'failed'}
             onPage
             state={it.state}
             testid="queue-row-{it.key}"
@@ -58,14 +58,14 @@
             {/snippet}
             {#snippet actions()}
               {#each acts as a (a.id)}
-                <button type="button" class="btn small" data-testid="queue-{a.id}-{it.key}" aria-label={label(it, a)} title={a.hint} onclick={(e) => { e.stopPropagation(); onaction(it, a); }}>{#if a.id === 'start' || a.id === 'continue'}<Icon name="play" size={12} />{/if}{a.label}</button>
+                <button type="button" class="btn small" data-testid="queue-{a.id}-{it.key}" aria-label={label(it, a)} title={a.hint} onclick={(e) => { e.stopPropagation(); onaction(it, a); }}>{#if isGo(a)}<Icon name="play" size={12} />{/if}{a.label}</button>
               {/each}
               <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="More actions for {it.key}" title="More actions" data-testid="queue-more-{it.key}" onclick={(e) => { e.stopPropagation(); onmenu(e, it); }}><Icon name="more" size={14} /></button>
             {/snippet}
             {#snippet line3()}
               <span class="q-l3" data-acts={acts.map((a) => a.id).join(' ') || undefined}>
                 <StageTrack item={it} />
-                <span class="q-now ellipsis" dir="auto">{nowLine(it)}</span>
+                <span class="q-now ellipsis" dir="auto">{nowLine(it, slots)}</span>
                 <span class="q-meta">
                   {#if it.active_secs}<span title={workTimeTitle(it)}>{workTime(it)}</span>{/if}
                   {#if costLabel(it.cost)}<span title={costTitle(it.cost)}>{costLabel(it.cost)}</span>{/if}
@@ -92,7 +92,7 @@
     padding-inline: var(--sp-4);
   }
   /* What starts or continues a row is always in sight, not only under the pointer. */
-  .queue :global(.tr-row:is([data-state='queued'], [data-state='failed']) .tr-actions) {
+  .queue :global(.tr-row:is([data-state='queued'], [data-state='failed'], [data-state='paused'], [data-state='stopped']) .tr-actions) {
     opacity: 1;
   }
   .q-ctx {

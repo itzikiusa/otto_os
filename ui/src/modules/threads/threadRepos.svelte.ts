@@ -4,11 +4,15 @@
 // it, idempotently), cached per folder. Keyed by the folder as written, so a
 // `/var/…` cwd still maps to the daemon's canonical `/private/var/…` repo path.
 import { api } from '../../lib/api/client';
+import { isOttoWorktree } from '../../lib/flowWorktree';
 import { loadErrorText } from '../../lib/loadError';
 import type { Repo } from '../../lib/api/types';
 import { git } from '../../lib/stores/git.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
 import { repoForCwd } from './threadsHelpers';
+
+/** Said instead of a repository for a folder Otto made for a run's agents. */
+const OTTO_FOLDER = 'This folder was made by Otto for a run and is deleted with it. The run’s changes are in Factory, on its Build step.';
 
 const norm = (p: string | null | undefined): string => (p ?? '').trim().replace(/\/+$/, '');
 
@@ -46,7 +50,8 @@ class ThreadRepos {
     // A background row can use its existing match without registering
     // every subfolder. A visible pane confirms the actual worktree first.
     if (lookup !== 'visible' && known) return known;
-    if (lookup === 'cached') return null;
+    // Asking about it would register it as a repository of this workspace.
+    if (lookup === 'cached' || isOttoWorktree(c)) return null;
     // Never write state from inside the read (a template / $derived).
     queueMicrotask(() => void this.detect(c, wid, key));
     return null;
@@ -64,12 +69,14 @@ class ThreadRepos {
     if (!c) return true;
     const wid = workspaceId ?? ws.currentId ?? ws.scratch?.id ?? null;
     const key = this.cacheKey(c, wid);
-    return key in this.byCwd || norm(this.knownFor(c, wid)?.path) === c;
+    return key in this.byCwd || isOttoWorktree(c) || norm(this.knownFor(c, wid)?.path) === c;
   }
 
   error(cwd: string | null | undefined, workspaceId?: string | null): string | null {
     const wid = workspaceId ?? ws.currentId ?? ws.scratch?.id ?? null;
-    return this.failures[this.cacheKey(norm(cwd), wid)] ?? null;
+    const c = norm(cwd);
+    if (isOttoWorktree(c) && norm(this.knownFor(c, wid)?.path) !== c) return OTTO_FOLDER;
+    return this.failures[this.cacheKey(c, wid)] ?? null;
   }
 
   retry(cwd: string | null | undefined, workspaceId?: string | null): void {

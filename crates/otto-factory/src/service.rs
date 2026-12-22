@@ -35,7 +35,7 @@ const BOOT_WAIT: Duration = Duration::from_secs(20);
 pub struct Factory {
     pub(crate) ctx: Arc<dyn FactoryCtx>,
     pub(crate) store: Store,
-    locks: KeyedLocks<String>,
+    pub(crate) locks: KeyedLocks<String>,
     pub(crate) scanner: crate::scan::Scanner,
     pub(crate) me: Weak<Self>,
     /// Runs may start: [`Factory::open_queues`] is through. The listeners
@@ -59,17 +59,21 @@ pub(crate) fn facts(item: &ItemRow) -> ItemFacts {
             .flatten(),
         finished_at: item.finished_at,
         outside_git: item.folder.is_some(),
+        no_pr: None,
     }
 }
 
-/// First line of the request, at most 80 characters.
+/// The longest title Otto makes from a request.
+const TITLE_CHARS: usize = 160;
+
+/// First line of the request, cut after a whole word when it is long.
 pub fn default_title(request: &str) -> String {
     let line = request
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("Untitled");
-    crate::honest::clip(line, 80)
+    crate::honest::clip_words(line, TITLE_CHARS)
 }
 
 /// The branch an item's run works on: `factory/F-12`. Flows adds a suffix
@@ -291,10 +295,16 @@ impl Factory {
     pub async fn sync(&self, id: &str) -> Result<ItemRow> {
         let _one = self.locks.lock(id).await;
         let item = self.store.item(id).await?;
-        let facts = facts(&item);
+        let mut facts = facts(&item);
         let snap = self.snapshot(&item).await?;
-        let interrupted = (snap.as_ref().and_then(|s| s.run.error_message.as_deref()))
-            == Some(otto_flows::factory_hooks::INTERRUPTED);
+        if let Some(snap) = &snap {
+            facts.no_pr = self.no_pull_request(&item, snap).await?;
+        }
+        // Before the queue opens Otto may still carry it on by itself; what it
+        // cannot is told then ([`Self::carry_on`]).
+        let interrupted = *self.open.borrow()
+            && (snap.as_ref().and_then(|s| s.run.error_message.as_deref()))
+                == Some(otto_flows::factory_hooks::INTERRUPTED);
         let cached = match snap {
             None if item.flow_run_id.is_some() => self.run_gone(&item, &facts).await?,
             None => Cached {
@@ -314,6 +324,9 @@ impl Factory {
         let rev = self.store.save_cache(id, &cached).await?;
         if item.flow_run_id.is_some() && item.state != state && !state.holds_slot() {
             self.pump_soon(&item.workspace_id);
+        }
+        if state == FactoryState::Done && item.state != state {
+            self.drop_files(id).await;
         }
         let from = item.state;
         let item = self.store.item(id).await?;
@@ -384,7 +397,7 @@ impl Factory {
         snap: &FlowRunSnapshot,
     ) -> Result<Cached> {
         let id = &item.id;
-        let marks = self.store.marks(id).await?;
+        let marks = mapping::decisions(snap, self.store.marks(id).await?);
         let gates = self.store.gates(id).await?;
         let settled: HashSet<String> = (gates.iter())
             .filter(|g| {
@@ -464,6 +477,7 @@ impl Factory {
             drop(flows);
             let Some(f) = weak.upgrade() else { return };
             // What was running was paused by the recovery just now.
+            f.carry_on().await;
             f.resync_active().await;
             while let Err(error) = f.open_queues().await {
                 tracing::warn!(%error, "bringing the Factory start queue back; trying again");

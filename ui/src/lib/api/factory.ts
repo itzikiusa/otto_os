@@ -3,6 +3,7 @@
 // them); these calls are the reads and the actions.
 import { api } from './client';
 import type {
+  BranchInfo,
   CreateFactoryItemReq,
   FactoryControlReq,
   FactoryDiffResp,
@@ -29,7 +30,14 @@ export function listFactoryItems(
   workspaceId: string,
   q: { state?: 'active' | 'done' | 'all'; limit?: number } = {},
   signal?: AbortSignal,
-): Promise<{ items: FactoryItemSummary[]; running?: number; max_running?: number }> {
+): Promise<{
+  items: FactoryItemSummary[];
+  /** Slots taken = `working` + `waiting_for_you`. */
+  running?: number;
+  max_running?: number;
+  working?: number;
+  waiting_for_you?: number;
+}> {
   const p = new URLSearchParams();
   if (q.state) p.set('state', q.state);
   if (q.limit) p.set('limit', String(q.limit));
@@ -78,6 +86,10 @@ export function listFactoryRepos(workspaceId: string, q: { q?: string; limit?: n
   if (q.limit) p.set('limit', String(q.limit));
   const qs = p.toString();
   return api.get(inWs(workspaceId, `repos${qs ? `?${qs}` : ''}`), signal);
+}
+/** The branches of the repository that holds `path`, registered or not. */
+export function listFactoryBranches(workspaceId: string, path: string, signal?: AbortSignal): Promise<BranchInfo[]> {
+  return api.get(inWs(workspaceId, `branches?path=${encodeURIComponent(path)}`), signal);
 }
 /** What a create would run. Creates nothing. */
 export function previewFactoryItem(workspaceId: string, req: FactoryPreviewReq, signal?: AbortSignal): Promise<FactoryPreview> {

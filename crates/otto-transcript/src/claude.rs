@@ -544,6 +544,9 @@ impl ClaudeState<'_> {
                 cache_read_tokens: u64_of(usage, "cache_read_input_tokens").unwrap_or(0),
                 cache_creation_tokens: u64_of(usage, "cache_creation_input_tokens").unwrap_or(0),
             };
+            let write_1h = (usage.get("cache_creation"))
+                .and_then(|c| u64_of(c, "ephemeral_1h_input_tokens"))
+                .unwrap_or(0);
             // Count a response once: its first copy in full, a later copy only
             // by what it grew.
             let fresh = key == ":" || !self.usage_seen.contains_key(&key);
@@ -559,6 +562,7 @@ impl ClaudeState<'_> {
                     u.output_tokens,
                     u.cache_read_tokens,
                     u.cache_creation_tokens,
+                    write_1h.min(u.cache_creation_tokens),
                 );
                 self.f.turn_usage(Some(t), u, idx);
             }
@@ -1045,7 +1049,9 @@ mod tests {
 
     #[test]
     fn price_callback_feeds_cost() {
-        let price = |_m: &str, i: u64, o: u64, _cr: u64, _cw: u64| (i + o) as f64 * 0.5;
+        let price = |_m: &str, i: u64, o: u64, _cr: u64, _cw: u64, w1h: u64| {
+            (i + o) as f64 * 0.5 + w1h as f64
+        };
         let recs = parse_records(SESSION.as_bytes());
         let f = fold_claude(
             &recs,
@@ -1056,6 +1062,19 @@ mod tests {
         );
         // msg_1: 10+5, msg_2: 1+1 → 17 * 0.5
         assert_eq!(f.stats.cost_usd, Some(8.5));
+    }
+
+    /// A cache write kept for an hour is priced apart from a 5-minute one, so
+    /// the chat header agrees with the Usage page.
+    #[test]
+    fn price_callback_is_told_the_one_hour_writes() {
+        let price = |_: &str, _: u64, _: u64, _: u64, _: u64, w1h: u64| w1h as f64;
+        let opts = FoldOpts {
+            price: Some(&price),
+            ..Default::default()
+        };
+        let f = fold_claude(&parse_records(USAGE.as_bytes()), opts);
+        assert_eq!(f.stats.cost_usd, Some(38_854.0));
     }
 
     #[test]

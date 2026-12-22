@@ -10,7 +10,7 @@ use otto_core::{Id, Result};
 use serde_json::json;
 
 use super::agents::{Call, wait_for_human};
-use super::check_runner::{Pass, Ran, check_cwd, ran_tree_key};
+use super::check_runner::{Job, Pass, Ran, asked_again_key, check_cwd, ran_tree_key};
 use super::moonshot;
 use super::review::{command_folder, command_matches_any_evidence_in, fix_title};
 use super::tasks::{MAX_TASK_FIXES, REVERT_CHECK};
@@ -386,8 +386,8 @@ impl Stage<'_> {
         // (no command, a judgement, a check it could not start) reaches the
         // verifier agent.
         let baseline = scope.round > 0 && !scope.revert && !untouched;
-        let isolated = checkout.is_some();
-        let otto = self.otto_checks(&mut pending, &mut verdicts, &folder, isolated, baseline);
+        let tree = stamp.as_deref();
+        let otto = self.otto_checks(&mut pending, &mut verdicts, &folder, tree, baseline);
         if !Box::pin(otto).await? {
             return Ok(false);
         }
@@ -599,8 +599,8 @@ impl Stage<'_> {
         Ok(recorded)
     }
 
-    /// Otto's own run of the command checks in `pending` in `folder`
-    /// (`isolated`: a checkout of Otto's). Each one it decided leaves
+    /// Otto's own run of the command checks in `pending` in `folder` (with
+    /// `stamp`: a checkout of Otto's, of that tree). Each one it decided leaves
     /// `pending` with its verdict; with `baseline` a failure is also run on
     /// the starting tree once, so a failure from before the flow is not
     /// charged to the change. False when the run stopped.
@@ -609,24 +609,35 @@ impl Stage<'_> {
         pending: &mut Vec<ThreadFlowCheck>,
         verdicts: &mut Vec<(ThreadFlowCheck, Verdict, Vec<String>, Option<Id>)>,
         folder: &Path,
-        isolated: bool,
+        stamp: Option<&str>,
         baseline: bool,
     ) -> Result<bool> {
         let command =
             |c: &ThreadFlowCheck| c.command.as_deref().unwrap_or_default().trim().to_string();
         // A replay check runs `ottod cases` against the recorded original:
-        // its verifier keeps it.
+        // its verifier keeps it, and a command an agent wrote after the plan,
+        // which the person who read the plan did not see.
         let runnable = |c: &ThreadFlowCheck| {
             c.kind == CheckKind::Command
                 && c.requests.is_empty()
-                && c.source != "record"
+                && !matches!(c.source.as_str(), "record" | BY_AGENT)
                 && !command(c).is_empty()
         };
-        let heavy = |c: &ThreadFlowCheck| super::scheduling::shared(c, isolated);
-        let jobs = (pending.iter().filter(|c| runnable(c)))
-            .map(|c| (command(c), heavy(c)))
-            .collect();
-        let ran = match self.run_commands(folder, isolated, jobs).await? {
+        let heavy = |c: &ThreadFlowCheck| super::scheduling::shared(c, stamp.is_some());
+        let mut jobs = Vec::new();
+        for c in pending.iter().filter(|c| runnable(c)) {
+            let asked = (self.service.store)
+                .checkpoint(&self.run.id, &asked_again_key(&c.id))
+                .await?;
+            jobs.push(Job {
+                command: command(c),
+                heavy: heavy(c),
+                since: asked.and_then(|at| serde_json::from_value(at).ok()),
+            });
+        }
+        // Two checks may share a command: the later request counts for both.
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.since));
+        let ran = match self.run_commands(folder, stamp, jobs).await? {
             Pass::Off => return Ok(true),
             Pass::Stopped => return Ok(false),
             Pass::Ran(ran) => ran,
@@ -639,6 +650,9 @@ impl Stage<'_> {
             };
             if let Some(why) = &r.not_run {
                 tracing::warn!(run_id = %self.run.id, check = %c.id, %why, "Otto could not run a check's command; its verifier will");
+                continue;
+            }
+            if r.needs_setup {
                 continue;
             }
             let mut verdict = otto_verdict(r);
@@ -1278,7 +1292,12 @@ impl Scope {
 
 /// The verdict of Otto's own run of a check's command.
 fn otto_verdict(r: &Ran) -> Verdict {
-    let took = format!("run by Otto in {:.0} s", r.duration_secs.max(1.0));
+    let again = if r.reused {
+        ", earlier on this same code"
+    } else {
+        ""
+    };
+    let took = format!("run by Otto in {:.0} s{again}", r.duration_secs.max(1.0));
     let summary = match (r.exit_code, &r.blocked) {
         _ if r.passed => format!("The command passed ({took})."),
         (Some(code), Some(needs)) => format!(
@@ -1728,7 +1747,9 @@ fn checklist_summary(checks: &[ThreadFlowCheck]) -> String {
         }
     }
     let mut summary = String::with_capacity(96);
-    let _ = write!(summary, "Checklist: {passed} of {} passed", checks.len());
+    // One that does not apply was not up for a pass.
+    let asked = checks.len() - not_relevant;
+    let _ = write!(summary, "Checklist: {passed} of {asked} passed");
     for (n, label) in [
         (skipped, "skipped"),
         (not_relevant, "not relevant"),

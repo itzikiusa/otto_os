@@ -368,7 +368,7 @@ impl<'a> AgyState<'a> {
                 .or_else(|| self.f.model.clone())
                 .unwrap_or_else(|| "gemini-2.5-pro".to_string());
             self.f
-                .usage(&price_model, input, output, cache_read, cache_write);
+                .usage(&price_model, input, output, cache_read, cache_write, 0);
             self.f.turn_usage(
                 Some(t),
                 TurnUsage {
@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn coalesces_planner_responses_thinking_prose_tools_usage_and_cost() {
-        let price = |_model: &str, inp: u64, out: u64, cr: u64, cw: u64| -> f64 {
+        let price = |_model: &str, inp: u64, out: u64, cr: u64, cw: u64, _: u64| -> f64 {
             (inp as f64) * 0.001
                 + (out as f64) * 0.002
                 + (cr as f64) * 0.0001

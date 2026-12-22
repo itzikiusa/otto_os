@@ -26,12 +26,17 @@ for (const route of ['personal-agents']) {
   });
 }
 
-/** The rail's first agent → its full settings page (the home is the chat). */
-async function openFirstAgentSettings(page: import('@playwright/test').Page): Promise<void> {
-  const tile = page.locator('[data-testid^="pa-rail-"]:not([data-testid="pa-rail-add"])').first();
-  await expect(tile).toBeVisible();
-  const id = (await tile.getAttribute('data-testid'))!.replace('pa-rail-', '');
-  await page.goto(`/#/personal-agents/${id}/about`);
+/** The home opens on the workspace's main agent (the page is its chat): open
+ *  that agent's settings from the header, or from its ⋯ below desktop width. */
+async function openFirstAgentSettings(page: Page): Promise<void> {
+  await expect(page.getByTestId('pa-agent-switcher')).toBeVisible();
+  const header = page.getByTestId('page-header');
+  if (page.viewportSize()!.width > 1024) await header.getByRole('button', { name: /^Settings for / }).click();
+  else {
+    await header.getByRole('button', { name: 'More actions', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
+  }
+  await expect(page.getByRole('dialog', { name: /^Settings · / })).toBeVisible();
 }
 
 test('agent detail: arrow keys and End move focus with selection', async ({ page }) => {
@@ -52,7 +57,7 @@ test('agent detail: arrow keys and End move focus with selection', async ({ page
 test('agent form: losing workspace preserves typed fields and explains how to save', async ({ page }) => {
   await workspace(page);
   await page.goto('/#/personal-agents');
-  await page.getByTestId('pa-rail-add').click();
+  await page.getByTestId('page-header').getByRole('button', { name: 'New agent', exact: true }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByLabel('Name', { exact: true }).fill('Keep my new agent');
   await page.evaluate(async () => {
@@ -138,9 +143,11 @@ test.describe('loaded automation visual and interaction fixtures', () => {
       await shot('rooms');
       await page.goto('/#/personal-agents');
       await openFirstAgentSettings(page);
-      // ≤640px the agent's sections are a picker instead of a tab strip.
-      if (width <= 640) await page.getByRole('combobox', { name: 'Agent sections' }).selectOption({ label: 'Runs' });
-      else await page.getByRole('tab', { name: 'Runs', exact: true }).click();
+      // The sheet is titled History while it shows the runs.
+      await page.getByRole('dialog', { name: /^Settings · / }).getByRole('tab', { name: 'Runs', exact: true }).click();
+      const runs = page.getByRole('dialog', { name: /^History · / }).getByRole('tab', { name: 'Runs', exact: true });
+      await expect(runs).toHaveAttribute('aria-selected', 'true');
+      await expectFullyInViewport(page, runs);
       await shot('agent-schedules');
       await page.goto('/#/scheduled-tasks');
       await expect(page.getByText('Weekly review — security and release readiness', { exact: true }).first()).toBeVisible();
@@ -156,11 +163,15 @@ test.describe('loaded automation visual and interaction fixtures', () => {
       if (await nested.isVisible()) await nested.click();
       await runsItem.click();
       await page.getByTestId('wf-run-row').first().getByRole('button').first().click();
+      // Beside the desktop list the run opens in a details pane first.
+      const details = page.getByTestId('wf-inbox-details');
+      await expect(details.or(page.getByTestId('wf-run-page'))).toBeVisible();
+      if (await details.isVisible()) await details.getByRole('button', { name: 'Open run', exact: true }).click();
       await expect(page.getByTestId('wf-run-page')).toBeVisible();
       await shot('workflow-run');
       await page.route(`**/api/v1/workspaces/${wsId}/goal-loops`, route => route.fulfill({ json: Array.from({ length: 12 }, (_, i) => ({
         id: `loop-${i}`, workspace_id: wsId, name: `Release readiness ${i + 1} ${'long goal title '.repeat(8)}`, definition: { summary: 'Verify every delivery condition and preserve the evidence. '.repeat(6), acceptance_criteria: [] },
-        limits: { max_iterations: 5 }, status: i % 2 ? 'running' : 'succeeded', phase: 'executing', progress_pct: i % 2 ? 50 : 100, current_iteration: 2, updated_at: '2026-09-25T12:00:00Z',
+        config: {}, limits: { max_iterations: 5 }, status: i % 2 ? 'running' : 'succeeded', phase: 'executing', progress_pct: i % 2 ? 50 : 100, current_iteration: 2, updated_at: '2026-09-25T12:00:00Z',
       })) }));
       await page.goto('/#/loops');
       await expect(page.locator('.loop-card')).toHaveCount(12);

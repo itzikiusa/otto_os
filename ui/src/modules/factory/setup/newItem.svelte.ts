@@ -2,7 +2,12 @@
 // page, so looking something up elsewhere (or making a new flow) loses
 // nothing, and a copy in this browser's storage brings it back after a
 // reload. Create or "Clear the form" empties both.
+import { api } from '../../../lib/api/client';
 import { listFactoryRepos } from '../../../lib/api/factory';
+import { getFlowRun } from '../../../lib/api/thread-flows';
+import { checkPath, pathProblem } from '../../../lib/folderPath';
+import { flowRunOfPath, isOttoWorktree } from '../../../lib/flowWorktree';
+import { shortenHomePath } from '../../../lib/homePath';
 import type { FactoryDraft } from '../../../lib/stores/factoryDraft.svelte';
 import { safeJsonParse } from '../../../lib/safeJson';
 import { lsGet, lsRemove, lsSet } from '../../../lib/storage';
@@ -22,10 +27,10 @@ export function keepForm(wid: string): void {
   if (raw === null) lsRemove(draftKey(wid));
   else lsSet(draftKey(wid), raw);
 }
-/** What a draft brought back by a reload could not hold (once). */
-export function takeLost(wid: string): string[] {
+/** What the form could not keep over a reload (once). */
+export function takeLost(wid: string): string[] | null {
   formFor(wid);
-  const l = lost.get(wid) ?? [];
+  const l = lost.get(wid) ?? null;
   lost.delete(wid);
   return l;
 }
@@ -67,17 +72,23 @@ export async function choiceFor(wid: string, path: string): Promise<RepoChoice> 
   }
 }
 
+/** Why `path` can't be worked in, or null; a check that failed says nothing. */
+async function folderProblem(path: string): Promise<string | null> {
+  const at = await checkPath(path, (url) => api.get(url));
+  return at.state === 'missing' || at.state === 'file' || at.state === 'denied' ? pathProblem(at) : null;
+}
+
 /** Start on a repository: the last one used (while it is still there), else this workspace's most recent. */
 export async function pickFirstRepo(wid: string): Promise<void> {
   const f = formFor(wid);
   if (f.repo) return;
   const last = lastRepo(wid);
-  const first = last
+  const first = last && !isOttoWorktree(last.path) && !(await folderProblem(last.path))
     ? await choiceFor(wid, last.path)
     : await listFactoryRepos(wid).then(
         ({ repos }) => {
           // The most recent one of THIS workspace: never another team's by surprise.
-          const r = repos.find((x) => x.source === 'workspace');
+          const r = repos.find((x) => x.source === 'workspace' && !isOttoWorktree(x.path));
           return r ? { id: r.id, name: r.name, path: r.path, here: true } : null;
         },
         () => null,
@@ -85,9 +96,20 @@ export async function pickFirstRepo(wid: string): Promise<void> {
   if (!f.repo && first) f.repo = first;
 }
 
-/** Fill the form from another page's hand-over ("Send to Factory"). */
-export async function takeDraft(wid: string, d: FactoryDraft): Promise<void> {
+/** Fill the form from another page's hand-over ("Send to Factory"). An agent's
+ *  own work folder stands for the repository its run works on. Returns why the
+ *  folder could not be taken over (the field then stays empty), or null. */
+export async function takeDraft(wid: string, d: FactoryDraft): Promise<string | null> {
   const f = formFor(wid);
   Object.assign(f, emptyForm(), { request: d.request, attachments: d.attachments ?? [], skills: d.skills ?? [], flowId: d.flow_id ?? null });
-  if (d.folder) f.repo = await choiceFor(wid, d.folder);
+  if (!d.folder) {
+    await pickFirstRepo(wid);
+    return null;
+  }
+  const run = flowRunOfPath(d.folder);
+  const folder = run ? await getFlowRun(run).then((s) => s.run.cwd, () => null) : d.folder;
+  if (!folder || isOttoWorktree(folder)) return 'This came from a folder Otto made for a run, and its repository is not known any more. Choose a repository.';
+  if (await folderProblem(folder)) return `The folder this came from can’t be used any more: ${shortenHomePath(folder)}. Choose a repository.`;
+  f.repo = await choiceFor(wid, folder);
+  return null;
 }

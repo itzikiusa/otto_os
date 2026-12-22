@@ -38,6 +38,8 @@ struct Agent {
     broken: std::sync::atomic::AtomicBool,
     /// Every turn asks the person something.
     asks: std::sync::atomic::AtomicBool,
+    /// Every turn builds something real instead (see [`build`]).
+    builds: Mutex<Option<Second>>,
     /// How long a start takes before its run is stored.
     slow: Mutex<Duration>,
 }
@@ -75,6 +77,20 @@ impl FlowAgentExecutor for Agent {
             .lock()
             .unwrap()
             .push((turn.run.id.clone(), turn.cwd.clone()));
+        let builds = *self.builds.lock().unwrap();
+        if let Some(second) = builds {
+            let reply = build(&turn, second);
+            if reply.is_null() && second == Second::Fails {
+                return Err(Error::Upstream("the second task broke".into()));
+            } else if reply.is_null() {
+                cancel.cancelled().await;
+                return Err(Error::Conflict("cancelled".into()));
+            }
+            return Ok(AgentOutput {
+                reply: reply.to_string(),
+                ..AgentOutput::default()
+            });
+        }
         if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Invalid("the agent broke".into()));
         }
@@ -93,6 +109,118 @@ impl FlowAgentExecutor for Agent {
             reply: reply.to_string(),
             ..AgentOutput::default()
         })
+    }
+}
+
+/// How the second of a build's two tasks goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Second {
+    /// There is one task only: a small change (see [`small`]).
+    None,
+    Works,
+    Fails,
+    Hangs,
+}
+
+/// A planned change by role: the first task changes, adds, deletes and
+/// renames a file; the second adds one, or (null) never answers.
+fn build(turn: &FlowTurn, second: Second) -> Value {
+    use otto_flows::types::AgentRole;
+    let has = |text: &str| turn.prompt.contains(text);
+    if second == Second::None {
+        return small(turn);
+    }
+    match turn.role {
+        AgentRole::Planner if turn.label.contains("list") || has("owned_files") => json!({
+        "checklist": [{"title": "It works"}],
+        "tasks": [
+            {"title": "First", "description": "do the first job",
+             "owned_files": ["kept.txt", "new.txt", "gone.txt", "old.txt", "moved.txt"]},
+            {"title": "Second", "description": "do the second job", "depends_on": [0],
+             "owned_files": ["second.txt"]},
+        ]}),
+        AgentRole::Planner => json!({"summary": "Change the kept file and move the old one."}),
+        AgentRole::Implementer if has("do the second job") && !has("do the first job") => {
+            if second != Second::Works {
+                return Value::Null;
+            }
+            std::fs::write(turn.cwd.join("second.txt"), "2\n").unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+            std::fs::write(turn.cwd.join("new.txt"), "a\nb\n").unwrap();
+            std::fs::remove_file(turn.cwd.join("gone.txt")).unwrap();
+            std::fs::rename(turn.cwd.join("old.txt"), turn.cwd.join("moved.txt")).unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Skeptic if has("Independently validate") => {
+            let claims = turn.prompt.lines().filter(|l| l.starts_with("[{"));
+            let mut claims = claims.filter_map(|l| serde_json::from_str::<Vec<Value>>(l).ok());
+            let claims = claims.next_back().expect("the findings");
+            let verified = |c: &Value| json!({"id": c["id"], "status": "verified", "note": "seen"});
+            json!({"verifications": claims.iter().map(verified).collect::<Vec<_>>()})
+        }
+        AgentRole::LensReviewer => json!({"findings": [{
+            "lens": "correctness", "severity": "minor", "title": "Loud", "file_path": "kept.txt",
+            "line_start": 2, "claim": "It shouts", "evidence": "kept.txt line 2"}]}),
+        _ => json!({"summary": "done"}),
+    }
+}
+
+/// The home folder every search here sees instead of the real one: a
+/// repository straight in it, and one in a folder macOS guards.
+fn home() -> &'static Path {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        git_repo(&home.join("solo"));
+        git_repo(&home.join("Documents/guarded"));
+        otto_factory::search_home_for_tests(home.clone());
+        home
+    })
+}
+
+/// A one-task change whose checks are commands, more of them than Quick lets
+/// an agent judge; the suite runs under two titles.
+fn small(turn: &FlowTurn) -> Value {
+    use otto_flows::types::AgentRole;
+    let check = |title: &str, priority: &str, command: &str| json!({"title": title, "kind": "command", "priority": priority, "command": command});
+    match turn.role {
+        AgentRole::Planner => json!({
+            "summary": "Shout the second line of kept.txt.",
+            "goal": "The second line is loud.",
+            "checklist": [
+                check("The second line of `kept.txt` is loud", "high", "grep -qx TWO kept.txt"),
+                check("The other lines are unchanged", "high", "grep -qx one kept.txt"),
+                check("The last line is kept", "medium", "grep -qx three kept.txt"),
+                check("The full test suite passes", "low", "sh test.sh"),
+                check("The old tests still pass", "low", "sh test.sh"),
+            ],
+            "tasks": [{"title": "Shout", "description": "change the second line",
+                "owned_files": ["kept.txt"], "checks": [0, 1, 2, 3, 4]}],
+        }),
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Skeptic => panic!("nothing is left for a verifier agent"),
+        AgentRole::Summarizer => json!({"summary":
+            "## What changed\n\n- `kept.txt`: the second line is loud.\n\n## Tested\n\nAll of it."}),
+        _ => json!({"summary": "done"}),
+    }
+}
+
+/// Unconfined, as sessions are with the process sandbox off.
+struct Checks;
+
+#[async_trait]
+impl otto_flows::CheckHost for Checks {
+    async fn sandbox(&self, _: &str, _: &Path) -> Option<otto_sandbox::SandboxPolicy> {
+        None
+    }
+    fn login_path(&self) -> Option<String> {
+        std::env::var("PATH").ok()
     }
 }
 
@@ -143,6 +271,7 @@ async fn serve(
         agent.clone(),
         dir.join("otto-runs/thread-flow-worktrees"),
     );
+    ctx.flows.set_check_host(Arc::new(Checks));
     let flows = ctx.flows.clone();
     let (api, root) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api, root);
@@ -158,6 +287,7 @@ impl Host {
     }
 
     async fn in_dir(temp: tempfile::TempDir) -> Self {
+        home();
         let dir = temp.path().canonicalize().unwrap();
         let pool = otto_state::open(&dir.join("f.db")).await.unwrap();
         let agent = Arc::new(Agent {
@@ -167,6 +297,7 @@ impl Host {
             fails: Mutex::default(),
             broken: Default::default(),
             asks: Default::default(),
+            builds: Mutex::default(),
             slow: Mutex::default(),
         });
         let (base, flows, server) = serve(&pool, &dir, &agent).await;
@@ -444,12 +575,14 @@ async fn items_queue_behind_the_limit_and_start_oldest_first_to_the_end() {
     );
     assert_eq!(got["attachments"][0]["name"], "shot.png");
     assert_eq!(got["prompt"], "second");
-    // The waiting copy is gone once the run has its own.
+    // The item's copy stays while it may start over, and goes once it is done.
     let kept = h.dir.join("otto-runs/thread-flow-evidence/factory-items");
-    assert!(!kept.join(id(&second)).exists());
+    assert!(kept.join(id(&second)).exists());
 
     h.agent.permits.add_permits(5);
     h.until_state(&id(&second), "done").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!kept.join(id(&second)).exists());
     h.until_state(&id(&third), "done").await;
     // `start: false` never starts by itself.
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -996,9 +1129,44 @@ async fn the_picker_lists_this_workspace_the_others_and_the_disk() {
             entry("app", "workspace", true),
             entry("lib", "other_workspace", false),
             entry("app2", "disk", false),
+            entry("solo", "disk", false),
             entry("tool", "disk", false),
         ]
     );
+    let folder = |path: &Path| json!(path);
+    let roots = all["roots"].as_array().unwrap();
+    for root in [
+        &h.dir.join("ws"),
+        &h.dir.join("extra"),
+        &h.dir.join("other"),
+    ] {
+        assert!(roots.contains(&folder(root)), "{roots:?}");
+    }
+    assert!(roots.contains(&folder(home())), "{roots:?}");
+    assert_eq!(
+        all["not_searched"],
+        json!([folder(&home().join("Documents"))])
+    );
+    // A phone gets the folders around what is registered, not the home one.
+    let (_, phone) = h
+        .send(
+            &h.phone().await,
+            Method::GET,
+            &h.in_ws("repos"),
+            Value::Null,
+        )
+        .await;
+    assert!(!listed(&phone).contains(&entry("solo", "disk", false)));
+    assert!(listed(&phone).contains(&entry("app2", "disk", false)));
+    // Words in any order, the name before the path.
+    git_repo(&h.dir.join("extra/gate"));
+    git_repo(&h.dir.join("extra/checkout-gate"));
+    let words = async |q: &str| {
+        let path = h.in_ws(&format!("repos?q={q}"));
+        listed(&h.ok(Method::GET, &path, Value::Null).await)
+    };
+    assert_eq!(words("tool%20deep").await, [entry("tool", "disk", false)]);
+    assert_eq!(words("tool%20nowhere").await, []);
     assert!(all["repos"][0]["last_used_at"].is_string());
     assert_eq!(all["repos"][1]["workspace_name"], "Other");
     assert_eq!(all["scanning"], false);
@@ -1020,6 +1188,77 @@ async fn the_picker_lists_this_workspace_the_others_and_the_disk() {
         assert_eq!(listed(&got), [entry("app", "workspace", true)]);
         assert_eq!(got["roots"], json!([]));
     }
+}
+
+#[tokio::test]
+async fn branches_of_a_picked_folder_are_listed_without_registering_it() {
+    let h = Host::new().await;
+    let lib = h.dir.join("elsewhere/lib");
+    git_repo(&lib);
+    git(&lib, &["branch", "feature/x"]);
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    // Nothing its own configuration names is run.
+    let ran = h.dir.join("ran");
+    let run = format!("touch {}", ran.display());
+    git(&lib, &["config", "alias.branch", &format!("!{run}")]);
+    for key in [
+        "core.fsmonitor",
+        "core.pager",
+        "pager.branch",
+        "core.sshCommand",
+    ] {
+        git(&lib, &["config", key, &run]);
+    }
+    let ask = async |who: &str, path: &Path| {
+        let path = h.in_ws(&format!("branches?path={}", path.display()));
+        h.send(who, Method::GET, &path, Value::Null).await
+    };
+    let _ = std::fs::remove_file(&ran);
+    for folder in [lib.clone(), lib.join("src")] {
+        let (status, got) = ask(&h.me, &folder).await;
+        assert_eq!(status, 200, "{got}");
+        assert_eq!(
+            got,
+            json!([
+                {"name": "feature/x", "is_current": false, "upstream": null},
+                {"name": "main", "is_current": true, "upstream": null},
+            ])
+        );
+    }
+    assert!(
+        !ran.exists(),
+        "the repository's configuration ran a program"
+    );
+    let repos: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(repos, 1, "only the harness's own");
+    // The rules of a create.
+    let secret = h.dir.join("elsewhere/.ssh");
+    git_repo(&secret);
+    otto_core::secret_paths::protect_dir_for_tests(&secret);
+    std::fs::create_dir_all(h.dir.join("elsewhere/plain")).unwrap();
+    for (folder, status, says) in [
+        (secret, 403, "holds credentials"),
+        (h.dir.join("elsewhere/gone"), 400, "no folder at"),
+        (h.dir.join("elsewhere/plain"), 400, "is not in Git"),
+        (PathBuf::from("/"), 403, "is not one project"),
+    ] {
+        let (got, said) = ask(&h.me, &folder).await;
+        assert_eq!(got, status, "{said}");
+        assert!(said["message"].as_str().unwrap().contains(says), "{said}");
+    }
+    let viewer = h
+        .user("viewer", Some(WorkspaceRole::Viewer), Capability::Edit)
+        .await;
+    let looker = h
+        .user("looker", Some(WorkspaceRole::Editor), Capability::View)
+        .await;
+    for who in [viewer, looker, h.agent_token().await] {
+        assert_eq!(ask(&who, &lib).await.0, 403);
+    }
+    assert_eq!(ask(&h.phone().await, &lib).await.0, 200, "as in a create");
 }
 
 #[tokio::test]
@@ -1097,6 +1336,39 @@ async fn the_settings_are_checked_and_saved_whole() {
     assert_eq!(fresh["limits"]["running_items"], 0);
     assert_eq!(fresh["limits"]["heavy_slots"], 1);
     assert!(fresh["limits"]["free_disk_gb"].is_number());
+    // What "the flow's own" model is, per role, whatever the workspace names.
+    let builder = |view: &Value| -> Value {
+        let roles = view["flow_roles"].as_array().unwrap();
+        (roles.iter().find(|r| r["role"] == "implementer"))
+            .unwrap()
+            .clone()
+    };
+    let own = builder(&fresh);
+    assert_eq!(own["varies"], false, "{own}");
+    let kinds: usize = (own["flows"].as_array().unwrap().iter())
+        .map(|f| f["kinds"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(kinds, 4);
+    let mine = json!({"workspace_id": h.ws.id, "name": "Mine", "description": "",
+        "category": "custom", "config": {"steps": [{"key": "b", "title": "Build",
+            "kind": "implement", "enabled": true, "skippable": true, "delegate_to_ai": false,
+            "multi_model": false, "budget_secs": 0, "description": ""}],
+            "roles": {"implementer": {"provider": "claude", "model": "opus"}}}});
+    let mine = h.ok(Method::POST, "/thread-flows/presets", mine).await;
+    let named = h
+        .settings(json!({"flow_by_kind": {"bug": mine["id"]},
+            "roles": {"implementer": {"provider": "codex", "model": "other"}}}))
+        .await;
+    let varies = builder(&named);
+    assert_eq!(varies["varies"], true, "{varies}");
+    let bug = (varies["flows"].as_array().unwrap().iter())
+        .find(|f| f["kinds"] == json!(["bug"]))
+        .unwrap();
+    assert_eq!(
+        (&bug["model"], &bug["flow_name"]),
+        (&json!("opus"), &json!("Mine"))
+    );
+    h.settings(fresh["defaults"].clone()).await;
     for bad in [
         json!({"max_running_items": 0}),
         json!({"max_running_items": 21}),
@@ -1211,7 +1483,8 @@ async fn an_item_whose_run_was_cleaned_up_settles_and_frees_its_slot() {
         let next = h.create("next", json!({})).await;
         let next = next["id"].as_str().unwrap();
         h.agent.permits.add_permits(1);
-        h.until_state(&id, "needs_you").await;
+        // The pump of the item that just ended may be the one to start it.
+        let item = h.until_state(&id, "needs_you").await;
         asks(false);
         assert_eq!(h.item(next).await["position"], 1, "it keeps its slot");
         // What Settings → Storage does; it tells nobody.
@@ -1488,28 +1761,72 @@ async fn an_item_a_restart_paused_keeps_its_slot() {
     let cut = h.create("cut short", json!({})).await;
     let next = h.create("next", json!({})).await;
     let (cut, next) = (cut["id"].as_str().unwrap(), next["id"].as_str().unwrap());
+    // Nothing was asked and all of it is there: Otto carries it on, once.
+    let ran = h.item(cut).await["flow_run_id"].clone();
     h.restart().await.spawn_recover_stale_runs();
-    h.until_state(cut, "paused").await;
+    let said = |item: &Value| -> usize {
+        let log = item["log"].as_array().unwrap();
+        (log.iter())
+            .filter(|l| l["text"] == "Otto restarted and carried it on")
+            .count()
+    };
+    let on = h
+        .until(cut, "carried on", |i| {
+            said(i) == 1 && i["state"] == "running"
+        })
+        .await;
+    assert_eq!(
+        (&on["state"], &on["flow_run_id"]),
+        (&json!("running"), &ran)
+    );
     tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(said(&h.item(cut).await), 1);
     let waits = h.item(next).await;
     assert_eq!(waits["position"], 1, "{waits}");
-    let told: Vec<(String, String)> = sqlx::query_as("SELECT title, body FROM notifications")
-        .fetch_all(&h.pool)
-        .await
-        .unwrap();
+    let told = async |h: &Host| -> Vec<(String, String)> {
+        sqlx::query_as("SELECT title, body FROM notifications")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(told(&h).await, []);
+    // Cut short again at once: maybe it is what stops the daemon.
+    h.restart().await.spawn_recover_stale_runs();
+    let item = h.until_state(cut, "paused").await;
+    assert_eq!(
+        (&item["paused_by"], &item["can_continue"]),
+        (&json!("restart"), &json!(true))
+    );
+    h.until(cut, "why not", |i| {
+        i["log"]
+            .to_string()
+            .contains("It was cut short twice in a few minutes")
+    })
+    .await;
+    let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+    let slots = ["running", "working", "waiting_for_you"].map(|k| list[k].as_u64().unwrap());
+    assert_eq!(slots, [1, 0, 1]);
     let needs = "F-1 “cut short” needs you";
     let why = "Otto restarted while it ran. Resume it to go on.";
-    assert_eq!(told, [(needs.to_string(), why.to_string())]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(told(&h).await, [(needs.to_string(), why.to_string())]);
     // A person carries it on and pauses it: that frees the slot.
     assert_eq!(h.control(cut, "resume").await.0, 200);
     h.until_state(cut, "running").await;
     assert_eq!(h.item(next).await["position"], 1);
+    let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+    assert_eq!(
+        (&list["working"], &list["waiting_for_you"]),
+        (&json!(1), &json!(0))
+    );
     assert_eq!(h.control(cut, "pause").await.0, 200);
+    assert_eq!(h.item(cut).await["paused_by"], "person");
     h.until(next, "a run", |i| i["flow_run_id"].is_string())
         .await;
     // Stopping one a restart paused frees it as well.
     let last = h.create("last", json!({})).await;
     let last = last["id"].as_str().unwrap();
+    h.sql(CARRIED_ON, next).await;
     h.restart().await.spawn_recover_stale_runs();
     h.until_state(next, "paused").await;
     tokio::time::sleep(Duration::from_millis(800)).await;
@@ -1517,6 +1834,185 @@ async fn an_item_a_restart_paused_keeps_its_slot() {
     assert_eq!(h.control(next, "stop").await.0, 200);
     h.until(last, "a run", |i| i["flow_run_id"].is_string())
         .await;
+}
+
+/// A restart carried this item's run on a moment ago.
+const CARRIED_ON: &str = "UPDATE factory_items SET extras_json = json_set(extras_json,
+     '$.carried_on_at', strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE id = ?";
+
+/// What Otto does not carry on by itself after a restart, and why.
+#[tokio::test]
+async fn a_restart_leaves_to_the_person_what_is_not_safe_to_carry_on() {
+    let mut h = Host::new().await;
+    h.settings(json!({"max_running_items": 9})).await;
+    let mut items = std::collections::HashMap::new();
+    for name in ["gone copy", "own folder", "no rights", "fine", "over"] {
+        let config = if name == "gone copy" {
+            writing()
+        } else {
+            quick()
+        };
+        let item = h.create(name, json!({ "config": config })).await;
+        let id = item["id"].as_str().unwrap().to_string();
+        h.until_state(&id, "running").await;
+        items.insert(name, id);
+    }
+    h.until(&items["gone copy"], "its own copy", |i| {
+        i["branch"].is_string()
+    })
+    .await;
+    h.server.abort();
+    // Four slots for five: the newest one waits for its person.
+    h.sql(
+        "UPDATE factory_settings SET settings_json =
+           json_set(settings_json, '$.max_running_items', 4) WHERE workspace_id = ?",
+        &h.ws.id,
+    )
+    .await;
+    for (name, sql) in [
+        (
+            "gone copy",
+            "UPDATE thread_flow_runs SET worktree_path = '/nowhere/at/all' WHERE id =
+               (SELECT flow_run_id FROM factory_items WHERE id = ?)",
+        ),
+        (
+            "own folder",
+            "UPDATE thread_flow_runs SET config_json = json_set(config_json, '$.read_only',
+               json('false')) WHERE id = (SELECT flow_run_id FROM factory_items WHERE id = ?)",
+        ),
+        (
+            "no rights",
+            "UPDATE factory_items SET extras_json = json_set(extras_json, '$.start_as',
+               json('{\"user\": \"nobody\", \"person\": true, \"human\": true}')) WHERE id = ?",
+        ),
+    ] {
+        h.sql(sql, &items[name]).await;
+    }
+    h.restart().await.spawn_recover_stale_runs();
+    let fine = &items["fine"];
+    h.until(fine, "carried on", |i| {
+        i["log"].to_string().contains("carried it on")
+    })
+    .await;
+    for (name, why) in [
+        ("gone copy", "Its own copy of the repository is gone"),
+        ("own folder", "It works in your own folder"),
+        ("no rights", "no longer here"),
+    ] {
+        let item = h
+            .until(&items[name], why, |i| i["log"].to_string().contains(why))
+            .await;
+        assert_eq!(
+            (&item["state"], &item["paused_by"]),
+            (&json!("paused"), &json!("restart"))
+        );
+    }
+    let list = h.ok(Method::GET, &h.in_ws("items"), Value::Null).await;
+    assert_eq!(list["waiting_for_you"], 3, "{list}");
+}
+
+/// Stopped for good is not the end of the request.
+#[tokio::test]
+async fn a_stopped_item_starts_over_from_its_request() {
+    let h = Host::new().await;
+    let shot = json!([{"mime": "image/png", "data_base64": PNG, "name": "shot.png"}]);
+    let item = h
+        .create(
+            "again please",
+            json!({"attachments": shot, "config": writing()}),
+        )
+        .await;
+    let id = item["id"].as_str().unwrap();
+    let first = h.until_state(id, "running").await["flow_run_id"].clone();
+    assert_eq!(h.item(id).await["can_start_over"], false);
+    assert_eq!(h.control(id, "start_over").await.0, 409);
+    h.until(id, "its branch", |i| i["branch"].is_string()).await;
+    assert_eq!(h.control(id, "stop").await.0, 200);
+    let stopped = h.until_state(id, "stopped").await;
+    assert_eq!(
+        (&stopped["can_start_over"], &stopped["can_continue"]),
+        (&json!(true), &json!(false))
+    );
+    let said = stopped["result"]["summary"].as_str().unwrap();
+    assert!(
+        !said.contains("thread-flow-worktrees"),
+        "a folder that is gone: {said}"
+    );
+    assert!(!said.contains("Start a new run"), "{said}");
+    let agent = h.agent_token().await;
+    let path = format!("/factory/items/{id}/control");
+    let body = json!({"action": "start_over"});
+    assert_eq!(h.send(&agent, Method::POST, &path, body).await.0, 403);
+    let (status, again) = h.control(id, "start_over").await;
+    assert_eq!(status, 200, "{again}");
+    let again = h.until(id, "a run", |i| i["flow_run_id"].is_string()).await;
+    assert_ne!(again["flow_run_id"], first);
+    assert_eq!(again["request"], "again please");
+    assert_eq!(again["finished_at"], Value::Null);
+    h.agent.permits.add_permits(9);
+    h.until_state(id, "needs_you").await;
+    let files: Vec<String> = sqlx::query_scalar("SELECT attachments_json FROM thread_flow_runs")
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|a| a.contains("image/png")), "{files:?}");
+    let runs = h.ok(Method::GET, &h.in_ws("runs"), Value::Null).await;
+    assert_eq!(
+        runs["runs"][0]["run_id"], first,
+        "kept among the earlier ones"
+    );
+}
+
+/// The button is not offered to fail.
+#[tokio::test]
+async fn a_pull_request_that_cannot_be_opened_says_why_before_the_button() {
+    let h = Host::new().await;
+    h.agent.permits.add_permits(9);
+    let item = h.create("ship it", json!({"config": writing()})).await;
+    let id = item["id"].as_str().unwrap();
+    assert_eq!(item["pull_request"]["reason"], "The run has not finished");
+    let done = h.until_state(id, "needs_you").await;
+    let offers = |item: &Value| -> Vec<String> {
+        let gates = item["gates"].as_array().unwrap();
+        let open = gates.iter().find(|g| g["status"] == "open").unwrap();
+        let actions = open["actions"].as_array().unwrap();
+        (actions.iter())
+            .map(|a| a["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let why = "The repository has no remote named origin to send a pull request to";
+    assert_eq!(
+        done["pull_request"],
+        json!({"can_open": false, "reason": why})
+    );
+    assert_eq!(offers(&done), ["finish"], "{done}");
+    let path = format!("/factory/items/{id}/pull-request/preview");
+    let preview = h.ok(Method::GET, &path, Value::Null).await;
+    assert_eq!(
+        (&preview["can_open"], &preview["reason"]),
+        (&json!(false), &json!(why))
+    );
+    // A remote, but nobody to send it as.
+    let url = "https://github.com/acme/app.git";
+    git(Path::new(&h.repo.path), &["remote", "add", "origin", url]);
+    h.sql(
+        "UPDATE repos SET provider = 'github' WHERE id = ?",
+        &h.repo.id,
+    )
+    .await;
+    let item = h.item(id).await;
+    let reason = item["pull_request"]["reason"].as_str().unwrap();
+    assert!(reason.contains("No Git account"), "{reason}");
+    // With an account the gate offers it.
+    h.sql(
+        "INSERT INTO git_accounts (id, user_id, provider, label, username, token_ref, created_at)
+         VALUES ('a', ?, 'github', 'me', 'me', 'none', '2026-01-01T00:00:00Z')",
+        &h.owner.id,
+    )
+    .await;
+    assert_eq!(h.item(id).await["pull_request"]["can_open"], true);
+    assert_eq!(offers(&h.item(id).await), ["open_pr", "finish"]);
 }
 
 #[tokio::test]
@@ -1559,7 +2055,7 @@ async fn a_person_reorders_and_holds_what_waits() {
     );
     // The order and the hold outlive the daemon.
     h.restart().await.spawn_recover_stale_runs();
-    h.until_state(busy["id"].as_str().unwrap(), "paused").await;
+    h.until_state(busy["id"].as_str().unwrap(), "running").await;
     assert_eq!(places(&h).await, [(b, false), (None, true), (a, false)]);
     let agent = h.agent_token().await;
     for action in ["hold", "run_next"] {
@@ -1578,8 +2074,11 @@ async fn a_person_reorders_and_holds_what_waits() {
     // They start in that order, and a held one does not.
     h.control(&ids[2], "hold").await;
     // (The daemon before the restart still has its turn of "busy".)
+    let busy = busy["id"].as_str().unwrap();
+    assert_eq!(h.control(busy, "stop").await.0, 200);
+    h.until_state(busy, "stopped").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     h.agent.permits.add_permits(2);
-    h.control(busy["id"].as_str().unwrap(), "stop").await;
     h.until(&ids[0], "a run", |i| i["flow_run_id"].is_string())
         .await;
     assert_eq!(h.runs().await, ["a", "b", "busy"]);
@@ -1779,6 +2278,245 @@ async fn a_flow_run_without_an_item_tells_who_started_it() {
     assert_eq!(status, 200, "{said}");
     settle().await;
     assert_eq!(notices().await, [told(true), broke]);
+}
+
+#[tokio::test]
+async fn a_settled_run_still_shows_what_it_changed() {
+    let mut h = Host::new().await;
+    let repo = PathBuf::from(&h.repo.path);
+    for (file, text) in [
+        ("kept.txt", "one\ntwo\nthree\n"),
+        ("gone.txt", "gone\n"),
+        ("old.txt", "moved\naround\n"),
+    ] {
+        std::fs::write(repo.join(file), text).unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
+    let mut config = writing();
+    config["steps"] = json!([
+        ("plan", "plan"),
+        ("list", "task_list"),
+        ("build", "implement"),
+        ("review", "full_review"),
+        ("summary", "final_summary"),
+    ]
+    .map(
+        |(key, kind)| json!({"key": key, "title": key, "kind": kind, "enabled": true,
+        "skippable": true, "delegate_to_ai": false, "multi_model": false, "budget_secs": 0,
+        "description": ""})
+    ));
+    for (key, value) in [
+        ("max_worktrees", json!(1)),
+        ("max_parallel_agents", json!(1)),
+        ("review_fix_iterations", json!(0)),
+        ("review_lenses", json!(["correctness"])),
+        ("require_build_gate_before_review", json!(false)),
+    ] {
+        config[key] = value;
+    }
+    let first = json!([
+        ["gone.txt", "deleted", 0, 1],
+        ["kept.txt", "modified", 1, 1],
+        ["moved.txt", "added", 2, 0],
+        ["new.txt", "added", 2, 0],
+        ["old.txt", "deleted", 0, 2],
+    ]);
+    let listed = |item: &Value| -> Value {
+        let files = item["changes"]["files"].as_array().unwrap();
+        let row = |f: &Value| json!([f["path"], f["status"], f["additions"], f["deletions"]]);
+        files.iter().map(row).collect()
+    };
+    let settled = async |h: &Host, id: &str| {
+        let own = h.dir.join("otto-runs/thread-flow-worktrees");
+        let item = h.item(id).await;
+        let run = item["flow_run_id"].as_str().unwrap();
+        for _ in 0..200 {
+            if !own.join(run).exists() {
+                return h.item(id).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let left = h.item(id).await;
+        panic!(
+            "its worktree is still there: {} {}",
+            left["now"], left["gates"]
+        );
+    };
+
+    *h.agent.builds.lock().unwrap() = Some(Second::Works);
+    let item = h.create("works", json!({"config": config})).await;
+    let id = item["id"].as_str().unwrap().to_string();
+    let gate = |item: &Value, kind: &str| {
+        let gates = item["gates"].as_array().unwrap();
+        let open = |g: &&Value| g["kind"] == kind && g["status"] == "open";
+        gates
+            .iter()
+            .find(open)
+            .map(|g| g["id"].as_str().unwrap().to_string())
+    };
+    let asks = h
+        .until(&id, "its check", |i| gate(i, "check_decision").is_some())
+        .await;
+    let path = format!(
+        "/factory/items/{id}/gates/{}",
+        gate(&asks, "check_decision").unwrap()
+    );
+    h.ok(Method::POST, &path, json!({"action": "skip"})).await;
+    // What the person has meanwhile in their own checkout is not the run's.
+    std::fs::write(repo.join("kept.txt"), "mine\nmine\nmine\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "mine\n").unwrap();
+    let mut all = first.clone();
+    all.as_array_mut()
+        .unwrap()
+        .push(json!(["second.txt", "added", 1, 0]));
+    for restarted in [false, true] {
+        if restarted {
+            let flows = h.restart().await;
+            flows.spawn_recover_stale_runs();
+        }
+        let item = settled(&h, &id).await;
+        assert_eq!(listed(&item), all, "{item}");
+        assert_eq!(item["changes"]["additions"], 6);
+        assert_eq!(item["changes"]["missing"], Value::Null);
+        let finding = &item["findings"][0];
+        assert_eq!(finding["file"], "kept.txt", "{item}");
+        assert_eq!(
+            finding["excerpt"]["lines"],
+            json!(["one", "TWO", "three"]),
+            "the code the review read"
+        );
+        let approach = item["plan"]["approach"].as_str().unwrap();
+        assert!(approach.starts_with("Change the kept file"), "{approach}");
+        for (file, line) in [
+            ("kept.txt", "+TWO"),
+            ("gone.txt", "-gone"),
+            ("new.txt", "+b"),
+        ] {
+            let path = format!("/factory/items/{id}/diff?path={file}");
+            let got = h.ok(Method::GET, &path, Value::Null).await;
+            assert_eq!(listed(&json!({ "changes": got })), all);
+            let patch = got["patch"].as_str().unwrap();
+            assert!(patch.contains(line) && !patch.contains("mine"), "{patch}");
+        }
+    }
+
+    // A run that failed, and one a person stops: what it finished.
+    for (second, state) in [(Second::Fails, "failed"), (Second::Hangs, "stopped")] {
+        *h.agent.builds.lock().unwrap() = Some(second);
+        let item = h.create(state, json!({"config": config})).await;
+        let id = item["id"].as_str().unwrap().to_string();
+        h.until(&id, "the first task", |i| listed(i) == first).await;
+        if second == Second::Hangs {
+            assert_eq!(h.control(&id, "stop").await.0, 200);
+        }
+        let item = h.until_state(&id, state).await;
+        assert_eq!(listed(&item), first, "{state}: {item}");
+        // A failed run keeps its worktree, to continue in.
+        if second == Second::Fails {
+            continue;
+        }
+        let item = settled(&h, &id).await;
+        assert_eq!(listed(&item), first, "{state}: {item}");
+        // Without the branch there is nothing to read, and it says so.
+        let branch = item["branch"].as_str().unwrap();
+        git(&repo, &["branch", "-q", "-D", branch]);
+        let item = h.item(&id).await;
+        assert_eq!(listed(&item), json!([]));
+        let why = format!("The run's branch {branch} no longer exists");
+        assert_eq!(item["changes"]["missing"], json!(why));
+        let path = format!("/factory/items/{id}/diff?path=kept.txt");
+        let (status, said) = h.send(&h.me, Method::GET, &path, Value::Null).await;
+        assert_eq!(status, 409, "{said}");
+        assert!(said["message"].as_str().unwrap().contains(&why), "{said}");
+    }
+}
+
+/// The first real run, at Quick: 14 of the 16 checks the person approved were
+/// waived after the approval, and the pull request said so at length.
+#[tokio::test]
+async fn a_quick_item_runs_every_check_the_person_approved() {
+    let h = Host::new().await;
+    let repo = PathBuf::from(&h.repo.path);
+    let log = h.dir.join("suite-runs");
+    std::fs::write(repo.join("kept.txt"), "one\ntwo\nthree\n").unwrap();
+    let suite = format!("echo ran >> '{}'\n", log.display());
+    std::fs::write(repo.join("test.sh"), suite).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
+    *h.agent.builds.lock().unwrap() = Some(Second::None);
+    let item = h
+        .create(
+            "Shout the second line.",
+            json!({"depth": "quick", "autonomy": "ask_every_gate",
+                "config": {"min_free_disk_gb": 0, "max_ram_percent": 100}}),
+        )
+        .await;
+    let id = item["id"].as_str().unwrap().to_string();
+    let open = |item: &Value, kind: &str| {
+        let gates = item["gates"].as_array().unwrap();
+        let mut open = gates.iter().filter(|g| g["status"] == "open");
+        open.find(|g| g["kind"] == kind).cloned()
+    };
+    let asks = h
+        .until(&id, "the plan", |i| open(i, "approve_plan").is_some())
+        .await;
+    let gate = open(&asks, "approve_plan").unwrap();
+    let body = gate["body"].as_str().unwrap();
+    assert!(body.starts_with("1 task and 5 checks are ready."), "{body}");
+    let approach = asks["plan"]["approach"].as_str().unwrap();
+    assert!(
+        approach.starts_with("Spec and Plan are done together"),
+        "{approach}"
+    );
+    assert!(
+        approach.ends_with("Shout the second line of kept.txt."),
+        "{approach}"
+    );
+    let titles = |item: &Value| -> Vec<Value> {
+        let checks = item["checks"].as_array().unwrap();
+        checks.iter().map(|c| c["title"].clone()).collect()
+    };
+    let approved = titles(&asks);
+    assert_eq!(approved[0], "The second line of kept.txt is loud");
+
+    let path = format!("/factory/items/{id}/gates/{}", gate["id"].as_str().unwrap());
+    h.ok(Method::POST, &path, json!({"action": "approve"}))
+        .await;
+    let done = h
+        .until(&id, "the pull request", |i| open(i, "open_pr").is_some())
+        .await;
+    assert_eq!(titles(&done), approved);
+    for check in done["checks"].as_array().unwrap() {
+        assert_eq!(
+            (&check["status"], &check["run_by"]),
+            (&json!("passed"), &json!("otto")),
+            "{check}"
+        );
+    }
+    let said = open(&done, "open_pr").unwrap();
+    assert!(
+        said["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("5 of 5 checks passed"),
+        "{said}"
+    );
+    let ran = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(ran.lines().count(), 1, "the suite ran once");
+
+    let path = format!("/factory/items/{id}/pull-request/preview");
+    let preview = h.ok(Method::GET, &path, Value::Null).await;
+    assert_eq!(
+        preview["body"],
+        "## Why\n\nShout the second line.\n\n\
+         ## What changed\n\n- `kept.txt`: the second line is loud.\n\n\
+         ## How it was tested\n\n\
+         - `grep -qx TWO kept.txt`: The second line of kept.txt is loud\n\
+         - `grep -qx one kept.txt`: The other lines are unchanged\n\
+         - `grep -qx three kept.txt`: The last line is kept\n\
+         - `sh test.sh`: The full test suite passes; The old tests still pass"
+    );
 }
 
 /// Under `target/`, since every session may write in the temp folders.

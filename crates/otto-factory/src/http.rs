@@ -43,6 +43,7 @@ pub fn router(factory: Arc<Factory>) -> Router {
             post(preview).layer(attached),
         )
         .route("/workspaces/{wid}/factory/repos", get(repos))
+        .route("/workspaces/{wid}/factory/branches", get(branches))
         .route(
             "/workspaces/{wid}/factory/settings",
             get(settings).put(save_settings),
@@ -182,10 +183,13 @@ async fn list(
         .await?;
     let view = f.queue_view(&wid).await?;
     let items: Vec<_> = rows.iter().map(|r| f.summary(r, &view)).collect();
+    let (working, waiting) = crate::again::split_slots(&f.store.holders(&wid).await?);
     Ok(Json(json!({
         "items": items,
         "running": view.running,
         "max_running": view.max,
+        "working": working,
+        "waiting_for_you": waiting,
     })))
 }
 
@@ -231,6 +235,24 @@ async fn repos(
     let limit = q.limit.unwrap_or(200).clamp(1, 1_000);
     let q = q.q.unwrap_or_default();
     Ok(Json(f.repos(who, &wid, &q, limit).await?))
+}
+
+#[derive(Deserialize)]
+struct BranchesQuery {
+    path: String,
+}
+
+/// Like a preview: it names a folder, so it needs an Editor.
+async fn branches(
+    State(f): S,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    auth: Auth,
+    Path(wid): Path<Id>,
+    Query(q): Query<BranchesQuery>,
+) -> ApiResult<Json<Vec<otto_core::api::BranchInfo>>> {
+    workspace(&f, &user, auth.as_deref(), &wid, WorkspaceRole::Editor).await?;
+    let who = asker(&user, auth.as_deref());
+    Ok(Json(f.branches(who, &wid, &q.path).await?))
 }
 
 async fn settings(

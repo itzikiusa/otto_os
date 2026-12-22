@@ -26,7 +26,8 @@ export function followFactoryNeeds(workspaceId: string): () => void {
     run: async (signal) => {
       const list = await listFactoryItems(workspaceId, { state: 'active', limit: 500 }, signal);
       if (signal?.aborted) return;
-      factoryNeeds.items = list.items.filter((i) => i.state === 'needs_you').length;
+      // One a restart or a limit paused waits for its person like any other question.
+      factoryNeeds.items = list.items.filter((i) => i.state === 'needs_you' || (i.state === 'paused' && (i.paused_by === 'restart' || i.paused_by === 'limit'))).length;
       factoryNeeds.working = list.items.filter((i) => i.state === 'running' || i.state === 'failing').length;
     },
   });

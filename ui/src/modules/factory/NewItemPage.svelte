@@ -39,7 +39,8 @@
   import { alreadyIn, autonomyOf, configForFlow, createReq, defaultFlowId, depthOf, formDirty, isHttp, previewReq, wideSearch } from './setup/newItemModel';
   import { usePreview } from './setup/preview.svelte';
   import { outsideGit } from './setup/placeCheck';
-  import { planFromConfig, planFromPreview } from './setup/runPlan';
+  import { queueReason } from './factoryModel';
+  import { depthNote, planFromConfig, planFromPreview } from './setup/runPlan';
   import { AUTONOMIES, DEPTHS, KINDS } from './setup/words';
 
   let { workspaceId, canEdit = auth.can('agents', 'edit'), onback, oncreated }: { workspaceId: string; canEdit?: boolean; onback: () => void; oncreated: (id: string) => void } = $props();
@@ -58,6 +59,8 @@
   let lost = $state(takeLost(workspaceId));
   let dropping = $state(false);
   let attach = $state<ReturnType<typeof Attachments>>();
+  /** Why the folder another page handed over is not taken. */
+  let handover = $state<string | null>(null);
   let requestBox = $state<HTMLTextAreaElement>();
 
   $effect(() => {
@@ -65,14 +68,17 @@
     void factorySettings.load(workspaceId);
   });
   // A hand-over fills the form once; otherwise start on a repository.
+  // Taking it empties the store, which runs this again: that is no new start.
+  let handed = false;
   $effect(() => {
     const d = factoryDraft.value;
     untrack(() => {
       if (d) {
         factoryDraft.value = null;
-        void takeDraft(workspaceId, d).then(() => pickFirstRepo(workspaceId));
+        handed = true;
+        void takeDraft(workspaceId, d).then((why) => (handover = why));
         more = !!d.skills?.length;
-      } else void pickFirstRepo(workspaceId);
+      } else if (!handed) void pickFirstRepo(workspaceId);
     });
   });
   $effect(() => { if (canEdit) keepForm(workspaceId); });
@@ -88,7 +94,7 @@
 
   // Ask once the settings are known (or failed): the first answer is the right one.
   const ready = $derived(!!settings || !!factorySettings.error);
-  const asked = usePreview(() => workspaceId, () => (ready && canEdit && !valueProblem ? previewReq(f, settings) : null));
+  const asked = usePreview(() => workspaceId, () => (ready && canEdit && !valueProblem ? previewReq(f, settings) : null), () => f.repo?.path ?? null);
   const config = $derived(asked.base ? applyPatch(asked.base.config, f.config) : (asked.preview?.config ?? (canEdit ? null : (flow?.config ?? null))));
   /** A number typed here that no run can use: said, and never sent. */
   const valueProblem = $derived(config && Object.keys(f.config).length ? configProblem(config) : null);
@@ -97,18 +103,28 @@
   /** The chosen folder is outside Git: no branch to build from. */
   const noGit = $derived(!!f.repo && outsideGit(asked.preview));
   const when = $derived(
-    !asked.preview ? null
+    !asked.preview || asked.wrong ? null
       : asked.preview.starts === 'now' ? { waits: false, text: 'Starts as soon as you create it' }
-      : { waits: true, text: asked.preview.queue_reason ?? 'Waits in the queue for a free slot' },
+      : { waits: true, text: queueReason(asked.preview.queue_reason, factory.slots[workspaceId]) ?? 'Waits in the queue for a free slot' },
   );
   const waits = $derived(asked.preview?.starts === 'queued');
+  // Says who holds the slots it waits for.
+  $effect(() => { if (waits) void factory.loadSlots(workspaceId); });
 
   const steps = $derived(config?.steps ?? flow?.config.steps ?? []);
   const isSecurity = $derived(steps.some((s) => s.enabled && s.key === 'security_scan'));
   const isPerformance = $derived(steps.some((s) => s.enabled && s.key === 'perf_scan'));
   const replay = $derived(steps.some((s) => s.enabled && s.key === 'record_cases'));
 
-  const problem = $derived(!f.request.trim() ? 'Describe what should change.' : !f.repo ? 'Choose a repository.' : valueProblem);
+  const repoWrong = $derived(!f.repo ? handover : asked.wrong?.field === 'repo' ? asked.wrong.words : null);
+  const baseWrong = $derived(f.repo && asked.wrong?.field === 'base' ? asked.wrong.words : null);
+  const problem = $derived(
+    !f.request.trim() ? 'Describe what should change.'
+      : !f.repo ? 'Choose a repository.'
+      : repoWrong ? 'Choose another repository first.'
+      : baseWrong ? 'Choose another base branch first.'
+      : valueProblem,
+  );
 
   function setKind(k: FactoryKind): void {
     const was = flowId;
@@ -160,7 +176,8 @@
       clearForm(workspaceId);
       oncreated(d.id);
     } catch (e) {
-      failure = loadErrorText(e);
+      // Said beside the field when it is the folder or the branch.
+      failure = (await asked.check()) ? null : loadErrorText(e);
     } finally {
       busy = null;
     }
@@ -193,12 +210,12 @@
 </script>
 
 <PageHeader title="New work item" crumbs={viewport.isPhone ? [] : [{ label: 'Factory', onclick: onback }]}
-  more={() => [{ label: 'Clear the form', icon: 'trash', disabled: !formDirty(f), action: () => { clearForm(workspaceId); note = null; lost = []; toasts.info('Form cleared'); } }]} />
+  more={() => [{ label: 'Clear the form', icon: 'trash', disabled: !formDirty(f), action: () => { clearForm(workspaceId); note = null; lost = null; toasts.info('Form cleared'); } }]} />
 <PageBody fill padded={false}>
   <form class="ni" class:dropping aria-label="New work item" data-testid="factory-new-form" onsubmit={(e) => e.preventDefault()} use:wholeForm>
     <div class="ni-form">
       {#if !canEdit}<Notice tone="info">You can look around Factory but not create work items: that needs edit access to Agents. An admin can give it to you.</Notice>{/if}
-      {#if lost.length}<Notice tone="info" title="Your draft is back." ondismiss={() => (lost = [])}>Not kept over the reload: {lost.join(', ')}. Add what you still need.</Notice>{/if}
+      {#if lost}<Notice tone="info" title="Your draft is back." ondismiss={() => (lost = null)}>Not kept over the reload: {lost.join(', ')}. Add what you still need.</Notice>{/if}
       <div class="field">
         <label for="{uid}-r">What should change?</label>
         <textarea id="{uid}-r" bind:this={requestBox} class="input grow" style:--min-rows={6} style:--max-rows={18} dir="auto" placeholder="Describe the change in your own words. What is wrong or missing, and how will you know it is done?" bind:value={f.request} onpaste={paste} disabled={off}></textarea>
@@ -208,7 +225,8 @@
       <div class="ni-two">
         <div class="field">
           <span class="field-label">Repository</span>
-          <RepoPicker {workspaceId} value={f.repo} start={root} disabled={off} onchange={(r) => { f.repo = r; f.base = ''; }} />
+          <RepoPicker {workspaceId} value={f.repo} start={root} disabled={off} describedby={repoWrong ? `${uid}-rw` : undefined} onchange={(r) => { f.repo = r; f.base = ''; handover = null; }} />
+          {#if repoWrong}<p class="field-error ni-wrong" id="{uid}-rw" use:announceShown={{ text: repoWrong, assertive: true }} data-testid="factory-repo-problem">{repoWrong}</p>{/if}
         </div>
         {#if noGit}
           <div class="field" data-testid="factory-no-git"><span class="field-label">Where changes go</span>
@@ -216,8 +234,8 @@
         {:else}
           <div class="field">
             <span class="field-label">Base branch</span>
-            <BranchPicker repoId={f.repo?.id ?? null} value={f.base} fallback={settings?.base_branch ?? 'The current branch'} disabled={off || !f.repo} onchange={(b) => (f.base = b)} />
-            <span class="hint">The branch the run is built from.</span>
+            <BranchPicker {workspaceId} repoId={f.repo?.id ?? null} path={f.repo?.path ?? null} describedby={baseWrong ? `${uid}-bw` : undefined} value={f.base} fallback={settings?.base_branch ?? 'The current branch'} disabled={off || !f.repo} onchange={(b) => (f.base = b)} />
+            {#if baseWrong}<p class="field-error ni-wrong" id="{uid}-bw" use:announceShown={{ text: baseWrong, assertive: true }} data-testid="factory-base-problem">{baseWrong}</p>{:else}<span class="hint">The branch the run is built from.</span>{/if}
           </div>
         {/if}
       </div>
@@ -247,7 +265,7 @@
         </div>
       {/if}
 
-      <Segments label="Depth" options={DEPTHS} value={depthOf(f, settings)} disabled={off} testid="factory-depth" onchange={(d) => (f.depth = d)} />
+      <Segments label="Depth" options={DEPTHS} value={depthOf(f, settings)} disabled={off} note={depthNote(plan)} testid="factory-depth" onchange={(d) => (f.depth = d)} />
       <div class="field">
         <label for="{uid}-a">Autonomy</label>
         <select id="{uid}-a" class="input ni-select" value={autonomyOf(f, settings)} disabled={off} data-testid="factory-autonomy" onchange={(e) => (f.autonomy = e.currentTarget.value as typeof f.autonomy)}>
@@ -269,7 +287,7 @@
     </div>
 
     <aside class="ni-plan" aria-label="How it will run">
-      <HowItWillRun {plan} {when} loading={canEdit ? asked.loading || !ready : threadFlows.presetsLoading} error={canEdit ? asked.error : null} onretry={canEdit ? asked.retry : undefined} patch={f.config} {config} base={asked.base?.config ?? null}
+      <HowItWillRun {plan} {when} loading={canEdit ? asked.loading || !ready : threadFlows.presetsLoading} error={canEdit ? asked.error : null} onretry={canEdit ? asked.retry : undefined} blocked={asked.wrong && !plan ? 'The plan shows here once the repository and its branch are right.' : null} patch={f.config} {config} base={asked.base?.config ?? null}
         onreset={(p) => (f.config = withoutPath(f.config, p))} oncustomize={canEdit ? () => (customizing = true) : undefined} onraise={(n) => setValue('max_worktrees', n)} footer={canEdit ? actions : undefined} />
     </aside>
   </form>
@@ -381,6 +399,13 @@
     margin: 0;
     font-size: var(--fs-m);
     line-height: 1.45;
+  }
+  .ni-wrong {
+    margin: var(--sp-2) 0 0;
+    font-size: var(--fs-s);
+    color: var(--danger);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
   }
   .ni-card h2 {
     margin: 0;

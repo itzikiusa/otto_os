@@ -28,6 +28,8 @@
     onretry?: () => void;
     /** What to say when nothing matches. */
     emptyText: string;
+    /** More to say or do under it. */
+    emptyMore?: Snippet;
     /** One dim line above the actions ("Showing the first 200…"). */
     note?: string | null;
     onquery: (q: string) => void;
@@ -37,7 +39,7 @@
     footer?: Snippet;
     testid?: string;
   }
-  let { anchor, label, rows, query, placeholder, selectedId = null, loading = false, error = null, onretry, emptyText, note = null, onquery, onpick, onclose, footer, testid }: Props = $props();
+  let { anchor, label, rows, query, placeholder, selectedId = null, loading = false, error = null, onretry, emptyText, emptyMore, note = null, onquery, onpick, onclose, footer, testid }: Props = $props();
 
   const uid = $props.id();
   const groups = $derived(grouped(rows));
@@ -167,6 +169,7 @@
         <div class="pp-state"><Skeleton rows={5} height={36} /></div>
       {:else if !rows.length}
         <p class="pp-state">{emptyText}</p>
+        {#if emptyMore}<div class="pp-more">{@render emptyMore()}</div>{/if}
       {:else}
         {#each groups as g (g.start)}
           <div role="group" aria-label={g.label}>
@@ -254,6 +257,17 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: 0 var(--sp-3) var(--sp-3);
+  }
+  .pp-more {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--sp-4);
+    padding: 0 var(--sp-4) var(--sp-4);
+    color: var(--text-dim);
+    font-size: var(--fs-s);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
   }
   .pp-group {
     position: sticky;

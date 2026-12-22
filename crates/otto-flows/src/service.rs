@@ -1076,7 +1076,6 @@ impl FlowsService {
                                     if added_questions > 0 {
                                         snap.steps[idx].status = if delegated { StepStatus::Pending } else { StepStatus::WaitingInput };
                                         snap.steps[idx].finished_at = None;
-                                        snap.steps[idx].active_secs = 0;
                                         snap.run.current_step_id = Some(step_id);
                                         snap.run.status = if delegated { RunStatus::Running } else { RunStatus::WaitingInput };
                                         return Ok((false, false));
@@ -1119,7 +1118,6 @@ impl FlowsService {
                                 let step = &mut snap.steps[idx];
                                 step.status = StepStatus::Pending;
                                 step.finished_at = None;
-                                step.active_secs = 0;
                             }
                         }
                         if blocking_questions(snap) {
@@ -1351,7 +1349,7 @@ impl FlowsService {
                     method: req.method.unwrap_or(CheckMethod::for_kind(req.kind)),
                     metric: req.metric,
                     requests: req.requests,
-                    source: "user".into(),
+                    source: if req.by_agent { BY_AGENT } else { "user" }.into(),
                     task_ids: req.task_ids,
                     status: CheckStatus::Pending,
                     attempts: 0,
@@ -1394,9 +1392,12 @@ impl FlowsService {
         req: UpdateFlowCheckReq,
     ) -> Result<ThreadFlowCheck> {
         let req_status = req.status.is_some();
+        // Run again, even on the same code: Otto's earlier run is no answer.
+        let again = req.status == Some(CheckStatus::Pending)
+            || req.decision == Some(CheckDecisionKind::Fix);
         let (check, resume) = self
             .store
-            .change(id, |snap, _| {
+            .change(id, |snap, out| {
                 ensure_open(snap)?;
                 let config = &snap.run.config;
                 let (rounds, explore) = (config.verify_fix_rounds, config.explore_rounds);
@@ -1429,6 +1430,15 @@ impl FlowsService {
                 set!(title, detail, kind, priority, command, how, expect, metric, requests, method, task_ids);
                 if edited {
                     reset(check);
+                }
+                // A replay check stays one: its verifier always runs it.
+                if commanded && req.by_agent && check.source != "record" {
+                    check.source = BY_AGENT.into();
+                } else if commanded && check.source == BY_AGENT {
+                    check.source = "user".into();
+                }
+                if again {
+                    checkpoint(out, &crate::engine::asked_again_key(&check.id), now);
                 }
                 match req.status {
                     None => {}
@@ -1623,6 +1633,20 @@ impl FlowsService {
             .change(id, |snap, _| {
                 ensure_open(snap)?;
                 record_finding(snap, req)
+            })
+            .await
+    }
+
+    /// `by` accepts finding `fid` of run `id`, settled or not, as a known
+    /// issue.
+    pub async fn accept_finding(&self, id: &str, fid: &str, by: &str) -> Result<()> {
+        self.store
+            .change(id, |snap, _| {
+                let finding = snap.findings.iter_mut().find(|f| f.id == fid);
+                finding
+                    .ok_or_else(|| Error::NotFound("flow finding".into()))?
+                    .accept(Some(by));
+                Ok(())
             })
             .await
     }

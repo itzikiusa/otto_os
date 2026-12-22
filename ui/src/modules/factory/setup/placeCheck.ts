@@ -44,3 +44,36 @@ export async function checkPlace(path: string, deps: PlaceDeps): Promise<PlaceCh
     return as(at.git ? 'git' : 'plain');
   }
 }
+
+/** What is wrong with where an item would work, and the field that says so. */
+export interface PlaceProblem {
+  field: 'repo' | 'base';
+  words: string;
+}
+/** The chosen folder is gone, or was never one. Not being allowed to look at
+ *  it is no answer: the preview says whether it may be used. */
+export async function folderGone(folder: string, get: PlaceDeps['get']): Promise<PlaceProblem | null> {
+  const at = await checkPath(folder, get);
+  if (at.state === 'missing') return { field: 'repo', words: 'This folder does not exist. Choose another one.' };
+  return at.state === 'file' ? { field: 'repo', words: 'This is a file, not a folder. Choose another one.' } : null;
+}
+const refused = (e: unknown): boolean => [400, 403, 404].includes((e as { status?: number } | null)?.status ?? 0);
+const said = (e: unknown): string => sentence(reasonOf(e).replace(/^./, (c) => c.toUpperCase()));
+/** After a refused preview (or create): is it the folder, or the branch? The
+ *  same question asked with less in it finds out. null = neither. */
+export async function placeProblem(req: FactoryPreviewReq, preview: PlaceDeps['preview']): Promise<PlaceProblem | null> {
+  const place = req.repo_id ? { repo_id: req.repo_id } : req.path ? { path: req.path } : null;
+  if (!place) return null;
+  try {
+    await preview({ kind: req.kind, ...place });
+  } catch (e) {
+    return refused(e) ? { field: 'repo', words: said(e) } : null;
+  }
+  if (!req.base_branch) return null;
+  try {
+    await preview({ kind: req.kind, ...place, base_branch: req.base_branch });
+  } catch (e) {
+    return refused(e) ? { field: 'base', words: said(e) } : null;
+  }
+  return null;
+}

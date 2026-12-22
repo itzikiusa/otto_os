@@ -9,11 +9,13 @@
 //! * an agent's `activity` — `ThreadFlowAgent.activity`;
 //! * an item's `branch` — the run's own branch; `None` = the person's
 //!   checkout (a read-only run, or one from before own branches);
-//! * a finding's `excerpt` — read from the repository (path-confined).
+//! * a finding's `excerpt` — read from the tree the run ended on, or from the
+//!   folder it works in (path-confined).
 
 use std::path::{Component, Path};
 
 use chrono::{DateTime, Utc};
+use otto_flows::factory_hooks::MAX_EXCERPT_BYTES;
 use otto_flows::types::{CheckEvidence, CheckRunBy, ThreadFlowAgent, ThreadFlowRun};
 
 use crate::types::Excerpt;
@@ -29,6 +31,14 @@ pub fn check_run_by(last: Option<&CheckEvidence>) -> Option<String> {
         CheckRunBy::Otto => "otto".to_string(),
         CheckRunBy::Agent => "agent".to_string(),
     })
+}
+
+/// The verdict is an agent's reading: no command, request or value behind it.
+pub fn judged(last: &CheckEvidence) -> bool {
+    last.run_by == CheckRunBy::Agent
+        && last.command.is_none()
+        && last.exit_code.is_none()
+        && last.api.is_none()
 }
 
 /// How long the check's latest command took, in whole seconds (rounded up,
@@ -76,12 +86,11 @@ pub fn item_branch(run: Option<&ThreadFlowRun>) -> Option<String> {
 
 /// Lines of context on each side of a finding's line.
 const CONTEXT: u32 = 3;
-/// Files larger than this are not read for an excerpt.
-const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
-/// The code at `file:line` (±3 lines) under `root`. `None` for an absolute
-/// path, a `..` step, a path that leaves `root` through a symlink, a missing
-/// or oversized file, or a line past its end.
+/// The code at `file:line` (±3 lines) under `root`, for a run that works in
+/// that folder. `None` for an absolute path, a `..` step, a path that leaves
+/// `root` through a symlink, a missing or oversized file, or a line past its
+/// end.
 pub async fn excerpt(root: &Path, file: &str, line: u32) -> Option<Excerpt> {
     let relative = Path::new(file);
     if file.is_empty()
@@ -99,11 +108,31 @@ pub async fn excerpt(root: &Path, file: &str, line: u32) -> Option<Excerpt> {
         return None;
     }
     let meta = tokio::fs::metadata(&path).await.ok()?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
+    if !meta.is_file() || meta.len() > MAX_EXCERPT_BYTES {
         return None;
     }
     let bytes = tokio::fs::read(&path).await.ok()?;
-    let text = String::from_utf8_lossy(&bytes);
+    excerpt_of(&String::from_utf8_lossy(&bytes), line)
+}
+
+/// `file` as Git names it; `None` for an absolute path or a `..` step.
+pub fn in_repo(file: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in Path::new(file).components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_str()?),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Line `line` of `text` with [`CONTEXT`] around it; `None` past its end.
+pub fn excerpt_of(text: &str, line: u32) -> Option<Excerpt> {
+    if line == 0 {
+        return None;
+    }
     let start = line.saturating_sub(CONTEXT).max(1);
     let lines: Vec<String> = text
         .lines()
@@ -127,9 +156,48 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// At most `max` bytes of `text`, cut after a whole line and saying so; as it
+/// is when it fits.
+pub fn clip_lines(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let kept = &text[..text.floor_char_boundary(max)];
+    let kept = &kept[..kept.rfind('\n').unwrap_or(kept.len())];
+    let left = text[kept.len()..].trim().lines().count();
+    let s = if left == 1 { "" } else { "s" };
+    format!("{}\n\n_Cut here; {left} more line{s}._", kept.trim_end())
+}
+
+/// `line` cut after its last whole word within `max` characters, with an
+/// ellipsis; as it is when it fits. One word longer than that is cut inside.
+pub fn clip_words(line: &str, max: usize) -> String {
+    let cut = clip(line, max);
+    if cut == line {
+        return cut;
+    }
+    let kept = &cut[..cut.len() - '…'.len_utf8()];
+    let mid_word = line[kept.len()..].starts_with(|c: char| !c.is_whitespace());
+    let whole = match kept.rfind(char::is_whitespace) {
+        Some(at) if mid_word => &kept[..at],
+        _ => kept,
+    };
+    let whole = whole.trim_end_matches(|c: char| c.is_whitespace() || ",;:.-–—".contains(c));
+    format!("{whole}…")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_line_is_cut_after_a_whole_word() {
+        assert_eq!(clip_words("fits as it is", 13), "fits as it is");
+        assert_eq!(clip_words("cut after a whole word", 16), "cut after a…");
+        assert_eq!(clip_words("exactly here, and on", 14), "exactly here…");
+        assert_eq!(clip_words("onewordthatneverends", 8), "oneword…");
+        assert_eq!(clip_words("été à la mer", 7), "été à…");
+    }
 
     fn evidence(run_by: &str, duration: Option<f64>) -> CheckEvidence {
         serde_json::from_value(serde_json::json!({

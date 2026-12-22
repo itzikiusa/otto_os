@@ -102,6 +102,9 @@ pub struct Extras {
     pub base: Option<BaseFrom>,
     /// The flow the run was started with.
     pub ran: Option<FlowRef>,
+    /// When Otto last carried the run on after a restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_on_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone)]
@@ -712,6 +715,55 @@ impl Store {
         .await
         .map_err(db)?;
         Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    }
+
+    /// The items that hold a slot, longest there first.
+    pub async fn holders(&self, wid: &str) -> Result<Vec<ItemRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM factory_items WHERE workspace_id = ? AND {HOLDS_SLOT} ORDER BY seq"
+        )))
+        .bind(wid)
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)?;
+        rows.iter().map(ItemRow::from_row).collect()
+    }
+
+    /// Workspaces with an item whose run a restart paused, but for archived
+    /// ones: nothing goes on in those by itself.
+    pub async fn cut_short(&self) -> Result<Vec<Id>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT i.workspace_id FROM factory_items i
+             JOIN thread_flow_runs r ON r.id = i.flow_run_id
+             JOIN workspaces w ON w.id = i.workspace_id AND w.archived = 0
+             WHERE i.archived_at IS NULL AND r.status = 'paused' AND r.error_message = ?",
+        )
+        .bind(otto_flows::factory_hooks::INTERRUPTED)
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)
+    }
+
+    /// Put a stopped or failed item in the start queue as if it had never
+    /// run, to start for `who`; false when it is neither, or starting.
+    pub async fn start_over(&self, id: &str, who: &StartAs) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE factory_items SET flow_run_id = NULL, state = 'queued', stage = 'spec',
+               derived_json = '{}', error = NULL, finished_at = NULL, done_without_pr = 0,
+               auto_start = 1, enqueued_at = ?1, updated_at = ?1, rev = rev + 1,
+               extras_json = json_remove(
+                 json_set(COALESCE(extras_json, '{}'), '$.start_as', json(?2)),
+                 '$.ran', '$.carried_on_at')
+             WHERE id = ?3 AND archived_at IS NULL AND starting_run_id IS NULL
+               AND state IN ('stopped','failed')",
+        )
+        .bind(ts(Utc::now()))
+        .bind(serde_json::to_string(who)?)
+        .bind(id)
+        .execute(self.pool.writer())
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
     }
 
     /// Every workspace with a start queue that may start something.

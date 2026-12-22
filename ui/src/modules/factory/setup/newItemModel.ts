@@ -1,10 +1,10 @@
 // The New work item form, without a component: its fields, the request it
 // sends (create and preview alike) and the attachment rules of the start
 // route. Import-free apart from types and plain helpers, so node:test covers it.
-import type { CreateFactoryItemReq, FactoryAutonomy, FactoryConfigPatch, FactoryDepth, FactoryKind, FactoryPreviewReq, FactorySettings, FlowPreset, PromptImage } from '../../../lib/api/types';
+import type { CreateFactoryItemReq, FactoryAutonomy, FactoryConfigPatch, FactoryDepth, FactoryItemDetail, FactoryKind, FactoryPreviewReq, FactorySettings, FlowPreset, PromptImage } from '../../../lib/api/types';
 import { safeJsonParse } from '../../../lib/safeJson.ts';
 import { plural } from '../../../lib/plural.ts';
-import { getPath, sameValue } from '../flowFields.ts';
+import { getPath, patchFromChanges, sameValue } from '../flowFields.ts';
 import type { RepoChoice } from './pickerModel.ts';
 
 export interface NewItemForm {

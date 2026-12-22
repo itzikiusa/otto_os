@@ -21,9 +21,18 @@ type ReviewedBatch = (Vec<ThreadFlowFinding>, HashMap<Id, Verification>);
 const PREEXISTING: &str = "preexisting-gate-failures";
 
 /// The checkpoint of findings the person accepted as known issues.
+/// Where runs from before a finding carried its own acceptance kept theirs.
 const KNOWN_ISSUES: &str = "known-issues";
-const FIX_MORE: &str = "Fix more";
-const ACCEPT: &str = "Accept as known issue";
+
+/// The skeptic's `note` on a line of its own; empty when there is none.
+fn skeptic_line(note: Option<&str>) -> String {
+    match note.map(str::trim) {
+        None | Some("") => String::new(),
+        Some(note) => format!("\nSkeptic: {note}"),
+    }
+}
+pub(crate) const FIX_MORE: &str = "Fix more";
+pub(crate) const ACCEPT: &str = "Accept as known issue";
 
 /// A gate check command, whitespace-normalized, as one excused failure.
 fn gate_key(command: &str) -> String {
@@ -848,9 +857,9 @@ impl Stage<'_> {
                                     .to_string(),
                                     context: clip(
                                         &format!(
-                                            "{}\n{place}\nSkeptic: {}",
+                                            "{}\n{place}{}",
                                             f.claim,
-                                            f.verifier_note.as_deref().unwrap_or_default()
+                                            skeptic_line(f.verifier_note.as_deref())
                                         ),
                                         4000,
                                     )
@@ -888,13 +897,13 @@ impl Stage<'_> {
         let Some(snap) = Box::pin(self.when_runnable()).await? else {
             return Ok(None);
         };
-        let mut known = self.known_issues().await?;
+        let mut accepted_by: std::collections::HashMap<Id, Option<Id>> = Default::default();
         let mut fix = false;
         let questions_by_id: std::collections::HashMap<&str, _> =
             snap.questions.iter().map(|q| (q.id.as_str(), q)).collect();
-        let mut known_set: std::collections::HashSet<String> = known.iter().cloned().collect();
         for (finding, question) in &asked {
-            let accepted = questions_by_id.get(question.as_str()).is_none_or(|q| {
+            let question = questions_by_id.get(question.as_str());
+            let accepted = question.is_none_or(|q| {
                 q.status == QuestionStatus::Dismissed
                     || q.answer.as_deref().is_some_and(|a| {
                         a.as_bytes()
@@ -904,15 +913,22 @@ impl Stage<'_> {
             });
             if !accepted {
                 fix = true;
-            } else if known_set.insert(finding.clone()) {
-                known.push(finding.clone());
+            } else {
+                let by = question.and_then(|q| q.answered_by.clone());
+                accepted_by.insert(finding.clone(), by);
             }
         }
         self.service
             .store
-            .change(&self.run.id, |snap, out| {
+            .change(&self.run.id, |snap, _| {
                 if self.live(snap) {
-                    checkpoint(out, KNOWN_ISSUES, &known);
+                    for f in &mut snap.findings {
+                        if let Some(by) = accepted_by.get(&f.id)
+                            && !f.accepted()
+                        {
+                            f.accept(by.as_deref());
+                        }
+                    }
                 }
                 Ok(())
             })
@@ -922,14 +938,15 @@ impl Stage<'_> {
 
     /// Findings the person accepted as known issues.
     pub(super) async fn known_issues(&self) -> Result<Vec<Id>> {
-        Ok(self
-            .service
-            .store
-            .checkpoint(&self.run.id, KNOWN_ISSUES)
-            .await?
+        let store = &self.service.store;
+        let mut known: Vec<Id> = (store.checkpoint(&self.run.id, KNOWN_ISSUES).await?)
             .map(serde_json::from_value)
             .transpose()?
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let snap = store.snapshot(&self.run.id).await?;
+        let accepted = snap.findings.into_iter().filter(|f| f.accepted());
+        known.extend(accepted.map(|f| f.id));
+        Ok(known)
     }
 
     async fn split_fixes(&self, round: u32, unverified: bool) -> Result<Vec<Id>> {
@@ -975,11 +992,11 @@ impl Stage<'_> {
                         .map(|&index| {
                             let f = &snap.findings[index];
                             format!(
-                                "{}: {}\nEvidence: {}\nSkeptic: {}",
+                                "{}: {}\nEvidence: {}{}",
                                 f.title,
                                 f.claim,
                                 f.evidence,
-                                f.verifier_note.as_deref().unwrap_or_default()
+                                skeptic_line(f.verifier_note.as_deref())
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1701,5 +1718,16 @@ fn parse_simple_command(seg: &str) -> Option<(Vec<String>, Vec<String>)> {
         None
     } else {
         Some((env, argv))
+    }
+}
+
+#[cfg(test)]
+mod skeptic_tests {
+    #[test]
+    fn a_finding_without_a_note_has_no_empty_line() {
+        for none in [None, Some(""), Some("  ")] {
+            assert_eq!(super::skeptic_line(none), "");
+        }
+        assert_eq!(super::skeptic_line(Some("seen ")), "\nSkeptic: seen");
     }
 }

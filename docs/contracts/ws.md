@@ -1885,10 +1885,12 @@ published on the streaming path, never through the internal bus.
   `unreported` to `input`, `output` or `both`. This includes a cost-only update.
   Numeric fields stay present for compatibility and may be partial. Show
   a lower bound only when positive counts are known.
-  Optional `cached_input_tokens` (reads), `cache_write_tokens` and `reasoning_tokens` preserve a
+  Optional `cached_input_tokens` (reads), `cache_write_tokens`, `cache_write_1h_tokens` (the part
+  of the writes kept for an hour, Claude) and `reasoning_tokens` preserve a
   reported zero. An absent counter means the provider did not supply it.
   Gemini, OpenCode and Antigravity report reasoning separately from output.
-  Codex and Claude include it in output. `provider_turn.turn_token_usage.cost_usd` is what the turn
+  Codex and Claude include it in output. `answered_by` is the model that answered, as the
+  provider named it (`claude-opus-5-6` for a turn asked for `opus`). `provider_turn.turn_token_usage.cost_usd` is what the turn
   cost where the provider says (Claude `total_cost_usd`, ACP
   `usage_update.cost`, pi `usage.cost.total` — each the difference of a
   running total). A `dynamic_tool` item may list `image_files` (paths served

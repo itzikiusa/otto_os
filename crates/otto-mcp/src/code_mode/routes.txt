@@ -788,6 +788,7 @@ GET /workspaces/{wid}/browser/tabs	ws viewer · Browser View · — · BrowserTa
 GET /workspaces/{wid}/db/dashboards	ws viewer · — · Dashboard[]
 GET /workspaces/{wid}/db/saved-queries	ws viewer · — · SavedQuery[] — each carries builder (the visual builder's canvas, opaque JSON, or null for a text query)
 GET /workspaces/{wid}/db/widgets	ws viewer · — · Widget[]
+GET /workspaces/{wid}/factory/branches
 GET /workspaces/{wid}/factory/items
 GET /workspaces/{wid}/factory/repos
 GET /workspaces/{wid}/factory/runs

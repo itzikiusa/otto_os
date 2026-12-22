@@ -241,7 +241,6 @@ impl Factory {
                         Some(FactoryStage::Spec),
                     )
                     .await?;
-                self.drop_files(id).await;
                 self.resume_queue(&item.workspace_id, Some(&item.id)).await;
             }
             // Stored all the same, so never a second one: `settle_claims`
@@ -337,7 +336,7 @@ impl Factory {
 
     /// Who the item's run starts for, checked again now: they may have lost
     /// the workspace since they asked.
-    async fn starter(&self, item: &ItemRow) -> Result<(User, StartAs)> {
+    pub(crate) async fn starter(&self, item: &ItemRow) -> Result<(User, StartAs)> {
         let who = item.starts_for();
         let gone = |_| Error::Forbidden("who asked for this item is no longer here".into());
         let user = (otto_state::UsersRepo::new(self.ctx.pool())
