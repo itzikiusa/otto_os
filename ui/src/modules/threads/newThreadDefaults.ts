@@ -1,9 +1,10 @@
 // The new-thread stage's pure rules (NewThreadStage.svelte, NewThreadMetaRow,
 // newThreadMenus.ts): which folder a new thread starts in until the person
 // picks one, what a folder is called, which open threads already work in a
-// checkout, and the one caution next to the access chip. Import-free (types
-// only), unit-tested in unit/threadsStage.test.ts.
+// checkout, and the one caution next to the access chip. Pure, unit-tested in
+// unit/threadsStage.test.ts.
 import type { RuntimeAccessMode } from '../../lib/api/types';
+import { isOttoWorktree } from '../../lib/flowWorktree.ts';
 
 const norm = (p: string | null | undefined): string => (p ?? '').trim().replace(/\/+$/, '');
 
@@ -47,10 +48,12 @@ export interface StageFolderInput {
 
 /** The folder a new thread starts in until the person picks one. Re-derived
  *  whenever its inputs change, so a workspace that loads after the stage opens
- *  still wins over the home folder. */
-export function defaultStageFolder(i: StageFolderInput): { path: string; kind: StageFolderKind } {
+ *  still wins over the home folder. A folder Otto made for a run's agents is
+ *  never one: it is deleted with the run. */
+export function defaultStageFolder(input: StageFolderInput): { path: string; kind: StageFolderKind } {
+  const i = { ...input, repos: input.repos.filter((r) => !isOttoWorktree(r.path)), recentCwds: input.recentCwds.filter((c) => !isOttoWorktree(c)) };
   const home = norm(i.homePath) || '~';
-  const last = norm(i.lastProject);
+  const last = isOttoWorktree(i.lastProject) ? '' : norm(i.lastProject);
   if (!i.workspace) {
     return last && last !== home ? { path: last, kind: 'last' } : { path: home, kind: 'home' };
   }

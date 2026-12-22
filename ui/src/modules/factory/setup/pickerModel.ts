@@ -1,7 +1,8 @@
 // The searchable pickers of the New work item page (repository, branch,
 // flow): their rows, the words under a name, and arrow-key moves over the
-// choosable rows. Import-free apart from types, so node:test covers it.
+// choosable rows. Pure, so node:test covers it.
 import type { FactoryRepo, FactoryRepoSource, FlowPreset } from '../../../lib/api/types';
+import { isOttoWorktree } from '../../../lib/flowWorktree.ts';
 
 export interface PickerRow<T = unknown> {
   id: string;
@@ -26,11 +27,26 @@ export const REPO_GROUPS: readonly { source: FactoryRepoSource; label: string }[
 
 const tilde = (p: string): string => p.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
 
-/** Rows in the daemon's order inside each group, groups in the fixed order. */
+/** Repositories whose name or path holds every word, in any order. */
+export function reposMatching(repos: readonly FactoryRepo[], q: string): FactoryRepo[] {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  return repos.filter((r) => words.every((w) => `${r.name} ${r.path}`.toLowerCase().includes(w)));
+}
+/** "Searched in ~/code, ~/work and 3 more folders", or null when nothing was. */
+export function searchedIn(roots: readonly string[], most = 6): string | null {
+  if (!roots.length) return null;
+  const shown = roots.slice(0, roots.length > most + 1 ? most : roots.length).map(tilde);
+  const rest = roots.length - shown.length;
+  const last = rest ? `${rest} more folders` : shown.length > 1 ? shown.pop()! : null;
+  return `Searched in ${shown.join(', ')}${last ? ` and ${last}` : ''}.`;
+}
+
+/** Rows in the daemon's order inside each group, groups in the fixed order.
+ *  A folder Otto made for its agents is not one, also when it was registered. */
 export function repoRows(repos: readonly FactoryRepo[]): PickerRow<FactoryRepo>[] {
   return REPO_GROUPS.flatMap(({ source, label }) =>
     repos
-      .filter((r) => r.source === source)
+      .filter((r) => r.source === source && !isOttoWorktree(r.path))
       .map((r) => ({
         id: r.path,
         group: label,

@@ -13,13 +13,15 @@
     open: boolean;
     disabled?: boolean;
     testid?: string;
+    /** The id of what is wrong with the choice; the button is then marked. */
+    describedby?: string;
     el?: HTMLButtonElement;
     onclick: () => void;
   }
-  let { label, title, detail = null, path = false, icon, placeholder = false, open, disabled = false, testid, el = $bindable(), onclick }: Props = $props();
+  let { label, title, detail = null, path = false, icon, placeholder = false, open, disabled = false, testid, describedby, el = $bindable(), onclick }: Props = $props();
 </script>
 
-<button bind:this={el} type="button" class="pb" class:two={!!detail} aria-haspopup="dialog" aria-expanded={open} title={detail ?? title} {disabled} data-testid={testid} {onclick}
+<button bind:this={el} type="button" class="pb" class:two={!!detail} class:bad={!!describedby} aria-describedby={describedby} aria-haspopup="dialog" aria-expanded={open} title={detail ?? title} {disabled} data-testid={testid} {onclick}
   onkeydown={(e) => { if (e.key === 'ArrowDown' && !open) { e.preventDefault(); onclick(); } }}>
   {#if icon}<Icon name={icon} size={16} />{/if}
   <span class="pb-text">
@@ -60,6 +62,9 @@
     outline: none;
     border-color: var(--accent-text);
     box-shadow: 0 0 0 3px var(--accent-soft-strong);
+  }
+  .pb.bad {
+    border-color: var(--danger);
   }
   .pb:disabled {
     opacity: var(--disabled-opacity);
