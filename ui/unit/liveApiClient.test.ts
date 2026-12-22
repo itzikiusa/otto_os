@@ -78,6 +78,38 @@ test('a run started elsewhere appears in the open run list; the older pages stay
   assert.equal(h.v.runsError, null);
 });
 
+test('the end of a run is read even when it is told during a read of the list', async () => {
+  const h = client();
+  h.answers['automation-runs'] = () => [];
+  await h.v.loadAutomationRuns('au');
+  const slow = deferred<unknown>();
+  h.answers['automation-runs'] = () => slow.promise;
+  h.v.noteRunProgress('r', 'running', 'au');
+  await h.tick();
+  h.v.noteRunProgress('r', 'passed', 'au'); // the read on the wire may predate this
+  h.answers['automation-runs'] = () => [run('r')];
+  slow.resolve([{ ...run('r'), status: 'running' }]);
+  await settle(); await settle();
+  await h.tick();
+  assert.equal(h.v.automationRuns[0].status, 'passed');
+  h.reads.length = 0;
+  await h.tick();
+  assert.deepEqual(h.reads, [], 'and then it is quiet');
+});
+
+test('a step told while the run list loads for the first time is read after it', async () => {
+  const h = client(), first = deferred<unknown>();
+  h.answers['automation-runs'] = () => first.promise;
+  const loading = h.v.loadAutomationRuns('au');
+  h.v.noteRunProgress('r', 'passed', 'au');
+  await h.tick();
+  first.resolve([{ ...run('r'), status: 'running' }]);
+  await loading;
+  h.answers['automation-runs'] = () => [run('r')];
+  await h.tick();
+  assert.equal(h.v.automationRuns[0].status, 'passed');
+});
+
 test('cookies: a quiet read has no loading state and keeps the rows on failure', async () => {
   const h = client();
   h.answers.cookies = () => [{ name: 'a' }];

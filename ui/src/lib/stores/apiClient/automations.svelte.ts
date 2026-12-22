@@ -262,12 +262,19 @@ export class ApiAutomations {
   }
 
   private runsTimer: ReturnType<typeof setTimeout> | null = null;
+  /** An event came during a read that may have begun before it. */
+  private runsBehind = false;
   /** The run list on screen may be behind: read its first page again, at most
    *  about once a second (a run reports every step), never two at a time. */
   runsChanged(): void {
-    if (!this.runsFor || this.runsTimer !== null) return;
+    if (!this.runsFor) return;
+    if (this.runsTimer !== null) { this.runsBehind = true; return; }
     this.runsTimer = setTimeout(() => {
-      void this.refreshRunsQuietly().finally(() => { this.runsTimer = null; });
+      this.runsBehind = false;
+      void this.refreshRunsQuietly().finally(() => {
+        this.runsTimer = null;
+        if (this.runsBehind) this.runsChanged();
+      });
     }, RUNS_REFRESH_MS);
   }
 
@@ -275,7 +282,8 @@ export class ApiAutomations {
    *  loading state, and a failed read keeps the list. */
   private async refreshRunsQuietly(): Promise<void> {
     const base = this.host.base(), automationId = this.runsFor;
-    if (!base || !automationId || this.runsLoading) return;
+    if (!base || !automationId) return;
+    if (this.runsLoading) { this.runsBehind = true; return; }
     const ownsWorkspace = this.host.workspaceOwner(), generation = this.runsGeneration;
     try {
       const page = await api.get<ApiAutomationRun[]>(`${base}/automation-runs?${new URLSearchParams({ automation_id: automationId })}`, undefined, { noDedupe: true });
