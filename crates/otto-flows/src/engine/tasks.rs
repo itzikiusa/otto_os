@@ -1275,7 +1275,7 @@ impl Stage<'_> {
                         if self.live(snap) {
                             snap.questions.push(q);
                             wait_for_human(snap, &self.step.id, Some(&task.id));
-                            checkpoint(out, &self.key(&job), &(&id, files));
+                            checkpoint(out, &self.key(&job), (&id, files));
                         }
                         Ok(())
                     })
