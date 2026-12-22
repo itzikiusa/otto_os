@@ -34,6 +34,8 @@ export async function mountScript(path: URL, opts: {
       if (!(spec in opts.imports) && !spec.endsWith('.svelte')) missing.push(spec);
       const from = `__stubs[${JSON.stringify(spec)}]`;
       if (!what) return '';
+      const both = /^(\w+)\s*,\s*(\{[\s\S]*\})$/.exec(what);
+      if (both) return `const ${both[1]} = ${from}?.default; const ${both[2].replace(/\bas\b/g, ':')} = ${from} ?? {};`;
       return what.startsWith('{') ? `const ${what.replace(/\bas\b/g, ':')} = ${from};` : `const ${what} = ${from}?.default;`;
     });
   if (missing.length) throw new Error(`componentScript: no stub for ${missing.join(', ')}`);

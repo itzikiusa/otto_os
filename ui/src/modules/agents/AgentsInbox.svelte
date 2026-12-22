@@ -171,7 +171,7 @@
   const branchOf = (s: Session): string | null =>
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
   const repoIdOf = (s: Session): string | null => (s.archived ? null : (findRepoByPath(s.cwd, repoByPath)?.id ?? null));
-  // Each rendered row keeps its own repo live. The search matches branch names
+  // Each row on screen keeps its own repo live. The search matches branch names
   // of rows further down too.
   useRepoStatuses(() => (query.trim() ? [...ptyRows, ...threadRows].map(repoIdOf) : []));
   const matchesText = $derived(sessionMatcher(query, wsName, branchOf));

@@ -355,10 +355,10 @@ follow repositories added or removed in any window and any workspace; a tab
 whose repository was removed closes with a short message. On the landing page
 the rows on screen show their state ("3 files changed") without being opened.
 The branch names on **Agents** and **Threads** rows come from the same source,
-so a `git checkout` renames them at once. One view keeps up to 24 repositories
-live, and the daemon watches 32 at a time (least recently used first out); past
-that a row shows its last known state until it is opened. After a lost
-connection, a daemon restart or a sleep, everything on screen is read again once.
+so a `git checkout` renames them at once. All lists of a window together keep
+up to 24 repositories live, and the daemon watches 32 at a time (least recently
+used first out); past that a row shows its last known state until it is opened.
+After a lost connection, a daemon restart or a sleep, everything on screen is read again once.
 
 **Forge reads are cached.** PR list, PR detail (comments, reviews,
 discussions), PR commits and CI reads go through a per-account ETag cache: a
