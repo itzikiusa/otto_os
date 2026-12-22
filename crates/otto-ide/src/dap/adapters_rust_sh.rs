@@ -386,10 +386,7 @@ async fn compile_rust_debug_artifact(
             cargo_args.insert(0, format!("+{tc}"));
         }
     }
-    let mut cargo_env = env.clone();
-    if req.target.kind == IdeTargetKind::Local && !cargo_env.contains_key("CARGO_INCREMENTAL") {
-        cargo_env.insert("CARGO_INCREMENTAL".into(), "1".into());
-    }
+    let cargo_env = debug_build_env(env, req.target.kind == IdeTargetKind::Local);
     let bp_target_hint = if want_test && req.launch.test_name.is_none() {
         derive_breakpoint_integration_test_hint(&cargo_cwd, &req.breakpoints)
     } else {
@@ -457,6 +454,23 @@ async fn compile_rust_debug_artifact(
         super::rust_build_cache::store_cached_rust_artifact(stamp, exe.clone());
     }
     Ok(exe)
+}
+
+/// The environment of the build a Debug start makes. A `debug = "line-tables-only"`
+/// (or `0`) in a cargo config or manifest leaves lldb without a single local
+/// variable, so this build asks for full debug info; the person's own builds and
+/// files stay as they are. A value set in the environment on purpose wins.
+fn debug_build_env(env: &BTreeMap<String, String>, local: bool) -> BTreeMap<String, String> {
+    let mut out = env.clone();
+    let mut default = |key: &str, value: &str| {
+        out.entry(key.into()).or_insert_with(|| value.into());
+    };
+    default("CARGO_PROFILE_DEV_DEBUG", "2");
+    default("CARGO_PROFILE_TEST_DEBUG", "2");
+    if local {
+        default("CARGO_INCREMENTAL", "1");
+    }
+    out
 }
 
 /// The cargo selector that builds exactly `program`'s target (`cargo build` only takes a
@@ -527,7 +541,73 @@ fn find_cargo_dir(
 
 #[cfg(test)]
 mod tests {
-    use super::debug_target_selector;
+    use std::collections::BTreeMap;
+
+    use super::{debug_build_env, debug_target_selector};
+
+    #[test]
+    fn debug_builds_ask_for_full_debug_info() {
+        let shell = BTreeMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
+        let env = debug_build_env(&shell, true);
+        assert_eq!(env["CARGO_PROFILE_DEV_DEBUG"], "2");
+        assert_eq!(env["CARGO_PROFILE_TEST_DEBUG"], "2");
+        assert_eq!(env["CARGO_INCREMENTAL"], "1");
+        assert_eq!(env["PATH"], "/usr/bin");
+        // Over SSH too, but the incremental default is for this computer only.
+        let remote = debug_build_env(&shell, false);
+        assert_eq!(remote["CARGO_PROFILE_DEV_DEBUG"], "2");
+        assert!(!remote.contains_key("CARGO_INCREMENTAL"));
+        // A value the person set in the environment is kept.
+        let own = BTreeMap::from([("CARGO_PROFILE_DEV_DEBUG".to_string(), "1".to_string())]);
+        assert_eq!(debug_build_env(&own, true)["CARGO_PROFILE_DEV_DEBUG"], "1");
+    }
+
+    /// The build itself, under a config (in a CARGO_HOME of its own) that keeps
+    /// line tables only: a Debug start gets full debug info, a plain build does not.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // a test thread, not a tokio worker
+    fn full_debug_info_wins_over_a_line_tables_only_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, home) = (tmp.path().join("app"), tmp.path().join("home"));
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[profile.dev]\ndebug = \"line-tables-only\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let debuginfo = |env: &BTreeMap<String, String>| {
+            let out = std::process::Command::new(env!("CARGO"))
+                .args(["build", "--offline", "-v"])
+                .current_dir(&app)
+                .env_remove("CARGO_PROFILE_DEV_DEBUG")
+                .env_remove("CARGO_PROFILE_TEST_DEBUG")
+                .env("CARGO_HOME", &home)
+                .env("CARGO_TARGET_DIR", tmp.path().join("target"))
+                .envs(env)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{log}");
+            log.split_whitespace()
+                .find_map(|w| w.strip_prefix("debuginfo="))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            debuginfo(&BTreeMap::new()).as_deref(),
+            Some("line-tables-only")
+        );
+        assert_eq!(
+            debuginfo(&debug_build_env(&BTreeMap::new(), true)).as_deref(),
+            Some("2")
+        );
+    }
 
     #[test]
     fn debug_build_selects_the_files_own_cargo_target() {

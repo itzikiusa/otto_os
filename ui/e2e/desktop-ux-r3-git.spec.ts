@@ -227,8 +227,20 @@ test('request changes: the sheet gives way to the confirm, the header says it is
   await expect(panel.getByLabel('What needs to change')).toHaveValue('Please cover the retry failure');
   await expect(review).toBeEnabled();
   pending = undefined;
-  await panel.getByRole('button', { name: 'Request changes', exact: true }).click();
-  await page.getByRole('dialog', { name: /^Request changes on PR #1/ }).getByRole('button', { name: 'Request changes', exact: true }).click();
+  const again = async () => {
+    await panel.getByRole('button', { name: 'Request changes', exact: true }).click();
+    await page.getByRole('dialog', { name: /^Request changes on PR #1/ }).getByRole('button', { name: 'Request changes', exact: true }).click();
+  };
+  // A 503 may still have reached the forge: nothing more is sent until the
+  // person says it did not arrive, and the text stays.
+  const unsure = page.locator('.toast').filter({ hasText: 'Delivery unconfirmed' });
+  await again();
+  await expect(panel.getByLabel('What needs to change')).toHaveValue('Please cover the retry failure');
+  expect(pending).toBeUndefined();
+  await unsure.first().getByRole('button', { name: 'Record result…' }).click();
+  await page.getByRole('button', { name: 'It wasn’t sent', exact: true }).click();
+  await expect(unsure).toHaveCount(0);
+  await again();
   await expect.poll(() => !!pending).toBe(true);
   expect(pending!.request().postDataJSON().body).toBe('Please cover the retry failure');
   await pending!.fulfill({json: {}});

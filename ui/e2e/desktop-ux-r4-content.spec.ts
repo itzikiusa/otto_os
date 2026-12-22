@@ -84,7 +84,8 @@ for (const [theme, scheme, width, rtl] of [
     await page.screenshot({ path: `/tmp/otto-ux-r4-content-design-${theme}-${scheme}-${testInfo.project.name}.png` });
     if (width < 900) {
       expect((await page.locator('.stage-host').boundingBox())!.height).toBeGreaterThan(450);
-      await page.getByRole('button', { name: 'Show design details', exact: true }).click();
+      // Beside the stage from the start where both fit; a phone opens it on request.
+      if (width < 640) await page.getByRole('button', { name: 'Show design details', exact: true }).click();
       await expect(page.getByRole('tablist', { name: 'Details panel' })).toBeVisible();
       await page.getByTestId('design-tab-links').click();
       await page.getByRole('button', { name: 'Close Design details', exact: true }).click();
@@ -118,6 +119,8 @@ test('Snip creates edits selects moves and removes annotations using only the ke
   const id = (await r.json()).id; await ctx.dispose();
   const copies: string[] = [];
   await page.context().route(`**/snips/${id}/annotated`, route => {
+    // The editor also reads an earlier copy back when it opens.
+    if (route.request().method() !== 'POST') return route.fallback();
     copies.push(snipAnnotatedPng(route.request())); return route.fulfill({ json: { copied: true } });
   });
   await page.goto(`/#/snip/${id}`);
@@ -174,8 +177,9 @@ test('Product rejected autosave retains both artifacts through switching and res
   await page.locator('.sub-tab-strip .st', { hasText: 'Design' }).click();
   await openClassicArena(page);
   const select = async (name: string) => {
-    const panes = page.getByRole('tablist', { name: 'Design panes' });
-    if (await panes.isVisible()) await panes.getByRole('tab', { name: 'Assets', exact: true }).click();
+    // A phone shows one side at a time: the header's Back returns to the list.
+    const back = page.getByRole('button', { name: 'Back to Assets', exact: true });
+    if ((page.viewportSize()?.width ?? 0) < 640) await back.click();
     await page.locator('.mockup-row', { hasText: name }).click();
     await page.locator('.stage-toolbar .btn', { hasText: 'Source' }).click();
     await expect(page.locator('.code-view')).toBeVisible();

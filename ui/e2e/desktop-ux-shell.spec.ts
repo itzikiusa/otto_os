@@ -20,7 +20,7 @@ async function boot(page: Page, mobile = false): Promise<void> {
     localStorage.removeItem('otto_bar_spaces');
   }, workspaceId);
   await page.goto('/#/home');
-  await expect(page.getByRole('tab', { name: 'First', exact: true })).toBeVisible();
+  await expect(page.getByRole('tab', { name: '01 First', exact: true })).toBeVisible();
 }
 test('phone navigator owns focus and restores its trigger', async ({ page }) => {
   await boot(page, true);
@@ -51,7 +51,7 @@ test('Home space shortcuts do not act through a dialog', async ({ page }) => {
   await expect(dialog).toBeVisible();
   await dialog.getByRole('button', { name: 'Close', exact: true }).focus();
   await page.keyboard.press('ArrowRight');
-  await expect(page.getByRole('tab', { name: 'First', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: '01 First', exact: true })).toHaveAttribute('aria-selected', 'true');
 });
 test('⌘K search hits open their page (they used to do nothing)', async ({ page }) => {
   const { ctx, base } = await apiCtx();
@@ -61,8 +61,11 @@ test('⌘K search hits open their page (they used to do nothing)', async ({ page
   const palette = page.getByRole('dialog', { name: 'Command palette' });
   await expect(palette).toBeVisible();
   await palette.getByPlaceholder('Type a command…').fill('e2e-repo');
-  const hit = palette.locator('.pal-hit', { hasText: 'e2e-repo' }).first();
-  await expect(hit).toBeVisible({ timeout: 10_000 });
+  // The repository's own command carries the search hit's actions, so it is
+  // listed once (no second "e2e-repo" row under Results).
+  await expect(palette.getByRole('option', { name: /^Open repository e2e-repo/ }).first()).toBeVisible({ timeout: 10_000 });
+  await expect(palette.locator('.pal-hit', { hasText: 'e2e-repo' })).toHaveCount(0);
+  const hit = palette.locator('.pal-hit-actions').first();
   // Only actions with a handler are offered: a repository's Review opens its
   // review page (searchHitOpen.ts runHitPowerAction); no dead "Rerun".
   await expect(hit.locator('.pal-hit-btn', { hasText: 'Review' })).toHaveCount(1);
@@ -97,21 +100,21 @@ test('Needs you expands every source in place', async ({ page }) => {
   // 7 approvals: more than the 5 rows a section shows, whatever else needs
   // this workspace (notices no longer count as needs-you).
   await page.route('**/mcp/approvals?status=pending', (route) => route.fulfill({ json: Array.from({ length: 7 }, (_, i) => ({
-    id: `approval-${i}`, title: `Approval ${i + 1}`, created_at: new Date().toISOString(), workspace_id: workspaceId,
+    id: `approval-${i}`, title: `Approval ${i + 1}`, status: 'pending', created_at: new Date().toISOString(), workspace_id: workspaceId,
   })) }));
   await boot(page);
   const needs = page.locator('[data-card="needs"]');
   // The 7 approvals plus whatever else on the shared e2e daemon needs this
   // workspace (sessions other specs left waiting): 5 rows shown, the rest
   // behind one "N more" that matches the section's own count.
-  await expect(needs.getByRole('button', { name: /Approval 3/ })).toBeVisible();
+  await expect(needs.getByRole('button', { name: /^MCP Approval Approval 3/ })).toBeVisible();
   const more = needs.getByRole('button', { name: /^\d+ more$/ });
   await expect(more).toBeVisible();
   const count = async (l: import('@playwright/test').Locator) => Number(((await l.textContent()) ?? '').match(/\d+/)?.[0]);
   await expect.poll(async () => (await count(more)) + 5 - (await count(needs.locator('.sec-count')))).toBe(0);
   expect(await count(needs.locator('.sec-count'))).toBeGreaterThanOrEqual(7);
   await more.click();
-  await expect(needs.getByRole('button', { name: /Approval 7/ })).toBeVisible();
+  await expect(needs.getByRole('button', { name: /^MCP Approval Approval 7/ })).toBeVisible();
   await expect(page).toHaveURL(/#\/home$/);
 });
 

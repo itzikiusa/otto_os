@@ -164,7 +164,7 @@
     </div>
     <div class="pp-list" id="{uid}-list" role="listbox" aria-label={label} aria-busy={loading}>
       {#if error}
-        <LoadState what="the list" variant="compact" {error} {onretry} />
+        <LoadState what="the list" variant="compact" empty {error} {onretry} />
       {:else if !rows.length && loading}
         <div class="pp-state"><Skeleton rows={5} height={36} /></div>
       {:else if !rows.length}
