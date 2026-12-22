@@ -221,7 +221,7 @@
           <label class="rp-field">Fetch URL
             <input class="rp-in" dir="ltr" placeholder="https://github.com/owner/repo.git" disabled={!!busy} bind:value={form.url} oninput={clearTest} />
           </label>
-          <button type="button" class="btn small" disabled={!!busy || !form.url.trim() || check === 'busy'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
+          <button type="button" class="btn small" disabled={!!busy || !form.url.trim() || check === 'busy'} title={form.url.trim() ? undefined : 'Enter a URL first'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
         </div>
         {#if check && check !== 'busy'}
           {@const said = `${CHECK_TEXT[check.result] ?? 'Couldn’t connect'}${check.result !== 'reachable' && check.message ? ` — ${check.message}` : ''}`}
@@ -240,7 +240,7 @@
 
   {#snippet footer()}
     <button class="btn ghost" onclick={onclose}>Close</button>
-    <button class="btn primary" type="submit" form="rp-add-{repoId}" disabled={!!busy || !form.name.trim() || !form.url.trim()}>Add remote</button>
+    <button class="btn primary" type="submit" form="rp-add-{repoId}" disabled={!!busy || !form.name.trim() || !form.url.trim()} title={form.name.trim() && form.url.trim() ? undefined : 'Enter a name and a URL first'}>Add remote</button>
   {/snippet}
 </Modal>
 

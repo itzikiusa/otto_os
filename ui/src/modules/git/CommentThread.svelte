@@ -165,7 +165,7 @@
   {#if answers}<div class="cmt-answers dim" dir="auto">↪ replying to {answers}</div>{/if}
   {#if editing}
     <div class="cmt-actions">
-      <textarea dir="auto" class="input" rows="3" bind:value={editText} disabled={editBusy} aria-label="Edit comment" onkeydown={onEditKey} use:focusFirstField></textarea>
+      <textarea dir="auto" class="grow input" style:--min-rows={4} bind:value={editText} disabled={editBusy} aria-label="Edit comment" onkeydown={onEditKey} use:focusFirstField></textarea>
       {#if editError}<p class="reply-error" use:announceShown={{ text: `Couldn’t save the comment. ${editError}`, assertive: true }}>Couldn’t save the comment. {editError}</p>{/if}
       <div class="cmt-compose-foot">
         <span class="cmt-compose-hint dim">{prCommentPostHint(actions?.postTarget?.(), 'edit')}</span>
@@ -183,7 +183,7 @@
   {#if onreply || canResolve}
     <div class="cmt-actions">
       {#if replying}
-        <textarea dir="auto" class="input" rows="2" bind:value={replyText} disabled={busy} aria-label="Reply" placeholder="Reply…" onkeydown={onReplyKey} use:focusFirstField></textarea>
+        <textarea dir="auto" class="grow input" style:--min-rows={3} bind:value={replyText} disabled={busy} aria-label="Reply" placeholder="Reply…" onkeydown={onReplyKey} use:focusFirstField></textarea>
         {#if replyError}<p class="reply-error" use:announceShown={{ text: `Couldn’t post reply. ${replyError}`, assertive: true }}>Couldn’t post reply. {replyError} Try Reply again.</p>{/if}
         <div class="cmt-compose-foot">
           <span class="cmt-compose-hint dim">{prCommentPostHint(actions?.postTarget?.(), 'reply')}</span>
