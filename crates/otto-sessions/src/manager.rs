@@ -3441,16 +3441,7 @@ impl SessionManager {
                 self.transcript_roots_for(&session),
             )
             .await;
-            let _ = self
-                .repo
-                .merge_meta(
-                    &id,
-                    &serde_json::json!({
-                        "nested_provider": provider,
-                        "nested_cwd": cwd,
-                        "nested_pid": proc.pid,
-                    }),
-                )
+            self.record_nested_agent(&id, provider, &cwd, proc.pid)
                 .await;
             captured += 1;
             tracing::info!(
@@ -3463,6 +3454,19 @@ impl SessionManager {
             );
         }
         captured
+    }
+
+    /// Note on the row which agent CLI runs inside this shell, and tell the
+    /// open lists: they name, badge and offer the chat from it.
+    async fn record_nested_agent(&self, id: &Id, provider: &str, cwd: &str, pid: u32) {
+        let patch = serde_json::json!({
+            "nested_provider": provider,
+            "nested_cwd": cwd,
+            "nested_pid": pid,
+        });
+        if self.repo.merge_meta(id, &patch).await.is_ok() {
+            self.announce_meta_of(id).await;
+        }
     }
 
     /// The per-session submit mutex (created lazily; see `submit_locks`). Any
@@ -4060,6 +4064,13 @@ impl SessionManager {
             workspace_id: s.workspace_id.clone(),
             meta: s.meta.clone(),
         });
+    }
+
+    /// [`Self::announce_meta`] after a patch to the row's meta.
+    async fn announce_meta_of(&self, id: &Id) {
+        if let Ok(s) = self.repo.get(id).await {
+            self.announce_meta(&s);
+        }
     }
 
     /// Kill the PTY (if live) and mark the session exited.

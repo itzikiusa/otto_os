@@ -519,9 +519,16 @@ async fn sync_workspace_mcp_records_skipped_user_servers() {
         })
         .await
         .unwrap();
+    let mut events = mgr.events.subscribe();
     mgr.sync_workspace_mcp(&session, None, false).await;
     let meta = repo.get(&session.id).await.unwrap().meta;
     assert_eq!(meta["mcp_servers"], serde_json::json!(["jira"]));
+    // An open "MCP tools" dialog hears it, once.
+    assert_eq!(meta_events(&mut events, &session.id), vec![meta.clone()]);
+    // The same outcome at the next start says nothing.
+    let same = repo.get(&session.id).await.unwrap();
+    mgr.sync_workspace_mcp(&same, None, false).await;
+    assert!(meta_events(&mut events, &session.id).is_empty());
     let skipped = meta["mcp_skipped"].as_array().expect("skipped list");
     assert_eq!(skipped.len(), 1, "{meta}");
     assert_eq!(skipped[0]["server"], "broken");
@@ -533,12 +540,64 @@ async fn sync_workspace_mcp_records_skipped_user_servers() {
     );
     // Fixed and respawned: the stale list is cleared, not left behind.
     *source.0.lock().unwrap() = vec![spec("jira", &[])];
-    mgr.sync_workspace_mcp(&session, None, false).await;
+    mgr.sync_workspace_mcp(&same, None, false).await;
     let meta = repo.get(&session.id).await.unwrap().meta;
     assert!(
         meta.get("mcp_skipped").is_none_or(|v| v.is_null()),
         "{meta}"
     );
+    assert_eq!(meta_events(&mut events, &session.id), vec![meta]);
+}
+
+/// The `session_meta_updated` payloads for `id` waiting on `events`.
+fn meta_events(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    id: &Id,
+) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        if let Event::SessionMetaUpdated {
+            session_id, meta, ..
+        } = ev
+        {
+            if session_id == *id {
+                out.push(meta);
+            }
+        }
+    }
+    out
+}
+
+/// An agent CLI started inside a plain shell shows on every open list (its
+/// name, icon and Chat toggle read `meta.nested_provider`).
+#[tokio::test]
+async fn an_agent_found_in_a_shell_is_announced() {
+    let (mgr, repo, ws, user) = test_manager().await;
+    let session = repo
+        .create(NewSession {
+            workspace_id: ws.id.clone(),
+            kind: SessionKind::Agent,
+            provider: "shell".into(),
+            title: "Terminal".into(),
+            cwd: "/tmp".into(),
+            provider_session_id: None,
+            connection_id: None,
+            created_by: user,
+            meta: serde_json::json!({ "browser": true }),
+        })
+        .await
+        .unwrap();
+    let mut events = mgr.events.subscribe();
+    mgr.record_nested_agent(&session.id, "claude", "/tmp/x", 42)
+        .await;
+    let seen = meta_events(&mut events, &session.id);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["nested_provider"], "claude");
+    assert_eq!(seen[0]["browser"], true, "the whole meta, not a patch");
+    // A session removed meanwhile: nothing to say.
+    mgr.record_nested_agent(&"gone".to_string(), "claude", "/tmp/x", 42)
+        .await;
+    assert!(events.try_recv().is_err());
 }
 
 /// pi reads none of the launcher files: a pi spawn gets `-e <private

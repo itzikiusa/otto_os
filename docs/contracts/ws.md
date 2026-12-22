@@ -790,7 +790,8 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 - `session_created` — a session was created (by any client or the orchestrator); carries
   the full `Session`.
 - `session_meta_updated` — a session's `meta` changed; carries the full merged `meta`
-  object so clients update their cached session in place (e.g. live handover-progress flags).
+  object so clients update their cached session in place (e.g. live handover-progress flags,
+  the agent found running inside a plain shell, the MCP servers a start left out).
 - `session_renamed` — a session's `title` changed; carries the new `title` so clients
   update their cached session in place. Emitted on a user rename
   (`PATCH /sessions/{id}`, `meta.title_source = "user"`) and by the background
