@@ -73,10 +73,13 @@ test.describe('Panels — desktop', () => {
     await expect(panel.getByText('README.md', { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(panel.getByText('src', { exact: true })).toBeVisible();
 
-    // Add a second file section and confirm counter increments cleanly.
-    await expect(panel.locator('.fp-count')).toHaveText('1 / 4');
+    // One section keeps its controls in its own ⋯; a second brings the counter.
+    await expect(panel.locator('.fp-count')).toHaveCount(0);
+    await panel.getByRole('button', { name: 'Folder actions', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Add file section', exact: true }).click();
+    await expect(panel.locator('.fp-count')).toHaveText('2 / 4 sections');
     await panel.getByRole('button', { name: 'Add file section', exact: true }).click();
-    await expect(panel.locator('.fp-count')).toHaveText('2 / 4');
+    await expect(panel.locator('.fp-count')).toHaveText('3 / 4 sections');
 
     // Expand `src` folder in the first tree and verify child file renders.
     await panel.getByText('src', { exact: true }).first().click();
@@ -90,7 +93,7 @@ test.describe('Panels — desktop', () => {
     await openRightPanelTab(page, 'Activity');
 
     const panel = page.locator('.rpanel');
-    const addBtn = panel.getByRole('button', { name: /add task/i });
+    const addBtn = panel.getByTestId('add-task-btn');
     await expect(addBtn).toBeVisible({ timeout: 15_000 });
     await addBtn.click();
 
@@ -176,9 +179,14 @@ test.describe('Panels — desktop', () => {
 
     // Switch to Info tab and verify session details render cleanly.
     await openRightPanelTab(page, 'Info');
-    await expect(panel.locator('.info-row .key', { hasText: 'Created' })).toBeVisible({ timeout: 15_000 });
-    // Title and status are the pane header's, the folder the details card's (design review 2, N3).
-    await expect(panel.locator('.info-row .key', { hasText: /^(Title|Status|Folder)$/ })).toHaveCount(0);
+    const info = panel.getByRole('tabpanel', { name: 'Info' });
+    for (const term of ['Provider', 'Started', 'ID', 'Folder']) {
+      await expect(info.locator('dt').getByText(term, { exact: true })).toBeVisible({ timeout: 15_000 });
+    }
+    await expect(info.locator('.session-title')).toHaveText('Panels E2E Session');
+    // The state in words.
+    await expect(info.getByTestId('info-status')).toHaveText(/^\s*(Idle|Working|Done|Stopped|Needs you)\s*$/);
+    await expect(info).not.toContainText('[object');
 
     // The open tabs are a keyboard strip: ← goes back to Outputs and shows it.
     const strip = page.getByTestId('rpanel-tabs');
