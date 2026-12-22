@@ -411,7 +411,12 @@ secret environment variable values stored in the macOS Keychain via
   `gradle`, `cargo_test`, `cargo_run`, `zig_build`, `zig_run`, `zig_test`, `cmake`, `ctest`, `cpp_run`, `make`, `meson`, `unreal`, `dotnet_build`, `dotnet_run`, `dotnet_test`, `node`, `npm`, `vitest`, `jest`, `playwright`, `karma`, `pytest`,
   `python`, `shell`, `compound`, `custom`), launched in the **Run** bottom dock
   (`POST /ide/runs`) with live output and structured test-result trees, or
-  stopped via `POST /ide/runs/{run_id}/stop`.
+  stopped via `POST /ide/runs/{run_id}/stop`. The panel's run picker also lists the
+  project's runs started in another window or on another device; choosing one shows
+  its output here. Nothing opens by itself.
+- Environments, run configurations, toolchains, plugins and scans changed in another
+  window show here without a reload (`resource_changed`). A form with unsaved edits
+  keeps them and offers **Load saved version**.
 - **Stop, then Stop again to kill.** Stop sends SIGTERM to a local run's whole
   process group and gives the program 30 s to shut down (a Go service can take
   ~15 s to drain); meanwhile the run says **Stopping…** and the Stop button turns
@@ -433,7 +438,8 @@ secret environment variable values stored in the macOS Keychain via
   output in the Run panel, a debugging one its debug session. ⋯ has **Save
   configuration** for a detected one (it then stays in the list) and **Edit
   configurations…**. Run states come from one `GET /ide/runs/events` stream
-  while the list is on screen (no polling). Filter, selection, scroll and
+  while the list is on screen (no polling; it reconnects by itself after a drop).
+  Filter, selection, scroll and
   collapsed groups are kept per project (local storage, the 40 most recent
   projects). On a phone each row has one action (Run, or Stop/Kill) plus ⋯.
   Saved configurations live in the daemon's database per project
@@ -937,7 +943,8 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   apply/revert arrows and an editable right-hand buffer, backed by a content-addressed
   daemon Local History journal that snapshots every save, refactor, and
   deletion so deleted files can be restored with 1 click from folder **Local
-  History (`Deleted`)**.
+  History (`Deleted`)**. An open Local History adds snapshots taken elsewhere every
+  few seconds; the snapshot and filter you chose stay.
 - **Rust: Clippy on save, Expand macro recursively.** Settings › Languages &
   Frameworks › Rust › **Check with Clippy on save** makes rust-analyzer's check
   on save run `cargo clippy` instead of `cargo check` (its `check.command`);
