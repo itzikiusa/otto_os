@@ -747,7 +747,7 @@ test('B3-UI-13: ApiClientStore.loadStorage cannot overwrite fresher applyRetenti
   const mod = loadSource(
     new URL('../src/lib/stores/apiClient.svelte.ts', import.meta.url),
     {
-      '../api/client': {
+      'lib/api/client': {
         api: {
           get: () => loadGate.promise,
           post: async () => ({ total_bytes: 5_000_000, history_bytes: 5_000_000, runs_bytes: 0 }),
@@ -756,7 +756,7 @@ test('B3-UI-13: ApiClientStore.loadStorage cannot overwrite fresher applyRetenti
       },
       'lib/api/scriptRunner': { runScript: async () => ({ logs: [], tests: [], envUpdates: {} }) },
       '../live': { appLive: { connected: () => false, subscribe: () => () => {}, onConnection: () => () => {}, onResync: () => () => {} } },
-      '../toast.svelte': { toasts: { error() {}, success() {}, info() {} } },
+      'lib/toast.svelte': { toasts: { error() {}, success() {}, info() {} } },
       'lib/stores/workspace.svelte': { ws: { currentId: 'ws-1', workspaces: [{ id: 'ws-1' }] } },
     },
     {},

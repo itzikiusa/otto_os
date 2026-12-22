@@ -5,6 +5,7 @@
 // SQL, running spinner, result preview, or error in real time.
 
 import type { Id, OttoEvent, QueryResult } from '../../api/types';
+import { api } from '../../api/client';
 import { estimateResultBytes, resultBudget } from '../db-result-budget';
 import { blankTab, rawResult } from './model';
 import type { ConnSnapshot, QueryTab, QueryTabAgent } from './model';
@@ -32,6 +33,8 @@ export interface DbMcpActivityItem {
 
 const MAX_ACTIVITIES = 100;
 const MAX_TRACKED_RUNS = 200;
+/** Said on a tab whose agent query the daemon no longer knows. */
+const RESULT_LOST = 'Otto lost touch with this agent query, so its result did not arrive. Ask the agent, or run it here.';
 
 export type McpActivityHost = Pick<
   DatabaseStore,
@@ -77,8 +80,44 @@ export class DbMcpActivityStore {
   /** Maps an in-flight `activity_id` to the `QueryTab.id` it started on. */
   private readonly tabByActivity = new Map<string, number>();
 
+  /** Calls from before this store existed are not news to it. */
+  private readonly since = Date.now();
+
   constructor(db: McpActivityHost) {
     this.db = db;
+  }
+
+  /** The event socket dropped: a call that ended meanwhile left its tab
+   *  "running", one that began is not shown at all. The daemon keeps the latest
+   *  state of recent calls; what is new since then goes through the usual
+   *  handler. A failed read changes nothing (the next reconnect asks again). */
+  async catchUp(): Promise<void> {
+    const running = this.activities.filter((a) => a.status === 'started');
+    const conns = new Set<Id>([...this.db.openConnIds, ...running.map((a) => a.connection_id)]);
+    await Promise.all(
+      [...conns].map(async (id) => {
+        let recent: DbMcpActivityEvent[];
+        try {
+          recent = await api.get<DbMcpActivityEvent[]>(`/connections/${encodeURIComponent(id)}/db/mcp-activity`);
+        } catch {
+          return;
+        }
+        if (!Array.isArray(recent)) return;
+        for (const ev of recent) {
+          const known = this.activities.find((a) => a.activity_id === ev.activity_id);
+          if (known ? known.status === ev.status : Date.parse(ev.ts) < this.since) continue;
+          // An event that arrived while this read was on the wire is newer.
+          if (known && known.status !== 'started') continue;
+          this.handleMcpActivity(ev);
+        }
+        const kept = new Set(recent.map((ev) => ev.activity_id));
+        for (const a of running) {
+          if (a.connection_id !== id || kept.has(a.activity_id)) continue;
+          if (this.activities.find((x) => x.activity_id === a.activity_id)?.status !== 'started') continue;
+          this.handleMcpActivity({ ...a, type: 'db_mcp_activity', status: 'error', error: RESULT_LOST });
+        }
+      }),
+    );
   }
 
   clear(): void {

@@ -36,6 +36,7 @@ import { ApiDrafts } from './apiClient/drafts.svelte';
 import { ApiSaves } from './apiClient/saves';
 import { ApiExecute } from './apiClient/execute.svelte';
 import { ApiCookies } from './apiClient/cookies.svelte';
+import { ApiStorageGauge } from './apiClient/storage.svelte';
 import { ApiCollectionsSync, type PostmanSyncSummary } from './apiClient/collectionsSync';
 import { importCurl, toCurl } from './apiClient/curl';
 import { ApiHome } from './apiClient/home.svelte';
@@ -57,6 +58,7 @@ export class ApiClientStore {
       }
       s.reconcileHistoryAfterReconnect();
       s.drafts.reloadAfterReconnect();
+      s.reloadRestAfterReconnect();
     });
   }
 
@@ -156,7 +158,7 @@ export class ApiClientStore {
     this.sshConnections = [];
     this.sshLoadedFor = null;
     this.autos.resetRuns();
-    this.storage = null; this.storageAt = null;
+    this.gauge.reset();
     this.tabSet.swapTo(wid);
   }
 
@@ -360,6 +362,16 @@ export class ApiClientStore {
       this.drafts.hydrateOpenTabs(this.workspaceOwner());
     } catch (e) { if (current()) this.refreshFailed('requests', 'requests', this.collections.length === 0 && this.requests.length === 0, e); }
   }
+  /** Events were lost: the environments and automations changed meanwhile are
+   *  read too (a list never loaded has nothing to catch up on). */
+  private reloadRestAfterReconnect(): void {
+    const wid = this.wsId();
+    if (!wid) return;
+    if (this.listsSettledFor === wid) void this.loadEnvironments();
+    const base = this.base();
+    if (base && this.automationsLoadedAt?.base === base) void this.loadAutomations({ force: true, quiet: true });
+    this.autos.runsChanged();
+  }
   async loadEnvironments(): Promise<void> {
     const current = this.listOwner('environments'), base = this.base();
     if (!base) return;
@@ -418,49 +430,12 @@ export class ApiClientStore {
     void this.historyRefresh.request(entryId);
   }
 
-  // ── Storage gauge (perf2 N2) ──────────────────────────────────────────────
-  /** What this workspace's history + automation runs occupy (History list). */
-  storage: ApiClientStorage | null = $state.raw(null);
-  private storageAt: { wid: Id; at: number } | null = null;
-  private storageSeq = 0;
-
-  /** Load the gauge (at most once a minute per workspace; the daemon caches
-   *  it too). Best-effort: no gauge just hides the line. */
-  async loadStorage(opts: { force?: boolean } = {}): Promise<void> {
-    const wid = this.wsId();
-    const base = this.base();
-    if (!wid || !base) return;
-    if (!opts.force && this.storageAt?.wid === wid && Date.now() - this.storageAt.at < RELOAD_FRESH_MS) return;
-    const seq = ++this.storageSeq;
-    this.storageAt = { wid, at: Date.now() };
-    try {
-      const s = await api.get<ApiClientStorage>(`${base}/storage`);
-      if (seq === this.storageSeq && this.wsId() === wid) this.storage = s;
-    } catch {
-      if (seq === this.storageSeq && this.wsId() === wid) this.storage = null;
-    }
-  }
-
-  /** Apply the workspace's (just saved) retention now and refresh the gauge
-   *  and the history list. Only deletes what the configured limits say. */
-  async applyRetention(): Promise<boolean> {
-    const wid = this.wsId();
-    const base = this.base();
-    if (!wid || !base) return false;
-    ++this.storageSeq;
-    try {
-      const s = await api.post<ApiClientStorage>(`${base}/storage/prune`, {});
-      if (this.wsId() !== wid) return true;
-      ++this.storageSeq;
-      this.storage = s;
-      this.storageAt = { wid, at: Date.now() };
-      void this.historyRefresh.request();
-      return true;
-    } catch (e) {
-      toasts.error('Couldn’t apply retention', loadErrorText(e));
-      return false;
-    }
-  }
+  // ── Storage gauge + retention: ./apiClient/storage.svelte.ts ─────────────
+  readonly gauge: ApiStorageGauge = new ApiStorageGauge(this);
+  get storage(): ApiClientStorage | null { return this.gauge.storage; }
+  loadStorage(opts: { force?: boolean } = {}): Promise<void> { return this.gauge.loadStorage(opts); }
+  refreshStorage(): Promise<boolean> { return this.gauge.refreshStorage(); }
+  applyRetention(): Promise<boolean> { return this.gauge.applyRetention(); }
 
   // ── Changes made elsewhere (perf2 N4 / A14) ───────────────────────────────
   private changeQueue: { kinds: Set<string>; requests: Map<Id, boolean>; wid: Id } | null = null;
@@ -517,7 +492,7 @@ export class ApiClientStore {
     if (q.kinds.has('collection')) await this.loadCollections();
     if (q.kinds.has('environment')) await this.loadEnvironments();
     if (q.kinds.has('automation')) {
-      if (this.automationsLoadedAt?.base === base) await this.loadAutomations({ force: true });
+      if (this.automationsLoadedAt?.base === base) await this.loadAutomations({ force: true, quiet: true });
       else this.automationsLoadedAt = null;
     }
   }
@@ -531,6 +506,7 @@ export class ApiClientStore {
   get cookiesLoading(): boolean { return this.cookieJar.cookiesLoading; }
   get cookiesError(): string | null { return this.cookieJar.cookiesError; }
   loadCookies(): Promise<void> { return this.cookieJar.loadCookies(); }
+  refreshCookies(): Promise<boolean> { return this.cookieJar.loadCookies(true); }
   clearCookies(): Promise<void> { return this.cookieJar.clearCookies(); }
   secureAll(): Promise<void> { return this.cookieJar.secureAll(); }
 
@@ -748,10 +724,10 @@ export class ApiClientStore {
   private get automationsLoadedAt(): { base: string; at: number } | null { return this.autos.automationsLoadedAt; }
   private set automationsLoadedAt(v: { base: string; at: number } | null) { this.autos.automationsLoadedAt = v; }
 
-  loadAutomations(opts: { force?: boolean } = {}): Promise<void> { return this.autos.loadAutomations(opts); }
+  loadAutomations(opts: { force?: boolean; quiet?: boolean } = {}): Promise<void> { return this.autos.loadAutomations(opts); }
   saveAutomation(req: UpsertApiAutomationReq, id?: Id): Promise<ApiAutomation | null> { return this.autos.saveAutomation(req, id); }
   deleteAutomation(id: Id): Promise<boolean> { return this.autos.deleteAutomation(id); }
-  noteRunProgress(runId: Id, status?: string): void { this.autos.noteRunProgress(runId, status); }
+  noteRunProgress(runId: Id, status?: string, automationId?: Id): void { this.autos.noteRunProgress(runId, status, automationId); }
   getAutomationRun(id: Id): Promise<ApiAutomationRun | null> { return this.autos.getAutomationRun(id); }
   loadAutomationRuns(automationId?: Id, before?: Id): Promise<void> { return this.autos.loadAutomationRuns(automationId, before); }
   loadOlderAutomationRuns(automationId: Id, before: Id) { return this.autos.loadOlderAutomationRuns(automationId, before); }

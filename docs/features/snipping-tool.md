@@ -65,7 +65,8 @@ See the authoritative table in [`docs/contracts/api.md`](../contracts/api.md)
 (§ Snips). Summary: `POST /snips/capture`, `POST /snips` (upload), `GET /snips`,
 `GET /snips/{id}/image`, `GET+POST /snips/{id}/annotated`,
 `POST /snips/{id}/copy`, `DELETE /snips/{id}`. Feature gate: **Agents**
-(GET = View, mutations = Edit). No WS events. Storage:
+(GET = View, mutations = Edit). An annotated copy saved or a snip deleted sends
+the id-less `resource_changed` kind `snip`. Storage:
 `<data_dir>/snips/{id}.png` + `{id}.annotated.png` + `{id}.json` (no SQLite);
 the bytes last placed on the clipboard are mirrored to
 `<data_dir>/snips/clipboard-last.png`.
@@ -79,6 +80,10 @@ the bytes last placed on the clipboard are mirrored to
 - Editor state is **in-memory per editing session**: reopening a snip shows the
   original image plus a fresh canvas (the flattened PNG is the durable
   artifact and stays on `GET /snips/{id}/annotated`).
+- The same snip open in two windows: an editor with no annotations of its own
+  takes the version saved in the other window; one with annotations keeps them
+  and says so (the last window to save still wins). A snip deleted elsewhere is
+  reported at once.
 - One interactive capture at a time (a concurrent request gets a 409).
 - Clipboard writes are best-effort: on failure the snip is still saved and the
   response carries `copied:false` (the editor chip shows “Copy failed”).

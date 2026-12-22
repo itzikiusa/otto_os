@@ -116,6 +116,8 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/workspaces/{}/mcp/servers",
             "/mcp/servers/{}",
             "/mcp/servers/{}/oauth",
+            "/mcp/servers/{}/discover",
+            "/mcp/servers/{}/health",
             "/mcp/tools/{}",
             "/workspaces/{}/mcp-servers",
             "/mcp-servers/{}",
@@ -140,6 +142,18 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
     ResourceRule {
         kind: "mcp_auto_approve",
         routes: &["/mcp/auto-approve", "/mcp/auto-approve/{}"],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "mcp_otto_server",
+        routes: &["/mcp/otto-server", "/workspaces/{}/mcp/session-attach"],
+        scope: Path,
+    },
+    // Sent by the MCP service itself (`otto-server/src/live_cues.rs`): no
+    // route stands for a governed call's audit row.
+    ResourceRule {
+        kind: "mcp_audit",
+        routes: &[],
         scope: Path,
     },
     ResourceRule {
@@ -270,6 +284,33 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/workspaces/{}/db/widgets",
             "/db/widgets/{}",
         ],
+        scope: Path,
+    },
+    // Sent by the DB Explorer itself (`live_cues.rs`): agents, multi-runs and
+    // imports write history and change schemas too, not only the query route.
+    ResourceRule {
+        kind: "db_history",
+        routes: &[],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "db_schema",
+        routes: &[],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "connection_check",
+        routes: &["/connections/{}/test", "/connections/{}/db/test"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "api_cookie",
+        routes: &["/workspaces/{}/api-client/cookies"],
+        scope: Actor,
+    },
+    ResourceRule {
+        kind: "snip",
+        routes: &["/snips/{}", "/snips/{}/annotated"],
         scope: Path,
     },
     ResourceRule {

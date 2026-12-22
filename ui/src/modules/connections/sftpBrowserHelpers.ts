@@ -195,3 +195,11 @@ export async function uploadWithOverwrite(
     }
   }
 }
+
+/** The listing's columns, in order. */
+export const SORT_COLS: { col: SortCol; label: string; cls: string }[] = [
+  { col: 'name', label: 'Name', cls: 'name' },
+  { col: 'size', label: 'Size', cls: 'size' },
+  { col: 'mtime', label: 'Modified', cls: 'mtime' },
+  { col: 'perms', label: 'Perms', cls: 'perms mono' },
+];

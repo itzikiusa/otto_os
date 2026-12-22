@@ -15,6 +15,7 @@
 mod changes;
 mod completion;
 pub mod ide_watch;
+mod live;
 mod meta_cache;
 mod metadata;
 mod multirun;
@@ -23,6 +24,7 @@ pub mod process_list;
 mod read_only_guard;
 mod validation;
 
+pub use live::DbChange;
 use meta_cache::{GraphCache, TtlCache};
 
 #[cfg(test)]
@@ -476,6 +478,10 @@ pub struct DbViewerService {
     native_grants_cache: Arc<TtlCache<Vec<crate::native_access::NativeGrant>>>,
     /// Off-critical-path query history writer with batched 64-insert pruning.
     history_writer: Arc<meta_cache::HistoryWriter>,
+    /// Tells the daemon what open pages must re-read (see [`Self::on_change`]).
+    changes: live::ChangeHook,
+    /// The last agent DB activities, for a page that missed their events.
+    activity: live::ActivityLog,
 }
 
 /// How long an enforced connection's completion snapshot is reused. Policy
@@ -689,9 +695,11 @@ impl DbViewerService {
         secrets: Arc<dyn SecretStore>,
         repo: DbExplorerRepo,
     ) -> Self {
+        let changes = live::ChangeHook::default();
         let history_writer = Arc::new(meta_cache::HistoryWriter::new(
             repo.clone(),
             connections.pool(),
+            changes.clone(),
         ));
         Self {
             connections,
@@ -721,7 +729,27 @@ impl DbViewerService {
             policy_cache: Arc::new(crate::access::PolicyCache::default()),
             native_grants_cache: Arc::new(TtlCache::new(NATIVE_GRANTS_CACHE_TTL, 128)),
             history_writer,
+            changes,
+            activity: live::ActivityLog::default(),
         }
+    }
+
+    /// Install the listener for changes open pages show (first call wins).
+    pub fn on_change(&self, f: impl Fn(DbChange) + Send + Sync + 'static) {
+        self.changes.set(f);
+    }
+
+    /// Remember an agent activity's latest state ([`Event::DbMcpActivity`]).
+    ///
+    /// [`Event::DbMcpActivity`]: otto_core::event::Event::DbMcpActivity
+    pub fn note_activity(&self, ev: otto_core::event::Event) {
+        self.activity.note(ev);
+    }
+
+    /// The remembered activities on a connection, oldest first. The caller
+    /// filters by who may see each one's workspace.
+    pub fn recent_activity(&self, conn_id: &Id) -> Vec<otto_core::event::Event> {
+        self.activity.for_connection(conn_id)
     }
 
     /// Read a secret OFF the async runtime: a Keychain read is a synchronous
@@ -3299,6 +3327,12 @@ impl DbViewerService {
         // when it failed part-way: the cached schema may no longer be true.
         if crate::sql_class::changes_schema(r.config.engine, &req.statement) {
             self.drop_cached_metadata(&r, conn_id).await;
+            if let Ok(conn) = self.connections.get(conn_id).await {
+                self.changes.fire(DbChange::Schema {
+                    connection_id: conn.id,
+                    workspace_id: conn.workspace_id,
+                });
+            }
         }
         result
     }

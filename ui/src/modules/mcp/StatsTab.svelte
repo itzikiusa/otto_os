@@ -11,6 +11,7 @@
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { mcpCpApi } from '../../lib/api/mcp';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import type { McpToolStats } from '../../lib/api/types';
 
   const STATS_TIME_FMT = getDateTimeFormat(undefined, {
@@ -49,6 +50,23 @@
       if (gen === generation) loading = false;
     }
   }
+
+  /** Calls were recorded while this is open: new totals, no loading state, and
+   *  a failed read keeps the ones shown. */
+  async function refreshQuietly(): Promise<void> {
+    if (loading) return;
+    const gen = generation;
+    try {
+      const next = await mcpCpApi.cpStats();
+      if (gen !== generation) return;
+      stats = next;
+      loadError = null;
+    } catch {
+      /* keep the last totals */
+    }
+  }
+  // The totals are an aggregate over the ledger: at most every few seconds.
+  useResourceSync({ kinds: ['mcp_audit'], refetch: refreshQuietly, debounceMs: 2_000, maxWaitMs: 10_000 });
 
   let { refreshKey = 0 }: { refreshKey?: number } = $props();
 

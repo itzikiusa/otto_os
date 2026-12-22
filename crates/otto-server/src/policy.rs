@@ -525,6 +525,9 @@ fn connections_policy(p: &str, get: bool) -> PolicyDecision {
             || p.ends_with("/db/test");
         return Require(Database, if read { View } else { Edit });
     }
+    if p == "/connections/checks" || p == "/connections/{id}/opened" {
+        return Require(Connections, View);
+    }
     if matches!(
         p,
         "/connections/{id}/open"

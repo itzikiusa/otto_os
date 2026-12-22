@@ -662,3 +662,17 @@ export function flatten(
     }
   });
 }
+
+/** `a` (a text) wrapped and moved so it lies within a `w` × `h` image. */
+export function fitText(ctx: CanvasRenderingContext2D, a: Anno, w: number, h: number): Anno {
+  const maxW = Math.max(80, Math.min(w - 8, a.maxW ?? w - 8));
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.font = `600 ${a.font}px ui-sans-serif, system-ui, sans-serif`;
+  const lines = wrapTextLines(ctx, a.text ?? '', maxW);
+  const width = lines.reduce((m, line) => Math.max(m, ctx.measureText(line).width), 0);
+  ctx.restore();
+  const x = Math.max(4, Math.min(a.x1, w - width - 4));
+  const y = Math.max(4, Math.min(a.y1, h - a.font * 1.25 * lines.length - 4));
+  return moveAnno({ ...a, maxW }, x - a.x1, y - a.y1);
+}

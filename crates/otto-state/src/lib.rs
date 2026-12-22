@@ -141,7 +141,7 @@ pub use mcp_control::{
     set_approval_change_hook, ApprovalChange, CallLogQuery, DiscoveredTool, McpAllowlistEntry,
     McpAllowlistRepo, McpApproval, McpApprovalRepo, McpCallLogRepo, McpCallLogRow, McpPolicy,
     McpPolicyRepo, McpRegistryRepo, McpServerDetail, McpTool, McpToolStats, McpToolsRepo,
-    NewAllowlistEntry, NewApproval, NewCallLog, NewPolicy, NewServerRow,
+    NewAllowlistEntry, NewApproval, NewCallLog, NewPolicy, NewServerRow, WriteHook as McpWriteHook,
 };
 pub use mcp_profiles::{McpProfile, McpProfileFields, McpProfileRepo, FULL_PROFILE_ID};
 pub use mcp_servers::{McpServersRepo, NewMcpServer};

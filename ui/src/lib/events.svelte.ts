@@ -534,6 +534,7 @@ class EventsClient {
     // loopback sockets and daemon CPU immediately after restart.
     void ws.refreshSessions().catch(() => {});
     liveEvents.resync();
+    databaseStore.peek()?.resyncAfterGap();
     transcript.resyncVisible();
     const resyncBackground = () => {
       if (this.stopped) return;

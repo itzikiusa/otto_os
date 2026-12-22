@@ -58,7 +58,7 @@ pub fn connections_change_for(method: &Method, path: &str) -> bool {
             | [
                 Some("connections"),
                 Some(_),
-                None | Some("duplicate" | "pin"),
+                None | Some("duplicate" | "pin" | "open" | "opened"),
                 None,
                 None,
                 None

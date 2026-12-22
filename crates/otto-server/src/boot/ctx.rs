@@ -134,6 +134,19 @@ impl ServerCtx {
             ide: ide.clone(),
         }));
         let db_assist = crate::db_assist::new_registry(&data_dir);
+        // Native data-access layer for the DB Explorer: reuses connection
+        // profiles + keychain secrets, persists saved queries / history /
+        // dashboards.
+        let db_explorer = Arc::new(otto_dbviewer::DbViewerService::new(
+            otto_state::ConnectionsRepo::new(pool.clone()),
+            secrets.clone(),
+            otto_state::DbExplorerRepo::new(pool.clone()),
+        ));
+        // MCP Control Plane: outbound MCP client + governance pipeline.
+        // Server config is the augmented `mcp_servers`; secrets resolve
+        // from the same store.
+        let mcp = Arc::new(otto_mcp::McpService::new(pool.clone(), secrets.clone()));
+        crate::live_cues::wire(&events, &mcp, &db_explorer);
         ServerCtx::new(ServerCtxInner {
             scratches_home,
             authenticator: Arc::new(authenticator),
@@ -151,21 +164,11 @@ impl ServerCtx {
                 otto_state::ConnectionSectionsRepo::new(pool.clone()),
                 secrets.clone(),
             )),
-            // Native data-access layer for the DB Explorer: reuses connection
-            // profiles + keychain secrets, persists saved queries / history /
-            // dashboards.
-            db_explorer: Arc::new(otto_dbviewer::DbViewerService::new(
-                otto_state::ConnectionsRepo::new(pool.clone()),
-                secrets.clone(),
-                otto_state::DbExplorerRepo::new(pool.clone()),
-            )),
+            db_explorer,
             db_assist,
             transcript_cache: Default::default(),
             brokers,
-            // MCP Control Plane: outbound MCP client + governance pipeline.
-            // Server config is the augmented `mcp_servers`; secrets resolve
-            // from the same store.
-            mcp: Arc::new(otto_mcp::McpService::new(pool.clone(), secrets.clone())),
+            mcp,
             spawner,
             git_store: otto_state::GitStore::new(pool.clone()),
             issues_store: otto_state::IssuesRepo::new(pool.clone()),

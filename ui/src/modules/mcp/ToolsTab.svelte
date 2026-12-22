@@ -30,6 +30,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
   import { mcpUiState } from './mcpUiState.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     wsId: string;
@@ -110,6 +111,30 @@
     void revision;
     void loadTools();
   });
+
+  /** The server or its tools changed elsewhere (another window, a phone, an
+   *  automatic re-discovery): new rows in place. The search, the tester draft
+   *  and its result stay, and a failed read keeps the rows. */
+  async function refreshTools(): Promise<void> {
+    const id = selectedServerId;
+    if (!id || loading) return;
+    const generation = toolsGeneration;
+    const before = tools;
+    try {
+      const rows = await mcpCpApi.cpTools(id);
+      if (generation !== toolsGeneration || id !== selectedServerId) return;
+      // A switch was flipped here meanwhile: this answer may predate it.
+      if (tools !== before || Object.keys(busyTool).length > 0) {
+        setTimeout(() => void refreshTools(), 1_000);
+        return;
+      }
+      tools = rows;
+      loadError = null;
+    } catch {
+      /* keep the rows on screen */
+    }
+  }
+  useResourceSync({ kinds: ['mcp_server'], workspaceId: () => wsId, refetch: refreshTools, ignoreOwn: true });
 
   function replaceTool(t: McpToolView): void {
     tools = tools.map((x) => (x.id === t.id ? t : x));

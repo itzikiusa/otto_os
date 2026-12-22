@@ -13,10 +13,13 @@
   import { stmtPreview } from '../../lib/database/sql-util';
   import { rel } from '../../lib/stores/now.svelte';
   import { plural } from '../../lib/plural';
+  import { holdScroll } from '../../lib/scrollAnchor';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import {
     ALL_HISTORY_PER_CONN,
     buildAllHistoryPath,
     historyConnections,
+    mergeNewestPage,
     type AllHistoryCursor,
     type AllHistoryPageResp,
     type AllHistoryRow,
@@ -78,6 +81,39 @@
     }
   }
 
+  let listEl = $state<HTMLElement>();
+  /** A query ran somewhere (`db_history`): the newest page goes over the rows
+   *  shown. Pages read with Load more, the filter and the scroll position stay,
+   *  there is no loading state, and a failed read keeps the rows. */
+  async function refreshNewest(): Promise<void> {
+    if (loading || loadingMore) {
+      setTimeout(() => void refreshNewest(), 500);
+      return;
+    }
+    const seq = loadSeq;
+    try {
+      const resp = await api.get<AllHistoryPageResp>(buildAllHistoryPath({
+        connectionIds: historyConnections(database.connections, 50).map((c) => c.id),
+        connId: connId || undefined,
+        search,
+        cursor: null,
+        limit: ALL_HISTORY_PER_CONN,
+      }));
+      if (seq !== loadSeq) return;
+      const merged = mergeNewestPage(rows, resp);
+      await holdScroll(listEl, '.ha-row', () => {
+        rows = merged.rows;
+        if (!merged.keptOlder) nextCursor = resp.next_cursor;
+        if (!connId) connList = resp.connections;
+        skipped = resp.skipped;
+        error = null;
+      });
+    } catch {
+      /* keep the rows; the next query or reconnect reads again */
+    }
+  }
+  useResourceSync({ kinds: ['db_history'], refetch: refreshNewest, debounceMs: 1_000, maxWaitMs: 4_000 });
+
   onMount(() => {
     void load(false);
     return () => activeAc?.abort();
@@ -129,7 +165,7 @@
   {#if rows.length === 0}
     <EmptyState icon="search" title="No matches" body="No history matches this filter." />
   {:else}
-    <div class="ha-list" {@attach lw.attach}>
+    <div class="ha-list" bind:this={listEl} {@attach lw.attach}>
       {#if win.top > 0}<div style="height: {win.top}px" aria-hidden="true"></div>{/if}
       {#each visibleRows as h (h.connection_id + h.id)}
         <button class="ha-row" class:bad={!h.ok} onclick={() => void open(h)} title={h.error ? stmtPreview(h.error, 1000) : stmtPreview(h.statement, 1000)} data-testid="db-history-all-row">

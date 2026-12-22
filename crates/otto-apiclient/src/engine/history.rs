@@ -23,6 +23,22 @@ pub fn invalidate_storage_gauge(wid: &Id) {
         .remove(wid);
 }
 
+/// How long a cached gauge outlives a write: a page showing it asks again after
+/// a send, and a run of sends must not sum the tables once per send.
+pub(crate) const STORAGE_GAUGE_GREW_TTL: Duration = Duration::from_secs(10);
+
+/// `wid` wrote history: its cached gauge ends within
+/// [`STORAGE_GAUGE_GREW_TTL`] of the first write since it was taken.
+pub(crate) fn note_storage_grew(wid: &Id) {
+    let mut cache = storage_gauge_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some((at, _)) = cache.get_mut(wid) {
+        let ends_soon = Instant::now().checked_sub(STORAGE_GAUGE_TTL - STORAGE_GAUGE_GREW_TTL);
+        *at = ends_soon.map_or(*at, |t| t.min(*at));
+    }
+}
+
 /// `wid`'s history / run-report sizes, reused for [`STORAGE_GAUGE_TTL`].
 pub async fn storage_gauge(repo: &ApiClientRepo, wid: &Id) -> EngineResult<ApiClientStorage> {
     if let Some((at, stats)) = storage_gauge_cache()
@@ -71,6 +87,7 @@ pub(crate) async fn record_history(
     // most every PRUNE_MIN_INTERVAL per workspace (perf F5: a workspace read
     // plus a DELETE scan used to precede every `/execute` reply).
     schedule_history_prune(ctx, repo, &entry.workspace_id);
+    note_storage_grew(&entry.workspace_id);
     let source_kind = source
         .get("kind")
         .and_then(Value::as_str)

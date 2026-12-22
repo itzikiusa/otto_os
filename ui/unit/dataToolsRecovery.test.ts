@@ -31,7 +31,7 @@ test('scratch close cancel retains the exact tab; discard resolves its stable id
 test('automation cancel and failed save retain steps; successful save or discard permits leave', async () => {
   let choice: string | null = null, saved = false;
   const context = componentFunctions('../src/modules/api/AutomationEditor.svelte', ['approveLeave','save'], {
-    dirty:true,leavePending:null,steps:[{request_id:'r',assertions:[{kind:'status',value:'201'}],extract:[]}],
+    dirty:true,saving:false,basis:'',loadedFor:'a',changedElsewhere:false,leavePending:null,steps:[{request_id:'r',assertions:[{kind:'status',value:'201'}],extract:[]}],
     automation:{id:'a',name:'A'},canEdit:true,
     confirmer:{choose:async()=>({value:choice})},
     apiClient:{saveAutomation:async()=>saved?{name:'A'}:null},toasts:{success(){}},savedSteps,
@@ -48,7 +48,7 @@ test('automation edits arriving during save keep the editor open', async () => {
   let started!: () => void;
   const saving = new Promise<void>(resolve=>{started=resolve;});
   const context = componentFunctions('../src/modules/api/AutomationEditor.svelte', ['approveLeave','save'], {
-    dirty:true,leavePending:null,steps:[{request_id:'r',assertions:[],extract:[]}],automation:{id:'a',name:'A'},canEdit:true,
+    dirty:true,saving:false,basis:'',loadedFor:'a',changedElsewhere:false,leavePending:null,steps:[{request_id:'r',assertions:[],extract:[]}],automation:{id:'a',name:'A'},canEdit:true,
     confirmer:{choose:async()=>({value:'save'})},apiClient:{saveAutomation:()=>{started();return pending;}},toasts:{success(){}},savedSteps,
   });
   const leaving=context.approveLeave();await saving;

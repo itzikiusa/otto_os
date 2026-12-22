@@ -24,6 +24,7 @@ export type SchemaTreeHost = Pick<
   | 'childrenCache'
   | 'conn'
   | 'connBase'
+  | 'connStatus'
   | 'epochs'
   | 'expanded'
   | 'loadingNodes'
@@ -38,6 +39,7 @@ export type SchemaTreeHost = Pick<
   | 'refreshCompletions'
   | 'schemaLoading'
   | 'schemaRoot'
+  | 'selectedConn'
   | 'selectedConnId'
   | 'showCounts'
 >;
@@ -130,6 +132,125 @@ export class DbSchemaTreeStore {
     // the schema the user just refreshed (fire-and-forget; non-blocking).
     void this.db.refreshCompletions(id);
     if (await this.loadSchemaRoot(id)) await this.reopen(id, epoch, null, wasOpen);
+  }
+
+  /** Open connections whose tree was read before a schema change elsewhere;
+   *  each is read again when it is next on screen. */
+  private outdated = new Set<Id>();
+
+  /** The schema of some connection changed (`db_schema`: a statement run in
+   *  another window, by another person or by an agent). */
+  schemaChanged(): Promise<boolean> {
+    for (const id of this.db.conn.snapshots.keys()) this.outdated.add(id);
+    return this.refreshQuietly(true);
+  }
+
+  /** The connection on screen changed: catch its tree up if it is behind. */
+  catchUpSelected(): void {
+    const id = this.db.selectedConnId;
+    if (id && this.outdated.has(id)) void this.refreshQuietly(true);
+  }
+
+  /** Read the tree on screen again in the background: the root and the open
+   *  branches. Nothing is cleared, collapsed or marked loading, a branch the
+   *  person touches meanwhile is theirs, and a failed read keeps the tree
+   *  (`false`, so a poll backs off). `changed` says the schema did change;
+   *  without it (the slow poll, for changes made outside Otto) what is derived
+   *  from the tree is dropped only when the answer differs. */
+  async refreshQuietly(changed = false): Promise<boolean> {
+    const id = this.db.selectedConnId;
+    if (!id || this.db.connStatus.get(id)?.phase !== 'ready') return true;
+    if (this.rootRequests.has(id) || this.db.schemaLoading) {
+      if (changed) this.outdated.add(id);
+      return true;
+    }
+    const epoch = this.db.epochs.of(id);
+    const stale = (): boolean =>
+      !this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id || this.rootRequests.has(id);
+    const bg = new AbortController().signal;
+    // A Redis branch is a key scan, not a catalog read: only its databases.
+    const branches = this.db.selectedConn?.kind !== 'redis';
+    const seqs = new Map(this.childrenSeq);
+    const touched = (nodeId: string): boolean =>
+      this.childrenSeq.get(nodeId) !== seqs.get(nodeId) || this.db.loadingNodes.has(nodeId);
+    const before = this.db.childrenCache;
+    const fresh = new Map<string, SchemaNode[]>();
+    let complete = true;
+    let root: SchemaNode[];
+    try {
+      root = (await this.readSchemaRoot(id, bg)).root;
+    } catch {
+      return false;
+    }
+    let level = root;
+    while (branches && level.length > 0 && !stale()) {
+      const open = level.filter((n) => n.has_children && this.db.expanded.has(n.id) && before.has(n.id) && !touched(n.id));
+      const below: SchemaNode[] = [];
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < open.length && !stale()) {
+          const node = open[cursor++];
+          let kids = before.get(node.id) ?? [];
+          try {
+            kids = await api.bg.post<SchemaNode[]>(`${this.db.connBase(id)}/schema/children`, {
+              path: node.id,
+              filter: this.db.nodeFilters.get(node.id) || undefined,
+              counts: this.db.showCounts || undefined,
+            }, bg);
+          } catch {
+            complete = false;
+          }
+          fresh.set(node.id, kids);
+          for (const kid of kids) below.push(kid);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, open.length) }, worker));
+      level = below;
+    }
+    if (stale()) return true;
+    const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+    // What a branch lists no longer, with everything that was open under it.
+    const gone = new Set<string>();
+    const drop = (was: SchemaNode[] | undefined, now: SchemaNode[]): void => {
+      const left = new Set(now.map((n) => n.id));
+      const queue = (was ?? []).filter((n) => !left.has(n.id)).map((n) => n.id);
+      for (let nodeId = queue.pop(); nodeId !== undefined; nodeId = queue.pop()) {
+        gone.add(nodeId);
+        for (const kid of before.get(nodeId) ?? []) queue.push(kid.id);
+      }
+    };
+    drop(this.db.schemaRoot, root);
+    for (const [nodeId, kids] of fresh) drop(before.get(nodeId), kids);
+    let differs = !same(root, this.db.schemaRoot);
+    if (differs) this.db.schemaRoot = root;
+    if (branches) {
+      const next = new Map(this.db.childrenCache);
+      for (const [nodeId, kids] of fresh) {
+        if (touched(nodeId) || same(kids, next.get(nodeId))) continue;
+        next.set(nodeId, kids);
+        differs = true;
+      }
+      if (changed || differs) {
+        // A closed branch was not read: it loads again when opened. It leaves
+        // the open set with its rows, or it would come back open and empty.
+        for (const nodeId of next.keys()) {
+          if (!fresh.has(nodeId) && !touched(nodeId)) gone.add(nodeId);
+        }
+        for (const nodeId of gone) next.delete(nodeId);
+        if ([...this.db.expanded].some((n) => gone.has(n))) {
+          this.db.expanded = new Set([...this.db.expanded].filter((n) => !gone.has(n)));
+        }
+        this.db.childrenCache = next;
+      }
+    }
+    if (complete) this.outdated.delete(id);
+    if (changed || differs) {
+      this.db.builderTablesCache = new Map();
+      this.db.objects?.invalidateCache?.(id);
+      void this.db.refreshCompletions(id);
+      await this.db.objects?.refreshObjectQuietly?.();
+    }
+    return complete;
   }
 
   /** Re-open the children of `parentId` (null = the root) that were open in

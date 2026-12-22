@@ -36,6 +36,7 @@
 //! Routes (registered in `modules.rs`; the query tool is a PUBLIC route in
 //! `routes/mod.rs` — assist-key authed, not user-bearer, like `/ingest/*`):
 //!   POST   /connections/{id}/db/assist                 → one turn  → AssistResp
+//!   GET    /connections/{id}/db/assist/{aid}           → the current answer → AssistResp
 //!   POST   /connections/{id}/db/assist/{aid}/summary   → SUMMARY.md → { markdown }
 //!   DELETE /connections/{id}/db/assist/{aid}           → discard everything
 //!   POST   /db-assist/{aid}/query                      → the `q` tool backend
@@ -427,6 +428,37 @@ pub async fn assist(
         session_id: sid,
         sql,
         note,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /connections/{id}/db/assist/{aid} — the current answer
+// ---------------------------------------------------------------------------
+
+/// The assist's answer as it is on disk now. `db_assist_updated` pushes it
+/// while the socket is up; a page that lost the socket (or was hidden) during a
+/// turn typed in the terminal reads it here. Caller's own assists only.
+pub async fn current(
+    Path((conn_id, aid)): Path<(Id, Id)>,
+    State(ctx): State<ServerCtx>,
+    CurrentUser(user): CurrentUser,
+) -> ApiResult<Json<AssistResp>> {
+    let entry = lookup(&ctx, &aid)
+        .filter(|e| e.connection_id == conn_id && e.user_id == user.id)
+        .ok_or_else(|| ApiError(Error::NotFound(format!("db assist {aid}"))))?;
+    crate::auth::require_ws_role(&ctx, &user, &entry.workspace_id, WorkspaceRole::Editor).await?;
+    ctx.db_explorer
+        .authorize(&conn_id, &user.id, entry.node.as_deref(), "db_query")
+        .await?;
+    let (sql, note) = tokio::join!(
+        async { read_trimmed(&entry.dir.join("ANSWER.sql")).await },
+        async { read_trimmed(&entry.dir.join("NOTE.txt")).await },
+    );
+    Ok(Json(AssistResp {
+        assist_id: aid,
+        session_id: entry.session_id,
+        sql: sql.unwrap_or_default(),
+        note: note.unwrap_or_default(),
     }))
 }
 

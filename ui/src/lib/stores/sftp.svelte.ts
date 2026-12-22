@@ -155,6 +155,30 @@ class SftpStore {
     await this.list(connId, cwd || undefined);
   }
 
+  /** Read the folder on screen again in the background (sftp has no push).
+   *  Nothing is touched when it did not change, the user moved on, or the read
+   *  failed (`false`, so a poll backs off). `apply` wraps the swap of the rows. */
+  async refreshQuietly(connId: string, apply: (swap: () => void) => unknown = (swap) => swap()): Promise<boolean> {
+    const s = this.state(connId);
+    if (!s.loaded || s.loading || s.error || this.listInFlight.has(connId)) return true;
+    const { cwd } = s;
+    // Any listing asked for meanwhile (a click, the refresh after a rename) is newer.
+    const seq = this.listSeq;
+    try {
+      const resp = await api.get<SftpListResp>(`/connections/${encodeURIComponent(connId)}/sftp/list?path=${encodeURIComponent(cwd)}`);
+      if (seq !== this.listSeq || this.state(connId) !== s || s.cwd !== cwd) return true;
+      const truncated = resp.truncated === true;
+      if (truncated === s.truncated && JSON.stringify(resp.entries) === JSON.stringify(s.entries)) return true;
+      await apply(() => {
+        s.entries = resp.entries;
+        s.truncated = truncated;
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Join the cwd with a child name into an absolute remote path. */
   childPath(connId: string, name: string): string {
     const cwd = this.state(connId).cwd || '/';
