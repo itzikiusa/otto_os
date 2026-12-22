@@ -36,12 +36,11 @@ for (const tracked of [true, false]) {
     const code = a.page.locator('.ide-editor-area .cm-content').first();
     await expect(code).toContainText('first line', { timeout: 40_000 });
     await prove({
-      row: `B/I1, ${tracked ? 'tracked (the path the audit calls live)' : 'git-ignored'}`, what: 'a line appended to the file on disk', a,
+      row: `B/I1, ${tracked ? 'tracked' : 'git-ignored'}`, what: 'a line appended to the file on disk', a,
       change: async () => { writeFileSync(path, 'first line\nwritten outside Otto\n'); },
       shows: async () => (await code.innerText()).includes('written outside Otto'),
       reads: () => text(code),
       reopen: () => expect(code).toContainText('first line', { timeout: 40_000 }),
-      gap: tracked ? undefined : 'B/I1: a clean tab reloads only through git status, which leaves ignored files out',
     });
     await a.close();
   });
@@ -87,17 +86,7 @@ test('10: Vault: an open HTML file changed on disk', async ({ browser }) => {
     change: async () => { writeFileSync(file, '<h1>Second version</h1><p>longer than before</p>'); },
     shows: async () => ((await frame.getAttribute('srcdoc', { timeout: 1_000 })) ?? '').includes('Second version'),
     reads: async () => (await frame.getAttribute('srcdoc', { timeout: 1_000 }).catch(() => null)) ?? '(not on screen)',
-    // The file is served with max-age=60, so a reload of A within the minute
-    // reads the old bytes again. A window with its own cache is the proof.
-    proof: async () => {
-      const b = await openWindow(browser, 'vault', ws, { [`otto_vault_last:${ws}`]: String(vaultId) });
-      await open(b);
-      await expect(b.page.locator('iframe.html-frame')).toHaveAttribute('srcdoc', /Second version/);
-      await a.page.reload();
-      await open(a);
-      await expect(frame).toHaveAttribute('srcdoc', /version/);
-    },
-    gap: 'B/V1: the disk refresh reloads an open note only, not another kind of file',
+    reopen: () => open(a),
   });
   await a.close();
 });

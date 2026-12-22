@@ -99,7 +99,6 @@ test('Vault: the trash view while a note is deleted elsewhere', async ({ browser
     change: () => api.del(`/workspaces/${ws}/vault/vaults/${vaultId}/note?path=${encodeURIComponent('services/orders-api.md')}`),
     shows: async () => (await entries.count()) > 0,
     reads: async () => `${await entries.count()} entries`,
-    gap: 'B/V2: the trash view loads on opening only',
   });
   await a.close();
 });
