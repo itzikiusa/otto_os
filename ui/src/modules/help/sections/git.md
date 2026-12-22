@@ -24,7 +24,7 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Keep many repositories open as tabs; tabs and the selected sub-tab are restored when you restart Otto.
 - Add a repository three ways: a local folder, a clone from a URL (the clone folder is remembered), or **Browse remote** under an account's organisation, workspace or group.
 - Switch repositories by selecting a tab. Use **Open a repository** (+) to reopen a repository, add a local folder or clone another repository. On a phone, use the repository title menu or **More actions → Repository**.
-- Removing a repository unregisters it from Otto. Your files stay on disk.
+- To remove a repository, right-click its tab, or use its menu on the start page, and choose **Remove from Otto…**. This unregisters it from Otto. Your files stay on disk.
 - Each repository has **History**, **Pull requests** and **Review**. **Resolve conflicts** appears during a conflict. **Focus** brings together work across repositories.
 - **More actions → Auto-fetch** toggles background refresh. Even when paused, opening a repository can trigger a fetch. Fetch leaves the working tree alone.
 - **Remotes**: list, add, change the URL of, and remove remotes.

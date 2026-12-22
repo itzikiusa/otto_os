@@ -5,9 +5,10 @@
   // tab's tooltip and accessible name). Click to
   // activate, middle-click to close, drag to reorder (mirrors shell/TabBar).
   // The tabs that do not fit the header go under a "+N" menu at the strip's
-  // end (the active one is always a tab). The
-  // trailing + button opens a picker of repos not already open. Styled like
-  // ApiPage's `.req-tabs`. Workspace-independent — driven entirely by the git
+  // end (the active one is always a tab). A tab's right-click menu also
+  // carries the repository's own rows (repoMenu.ts). The trailing + button
+  // opens a picker of repos not already open. Styled like ApiPage's
+  // `.req-tabs`. Workspace-independent — driven entirely by the git
   // store's open-tabs state, which persists across restarts.
   import { tick, untrack } from 'svelte';
   import type { Repo } from '../../lib/api/types';
@@ -18,8 +19,8 @@
   import { buildRepoTabMenu, computeTabFit, repoTabLabel, syncTabMeasureFonts } from './repoTabFit';
 
   interface Props {
-    /** Open a repo as a tab (parent loads/wires the active RepoView). */
-    onopen: (repoId: string) => void;
+    /** Open a repo as a tab (parent loads/wires the active RepoView), on `view` when given. */
+    onopen: (repoId: string, view?: string) => void;
     /** Open the "Add repository" flow in a given mode (parent owns the modal). */
     onadd: (mode: 'register' | 'clone' | 'browse') => void;
     /** Rendered inside the PageHeader bar (pill tabs, no own border row). */
@@ -31,6 +32,11 @@
     ontogglefocus?: () => void;
   }
   let { onopen, onadd, embedded = false, focus = false, ontogglefocus }: Props = $props();
+  // Off page:git's first load (bundle budget): the repository's own menu rows.
+  type RepoMenu = typeof import('./repoMenu');
+  let repoMenu: RepoMenu | null = null;
+  const loadRepoMenu = (): Promise<RepoMenu> => import('./repoMenu').then((m) => (repoMenu = m));
+  void loadRepoMenu().catch(() => {}); // the next right-click asks again
   /** Open repos whose tabs don't fit the header: listed under the "+N" menu. */
   let hiddenIds = $state.raw<string[]>([]);
   /** So tight that even the active tab needs Focus's word: Focus is its icon. */
@@ -180,7 +186,7 @@
     const rtl = getComputedStyle(e.currentTarget as Element).direction === 'rtl';
     const lastClosed = git.lastClosedRepoTab;
     const closedRepo = lastClosed ? byId.get(lastClosed.repoId) : null;
-    ctxMenu.show(e, buildRepoTabMenu(git.openRepoIds, id, rtl, {
+    const tabItems = buildRepoTabMenu(git.openRepoIds, id, rtl, {
       move: (dir) => moveTab(id, dir),
       close: (ids) => { for (const x of ids) git.closeRepoTab(x); },
       reopen: lastClosed
@@ -192,7 +198,17 @@
             },
           }
         : null,
-    }) as MenuItem[]);
+    }) as MenuItem[];
+    const repo = byId.get(id);
+    const draw = (m: RepoMenu, r: Repo): void =>
+      m.openRepoMenu(r, onopen, (items) => ctxMenu.show(e, [...tabItems, { separator: true }, ...items]));
+    if (repo && repoMenu) return draw(repoMenu, repo);
+    ctxMenu.show(e, tabItems);
+    if (!repo) return;
+    const seq = ctxMenu.seq;
+    void loadRepoMenu().then((m) => {
+      if (ctxMenu.open && ctxMenu.seq === seq) draw(m, repo);
+    }, () => {});
   }
 
   // ── Drag-to-reorder (mirrors shell/TabBar) ───────────────────────────────

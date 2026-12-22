@@ -274,6 +274,10 @@ menu or **More actions → Repository**.
   graph chips, updated after fetch without having to check it out.
 - Reorder tabs by dragging, or from the keyboard: **⌥⇧←/→** on a focused tab,
   or **Move left / Move right** in the tab's right-click menu.
+- That menu also holds the repository's own actions, the same as its row on the
+  start page: **Open**, **Open pull requests**, **Hosting account**, **Copy path**
+  and **Remove from Otto…**. If a repository can't load (its folder moved or was
+  deleted), **Remove from Otto…** is also beside **Retry**.
 - A push, checkout or pull from any surface — the toolbar, the graph, Create pull
   request or an agent command — goes through the git store
   (`ui/src/lib/stores/git.svelte.ts` over the typed client `ui/src/lib/api/git.ts`),

@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
+import { existsSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { expectFullyInViewport, openPage } from './helpers';
 
@@ -23,10 +25,13 @@ const REPO_COUNT = 30; // enough rows to exceed the 800px viewport height
 // One worker for the file: the repos are seeded in beforeAll, and a second
 // worker would re-run it and register every repo twice.
 test.describe.configure({ mode: 'serial' });
+/** Each seeded repo's id and folder, by its number. */
+const seeded: { id: string; dir: string }[] = [];
 
 test.beforeAll(async () => {
   const { ctx, base } = await apiCtx();
   const wsId = await seedWorkspace(ctx, base);
+  seeded.length = 0;
   for (let i = 0; i < REPO_COUNT; i++) {
     const dir = tempDir('otto-e2e-menu-');
     const git = (...a: string[]) => execFileSync('git', ['-C', dir, ...a], { stdio: 'ignore' });
@@ -40,6 +45,7 @@ test.beforeAll(async () => {
       data: { path: dir, name },
     });
     if (!r.ok()) throw new Error(`repo seed failed: ${r.status()} ${await r.text()}`);
+    seeded.push({ id: ((await r.json()) as { id: string }).id, dir });
   }
   await ctx.dispose();
 });
@@ -138,4 +144,43 @@ test('+ stays fully visible when many repo tabs are open', async ({ page }) => {
       }), { message: `active repository and add button at ${width}px (${dir})` }).toBe(true);
     }
   }
+});
+
+async function registeredIds(): Promise<string[]> {
+  const { ctx, base } = await apiCtx();
+  const list = (await (await ctx.get(`${base}/api/v1/git/repos`)).json()) as { id: string }[];
+  await ctx.dispose();
+  return list.map((r) => r.id);
+}
+
+test('a repository is removed from its tab; its folder stays on disk', async ({ page }) => {
+  const { id, dir } = seeded[20];
+  await openPage(page, `git/${id}`);
+  const tab = page.locator(`.git-tab-main[data-repo-id="${id}"]`);
+  await expect(tab).toBeVisible({ timeout: 15_000 });
+  await tab.click({ button: 'right' });
+  const menu = page.locator('.ctx-menu');
+  await expect(menu.getByRole('menuitem', { name: 'Close tab' })).toBeVisible();
+  await expectFullyInViewport(page, menu, 'repository tab menu');
+  await menu.getByRole('menuitem', { name: 'Remove from Otto…' }).click();
+  const dialog = page.getByRole('dialog').filter({ hasText: 'Remove “e2e-menu-20” from Otto?' });
+  await dialog.getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(tab).toHaveCount(0);
+  await expect(page.getByText('Repository not found')).toHaveCount(0);
+  expect(await registeredIds()).not.toContain(id);
+  expect(existsSync(join(dir, '.git'))).toBe(true);
+});
+
+test('a repository whose folder is gone is removed beside Retry', async ({ page }) => {
+  const { id, dir } = seeded[21];
+  rmSync(dir, { recursive: true, force: true });
+  await openPage(page, `git/${id}`);
+  const failed = page.getByTestId('load-error');
+  await expect(failed).toContainText('remove the repository and add it again.', { timeout: 15_000 });
+  await expect(failed.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await failed.getByRole('button', { name: 'Remove from Otto…' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(page.locator(`.git-tab-main[data-repo-id="${id}"]`)).toHaveCount(0);
+  await expect(page.getByText('Repository not found')).toHaveCount(0);
+  expect(await registeredIds()).not.toContain(id);
 });
