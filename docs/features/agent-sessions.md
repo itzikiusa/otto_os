@@ -760,8 +760,9 @@ OpenCode process of the user shares one database. Otto works it out:
    that were created, or got a message, since its process started. The sessions
    of Otto's structured threads are left out. A candidate is the terminal's when
    a person's message in it came within 5 seconds after Enter was pressed here,
-   and no other Otto terminal of the folder pressed Enter closer before it. Only
-   the agents of such sessions count. Letters typed without Enter prove nothing.
+   and no other Otto terminal of the folder has an Enter in those 5 seconds that
+   sent no message yet. Only the agents of such sessions count. Letters typed
+   without Enter, and Shift+Enter, prove nothing.
    Messages that OpenCode or oh-my-openagent write themselves, for example to
    hand an agent's answer over, are ignored.
 3. A session that another live terminal sent messages to becomes this one's too
@@ -772,11 +773,10 @@ OpenCode process of the user shares one database. Otto works it out:
    through a daemon restart without such a record, every candidate that no
    other Otto terminal claims counts.
 
-Rule 5, and an Enter in two terminals of one folder within the same half second,
-can show a terminal as Working for an agent of another one, until that agent
-ends or the next message settles it. Otto prefers that to showing Idle over
-running work. Otto reads the
-database only when its files changed. It never writes to it, and OpenCode does
+Rule 5, and a message that could have come from an Enter in either of two
+terminals of one folder, can show a terminal as Working for an agent of another
+one, until that agent ends or the next message settles it. Otto prefers that to
+showing Idle over running work. Otto reads the database only when its files changed. It never writes to it, and OpenCode does
 not wait for it.
 
 While a terminal stands still, Otto looks at these files only every 10 seconds,

@@ -36,9 +36,6 @@ const NOTED_WITHIN_MS: i64 = 4_000;
 /// So many messages from one terminal are beyond doubt.
 const SURE: usize = 2;
 const MAX_ENTERS: usize = 64;
-/// Two Enters this close together, in two terminals: either can have sent the
-/// next message.
-const TOO_CLOSE_MS: i64 = 500;
 /// How long a message whose sender is open is looked at again and again.
 const OPEN_FOR_MS: i64 = 30_000;
 /// The session meta key with the roots of the process that started at `since`.
@@ -82,6 +79,7 @@ struct Claim {
 
 #[derive(Debug, Default)]
 struct Terminal {
+    /// Its folder: the resolved path, once that is known.
     cwd: String,
     enters: Vec<Enter>,
 }
@@ -309,6 +307,15 @@ impl OpencodeWatch {
 
     /// How many agents this terminal's sessions started are working.
     pub async fn poll(&mut self, now: SystemTime) -> usize {
+        if self.real_cwd.is_none() {
+            let real = tokio::fs::canonicalize(&self.cwd).await.ok();
+            self.real_cwd = real.map(|p| p.to_string_lossy().into_owned());
+            if let (Some(real), Some(mut t)) =
+                (&self.real_cwd, self.shared.terminals.get_mut(&self.me))
+            {
+                t.cwd.clone_from(real);
+            }
+        }
         let stamp = stamp(&self.db).await;
         if stamp[0].is_some() && (self.young || self.stamp != Some(stamp)) {
             let read = self.read(stamp[1].is_none(), ms(now));
@@ -350,17 +357,21 @@ impl OpencodeWatch {
     }
 
     /// Whose are a person's messages in `root`, sent at `sent`? The terminal's
-    /// where Enter was pressed last before. Returns whether that is open.
+    /// whose Enter alone can have sent it. Returns whether that is open: a busy
+    /// CLI can be late, so the last Enter before a message proves nothing while
+    /// another terminal has one that sent no message yet.
     fn place(&mut self, root: &str, sent: &[i64], now: i64) -> bool {
         let (mut ours, mut open) = (Vec::new(), false);
         for &at in sent {
-            let (here, elsewhere) = self.shared.nearest(self.me, &self.cwd, at);
+            let cwd = self.real_cwd.as_ref().unwrap_or(&self.cwd);
+            let (here, elsewhere) = self.shared.nearest(self.me, cwd, at);
             let Some(here) = here else { continue };
-            let ahead = elsewhere.map_or(i64::MAX, |e| e - here);
-            if now - at < NOTED_WITHIN_MS || ahead.abs() < TOO_CLOSE_MS {
+            let before = |d: i64| d <= SENT_WITHIN_MS;
+            let either = elsewhere.is_some_and(|e| before(e) == before(here));
+            if now - at < NOTED_WITHIN_MS || either {
                 self.young |= now - at < OPEN_FOR_MS;
                 open = true;
-            } else if ahead > 0 {
+            } else if before(here) || elsewhere.is_none() {
                 self.shared.sent(self.me, at, here);
                 ours.push(at);
             }
@@ -388,10 +399,6 @@ impl OpencodeWatch {
         #[cfg(test)]
         {
             self.queries += 1;
-        }
-        if self.real_cwd.is_none() {
-            let real = tokio::fs::canonicalize(&self.cwd).await.ok();
-            self.real_cwd = real.map(|p| p.to_string_lossy().into_owned());
         }
         let opts = SqliteConnectOptions::new()
             .filename(&self.db)
