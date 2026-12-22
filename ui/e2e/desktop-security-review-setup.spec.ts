@@ -10,8 +10,8 @@ import { apiCtx, tempDir } from './seed';
 // does it, on a REAL isolated daemon: a Production target (https, the rate
 // field disabled, the repository picked with Browse…, no excludes) is added;
 // a repository outside the workspace is refused INLINE; an account is added;
-// the half-filled wizard survives closing; the strip counts the target and
-// its Launch opens Confirm. The production host is never resolved or
+// the half-filled wizard survives closing; a set-up that is not confirmed
+// cannot be used, so the form still says there are no live targets. The production host is never resolved or
 // contacted. A second, local target on an in-test 127.0.0.1 server, whose
 // repository lives in ANOTHER workspace, is then confirmed; the review starts
 // on the fake Claude with that repository as its source and runs to the end:
@@ -46,23 +46,27 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     const r = await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Security set-up', root_path: root } });
     expect(r.ok(), await r.text()).toBe(true);
     const workspaceId = (await r.json()).id as string;
+    const repo = await ctx.post(`${base}/api/v1/workspaces/${workspaceId}/repos`, { data: { path: root, name: 'shop-services' } });
+    expect(repo.ok(), await repo.text()).toBe(true);
 
     const errors: string[] = [];
     page.on('pageerror', (e) => errors.push(e.message));
     const starts: string[] = [];
     page.on('request', (req) => {
-      if (req.method() === 'POST' && /\/thread-flows\/start$/.test(req.url())) starts.push(req.url());
+      if (req.method() === 'POST' && /\/(thread-flows\/start|factory\/items)$/.test(req.url())) starts.push(req.url());
     });
     await page.addInitScript((id) => {
       localStorage.setItem('otto_workspace', id);
       localStorage.setItem('otto_firstrun_dismissed', '1');
     }, workspaceId);
-    await page.goto('/#/threads/new');
-    await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
-    await page.getByTestId('new-thread-input').fill('/security Review the shop service\nOTTO_FAKE: reply {"declined":{"reason":"not in this test"}}');
-    const summary = page.getByTestId('flow-security-summary');
-    await expect(summary).toHaveText('Static source review: no live targets');
-    await page.getByTestId('flow-security-open').click();
+    await page.goto('/#/factory/new');
+    await page.getByLabel('What should change?').fill('Review the shop service\nOTTO_FAKE: reply {"declined":{"reason":"not in this test"}}');
+    await page.getByTestId('factory-flow').click({ timeout: 45_000 });
+    await page.getByTestId('pick-security-audit').click();
+    const summary = page.getByTestId('factory-security');
+    const open = summary.getByRole('button', { name: 'Set up…' });
+    await expect(summary).toContainText('Static source review: no live targets');
+    await open.click();
     const wizard = page.getByTestId('security-review-setup');
     await expect(wizard).toBeVisible({ timeout: 20_000 });
     await page.getByTestId('srs-next').click();
@@ -118,8 +122,8 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     await account.getByRole('textbox', { name: 'Name', exact: true }).fill('bob');
     await page.getByRole('dialog', { name: 'Set up security review' }).getByRole('button', { name: 'Close' }).click();
     await expect(wizard).toHaveCount(0);
-    await expect(summary).toHaveText('1 target · 5 checks · report only');
-    await page.getByTestId('flow-security-open').click();
+    await expect(summary, 'closing is not using it').toContainText('no live targets');
+    await open.click();
     await expect(wizard.getByTestId('srs-profile-form').getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('bob');
     await wizard.getByTestId('srs-profile-form').getByRole('button', { name: 'Cancel' }).click();
 
@@ -129,8 +133,9 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     await expect(wizard.getByTestId('srs-block')).toHaveText('shop is not confirmed: review and confirm its addresses.');
     await expect(page.getByTestId('srs-start')).toBeDisabled();
     await page.getByRole('dialog', { name: 'Set up security review' }).getByRole('button', { name: 'Close' }).click();
-    // The strip's Launch opens Confirm instead of starting an unconfirmed review.
-    await page.getByTestId('flow-launch').click();
+    // An unconfirmed set-up never reaches the form; it is still there to finish.
+    await expect(summary).toContainText('no live targets');
+    await open.click();
     await expect(wizard.getByTestId('srs-block')).toBeVisible();
     expect(starts, 'nothing started').toEqual([]);
 
@@ -156,12 +161,17 @@ test('Security Review set-up: Production target from the form, inline errors, ac
     await wizard.getByLabel('The targets’ repositories').check();
     await page.getByTestId('srs-step-3').click();
     await expect(wizard.getByTestId('srs-block')).toHaveCount(0);
-    const started = page.waitForResponse((resp) => /\/thread-flows\/start$/.test(resp.url()) && resp.request().method() === 'POST');
     await page.getByTestId('srs-start').click();
-    const start = await started;
-    expect(start.status(), await start.text()).toBe(201);
-    const run = (await start.json()).run;
-    runId = run.id;
+    await expect(wizard).toHaveCount(0);
+    await expect(summary).toContainText('1 target');
+    expect(starts, 'using a set-up starts nothing').toEqual([]);
+    const created = page.waitForResponse((resp) => /\/factory\/items$/.test(resp.url()) && resp.request().method() === 'POST');
+    await page.getByTestId('factory-create').click();
+    const made = await created;
+    expect(made.status(), await made.text()).toBeLessThan(300);
+    const itemId = (await made.json()).id as string;
+    await expect.poll(async () => (runId = (await (await ctx.get(`${base}/api/v1/factory/items/${itemId}`)).json()).flow_run_id ?? ''), { timeout: 45_000 }).not.toBe('');
+    const run = (await (await ctx.get(`${base}/api/v1/thread-flows/${runId}`)).json()).run;
     expect(run.workspace_id).toBe(workspaceId);
     expect(run.config.security.targets).toHaveLength(1);
     expect(run.config.security.authorization).toContain('shop-local');
