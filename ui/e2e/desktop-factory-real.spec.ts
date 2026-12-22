@@ -450,3 +450,59 @@ test('an open item follows the daemon from every way in: a link, the form, anoth
   await ctx.dispose();
   expect(errors, errors.join('\n')).toEqual([]);
 });
+
+test('the queue is managed from its rows: run next, hold, put back, and Start now over the limit', async ({ page }) => {
+  test.setTimeout(120_000);
+  const f = folders();
+  const { ctx, base } = await apiCtx();
+  const ws = (await json(await ctx.post(`${base}/api/v1/workspaces`, { data: { name: 'Factory queue', root_path: f.root } }))).id as string;
+  const repo = (await json(await ctx.post(`${base}/api/v1/workspaces/${ws}/repos`, { data: { path: join(f.root, 'app'), name: 'app' } }))).id as string;
+  const items = `${base}/api/v1/workspaces/${ws}/factory/items`;
+  const { settings } = await json(await ctx.get(`${base}/api/v1/workspaces/${ws}/factory/settings`));
+  await json(await ctx.put(`${base}/api/v1/workspaces/${ws}/factory/settings`, { data: { ...settings, max_running_items: 1 } }));
+  // The first one works for as long as the test; the others wait for its slot.
+  const ids: string[] = [];
+  for (const title of ['Holds the slot', 'Second', 'Third', 'Fourth'])
+    ids.push((await json(await ctx.post(items, { data: { title, request: `${title}\nOTTO_FAKE: sleep 100000`, repo_id: repo, config: { max_ram_percent: 100, min_free_disk_gb: 0 } } }))).id);
+  const item = async (n: number) => json(await ctx.get(`${base}/api/v1/factory/items/${ids[n - 1]}`));
+  const waiting = page.getByTestId('queue-group-waiting');
+  const held = page.getByTestId('queue-group-held');
+  const order = (keys: string[]) => expect(waiting.locator('[data-testid^="queue-row-"]')).toHaveText(keys.map((k) => new RegExp(`${k} `)), { timeout: 15_000 });
+
+  await page.addInitScript((w) => localStorage.setItem('otto_workspace', w as string), ws);
+  await page.goto('/#/factory');
+  await expect(page.getByTestId('queue-row-F-1')).toContainText('Working', { timeout: 30_000 });
+  await order(['F-2', 'F-3', 'F-4']);
+  // The first in line is already next; the others can be moved there.
+  await expect(page.getByTestId('queue-run_next-F-2')).toHaveCount(0);
+  await page.getByTestId('queue-run_next-F-4').click();
+  await order(['F-4', 'F-2', 'F-3']);
+  expect((await item(4)).position).toBe(1);
+
+  // Hold is in the row's menu: the item leaves the line, and says so.
+  await page.getByTestId('queue-more-F-2').click();
+  await page.getByRole('menuitem', { name: 'Hold' }).click();
+  await expect(held.getByTestId('queue-row-F-2')).toContainText('On hold', { timeout: 15_000 });
+  await order(['F-4', 'F-3']);
+  expect(await item(2)).toMatchObject({ held: true, position: null });
+  await shot(page, 'real-queue-managed');
+  await page.getByTestId('queue-queue-F-2').click();
+  await order(['F-4', 'F-3', 'F-2']);
+  await expect(held).toHaveCount(0);
+
+  // The same from the item's page, which says what Start now would go over.
+  await expect(page.getByTestId('queue-start-F-3')).toHaveAttribute('title', /1 of 1 item is running/);
+  await page.goto(`/#/factory/${ids[2]}`);
+  await expect(page.getByTestId('item-queued')).toContainText('Start now would go over that limit', { timeout: 20_000 });
+  await page.getByTestId('item-run_next').click();
+  await expect.poll(async () => (await item(3)).position).toBe(1);
+  await expect(page.getByTestId('item-run_next')).toHaveCount(0);
+  await shot(page, 'real-item-waiting');
+  await page.getByTestId('item-start').click();
+  await expect(page.getByTestId('item-state')).toHaveText('Working', { timeout: 20_000 });
+  // Both work now, one over the limit, and the status bar counts them.
+  await expect(page.locator('.statusbar')).toContainText('2 working', { timeout: 20_000 });
+
+  for (const id of ids) await ctx.post(`${base}/api/v1/factory/items/${id}/control`, { data: { action: 'stop' } });
+  await ctx.dispose();
+});

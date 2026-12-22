@@ -134,7 +134,7 @@ test('any folder by its path: the search and Browse… both take it, and say why
   await page.keyboard.press('Escape');
   await page.getByLabel('What should change?').fill('Sort my notes');
   await page.getByTestId('factory-create-hold').click();
-  await expect(page.getByTestId('item-state')).toHaveText('Queued', { timeout: 20_000 });
+  await expect(page.getByTestId('item-state')).toHaveText('On hold', { timeout: 20_000 });
   const item = await json(await p.ctx.get(`${p.api}/factory/items/${page.url().split('/').pop()}`));
   expect(item.folder).toBe(p.plain);
   await done(p);
@@ -319,7 +319,7 @@ test('the draft survives a reload; numbers out of range are said; 1,500 branches
   await expect(page.getByTestId('factory-raise-worktrees')).toHaveCount(0, { timeout: 15_000 });
 
   await page.getByTestId('factory-create-hold').click();
-  await expect(page.getByTestId('item-state')).toHaveText('Queued', { timeout: 20_000 });
+  await expect(page.getByTestId('item-state')).toHaveText('On hold', { timeout: 20_000 });
   const item = await json(await p.ctx.get(`${p.api}/factory/items/${page.url().split('/').pop()}`));
   expect(item.base_branch).toBe('team/feature-1499');
   expect(item.links).toEqual(['https://tickets.test/1', 'https://design.test/a,b']);
