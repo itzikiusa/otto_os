@@ -9,6 +9,8 @@
 
   let { item, oncheck }: { item: FactoryItemDetail; oncheck: (checkId: string) => void } = $props();
   const checkTitle = (id: string) => item.checks.find((c) => c.id === id)?.title ?? 'A check';
+  /** What was asked. The plan's approval is a gate of its own, not a question about the work. */
+  const questions = $derived(item.questions.filter((q) => !item.gates.some((g) => g.kind === 'approve_plan' && g.ref?.id === q.id)));
   const CRIT: Record<FactoryCriterion['status'], { word: string; glyph: 'success' | 'failed' | 'queued'; tone: string }> = {
     met: { word: 'Met', glyph: 'success', tone: 'success' },
     unmet: { word: 'Not met', glyph: 'failed', tone: 'danger' },
@@ -50,13 +52,13 @@
     </section>
   {/if}
 
-  {#if item.questions.length}
+  {#if questions.length}
     <section class="block">
       <h2 class="h">Questions</h2>
       <ul class="qs">
-        {#each item.questions as q (q.id)}
+        {#each questions as q (q.id)}
           <li class="q" data-status={q.status}>
-            <div class="q-text" dir="auto">{q.text}{#if q.blocking && q.status === 'open'} <Badge tone="warn" label="Blocks planning" />{/if}</div>
+            <div class="q-text" dir="auto"><span>{q.text}</span>{#if q.blocking && q.status === 'open'}<Badge tone="warn" label="Blocks planning" />{/if}</div>
             {#if q.why}<div class="q-why" dir="auto">Why it matters: {q.why}</div>{/if}
             {#if q.answer}<div class="q-answer" dir="auto">{q.answer}</div>{/if}
             <div class="q-by">{answeredBy(q)}</div>
@@ -138,6 +140,10 @@
     font-size: var(--fs-m);
   }
   .q-text {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-3);
     font-weight: 500;
   }
   .q-why,

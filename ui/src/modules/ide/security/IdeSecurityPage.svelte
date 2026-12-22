@@ -602,9 +602,9 @@
   // header measurement briefly hides the primary action after a resize.
   $effect.pre(() => focusCollapsedControl(viewport.isPhone));
   const secondary = $derived([
-    { label: 'API Routes', inMenu: true, disabled: acting, expanded: showRoutes, action: toggleRoutes },
+    { label: 'API routes', inMenu: true, disabled: acting, expanded: showRoutes, action: toggleRoutes },
     { label: 'Settings', ...settingsButton(showSettings, !!settings), action: toggleSettings },
-    ...(onAudit ? [{ label: 'AI Audit', inMenu: true, disabled: acting, action: onAudit }] : []),
+    ...(onAudit ? [{ label: 'AI audit', inMenu: true, disabled: acting, action: onAudit }] : []),
     ...(passiveRunReady ? [{ label: 'Run passive audit', disabled: acting || passiveLoading || !!active, action: runPassive }] : []),
   ]);
   function toolbarMenu(): MenuItem[] {

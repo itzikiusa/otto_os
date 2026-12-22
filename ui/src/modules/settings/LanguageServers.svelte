@@ -144,6 +144,17 @@
   // Language display names
   const LANG_LABELS: Record<string, string> = {
     go: 'Go',
+    svelte: 'Svelte',
+    vue: 'Vue',
+    angular: 'Angular',
+    kotlin: 'Kotlin',
+    shell: 'Shell',
+    eslint: 'ESLint',
+    swift: 'Swift',
+    dart: 'Dart',
+    zig: 'Zig',
+    cpp: 'C / C++',
+    csharp: 'C#',
     python: 'Python',
     typescript: 'TypeScript',
     javascript: 'JavaScript',
@@ -301,10 +312,10 @@
     border-bottom: 1px solid var(--border);
   }
   .ls-table th:nth-child(1) {
-    width: 150px;
+    width: 128px;
   }
   .ls-table th:nth-child(2) {
-    width: 130px;
+    width: 118px;
   }
   .ls-table th:nth-child(4) {
     width: 172px;

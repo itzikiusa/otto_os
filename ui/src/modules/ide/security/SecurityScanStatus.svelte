@@ -191,7 +191,8 @@
         </summary>
         <div class="sec-pill-group" role="group" aria-label="Review reported evidence">
           {#each states as state (state)}
-            <button class="chip" type="button" disabled={!summary.evidenceCounts[state]} aria-pressed={reachFilter === state}
+            <button class="chip" type="button" disabled={!summary.evidenceCounts[state]}
+              title={summary.evidenceCounts[state] ? undefined : 'No findings with this evidence'} aria-pressed={reachFilter === state}
               onclick={() => onReviewGaps(state)}>{reachLabels[state]} · {summary.evidenceCounts[state]}</button>
           {/each}
           {#if summary.crossRootCount}
@@ -209,9 +210,9 @@
           <strong>{incomplete?.headline ?? scopeLabel}</strong>
           {#if detail.scan.skipped?.length} · Partial coverage{/if}
           {#if incomplete}
-            {#if incomplete.missing}<span class="sec-muted"> · {incomplete.missing}</span>{/if}
+            {#if incomplete.missing}<span class="sec-muted">{' · '}{incomplete.missing}</span>{/if}
           {:else if scannedScope.inlinePreview && !nameInHeadline}
-            <span class="sec-muted preview"> · {scannedScope.inlinePreview}</span>
+            <span class="sec-muted preview">{' · '}{scannedScope.inlinePreview}</span>
           {/if}
         </summary>
         {#if scopeOpen && !isLive}
@@ -390,7 +391,7 @@
   .coverage-gap {
     padding: var(--sp-4);
     background: var(--warning-soft);
-    border-inline-start: 2px solid var(--warning);
+    border-radius: var(--radius-s);
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
   }

@@ -580,7 +580,6 @@
           <div class="banner warn" use:announceShown={'A newer version of this kit was saved while you were editing.'}>
             <Icon name="warning" size={14} />
             <span>A newer version of this kit was saved while you were editing.</span>
-            <span class="grow"></span>
             <button class="btn small" onclick={() => void load()}>Load it (discard mine)</button>
           </div>
         {/if}
@@ -589,7 +588,6 @@
           <div class="banner bad" data-testid="brand-issues" use:announceShown={`Fix ${issues.length === 1 ? 'this' : `${issues.length} problems`} before saving: ${issues[0]}`}>
             <Icon name="warning" size={14} />
             <span>Fix {issues.length === 1 ? 'this' : `${issues.length} problems`} before saving: <span class="mono">{issues[0]}</span></span>
-            <span class="grow"></span>
             <button class="btn small ghost" onclick={() => void revert()}>Revert</button>
           </div>
         {:else if dirty}
@@ -613,7 +611,6 @@
                 Checking which designs use {localChanges.length === 1 ? 'this token' : 'these tokens'}…
               {/if}
             </span>
-            <span class="grow"></span>
             {#if localChanges.length > 0}
               <button class="btn small" onclick={openImpact} data-testid="brand-preview-impact">Preview impact</button>
             {/if}
@@ -627,7 +624,6 @@
               v{head.seq} is saved but not approved. Designs that follow the approved kit
               {approved ? `still use v${approved.seq}` : 'pick it up once you accept it'}.
             </span>
-            <span class="grow"></span>
             <button class="btn small" onclick={approve}>Accept v{head.seq}</button>
           </div>
         {/if}
@@ -714,6 +710,11 @@
     font-size: var(--fs-m);
     margin-block-end: -16px;
   }
+  /* The words shrink beside the icon; only the buttons wrap below. */
+  .banner > span {
+    flex: 1 1 220px;
+    min-width: 0;
+  }
   .banner.info {
     background: var(--info-soft);
     border: 1px solid color-mix(in srgb, var(--info) 30%, transparent);
@@ -748,9 +749,6 @@
   }
   .banner .mono {
     font-size: var(--fs-s);
-  }
-  .grow {
-    flex: 1;
   }
   .switcher {
     display: inline-flex;

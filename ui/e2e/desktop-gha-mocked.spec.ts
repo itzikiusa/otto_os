@@ -78,6 +78,23 @@ test('a cold start lands on the run waiting for approval: graph by needs, matrix
   expect(w.logReads.some((r) => r.endsWith(' 5004'))).toBe(false);
 });
 
+test('runs that never loaded: the pinned workflow stays, the failure is said as a failed load, and Retry reads them', async ({ page }) => {
+  await standIn(page);
+  let down = true;
+  await page.route('**/api/v1/gha/connections/g1/pins', (route) => route.fulfill({ json: [{ repo: 'acme/shop', workflow_id: 11 }] }));
+  await page.route('**/api/v1/gha/connections/g1/status**', (route) => down
+    ? route.fulfill({ status: 503, json: { code: 'upstream', message: 'GitHub is unavailable' } }) : route.fallback());
+  await openPage(page, 'ci');
+  const pane = page.getByTestId('gha-pane');
+  await expect(pane.getByRole('alert')).toContainText('Couldn’t load the runs', { timeout: 30_000 });
+  await expect(pane).not.toContainText('last good load');
+  await expect(pane.getByTestId('gha-group').first()).toBeVisible();
+  down = false;
+  await pane.getByRole('button', { name: 'Retry' }).click();
+  await expect(page.getByTestId('gha-waiting-row')).toHaveCount(1);
+  await expect(pane.getByRole('alert')).toHaveCount(0);
+});
+
 test('a finished job whose log GitHub has not released yet says so, then shows the log on its own', async ({ page }) => {
   const w = await standIn(page);
   w.unreleased.add(5003);

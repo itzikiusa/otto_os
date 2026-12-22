@@ -225,9 +225,9 @@
               {#if editingId === n.id}
                 <div class="edit-wrap" use:focusFirstField>
                   <textarea dir="auto"
-                    class="edit-text"
+                    class="grow edit-text"
                     bind:value={editBody}
-                    rows={4}
+                    style:--min-rows={4}
                     aria-label="Note (Markdown)"
                     placeholder="e.g. **Decision:** limits are per brand, not per player"
                     disabled={savingId === n.id}
@@ -262,9 +262,9 @@
         <div class="nt-add-body">
           <label class="form-label">Note <span class="req">*</span>
             <textarea dir="auto"
-              class="form-textarea"
+              class="grow form-textarea"
               bind:value={newBody}
-              rows={5}
+              style:--min-rows={5}
               placeholder="e.g. **Decision:** limits are per brand, not per player"
               disabled={addWorking}
             ></textarea>
@@ -318,7 +318,7 @@
     padding-bottom: 10px;
     border-bottom: 1px solid var(--border);
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
 

@@ -243,7 +243,7 @@
     {:else}
       <button type="button" class="btn ghost" disabled={busy} onclick={() => (editing = null)}>Back</button>
       <span class="spacer"></span>
-      <button type="button" class="btn primary" disabled={!canSave} onclick={() => void save()} data-testid="argocd-save">
+      <button type="button" class="btn primary" disabled={!canSave} title={busy || canSave ? undefined : needsToken ? 'Paste the API token again first' : 'Fill in the name, URL and API token'} onclick={() => void save()} data-testid="argocd-save">
         {busy ? 'Saving…' : 'Save & test'}
       </button>
     {/if}
@@ -251,6 +251,10 @@
 </Modal>
 
 <style>
+  /* The form spaces its fields itself. */
+  .field {
+    margin: 0;
+  }
   .jc {
     display: flex;
     flex-direction: column;

@@ -204,9 +204,15 @@ export interface TurnTokenUsage {
   /** Optional counters distinguish missing from explicitly reported zero. */
   cached_input_tokens?: number;
   cache_write_tokens?: number;
+  /** The part of `cache_write_tokens` kept for an hour (Claude). */
+  cache_write_1h_tokens?: number;
+  /** The model that answered, as the provider named it. */
+  answered_by?: string;
   reasoning_tokens?: number;
   /** What the turn cost in USD, where the provider says. */
   cost_usd?: number;
+  /** The provider's running total for the whole session (Claude); never add it up. */
+  session_cost_usd?: number;
 }
 
 /** Prepared at the driver boundary. Check the opening user_message for

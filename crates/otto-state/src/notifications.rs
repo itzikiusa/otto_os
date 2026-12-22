@@ -226,6 +226,20 @@ impl NotificationsRepo {
         })
     }
 
+    /// `owner`'s notice with this `source_key`, unless they dismissed it.
+    pub async fn by_source_key(&self, key: &str, owner: &Id) -> Result<Option<Notice>> {
+        let r = sqlx::query(
+            "SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \
+             FROM notifications WHERE source_key = ? AND user_id = ?",
+        )
+        .bind(key)
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(dberr("notification by key"))?;
+        r.as_ref().map(row_to_notice).transpose()
+    }
+
     pub async fn get(&self, id: &Id) -> Result<Notice> {
         let r = sqlx::query(
             "SELECT id, created_at, read, kind, severity, title, body, source_key, action_json \

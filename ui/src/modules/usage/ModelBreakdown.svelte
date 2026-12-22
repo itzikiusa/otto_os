@@ -254,7 +254,7 @@
           sub="{usageProviderLabel(m.provider)} · input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
       {/each}
       {#if hidden.length > 0}
-        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models{#if usageUi.chartMetric === 'cost'} ≈ {formatUsd(hiddenCost)}{/if} · Export saves all matching models</p>
+        <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models{#if usageUi.chartMetric === 'cost'}{' '}≈ {formatUsd(hiddenCost)}{/if} · Export saves all matching models</p>
       {/if}
     </div>
   {/if}

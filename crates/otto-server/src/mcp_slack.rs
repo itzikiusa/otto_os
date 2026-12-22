@@ -9,6 +9,7 @@ use crate::state::ServerCtx;
 use axum::{extract::State, Json};
 use otto_channels::slack_tools::{bind_write, SlackWrite};
 use otto_core::{auth::AuthContext, domain::WorkspaceRole, Error};
+use otto_mcp::auto_approve::personal as grant;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -65,25 +66,16 @@ async fn bind(
     // Reject any caller-supplied derived field before touching Slack.
     validate(args)?;
     // Do not add a conversations.list request for every bot post. Resolve
-    // names only for a channel-bound rule or an explicit policy preview.
+    // names only for a rule that compares ids or an explicit policy preview.
     let personal = matches!(args["as"].as_str().map(str::trim), Some("user" | "me"));
-    let key = if personal {
-        aa::SLACK_MEMBER
-    } else {
-        aa::SLACK_BOT_CHANNEL
-    };
+    let (me, ws) = (&auth.effective_user.id, args["workspace_id"].as_str());
     let resolve_channel = preview
         || tool == "slack_upload_file"
         || (tool != "slack_mark_unread"
-            && repo(ctx).cached_list().await.is_ok_and(|rules| {
-                rules.iter().any(|r| {
-                    r.enabled
-                        && r.target == tool
-                        && (!personal || r.created_by == auth.effective_user.id)
-                        && r.workspace_id.as_deref() == args["workspace_id"].as_str()
-                        && r.args_match.as_ref().is_some_and(|m| m.contains_key(key))
-                })
-            }));
+            && repo(ctx)
+                .cached_list()
+                .await
+                .is_ok_and(|rules| grant::needs_channel_id(&rules, me, tool, ws, personal)));
     let write = bind_write(ctx, auth, tool, args, resolve_channel).await?;
     let policy = rule_args(args, write.bot_channel_id.as_deref());
     Ok(BoundWrite { write, policy })
@@ -91,47 +83,18 @@ async fn bind(
 
 /// Personal grants are separate from all bot, category, and token grants.
 /// Compare the server-bound identity and recipient, never caller spellings.
-fn personal_target(args: &Value) -> Option<Value> {
-    let member = args[aa::SLACK_MEMBER].as_str()?;
-    let team = args["team"].as_str()?;
-    let channel = args["channel"].as_str()?;
-    (channel.starts_with('C') && aa::valid_bot_channel_id(channel))
-        .then(|| json!({"team":team, "channel":channel, "slack_member_id":member}))
-}
-
 pub(crate) async fn personal_rule(
     ctx: &ServerCtx,
     auth: &AuthContext,
     tool: &str,
     args: &Value,
 ) -> Option<otto_state::McpAutoApproveRule> {
-    if !matches!(tool, "slack_post_message" | "slack_react")
-        || auth.real_user.id != auth.effective_user.id
-    {
+    if auth.real_user.id != auth.effective_user.id {
         return None;
     }
-    let target = personal_target(args)?;
-    let mut call = aa::call_for(tool);
-    call.workspace_id = args["workspace_id"].as_str();
-    call.args = Some(&target);
-    repo(ctx)
-        .cached_list()
-        .await
-        .ok()?
-        .iter()
-        .find(|r| {
-            r.scope == aa::SCOPE_WORKSPACE
-                && r.target_kind == aa::TARGET_TOOL
-                && r.created_by == auth.effective_user.id
-                && r.args_match.as_ref().is_some_and(|f| {
-                    f.len() == 3
-                        && f.contains_key(aa::SLACK_MEMBER)
-                        && f.contains_key("channel")
-                        && f.contains_key("team")
-                })
-                && aa::covers(r, &call)
-        })
-        .cloned()
+    let (me, ws) = (&auth.effective_user.id, args["workspace_id"].as_str());
+    let rules = repo(ctx).cached_list().await.ok()?;
+    grant::rule_for(&rules, me, tool, ws, args).cloned()
 }
 
 #[derive(Deserialize)]
@@ -218,7 +181,7 @@ pub async fn preview(
             ));
         }
         return Ok(Json(
-            json!({"decision":"mandatory","reason":reason,"personal_target":personal_target(resolved)}),
+            json!({"decision":"mandatory","reason":reason,"personal_target":grant::channel_target(resolved)}),
         ));
     }
     if !mcp_outward::settings::require_approval_dangerous(&ctx.pool).await {

@@ -493,7 +493,7 @@
         {#if canEditOwnerFields}
           <!-- Edited in place, saved when you leave the field — like every
                other setting on this page. -->
-          <textarea id="pa-soul-{agent.id}" class="input soul-edit" rows={Math.min(14, Math.max(5, soulDraft.split('\n').length + 1))} dir="auto"
+          <textarea id="pa-soul-{agent.id}" class="grow input soul-edit" style:--min-rows={6} dir="auto"
             placeholder="Who it is and how it works — or just tell {agent.name} in chat."
             bind:value={soulDraft} oninput={() => { soulDirty = true; if (soulSave === 'saved') soulSave = ''; }} onblur={() => void saveSoul()}></textarea>
         {:else if agent.soul_md.trim()}

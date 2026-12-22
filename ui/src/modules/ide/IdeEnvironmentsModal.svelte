@@ -645,12 +645,12 @@
                   <button type="button" class="btn" disabled={creatingVenv} onclick={handleCreateVenv}><Icon name="plus" size={12} />{creatingVenv ? 'Creating .venv…' : 'Create .venv'}</button>
                 </div>
                 <datalist id="env-py-datalist">
-                  {#each ide.pythonVenvs as v (v.path)}<option value={venvInterpreterValue(v)}>{v.kind} · {v.version} ({v.path})</option>{/each}
+                  {#each ide.pythonVenvs as v, vi (`${vi}:${v.path}`)}<option value={venvInterpreterValue(v)}>{v.kind} · {v.version} ({v.path})</option>{/each}
                   {#each sdkOptionsFor('python') as opt (opt.value)}<option value={opt.value}>{opt.label}</option>{/each}
                 </datalist>
                 {#if ide.pythonVenvs.length > 0}
                   <div class="env-chip-row">
-                    {#each ide.pythonVenvs as venv (venv.path)}
+                    {#each ide.pythonVenvs as venv, vi (`${vi}:${venv.path}`)}
                       {@const val = venvInterpreterValue(venv)}
                       <button type="button" class="chip" aria-pressed={pythonInterpreter === val} onclick={() => (pythonInterpreter = val)}>{venv.kind}: {venv.path} ({venv.version})</button>
                     {/each}

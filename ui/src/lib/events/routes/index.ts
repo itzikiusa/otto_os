@@ -53,7 +53,7 @@ export const LIVE_ONLY_EVENTS: readonly EventType[] = [
   'resource_changed',
   'ide_fs_changed',
   'ide_db_watch_checkpoint',
-  // Threads' flow store patches its snapshots itself (modules/threads/flows).
+  // Threads' flow store patches its snapshots itself (modules/factory/flows).
   'thread_flow_updated',
   // The Factory store refetches the item and its row itself (modules/factory/factoryStore.svelte.ts).
   'factory_item_updated',

@@ -43,10 +43,12 @@ test('tablet Skills can hide navigation while editing and preserve its draft', a
 test('an old skill load failure cannot replace the newly selected skill', async ({ page }) => {
  const { ctx, names } = await skills(page); await expect(page.getByTestId('skill-preview')).toContainText(names[0]);
  let release!: () => void; const held = new Promise<void>(resolve => release = resolve); let started = false;
- await page.route(`**/api/v1/library/skills/${names[1]}/file?path=*`, async r => { started = true; await held; await r.fulfill({ status: 503, json: { code: 'upstream', message: 'Old skill failed' } }); });
+ await page.route(`**/api/v1/library/skills/${names[1]}/file?path=*`, async r => { started = true; await held; await r.fulfill({ status: 403, json: { code: 'forbidden', message: 'Old skill failed' } }); });
+ const old = page.waitForRequest(r => r.url().includes(names[1]) && r.url().includes('/file?'));
  await page.getByTestId('skill-row').filter({ hasText: names[1] }).click(); await expect.poll(() => started).toBe(true);
  await page.getByTestId('skill-row').filter({ hasText: names[0] }).click(); await expect(page.getByTestId('skill-name')).toHaveText(names[0]);
- const response = page.waitForResponse(r => r.url().includes(names[1]) && r.url().includes('/file?')); release(); await (await response).finished();
+ // A final failure: a 5xx would be read again by itself right after boot.
+ release(); await (await (await old).response())?.finished();
  await expect(page.getByTestId('skill-detail')).not.toContainText('Old skill failed'); await expect(page.getByTestId('skill-preview')).toContainText(names[0]); await ctx.dispose();
 });
 const html = `<!doctype html><html><body><h1>Synthetic plugin dashboard</h1><p id="state">Waiting for Otto</p><button>Open command palette</button><script>addEventListener('message', e => { if(e.data.type === 'otto:init' || e.data.type === 'otto:theme'){ for(const [k,v] of Object.entries(e.data.theme)) document.documentElement.style.setProperty(k,v); document.body.style.cssText='background:var(--bg);color:var(--text);font:13px system-ui;padding:20px'; document.querySelector('#state').textContent=e.data.scheme+' theme connected'; }});document.querySelector('button').onclick=()=>parent.postMessage({type:'otto:keydown',key:'k',metaKey:true},'*');</script></body></html>`;
@@ -56,12 +58,12 @@ test('installed PluginFrame loads, reloads, retries and explains unavailable pag
  await page.goto('/#/plugin/synthetic-plugin'); await expect(page.getByTestId('load-error')).toContainText('503'); status = 200;
  await page.getByRole('button', { name: 'Retry', exact: true }).click(); const frame = page.frameLocator('iframe[data-plugin]');
  await expect(frame.getByRole('heading')).toHaveText('Synthetic plugin dashboard'); await expect(frame.locator('#state')).toContainText('theme connected');
- await page.getByRole('button', { name: /^Restart Synthetic/ }).click(); await expect(frame.locator('#state')).toContainText('theme connected');
+ await page.getByRole('button', { name: /^Reload Synthetic/ }).click(); await expect(frame.locator('#state')).toContainText('theme connected');
  await frame.getByRole('button', { name: 'Open command palette' }).click();
  await expect(page.getByRole('combobox', { name: 'Ask Otto or search commands' }).or(page.getByRole('combobox', { name: 'Search commands', exact: true }))).toBeFocused();
  await page.keyboard.press('Escape');
  await page.screenshot({ path: '/tmp/otto-ux-r3-settings-plugin-frame.png' }); status = 404;
- await page.getByRole('button', { name: /^Restart Synthetic/ }).click(); await expect(page.getByText(/isn’t available/)).toBeVisible();
+ await page.getByRole('button', { name: /^Reload Synthetic/ }).click(); await expect(page.getByText(/isn’t available/)).toBeVisible();
  await expect(page.getByText(/disabled, uninstalled/)).toBeVisible(); await page.getByRole('button', { name: 'Open plugin settings' }).click(); await expect(page).toHaveURL(/settings\/plugins/);
 });
 
@@ -160,7 +162,7 @@ test('backup restore preview requires review and a fresh preview after failure u
  const restore = section.getByRole('button', { name: 'Restore new items', exact: true });
  await expect(restore).toBeDisabled();
  await section.getByRole('checkbox', { name: /I reviewed/ }).check(); await restore.click();
- await expect(section.getByRole('alert')).toContainText('Preview expired'); await expect(restore).toHaveCount(0); expect(restores).toBe(1);
+ await expect(section.getByText('Couldn’t restore the archive.')).toContainText('Preview expired'); await expect(restore).toHaveCount(0); expect(restores).toBe(1);
  await section.getByRole('button', { name: 'Preview restore', exact: true }).click(); await expect(restore).toBeDisabled();
  await section.getByRole('checkbox', { name: /I reviewed/ }).check(); await restore.click(); await expect(section.getByText(/^Restored 1 records and 0 files/)).toBeVisible(); expect(restores).toBe(2);
 });

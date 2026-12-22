@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SearchSelect from '../../lib/pick/SearchSelect.svelte';
   import { onDestroy } from 'svelte';
   import { plural } from '../../lib/plural';
   import Skeleton from '../../lib/components/Skeleton.svelte';
@@ -19,7 +20,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
 
   interface Props {
     starting: boolean;
@@ -300,12 +301,9 @@
       {#if !loaded && !loadError}
         <Skeleton rows={1} height={27} label="skills" />
       {:else}
-        <select id="se-source" class="input" bind:value={sourceSel} onchange={() => (missingInitial = null)} disabled={!loaded}>
-          {#each sources as s, i (s.kind + s.name + (s.provider ?? ''))}
-            <option value={i}>{sourceLabel(s)}</option>
-          {/each}
-          <option value="custom">Custom path or archive (.zip / .gz / .tgz)…</option>
-        </select>
+        <SearchSelect id="se-source" value={String(sourceSel)} disabled={!loaded} noun="skills"
+          options={[...sources.map((s, i) => ({ value: String(i), label: sourceLabel(s), title: s.description || undefined })), { value: 'custom', label: 'Custom path or archive (.zip / .gz / .tgz)…', pinned: true }]}
+          onchange={(v) => { missingInitial = null; sourceSel = v === 'custom' ? v : Number(v); }} />
       {/if}
 
       {#if missingInitial}
@@ -338,8 +336,8 @@
       <label class="field-label" for="se-task">Task to implement</label>
       <textarea dir="auto"
         id="se-task"
-        class="input"
-        rows="3"
+        class="grow input"
+        style:--min-rows={4}
         placeholder="e.g. Add a new endpoint that returns a player’s bonus balance history"
         bind:value={task}
       ></textarea>
@@ -349,11 +347,11 @@
       <div class="field">
         <label class="field-label" for="se-cli">Implementation agent</label>
         <select id="se-cli" class="input" bind:value={implCli}>
-          {#each providerOpts as p (p)}<option value={p}>{p}</option>{/each}
+          {#each providerOpts as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
         </select>
       </div>
       <div class="field">
-        <label class="field-label" for="se-iter">Iterations</label>
+        <label class="field-label" for="se-iter">Iterations <span class="hint-inline">1–10</span></label>
         <input id="se-iter" class="input" type="number" min="1" max="10" bind:value={iterations} />
       </div>
     </div>
@@ -380,8 +378,8 @@
           </button>
         </div>
         <textarea dir="auto"
-          class="input"
-          rows="2"
+          class="grow input"
+          style:--min-rows={3}
           aria-label="Validation {i + 1} criteria"
           placeholder="What to check and how to judge it (passed to the agent)"
           bind:value={v.criteria}
@@ -394,7 +392,7 @@
                 checked={v.providers.includes(p)}
                 onchange={() => toggleValProvider(i, p)}
               />
-              <span class="mono">{p}</span>
+              <span>{harnessLabel(p)}</span>
             </label>
           {/each}
         </div>
@@ -421,13 +419,13 @@
             <input dir="ltr" id="se-lint" class="input" bind:value={lintCmd} placeholder={lintDefault ? `Default: ${lintDefault}` : 'e.g. cargo clippy  /  npm run check'} data-testid="eval-lint-cmd" />
           </div>
           <div class="field">
-            <label class="field-label" for="se-passes">Validation passes</label>
+            <label class="field-label" for="se-passes">Validation passes <span class="hint-inline">1–3</span></label>
             <input id="se-passes" class="input" type="number" min="1" max="3" bind:value={validatorPasses} />
           </div>
           <div class="field">
             <label class="field-label" for="se-imp">Improver agent</label>
             <select id="se-imp" class="input" bind:value={improverProvider}>
-              {#each providerOpts as p (p)}<option value={p}>{p}</option>{/each}
+              {#each providerOpts as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
             </select>
           </div>
         </div>
@@ -673,7 +671,7 @@
     gap: 8px;
     padding-top: 4px;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   .dim {

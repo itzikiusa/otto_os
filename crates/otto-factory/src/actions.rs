@@ -3,12 +3,16 @@
 //! otto-flows operation, records who did what in the item's log, then
 //! resyncs the item (which bumps `rev` and tells viewers).
 
+use std::sync::Arc;
+
 use otto_core::{Error, Result, domain::User};
 use otto_flows::types::*;
 
 use crate::machine::Mark;
+use crate::place::Asker;
+use crate::queue::links_of;
 use crate::service::Factory;
-use crate::store::{GateRow, ItemRow};
+use crate::store::{GateRow, ItemRow, Setup, StartAs};
 use crate::types::*;
 
 fn run_of(item: &ItemRow) -> Result<&str> {
@@ -167,8 +171,10 @@ impl Factory {
                     .await?;
             }
             (GateKind::Finding, "accept") => {
-                (self.store)
-                    .set_mark(&item.id, &ref_id, Mark::Accepted, note.as_deref(), &user.id)
+                // On the finding itself, where the engine's own question
+                // puts it too.
+                flows
+                    .accept_finding(run_of(item)?, &ref_id, &user.id)
                     .await?;
             }
             (GateKind::Finding, "dismiss") => {
@@ -230,19 +236,12 @@ impl Factory {
     }
 
     /// Resume, with the thread-flows route's guard: the run's folder must
-    /// still be inside the workspace.
-    async fn resume_run(&self, item: &ItemRow) -> Result<()> {
+    /// still be one it may work in.
+    pub(crate) async fn resume_run(&self, item: &ItemRow) -> Result<()> {
         let run = run_of(item)?;
         let flows = self.flows().clone();
         let snap = flows.snapshot(run).await?;
-        let cwd =
-            otto_flows::factory_hooks::checkout_scope(&flows, &item.workspace_id, &snap.run.cwd)
-                .await?;
-        if cwd != snap.run.cwd {
-            return Err(Error::Conflict(
-                "the flow directory changed since it was selected".into(),
-            ));
-        }
+        otto_flows::factory_hooks::resume_scope(&flows, &snap.run).await?;
         flows
             .control(run, control_req(ControlAction::Resume, None))
             .await?;
@@ -250,39 +249,119 @@ impl Factory {
     }
 
     pub async fn control(
-        &self,
+        self: &Arc<Self>,
         item: &ItemRow,
-        user: &User,
-        person: bool,
+        who: Asker<'_>,
         req: ControlReq,
     ) -> Result<()> {
-        let name = self.name_of(&user.id).await;
+        let name = self.name_of(&who.user.id).await;
+        if let Some(run) = &item.flow_run_id
+            && req.action != ControlVerb::StartOver
+            && !self.store.run_exists(run).await?
+        {
+            // Settled when it was read: there is nothing left to stop.
+            return match req.action {
+                ControlVerb::Stop => Ok(()),
+                _ => Err(Error::Conflict(
+                    "its run was cleaned up; start the item over to do the work again".into(),
+                )),
+            };
+        }
         let verb = match req.action {
+            ControlVerb::Queue => "Put in the start queue",
+            ControlVerb::RunNext => "Put first in the start queue",
+            ControlVerb::Hold => "Held: out of the start queue",
             ControlVerb::Pause => "Paused",
             ControlVerb::Resume => "Resumed",
             ControlVerb::Stop => "Stopped",
             ControlVerb::Retry => "Retried",
+            ControlVerb::StartOver => "Started over",
         };
         match (&item.flow_run_id, req.action) {
-            (None, ControlVerb::Resume | ControlVerb::Retry) => {
-                if item.state != FactoryState::Queued {
+            (_, ControlVerb::StartOver) => {
+                return self.start_over(item, who, name.as_deref()).await;
+            }
+            (None, ControlVerb::Hold) => {
+                if item.held() {
+                    return Ok(());
+                }
+                if !self.store.hold(&item.id).await? {
+                    return Err(Error::Conflict(match item.state {
+                        FactoryState::Queued => "the item is starting".into(),
+                        state => format!("a {} item does not wait to start", state.as_str()),
+                    }));
+                }
+                self.announce_queue(&item.workspace_id).await;
+            }
+            (
+                None,
+                ControlVerb::Resume
+                | ControlVerb::Retry
+                | ControlVerb::Queue
+                | ControlVerb::RunNext,
+            ) => {
+                if item.starting_run_id.is_some() {
+                    return Err(Error::Conflict("the item is starting".into()));
+                }
+                if !item.startable() {
                     return Err(Error::Conflict(format!(
                         "a {} item does not start",
                         item.state.as_str()
                     )));
                 }
-                self.store
-                    .log(&item.id, "you", name.as_deref(), "Started", None)
+                // It starts for the person who says so now.
+                let start_as = StartAs {
+                    user: who.user.id.clone(),
+                    person: who.person,
+                    human: who.human,
+                };
+                if req.action == ControlVerb::Queue {
+                    if !self.store.enqueue(&item.id, &start_as).await? {
+                        return Err(Error::Conflict("the item already started".into()));
+                    }
+                    if !item.auto_start {
+                        (self.store)
+                            .log(&item.id, "you", name.as_deref(), verb, None)
+                            .await?;
+                    }
+                    self.sync(&item.id).await?;
+                    return self.pump(&item.workspace_id, Some(&item.id)).await;
+                }
+                if req.action == ControlVerb::RunNext {
+                    if !self.store.put_first(&item.id, &start_as).await? {
+                        return Err(Error::Conflict("the item already started".into()));
+                    }
+                    (self.store)
+                        .log(&item.id, "you", name.as_deref(), verb, None)
+                        .await?;
+                    self.sync(&item.id).await?;
+                    self.announce_queue(&item.workspace_id).await;
+                    return self.pump(&item.workspace_id, Some(&item.id)).await;
+                }
+                self.opened().await?;
+                self.store.set_start_as(&item.id, &start_as).await?;
+                let text = match item.state {
+                    FactoryState::Failed => "Tried again",
+                    _ => "Started",
+                };
+                (self.store)
+                    .log(&item.id, "you", name.as_deref(), text, None)
                     .await?;
-                return self.start(&item.id, user, person).await;
+                return self.start_now(&item.id).await;
+            }
+            (Some(_), ControlVerb::Queue | ControlVerb::RunNext | ControlVerb::Hold) => {
+                return Err(Error::Conflict("the item already started".into()));
             }
             (None, ControlVerb::Stop) => {
                 if item.state.finished() {
                     return Err(Error::Conflict("the item already finished".into()));
                 }
-                (self.store)
-                    .settle_without_run(&item.id, FactoryState::Stopped, None)
-                    .await?;
+                if !self.store.stop_waiting(&item.id).await? {
+                    return Err(Error::Conflict(
+                        "the item is starting; stop it in a moment".into(),
+                    ));
+                }
+                self.announce_queue(&item.workspace_id).await;
             }
             (None, ControlVerb::Pause) => {
                 return Err(Error::Conflict("the item has not started".into()));
@@ -332,9 +411,67 @@ impl Factory {
         Ok(())
     }
 
-    pub async fn patch(&self, item: &ItemRow, req: PatchFactoryItemReq) -> Result<()> {
+    /// Edit an item. The title (and, as before, the kind and autonomy) may
+    /// change at any time; how it runs only until it has a run.
+    pub async fn patch(
+        &self,
+        item: &ItemRow,
+        who: Asker<'_>,
+        req: PatchFactoryItemReq,
+    ) -> Result<()> {
         if req.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return Err(Error::Invalid("the title cannot be empty".into()));
+        }
+        let set = &req.setup;
+        let setup = req.depth.is_some()
+            || set.flow_id.is_some()
+            || set.config.is_some()
+            || set.skills.is_some()
+            || set.links.is_some()
+            || set.instructions.is_some()
+            || set.attachments.is_some();
+        // The kind picks the flow and the autonomy its pauses: before the run
+        // they are set-up too.
+        let steers = req.kind.is_some() || req.autonomy.is_some();
+        // While it is starting as well: its run may read them yet.
+        if (setup || steers) && item.flow_run_id.is_none() {
+            // The run starts in the name of the person who asked for it: an
+            // agent may not rewrite what it does.
+            let persons = [&item.extras.start_as, &item.extras.created_as]
+                .into_iter()
+                .flatten()
+                .any(|w| w.human);
+            if !who.human && (persons || item.extras.created_as.is_none()) {
+                return Err(Error::Forbidden(
+                    "only a signed-in person can change how this item runs".into(),
+                ));
+            }
+        }
+        if setup || (steers && item.startable()) {
+            if !item.startable() {
+                return Err(Error::Conflict(
+                    "the item already started; how it runs cannot change".into(),
+                ));
+            }
+            // It runs for whoever last changed what runs, with their access
+            // and not the creator's; from the Mac only when both were there.
+            let created = item.extras.created_as.as_ref();
+            let start_as = StartAs {
+                user: who.user.id.clone(),
+                person: who.person && created.is_none_or(|c| c.person),
+                human: who.human,
+            };
+            let other = item.starts_for().user != start_as.user;
+            self.change_setup(item, &req, start_as).await?;
+            let name = self.name_of(&who.user.id).await;
+            let mut text = "Changed how it runs".to_string();
+            if other {
+                let name = name.as_deref().unwrap_or("them");
+                text = format!("{text}; it now starts for {name}, with their access");
+            }
+            (self.store)
+                .log(&item.id, "you", name.as_deref(), &text, None)
+                .await?;
         }
         let req = PatchFactoryItemReq {
             title: req.title.map(|t| crate::honest::clip(t.trim(), 200)),
@@ -342,6 +479,75 @@ impl Factory {
         };
         self.store.patch(&item.id, &req).await?;
         self.sync(&item.id).await?;
+        Ok(())
+    }
+
+    /// Check the item's new set-up as its start would, for the person it will
+    /// start for (who changes it), then store it.
+    async fn change_setup(
+        &self,
+        item: &ItemRow,
+        req: &PatchFactoryItemReq,
+        start_as: StartAs,
+    ) -> Result<()> {
+        let wid = &item.workspace_id;
+        let mut next = item.clone();
+        next.kind = req.kind.unwrap_or(item.kind);
+        next.depth = req.depth.unwrap_or(item.depth);
+        next.autonomy = req.autonomy.unwrap_or(item.autonomy);
+        let set = req.setup.clone();
+        if let Some(flow) = set.flow_id {
+            next.flow_id = self.flow_id(wid, flow).await?;
+        }
+        if let Some(config) = set.config {
+            next.config = config;
+            next.extras.agent_config = !start_as.human;
+        }
+        let extras = &mut next.extras;
+        if let Some(skills) = set.skills {
+            extras.skills = skills.unwrap_or_default();
+        }
+        if let Some(links) = set.links {
+            extras.links = links.unwrap_or_default();
+        }
+        if let Some(instructions) = set.instructions {
+            extras.instructions = instructions.unwrap_or_default();
+        }
+        let settings = self.store.settings(wid).await?;
+        extras.start_as = Some(start_as.clone());
+        let choices = crate::plan::choices_of(&next);
+        let (_, config, _) = self
+            .effective(wid, &settings, &choices, &start_as, item.picked())
+            .await?;
+        let start = StartThreadFlowReq {
+            title: Some(item.title.clone()),
+            prompt: item.request.clone(),
+            cwd: self.item_folder(item, start_as.human).await?,
+            skills: next.extras.skills.clone(),
+            external_links: links_of(item.source.url.as_deref(), &next.extras.links),
+            instructions: next.extras.instructions.clone(),
+            ..StartThreadFlowReq::default()
+        };
+        otto_flows::factory_hooks::check_start(self.flows(), &start, &config).await?;
+        if let Some(images) = set.attachments {
+            next.extras.attachments = self
+                .keep_files(&item.id, images.unwrap_or_default())
+                .await?;
+        }
+        let setup = Setup {
+            kind: next.kind,
+            depth: next.depth,
+            autonomy: next.autonomy,
+            flow_id: next.flow_id,
+            config: next.config,
+            extras: next.extras,
+        };
+        if !self.store.set_setup(&item.id, &setup).await? {
+            return Err(Error::Conflict(
+                "the item started meanwhile; how it runs cannot change".into(),
+            ));
+        }
+        self.prune_files(&item.id, &setup.extras.attachments).await;
         Ok(())
     }
 
@@ -353,7 +559,9 @@ impl Factory {
             ));
         }
         let rev = self.store.archive(&item.id).await?;
-        self.emit_deleted(item, rev);
+        self.drop_files(&item.id).await;
+        self.drop_notice(item).await?;
+        self.emit(item, rev, true);
         Ok(())
     }
 }

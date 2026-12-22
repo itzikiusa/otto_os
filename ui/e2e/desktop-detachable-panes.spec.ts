@@ -150,7 +150,7 @@ test('shell keyboard and native menu leave the window behind the command palette
   await expect(search).toBeFocused();
   await expect(search).toHaveValue('keep me');
   await expect(page).toHaveURL(/#\/agents/);
-  await expect(page.getByRole('dialog', { name: 'Add Workspace' })).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: 'Add workspace' })).toHaveCount(0);
   await menu(page, 'close-tab');
   await expect(palette).toBeHidden();
   await expect(page.getByTestId('side-pane')).toHaveCount(1);
@@ -162,7 +162,7 @@ test('shell keyboard and native menu leave the window behind the command palette
 test('shell keyboard and menu preserve a modal draft over a side pane until Close Tab', async ({ page }) => {
   await openPair(page);
   await menu(page, 'new-workspace');
-  const sheet = page.getByRole('dialog', { name: 'Add Workspace' });
+  const sheet = page.getByRole('dialog', { name: 'Add workspace' });
   const name = sheet.getByLabel('Name', { exact: true });
   await name.fill('draft workspace');
   for (const key of ['Meta+k', 'Meta+,', 'Control+Tab', 'Control+1', 'Meta+Shift+ArrowLeft']) {

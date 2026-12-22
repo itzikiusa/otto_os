@@ -186,7 +186,7 @@
           </div>
           <div class="row2 mono" title={c.context_name}>
             <span class="dim">context</span> {c.context_name}
-            {#if c.default_namespace}<span class="dim"> · ns</span> {c.default_namespace}{/if}
+            {#if c.default_namespace}<span class="dim">{' · '}ns</span> {c.default_namespace}{/if}
           </div>
           <div class="row3">
             <Badge label={sourceLabel[c.source] ?? c.source} />

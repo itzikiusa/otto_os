@@ -16,7 +16,7 @@
       </select>
     </label>
     <label>Explanation
-      <textarea dir="auto" class="input" rows="2" maxlength="800" value={draft.explanation}
+      <textarea dir="auto" class="grow input" style:--min-rows={3} maxlength="800" value={draft.explanation}
         oninput={e => update('explanation', e.currentTarget.value)}></textarea>
     </label>
     <label>Supporting evidence

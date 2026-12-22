@@ -47,9 +47,9 @@ Check the visible state, perform the interaction, then verify the result indepen
 
 ## Evidence key
 
-- **D** uses [the isolated daemon and browser](../../ui/e2e/desktop-thread-factory.spec.ts). The provider processes return controlled replies. The scheduler, progress events, Git workspaces and browser are real. The timing case records job boundaries in `parallel.json` if `OTTO_E2E_SHOTS` is set.
-- **F** uses [desktop interaction tests](../../ui/e2e/desktop-thread-flows.spec.ts). These include real preset persistence, scripted live events, offline export and simulated pull request responses. Desktop widths are 1440 and 1280 pixels. The narrow fixtures use 820 pixels with right-to-left text direction and 390 pixels in dark mode.
-- **S** checks [history and worker conversations](../../ui/e2e/desktop-thread-flow-story.spec.ts). **M** covers [touch layouts and keyboard space](../../ui/e2e/threads-flows-mobile.spec.ts). Mobile projects emulate phone browsers.
+- **D** uses [the isolated daemon and browser](../../ui/e2e/desktop-factory-run-live.spec.ts). The provider processes return controlled replies. The scheduler, progress events, Git workspaces and browser are real. The timing case records job boundaries in `parallel.json` if `OTTO_E2E_SHOTS` is set.
+- **F** uses [desktop interaction tests](../../ui/e2e/desktop-factory-run.spec.ts). These include scripted live events, offline export and simulated pull request responses. Desktop widths are 1440 and 1280 pixels. The narrow fixtures use 820 pixels with right-to-left text direction and 390 pixels in dark mode.
+- **S** checks [history and worker conversations](../../ui/e2e/desktop-factory-run-history.spec.ts). **M** covers [touch layouts and keyboard space](../../ui/e2e/factory-run-mobile.spec.ts). Mobile projects emulate phone browsers.
 - **U** covers [event ordering, configuration and projections](../../ui/unit/thread-flows.test.ts).
 - **E** uses [engine tests](../../crates/otto-flows/src/engine/tests/factory.rs) with scripted model responses, temporary repositories, held locks and assertions on stored state. The 100-item test exercises scale and deliberately refutes every claim.
 - **R** checks [record and replay](../../crates/otto-flows/src/engine/tests/record.rs). A fabricated model speedup cannot override an integrated measurement.
@@ -70,8 +70,8 @@ export OTTO_MOBILE_SHOTS="$OTTO_E2E_SHOTS/mobile"
 cd ui
 npm run check
 node --test unit/thread-flows.test.ts
-npx playwright test e2e/desktop-thread-factory.spec.ts e2e/desktop-thread-flows.spec.ts \
-  e2e/desktop-thread-flow-story.spec.ts e2e/threads-flows-mobile.spec.ts \
+npx playwright test e2e/desktop-factory-run-live.spec.ts e2e/desktop-factory-run.spec.ts \
+  e2e/desktop-factory-run-history.spec.ts e2e/factory-run-mobile.spec.ts \
   --project=desktop-browser --project=iphone-portrait --project=iphone-landscape \
   --project=iphone-se --project=android-phone --workers=3
 ```

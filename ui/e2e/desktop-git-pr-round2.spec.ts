@@ -24,6 +24,8 @@ test('a push while the PR is open: the files follow the new head and the reader 
   const prd = page.locator('.prd');
   await expect(prd).toHaveAttribute('data-diff-head', /^c1fac680/, { timeout: 15_000 });
   await expect(page.getByTestId('pr-head-moved')).toHaveCount(0);
+  // The count of new commits needs the list from before the push.
+  await expect(page.getByRole('tab', { name: 'Commits', exact: true }).locator('.prd-tab-count')).toHaveText('6');
 
   // Someone pushes; the open PR's background check (every ~2 min) sees it.
   await page.evaluate(() => localStorage.setItem('otto_mock_pr_pushed', '51'));

@@ -228,7 +228,7 @@
     <Icon name="search" size={14} />
     <input dir="auto"
       type="text" role="searchbox" bind:this={searchInput}
-      placeholder="Search designs, stories, references…"
+      placeholder="Search designs…"
       aria-label="Search all designs"
       bind:value={q}
       onkeydown={onSearchKey}

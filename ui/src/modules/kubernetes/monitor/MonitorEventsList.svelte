@@ -75,7 +75,7 @@
       <span class="tts mono" title={t.full || fmtTs(e.ts)}>{t.rel}</span>
       <span class="tclass" style="color: {e.kind === 'version' ? 'var(--status-working)' : classColor(e.class)}">{e.kind === 'k8s_event' ? e.reason : e.kind === 'version' ? 'New version' : classLabel(e.class)}</span>
       <span class="twl">
-        <span class="dim">{e.namespace}/</span>{#if e.workload}<button class="linkish wl-link" onclick={() => onopenworkload(e.namespace, e.workload)} title="Open {e.workload} pods in Resources">{e.workload}</button>{:else}<b>{e.pod}</b>{/if}{#if e.pod}<span class="dim"> · </span><button class="linkish mono" onclick={() => onopenpod(e.namespace, e.pod, isRestart ? 'overview' : 'events')} title={isRestart ? 'Open pod crash overview in Resources' : 'Open pod events in Resources'}>{e.pod}</button>{/if}
+        <span class="dim">{e.namespace}/</span>{#if e.workload}<button class="linkish wl-link" onclick={() => onopenworkload(e.namespace, e.workload)} title="Open {e.workload} pods in Resources">{e.workload}</button>{:else}<b>{e.pod}</b>{/if}{#if e.pod}<span class="dim">{' · '}</span><button class="linkish mono" onclick={() => onopenpod(e.namespace, e.pod, isRestart ? 'overview' : 'events')} title={isRestart ? 'Open pod crash overview in Resources' : 'Open pod events in Resources'}>{e.pod}</button>{/if}
       </span>
       <span class="tmsg">
         <span class="dim">{eventMsg(e)}</span>

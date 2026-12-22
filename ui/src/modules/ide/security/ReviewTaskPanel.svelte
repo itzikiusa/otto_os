@@ -128,7 +128,7 @@
             </div>
           {/if}
           <p>Times are local. Snoozing delays the reminder and keeps the review open.</p>
-          <label>Handoff note<textarea class="input" dir="auto" rows="2" bind:value={draft.reason} disabled={disabled || busy || stale}></textarea></label>
+          <label>Handoff note<textarea class="grow input" dir="auto" style:--min-rows={3} bind:value={draft.reason} disabled={disabled || busy || stale}></textarea></label>
           <div class="actions">
             <button type="submit" class="btn primary" disabled={disabled || busy || stale || typeof update === 'string' || (!!task && !dirty)}>Save assignment</button>
             <button class="btn small" type="button" disabled={busy} onclick={cancel}>Cancel</button>

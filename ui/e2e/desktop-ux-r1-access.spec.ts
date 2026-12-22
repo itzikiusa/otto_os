@@ -106,7 +106,7 @@ test('phone Navigator keeps its focus after the workspace sheet closes', async (
   await add.focus();
   await add.press('Enter');
   await page.getByRole('menuitem', { name: 'Add workspace…' }).press('Enter');
-  const sheet = page.getByRole('dialog', { name: 'Add Workspace', exact: true });
+  const sheet = page.getByRole('dialog', { name: 'Add workspace', exact: true });
   await expect(sheet).toBeVisible();
   await sheet.getByRole('button', { name: 'Close', exact: true }).focus();
   await page.keyboard.press('Shift+Tab');

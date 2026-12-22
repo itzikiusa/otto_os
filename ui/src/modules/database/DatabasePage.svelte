@@ -602,7 +602,7 @@
                 {:else}<Icon name={engineGlyph(c.kind)} size={12} />{/if}
               </span>
               <span class="conn-tab-name ellipsis">{c.name}</span>{#if label !== c.name}<span class="tag">{label.slice(c.name.length)}</span>{/if}
-              {#if draftIds.has(c.id)}<span class="sr-only"> · Draft</span>{/if}
+              {#if draftIds.has(c.id)}<span class="sr-only">{' · '}Draft</span>{/if}
               {#if envBadge(c)}<EnvBadge env={c.environment} readOnly={c.read_only} />{/if}
             </button>
             {#if stText}<span id="conn-st-{c.id}" class="sr-only">{stText}</span>{/if}
@@ -645,7 +645,7 @@
             onmenu={e => sshMenu(e, s)} onclose={() => void sshTabs.close(s.connId)} />
         {/each}
       </div>
-      <button class="btn ghost switcher" aria-label="Search open sessions" title="Search open sessions" aria-haspopup="dialog" onclick={() => sessionsOpen = true}>
+      <button class="btn ghost switcher" aria-label="Open {allWorkbenchTabs.length}, search open sessions" title="Search open sessions" aria-haspopup="dialog" onclick={() => sessionsOpen = true}>
         <Icon name="search" size={14} /> Open {allWorkbenchTabs.length}
       </button>
       </div>

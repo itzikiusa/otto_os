@@ -284,7 +284,7 @@
 {/snippet}
 {#snippet filters()}
   <div class="filters">
-    <select aria-label="Filter history by result" title="Filter the loaded results" bind:value={pageState.historyOutcome}>
+    <select class="input" aria-label="Filter history by result" title="Filter the loaded results" bind:value={pageState.historyOutcome}>
       <option value="all">All results</option>
       <option value="failed">Failed</option>
       <option value="succeeded">2xx success</option>
@@ -300,7 +300,7 @@
   </div>
 {/snippet}
 {#snippet retentionInfo()}
-  <span class="ret" title="History retention">{retentionText}{#if gauge} · {formatBytes(gauge.history_bytes)}{/if}</span>
+  <span class="ret" title="History retention">{retentionText}{#if gauge}{` · ${formatBytes(gauge.history_bytes)}`}{/if}</span>
 {/snippet}
 
 <ListPane
@@ -461,7 +461,7 @@
     font-size: var(--fs-xs);
     flex-shrink: 0;
   }
-  .filters select { font: inherit; min-height: 28px; flex: 1; min-width: 0; color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-s); background: transparent; }
+  .filters select { font: inherit; min-height: 28px; flex: 1; min-width: 0; color: var(--text); border: 1px solid var(--control-border); border-radius: var(--radius-s); background: transparent; }
   @media (pointer: coarse), (max-width: 640px) {
     .filters :is(select, button), .clear { min-block-size: 44px; }
   }

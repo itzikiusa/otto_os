@@ -87,7 +87,7 @@ pub(crate) fn fold_with(
             p
         }
     };
-    let price: otto_transcript::PriceFn<'_> = &otto_usage::estimate_cost;
+    let price: otto_transcript::PriceFn<'_> = &otto_usage::estimate_cost_with_1h;
     let opts = FoldOpts {
         images: Some(store),
         price: Some(price),

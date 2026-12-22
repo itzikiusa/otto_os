@@ -79,23 +79,33 @@ test('Scheduled-task form offers the custom provider', async ({ page }) => {
   // "New task" reveals the form; its provider <select> used to be a hardcoded
   // claude/codex/agy/shell list and now comes from the live registry.
   await page.getByRole('button', { name: 'New task' }).click();
-  const providerSelect = page.locator('select').filter({ has: page.locator('option', { hasText: /^claude$/ }) }).first();
+  // The picker shows each provider's name and submits its id.
+  const providerSelect = page.getByRole('combobox', { name: 'Provider', exact: true });
   await expect(providerSelect).toBeVisible({ timeout: 10_000 });
-  await expect(providerSelect.locator('option', { hasText: /^grok$/ })).toHaveCount(1);
+  await expect(providerSelect.getByRole('option', { name: 'Claude Code', exact: true })).toHaveAttribute('value', 'claude');
+  await expect(providerSelect.getByRole('option', { name: 'Grok', exact: true })).toHaveAttribute('value', 'grok');
+  await providerSelect.selectOption({ label: 'Grok' });
+  await expect(providerSelect).toHaveValue('grok');
 });
 
 test('Self-Improvement lists the custom provider and NOT non-agent tools', async ({ page }) => {
+  // The settings show once the feature is on; it is off for a new workspace.
+  await page.route(`**/api/v1/workspaces/${wsId}/self-improvement`, async (r) => {
+    if (r.request().method() !== 'GET') return r.continue();
+    const response = await r.fetch();
+    await r.fulfill({ response, json: { ...(await response.json()), enabled: true } });
+  });
   await page.goto('/#/settings/self-improvement');
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
   await page.waitForLoadState('networkidle').catch(() => {});
 
-  const chips = page.locator('.provider-grid .provider-chip .mono');
+  const chips = page.getByRole('group', { name: 'Providers' }).getByRole('button');
   // The custom provider is offered…
-  await expect(chips.filter({ hasText: /^grok$/ })).toHaveCount(1, { timeout: 10_000 });
-  await expect(chips.filter({ hasText: /^claude$/ })).toHaveCount(1);
+  await expect(chips.filter({ hasText: /^Grok$/ })).toHaveCount(1, { timeout: 10_000 });
+  await expect(chips.filter({ hasText: /^Claude Code$/ })).toHaveCount(1);
   // …and the earlier bug is gone: git/clickhouse are TOOLS, never providers.
-  await expect(chips.filter({ hasText: /^git$/ })).toHaveCount(0);
-  await expect(chips.filter({ hasText: /^clickhouse$/ })).toHaveCount(0);
+  await expect(chips.filter({ hasText: /^git$/i })).toHaveCount(0);
+  await expect(chips.filter({ hasText: /^clickhouse$/i })).toHaveCount(0);
 });
 
 test('Insights settings offers a custom provider for report generation', async ({ page }) => {
@@ -105,7 +115,7 @@ test('Insights settings offers a custom provider for report generation', async (
 
   const providerSelect = page.locator('.agent-row select');
   await expect(providerSelect).toBeVisible({ timeout: 10_000 });
-  await expect(providerSelect.locator('option', { hasText: /^grok$/ })).toHaveCount(1);
+  await expect(providerSelect.getByRole('option', { name: 'Grok', exact: true })).toHaveAttribute('value', 'grok');
 });
 
 // Workflows: a step is added from the editor's "+ Step" menu on a blank
@@ -144,7 +154,7 @@ test('loop sub-steps expose a Provider selector (not raw JSON only)', async ({ p
   const prov = page.getByTestId('wf-inspector').locator('.ls-prov').first();
   await expect(prov).toBeVisible();
   await expect(prov.locator('option[value=""]')).toHaveText('default (claude)');
-  await expect(prov.locator('option', { hasText: /^grok$/ })).toHaveCount(1);
+  await expect(prov.locator('option', { hasText: /^grok$/i })).toHaveCount(1);
 });
 
 test('self_improve step exposes provider chips', async ({ page }) => {

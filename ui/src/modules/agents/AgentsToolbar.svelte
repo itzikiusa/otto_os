@@ -6,7 +6,7 @@
 </script>
 
 <script lang="ts">
-  import CustomizeViewButton, { type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
   import ComputerSelector from '../../lib/components/ComputerSelector.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -27,7 +27,7 @@
   }
 
   function openActions(e: MouseEvent): void {
-    ctxMenu.showAt(e.currentTarget as HTMLElement, other, { align: 'end' });
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [...other, { label: 'Customize view', icon: 'sliders', children: customizeViewItems(view) }], { align: 'end' });
   }
 </script>
 
@@ -41,12 +41,9 @@
       </button>
     {/if}
   {/each}
-  {#if other.length}
-    <button type="button" class="icon-btn" aria-label="Agents actions" title="Agents actions" aria-haspopup="menu" onclick={openActions}>
-      <Icon name="more" size={16} />
-    </button>
-  {/if}
-  <CustomizeViewButton {...view} />
+  <button type="button" class="icon-btn" aria-label="Agents actions" title="Agents actions" aria-haspopup="menu" onclick={openActions}>
+    <Icon name="more" size={16} />
+  </button>
 </div>
 
 <style>

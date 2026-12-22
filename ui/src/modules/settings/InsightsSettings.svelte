@@ -14,7 +14,7 @@
   import { router } from '../../lib/router.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { contextApi } from '../../lib/api/context';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import ModelPicker from '../../lib/components/ModelPicker.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { insightsReadError } from '../../lib/insightsReadError';
@@ -303,8 +303,8 @@
             void saveAgent({ provider: e.currentTarget.value, model: '' });
           }}
         >
-          <option value="">Default ({defaultAgentProvider()})</option>
-          {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+          <option value="">Default ({harnessLabel(defaultAgentProvider())})</option>
+          {#each agentProviders() as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
         </select>
       </div>
       <!-- Catalog-backed; hides itself when the provider has no model-flag

@@ -217,7 +217,7 @@
           <button class="icon-btn step-day" title="Next day" aria-label="Next day" disabled={selectedIndex >= dayKeys.length - 1} onclick={() => step(1)}><Icon name="chevronRight" size={14} /></button>
         </div>
         <p role="status">
-          <span class="sr-only">{selected.day} · </span>{DAILY_INT_FMT.format(selected.total_tokens)} tokens{#if cost} · ≈ {formatUsd(selected.cost_usd)}{/if}
+          <span class="sr-only">{selected.day} · </span>{DAILY_INT_FMT.format(selected.total_tokens)} tokens{#if cost}{' · '}≈ {formatUsd(selected.cost_usd)}{/if}
           {#if comparison}<span class="comparison">{comparison}</span>{/if}
         </p>
         {#if models.length}

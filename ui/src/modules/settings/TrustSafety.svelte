@@ -343,6 +343,7 @@
   </section>
 
   <!-- Audit log -->
+  <h2 class="section-title">Audit log</h2>
   <div class="toolbar" role="group" aria-label="Filter the audit log">
     <label class="tfield">
       <span>Action</span>

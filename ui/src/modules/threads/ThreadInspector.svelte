@@ -39,7 +39,6 @@
   const ThreadAgentsTasksView = lazyComponent(() => import('./runtime/ThreadAgentsTasks.svelte'));
   const RuntimeSubagentPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentPane.svelte'));
   const RuntimeSubagentTaskPaneView = lazyComponent(() => import('./runtime/RuntimeSubagentTaskPane.svelte'));
-  const FlowMonitorView = lazyComponent(() => import('./flows/ThreadFlowMonitor.svelte'));
   // The Browser opens HERE, as an inspector tab — never the shell's Side
   // panel, which Threads hides (it would be a second right column).
   const BrowserTab = lazyComponent(loadBrowserView);
@@ -58,7 +57,8 @@
   const rootPath = $derived(contextCwd ?? ws.scratch?.root_path ?? '');
   const repo = $derived(threadRepos.repoFor(contextCwd, workspaceId));
   const repoError = $derived(threadRepos.error(contextCwd, workspaceId));
-  const repoHint = $derived(repoError ? 'Couldn’t verify the checkout' : threadRepos.checked(contextCwd, workspaceId) ? 'Not a git repository' : 'Checking the checkout…');
+  const ottoFolder = $derived(threadRepos.ottoFolder(contextCwd, workspaceId));
+  const repoHint = $derived(ottoFolder ? 'Otto’s own folder for a run' : repoError ? 'Couldn’t verify the checkout' : threadRepos.checked(contextCwd, workspaceId) ? 'Not a git repository' : 'Checking the checkout…');
   // A picked commit, file selection and pending PR belong to one checkout.
   // Replacing the surface also aborts its requests before the next pane loads.
   const checkoutKey = $derived(JSON.stringify([wsKey, contextCwd, repo?.id]));
@@ -111,12 +111,11 @@
     connections: 'Connections',
     browser: 'Browser',
     subagent: 'Subagent',
-    flow: 'Flow Monitor',
   };
   const launcher = $derived<Surface[]>([
     { id: 'browser', label: 'Browser', key: 'B', icon: 'globe', prefetch: () => BrowserTab.prefetch() },
     { id: 'files', label: 'Files', key: 'F', icon: 'file', prefetch: () => FilesView.prefetch() },
-    { id: 'changes', label: 'Changes', key: 'C', icon: 'branch', disabled: repo || repoError ? null : repoHint, prefetch: () => ChangesView.prefetch() },
+    { id: 'changes', label: 'Changes', key: 'C', icon: 'branch', disabled: repo || repoError || ottoFolder ? null : repoHint, prefetch: () => ChangesView.prefetch() },
     {
       id: 'pr',
       label: 'Pull request',
@@ -126,7 +125,6 @@
       prefetch: () => PrSurfaceView.prefetch(),
     },
     { id: 'side', label: 'Side chat', key: 'S', icon: 'comment', disabled: canSide ? null : 'Open an agent thread first', prefetch: () => SideChatView.prefetch() },
-    { id: 'flow', label: 'Flow Monitor', key: 'O', icon: 'split', prefetch: () => FlowMonitorView.prefetch() },
   ]);
 
   const open = $derived(threadsChrome.surfaces);
@@ -399,11 +397,6 @@
       {#if visited.includes('connections')}
         <div class="ti-surface" hidden={active !== 'connections'} role="tabpanel" id="threads-insp-panel-connections" aria-labelledby="threads-insp-tab-connections">
           <LazyMount lazy={ConnectionsView} what="connections" variant="panel" props={{ workspaceId, focusedSessionId: threads.focusedSessionId }} />
-        </div>
-      {/if}
-      {#if visited.includes('flow')}
-        <div class="ti-surface" hidden={active !== 'flow'} role="tabpanel" id="threads-insp-panel-flow" aria-labelledby="threads-insp-tab-flow">
-          <LazyMount lazy={FlowMonitorView} what="the flow monitor" variant="panel" props={{ sessionId: contextThreadId, workspaceId, visible: active === 'flow' && threads.inspectorVisible }} />
         </div>
       {/if}
       {#if visited.includes('subagent') && (threadsChrome.subagentId || threadsChrome.subagentTask)}

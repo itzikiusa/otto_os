@@ -738,7 +738,7 @@ async fn integrated_verifiers_have_separate_checkouts_and_publish_progress() {
             step("tasks", StepKind::TaskList),
             step("verify", StepKind::VerifyGate),
         ],
-        json!({"max_parallel_agents":6,"max_worktrees":2}),
+        json!({"max_parallel_agents":6,"max_worktrees":2,"max_checks_per_task":24}),
     );
     let start = svc.start("w".into(), "u".into(), req).await.unwrap();
     let id = &start.run.id;

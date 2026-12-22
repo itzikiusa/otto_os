@@ -198,6 +198,8 @@ test('ten repeated workers keep four readable panes and every answer reachable',
   const chips = page.getByTestId('threads-pane-strip').locator('[data-testid^="pane-chip-"]');
   await expect(panes).toHaveCount(4);
   await expect(chips).toHaveCount(10);
+  // The first pane takes the keyboard once it has loaded; move on from there.
+  await expect(panes.first().getByTestId('runtime-composer')).toBeFocused();
   // Every chip is reachable with the keyboard, including the offscreen ones.
   await chips.first().focus();
   for (let i = 1; i < 10; i++) await page.keyboard.press('Tab');

@@ -342,11 +342,15 @@
       }
       const focused = document.activeElement;
       const hidingFocus = focused instanceof HTMLElement && hidden.some((el) => el.contains(focused));
-      const removingFocusedMore = !moreItems && focused === moreEl && hidden.length === 0;
-      const expandedFocus = removingFocusedMore ? overflowFocus ?? collapsed
+      // A page with its own ⋯ rows keeps the button: focus still goes back to
+      // the action it came from once that action is on the bar again.
+      const back = overflowFocus?.isConnected && !hidden.some((el) => el.contains(overflowFocus));
+      const leavingMore = focused === moreEl && (moreItems ? !!back : hidden.length === 0);
+      const expandedFocus = leavingMore ? overflowFocus ?? collapsed
         .flatMap((el) => el.matches('button, a, [role="button"]') ? [el] : Array.from(el.querySelectorAll<HTMLElement>('button, a, [role="button"]')))
         .find((el) => !el.matches(':disabled') && el.getAttribute('aria-disabled') !== 'true') : null;
       if (hidingFocus) overflowFocus = focused as HTMLElement;
+      else if (focused !== moreEl) overflowFocus = null;
 
       // Single WRITE phase: apply CSS vars, clear staging flags, and toggle overflow visibility.
       if (rootEl && titleEl) styles.set(rootEl, rootEl.style, '--ph-title-min', `${titleMin}px`);
@@ -360,7 +364,7 @@
       }
       const next = kids.filter((k) => hiddenSet.has(k));
       if (next.length !== collapsed.length || next.some((k, i) => k !== collapsed[i])) collapsed = next;
-      if (hidingFocus || removingFocusedMore) {
+      if (hidingFocus || leavingMore) {
         void tick().then(() => {
           // A user or another surface may have moved focus during this render.
           if (document.activeElement !== focused && document.activeElement !== document.body) return;
@@ -368,7 +372,7 @@
           if (target?.isConnected && target.getClientRects().length && !target.matches(':disabled')) {
             target.focus({ preventScroll: true });
           }
-          if (removingFocusedMore) overflowFocus = null;
+          if (leavingMore) overflowFocus = null;
         });
       }
     } finally {

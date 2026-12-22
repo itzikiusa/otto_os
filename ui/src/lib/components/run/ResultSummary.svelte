@@ -18,33 +18,43 @@
 </script>
 
 <script lang="ts">
-  // A run's result (shared run monitoring). A failed or stopped run LEADS with
-  // what went wrong (`error`) and its recovery actions; a finished one with the
-  // summary. Then the counts that back it (criteria met, checks passed,
+  // A run's result (shared run monitoring). A failed run LEADS with what went
+  // wrong (`error`) and its recovery actions; one a person stopped with who did
+  // (`error`, in a neutral tone: nothing went wrong); a finished one with the
+  // summary, which the host renders (`report`) when it is Markdown. Then the counts that back it (criteria met, checks passed,
   // findings fixed / accepted / open), known issues, what was not done, how to
   // try it, and the host's links (PR, diff).
   import type { Snippet } from 'svelte';
   import StatusGlyph from '../StatusGlyph.svelte';
   import RelTime from '../RelTime.svelte';
   import { keyAt } from '../../eachKeys';
+  import { reportMarkdown } from './runFormat';
 
   interface Props {
     result: RunResult;
     /** Why it failed / stopped, in plain words. */
     error?: string | null;
-    /** Recovery (Retry / Resume) for a failed or stopped run. */
+    /** Recovery (Continue) for a failed or stopped run. */
     actions?: Snippet;
+    /** Draws `result.summary` (a Markdown report); plain text without it. */
+    report?: Snippet<[string]>;
     /** Links out (pull request, the change). */
     links?: Snippet;
+    /** The work is done and waits for a person's last step: not called finished yet. */
+    waiting?: boolean;
     testid?: string;
   }
-  let { result, error = null, actions, links, testid }: Props = $props();
+  let { result, error = null, actions, report, links, waiting = false, testid }: Props = $props();
   const failed = $derived(result.outcome !== 'done');
-  const head = $derived(result.outcome === 'done' ? 'Finished' : result.outcome === 'failed' ? 'Failed' : 'Stopped');
+  const summary = $derived(reportMarkdown(result.summary));
+  const head = $derived(result.outcome === 'done' ? (waiting ? 'Ready' : 'Finished') : result.outcome === 'failed' ? 'Failed' : 'Stopped');
+  /** The counts that say something: a run that planned no checks has none to pass. */
   const stats = $derived([
-    { label: 'Criteria met', value: `${result.criteria_met} of ${result.criteria_total}`, bad: result.criteria_met < result.criteria_total },
-    { label: 'Checks passed', value: `${result.checks_passed} of ${result.checks_total}`, bad: result.checks_passed < result.checks_total },
-    { label: 'Findings', value: `${result.findings_fixed} fixed · ${result.findings_accepted} accepted · ${result.findings_open} open`, bad: result.findings_open > 0 },
+    ...(result.criteria_total ? [{ label: 'Criteria met', value: `${result.criteria_met} of ${result.criteria_total}`, bad: result.criteria_met < result.criteria_total }] : []),
+    ...(result.checks_total ? [{ label: 'Checks passed', value: `${result.checks_passed} of ${result.checks_total}`, bad: result.checks_passed < result.checks_total }] : []),
+    ...(result.findings_fixed + result.findings_accepted + result.findings_open
+      ? [{ label: 'Findings', value: `${result.findings_fixed} fixed · ${result.findings_accepted} accepted · ${result.findings_open} open`, bad: result.findings_open > 0 }]
+      : []),
   ]);
 </script>
 
@@ -55,17 +65,23 @@
     <span class="rs-when"><RelTime iso={result.finished_at} /></span>
   </header>
   {#if failed}
-    <div class="rs-error" role="note">
-      <p class="rs-error-text" dir="auto">{error || 'No reason was recorded.'}</p>
+    <div class="rs-error" class:calm={result.outcome === 'stopped'} role="note" data-testid="result-reason">
+      <p class="rs-error-text" dir="auto">{error || (result.outcome === 'stopped' ? 'This was stopped' : 'No reason was recorded.')}</p>
       {#if actions}<div class="rs-actions">{@render actions()}</div>{/if}
     </div>
   {/if}
-  <p class="rs-summary" dir="auto">{result.summary}</p>
-  <dl class="rs-stats">
-    {#each stats as s, i (keyAt(s.label, i))}
-      <div class="rs-stat"><dt>{s.label}</dt><dd class:bad={s.bad}>{s.value}</dd></div>
-    {/each}
-  </dl>
+  {#if summary && report}
+    <div class="rs-report" data-testid="result-report">{@render report(summary)}</div>
+  {:else if summary}
+    <p class="rs-summary" dir="auto">{summary}</p>
+  {/if}
+  {#if stats.length}
+    <dl class="rs-stats">
+      {#each stats as s, i (keyAt(s.label, i))}
+        <div class="rs-stat"><dt>{s.label}</dt><dd class:bad={s.bad}>{s.value}</dd></div>
+      {/each}
+    </dl>
+  {/if}
   {#if result.known_issues.length}
     <h3 class="rs-h">Known issues</h3>
     <ul class="rs-list">{#each result.known_issues as k, i (i)}<li dir="auto">{k}</li>{/each}</ul>
@@ -110,6 +126,15 @@
     border-inline-start: 3px solid var(--danger);
     border-radius: var(--radius-m);
     background: var(--danger-soft);
+  }
+  .rs-error.calm {
+    border-inline-start-color: var(--border-strong);
+    background: var(--surface);
+  }
+  .rs-report {
+    font-size: var(--fs-m);
+    max-inline-size: var(--read-col);
+    min-inline-size: 0;
   }
   .rs-error-text {
     margin: 0;

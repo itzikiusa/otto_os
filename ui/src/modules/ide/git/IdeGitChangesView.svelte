@@ -328,8 +328,8 @@
         <form class="gc-composer" onsubmit={(e) => void submitCommit(e)}>
           <textarea
             bind:this={commitBoxEl}
-            class="input gc-msg"
-            rows={2}
+            class="grow input gc-msg"
+            style:--min-rows={2} style:--max-rows={8}
             dir="auto"
             aria-label="Commit message"
             placeholder={coarsePointer ? 'Commit message…' : 'Commit message (⌘Enter to commit)…'}
@@ -415,7 +415,7 @@
   .is-untracked { color: var(--warning); }
   .gc-dir { margin-inline-start: 6px; font-size: var(--fs-xs); color: var(--text-dim); font-weight: 400; }
   .gc-composer { flex: 1; display: flex; flex-direction: column; gap: 6px; padding-block: 8px; }
-  .gc-msg { resize: none; font-size: var(--fs-xs); min-block-size: 44px; padding: 6px 8px; }
+  .gc-msg { font-size: var(--fs-xs); padding: 6px 8px; }
   .gc-composer-bar { display: flex; align-items: center; gap: 8px; }
   .gc-amend { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); color: var(--text-dim); cursor: pointer; }
   .gc-right { flex: 1; min-block-size: 0; min-inline-size: 0; display: flex; flex-direction: column; overflow: hidden; }

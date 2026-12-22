@@ -363,7 +363,7 @@
                   <span class="sw-name">{c.name}</span>
                   <span class="mono">{c.value}</span>
                   {#if onWhite != null}
-                    <span class="ratio" class:fail={onWhite < 4.5} title="Contrast as text on white">on white {onWhite}</span>
+                    <span class="ratio" class:fail={onWhite < 4.5} title="Contrast as text on white">on white {onWhite.toFixed(1)}</span>
                   {/if}
                 </div>
               {/each}
@@ -371,7 +371,7 @@
           {:else}
             <p class="msg">No color tokens yet — add them under <span class="mono">color</span> in the source.</p>
           {/if}
-          <p class="note"><Icon name="info" size={12} /> Edit colors, type, spacing, logos and voice — with live contrast and an impact preview — in the <a href="#/design/brand/{encodeURIComponent(artifact.id)}" data-testid="design-open-brand-kit">Brand Kit editor</a>.</p>
+          <p class="note"><Icon name="info" size={12} /> <span>Edit colors, type, spacing, logos and voice — with live contrast and an impact preview — in the <a href="#/design/brand/{encodeURIComponent(artifact.id)}" data-testid="design-open-brand-kit">Brand Kit editor</a>.</span></p>
         </div>
       {:else}
         <p class="msg err">The brand kit document isn’t valid JSON.</p>

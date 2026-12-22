@@ -182,7 +182,7 @@
           {/if}
 
           <label class="ss-label" for="ss-text">Message</label>
-          <textarea id="ss-text" class="input" dir="auto" rows="5" bind:value={text}></textarea>
+          <textarea id="ss-text" class="grow input" dir="auto" style:--min-rows={6} style:--max-rows={18} bind:value={text}></textarea>
           {#if sendError}<p class="error-text">{sendError}</p>{/if}
         {/if}
       </LoadState>

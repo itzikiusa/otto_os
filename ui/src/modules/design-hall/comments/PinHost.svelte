@@ -244,7 +244,7 @@
   {/if}
   {#if store.draft}
     <div class="composer" role="group" aria-label="New comment at {pinWords(store.draft)}" data-testid="design-pin-composer">
-      <textarea dir="auto" bind:this={composer} bind:value={text} rows="2" maxlength="4000" placeholder="Say what should change here…"
+      <textarea class="grow" dir="auto" bind:this={composer} bind:value={text} style:--min-rows={3} maxlength="4000" placeholder="Say what should change here…"
         aria-label="Comment text" onkeydown={onComposerKey}></textarea>
       <div class="ph-row">
         <span class="hint">⌘↩ to post</span>

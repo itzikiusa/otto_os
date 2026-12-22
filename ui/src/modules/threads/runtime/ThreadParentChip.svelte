@@ -4,7 +4,7 @@
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
   import { threads } from '../threadsStore.svelte';
-  import { openFlowThread } from '../flows/flowNav';
+  import { openLinkedThread } from '../openLinkedThread';
   import { threadParentId } from '../threadOrigins';
   import { knownThread } from '../threadReveal';
   import { childOf } from './childThreads';
@@ -22,12 +22,12 @@
 </script>
 
 {#if child && (!parentId || child.id === parentId)}
-  <RuntimeSubagentOf threadId={session.id} breadcrumb onopenparent={(id) => void openFlowThread(id)} />
+  <RuntimeSubagentOf threadId={session.id} breadcrumb onopenparent={(id) => void openLinkedThread(id)} />
 {:else if parent && !besideRoot}
   {@const id = parent.id}
   <div class="tp-back-bar">
     <button type="button" class="btn small ghost tp-back" title="Back to {parent.title}" data-testid="threads-back-to-parent"
-      onclick={() => void openFlowThread(id)}>
+      onclick={() => void openLinkedThread(id)}>
       <Icon name="chevronLeft" size={12} /><span class="ellipsis" dir="auto">Back to <bdi>{parent.title}</bdi></span>
     </button>
   </div>

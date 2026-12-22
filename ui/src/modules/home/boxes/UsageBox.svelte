@@ -164,7 +164,7 @@
 
 <div class="usage">
   <div class="bar">
-    <span class="dim">last {shownDays === 1 ? 'day' : `${shownDays} days`}{#if summary && settledDays !== null && settledDays !== days} (showing {settledDays}d){/if}</span>
+    <span class="dim">last {shownDays === 1 ? 'day' : `${shownDays} days`}{#if summary && settledDays !== null && settledDays !== days}{' '}(showing {settledDays}d){/if}</span>
     <span class="spacer"></span>
     <div class="seg" role="radiogroup" aria-label="Window">
       {#each DAYS as d (d)}

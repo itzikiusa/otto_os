@@ -19,6 +19,9 @@ export function noticeEvent(n: Notice): WorkEvent | null {
   if (session) return { id: 'session:' + session[1], workspace, label: session[2] === 'waiting' ? 'Blocked' : 'Finished' };
   if (!workspace || !route) return null;
   const run = /^(?:workflows|scheduled-tasks)\/[\w-]+\/runs\/([\w-]+)$/.exec(route.route)?.[1];
+  if (/^factory:(?:item|run):[\w-]+$/.test(key)) {
+    return { id: key, workspace, label: n.severity === 'error' ? 'Failed' : 'Blocked' };
+  }
   if (/^automation:workflow_approval:/.test(key) && run) {
     return { id: 'run:' + run, workspace, label: 'Approval', run };
   }

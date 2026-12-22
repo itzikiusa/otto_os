@@ -256,6 +256,18 @@ fn is_b64url_dotted(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '/' | '='))
 }
 
+/// `1.0`, `1.2.3`, `5.0.0-beta.1`: two or three numbers, then maybe a
+/// pre-release tag. A mail domain ends in letters after a dot, and an IPv4
+/// address has four numbers.
+fn is_version(s: &str) -> bool {
+    let (core, tag) = s.split_once('-').map_or((s, ""), |(c, t)| (c, t));
+    let number = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let parts = core.split('.').count();
+    core.split('.').all(number)
+        && (2..=3).contains(&parts)
+        && (tag.is_empty() || !tag.contains('.') || tag.rsplit('.').next().is_some_and(number))
+}
+
 fn looks_like_email(w: &str) -> bool {
     let at = match w.find('@') {
         Some(i) => i,
@@ -263,7 +275,9 @@ fn looks_like_email(w: &str) -> bool {
     };
     let (local, rest) = w.split_at(at);
     let domain = &rest[1..];
-    !local.is_empty()
+    // `name@1.2.3` is a package and its version.
+    !is_version(domain)
+        && !local.is_empty()
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
@@ -1035,6 +1049,31 @@ mod tests {
         assert!(kinds.contains(&"jwt"));
         assert!(kinds.contains(&"email"));
         assert!(kinds.contains(&"bearer"));
+    }
+
+    /// npm prints `wordstat@1.0.0`: a package and its version, not a person.
+    #[test]
+    fn keeps_a_package_version_and_still_redacts_addresses() {
+        for kept in [
+            "wordstat@1.0.0",
+            "left-pad@1.3",
+            "svelte@5.0.0-next.12",
+            "vite@6.0.0-beta",
+        ] {
+            assert_eq!(
+                redact_text(&format!("> {kept} test")).value,
+                format!("> {kept} test")
+            );
+        }
+        for hidden in [
+            "a.b@example.com",
+            "me@1.example.com",
+            "me@163.com",
+            "root@10.0.0.5",
+            "me@1.2.3-mail.com",
+        ] {
+            assert_eq!(redact_text(hidden).value, PLACEHOLDER, "{hidden}");
+        }
     }
 
     #[test]

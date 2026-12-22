@@ -124,7 +124,7 @@
       {/if}
     </div>
     {#if editingId === c.id}
-      <textarea class="field" dir="auto" bind:value={editText} rows="3" maxlength="4000" aria-label="Edit comment"
+      <textarea class="grow field" dir="auto" bind:value={editText} style:--min-rows={3} maxlength="4000" aria-label="Edit comment"
         onkeydown={(e) => onKey(e, () => void saveEdit(c), () => (editingId = null))}></textarea>
       <div class="acts">
         <button class="btn small ghost" onclick={() => (editingId = null)}>Cancel</button>
@@ -177,7 +177,7 @@
   {/each}
   {#if canComment}
     {#if replying}
-      <textarea class="field" dir="auto" bind:value={replyText} rows="2" maxlength="4000" aria-label="Reply" placeholder="Reply…"
+      <textarea class="grow field" dir="auto" bind:value={replyText} style:--min-rows={2} maxlength="4000" aria-label="Reply" placeholder="Reply…"
         onkeydown={(e) => onKey(e, () => void sendReply(), () => (replying = false))}></textarea>
       <div class="acts">
         <button class="btn small ghost" onclick={() => (replying = false)}>Cancel</button>
@@ -266,7 +266,7 @@
     color: var(--text-dim);
     font-size: var(--fs-xs);
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   /* Above the card-wide select layer. */

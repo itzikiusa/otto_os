@@ -197,7 +197,7 @@
   title="RDS"
   subtitle={instances ? `${instances.length} instances · ${counts.available ?? 0} available` : ''}
   bind:filter
-  filterPlaceholder="Filter identifier, engine, endpoint, tag…"
+  filterPlaceholder="Filter instances…"
   {loading}
   bind:auto
   {region}

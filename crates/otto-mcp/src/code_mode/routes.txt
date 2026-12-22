@@ -65,7 +65,7 @@ DELETE /library/skills/{name}	root · — · 204, or 200 {kept_copies: [{copy, k
 DELETE /library/skills/{name}/file	root · ?path=<rel> · 204, or 200 {kept_copies} when an edited provider copy was moved aside (SKILL.md cannot be deleted; Otto-owned provider copies are refreshed)
 DELETE /library/souls/{name}	root · — · 204
 DELETE /mcp-servers/{id}	ws editor · — · 204
-DELETE /mcp/auto-approve/{id}	mcp:admin + human credential · — · 204 (404 unknown id)
+DELETE /mcp/auto-approve/{id}	mcp:admin + human credential; a rule for the caller's own Slack account: human credential · — · 204 (404 unknown id)
 DELETE /mcp/policies/{id}	mcp:admin · — · 204
 DELETE /mcp/profiles/{id}	mcp:admin + human credential · — · 204 (400 for Full; 404 unknown id). Deleting the default hands the default back to Full in the same transaction; sessions still naming the profile fall back to their other profiles, else the default
 DELETE /mcp/servers/{id}	mcp:edit + ws editor · — · 204
@@ -788,7 +788,11 @@ GET /workspaces/{wid}/browser/tabs	ws viewer · Browser View · — · BrowserTa
 GET /workspaces/{wid}/db/dashboards	ws viewer · — · Dashboard[]
 GET /workspaces/{wid}/db/saved-queries	ws viewer · — · SavedQuery[] — each carries builder (the visual builder's canvas, opaque JSON, or null for a text query)
 GET /workspaces/{wid}/db/widgets	ws viewer · — · Widget[]
+GET /workspaces/{wid}/factory/branches
 GET /workspaces/{wid}/factory/items
+GET /workspaces/{wid}/factory/repos
+GET /workspaces/{wid}/factory/runs
+GET /workspaces/{wid}/factory/settings
 GET /workspaces/{wid}/goals	ws viewer (Workflows View) · — · Array: goal runs (each goal workflow's latest run, newest goal first, at most 50: {id: <run id>, run_id, workflow_id, name, state, started_at, ended_at}) followed by the workspace's older loops ({id, name, status, legacy: true}). The directory list route of kind goal
 GET /workspaces/{wid}/mcp/allowlist	mcp:view + ws viewer · — · McpAllowlistEntry[]
 GET /workspaces/{wid}/mcp/code-search	mcp:view + ws viewer · ?q=&path=&max= · {query, root, matches, truncated, stopped} — runs off the async workers; stops early at 20 000 entries, 64 MiB read or 10 s (truncated: true, stopped: "walk_limit"\|"byte_budget"\|"time_budget") and when the request is dropped; stopped: null when it covered the tree or hit max
@@ -862,7 +866,7 @@ PATCH /issue/{account_id}/issues/{key}	member (owner) · UpdateIssueReq {summary
 PATCH /jenkins/controllers/{id}	ci:Admin · partial { name?, url?, username?, token?, workspace_id?, environment?, color?, allow_private? } (token absent or empty keeps the stored one; "" clears color) · JenkinsController — the URL rules are re-checked on the merged values. A url on another origin (scheme, host or port) needs token again: without one, 400 "The address changed: pas…
 PATCH /k8s/clusters/{id}	kubernetes:Admin · partial { expected_updated_at?, name?, kubeconfig_path?, context_name?, default_namespace?, environment?, color?, known_namespaces?: string[], kubeconfig_yaml? } ("" clears nullable strings; known_namespaces replaces the persisted list — namespaces offered in the picker even when the cluster forbids listing them; lowercased + ded…
 PATCH /mcp-servers/{id}	ws editor · UpdateMcpServerReq (partial; absent fields kept) · McpServer. **503** {code: "keychain_unavailable", message: "Keychain unavailable"} and nothing written when the stored secret blob can't be read or doesn't parse (PC-6); only a missing entry means "no secrets". Env keys (plain and secret) must be shell variable names [A-Za-z_][A-Za-z0-9…
-PATCH /mcp/auto-approve/{id}	mcp:admin + human credential · {name?, enabled?, allow_irreversible?, note?} · McpAutoApproveRule
+PATCH /mcp/auto-approve/{id}	mcp:admin + human credential; {enabled: false} alone on a rule for the caller's own Slack account: human credential · {name?, enabled?, allow_irreversible?, note?} · McpAutoApproveRule
 PATCH /mcp/otto-server	mcp:admin · {enabled?, tools?, code_mode_default?: boolean, code_apis?: string[], code_native?: string[], approval_exempt_tools?, rotate_token?} · status + token? (shown once)
 PATCH /mcp/policies/{id}	mcp:admin · UpdatePolicyReq · McpPolicy (same match **400** as CP14)
 PATCH /mcp/profiles/{id}	mcp:admin + human credential · same fields, all optional (missing keep their value) · McpProfile (400 for the locked Full profile — duplicate it instead, and the CP45 validation 400s: a blank or over-60-character name, an unknown group or tool; 404 unknown id; 409 when the new name duplicates another profile's, case-insensitive)
@@ -1227,7 +1231,7 @@ POST /library/bundled/{name}/install	root · — · install/update one bundled s
 POST /library/skills	root · CreateLibrarySkillReq (name, category?, description?, body?) · LibrarySkill (new; 409 if it exists)
 POST /library/skills/import	root · raw .zip body, ?name= override · LibrarySkill (imported; zip-slip + size guarded) plus kept_copies?: [{copy, kept_at}] (Otto-owned provider copies the person had edited, moved to <library>/provider-skills-backup/ before the refresh — see Bundled skills)
 POST /mcp/approvals/{id}/decide	mcp:admin + human credential (403 for an agent session's / MCP / share token); approver≠requester, except agent-raised requests, which their human owner may decide · {approved, note?} · McpApproval
-POST /mcp/auto-approve	mcp:admin + human credential · {scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, enabled?, note?, args_match?} · 201 McpAutoApproveRule (400 invalid, 404 unknown workspace/session, 409 duplicate). Without name: otto.<tool> — everywhere / this workspace / one session; a rule narrowed by args_match never says "every…
+POST /mcp/auto-approve	mcp:admin + human credential · {scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, enabled?, note?, args_match?, slack_as_me?:{team?}} · 201 McpAutoApproveRule (400 invalid, 404 unknown workspace/session, 409 duplicate). Without name: otto.<tool> — everywhere / this workspace / one session; a rule narrowed by args_m…
 POST /mcp/auto-approve/slack-preview	mcp:admin + human credential + workspace editor · {tool, arguments:{workspace_id,channel,as?,team?,…}, session_id?} for otto.slack_post_message or otto.slack_react · {decision, reason, rule_id?, bot_channel_id?, personal_target?:{team,channel,slack_member_id}}. Agent-policy simulation returns mandatory, denied, matched, allowed, ask or unavailable.…
 POST /mcp/gateway/invoke	mcp:edit · {server_id, tool, arguments, dry_run?, workspace_id, session_id?, wait_seconds?} · InvokeResp (governed). A call that needs approval holds up to wait_seconds (≤ 300; default 0 = answer pending_approval at once) for a person's decision (capped per calling session as CP26); approved → the SAME call runs on that approval and returns its res…
 POST /mcp/http	the scoped mcp token (or mcp:edit) · JSON-RPC 2.0 message/batch (initialize/tools/list/tools/call/ping); optional ?mode=code (v2 below), optional ?profile=<id>[,<id>] — attach as an MCP profile (CP44) · JSON-RPC result; with ?profile=, tools/list keeps only the profile's tools and a tools/call outside it is a tool error (isError: true, text names t…
@@ -1610,6 +1614,7 @@ POST /workspaces/{wid}/db/dashboards	ws editor · CreateDashboardReq · Dashboar
 POST /workspaces/{wid}/db/saved-queries	ws editor · NewSavedQueryReq {name, statement, connection_id?, builder?} · SavedQuery
 POST /workspaces/{wid}/db/widgets	ws editor · CreateWidgetReq · Widget
 POST /workspaces/{wid}/factory/items
+POST /workspaces/{wid}/factory/preview
 POST /workspaces/{wid}/goals	ws editor (Workflows Edit) · GoalSpec (+ from?: "insights") · GoalStartResp {workflow, run}. 400 naming the field (title 1–120, goal 1–8,000, criteria 1–40 with unique [a-z0-9-] ids, a command / rule criterion needs its command / rule, budget.iterations 1–50, budget.active_s 900–28,800, budget.step_timeout_s 300–7,200), or naming the invalid built …
 POST /workspaces/{wid}/goals/from-loop	ws editor (Workflows Edit) · CreateGoalLoopReq (MCP otto.run_goal_loop; autostart ignored) · {workflow, run, workflow_id, run_id, ignored: ["planner", "digester", "definer"]}; origin_ref = "mcp". Criteria: command → command (verify_cmd, else verify), agent / legacy manual → agent with how = verify, human → human; ids lower-cased to [a-z0-9-]; limit…
 POST /workspaces/{wid}/mcp/context-packet	mcp:edit + ws viewer · {query?, story_id?, max_excerpts?} · context packet
@@ -1733,6 +1738,7 @@ PUT /workspaces/{id}/integrations/slack/as-me-default	ws viewer, person only · 
 PUT /workspaces/{id}/integrations/{channel}	ws editor + root (bridge sessions and webhook runs act as the owner; non-root → 403) · UpsertIntegrationReq · Integration
 PUT /workspaces/{id}/members	ws admin · SetMembersReq · MemberEntry[] — atomic full replacement; invalid or duplicate users return 400 without changing existing membership
 PUT /workspaces/{id}/self-improvement	ws admin · UpdateSelfImprovementReq · SelfImprovementConfig
+PUT /workspaces/{wid}/factory/settings
 PUT /workspaces/{wid}/mcp/allowlist	mcp:edit + ws editor · {entries:[{server_id,tool_name?,mode}]} · 204
 PUT /workspaces/{wid}/sessions/{sid}/tasks	ws editor + session owner/admin (root) · PutTasksReq {tasks: TaskInput[]} (an object, not a bare array → 422) · AgentTask[] (the replaced list)
 PUT /workspaces/{ws}/vault/vaults/{id}/file	ws editor · {path, content, if_hash?} · {path,size,hash} — create/update a guarded UTF-8 documentation artifact (.yaml/.yml/.json/.d2/.mmd/.txt/.csv, max 4 MiB); parent folders auto-created; same optimistic-concurrency, traversal, hidden-segment, and symlink-escape guards as note writes. Markdown stays on /note; binary files are rejected.

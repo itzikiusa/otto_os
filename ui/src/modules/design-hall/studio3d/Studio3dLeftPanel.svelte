@@ -1,6 +1,7 @@
 <script lang="ts">
   // Extracted left rail for Studio3D: scene hierarchy (scene3d), GLB/scene
   // sub-mesh outliner + poly-budget meter, environment preset, named camera views.
+  import { plural } from '../../../lib/plural';
   import Icon from '../../../lib/components/Icon.svelte';
   import { rowMenu } from '../../../lib/rowMenu';
   import {
@@ -159,7 +160,7 @@
     <section class="block summary-card" aria-label="Scene summary">
       <span class="k">Scene</span>
       <p>
-        {doc.objects.length} objects · {doc.lights.length} lights{doc.states?.length ? ` · ${doc.states.length} states` : ''}.
+        {plural(doc.objects.length, 'object')} · {plural(doc.lights.length, 'light')}{doc.states?.length ? ` · ${plural(doc.states.length, 'state')}` : ''}.
         {#if kit}Materials can use <strong>{kit.label}</strong>.{:else}No brand kit in this project yet — brand colors appear once one exists.{/if}
       </p>
     </section>
@@ -252,6 +253,7 @@
     font-size: var(--fs-s);
     color: var(--text);
     padding: 4px 6px;
+    block-size: 26px;
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
     background: var(--bg);

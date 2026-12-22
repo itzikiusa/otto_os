@@ -1,5 +1,6 @@
 // Runtime list rows and terminal outcomes shared by first load and live updates.
 import type { ProviderSession, RuntimePromptReq, RuntimeSession, Session } from '../../../lib/api/types';
+import { agentThreadTitle } from '../../../lib/flowWords.ts';
 import { sessionProviderSlug } from '../../../lib/providerRegistry.ts';
 import { childOf } from './childThreads';
 
@@ -86,6 +87,14 @@ export function turnOutcomeOf(status: string, failure?: { class?: string; messag
   }
   if (status === 'interrupted' || status === 'cancelled') return { last_turn_status: 'interrupted', last_error_class: null };
   return { last_turn_status: 'completed', last_error_class: null };
+}
+
+/** A run agent's row with a readable title ("Build · Builder", not
+ *  "Build · task-01…-0"); any other thread's row unchanged. */
+export function readableTitle(r: RuntimeSession): RuntimeSession {
+  if (r.meta?.source !== 'thread_flow') return r;
+  const title = agentThreadTitle(r.title);
+  return title === r.title ? r : { ...r, title };
 }
 
 export function keepOutcome(next: RuntimeSession, prev: RuntimeSession | undefined): RuntimeSession {

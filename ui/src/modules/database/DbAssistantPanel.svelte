@@ -317,7 +317,7 @@
     width: 100%;
     box-sizing: border-box;
     resize: none;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
     background: var(--surface-2);
     color: var(--text);

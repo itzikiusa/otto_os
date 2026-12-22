@@ -64,8 +64,12 @@ test('Git destinations stay visible before pinned commands', async ({ page }) =>
       })).toBeTruthy();
     }
     if (width === 834) {
-      await page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }).click();
-      for (const name of ['Stash', 'Pop']) await expect(page.getByRole('menuitem', { name, exact: true })).toBeVisible();
+      // The menu lists what is there when it opens, and the toolbar loads after the page.
+      await expect(async () => {
+        await page.keyboard.press('Escape');
+        await page.locator('.gitpage').getByRole('button', { name: 'More actions', exact: true }).click({ timeout: 2_000 });
+        for (const name of ['Stash', 'Pop']) await expect(page.getByRole('menuitem', { name, exact: true })).toBeVisible({ timeout: 1_000 });
+      }).toPass({ timeout: 20_000 });
       await page.keyboard.press('Escape');
     }
     await expectNoHorizontalOverflow(page);

@@ -2,9 +2,9 @@ import { request, type FullConfig } from '@playwright/test';
 import { execFileSync, execSync, spawn } from 'node:child_process';
 import { orphanHolders } from './holders.ts';
 import { checkFixturePort } from './fixture-port.ts';
-import { fixtureAgentEnv, fixtureDataParent } from './fixture-agent-env.ts';
+import { fixtureAgentEnv, fixtureDataParent, fixtureHomeFor } from './fixture-agent-env.ts';
 import { fileURLToPath } from 'node:url';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TelemetryConfig, TelemetryStatus } from '../src/lib/api/types';
@@ -107,7 +107,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     const shim = join(fakeBin, cli);
     // Only the paired-input spec creates these throwaway checkouts. Its
     // receipt contains fixture matches, never the raw arguments or env.
-    const pairRoot = join(realpathSync(dataDir) + '-home', 'provider-input', cli);
+    const pairRoot = join(fixtureHomeFor(dataDir), 'provider-input', cli);
     const pair = `if [ "$PWD" = '${pairRoot}' ]; then exec '${process.execPath}' '${inputFixture}' '${cli}' '${join(dataDir, 'context')}' "$@"; fi\n`;
     const runtime =
       cli === 'codex' && existsSync(fakeCodex)
@@ -130,7 +130,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
 
   const launchAt = performance.now();
   // Outside dataDir so the IDE can use @~/ and create scratch sessions.
-  const fixtureHome = dataDir + '-home';
+  const fixtureHome = fixtureHomeFor(dataDir);
   mkdirSync(fixtureHome, { mode: 0o700 });
   const child = spawn(OTTOD, [], {
     env: {

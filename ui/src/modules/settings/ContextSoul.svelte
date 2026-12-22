@@ -27,7 +27,7 @@
   } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import ContextPreview from '../agents/ContextPreview.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -422,7 +422,7 @@
       <SettingsGroup title="Project context">
         <div class="field">
           <label for="cs-goal">Goal</label>
-          <textarea dir="auto" id="cs-goal" class="input" rows={2} bind:value={cfg.goal_md} maxlength="32000" placeholder="Ship the v2 billing API by March"></textarea>
+          <textarea dir="auto" id="cs-goal" class="grow input" style:--min-rows={3} bind:value={cfg.goal_md} maxlength="32000" placeholder="Ship the v2 billing API by March"></textarea>
           <span class="hint">What this workspace is working toward.</span>
         </div>
         <!-- Extra context -->
@@ -430,8 +430,8 @@
           <label for="cs-extra">Shared instructions</label>
           <textarea dir="auto"
             id="cs-extra"
-            class="input mono"
-            rows={6}
+            class="grow input mono"
+            style:--min-rows={6} style:--max-rows={20}
             bind:value={cfg.extra_context_md}
             spellcheck="false"
             placeholder="Always run the tests before committing."
@@ -441,23 +441,23 @@
 
         <div class="field">
           <label for="cs-shared-memory">Workspace memory</label>
-          <textarea dir="auto" id="cs-shared-memory" class="input" rows={4} bind:value={cfg.memory_md} maxlength="32000" placeholder="The staging database is read-only."></textarea>
+          <textarea dir="auto" id="cs-shared-memory" class="grow input" style:--min-rows={5} style:--max-rows={20} bind:value={cfg.memory_md} maxlength="32000" placeholder="The staging database is read-only."></textarea>
           <span class="hint">Curated facts every session should know. <button type="button" class="btn small ghost" data-testid="cs-memory-review" onclick={() => { if (ws.currentId) void openMemoryReview(ws.currentId, ws.current?.name ?? 'this workspace'); }}>Review remembered material…</button></span>
         </div>
         <div class="field">
           <label for="cs-decisions">Decisions</label>
-          <textarea dir="auto" id="cs-decisions" class="input" rows={3} bind:value={cfg.decisions_md} maxlength="32000" placeholder="Use Postgres, not MySQL — the team already runs it."></textarea>
+          <textarea dir="auto" id="cs-decisions" class="grow input" style:--min-rows={5} style:--max-rows={20} bind:value={cfg.decisions_md} maxlength="32000" placeholder="Use Postgres, not MySQL — the team already runs it."></textarea>
           <span class="hint">Agreed decisions and their reasons.</span>
         </div>
         <div class="grid2">
           <div class="field">
             <label for="cs-references">References</label>
-            <textarea dir="ltr" id="cs-references" class="input mono" rows={3} bind:value={references} spellcheck="false" placeholder="docs/architecture.md"></textarea>
+            <textarea dir="ltr" id="cs-references" class="grow input mono" style:--min-rows={5} bind:value={references} spellcheck="false" placeholder={'docs/architecture.md\nhttps://wiki.example.com/payments'}></textarea>
             <span class="hint">Documents, Vault notes or repositories — one per line. Shared as text; listing a path does not read its contents.</span>
           </div>
           <div class="field">
             <label for="cs-artifacts">Artifacts</label>
-            <textarea dir="ltr" id="cs-artifacts" class="input mono" rows={3} bind:value={artifacts} spellcheck="false" placeholder="https://example.com/design-doc"></textarea>
+            <textarea dir="ltr" id="cs-artifacts" class="grow input mono" style:--min-rows={5} bind:value={artifacts} spellcheck="false" placeholder={'https://example.com/design-doc\nreports/2026-q1.pdf'}></textarea>
             <span class="hint">Links or paths to outputs — one per line.</span>
           </div>
         </div>
@@ -535,7 +535,7 @@
           <label for="cs-preview-prov">Preview for</label>
           <select id="cs-preview-prov" class="input" bind:value={previewProvider}>
             {#each providers as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>

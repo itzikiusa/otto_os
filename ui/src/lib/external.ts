@@ -53,6 +53,20 @@ export function listenForExternalLinks(): () => void {
   return () => window.removeEventListener('click', onLinkClick);
 }
 
+/** Stop the page from sending its address until the returned call. Removing a
+ *  referrer <meta> keeps its policy, so the default is written back first. */
+function withoutReferrer(): () => void {
+  if (typeof document === 'undefined' || !document.head) return () => {};
+  const meta = document.createElement('meta');
+  meta.name = 'referrer';
+  meta.content = 'no-referrer';
+  document.head.append(meta);
+  return () => {
+    meta.content = 'strict-origin-when-cross-origin';
+    meta.remove();
+  };
+}
+
 /** Open `url` in the system browser (Rune: opener `open_url`; web: window.open).
  *  Refuses any URL outside the `http(s):` / `mailto:` allowlist. A desktop
  *  refusal is toasted: window.open can't open anything in the webview (no
@@ -80,12 +94,16 @@ export async function openExternal(url: string | null | undefined): Promise<void
 
   // A synthetic `<a target=_blank>` click would run our listener recursively.
   // No 'noopener' feature: with it window.open always returns null, hiding a
-  // blocked popup. Cut the opener by hand instead.
+  // blocked popup. Cut the opener by hand instead, and keep this page's
+  // address (a private host name) out of the other site's Referer.
   let opened: Window | null = null;
+  const restore = withoutReferrer();
   try {
     opened = window.open(href, '_blank');
   } catch {
     opened = null;
+  } finally {
+    restore();
   }
   if (opened) {
     try { opened.opener = null; } catch { /* cross-origin already */ }

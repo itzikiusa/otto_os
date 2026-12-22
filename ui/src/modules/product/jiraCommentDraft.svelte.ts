@@ -1,5 +1,6 @@
 import type { ProductStory } from './types';
 import { receiptScope } from '../../lib/receipts/send';
+import { usePageActive } from '../../lib/pageActive.svelte';
 import { ssGet, ssRemove, ssSet } from '../../lib/storage';
 
 // Keep editable text in this tab only, separate from the receipt journal.
@@ -49,4 +50,17 @@ export class JiraCommentDraft {
       if (this.key) JiraCommentDraft.pending.delete(this.key);
     }
   }
+}
+
+/** The comment box is locked while this visit's own post is on its way. Leaving
+ *  the page frees it for the next comment (the draft still blocks a second
+ *  send); a kept page is hidden, not removed, so leaving has to be noticed. */
+export function usePosting() {
+  const isPageActive = usePageActive();
+  let on = $state(false);
+  $effect(() => { if (!isPageActive()) on = false; });
+  return {
+    get on() { return on; },
+    set on(value: boolean) { on = value; },
+  };
 }

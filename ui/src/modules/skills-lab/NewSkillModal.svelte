@@ -239,7 +239,7 @@
     </div>
     <div class="field">
       <label for="ns-desc">Description</label>
-      <textarea dir="auto" id="ns-desc" disabled={busy} class="input" rows="2" bind:value={description} placeholder="Draft release notes from the PRs merged since the last tag."></textarea>
+      <textarea dir="auto" id="ns-desc" disabled={busy} class="grow input" style:--min-rows={3} bind:value={description} placeholder="Draft release notes from the PRs merged since the last tag."></textarea>
       <span class="hint">Agents read this to decide when to use the skill — say what it does and when.</span>
     </div>
   {/if}

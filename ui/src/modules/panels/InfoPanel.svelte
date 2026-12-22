@@ -46,7 +46,7 @@
         )
       : null,
   );
-  const statusText = $derived(statusKind ? sessionWord(statusKind) : '');
+  const statusText = $derived(!statusKind ? '' : statusKind.key === 'suspended' ? statusKind.label : sessionWord(statusKind).word);
   const canEdit = $derived(session ? ws.canEditSession(session) : false);
 
   const providers = $derived(allProviders());
@@ -212,7 +212,7 @@
         <div class="section-head">
           <span class="section-title">Session</span>
           {#if statusKind}
-            <span class="status-pill st-{statusKind}">
+            <span class="status-pill st-{statusKind.key}" data-testid="info-status">
               <span class="st-dot" aria-hidden="true"></span>
               {statusText}
             </span>
@@ -461,7 +461,7 @@
   }
   .st-working .st-dot { background: var(--status-working); }
   .st-needs-you .st-dot { background: var(--status-warn); }
-  .st-exited .st-dot { background: var(--status-exited); }
+  .st-ended .st-dot, .st-stopped .st-dot, .st-suspended .st-dot { background: var(--status-exited); }
   .title-row {
     display: flex;
     align-items: center;

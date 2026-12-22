@@ -123,6 +123,7 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
     let bearer = auth.issue(&owner.id).await.unwrap();
     let other = auth.issue(&outsider.id).await.unwrap();
 
+    ctx.flows.spawn_recover_stale_runs();
     let (api, root) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api, root);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -174,7 +175,17 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
     assert_eq!(created["key"], "F-1");
     assert_eq!(created["title"], "Add CSV export");
     assert_eq!(created["created_by"], owner.id.as_str());
-    assert!(created["flow_run_id"].is_string(), "{created}");
+    // It starts at once, by this request or by the queue the boot opens now.
+    let mut item = created;
+    for _ in 0..100 {
+        if item["flow_run_id"].is_string() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let got = get(format!("{base}/factory/items/{id}"), bearer.clone()).await;
+        item = got.json().await.unwrap();
+    }
+    assert!(item["flow_run_id"].is_string(), "{item}");
 
     // The event reaches a workspace viewer.
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -183,6 +194,11 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
             let v: Value = serde_json::from_str(msg.to_text().unwrap_or("{}")).unwrap_or_default();
             if v["type"] == "factory_item_updated" && v["item_id"] == id.as_str() {
                 assert!(v["rev"].as_u64().unwrap() >= 1);
+                let state = v["state"].as_str().expect("its state");
+                assert!(
+                    ["queued", "running", "needs_you"].contains(&state),
+                    "{state}"
+                );
                 break;
             }
         }
@@ -222,7 +238,8 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
                 .as_array()?
                 .iter()
                 .any(|g| g["status"] == "open" && g["kind"] == "question");
-            open.then_some(d)
+            // (A read may land between the gate and the item's new state.)
+            (open && d["state"] == "needs_you").then_some(d)
         }
     })
     .await;
@@ -296,7 +313,11 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
             url.clone(),
             json!({"action":"answer","answer":"answer from HTTP"})
         ),
-        post(url.clone(), json!({"action":"answer","answer":"again"})),
+        // (The agent goes on with either: a run that failed could be deleted.)
+        post(
+            url.clone(),
+            json!({"action":"answer","answer":"answer from HTTP too"})
+        ),
     );
     let mut codes = [a.status().as_u16(), b.status().as_u16()];
     codes.sort_unstable();
@@ -320,7 +341,7 @@ async fn factory_items_follow_their_run_and_stay_in_their_workspace() {
         .send()
         .await
         .unwrap();
-    assert_eq!(del.status(), 409, "an active item is not deleted");
+    assert_eq!(del.status(), 409, "an active item is not deleted: {after}");
     let stop = post(
         format!("{base}/factory/items/{id}/control"),
         json!({"action":"stop","reason":"enough"}),

@@ -118,7 +118,7 @@
       {:else}
         <p dir="auto">Review this draft before sharing it. Add the context your team needs. Source, local paths and scanner messages are omitted.</p>
         <label>Title<input dir="auto" class="input" bind:value={title} maxlength="255" disabled={busy} /></label>
-        <label>Description<textarea dir="auto" class="input" bind:value={description} rows="7" disabled={busy}></textarea></label>
+        <label>Description<textarea dir="auto" class="grow input" bind:value={description} style:--min-rows={8} style:--max-rows={24} disabled={busy}></textarea></label>
         {#if issue && auth.can('issues', 'edit')}
           <div class="issue-result">
             <strong>{linked ? 'Linked' : 'Created'} {issue.key}</strong>
@@ -181,7 +181,6 @@
   .draft :global(label) { display: grid; gap: var(--sp-2); min-inline-size: 0; }
   .draft :global(.input) { inline-size: 100%; min-inline-size: 0; box-sizing: border-box; }
   .draft p { margin: 0; color: var(--text-dim); }
-  .draft textarea { resize: vertical; min-block-size: 7em; }
   .choices { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
   .issue-result { display: grid; gap: var(--sp-2); justify-items: start; }
   .choices [aria-pressed=true] { background: var(--accent-soft); color: var(--accent-text); }

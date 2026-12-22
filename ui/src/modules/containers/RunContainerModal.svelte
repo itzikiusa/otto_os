@@ -3,6 +3,7 @@
   // Validates image, port mappings and KEY=VALUE environment lines inline.
   import { onDestroy, untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import FolderPicker from '../../lib/components/LazyFolderPicker.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { containersApi } from '../../lib/api/containers';
   import { toasts } from '../../lib/toast.svelte';
@@ -32,6 +33,7 @@
   let seededInitialImage = untrack(() => initialImage);
   let name = $state('');
   let portsText = $state('');
+  let pickingMount = $state(false);
   let envText = $state('');
   let commandText = $state('');
   let showAdvanced = $state(false);
@@ -169,6 +171,13 @@
       submitting = false;
     }
   }
+
+  /** Mount a picked folder under its own name; the target stays editable. */
+  function addMount(path: string): void {
+    const name = path.split('/').filter(Boolean).at(-1) ?? 'data';
+    volumesText = `${volumesText.trimEnd()}${volumesText.trim() ? '\n' : ''}${path}:/${name}`;
+    pickingMount = false;
+  }
 </script>
 
 <Modal title="Run container" width={520} dismissable={!submitting} {onclose}>
@@ -237,9 +246,10 @@
 
       <div class="field">
         <label for="ct-run-ports">Ports</label>
-        <input
+        <textarea
           id="ct-run-ports"
-          class="input"
+          class="input ct-mono grow"
+          style:--min-rows={2}
           dir="ltr"
           bind:value={portsText}
           oninput={() => clearError('ports')}
@@ -247,11 +257,11 @@
           aria-invalid={fieldErrors.ports ? 'true' : undefined}
           aria-describedby={fieldErrors.ports ? 'ct-run-ports-err' : undefined}
           disabled={submitting}
-        />
+        ></textarea>
         {#if fieldErrors.ports}
           <p class="ct-field-err" id="ct-run-ports-err">{fieldErrors.ports}</p>
         {:else}
-          <span class="hint">Comma-separated host:container mappings.</span>
+          <span class="hint">host:container, one per line or separated by commas.</span>
         {/if}
       </div>
     </div>
@@ -278,9 +288,9 @@
       <label for="ct-run-env">Environment variables</label>
       <textarea
         id="ct-run-env"
-        class="input ct-mono"
+        class="input ct-mono grow"
+        style:--min-rows={5}
         dir="ltr"
-        rows={3}
         bind:value={envText}
         oninput={() => clearError('env')}
         placeholder={suggestion?.env?.join('\n') || 'KEY=value'}
@@ -352,14 +362,17 @@
           <label for="ct-run-volumes">Mounts / Volumes</label>
           <textarea
             id="ct-run-volumes"
-            class="input ct-mono"
+            class="input ct-mono grow"
+            style:--min-rows={4}
             dir="ltr"
-            rows={2}
             bind:value={volumesText}
             placeholder={'/host/path:/container/path\nmy-volume:/data'}
             disabled={submitting}
           ></textarea>
-          <span class="hint">One source:target[:ro] bind or volume mount per line.</span>
+          <div class="ct-mount-foot">
+            <span class="hint">One source:target[:ro] per line. The source is a folder on this computer or a volume name.</span>
+            <button type="button" class="btn small" onclick={() => (pickingMount = true)} disabled={submitting}>Add folder…</button>
+          </div>
         </div>
       </div>
     {/if}
@@ -380,7 +393,20 @@
   {/snippet}
 </Modal>
 
+{#if pickingMount}
+  <FolderPicker title="Choose folder to mount" onpick={addMount} onclose={() => (pickingMount = false)} />
+{/if}
+
 <style>
+  .ct-mount-foot {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .ct-mount-foot button {
+    flex: none;
+  }
   .ct-run-form {
     display: flex;
     flex-direction: column;

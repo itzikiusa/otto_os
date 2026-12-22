@@ -1114,7 +1114,7 @@
               <span class="fk-name mono">{fk.name}</span>
               <span class="fk-map mono">
                 ({fk.columns.join(', ')})
-                <Icon name="arrowDown" size={12} />
+                <Icon name="chevronRight" size={12} />
                 <button
                   class="fk-ref-btn mono"
                   title="Open {fk.ref_schema ? `${fk.ref_schema}.` : ''}{fk.ref_table}"
@@ -1323,7 +1323,7 @@
     width: 180px;
     height: 22px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);
@@ -1462,7 +1462,7 @@
   .ib-cond input {
     height: 24px;
     padding: 0 6px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);
@@ -1513,7 +1513,7 @@
     max-width: 320px;
     height: 24px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);

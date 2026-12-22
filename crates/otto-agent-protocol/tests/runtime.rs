@@ -5758,6 +5758,38 @@ async fn the_agents_own_commands_title_and_cost_reach_the_thread() {
     rt.close(&k.id).await.unwrap();
 }
 
+/// A resumed Claude goes on from the session's running total: the turn after
+/// an app restart costs its own share, not everything so far.
+#[tokio::test]
+async fn a_turn_after_a_restart_does_not_cost_the_whole_session_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let pool = pool().await;
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Claude).await;
+    rt.prompt(&s.id, "cost 0.5").await.unwrap();
+    host.wait(is_terminal).await;
+    rt.flush(&s.id).await;
+    rt.shutdown().await;
+
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    rt.recover().await.unwrap();
+    rt.prompt(&s.id, "cost 0.75").await.unwrap();
+    host.wait(is_terminal).await;
+    let mut turns = host.all().into_iter().filter_map(|e| match e.body {
+        RuntimeEventBody::ProviderTurnUpdated { provider_turn } => provider_turn.turn_token_usage,
+        _ => None,
+    });
+    let last = turns.next_back().expect("the turn's usage");
+    assert_eq!(
+        (last.cost_usd, last.session_cost_usd),
+        (Some(0.25), Some(0.75))
+    );
+    rt.close(&s.id).await.unwrap();
+}
+
 #[tokio::test]
 async fn plan_mode_rides_each_provider_and_leaving_it_restores_the_access_mode() {
     let dir = tempfile::tempdir().unwrap();

@@ -521,7 +521,7 @@
 
 {#snippet methodPicker()}
   <div class="filters">
-    <select class="method-filter" class:filtered={methodFilter !== 'ALL'} aria-label="Filter by HTTP method" bind:value={filters.collectionMethod}>
+    <select class="input method-filter" class:filtered={methodFilter !== 'ALL'} aria-label="Filter by HTTP method" bind:value={filters.collectionMethod}>
       <option value="ALL">All methods</option>
       {#each HTTP_METHODS as m (m)}<option value={m}>{m}</option>{/each}
     </select>
@@ -750,7 +750,7 @@
     max-inline-size: 60%;
     border-radius: var(--radius-s);
     background: transparent;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     color: var(--text);
     font: inherit;
     padding-inline: 6px;

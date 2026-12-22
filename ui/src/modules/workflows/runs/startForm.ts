@@ -27,7 +27,7 @@ export const DEFAULT_FIELDS: readonly StartField[] = [
   { key: 'pr_branch', label: 'Branch', placeholder: 'The PR’s source branch' },
   { key: 'base', label: 'Base branch', placeholder: 'main' },
   { key: 'goals', label: 'Goals', multiline: true, lines: true, hint: 'one per line' },
-  { key: 'msg', label: 'Message to the agents', placeholder: 'Anything the agents should know' },
+  { key: 'msg', label: 'Message to the agents', multiline: true, placeholder: 'Anything the agents should know' },
 ];
 
 const KEY = /^[a-z][a-z0-9_]{0,63}$/;

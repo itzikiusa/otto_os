@@ -1885,13 +1885,16 @@ published on the streaming path, never through the internal bus.
   `unreported` to `input`, `output` or `both`. This includes a cost-only update.
   Numeric fields stay present for compatibility and may be partial. Show
   a lower bound only when positive counts are known.
-  Optional `cached_input_tokens` (reads), `cache_write_tokens` and `reasoning_tokens` preserve a
+  Optional `cached_input_tokens` (reads), `cache_write_tokens`, `cache_write_1h_tokens` (the part
+  of the writes kept for an hour, Claude) and `reasoning_tokens` preserve a
   reported zero. An absent counter means the provider did not supply it.
   Gemini, OpenCode and Antigravity report reasoning separately from output.
-  Codex and Claude include it in output. `provider_turn.turn_token_usage.cost_usd` is what the turn
+  Codex and Claude include it in output. `answered_by` is the model that answered, as the
+  provider named it (`claude-opus-5-6` for a turn asked for `opus`). `provider_turn.turn_token_usage.cost_usd` is what the turn
   cost where the provider says (Claude `total_cost_usd`, ACP
   `usage_update.cost`, pi `usage.cost.total` — each the difference of a
-  running total). A `dynamic_tool` item may list `image_files` (paths served
+  running total). `session_cost_usd` (Claude) is that running total itself,
+  which a resumed session goes on from; never add it up. A `dynamic_tool` item may list `image_files` (paths served
   by api.md `GET …/items/{item_id}/images/{n}`). Streaming upserts of one item arrive at most once
   per 50 ms (always the latest text). A failed tool item
   (`command_execution`, `dynamic_tool`, `web_search`, `file_change`) carries
@@ -2169,7 +2172,7 @@ computer) shows in every other client without a reload.
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
   `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
-  context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
+  context), `vault`, `thread_flow_preset`, `factory_settings`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
@@ -2225,13 +2228,16 @@ Loop event contract.
 workspace who have the Agents View grant (the same rule as
 `thread_flow_updated`). It is sent on every change of an item: changes made
 through the Factory routes, and changes of the item's flow run, coalesced
-over about 0.4 s.
+over about 0.4 s. When the start queue moves, every waiting item gets one (its
+`position` or `queue_reason` changed). A change of the workspace's Factory
+settings is a `resource_changed` of kind `factory_settings`.
 
 ```json
-{ "type": "factory_item_updated", "workspace_id": "<id>", "item_id": "<id>", "rev": 12, "deleted": false }
+{ "type": "factory_item_updated", "workspace_id": "<id>", "item_id": "<id>", "rev": 12, "state": "needs_you", "deleted": false }
 ```
 
-`rev` grows with every change. `deleted: true` means the item was archived;
+`rev` grows with every change. `state` is the item's state after it, so a
+count of items that need the person needs no refetch. `deleted: true` means the item was archived;
 drop it. Clients refetch the item (and its list row) on this event, and
 refetch everything after a reconnect or a `resync` frame. See the
 [Factory REST contract](./api.md#factory).

@@ -143,6 +143,43 @@ textarea {
   user-select: text;
 }
 
+/* WebKit under a page zoom (Rune's native zoom, e.g. 120%) lays a textarea's
+   placeholder out at zoom² wide: the box gets a false horizontal scrollbar
+   that covers its last row, and the hint is cut off. Keep it in the box. */
+textarea::placeholder {
+  max-width: 100%;
+}
+
+/* A textarea that holds a LIST or a longer text (globs, hosts, env lines,
+   instructions): opens at --min-rows lines, grows with its content, then
+   scrolls at --max-rows. `rows` does not apply under field-sizing. Only the
+   height follows the text: uncontained, one long line would also ask its grid
+   or flex parent for that line's full width. */
+textarea.grow {
+  --min-rows: 4;
+  --max-rows: 14;
+  field-sizing: content;
+  inline-size: 100%;
+  min-inline-size: 0;
+  contain: inline-size;
+  min-block-size: calc(var(--min-rows) * 1lh + 14px);
+  max-block-size: min(calc(var(--max-rows) * 1lh + 14px), 60vh);
+  line-height: 1.5;
+  resize: vertical;
+}
+/* Dragged by hand: the browser writes an inline height, and from then on that
+   is the height. Without this a column parent (.field) keeps ignoring it, as
+   the utility `.grow` gives a flex basis of 0. Basis auto reads it; in a row
+   it reads the full width instead, so the shrink factor gives the siblings
+   their space back. The row floor and cap end with the drag. It must outrank a
+   component's own `.grow { flex: 1 }`, so a textarea in a WRAPPING row needs a
+   basis more specific than this (.mr-param .mr-pvals). */
+textarea.grow[style*='height:'] {
+  flex: 0 9999 auto;
+  min-block-size: calc(1lh + 14px);
+  max-block-size: 80vh;
+}
+
 code,
 pre {
   font-family: var(--font-mono);

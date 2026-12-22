@@ -75,7 +75,7 @@
               {#each p.choices ?? [] as c, ci (keyAt(c, ci))}<option value={c}>{c}</option>{/each}
             </select>
           {:else if p.kind === 'text'}
-            <textarea {id} class="input mono jk-ta" rows="4" dir="auto" disabled={busy} bind:value={values[p.name]} data-param={p.name}></textarea>
+            <textarea {id} class="input mono grow" style:--min-rows={5} dir="auto" disabled={busy} bind:value={values[p.name]} data-param={p.name}></textarea>
           {:else}
             <input
               {id}
@@ -118,10 +118,6 @@
     margin: 0 0 12px;
     font-size: var(--fs-xs);
     color: var(--text-dim);
-  }
-  .jk-ta {
-    height: auto;
-    padding-block: 4px;
   }
   .spacer {
     flex: 1;

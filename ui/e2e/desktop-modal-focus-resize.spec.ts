@@ -20,7 +20,7 @@ test('open workspace modal keeps its draft and focus when the desktop floating b
   // Open through the workspace menu so the same check works in compiled builds.
   await trigger.press('Enter');
   await page.getByRole('menuitem', { name: 'Add workspace…' }).press('Enter');
-  const sheet = page.getByRole('dialog', { name: 'Add Workspace', exact: true });
+  const sheet = page.getByRole('dialog', { name: 'Add workspace', exact: true });
   const name = sheet.getByRole('textbox', { name: 'Name', exact: true });
   await expect(name).toBeFocused();
   await name.fill('Unsubmitted resize draft');

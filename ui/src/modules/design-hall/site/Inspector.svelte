@@ -317,9 +317,9 @@
     <div class="field" class:half={f.half}>
       <label for={`si-${f.key}`}>{f.label}</label>
       {#if f.kind === 'textarea'}
-        <textarea dir="auto" id={`si-${f.key}`} class="input" rows={f.key === 'body' || f.key === 'quote' ? 4 : 2} value={v} disabled={readonly} oninput={(e) => setProp(f.key, e.currentTarget.value)}></textarea>
+        <textarea dir="auto" id={`si-${f.key}`} class="grow input" style:--min-rows={f.key === 'body' || f.key === 'quote' ? 4 : 2} value={v} disabled={readonly} oninput={(e) => setProp(f.key, e.currentTarget.value)}></textarea>
       {:else if f.kind === 'lines'}
-        <textarea dir="auto" id={`si-${f.key}`} class="input" rows="4" value={rawLines(f.key)} disabled={readonly} oninput={(e) => setProp(f.key, e.currentTarget.value.split('\n'))}></textarea>
+        <textarea dir="auto" id={`si-${f.key}`} class="grow input" style:--min-rows={5} value={rawLines(f.key)} disabled={readonly} oninput={(e) => setProp(f.key, e.currentTarget.value.split('\n'))}></textarea>
       {:else if f.kind === 'icon'}
         <input dir="auto" id={`si-${f.key}`} class="input" list="site-icon-names" value={v} disabled={readonly} placeholder="bolt, star, 2×…" oninput={(e) => setProp(f.key, e.currentTarget.value)} />
       {:else if f.kind === 'media'}
@@ -592,7 +592,7 @@
           <input dir="ltr" id="sp-slug" class="input" value={page.slug} disabled={readonly} onchange={(e) => setPage('slug', e.currentTarget.value)} />
         {/if}
       </div>
-      <div class="field"><label for="sp-desc">Description (search engines)</label><textarea dir="auto" id="sp-desc" class="input" rows="2" value={page.description ?? ''} disabled={readonly} oninput={(e) => setPage('description', e.currentTarget.value)}></textarea></div>
+      <div class="field"><label for="sp-desc">Description (search engines)</label><textarea dir="auto" id="sp-desc" class="grow input" style:--min-rows={3} value={page.description ?? ''} disabled={readonly} oninput={(e) => setPage('description', e.currentTarget.value)}></textarea></div>
     </div>
     <div class="group">
       <div class="gh"><span class="k">Site</span></div>
@@ -607,7 +607,7 @@
       {#if brand.error}
         <LoadState variant="compact" what="the brand kit" empty error={`The preview uses the default palette. ${brand.error}`} onretry={onretrybrand} />
       {:else}
-        <p class="kit"><strong>{kitLabel ?? 'Default palette'}</strong>{#if brand.note}<span class="dim"> · {brand.note}</span>{/if}</p>
+        <p class="kit"><strong>{kitLabel ?? 'Default palette'}</strong>{#if brand.note}<span class="dim">{' · '}{brand.note}</span>{/if}</p>
       {/if}
       <div class="kit-sw" aria-hidden="true">
         {#each [theme.primary, theme.accent, theme.ink, theme.surface, theme.surfaceAlt] as c, i (i)}<span style:background={c}></span>{/each}

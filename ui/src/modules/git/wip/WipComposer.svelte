@@ -464,6 +464,7 @@
   }
   .body-input {
     width: 100%;
+    field-sizing: content;
     min-height: 32px;
     max-height: 18dvh;
     resize: vertical;

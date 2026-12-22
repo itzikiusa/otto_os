@@ -2,15 +2,17 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
-  import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
+  import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
+  import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
+  import AutomateGuideSheet from '../../lib/automate/AutomateGuideSheet.svelte';
   import type { ScheduledTask } from '../../lib/api/types';
-  import type { Snippet } from 'svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { AUTOMATE_TASKS_TABS, type AutomateTasksTab } from '../../lib/automateTasksTabs';
 
-  let { title, formOpen, formBusy, canEdit, tasks, onclose, oncreate, onrefresh, tools, automateView }: {
+  let { title, formOpen, formBusy, canEdit, tasks, onclose, oncreate, onrefresh, automateView }: {
     title: string;
     formOpen: boolean;
     formBusy: boolean;
@@ -19,9 +21,9 @@
     onclose: () => void;
     oncreate: () => void;
     onrefresh: () => void;
-    tools: Snippet<[boolean]>;
-    automateView: { pageId: string; defaultActions: string[] };
+    automateView: ViewCustomization;
   } = $props();
+  let guideOpen = $state(false);
 
   async function selectTab(id: AutomateTasksTab): Promise<void> {
     const tab = AUTOMATE_TASKS_TABS.find((item) => item.id === id);
@@ -51,6 +53,10 @@
     if (canEdit && !pinned.includes('new')) items.push({ label: 'New task', icon: 'plus', action: oncreate });
     if (!pinned.includes('routines')) items.push({ label: 'Agent routines', icon: 'calendar', action: openRoutines });
     if (tasks.length && !pinned.includes('history')) items.push({ label: 'Task history', icon: 'clock', children: historyItems() });
+    items.push(
+      { label: 'Customize view', icon: 'sliders', children: customizeViewItems(automateView) },
+      { label: 'Which automation should I use?', icon: 'info', action: () => { guideOpen = true; } },
+    );
     return items;
   }
 </script>
@@ -67,8 +73,9 @@
     {#if !formOpen}<Tabs label="Personal agents view" tabs={AUTOMATE_TASKS_TABS} value="tasks" onchange={(id) => void selectTab(id)} />{/if}
   {/snippet}
   {#snippet actions()}
-    {@render tools(formOpen)}
-    {#if !formOpen}
+    {#if formOpen}
+      <AutomateGuideButton current="scheduled-tasks" />
+    {:else}
       {#if ws.currentId}
         {#if pinned.includes('routines')}
           <button type="button" class="icon-btn" aria-label="Agent routines" title="Agent routines" data-icon="calendar" onclick={openRoutines}><Icon name="calendar" size={14} /></button>
@@ -83,3 +90,4 @@
     {/if}
   {/snippet}
 </PageHeader>
+{#if guideOpen}<AutomateGuideSheet current="scheduled-tasks" onclose={() => (guideOpen = false)} />{/if}

@@ -13,6 +13,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import { radioKey } from '../../lib/radioKey';
+  import PathField from '../../lib/components/PathField.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { router } from '../../lib/router.svelte';
   import { k8s } from '../../lib/stores/k8s.svelte';
@@ -46,6 +48,8 @@
   // step 1 — contexts
   let contexts: K8sDiscoveredContext[] = $state.raw([]);
   let discovering = $state(false);
+  /** Another kubeconfig to read the contexts from; blank = the usual two places. */
+  let ctxFile = $state('');
   let discoverError = $state('');
   let ctxFilter = $state('');
   let picked = $state.raw<Set<string>>(new Set());
@@ -133,16 +137,25 @@
     untrack(() => void discover());
   });
 
+  let discoverSeq = 0;
   async function discover(): Promise<void> {
+    const seq = ++discoverSeq;
+    const file = ctxFile.trim();
     discovering = true;
     discoverError = '';
     try {
-      const r = await k8sApi.discover();
+      const r = file ? await k8sApi.previewKubeconfig({ kubeconfig_path: file }) : await k8sApi.discover();
+      if (seq !== discoverSeq) return;
       contexts = r.contexts;
+      // A pick from the previous file is no longer on screen: drop it.
+      const keys = new Set(contexts.map(ctxKey));
+      picked = new Set([...picked].filter((k) => keys.has(k)));
     } catch (e) {
+      if (seq !== discoverSeq) return;
+      contexts = [];
       discoverError = loadErrorText(e);
     } finally {
-      discovering = false;
+      if (seq === discoverSeq) discovering = false;
     }
   }
 
@@ -154,6 +167,9 @@
     picked = next;
   }
 
+  const nextHint = $derived(
+    mode === 'contexts' ? 'Pick at least one context first' : mode === 'paste' ? 'Paste a kubeconfig first' : 'EKS clusters are added from AWS',
+  );
   const canNext = $derived(
     mode === 'contexts' ? pickedList.length > 0 : mode === 'paste' ? yamlText.trim().length > 0 : false,
   );
@@ -292,7 +308,14 @@
       </div>
 
       {#if mode === 'contexts'}
-        <p class="hint">Contexts found in <span class="mono">~/.kube/config</span> and <span class="mono">$KUBECONFIG</span>. Otto reads them in place and never modifies the file. Pick one or more.</p>
+        <p class="hint">Otto reads the file in place and never modifies it. Pick one or more contexts.</p>
+        <div class="field file">
+          <label for="k8s-ctx-file">Kubeconfig file</label>
+          <PathField files start="~/.kube/" bind:value={ctxFile} onpick={() => void discover()}>
+            <input dir="ltr" id="k8s-ctx-file" class="input mono" bind:value={ctxFile} onchange={() => void discover()}
+              placeholder="~/.kube/config and $KUBECONFIG" autocapitalize="off" autocorrect="off" spellcheck={false} />
+          </PathField>
+        </div>
         <div class="ctx-tools">
           <input dir="ltr" class="input" placeholder="Filter contexts…" bind:value={ctxFilter} aria-label="Filter contexts" />
           <button class="btn ghost" onclick={() => void discover()} disabled={discovering} aria-label="Rescan" title="Rescan"><Icon name="refresh" size={13} /></button>
@@ -300,9 +323,11 @@
         {#if discovering}
           <Skeleton rows={3} height={40} />
         {:else if discoverError}
-          <div class="err">{discoverError}</div>
+          <LoadState what="contexts" variant="compact" error={discoverError} empty onretry={() => void discover()} />
         {:else if !contexts.length}
-          <div class="hint">No contexts found. Paste a kubeconfig instead, or import from EKS.</div>
+          <div class="hint">{ctxFile.trim() ? 'This file has no contexts. Choose another file, or paste a kubeconfig.' : 'No contexts found. Choose another file, paste a kubeconfig, or import from EKS.'}</div>
+        {:else if !filteredContexts.length}
+          <div class="hint">No contexts match “{ctxFilter.trim()}”. <button class="btn small" onclick={() => (ctxFilter = '')}>Clear filter</button></div>
         {:else}
           <div class="ctx-list" role="group" aria-label="Kubeconfig contexts">
             {#each filteredContexts as c (ctxKey(c))}
@@ -310,9 +335,9 @@
               <label class="ctx" class:on>
                 <input type="checkbox" checked={on} onchange={() => togglePick(c)} />
                 <span class="ctx-main">
-                  <span class="ctx-name">{c.name}</span>
-                  <span class="ctx-meta mono">{c.cluster}{#if c.server}{' '}· {c.server}{/if}{#if c.namespace}{' '}· ns {c.namespace}{/if}</span>
-                  <span class="ctx-meta mono dim">{c.kubeconfig_path}</span>
+                  <span class="ctx-name" title={c.name}>{c.name}</span>
+                  <span class="ctx-meta mono" title={`${c.cluster}${c.server ? ` · ${c.server}` : ''}`}>{c.cluster}{#if c.server}{' '}· {c.server}{/if}{#if c.namespace}{' '}· ns {c.namespace}{/if}</span>
+                  <span class="ctx-meta mono dim" title={c.kubeconfig_path}>{c.kubeconfig_path}</span>
                 </span>
               </label>
             {/each}
@@ -322,7 +347,7 @@
         <p class="hint">Otto stores the pasted file under its own data dir (0600) and never touches <span class="mono">~/.kube/config</span>.</p>
         <div class="field">
           <label for="k8s-yaml">kubeconfig YAML</label>
-          <textarea dir="ltr" id="k8s-yaml" class="input mono" rows="10" bind:value={yamlText} placeholder="apiVersion: v1&#10;kind: Config&#10;…" spellcheck="false"></textarea>
+          <textarea dir="ltr" id="k8s-yaml" class="input mono grow" style:--min-rows={10} style:--max-rows={18} bind:value={yamlText} placeholder="apiVersion: v1&#10;kind: Config&#10;…" spellcheck="false"></textarea>
         </div>
         <div class="field">
           <label for="k8s-paste-ctx">Context name <span class="dim">(optional — defaults to the file’s current-context)</span></label>
@@ -374,15 +399,17 @@
             {#if source === 'imported'}
               <div class="field">
                 <label for="k8s-new-yaml">New kubeconfig YAML</label>
-                <textarea dir="ltr" id="k8s-new-yaml" class="input mono" rows="8" bind:value={newYaml} disabled={busy}
+                <textarea dir="ltr" id="k8s-new-yaml" class="input mono grow" style:--min-rows={8} style:--max-rows={18} bind:value={newYaml} disabled={busy}
                   placeholder="Paste a new kubeconfig to replace the stored one" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
                 <span class="hint">Leave it empty to keep the stored kubeconfig. Otto never shows the stored file.</span>
               </div>
             {:else if source === 'kubeconfig'}
               <div class="field">
                 <label for="k8s-new-path">Kubeconfig file</label>
-                <input dir="ltr" id="k8s-new-path" class="input mono" bind:value={newPath} disabled={busy}
-                  placeholder={init?.kubeconfig_path || '~/.kube/config'} autocapitalize="off" autocorrect="off" spellcheck={false} />
+                <PathField files start={init?.kubeconfig_path || '~/.kube/'} disabled={busy} bind:value={newPath}>
+                  <input dir="ltr" id="k8s-new-path" class="input mono" bind:value={newPath} disabled={busy}
+                    placeholder={init?.kubeconfig_path || '~/.kube/config'} autocapitalize="off" autocorrect="off" spellcheck={false} />
+                </PathField>
                 <span class="hint">A file on the computer running Otto. Leave it empty to keep the current file. Otto reads it in place and never changes it.</span>
               </div>
             {:else}
@@ -401,8 +428,9 @@
         <input dir="ltr" id="k8s-ns" disabled={!auth.isRoot} class="input mono" bind:value={defaultNs} placeholder="default" autocapitalize="off" autocorrect="off" spellcheck={false} />
       </div>
       <div class="field">
-        <label for="k8s-known-ns">Namespaces <span class="dim">(comma-separated; offered in the picker even when the cluster forbids listing them — saved with the cluster)</span></label>
-        <input dir="ltr" id="k8s-known-ns" class="input mono" bind:value={knownNsText} placeholder="koala-staging, koala-jobs" autocapitalize="off" autocorrect="off" spellcheck={false} data-testid="k8s-known-ns" />
+        <label for="k8s-known-ns">Namespaces <span class="dim">(optional)</span></label>
+        <textarea dir="ltr" id="k8s-known-ns" class="input mono grow" style:--min-rows={3} bind:value={knownNsText} placeholder="koala-staging, koala-jobs" autocapitalize="off" autocorrect="off" spellcheck={false} data-testid="k8s-known-ns"></textarea>
+        <span class="hint">Separate them with commas or new lines. The namespace picker offers these even when the cluster doesn’t let you list namespaces.</span>
       </div>
       <div class="field">
         <span class="lbl">Environment</span>
@@ -435,9 +463,9 @@
     <span class="spacer"></span>
     <button class="btn" disabled={busy} onclick={onclose}>Cancel</button>
     {#if step === 1}
-      <button class="btn primary" disabled={!canNext || busy} onclick={next}>Next</button>
+      <button class="btn primary" disabled={!canNext || busy} title={canNext ? undefined : nextHint} onclick={next}>Next</button>
     {:else}
-      <button class="btn primary" disabled={!canSave} onclick={() => void save()} data-testid="k8s-wizard-save">
+      <button class="btn primary" disabled={!canSave} title={canSave || busy ? undefined : !replaceReady ? 'Choose a readable kubeconfig and context first' : 'Enter a name first'} onclick={() => void save()} data-testid="k8s-wizard-save">
         {busy ? 'Saving…' : existing ? 'Save' : 'Save & test'}
       </button>
     {/if}
@@ -461,6 +489,9 @@
   }
   .hint.danger {
     color: var(--danger);
+  }
+  .field.file {
+    margin: 0;
   }
   .ctx-tools {
     display: flex;
@@ -503,6 +534,7 @@
     min-width: 0;
   }
   .ctx-name {
+    overflow-wrap: anywhere;
     font-weight: 500;
     font-size: var(--fs-m);
   }

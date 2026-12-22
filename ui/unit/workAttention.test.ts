@@ -17,6 +17,8 @@ test('approval aliases fold by explicit ID, keeping independent requests in one 
   assert.equal(noticeFor('session:a:tasks_done')?.label, 'Finished');
   assert.equal(noticeFor('automation:wf_hold:r1')?.label, 'Blocked');
   assert.equal(noticeFor('automation:workflow:r1')?.label, 'Failed');
+  assert.equal(noticeFor('factory:item:i1')?.label, 'Blocked', 'a work item that needs the person');
+  assert.equal(noticeEvent({ ...notice, source_key: 'factory:run:r1', severity: 'error' })?.label, 'Failed');
   assert.equal(noticeEvent({ ...notice, source_key: null, action: { type: 'open_route', route: 'git/apps/pr/7', workspace_id: 'w' } })?.label, 'Review');
   assert.equal(noticeEvent({ ...notice, action: null }), null);
 });

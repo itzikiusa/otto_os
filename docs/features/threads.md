@@ -353,7 +353,7 @@ carry into another conversation.
   composition. Text only.
 - **Mention a path** with `@` and select a file or folder. The chip contains
   the resolved path. The agent must be able to read it in its environment.
-  Use **+ → Attach text or code…** to include contents directly. You can
+  Use **+ → Text or code file…** to include contents directly. You can
   also paste or drop files. Read each chip before sending. The text becomes
   part of the message and can later be included in a handoff. Otto rejects
   empty, binary, non-UTF-8 and oversized files and some common credential
@@ -593,6 +593,28 @@ they are not yours to steer, so they are kept out of this page:
 
 How a step runs on a thread, the retention settings and the runner switch:
 [Workflows](./workflows.md#how-an-agent-step-runs).
+
+## Threads of a Factory run
+
+Flows start and are followed in [Factory](./factory.md), not here. The threads
+a run opens still are threads you can read and write to, so they stay in the
+list, out of the way:
+
+- **One group.** A run's lead thread and its workers fold into **Factory
+  runs**, closed by default, never in Working or History. A run that waits for
+  you says **Needs you** on its lead thread, opens the group and stays in the
+  **Needs you** filter; a failed one says **Failed**. Folded, the group says
+  how many runs need you, else how many failed.
+- **One line.** The thread shows which run it is part of, the run's status and
+  **Open in Factory**.
+- **Send to Factory.** On the new-thread stage, **+ → Send to Factory…** opens
+  a new work item with your draft, attachments and folder. A draft that starts
+  with a flow's shortcut (`/feat …`) offers the same with that flow picked, and
+  Enter asks before it starts as a plain thread. Typing `/` lists the
+  workspace's flow shortcuts under **Send to Factory**. In a running thread
+  choosing one opens the new work item, and sending `/feat …` asks first. A
+  shortcut Otto or the agent already uses (`/review`) stays theirs. The draft
+  can't go while an attachment is still being read.
 
 ## Approvals
 

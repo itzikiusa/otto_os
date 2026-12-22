@@ -34,6 +34,43 @@ pub(crate) async fn preview(
     Ok(plan(ctx, user, id, req).await?.preview)
 }
 
+/// Why run `id` cannot get a pull request, in plain words; `None` when it
+/// can. Local reads only.
+pub(crate) async fn blocker(ctx: &dyn FlowsCtx, user: &User, id: &str) -> Result<Option<String>> {
+    let repo: RepoCheckpoint = (ctx.flows().store.checkpoint(id, "repo").await?)
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    let why = |text: &str| Ok(Some(text.to_string()));
+    if repo.repos.is_empty() {
+        return why(
+            "The folder is not in Git, so there is no repository to open a pull request in",
+        );
+    }
+    let Some(state) = repo.repos.get("") else {
+        return why("The run worked in several repositories; open a pull request in each of them");
+    };
+    let checkout = PathBuf::from(state.checkout.as_ref().unwrap_or(&state.root));
+    if git(&checkout, &["remote", "get-url", "origin"])
+        .await
+        .is_err()
+    {
+        return why("The repository has no remote named origin to send a pull request to");
+    }
+    let (Some(host), Some(found)) = (ctx.git(), ctx.flow_repo(user, &checkout).await?) else {
+        return why("The repository is not registered in Otto, or you cannot edit it");
+    };
+    let row = host.store().get_repo(&found.id).await?;
+    let Some(provider) = row.provider else {
+        return why("Its remote is not on a service Otto opens pull requests on");
+    };
+    let accounts = host.store().list_accounts(&user.id).await?;
+    if row.git_account_id.is_none() && !accounts.iter().any(|a| a.provider == provider) {
+        return why("No Git account is connected for its remote; add one in Settings");
+    }
+    Ok(None)
+}
+
 async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestReq) -> Result<Plan> {
     let store = &ctx.flows().store;
     let snap = store.snapshot(id).await?;
@@ -126,7 +163,7 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
     let target = given(&req.target_branch)
         .or_else(|| found.as_ref().map(|r| r.default_branch.clone()))
         .unwrap_or_else(|| "main".into());
-    let title = given(&req.title).unwrap_or_else(|| snap.run.title.clone());
+    let title = given(&req.title).unwrap_or_else(|| headline(&snap.run.title));
     let ahead = ahead(&root, &target).await;
     let head = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"]).await?)
         .trim()
@@ -368,6 +405,16 @@ async fn ahead(root: &Path, target: &str) -> Option<Vec<String>> {
     None
 }
 
+/// A run's title as a pull request's: a request is a sentence, a title has no
+/// full stop.
+fn headline(title: &str) -> String {
+    let t = title.trim_end();
+    match t.strip_suffix('.') {
+        Some(cut) if !cut.ends_with('.') => cut.to_string(),
+        _ => t.to_string(),
+    }
+}
+
 /// `flow/<title slug>-<run id tail>`.
 fn branch_name(run: &ThreadFlowRun) -> String {
     let mut slug = String::new();
@@ -458,7 +505,7 @@ async fn branch_plan(
     let target = given(&req.target_branch)
         .or_else(|| found.as_ref().map(|r| r.default_branch.clone()))
         .unwrap_or_else(|| "main".into());
-    let title = given(&req.title).unwrap_or_else(|| run.title.clone());
+    let title = given(&req.title).unwrap_or_else(|| headline(&run.title));
     let ahead = ahead_of(&root, &target, &head).await;
     let preview = FlowPullRequestPreview {
         repo: rel.to_string(),
@@ -506,4 +553,16 @@ async fn ahead_of(root: &Path, target: &str, tip: &str) -> Option<Vec<String>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod headline_tests {
+    use super::headline;
+
+    #[test]
+    fn a_title_loses_its_full_stop_and_nothing_else() {
+        assert_eq!(headline("Add a --json flag. "), "Add a --json flag");
+        assert_eq!(headline("Wait for it..."), "Wait for it...");
+        assert_eq!(headline("Is it done?"), "Is it done?");
+    }
 }

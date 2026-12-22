@@ -17,7 +17,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { registry } from '../../lib/commands.svelte';
-  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
@@ -243,6 +243,7 @@
       title: 'Turn off to include unattributed provider activity on this Mac',
       action: () => void usage.setOttoOnly(!usage.ottoOnly),
     }] : []),
+    ...(canView ? [{ label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) }] : []),
     { label: 'Refresh every minute', checked: usage.autoRefresh, action: () => usage.setAutoRefresh(!usage.autoRefresh) },
     ...(admin ? [{ label: 'Budgets…', icon: 'edit', disabled: !usage.budgets, action: () => (usageUi.budgetsOpen = true) }, { label: 'Storage and retention…', icon: 'gear', disabled: !usage.status, action: () => (usageUi.configOpen = true) }] : []),
   ];
@@ -303,7 +304,6 @@
 <div class="usage">
   <PageHeader {title} {crumbs} {subtitle} tabs={showScope || opening ? usageTabs : undefined} tabsPlacement="inline" more={view === 'otto' ? undefined : moreItems}>
     {#snippet actions()}
-      {#if canView}<CustomizeViewButton {...customization} />{/if}
       {#if showScope && pinned.includes('refresh')}
         <button class="icon-btn" onclick={refreshUsage} disabled={refreshing} title={refreshing ? 'Refreshing…' : 'Refresh'} aria-label="Refresh" data-icon="refresh" data-label="Refresh" data-overflow="1">
           <Icon name="refresh" size={14} />
@@ -331,13 +331,13 @@
         <button class="btn small report-link" onclick={() => void selectView('report')}><Icon name="listBullet" size={13} /> Report</button>
       {/if}
       <div class="context">
-        <span class="group" title={grouping}>{reportView ? 'Report' : grouping ? `Export · ${grouping}` : 'Overview'}</span>
+        <span class="group" title={grouping}>{reportView ? 'Report' : grouping ? `Grouped by ${grouping.charAt(0).toLowerCase()}${grouping.slice(1)}` : 'Overview'}</span>
         {#if (!failure || busy) && (scopeStatus || reportView || limits.loading || limits.error)}
           <div class="scope-status" data-testid={scopeStatus ? 'usage-scope-status' : undefined}>
             <span>{settledScopeLabel}</span>
-            {#if scopeStatus}<span use:announceShown={scopeStatus}> · {scopeStatus}</span>
-            {:else if !reportView && limits.loading}<span use:announceShown={'Refreshing limits'}> · Refreshing limits…</span>
-            {:else if !reportView && limits.error}<span> · Limits stale</span>{/if}
+            {#if scopeStatus}<span use:announceShown={scopeStatus}>{' · '}{scopeStatus}</span>
+            {:else if !reportView && limits.loading}<span use:announceShown={'Refreshing limits'}>{' · '}Refreshing limits…</span>
+            {:else if !reportView && limits.error}<span>{' · '}Limits stale</span>{/if}
           </div>
         {/if}
       </div>

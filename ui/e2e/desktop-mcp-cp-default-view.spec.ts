@@ -144,6 +144,10 @@ test('pending badge reads the pending count and the audit log pages', async ({ p
       next_offset: offset + 200, has_more: offset === 0,
     } });
   });
+  // The server list answers last: it must not reload the rows already paged in.
+  let answerServers!: () => void;
+  const serversAsked = new Promise<void>((resolve) => { answerServers = resolve; });
+  await page.route('**/api/v1/workspaces/*/mcp/servers', async (route) => { await serversAsked; await route.continue(); });
   await page.goto('/#/mcp/activity');
   await expect(page.getByTestId('mcp-nav-home').locator('.otab-count')).toHaveText('7', { timeout: 30_000 });
   const audit = page.locator('[data-testid="mcp-audit"]');
@@ -153,6 +157,10 @@ test('pending badge reads the pending count and the audit log pages', async ({ p
   await expect(audit.locator('.count')).toHaveText('203 rows');
   const window = audit.getByRole('group', { name: 'Visible audit rows' });
   await expect(window).toContainText('Showing 4–203 of 203');
+  const servers = page.waitForResponse('**/api/v1/workspaces/*/mcp/servers');
+  answerServers();
+  await (await servers).finished();
+  await expect(page.getByTestId('mcp-nav-servers').locator('.otab-count')).toBeVisible();
   await expect(audit.locator('.arow')).toHaveCount(200);
   await expect(audit.locator('.arow').last()).toContainText('otto.tool_202');
   await window.getByRole('button', { name: 'Newer' }).click();

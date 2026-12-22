@@ -302,7 +302,6 @@
       bind:value={ideAgent.composerText}
       use:composerViewState={{ key: composerDraftKey, hasText: ideAgent.composerText.length > 0 }}
       class="ia-textarea"
-      rows={2}
       dir="auto"
       spellcheck="false"
       {...{ autocorrect: 'off' }}
@@ -497,8 +496,10 @@
   }
   .ia-textarea {
     inline-size: 100%;
+    /* Two lines, then as tall as the prompt (a prefilled audit runs long). */
+    field-sizing: content;
     min-block-size: 48px;
-    max-block-size: 160px;
+    max-block-size: min(40vh, 280px);
     padding: 2px;
     border: none;
     background: transparent;

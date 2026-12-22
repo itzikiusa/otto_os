@@ -34,7 +34,7 @@
 </script>
 
 <GateCard kind="verify" icon="userCheck" title="Check that {wait.ref?.text ?? ''} — record what you verified" {aside}>
-  <textarea class="input" rows="3" dir="auto" aria-label="What you verified" placeholder="What you checked and what you saw" disabled={busy} bind:value={evidence}></textarea>
+  <textarea class="grow input" style:--min-rows={3} dir="auto" aria-label="What you verified" placeholder="What you checked and what you saw" disabled={busy} bind:value={evidence}></textarea>
   <div class="g-actions">
     <button type="button" class="btn" data-testid="wf-verify-not-met" disabled={busy} onclick={() => void record(false)}>Not met…</button>
     <button type="button" class="btn primary" data-testid="wf-verify-record" disabled={busy || !evidence.trim()} onclick={() => void record(true)}>{busy ? 'Recording…' : 'Record'}</button>

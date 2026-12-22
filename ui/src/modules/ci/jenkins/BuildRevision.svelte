@@ -111,7 +111,7 @@
       {:else}
         {#if list.length > 1}
           <label>Local repository
-            <select value={selected} onchange={event => void load(event.currentTarget.value)}>
+            <select class="input" value={selected} onchange={event => void load(event.currentTarget.value)}>
               <option value="">Choose the repository that contains this revision</option>
               {#each list as item (item.id)}<option value={item.id}>{item.name} · {item.path}</option>{/each}
             </select>

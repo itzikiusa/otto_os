@@ -20,6 +20,8 @@ test('one offline review preserves file identity, approval, cost and draft acros
   await page.getByRole('menuitem', { name: 'Open in IDE' }).click();
   await expect(page.locator('.ide-editor-area .cm-content').first()).toContainText(project.text);
   await navigate(page, 'git/' + project.repo);
+  // History opens on the checked-out commit; the uncommitted diff is one click away.
+  await page.getByRole('button', { name: /^WIP Changes/ }).click();
   await expect(page.locator('.wip-panel .wp-diff')).toContainText(project.text);
   await navigate(page, 'git/' + project.repo + '/pr/' + project.pr.number);
   await expect(page.locator('.prd-title')).toHaveText(project.pr.title);

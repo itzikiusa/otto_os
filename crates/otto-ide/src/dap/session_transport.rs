@@ -24,7 +24,7 @@ use super::session_entry::OutputIngress;
 use super::session_inspect::{apply_breakpoint_event, handle_stopped_event, sync_all_breakpoints};
 use super::session_steps::on_step_end;
 use super::shell_bridge::spawn_shell_dap_bridge;
-use super::wire::DapEvent;
+use super::wire::{DapEvent, DapResponse};
 use super::{spawn_target_process, ssh_tunnel_config, BridgeGuard};
 use crate::types::{IdeDebugState, IdeStartDebugReq, IdeTargetKind};
 
@@ -479,8 +479,8 @@ pub(super) async fn handshake_and_run(
             launch_done = true;
             match launch_res {
                 Ok(resp) if !resp.success => {
-                    let msg = resp.message.unwrap_or_else(|| "Debug target launch failed".into());
-                    return Err(Error::Invalid(outdated_tool_message(&msg).unwrap_or(msg)));
+                    let msg = refused_launch(&resp);
+                    return Err(Error::Invalid(msg));
                 }
                 Err(_) => {
                     return Err(Error::Upstream(
@@ -514,9 +514,7 @@ pub(super) async fn handshake_and_run(
             launch_done = true;
             if let Ok(resp) = launch_res {
                 if !resp.success {
-                    let msg = resp
-                        .message
-                        .unwrap_or_else(|| "Debug target launch failed".into());
+                    let msg = refused_launch(&resp);
                     return Err(Error::Invalid(msg));
                 }
             }
@@ -535,9 +533,7 @@ pub(super) async fn handshake_and_run(
         tokio::spawn(async move {
             if let Ok(resp) = launch_rx.await {
                 if !resp.success {
-                    let msg = resp
-                        .message
-                        .unwrap_or_else(|| "Debug target launch failed".into());
+                    let msg = refused_launch(&resp);
                     entry_launch.fail_and_evict(&sessions_launch, msg);
                 }
             }
@@ -545,6 +541,12 @@ pub(super) async fn handshake_and_run(
     }
 
     Ok(())
+}
+
+/// Why the target did not launch, with the next step for an outdated tool.
+fn refused_launch(resp: &DapResponse) -> String {
+    let msg = (resp.refusal()).unwrap_or_else(|| "Debug target launch failed".into());
+    outdated_tool_message(&msg).unwrap_or(msg)
 }
 
 fn spawn_output_drain(
@@ -690,6 +692,7 @@ pub(crate) fn outdated_tool_message(msg: &str) -> Option<String> {
         .split_whitespace()
         .next()
         .unwrap_or("")
+        .trim_start_matches("go")
         .trim_end_matches(['.', ',']);
     let go = go.splitn(3, '.').take(2).collect::<Vec<_>>().join(".");
     Some(format!(
@@ -707,6 +710,23 @@ mod outdated_tool_tests {
             Some("tool_outdated:go:dap — Delve is too old for Go 1.25. Update Delve.")
         );
         assert_eq!(super::outdated_tool_message("exec: no such file"), None);
+    }
+
+    /// Delve's real reply: the short text says nothing, the reason is in the body.
+    #[test]
+    fn a_refused_launch_reads_the_body_and_offers_the_update() {
+        let refused = |format: &str| super::DapResponse {
+            body: Some(serde_json::json!({"error": {"id": 3000, "format": format}})),
+            ..super::DapResponse::err(1, 2, "launch", "Failed to launch")
+        };
+        assert_eq!(
+            super::refused_launch(&refused("Failed to launch: Version of Delve is too old for Go version go1.27.3 (maximum supported version 1.25)")),
+            "tool_outdated:go:dap — Delve is too old for Go 1.27. Update Delve."
+        );
+        assert_eq!(
+            super::refused_launch(&refused("Failed to launch: no such file")),
+            "Failed to launch: no such file"
+        );
     }
 }
 

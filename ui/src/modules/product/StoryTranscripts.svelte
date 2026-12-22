@@ -127,7 +127,7 @@
   <div class="transcripts-header">
     <span class="section-title">Transcripts</span>
   </div>
-  <div class="muted" data-find-skip>⌘F searches all imported transcripts, including older pages. Download keeps the complete text available.</div>
+  <div class="muted" data-find-skip>⌘F searches every transcript of this story, including older pages.</div>
 
   <LoadState
     what="transcripts"
@@ -150,16 +150,16 @@
               aria-expanded={expandedTranscripts[t.id] ?? false}
             >
               <span class="coll-arrow" aria-hidden="true"><Icon name={expandedTranscripts[t.id] ? 'chevronDown' : 'chevronRight'} size={12} /></span>
-              <span class="transcript-title">{t.title || 'Untitled transcript'}</span>
+              <span class="transcript-title" title={t.title || undefined}>{t.title || 'Untitled transcript'}</span>
               <span class="transcript-date" data-find-skip title={fmtFull(t.created_at)}>{rel(t.created_at)}</span>
             </button>
+            <button class="icon-btn" data-find-skip title="Download the complete transcript" aria-label="Download {t.title || 'transcript'}" onclick={() => void downloadTranscript(t)}><Icon name="download" size={12} /></button>
             <button
               class="del-transcript-btn"
               onclick={() => doDeleteTranscript(t)}
               title="Remove transcript"
               aria-label="Remove transcript"
             ><Icon name="x" size={12} /></button>
-            <button class="btn small" data-find-skip onclick={() => void downloadTranscript(t)}>Download</button>
           </div>
           {#if expandedTranscripts[t.id]}
             {#if product.transcriptBodies[t.id] !== undefined}
@@ -199,9 +199,9 @@
       spellcheck="false"
     />
     <textarea dir="auto" aria-label="Transcript"
-      class="textarea"
+      class="grow textarea"
       bind:value={newTranscriptBody}
-      rows={5}
+      style:--min-rows={6}
       placeholder="e.g. PO: the limit resets every Monday at midnight…"
       spellcheck="false"
     ></textarea>
@@ -217,11 +217,10 @@
 
 <style>
   .muted {
-    padding: 24px 0;
-    font-size: var(--fs-m);
+    font-size: var(--fs-s);
     color: var(--text-dim);
-    font-style: italic;
-  }  .coll-arrow {
+  }
+  .coll-arrow {
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
@@ -280,6 +279,7 @@
   }
   .transcript-toggle {
     flex: 1;
+    min-inline-size: 0;
     display: flex;
     align-items: center;
     gap: 6px;

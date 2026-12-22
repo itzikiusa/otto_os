@@ -199,6 +199,7 @@ pub(crate) async fn admit(
     preset: &str,
     config: &mut FlowPresetConfig,
     person: bool,
+    reach: &crate::api::Reach<'_>,
 ) -> Result<()> {
     let Some(sec) = config.security.as_mut() else {
         return Ok(());
@@ -228,11 +229,11 @@ pub(crate) async fn admit(
     if !sec.targets.is_empty() {
         (sec.authorization, target_repos) = host.admit(workspace, sec).await?;
     }
-    // The source checks read these folders: the workspace's own, or a
-    // target's repository, which may be in another of the person's workspaces.
+    // The source checks read these folders: where the run itself may work, or
+    // a target's repository, which may be in another of the person's workspaces.
     for repo in &mut sec.repos {
         if !target_repos.contains(repo) {
-            *repo = crate::api::checkout_scope(&service.store.pool, workspace, repo).await?;
+            *repo = crate::api::checkout_scope(&service.store.pool, workspace, repo, reach).await?;
         }
     }
     let (fix, pentest) = (sec.fix, !sec.targets.is_empty());

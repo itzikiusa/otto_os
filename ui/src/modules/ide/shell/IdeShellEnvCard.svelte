@@ -165,8 +165,8 @@
       </label>
       <textarea
         id="senv-paste-input"
-        class="input senv-paste-ta"
-        rows="4"
+        class="grow input senv-paste-ta"
+        style:--min-rows={5}
         dir="ltr"
         placeholder={'GO_DEBUGGING_PARAMS="--headless"\nGOPRIVATE=bitbucket.org/myorg/*'}
         bind:value={pasteRaw}

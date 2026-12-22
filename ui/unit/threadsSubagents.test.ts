@@ -53,6 +53,8 @@ test('raw thread statuses map onto the five words', () => {
   assert.equal(subagentWord('working'), 'Working');
   assert.equal(subagentWord('awaiting_permission'), 'Needs you');
   assert.equal(subagentWord('closed'), 'Stopped');
+  assert.equal(subagentWord('closed', 'completed'), 'Done');
+  assert.equal(subagentWord('exited', 'failed'), 'Failed');
   assert.equal(subagentWord('idle'), 'Done');
   assert.equal(subagentWord('failed'), 'Failed');
 });

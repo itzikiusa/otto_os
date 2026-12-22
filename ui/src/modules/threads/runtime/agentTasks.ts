@@ -106,12 +106,13 @@ function noticeStatusOf(verb: string, fallback: TurnItemStatus): AgentTaskStatus
 }
 
 /** A linked child thread's row: a waiting request needs you, a turn runs,
- *  else how its last turn ended — a closed child that did not fail stopped. */
+ *  else how its last turn ended — a closed child
+ *  whose last turn finished is done, any other closed one stopped. */
 export function childThreadStatusOf(s: RuntimeSessionStatus, lastTurn?: RuntimeTurnOutcome | null): AgentTaskStatus {
   if (s === 'awaiting_permission') return 'needs-you';
   if (s === 'working' || s === 'starting') return 'running';
   if (lastTurn === 'failed') return 'failed';
-  if (lastTurn === 'interrupted' || s === 'closed') return 'stopped';
+  if (lastTurn === 'interrupted' || (s === 'closed' && lastTurn !== 'completed')) return 'stopped';
   return 'done';
 }
 

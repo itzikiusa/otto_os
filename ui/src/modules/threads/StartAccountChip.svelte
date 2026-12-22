@@ -16,13 +16,11 @@
 
   let {
     provider = $bindable(''),
-    hidden,
     disabled,
     value = $bindable(''),
     onchange,
   }: {
     provider: string;
-    hidden: boolean;
     disabled: boolean;
     value?: string;
     onchange: () => void;
@@ -30,15 +28,11 @@
 
   const parent = $derived(displayProvider(provider, auth.meta));
   const isCustomAccount = $derived(provider !== parent);
-  const accounts = $derived(hidden ? [] : providerAccounts().filter((a) => a.provider === parent));
-  const customAccounts = $derived(hidden ? [] : accountProvidersFor(parent, auth.meta));
+  const accounts = $derived(providerAccounts().filter((a) => a.provider === parent));
+  const customAccounts = $derived(accountProvidersFor(parent, auth.meta));
   let picks = $state<Record<string, string>>({});
   refreshProviderAccounts(); // each composer open: an account added in Settings since shows up
   $effect(() => {
-    if (hidden) {
-      value = '';
-      return;
-    }
     if (isCustomAccount) {
       // Custom-provider account owns its own auth/config; never attach a
       // built-in subscription `account_id` to it.
@@ -108,7 +102,7 @@
   }
 </script>
 
-{#if !hidden && (accounts.length > 0 || customAccounts.length > 0 || value || isCustomAccount)}
+{#if accounts.length > 0 || customAccounts.length > 0 || value || isCustomAccount}
   <button
     type="button"
     class="nt-account"

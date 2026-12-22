@@ -27,7 +27,7 @@
   import { acquireStoryAttachments, observeNearViewport, type AttachmentUrls } from './attachmentUrls.svelte';
   import * as issues from '../../lib/api/issues';
   import type { ProductStoryVersion, ProductAttachment } from './types';
-  import { commentKey, JiraCommentDraft } from './jiraCommentDraft.svelte';
+  import { commentKey, JiraCommentDraft, usePosting } from './jiraCommentDraft.svelte';
   import { intended, reportAction } from '../../lib/receipts/send';
   import { confirmOutward } from '../../lib/confirmOutward';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -122,7 +122,7 @@
   let lastResolvedInput = $state('');
   const draftKey = $derived(commentKey(story));
   const comment = $derived(JiraCommentDraft.open(draftKey));
-  let postingComment = $state(false);
+  const posting = usePosting();
 
   let publishDialogMode = $state<'story' | 'rfc' | null>(null);
 
@@ -190,7 +190,7 @@
     descDraft = '';
     ++resolveSeq;
     collapsed = { details: false, links: false, development: true, comments: false, history: true, attachments: false };
-    postingComment = false;
+    posting.on = false;
     for (const url of createdObjectUrls) URL.revokeObjectURL(url);
     createdObjectUrls = [];
     attachmentUrls = {};
@@ -463,7 +463,7 @@
       who: `Everyone with access to ${key} in Jira; watchers are notified.`,
     });
     if (!ok || !onStory(s) || draft !== comment || draft.sending || draft.text.trim() !== body) return;
-    postingComment = true;
+    posting.on = true;
     try {
       await draft.submit(() => post(() => issues.addComment(s.account_id, key, body), () => onStory(s) && draft === comment));
       if (!onStory(s) || comment !== draft) return;
@@ -472,7 +472,7 @@
     } catch (e) {
       reportAction(e, 'Couldn’t post comment');
     } finally {
-      postingComment = false;
+      posting.on = false;
     }
   }
 
@@ -766,13 +766,13 @@
                   <!-- Add comment form -->
                   <div class="add-comment-form">
                     <textarea dir="auto"
-                      class="textarea comment-textarea"
+                      class="grow textarea comment-textarea"
                       bind:value={comment.text}
-                      rows={3}
+                      style:--min-rows={3}
                       aria-label="Comment"
                       placeholder="e.g. Should the limit also cover bonus funds?"
                       spellcheck="true"
-                      disabled={postingComment}
+                      disabled={posting.on}
                     ></textarea>
                     <div class="add-comment-row">
                       <button
@@ -1327,10 +1327,10 @@
     border-radius: var(--radius-s);
     color: var(--text);
     font-size: var(--fs-s);
-    padding: 4px 8px;
+    padding: 4px 8px; block-size: 26px;
     max-width: 280px;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
 

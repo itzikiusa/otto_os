@@ -7,8 +7,8 @@ import { apiCtx, tempDir } from './seed';
 
 // Security Review on a REAL isolated daemon (no route mocks): two loopback
 // fixture targets (ui/e2e/fixtures/security-targets.mjs, the Node twin of
-// otto-security's review fixture), the set-up wizard (pick, confirm the
-// addresses, test a login), Start review, and the run on the fake Claude
+// otto-security's review fixture), the set-up wizard on Factory's New
+// work item (pick, confirm the addresses, test a login), Create, and the run on the fake Claude
 // that declines every turn. Otto's own checks still confirm the IDOR, the
 // Findings tab shows it with its requests, and the SARIF export downloads
 // without a password or token in it.
@@ -69,6 +69,7 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     git('add', '-A');
     git('commit', '-qm', 'services');
     const workspaceId = (await post(ctx, `${base}/api/v1/workspaces`, { name: 'Security review', root_path: root })).id as string;
+    await post(ctx, `${base}/api/v1/workspaces/${workspaceId}/repos`, { path: root, name: 'services' });
     // The targets and accounts, through the person-only routes the wizard uses.
     const target = (name: string, base_url: string) =>
       post(ctx, `${base}/api/v1/workspaces/${workspaceId}/security-targets`, {
@@ -88,11 +89,12 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
       localStorage.setItem('otto_workspace', id);
       localStorage.setItem('otto_firstrun_dismissed', '1');
     }, workspaceId);
-    await page.goto('/#/threads/new');
-    await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 45_000 });
-    await page.getByTestId('new-thread-input').fill('/security Review the api and the partner\nOTTO_FAKE: reply {"declined":{"reason":"not in this test"}}');
-    await expect(page.getByTestId('flow-quick-config')).toContainText('Security Review');
-    await page.getByTestId('flow-security-open').click();
+    await page.goto('/#/factory/new');
+    await page.getByLabel('What should change?').fill('Review the api and the partner\nOTTO_FAKE: reply {"declined":{"reason":"not in this test"}}');
+    await page.getByTestId('factory-flow').click({ timeout: 45_000 });
+    await page.getByTestId('pick-security-audit').click();
+    const card = page.getByTestId('factory-security');
+    await card.getByRole('button', { name: 'Set up…' }).click();
 
     // 1. Scope: the live checks only (no source scanners to download).
     const wizard = page.getByTestId('security-review-setup');
@@ -125,24 +127,27 @@ test('Security Review: two confirmed targets, every agent declines, Otto confirm
     for (const secret of [ALICE[1], ...tokens]) await expect(tested).not.toContainText(secret);
     await page.getByTestId('srs-next').click();
 
-    // 4. Confirm what goes where, then start.
+    // 4. Confirm what goes where, then create the item.
     const summary = wizard.getByTestId('srs-summary');
     await expect(summary).toContainText(`api: ${apiUrl}`);
     await expect(summary).toContainText('as alice, bob');
     await expect(summary).toContainText(`partner: ${partnerUrl}`);
     await expect(wizard.getByTestId('srs-block')).toHaveCount(0);
-    const started = page.waitForResponse((r) => /\/thread-flows\/start$/.test(r.url()) && r.request().method() === 'POST');
     await page.getByTestId('srs-start').click();
-    const start = await started;
-    expect(start.status(), await start.text()).toBe(201);
-    const runId = (await start.json()).run.id as string;
+    await expect(wizard).toHaveCount(0);
+    await expect(card).toContainText('2 targets');
+    const created = page.waitForResponse((r) => /\/factory\/items$/.test(r.url()) && r.request().method() === 'POST');
+    await page.getByTestId('factory-create').click();
+    const made = await created;
+    expect(made.status(), await made.text()).toBeLessThan(300);
+    const itemId = (await made.json()).id as string;
+    let runId = '';
+    await expect.poll(async () => (runId = (await (await ctx.get(`${base}/api/v1/factory/items/${itemId}`)).json()).flow_run_id ?? ''), { timeout: 45_000 }).not.toBe('');
 
     // The run completes on Otto's checks though every agent declines.
-    const banner = page.getByTestId('thread-flow-banner');
-    await expect(banner).toBeVisible({ timeout: 45_000 });
+    await page.goto(`/#/factory/run/${runId}`);
     const monitor = page.getByTestId('thread-flow-monitor');
-    if (!(await monitor.isVisible())) await banner.getByRole('button', { name: 'Monitor' }).click();
-    await expect(monitor.getByTestId('flow-monitor-status')).toHaveText('Completed', { timeout: 150_000 });
+    await expect(monitor.getByTestId('thread-flow-status')).toHaveText('Completed', { timeout: 150_000 });
     const snap = await (await ctx.get(`${base}/api/v1/thread-flows/${runId}`)).json();
     const idor = snap.findings.find((f: any) => f.lens === 'security:d6' && f.meta?.target === 'api');
     expect(idor, JSON.stringify(snap.findings.map((f: any) => [f.lens, f.meta?.target, f.verdict]))).toBeTruthy();

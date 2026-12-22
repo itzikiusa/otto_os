@@ -5,10 +5,11 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use otto_core::agent_runtime::TurnTokenUsage;
 use otto_flows::types::*;
 
 use crate::honest::{self, clip};
-use crate::machine::{Derived, Mark, severity, stage_of, step_kind};
+use crate::machine::{Derived, Mark, severity, step_kind};
 use crate::types::*;
 
 pub fn questions(snap: &FlowRunSnapshot, names: &HashMap<String, String>) -> Vec<FactoryQuestion> {
@@ -52,22 +53,24 @@ pub fn task_status(status: TaskStatus) -> &'static str {
 }
 
 pub fn plan(snap: &FlowRunSnapshot) -> FactoryPlan {
-    let approach = (snap.steps.iter())
-        .filter(|s| matches!(step_kind(&snap.run, s), Some(StepKind::TaskList)))
-        .chain(
-            snap.steps
-                .iter()
-                .filter(|s| matches!(step_kind(&snap.run, s), Some(StepKind::Plan))),
-        )
+    // The plan itself; a blueprint step only counts its tasks and checks.
+    let of =
+        |kind: StepKind| (snap.steps.iter()).filter(move |s| step_kind(&snap.run, s) == Some(kind));
+    let approach = of(StepKind::Plan)
+        .chain(of(StepKind::TaskList))
         .find_map(|s| s.output_summary.clone().filter(|o| !o.trim().is_empty()))
-        .map(|s| clip(&s, 4_000));
+        .map(|s| honest::clip_lines(&s, 64 * 1024));
     let tasks = (snap.tasks.iter())
         .map(|t| {
             let owner = (snap.agents.iter())
                 .rev()
                 .find(|a| a.task_id.as_ref() == Some(&t.id))
                 .map_or_else(|| "lead".to_string(), |a| a.label.clone());
+            let (attempt, retry_reason) = crate::attempts::of_task(snap, &t.id);
             FactoryTask {
+                attempt,
+                max_attempts: crate::attempts::most_of_task(snap, &t.id),
+                retry_reason,
                 id: t.id.clone(),
                 title: t.title.clone(),
                 files: t.owned_files.clone(),
@@ -124,6 +127,7 @@ pub fn checks(snap: &FlowRunSnapshot) -> Vec<FactoryCheck> {
                     .or_else(|| last.and_then(|e| e.command.clone())),
                 status: check_status(c.status).into(),
                 run_by: honest::check_run_by(last),
+                judged: last.is_some_and(honest::judged),
                 exit_code: last.and_then(|e| e.exit_code),
                 duration_secs: honest::check_duration_secs(last),
                 output_tail: last
@@ -185,11 +189,24 @@ pub fn attempts(snap: &FlowRunSnapshot) -> Vec<FactoryAttempt> {
         .collect()
 }
 
-/// A finding's Factory status and note: a person's mark first, then the
-/// run's status (Verified-without-fixer → open, Assigned → fixing,
-/// Fixed/Reverified → fixed, Refuted → dismissed).
+/// What people decided about the run's findings: Factory's `marks` and what
+/// the run itself records. Everything that counts findings reads this.
+pub fn decisions(
+    snap: &FlowRunSnapshot,
+    mut marks: HashMap<String, Mark>,
+) -> HashMap<String, Mark> {
+    for f in snap.findings.iter().filter(|f| f.accepted()) {
+        marks.insert(f.id.clone(), Mark::Accepted);
+    }
+    marks
+}
+
+/// A finding's Factory status and note: a person's decision first, then the
+/// run's status. It is being fixed only while the run goes on and its fix
+/// task is not over; one that stands after that is open.
 pub fn finding_status(
     f: &ThreadFlowFinding,
+    snap: &FlowRunSnapshot,
     marks: &HashMap<String, Mark>,
 ) -> (&'static str, Option<String>) {
     match marks.get(&f.id) {
@@ -197,11 +214,15 @@ pub fn finding_status(
         Some(Mark::Dismissed) => return ("dismissed", Some("Dismissed by a person".into())),
         None => {}
     }
+    let fixing = !snap.run.status.terminal()
+        && f.assigned_task_id.as_ref().is_some_and(|id| {
+            let task = snap.tasks.iter().find(|t| &t.id == id);
+            task.is_none_or(|t| !matches!(t.status, TaskStatus::Done | TaskStatus::Skipped))
+        });
     let note = f.verifier_note.clone().filter(|n| !n.trim().is_empty());
     match f.status {
-        FindingStatus::Verified if f.assigned_task_id.is_some() => ("fixing", note),
-        FindingStatus::Assigned => ("fixing", note),
-        FindingStatus::Verified => ("open", note),
+        FindingStatus::Verified | FindingStatus::Assigned if fixing => ("fixing", note),
+        FindingStatus::Verified | FindingStatus::Assigned => ("open", note),
         FindingStatus::Unverified => ("open", note.or(Some("Not verified yet".into()))),
         FindingStatus::Fixed | FindingStatus::Reverified => ("fixed", note),
         FindingStatus::Refuted | FindingStatus::Deduped => ("dismissed", note),
@@ -213,7 +234,7 @@ pub fn findings(snap: &FlowRunSnapshot, marks: &HashMap<String, Mark>) -> Vec<Fa
     (snap.findings.iter())
         .filter(|f| f.duplicate_of.is_none())
         .map(|f| {
-            let (status, status_note) = finding_status(f, marks);
+            let (status, status_note) = finding_status(f, snap, marks);
             let model = (f.reviewer_session_id.as_ref())
                 .and_then(|s| {
                     snap.agents
@@ -307,8 +328,9 @@ pub fn stage_info(snap: &FlowRunSnapshot, derived: &Derived) -> Vec<FactoryStage
     (derived.stages.iter())
         .map(|cell| {
             let steps: Vec<&ThreadFlowStep> = (snap.steps.iter())
-                .filter(|s| step_kind(&snap.run, s).map(stage_of) == Some(cell.stage))
+                .filter(|s| crate::machine::step_stage(snap, s) == cell.stage)
                 .collect();
+            let (attempt, retry_reason) = crate::attempts::of_stage(snap, cell.stage);
             let done = matches!(cell.status, StageStatus::Done | StageStatus::Skipped);
             FactoryStageInfo {
                 stage: cell.stage,
@@ -321,34 +343,39 @@ pub fn stage_info(snap: &FlowRunSnapshot, derived: &Derived) -> Vec<FactoryStage
                 summary: (steps.iter().rev())
                     .find_map(|s| s.output_summary.clone().filter(|o| !o.trim().is_empty()))
                     .map(|s| clip(s.trim(), 400)),
+                attempt,
+                retry_reason,
             }
         })
         .collect()
 }
 
-/// Tokens × each agent's model price ([`otto_usage::estimate_cost`]);
-/// `usd` is null when any agent that used tokens has no known price.
+/// What the run's agents cost: each turn's own figure where its provider
+/// reported one, else its tokens at the price of the model that answered
+/// ([`otto_usage::estimate_turn_cost`]); `usd` is null when an agent that used
+/// tokens has neither.
 pub fn cost(snap: &FlowRunSnapshot) -> FactoryCost {
     let mut usd = Some(0.0);
     let (mut tokens_in, mut tokens_out) = (0u64, 0u64);
     for a in &snap.agents {
         tokens_in = tokens_in.saturating_add(a.tokens_in);
         tokens_out = tokens_out.saturating_add(a.tokens_out);
-        if a.tokens_in + a.tokens_out + a.tokens_cached == 0 {
+        // A row from before the usage was kept has the three totals only.
+        let turn = a.usage.clone().unwrap_or_else(|| TurnTokenUsage {
+            input_tokens: a.tokens_in,
+            output_tokens: a.tokens_out,
+            cached_input_tokens: Some(a.tokens_cached),
+            ..TurnTokenUsage::default()
+        });
+        if turn.cost_usd.is_none() && turn.input_tokens + turn.output_tokens == 0 {
             continue;
         }
-        usd = match (usd, a.model.as_deref()) {
-            (Some(sum), Some(model)) if otto_usage::is_priced(model) => Some(
-                sum + otto_usage::estimate_cost(
-                    model,
-                    a.tokens_in,
-                    a.tokens_out,
-                    a.tokens_cached,
-                    0,
-                ),
-            ),
-            _ => None,
-        };
+        let model = turn.answered_by.as_deref().or(a.model.as_deref());
+        let cost = turn.cost_usd.or_else(|| {
+            let model = model.filter(|m| otto_usage::is_priced(m))?;
+            Some(otto_usage::estimate_turn_cost(model, &turn))
+        });
+        usd = usd.zip(cost).map(|(sum, cost)| sum + cost);
     }
     FactoryCost {
         usd: usd.map(|v| (v * 100.0).round() / 100.0),
@@ -397,11 +424,13 @@ pub fn result(
         _ => return None,
     };
     let summary = match (&run.summary_markdown, outcome) {
+        // The item gives the reason on its own line.
+        (Some(s), "failed" | "stopped") if !s.trim().is_empty() => {
+            let lines = (s.lines()).filter(|l| !l.starts_with("**Why it stopped:**"));
+            clip(lines.collect::<Vec<_>>().join("\n").trim(), 6_000)
+        }
         (Some(s), _) if !s.trim().is_empty() => clip(s.trim(), 6_000),
-        (_, "failed") => run
-            .error_message
-            .clone()
-            .unwrap_or_else(|| "The run failed.".into()),
+        (_, "failed") => crate::honest::run_reason(run).unwrap_or_else(|| "The run failed.".into()),
         (_, "stopped") => "Stopped by a person.".into(),
         _ => "The run finished without a summary.".into(),
     };
@@ -436,7 +465,9 @@ pub fn result(
         checks_total: relevant.len() as u32,
         findings_fixed: count("fixed"),
         findings_accepted: count("accepted"),
-        findings_open: count("open") + count("fixing"),
+        findings_open: (listed.iter())
+            .filter(|f| f.status == "fixing" || (f.status == "open" && f.severity != "note"))
+            .count() as u32,
         known_issues: known_issues(snap, marks),
         not_done,
         how_to_try: None,
@@ -444,45 +475,120 @@ pub fn result(
     })
 }
 
-/// The pull request body Factory proposes: the request, the checks with who
-/// ran them, and the accepted findings as known issues.
+/// The most lines "How it was tested" takes; the rest is counted.
+const TESTED: usize = 12;
+
+/// The pull request body Factory proposes: why, what changed, how it was
+/// tested (only what really ran and passed) and what is known to be open.
+/// It is the author's text: nothing of how Otto worked is in it.
 pub fn pr_body(request: &str, snap: &FlowRunSnapshot, marks: &HashMap<String, Mark>) -> String {
-    let mut body = format!("## Request\n\n{}\n", clip(request.trim(), 2_000));
-    let checks = checks(snap);
-    if !checks.is_empty() {
-        body.push_str("\n## Checks\n\n");
-        for c in &checks {
-            let mark = match c.status.as_str() {
-                "passed" => "✅",
-                "failed" => "❌",
-                "waived" => "➖",
-                _ => "⏳",
-            };
-            let by = match c.run_by.as_deref() {
-                Some("otto") => " (run by Otto)",
-                Some(_) => " (run by the agent, observed by Otto)",
-                None => "",
-            };
-            body.push_str(&format!("- {mark} {}{by}\n", c.title));
+    let request = request.trim();
+    // A long request is a brief for the work; its goal says why in a line.
+    let goal = snap.run.goal.as_deref().map_or("", str::trim);
+    let why = if request.chars().count() > 600 && !goal.is_empty() {
+        goal
+    } else {
+        request
+    };
+    let mut body = format!("## Why\n\n{}\n", clip(why, 2_000));
+    let mut section = |title: &str, text: String| {
+        if !text.is_empty() {
+            body.push_str(&format!("\n## {title}\n\n{}\n", text.trim_end()));
         }
-    }
-    let issues = known_issues(snap, marks);
-    if !issues.is_empty() {
-        body.push_str("\n## Known issues\n\n");
-        for issue in issues {
-            body.push_str(&format!("- {issue}\n"));
+    };
+    let list = |lines: Vec<String>| {
+        (lines.iter())
+            .map(|line| format!("- {line}\n"))
+            .collect::<String>()
+    };
+    let written = (snap.run.summary_markdown.as_deref())
+        .and_then(|summary| markdown_section(summary, "what changed"))
+        .map(|text| honest::clip_lines(&text, 4_000));
+    section(
+        "What changed",
+        written.unwrap_or_else(|| {
+            let done = (snap.tasks.iter()).filter(|t| t.status == TaskStatus::Done);
+            list(done.map(|t| t.title.clone()).collect())
+        }),
+    );
+    section("How it was tested", list(tested(snap)));
+    let mut open = known_issues(snap, marks);
+    open.extend((snap.checks.iter()).filter_map(|c| match c.status {
+        CheckStatus::Failed => Some(format!("Does not pass yet: {}", c.title)),
+        CheckStatus::Pending | CheckStatus::NeedsDecision => {
+            Some(format!("Not tested: {}", c.title))
         }
-    }
-    if let Some(summary) = snap
-        .run
-        .summary_markdown
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        body.push_str(&format!(
-            "\n## Summary\n\n{}\n",
-            clip(summary.trim(), 6_000)
-        ));
-    }
+        _ => None,
+    }));
+    section("Known issues", list(open));
+    body.truncate(body.trim_end().len());
     body
+}
+
+/// What ran and passed, the important first: one line per command, however
+/// many checks it answered.
+fn tested(snap: &FlowRunSnapshot) -> Vec<String> {
+    let mut passed: Vec<&ThreadFlowCheck> = (snap.checks.iter())
+        .filter(|c| c.status == CheckStatus::Passed)
+        .collect();
+    passed.sort_by_key(|c| (c.priority as u8, c.seq));
+    let mut lines: Vec<(Option<&str>, String)> = Vec::new();
+    for c in passed {
+        // A planned command that an agent only read about did not run.
+        let read = c.kind == CheckKind::Inspect || c.evidence.last().is_some_and(honest::judged);
+        // A one-line command worth typing; a script is told by its title.
+        let command = (c.command.as_deref().filter(|_| !read).map(str::trim))
+            .filter(|_| matches!(c.kind, CheckKind::Command | CheckKind::Metric))
+            .filter(|s| !s.is_empty() && s.len() <= 80 && !s.contains(['\n', '`']));
+        let title = c.title.trim().trim_end_matches('.');
+        if let Some((_, line)) = (lines.iter_mut()).find(|(of, _)| of.is_some() && *of == command) {
+            line.push_str(&format!("; {title}"));
+            continue;
+        }
+        let how = match c.kind {
+            CheckKind::Human => " (checked by hand)",
+            _ if read => " (read through)",
+            _ => "",
+        };
+        let line = match command {
+            Some(command) => format!("`{command}`: {title}"),
+            None => format!("{title}{how}"),
+        };
+        lines.push((command, line));
+    }
+    let more = lines.len().saturating_sub(TESTED);
+    let mut lines: Vec<String> = (lines.into_iter().take(TESTED))
+        .map(|(_, line)| line)
+        .collect();
+    if more > 0 {
+        lines.push(format!("and {more} more that passed"));
+    }
+    lines
+}
+
+/// The text under the heading `title` of a Markdown document, whatever the
+/// heading's level; `None` without one, or with nothing under it.
+fn markdown_section(markdown: &str, title: &str) -> Option<String> {
+    let level = |line: &str| {
+        let marks = line.bytes().take_while(|b| *b == b'#').count();
+        ((1..=6).contains(&marks) && line[marks..].starts_with(' ')).then_some(marks)
+    };
+    let (mut under, mut fenced, mut text) = (None, false, Vec::new());
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        match (under, level(line).filter(|_| !fenced)) {
+            (None, Some(at)) => {
+                let name = line[at..].trim().trim_end_matches(':');
+                if name.eq_ignore_ascii_case(title) {
+                    under = Some(at);
+                }
+            }
+            (Some(of), Some(at)) if at <= of => break,
+            (Some(_), _) => text.push(line),
+            (None, None) => {}
+        }
+    }
+    Some(text.join("\n").trim().to_string()).filter(|t| !t.is_empty())
 }

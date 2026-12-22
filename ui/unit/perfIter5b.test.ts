@@ -101,13 +101,13 @@ test('ideProjectMemory.stashVolatile: single-pass eviction drops oldest timestam
 test('threads/flows/flowModel: single-pass betLedger & 0 per-call Intl.Collator in checksByTaskGroup', () => {
   const intl = instrumentIntl();
   const mod = loadSource(
-    u('modules/threads/flows/flowModel.ts'),
+    u('modules/factory/flows/flowModel.ts'),
     {
       '../../../lib/plural': { plural: (n: number, w: string) => `${n} ${w}` },
       './flowProviders': { harnessLabel: (s: string) => s, modelLabel: (s: string) => s },
     },
     { Intl: intl.MockIntl },
-  ) as unknown as typeof import('../src/modules/threads/flows/flowModel.ts');
+  ) as unknown as typeof import('../src/modules/factory/flows/flowModel.ts');
 
   const checks = [
     { id: 'c3', seq: 30, status: 'passed', task_ids: ['t2'], metric: { name: 'p99', baseline: 100, direction: 'lower' } },

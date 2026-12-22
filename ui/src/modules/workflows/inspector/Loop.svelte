@@ -7,6 +7,7 @@
   import { announceShown } from '../../../lib/announce.svelte';
   import { agentProviders, defaultAgentProvider } from '../../../lib/providers';
   import { safeJsonParseResult } from '../../../lib/safeJson';
+  import { providerName } from '../editor/nodeSummary';
   import ThreadAccess from './ThreadAccess.svelte';
   import JsonLabel from './JsonLabel.svelte';
   import {
@@ -137,7 +138,7 @@
           onchange={(e) => updateLoopStepParam(i, 'provider', e.currentTarget.value || undefined)}
         >
           <option value="">default ({defProvider})</option>
-          {#each providers as pv (pv)}<option value={pv}>{pv}</option>{/each}
+          {#each providers as pv (pv)}<option value={pv}>{providerName(pv)}</option>{/each}
         </select>
         <input dir="ltr" aria-label="Step model"
           class="ls-model"

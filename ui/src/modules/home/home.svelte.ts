@@ -178,6 +178,9 @@ class HomeStore {
     if (this.views.length > 0) return;
     const view: HomeView = { id: uid(), name: 'Overview', boxes: [] };
     this.views = [view];
+    // The bar still has its own default name for space 01. Publish ours now, or
+    // HomePage takes the bar's as a rename while the seed is still loading.
+    spaces.setNames([view.name]);
     this.activeIndex = 0;
     if (!can('kubernetes') && !can('database')) return this.persist();
     const initial = this.views;

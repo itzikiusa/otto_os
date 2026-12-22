@@ -185,6 +185,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-s);
     padding: 2px 6px;
+    block-size: 24px;
     min-inline-size: 0;
     max-inline-size: 148px;
     text-overflow: ellipsis;
@@ -286,7 +287,7 @@
   @media (pointer: coarse) {
     .mo-select,
     .mo-filter {
-      min-block-size: 40px;
+      block-size: 40px;
       font-size: 16px; /* ui-guards: allow */
     }
     .mo-name {

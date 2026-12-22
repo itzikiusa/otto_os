@@ -95,7 +95,7 @@
     <p class="dim prd-none">No comments yet.</p>
   {/each}
   <div class="new-comment card">
-    <textarea dir="auto" class="input" rows="3" bind:value={draft} disabled={posting} aria-label="New comment" placeholder="Leave a comment… (⌘↵ to post)" onkeydown={onDraftKey} onfocus={scrollIntoViewOnFocus}></textarea>
+    <textarea dir="auto" class="grow input" style:--min-rows={3} style:--max-rows={16} bind:value={draft} disabled={posting} aria-label="New comment" placeholder="Leave a comment… (⌘↵ to post)" onkeydown={onDraftKey} onfocus={scrollIntoViewOnFocus}></textarea>
     <div class="row prd-compose-foot">
       <span class="hint dim pc-hint">Posts to PR #{number} on {repoLabel} · visible to the author and reviewers</span>
       <button class="btn small pc-post" disabled={posting || draft.trim() === ''} title="Post comment (⌘↵)" onclick={onpost}>

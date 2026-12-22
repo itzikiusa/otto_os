@@ -4,7 +4,8 @@
   // its time against the budget ("6m of 20m"); and, honestly, when it went
   // quiet or stalled. "Open thread" goes to its session.
   import StatusGlyph from '../StatusGlyph.svelte';
-  import { agentIsLive, agentTime, agentWord, quietLabel, type RunAgent } from './runFormat';
+  import { harnessLabel } from '../../providerRegistry';
+  import { agentIsLive, agentTime, agentTitle, agentWord, quietLabel, type RunAgent } from './runFormat';
 
   interface Props {
     agent: RunAgent;
@@ -14,13 +15,13 @@
   const quiet = $derived(quietLabel(agent));
   const live = $derived(agentIsLive(agent));
   const glyph = $derived(agent.status === 'stalled' || agent.status === 'failed' ? 'failed' : agent.status === 'done' ? 'success' : agent.status === 'waiting' ? 'queued' : live ? 'running' : 'idle');
-  const who = $derived([agent.provider, agent.model].filter(Boolean).join(' · '));
+  const who = $derived([agent.provider && harnessLabel(agent.provider), agent.model].filter(Boolean).join(' · '));
 </script>
 
 <article class="agent-now" class:stalled={agent.status === 'stalled'} data-testid="agent-now-{agent.id}" data-status={agent.status}>
   <header class="an-head">
     <StatusGlyph status={glyph} size={14} />
-    <span class="an-role">{agent.role}</span>
+    <span class="an-role" dir="auto">{agentTitle(agent.role)}</span>
     <span class="an-time" title="Working time{agent.budget_secs ? ' of its budget' : ''}">{agentTime(agent)}</span>
   </header>
   <div class="an-who ellipsis" dir="auto">{who}{agent.task_title ? ` · ${agent.task_title}` : ''}</div>

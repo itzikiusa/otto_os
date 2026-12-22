@@ -89,7 +89,7 @@
           {#if member.role === 'editor'}<button class="btn small" {disabled} onclick={() => decide(member, {type: 'admit', member_id: member.id, role: 'editor'})}>Admit — may be granted control</button>{/if}
           <button class="btn small" {disabled} onclick={() => decide(member, {type: 'reject', member_id: member.id})}>Decline</button>
         {:else}
-          <label>Access <select {disabled} value={member.role} onchange={(event) => void changeRole(member, event.currentTarget.value === 'editor' ? 'editor' : 'viewer', event.currentTarget)}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
+          <label>Access <select class="input" {disabled} value={member.role} onchange={(event) => void changeRole(member, event.currentTarget.value === 'editor' ? 'editor' : 'viewer', event.currentTarget)}><option value="viewer">View only</option><option value="editor">May be granted control</option></select></label>
           {#if member.control_requested}<button class="btn small" {disabled} onclick={() => grant(member)}>Give control…</button>{/if}
           {#if member.audio_joined}<button class="btn small" {disabled} onclick={() => send({type: 'mute', member_id: member.id, muted: !member.room_muted})}>{member.room_muted ? 'Allow microphone' : 'Mute in room'}</button>{/if}
           {#if member.presenter_requested}<button class="btn small" {disabled} onclick={() => decide(member, {type: 'grant_present', member_id: member.id, allowed: true}, (m) => !m?.presenter_requested)}>Allow presentation</button>{/if}

@@ -105,7 +105,7 @@
       {:else}
         <div class="field">
           <label for="{uid}-c">Comment</label>
-          <textarea id="{uid}-c" class="input" rows="2" dir="auto" bind:value={comment} disabled={busy} placeholder="Shown on GitHub with your answer"></textarea>
+          <textarea id="{uid}-c" class="input grow" style:--min-rows={3} dir="auto" bind:value={comment} disabled={busy} placeholder="Shown on GitHub with your answer"></textarea>
         </div>
         {#if production}
           <div class="field gate">
@@ -121,7 +121,7 @@
       <button type="button" class="btn danger" disabled={!can} onclick={() => void answer('rejected')} data-testid="gha-review-reject">Reject…</button>
       <span class="spacer"></span>
       <button type="button" class="btn" disabled={busy} onclick={onclose}>Later</button>
-      <button type="button" class="btn primary" disabled={!can || !typedOk} onclick={() => void answer('approved')} data-testid="gha-review-approve">{busy ? 'Sending…' : 'Approve…'}</button>
+      <button type="button" class="btn primary" disabled={!can || !typedOk} title={busy || !canAnswer ? undefined : chosen.length === 0 ? 'Choose an environment first' : !typedOk ? `Type ${run.name} above to approve` : undefined} onclick={() => void answer('approved')} data-testid="gha-review-approve">{busy ? 'Sending…' : 'Approve…'}</button>
     {:else}
       <span class="spacer"></span>
       <button type="button" class="btn" onclick={onclose}>Close</button>
@@ -177,6 +177,7 @@
     font-weight: 600;
   }
   .field {
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;

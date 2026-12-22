@@ -12,11 +12,14 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
+  import { loadErrorText } from '../../lib/loadError';
   import { toastError } from '../../lib/toastError';
-  import type { McpAutoApproveRef, McpAutoApproveRule, McpOttoToolInfo, UpdateMcpOttoServerReq } from '../../lib/api/types';
+  import type { McpAutoApproveRef, McpAutoApproveRule, McpOttoToolInfo, SlackMeTeam, UpdateMcpOttoServerReq } from '../../lib/api/types';
   import { mcpCpExtraApi } from './cp-api';
   import { tick, type Snippet } from 'svelte';
+  import SlackAsMe from './SlackAsMe.svelte';
   import SlackRuleCheck from './SlackRuleCheck.svelte';
+  import { slackAccounts } from './slackAsMe';
   import { matchingTools, catalogRows, firstSentence, toolApprovalApplies, toolState } from './toolCatalog';
   import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals';
 
@@ -62,6 +65,25 @@
   const toolByName = $derived(new Map(tools.map((t) => [t.name, t])));
   const ruleById = $derived(new Map(rules.map((r) => [r.id, r])));
   const detail = $derived(detailName ? (toolByName.get(detailName) ?? null) : null);
+
+  // The person's connected Slack accounts: what "as you" means in a Slack
+  // tool's Details, and whether a rule covers all of them. Read only then.
+  let accounts = $state.raw<SlackMeTeam[] | null>(null);
+  let accountsError = $state<string | null>(null);
+  const needAccounts = $derived(
+    (!!detail && slackBotTool(detail.name)) || tools.some((t) => t.auto_approved_by?.some((r) => r.slack_as_me?.mine)),
+  );
+  async function loadAccounts(): Promise<void> {
+    accountsError = null;
+    try {
+      accounts = await slackAccounts();
+    } catch (e) {
+      accountsError = loadErrorText(e);
+    }
+  }
+  $effect(() => {
+    if (needAccounts) void loadAccounts();
+  });
 
   // Precompute first-sentence descriptions once per tools list rather than per rendered row.
   const shortDescByName = $derived.by(() => {
@@ -251,7 +273,7 @@
         </div>
       {:else}
         {@const t = r.tool}
-        {@const state = toolState(t, approvalsOn)}
+        {@const state = toolState(t, approvalsOn, accounts)}
         <div class="tc-row tc-tool">
           <input type="checkbox" checked={t.enabled} disabled={off} aria-label="Agents may use {t.name}" onchange={(event) => void toggleTool(t.name, event.currentTarget)} />
           <span class="t-meta">
@@ -281,29 +303,35 @@
     {:else}
       <p class="t-full">{#each descParts(detail.description) as part, i (i)}{#if part.code}<code>{part.text}</code>{:else}{part.text}{/if}{/each}</p>
     {/if}
-    <p class="dim small">{toolState(detail, approvalsOn)}{detail.mutating ? ' · can change things' : ' · read-only'}{detail.irreversible ? ' · irreversible' : ''}</p>
-    {#if bot}
-      <p class="small">To allow actions as you, check the Slack approval rules below. Choose “As you” and a channel. Direct messages always ask.</p>
-    {:else if personal}
+    <p class="dim small">{toolState(detail, approvalsOn, accounts)}{detail.mutating ? ' · can change things' : ' · read-only'}{detail.irreversible ? ' · irreversible' : ''}</p>
+    {#if personal}
       <p class="small">Agents need your approval every time they use this tool.</p>
     {:else if detail.person_only}
       <p class="small">Agents need your approval every time they use this tool.</p>
     {/if}
     {#if detail.mutating && detail.enabled && (!(personal || detail.person_only) || own)}
-      <label class="ask-toggle" title="This rule applies in all workspaces. Other rules remain in effect.">
-        <input type="checkbox" data-testid="mcp-auto-{detail.name}" checked={!!own} disabled={off || !toolApprovalApplies(detail.name, approvalsOn)}
-          onchange={(event) => void setRule('tool', detail.name, own, event.currentTarget.checked, bot ? `${detail.name} as the bot` : detail.name, !!detail.irreversible, event.currentTarget)} />
-        <span>{bot ? 'Auto-approve bot calls in all workspaces' : 'Auto-approve eligible calls in all workspaces'}</span>
-      </label>
+      {#if bot}
+        <SlackAsMe tool={detail} botRule={own} {approvalsOn} {accounts} {accountsError} {reload} disabled={off}
+          onretry={() => void loadAccounts()}
+          onbot={(on) => void setRule('tool', detail.name, own, on, `${detail.name} as the bot`, false)} />
+      {:else}
+        <label class="ask-toggle" title="This rule applies in all workspaces. Other rules remain in effect.">
+          <input type="checkbox" data-testid="mcp-auto-{detail.name}" checked={!!own} disabled={off || !toolApprovalApplies(detail.name, approvalsOn)}
+            onchange={(event) => void setRule('tool', detail.name, own, event.currentTarget.checked, detail.name, !!detail.irreversible, event.currentTarget)} />
+          <span>Auto-approve eligible calls in all workspaces</span>
+        </label>
+      {/if}
       {#if bot && !disabled}
         <SlackRuleCheck tool={detail.name} onsaved={reload} />
       {/if}
-      {#each otherRules(detail) as rule (rule.id)}
+      {#each otherRules(detail).filter((r) => !(r.slack_as_me?.mine && r.slack_as_me.everywhere)) as rule (rule.id)}
         {@const full = ruleById.get(rule.id)}
         <div class="rule-info small">
           <button class="link" disabled={!full} onclick={() => void showRule(rule.id)}>{rule.name} <Icon name="chevronRight" size={12} /></button>
-          <span>{ruleScope(rule, full)}{full?.args_match?.slack_member_id ? ' · Personal account' : bot && full ? ' · Bot only' : ''}</span>
-          {#if full?.args_match}
+          <span>{ruleScope(rule, full)}{rule.slack_as_me ? (rule.slack_as_me.mine ? ' · As you' : ' · As another person') : bot && full ? ' · Bot only' : ''}</span>
+          {#if rule.slack_as_me?.everywhere}
+            <span>Every channel and direct message</span>
+          {:else if full?.args_match}
             {#each Object.entries(full.args_match) as [key, value]}
               <span>{key === 'slack_bot_channel_id' ? 'Resolved channel' : key} = <bdi>{value}</bdi></span>
             {/each}

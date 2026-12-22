@@ -23,7 +23,7 @@
   {:else}
     <button class="nav-update" class:failed onclick={() => updates.openDialog()} title={failed ? 'Show what went wrong' : 'Show the update'} data-testid="update-row">
       <Icon name={failed ? 'warning' : 'download'} size={14} />
-      <span class="grow">{label}{#if failed}<span class="details"> · Details</span>{/if}</span>
+      <span class="grow">{label}{#if failed}<span class="details">{' · '}Details</span>{/if}</span>
     </button>
   {/if}
 {/if}

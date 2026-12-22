@@ -361,10 +361,11 @@ pub struct FlowPresetConfig {
     /// A Security Review's set-up (the `security-audit` preset); `None` is
     /// the static source review.
     pub security: Option<crate::security::SecurityRunConfig>,
-    /// Otto runs command checks itself, sandboxed like the verifier's
-    /// session, instead of asking a verifier agent to run them. Off by
-    /// default: the daemon does not yet pick the strictest sandbox among the
-    /// run's agents, nor hold back a check an agent added, so it is opt-in.
+    /// Otto runs command checks itself, sandboxed like the run's agents'
+    /// sessions (when one of them is confined, so is the command), instead of
+    /// asking a verifier agent to run them. A command an agent wrote after
+    /// the plan stays with the verifier. Off by default here; Factory turns
+    /// it on for its items (`otto_factory::config`).
     pub checks_run_by_daemon: bool,
     /// How much the run does: Quick, Standard (default) or Deep. Fills in
     /// every budget below that is left `None`.
@@ -383,9 +384,13 @@ pub struct FlowPresetConfig {
     /// person (the default). A run that delegates questions never waits,
     /// except on a question that must wait for the person.
     pub question_auto_answer_secs: Option<u64>,
-    /// Checks the blueprint may link to one task; `None` = the depth's default.
+    /// Checks an agent has to judge that the plan may give one task (a check
+    /// decided by its command is not counted); `None` = the depth's default.
     pub max_checks_per_task: Option<usize>,
 }
+
+/// The `source` of a check an agent's credential added or gave its command.
+pub(crate) const BY_AGENT: &str = "agent";
 
 /// A preset's standing check: the fields a person adds to a run by hand.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1005,7 +1010,8 @@ pub struct ThreadFlowCheck {
     /// The verification ladder's rung.
     #[serde(default = "judgment")]
     pub method: CheckMethod,
-    /// `plan`, `skill:<name>`, `review`, `user`, `preset` or `record` (the
+    /// `plan`, `skill:<name>`, `review`, `user`, `agent` (added, or its
+    /// command written, by an agent's credential), `preset` or `record` (the
     /// Record step's replay checks).
     pub source: String,
     pub task_ids: Vec<Id>,
@@ -1074,8 +1080,24 @@ pub struct ThreadFlowFinding {
     #[serde(default)]
     pub verdict: Option<crate::security::Verdict>,
     /// A security finding's severity, CWE/CVE, target, request ids, engine.
+    /// `accepted` = `{by, at}`: a person took it as a known issue.
     #[serde(default, deserialize_with = "null_or_default")]
     pub meta: serde_json::Map<String, Value>,
+}
+
+impl ThreadFlowFinding {
+    /// A person accepted it as a known issue: nobody fixes it or asks again,
+    /// and every report lists it.
+    pub fn accepted(&self) -> bool {
+        self.meta.contains_key("accepted")
+    }
+
+    /// Record that `by` accepted it.
+    pub fn accept(&mut self, by: Option<&str>) {
+        self.updated_at = Utc::now();
+        let row = serde_json::json!({"by": by, "at": self.updated_at});
+        self.meta.insert("accepted".into(), row);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1111,6 +1133,11 @@ pub struct ThreadFlowAgent {
     /// agent waits on a person or the heavy lock). See `watchdog::QUIET_AFTER`.
     #[serde(default)]
     pub quiet_secs: u64,
+    /// The turn's usage as its provider reported it, with the model that
+    /// answered (`model` is the one asked for): what the turn is priced by.
+    /// `None` until it settles, and on rows from before it was kept.
+    #[serde(default)]
+    pub usage: Option<otto_core::agent_runtime::TurnTokenUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1238,10 +1265,16 @@ pub struct AddFlowCheckReq {
     pub method: Option<CheckMethod>,
     #[serde(default)]
     pub task_ids: Vec<Id>,
+    /// Set by the route: the credential is an agent's, not a person's.
+    #[serde(skip)]
+    pub by_agent: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UpdateFlowCheckReq {
+    /// Set by the route: the credential is an agent's, not a person's.
+    #[serde(skip)]
+    pub by_agent: bool,
     pub title: Option<String>,
     pub detail: Option<String>,
     pub kind: Option<CheckKind>,
@@ -1358,6 +1391,8 @@ pub struct FlowOutcome {
     pub checks_pending: usize,
     pub findings_open: usize,
     pub findings_fixed: usize,
+    /// Standing, and accepted by a person as known issues.
+    pub findings_accepted: usize,
     /// Where the work is: the run's folder and its kept worktrees.
     pub work_paths: Vec<String>,
     /// Seconds agents waited for the heavy lock, by agent label.

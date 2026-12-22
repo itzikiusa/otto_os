@@ -519,6 +519,7 @@ test('ideComparisonLoader: writeCurrentAndSyncIde rejects stale baseline drift a
 test('ideDiskChange: probeMetaBatch skips full file download when metadata matches baseline', async () => {
   const fileGets: string[] = [];
   let diskBSha = 'sha-b1';
+  let staleListing = false;
   const mod = loadSource(
     srcUrl('src/modules/ide/store/ideDiskChange.svelte.ts'),
     {
@@ -530,7 +531,7 @@ test('ideDiskChange: probeMetaBatch skips full file download when metadata match
                 return {
                   entries: [
                     { path: '/repo/clean.ts', kind: 'file', size: 100, mtime: 10 },
-                    { path: '/repo/changed.ts', kind: 'file', size: diskBSha === 'sha-b1' ? 110 : 120, mtime: diskBSha === 'sha-b1' ? 9 : 11 },
+                    { path: '/repo/changed.ts', kind: 'file', size: diskBSha === 'sha-b1' || staleListing ? 110 : 120, mtime: diskBSha === 'sha-b1' || staleListing ? 9 : 11 },
                   ],
                 };
               }
@@ -553,7 +554,8 @@ test('ideDiskChange: probeMetaBatch skips full file download when metadata match
     },
   ) as {
     IdeDiskChangeWatch: new () => {
-      check: (host: Record<string, unknown>, conflicts: Set<string> | null) => Promise<void>;
+      has: (path: string) => boolean;
+      check: (host: Record<string, unknown>, conflicts: Set<string> | null, read?: undefined, opts?: { force?: boolean }) => Promise<void>;
     };
   };
 
@@ -581,6 +583,18 @@ test('ideDiskChange: probeMetaBatch skips full file download when metadata match
   assert.equal(fileGets.length, 1);
   assert.ok(fileGets[0].includes('changed.ts'));
   assert.ok(!fileGets[0].includes('clean.ts'));
+
+  // A listing that has not caught up hides the change; a refused save (409)
+  // forces the read, also when a check is already under way.
+  const late = new mod.IdeDiskChangeWatch();
+  diskBSha = 'sha-b1';
+  await late.check(host, conflicts);
+  staleListing = true;
+  diskBSha = 'sha-b2';
+  await late.check(host, conflicts);
+  assert.equal(late.has('/repo/changed.ts'), false);
+  await Promise.all([late.check(host, conflicts), late.check(host, conflicts, undefined, { force: true })]);
+  assert.equal(late.has('/repo/changed.ts'), true);
 });
 
 test('ideDebugSnapshotSync: refreshWatchValues deduplicates repeated paused snapshots and mergeRunStreamEvent appends deltas', async () => {

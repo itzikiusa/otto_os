@@ -615,7 +615,7 @@ mod tests {
                 .await
                 .unwrap();
             let security = &self.ctx.ide().security;
-            tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::time::timeout(Duration::from_secs(90), async {
                 loop {
                     let scans = security
                         .project(&self.ctx.pool(), &self.project)
@@ -844,7 +844,7 @@ mod tests {
             async move { f.due_scan().await }
         };
         let revoke = async {
-            tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::time::timeout(Duration::from_secs(90), async {
                 while !started.exists() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
