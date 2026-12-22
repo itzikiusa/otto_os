@@ -61,7 +61,7 @@ function fixture(hash = '#/git') {
   imports['../poll'] = poll;
   const live = loadSource(src('lib/live.ts'), { './poll': poll }, globals);
   const appLive = live.appLive;
-  const sync = loadSource(src('lib/resourceSync.ts'), { './live': live, './api/origin': { CLIENT_ORIGIN: 'me' } }, globals);
+  const sync = loadSource(src('lib/resourceSync.ts'), { './live': live, './api/origin': { CLIENT_ORIGIN: 'me' }, './api/lane': { inLane: (_l: string, fn: () => unknown) => fn() } }, globals);
   Object.assign(imports, { './live': live, './resourceSync': sync, '../api/client': imports['lib/api/client'], '../loadError': imports['lib/loadError'] });
   const shell = loadSource(src('lib/resourceSyncShell.ts'), imports, globals, { relative: true }, cache);
   const { git } = loadSource(src('lib/stores/git.svelte.ts'), imports, globals, { relative: true }, cache);

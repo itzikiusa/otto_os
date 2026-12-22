@@ -9,7 +9,7 @@ const src = (file: string) => new URL(`../src/lib/${file}`, import.meta.url);
 const poll = loadSource(src('poll.ts'), { './api/lane': { inLane: (_: string, fn: () => unknown) => fn(), tagSignal() {} } });
 const { LiveRegistry, ...live0 } = loadSource(src('live.ts'), { './poll': poll });
 const { cueSource } = loadSource(src('liveCues.ts'), { './live': { LiveRegistry, ...live0 } });
-const { syncResource } = loadSource(src('resourceSync.ts'), { './live': { LiveRegistry, ...live0 }, './api/origin': { CLIENT_ORIGIN: 'me' } });
+const { syncResource } = loadSource(src('resourceSync.ts'), { './live': { LiveRegistry, ...live0 }, './api/origin': { CLIENT_ORIGIN: 'me' }, './api/lane': { inLane: (_: string, fn: () => unknown) => fn() } });
 
 const detail = (id: string, title = id) => ({ story: { id, title, workspace_id: 'ws' }, source: { body_md: id } });
 class ApiError extends Error { status: number; constructor(status: number) { super(String(status)); this.status = status; } }
@@ -117,7 +117,7 @@ test('product_changed counts as a story cue, also after a reconnect and from a h
   let reads = 0, active = true;
   const sync = syncResource({
     kinds: ['product_story'], source: cueSource({ product_changed: 'product_story' }, live),
-    refetch: () => { reads++; }, debounceMs: 5, active: () => active,
+    refetch: () => { reads++; }, debounceMs: 5, resyncSpreadMs: 0, active: () => active,
   });
   const settle = () => new Promise((r) => setTimeout(r, 25));
   live.dispatch({ type: 'product_changed', story_id: 'A', section: 'analysis', status: 'done' });

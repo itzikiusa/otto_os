@@ -53,15 +53,17 @@ function fakeDocument() {
 
 const flush = () => new Promise((r) => setImmediate(r));
 
-function setup(opts: Record<string, unknown> = {}) {
+function setup(opts: Record<string, unknown> = {}, random = () => 0) {
   const clock = fakeClock();
   const document = fakeDocument();
-  const globals = { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, Date: clock.Date, document };
+  const globals = { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, Date: clock.Date, document, Math: Object.assign(Object.create(Math), { random }) };
+  const lanes: string[] = [];
   const poll = loadSource(new URL('../src/lib/poll.ts', import.meta.url), { './api/lane': { inLane: (_: string, fn: () => unknown) => fn(), tagSignal() {} } }, globals);
   const live = loadSource(new URL('../src/lib/live.ts', import.meta.url), { './poll': poll }, globals);
   const mod = loadSource(new URL('../src/lib/resourceSync.ts', import.meta.url), {
     './live': live,
     './api/origin': { CLIENT_ORIGIN: 'me' },
+    './api/lane': { inLane: (lane: string, fn: () => unknown) => { lanes.push(lane); return fn(); } },
   }, globals);
   const source = new live.LiveRegistry();
   source.setConnected(true);
@@ -76,7 +78,7 @@ function setup(opts: Record<string, unknown> = {}) {
   });
   const cue = (extra: Record<string, unknown> = {}) =>
     source.dispatch({ type: 'resource_changed', kind: 'jenkins_controller', op: 'updated', ...extra });
-  return { clock, document, source, sync, cue, mod, fetches: () => fetches, setWs: (id: string) => { ws = id; } };
+  return { clock, document, source, sync, cue, mod, lanes, fetches: () => fetches, setWs: (id: string) => { ws = id; } };
 }
 
 test('created, updated and deleted cues refetch once per burst', () => {
@@ -143,6 +145,39 @@ test('onCue tells which cues a refetch is for; null when some may have been miss
   t.clock.advance(5 * 60_000);
   t.document.set('visible');
   assert.deepEqual(seen.slice(3), ['b', null]);
+});
+
+test('every read is background work: it takes no slot from what the person clicks', () => {
+  const t = setup();
+  t.cue();
+  t.clock.advance(250);
+  t.source.resync();
+  t.clock.advance(250);
+  assert.equal(t.fetches(), 2);
+  assert.deepEqual(t.lanes, ['bg', 'bg']);
+});
+
+test('after a reconnect the lists read at different moments, each once', () => {
+  const t = setup({}, () => 0.5);
+  t.source.resync();
+  t.source.resync();
+  t.clock.advance(900);
+  assert.equal(t.fetches(), 0, 'its share of the 1.5 s has not passed');
+  t.clock.advance(100);
+  assert.equal(t.fetches(), 1);
+  t.clock.advance(5_000);
+  assert.equal(t.fetches(), 1);
+  // A cue meanwhile reads as fast as ever, and that read covers the gap too.
+  t.source.resync();
+  t.cue();
+  t.clock.advance(250);
+  assert.equal(t.fetches(), 2);
+  t.clock.advance(5_000);
+  assert.equal(t.fetches(), 2);
+  t.source.resync();
+  t.sync.stop();
+  t.clock.advance(5_000);
+  assert.equal(t.fetches(), 2);
 });
 
 test('a reconnect / lag resync refetches', () => {
