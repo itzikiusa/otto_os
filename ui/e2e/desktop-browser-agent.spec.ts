@@ -23,6 +23,7 @@ let ctx: APIRequestContext;
 let base: string;
 let wsId = '';
 let shellId = '';
+let loads = 0;
 
 test.beforeEach(async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
@@ -32,20 +33,22 @@ test.beforeEach(async ({ page }, info) => {
   wsId = await seedWorkspace(ctx, base);
   shellId = await seedShellSession(ctx, base, wsId);
 
-  await page.route('**/browser/page?url=**', (route) =>
-    route.fulfill({
+  loads = 0;
+  await page.route('**/browser/page?url=**', (route) => {
+    const load = ++loads;
+    return route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
         url: FIXTURE_URL,
         title: 'Agent Fixture',
-        markdown: 'Fixture body for the browser-agent E2E.',
-        html: '<p>Fixture body for the browser-agent E2E.</p>',
+        markdown: `Fixture body for the browser-agent E2E. Load ${load}.`,
+        html: `<p>Fixture body for the browser-agent E2E. Load ${load}.</p>`,
         engine: 'mock',
         degraded: false,
       }),
-    }),
-  );
+    });
+  });
 
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id as string);
@@ -61,8 +64,13 @@ test.afterEach(async () => {
 
 async function openFixture(page: Page): Promise<void> {
   await page.getByPlaceholder('e.g. https://example.com').fill(FIXTURE_URL);
+  const before = loads;
   await page.getByRole('button', { name: 'Go', exact: true }).click();
-  await expect(page.locator('.reader .page-title')).toHaveText('Agent Fixture', { timeout: 15_000 });
+  // Wait for THIS load: a tab restored after a reload already shows the same
+  // page, and a new load ends any mark started on the old one.
+  await expect.poll(() => loads).toBeGreaterThan(before);
+  await expect(page.locator('.reader')).toContainText(`Load ${loads}.`, { timeout: 15_000 });
+  await expect(page.locator('.reader .page-title')).toHaveText('Agent Fixture');
 }
 
 async function markHeading(page: Page, note: string): Promise<void> {
@@ -119,6 +127,7 @@ test('browser page: dock starts detached, attaches a session, ask sends page + m
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
   await showAgent(page);
   await expect(page.getByRole('region', { name: 'Browser agent' })).toContainText('E2E Shell');
+  await expect(page.locator('.reader .page-title')).toHaveText('Agent Fixture', { timeout: 15_000 });
 
   await openFixture(page);
   await markHeading(page, 'this heading');
