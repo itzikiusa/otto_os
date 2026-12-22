@@ -1145,7 +1145,7 @@
 
   {#snippet aiCards(items: readonly AiOverlayItem[])}
     <div class="ai-overlay-slot" data-find-skip>
-      {#each items as item (item.key)}<DiffAiFindingCard {item} onEditComment={aiOverlay?.onEditComment} onEditing={aiOverlay?.onEditing} onPostComment={aiOverlay?.onPostComment} onDismissItem={aiOverlay?.onDismissItem} onFixItem={aiOverlay?.onFixItem} />{/each}
+      {#each items as item (item.key)}<DiffAiFindingCard {item} onEditComment={aiOverlay?.onEditComment} onEditing={aiOverlay?.onEditing} editNotice={aiOverlay?.editNotice} onPostComment={aiOverlay?.onPostComment} onDismissItem={aiOverlay?.onDismissItem} onFixItem={aiOverlay?.onFixItem} />{/each}
     </div>
   {/snippet}
 

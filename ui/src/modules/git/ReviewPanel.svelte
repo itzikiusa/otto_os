@@ -32,6 +32,7 @@
   import JiraIssuePicker from '../agents/JiraIssuePicker.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { git } from '../../lib/stores/git.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { confirmOutward } from '../../lib/confirmOutward';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import ReviewAgents from './ReviewAgents.svelte';
@@ -73,11 +74,14 @@
   }
   /** A run started elsewhere, waiting for an open edit to be saved or cancelled. */
   let newerRun = $state(false);
+  /** A comment of the shown run is open for editing. */
+  function isEditing(): boolean { return review?.comments.some((c) => c.id in editingBody) ?? false; }
   /** Make room for a run started in another window or by an agent: the shown
    *  run moves to "Past reviews". False while an edit is open. */
   function openNewRun(): boolean {
-    newerRun = Object.keys(editingBody).length > 0;
+    newerRun = isEditing();
     if (newerRun) return false;
+    editingBody = {};
     resetRunState();
     history = [review!, ...history];
     void api.get<Review[]>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/reviews`)
@@ -252,7 +256,7 @@
     const request = ++readinessRequest;
     const current = () => !disposed && generation === reviewGeneration && request === readinessRequest && review?.id === reviewId;
     // Only show the loading state on the FIRST load. This function is called on
-    // every `review_changed` bus event (refreshFromBus); flipping the loading
+    // every `review_changed` bus event (refreshFromEvent); flipping the loading
     // flag on each background refetch made the merge-readiness box flicker
     // "Loading…" ↔ value. On refetches we keep the current value visible and
     // swap it in silently when the new data arrives.
@@ -446,6 +450,11 @@
 
   async function startReview(): Promise<void> {
     if (starting) return;
+    const shown = review;
+    if (shown?.comments.some((c) => c.id in editingBody && editingBody[c.id] !== c.body)) {
+      if (!(await confirmer.ask('The new run replaces this one, so the comment text you typed would be lost.', { title: 'Discard your unsaved edits?', confirmLabel: 'Discard and run', danger: true }))) return;
+      if (starting || disposed || review?.id !== shown.id) return;
+    }
     const generation = ++reviewGeneration;
     if (pollTimer !== null) clearTimeout(pollTimer);
     starting = true;
@@ -462,7 +471,7 @@
       const newRun = await api.post<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`, body);
       if (disposed || generation !== reviewGeneration) return;
       // Prepend new run; keep old runs in history
-      review = newRun;
+      review = newRun; editingBody = {};
       history = [newRun, ...history];
       // Start the fallback poll; events replace it as they arrive.
       if (review.status === 'running') schedulePoll();
@@ -607,7 +616,7 @@
 
   let postingAll = $state(false);
   /** Any draft with an open (unsaved) edit — bulk post would send stale text. */
-  const editingAny = $derived(Object.keys(editingBody).length > 0);
+  const editingAny = $derived(isEditing());
   /** Drafts, plus approved comments the provider refused (re-post is safe:
    *  the daemon claims `posted` atomically and never re-posts a posted one). */
   function isPostable(c: ReviewComment): boolean {

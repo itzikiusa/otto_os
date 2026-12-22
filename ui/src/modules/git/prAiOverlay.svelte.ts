@@ -38,6 +38,10 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
 
   /** Drafts being edited in a card right now: they stay until that ends. */
   const editing = new Set<string>();
+  /** Those posted, declined or removed elsewhere meanwhile. */
+  let closed = $state.raw<ReadonlySet<string>>(new Set());
+  /** A newer finished run waits for the open editors. */
+  let newer = $state(false);
 
   /** Read the newest run; null when another read or PR took over. */
   async function read(rid: string, num: number): Promise<string[] | null> {
@@ -55,11 +59,15 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
     if (mySeq !== seq) return null;
     // A run someone just started has no drafts yet: keep the last ones until it
     // ends, and never take a card away while its text is being edited.
-    if (reviewId !== null && r.id !== reviewId && (r.status === 'running' || editing.size > 0)) return [r.id];
+    if (reviewId !== null && r.id !== reviewId && (r.status === 'running' || editing.size > 0)) {
+      newer = r.status !== 'running';
+      return [r.id];
+    }
     const fs = await listFindings(r.id).catch(() => null);
     if (mySeq !== seq) return null;
     const next = r.comments ?? [];
-    comments = editing.size === 0 ? next : withEdited(next);
+    newer = false;
+    comments = withEdited(next);
     findings = fs ?? (reviewId === r.id ? findings : []);
     reviewId = r.id;
     return [r.id];
@@ -69,8 +77,9 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
    *  meanwhile still shown as the draft it was. */
   function withEdited(next: ReviewComment[]): ReviewComment[] {
     const kept = comments.filter((c) => editing.has(c.id) && next.find((n) => n.id === c.id)?.state !== 'draft');
-    if (kept.length === 0) return next;
     const ids = new Set(kept.map((c) => c.id));
+    closed = ids;
+    if (kept.length === 0) return next;
     return [...next.filter((c) => !ids.has(c.id)), ...kept];
   }
 
@@ -93,6 +102,8 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
       comments = [];
       findings = [];
       editing.clear();
+      closed = new Set();
+      newer = false;
       void read(rid, num);
     });
   });
@@ -216,6 +227,7 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
     findings,
     onEditComment,
     onEditing,
+    editNotice: (id) => (closed.has(id) ? 'closed' : newer ? 'newer' : null),
     onPostComment,
     onDismissItem,
     onFixItem,

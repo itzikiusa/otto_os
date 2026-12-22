@@ -28,7 +28,7 @@
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import { agentProviders } from '../../lib/providers';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { useRepoReviewConfig, useReviewLive } from './reviewLive.svelte'; import Notice from '../../lib/components/Notice.svelte';
+  import { usePinnedReview, useRepoReviewConfig, useReviewLive } from './reviewLive.svelte'; import Notice from '../../lib/components/Notice.svelte';
   import { appLive } from '../../lib/live';
   import { usePageActive } from '../../lib/pageActive.svelte'; import { watchPageActive } from '../../lib/pagePoll.svelte'; const isPageActive = usePageActive();
   import { routeReviewId } from './deepLink';
@@ -152,8 +152,7 @@
     reread: refreshFromEvent,
     busy: () => starting || cancelling,
   });
-  onDestroy(appLive.on(['review_changed'], (ev) => { if (ev.review_id === pinned?.id) void loadPinned(pinned!.id, true); }));
-  onDestroy(appLive.onResync(() => { if (pinned) void loadPinned(pinned.id, true); }));
+  usePinnedReview(() => pinned?.id, (id) => loadPinned(id, true));
 
   async function refreshFromEvent(unknown: boolean): Promise<string[] | null> {
     const rid = repoId;
