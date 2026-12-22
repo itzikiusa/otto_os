@@ -156,3 +156,35 @@ test('installKeyMap routes Option+⌘ IDE chords (⌥⌘R, ⌥⌘L, ⌥⌘O, ⌥
     if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
   }
 });
+
+test('⌘B folds the page\'s list, except in the IDE\'s code editor, where it is Go to Definition / Bold', () => {
+  const box: { fn: ((e: KeyboardEvent) => void) | null } = { fn: null };
+  const g = globalThis as Record<string, unknown>;
+  const prev = { window: g.window, document: g.document, chords: keyContext.pageChords, toggle: keyContext.listPaneToggle, term: keyContext.terminalFocused };
+  g.window = { addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => { if (type === 'keydown') box.fn = fn; }, removeEventListener: () => {} };
+  let toggled = 0;
+  keyContext.terminalFocused = false;
+  keyContext.pageChords = null;
+  keyContext.listPaneToggle = () => () => { toggled++; };
+  const uninstall = installKeyMap(() => {});
+  const press = (inside: string[]): boolean => {
+    let prevented = false;
+    g.document = { activeElement: { tagName: 'DIV', closest: (sel: string) => (inside.includes(sel) ? {} : null) }, body: {} };
+    box.fn!({ key: 'b', code: 'KeyB', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, preventDefault: () => { prevented = true; } } as unknown as KeyboardEvent);
+    return prevented;
+  };
+  try {
+    assert.equal(press([]), true);
+    assert.equal(toggled, 1, 'the page: its list folds');
+    assert.equal(press(['.cm-editor']), true);
+    assert.equal(toggled, 2, 'another CodeMirror (SQL, composer): unchanged');
+    assert.equal(press(['.cm-editor', '.ide-editor-area .cm-editor']), false, 'left for the editor');
+    assert.equal(toggled, 2);
+    keyContext.pageChords = (e) => { e.preventDefault(); return true; };
+    assert.equal(press(['.cm-editor', '.ide-editor-area .cm-editor']), true, 'the Standard keymap claims it first');
+  } finally {
+    uninstall();
+    g.window = prev.window; g.document = prev.document;
+    keyContext.pageChords = prev.chords; keyContext.listPaneToggle = prev.toggle; keyContext.terminalFocused = prev.term;
+  }
+});
