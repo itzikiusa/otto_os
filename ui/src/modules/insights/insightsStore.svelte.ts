@@ -255,7 +255,8 @@ class InsightsStore {
       this.loadedOnce = true;
       void this.loadIndex();
     } catch (e) {
-      if (request === this.reportsRequest && (!background || this.reports.length === 0)) this.loadError = insightsReadError('reports', e);
+      // A failed refresh keeps the listed reports; the page says so above them, with Retry.
+      if (request === this.reportsRequest) this.loadError = insightsReadError('reports', e);
     } finally {
       if (request === this.reportsRequest) this.loading = false;
     }
