@@ -581,7 +581,7 @@ async fn an_unlinked_failing_check_is_fixed_in_the_repository_it_cds_into() {
         loop {
             let snap = svc.snapshot(&id).await.unwrap();
             let fixes: Vec<_> = (snap.tasks.iter())
-                .filter(|t| t.title.starts_with("Fix failing checks"))
+                .filter(|t| t.title.starts_with("Fix the failing checks"))
                 .map(|t| t.owned_files.clone())
                 .collect();
             if !fixes.is_empty() {

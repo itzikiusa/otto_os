@@ -4,6 +4,7 @@
 //! approved is what runs, once per tree.
 
 use super::*;
+use crate::engine::tasks::MAX_TASK_FIXES;
 
 /// Unconfined, as sessions are with the process sandbox off.
 struct TestHost;
@@ -342,6 +343,9 @@ async fn a_command_runs_once_per_tree_until_a_person_asks_again() {
     let done = until(&svc, &id, RunStatus::Completed).await;
     let last = done.checks[0].evidence.last().unwrap();
     assert_eq!((last.passed, runs(&log)), (true, 2), "{last:?}");
+    // Verify's own line counts the checks as they ended, not as it left them.
+    let verify = done.steps[2].output_summary.as_deref();
+    assert_eq!(verify, Some("Checklist: 2 of 2 passed."));
     assert!(!last.summary.contains("earlier"), "{}", last.summary);
     assert_eq!(verifier_turns(&executor), 0);
 }
@@ -413,4 +417,143 @@ async fn a_command_that_needs_the_dependencies_goes_to_the_verifier() {
     assert_eq!(check.status, CheckStatus::Passed);
     assert_eq!(check.evidence.len(), 1, "{:?}", check.evidence);
     assert_eq!(verifier_turns(&executor), 1);
+}
+
+/// The first evidence of a failure in Verify itself (a round over 0).
+async fn failed_in_verify(svc: &Arc<FlowsService>, id: &Id) -> (ThreadFlowCheck, CheckEvidence) {
+    let wait = async {
+        loop {
+            let snap = svc.snapshot(id).await.unwrap();
+            for check in snap.checks.into_iter().take(1) {
+                let failed = (check.evidence.iter()).find(|e| e.round > 0 && !e.passed);
+                if let Some(e) = failed.cloned() {
+                    return (check, e);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    (tokio::time::timeout(std::time::Duration::from_secs(60), wait).await).expect("a failure")
+}
+
+/// A failure can be chance: on the same tree it is run again, not repeated.
+#[tokio::test]
+async fn a_failed_check_is_always_run_again() {
+    let marks = tempfile::tempdir().unwrap();
+    let log = marks.path().join("suite");
+    // The task's own tries all fail; the tree they leave is the one Verify gets.
+    let tries = MAX_TASK_FIXES + 1;
+    let command = format!(
+        "echo ran >> {0}; test $(wc -l < {0}) -gt {tries}",
+        log.display()
+    );
+    let checklist =
+        json!([{"title":"Flaky once","kind":"command","priority":"high","command":command}]);
+    let executor = no_verifier(checklist, true);
+    let (svc, id, _fs) = start(executor.clone()).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let last = done.checks[0].evidence.last().unwrap();
+    assert!(last.passed && last.round == 1, "{last:?}");
+    assert_eq!(runs(&log), tries as usize + 1);
+}
+
+/// "Already failed before the flow changed anything" is not said of a check
+/// that passed in this run, nor of one that asks for what a task adds.
+#[tokio::test]
+async fn already_failed_is_said_only_when_it_is_true() {
+    let marks = tempfile::tempdir().unwrap();
+    let log = marks.path().join("suite");
+    let broken = format!(
+        "echo ran >> {0}; echo broken; test $(wc -l < {0}) -lt 2",
+        log.display()
+    );
+    let suite =
+        json!({"title":"The suite passes","kind":"command","priority":"high","command":broken});
+    let look = json!({"title":"It looks right","kind":"human","priority":"high"});
+    let executor = checklist_executor(
+        plan(json!([suite, look]), true, json!({})),
+        passing_verifier(),
+    );
+    let (svc, id, _fs) = start(executor).await;
+    let held = until(&svc, &id, RunStatus::WaitingInput).await;
+    assert_eq!(held.checks[0].status, CheckStatus::Passed);
+    let reopen = UpdateFlowCheckReq {
+        status: Some(CheckStatus::Pending),
+        ..Default::default()
+    };
+    svc.update_check(&id, &held.checks[0].id, "u", reopen)
+        .await
+        .unwrap();
+    let looks = UpdateFlowCheckReq {
+        decision: Some(CheckDecisionKind::Passed),
+        ..Default::default()
+    };
+    svc.update_check(&id, &held.checks[1].id, "u", looks)
+        .await
+        .unwrap();
+    let (check, e) = failed_in_verify(&svc, &id).await;
+    assert!(!check.preexisting, "{check:?}");
+    assert!(!e.summary.contains("Already failed"), "{}", e.summary);
+
+    // Nothing is said by a command that only looks for the new behaviour.
+    let checklist = json!([{"title":"A has the flag","kind":"command","priority":"high","command":"grep -q flag a.txt"}]);
+    let executor = checklist_executor(plan(checklist, true, json!({})), passing_verifier());
+    let (svc, id, _fs) = start(executor).await;
+    let (check, e) = failed_in_verify(&svc, &id).await;
+    assert!(!check.preexisting, "{check:?}");
+    assert!(!e.summary.contains("Already failed"), "{}", e.summary);
+}
+
+/// Another builder once deleted a shared temp folder under a running check.
+#[tokio::test]
+async fn every_command_gets_its_own_temp_folder() {
+    let marks = tempfile::tempdir().unwrap();
+    let log = marks.path().join("temps");
+    let command = |n: u32| {
+        json!({"title":format!("Check {n}"),"kind":"command","priority":"high",
+            "command":format!("touch \"$TMPDIR/{n}\" && echo \"$TMPDIR\" >> {}", log.display())})
+    };
+    let executor = no_verifier(json!([command(1), command(2)]), false);
+    let (svc, id, _fs) = start(executor).await;
+    until(&svc, &id, RunStatus::Completed).await;
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut temps: Vec<&str> = text.lines().collect();
+    temps.sort_unstable();
+    temps.dedup();
+    assert_eq!(temps.len(), 2, "{text}");
+    for temp in temps {
+        assert_ne!(Path::new(temp), std::env::temp_dir());
+        assert!(!Path::new(temp).exists(), "{temp} was left behind");
+    }
+}
+
+/// The sandbox lets a command write there even when it allows nothing else.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_sandbox_allows_the_commands_own_temp_folder() {
+    let cwd = tempfile::tempdir().unwrap();
+    let policy = otto_sandbox::SandboxPolicy {
+        writable_roots: Vec::new(),
+        deny_read: Vec::new(),
+        network: otto_sandbox::NetworkPolicy::None,
+        mach_services: None,
+        trailing_rules: Vec::new(),
+    };
+    let runner = crate::engine::check_runner::Runner {
+        cwd: cwd.path(),
+        sandbox: Some(&policy),
+        path: std::env::var("PATH").ok(),
+        run_id: "run",
+        lock: None,
+        timeouts: (
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(30),
+        ),
+    };
+    let own = "touch \"$TMPDIR/x\"";
+    let other = format!("touch {}/x", cwd.path().canonicalize().unwrap().display());
+    let jobs = [(own.to_string(), false), (other.clone(), false)];
+    let ran = (runner.run(jobs, std::future::pending::<()>).await).unwrap();
+    assert!(ran[own].passed, "{:?}", ran[own]);
+    assert!(!ran[&other].passed, "{:?}", ran[&other]);
 }

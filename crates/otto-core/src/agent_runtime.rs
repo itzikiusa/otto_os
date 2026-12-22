@@ -320,6 +320,10 @@ pub struct TurnTokenUsage {
     /// session stats): the difference between its running totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// The provider's own running total for the whole session at the end of
+    /// this turn (Claude). A resumed CLI goes on from it in a new process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cost_usd: Option<f64>,
 }
 
 /// The selection and additions Otto prepared for a user turn. Only the

@@ -964,7 +964,9 @@ impl Stage<'_> {
                 // Findings are batched by folder; a path outside the flow is skipped.
                 let mut by_folder: BTreeMap<String, Vec<usize>> = BTreeMap::new();
                 for (index, f) in snap.findings.iter().enumerate() {
-                    let fixable = f.status == FindingStatus::Verified
+                    // A note is the person's to act on, never fixed by itself.
+                    let fixable = (f.status == FindingStatus::Verified
+                        && f.severity != Severity::Note)
                         || (unverified
                             && f.status == FindingStatus::Unverified
                             && matches!(f.severity, Severity::Blocker | Severity::Major));
@@ -1091,8 +1093,9 @@ pub(super) fn review_score(value: Option<&serde_json::Value>) -> Option<f32> {
 }
 
 /// A fix task's title, naming the area its batch came from.
+/// It becomes the commit's subject: `area` is one folder at most.
 pub(super) fn fix_title(what: &str, area: &str) -> String {
-    if area.is_empty() {
+    if matches!(area, "" | ".") {
         what.into()
     } else {
         clip(&format!("{what} in {area}"), 200).into()

@@ -6167,6 +6167,17 @@ async fn the_coverage_turn_adds_replaces_and_flags_checks_once_across_a_restart(
                 .contains("checks that share a command name the same command verbatim")
         );
         assert!(calls[0].prompt.contains("Walk the verification ladder"));
+        // Asked of the planner and of the coverage turn alike.
+        for call in calls.iter().take(2) {
+            for rule in [
+                "about 3 to 8 checks for each task's worth of request",
+                "No mutation tests",
+                "No check that a file is unchanged",
+            ] {
+                assert!(call.prompt.contains(rule), "{rule}");
+            }
+            assert!(!call.prompt.contains("mutation testing"));
+        }
         assert!(
             calls[0]
                 .prompt
@@ -6534,7 +6545,7 @@ async fn a_failing_check_passes_after_one_fix_round() {
     let fix = done
         .tasks
         .iter()
-        .find(|t| t.title.starts_with("Fix failing checks"))
+        .find(|t| t.title.starts_with("Fix the failing checks"))
         .unwrap();
     assert_eq!(fix.owned_files, ["."]);
     assert_eq!(fix.status, TaskStatus::Done);
@@ -7829,7 +7840,7 @@ async fn a_restart_mid_round_keeps_evidence_and_counts_the_round_once() {
     assert_eq!(
         done.tasks
             .iter()
-            .filter(|t| t.title.starts_with("Fix failing"))
+            .filter(|t| t.title.starts_with("Fix the failing"))
             .count(),
         1
     );
@@ -7996,6 +8007,14 @@ async fn review_on_a_checklist_run_uses_the_chosen_lenses_and_rechecks_fixes() {
     assert!(
         review_fix < check_fix && check_fix < delta,
         "{review_fix} {check_fix} {delta}"
+    );
+    // The review's fixer is told which approved checks it must not break.
+    let told = &turns[review_fix].prompt;
+    assert!(
+        told.contains("they must still pass after your fix")
+            && told.contains("- Tests pass: `cargo test`")
+            && told.contains("- a.txt keeps its header"),
+        "{told}"
     );
     let command = &done.checks[0];
     let rounds: Vec<_> = command.evidence.iter().map(|e| e.passed).collect();
@@ -9135,6 +9154,65 @@ async fn confirmed_minor_findings_get_one_fix_pass_and_no_second_lens_round() {
         Some(
             "Stopped after review round 1: no confirmed blocker or major findings; minor ones fixed without another round."
         )
+    );
+}
+
+/// A note, outside what was asked, was once "fixed" and broke 5 approved
+/// checks: it is shown to the person and left as it is.
+#[tokio::test]
+async fn a_confirmed_note_is_never_fixed_by_itself() {
+    let (end, calls) = review_stop_run(one_finding("note")).await;
+    use AgentRole::*;
+    assert_eq!(
+        roles(&calls),
+        [LensReviewer, LensReviewer, Skeptic, Summarizer]
+    );
+    assert_eq!(end.findings[0].status, FindingStatus::Verified);
+    assert!(end.tasks.is_empty());
+}
+
+#[tokio::test]
+async fn two_reviewers_saying_the_same_of_one_line_report_one_finding() {
+    let said = |lens: &str, severity: &str, title: &str| {
+        json!({"findings":[{"lens":lens,"severity":severity,"title":title,"file_path":"README.md",
+            "line_start":8,"symbol":format!("README, {lens}"),"claim":title,"evidence":"line 8"}]})
+    };
+    let executor = MockFlowExecutor::new(move |t, _| match t.role {
+        AgentRole::LensReviewer if t.label.contains("lens-1-correctness") => said(
+            "correctness",
+            "note",
+            "README applies the top.js word rule to both commands",
+        ),
+        AgentRole::LensReviewer if t.label.contains("lens-1-") => said(
+            "usability",
+            "minor",
+            "README word-matching rule reads as covering both commands but is wrong for cli.js",
+        ),
+        AgentRole::Skeptic => {
+            let rows: Vec<_> = (extract_skeptic_findings(&t.prompt).iter())
+                .map(|f| json!({"id": f["id"], "status": "verified", "note": "README.md:8"}))
+                .collect();
+            json!({"verifications": rows})
+        }
+        _ => json!({"summary":"fixed"}),
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let steps = vec![step("fix", StepKind::FixLoop)];
+    let config = json!({"review_fix_iterations":1,"review_lenses":["correctness","usability"]});
+    let run = svc
+        .start("w".into(), "u".into(), request(fs.path(), steps, config))
+        .await
+        .unwrap();
+    let end = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let rows: Vec<_> = (end.findings.iter())
+        .map(|f| (f.status, f.severity, f.duplicate_of.is_some()))
+        .collect();
+    let of = |dup: bool| rows.iter().filter(|r| r.2 == dup).collect::<Vec<_>>();
+    assert_eq!((of(true).len(), of(false).len()), (1, 1), "{rows:?}");
+    // The one that stands has the graver severity, so it is fixed.
+    assert_eq!(
+        *of(false)[0],
+        (FindingStatus::Fixed, Severity::Minor, false)
     );
 }
 

@@ -125,7 +125,7 @@ impl Stage<'_> {
     pub(super) fn check_limit(&self) -> String {
         let cap = self.run.config.checks_per_task();
         format!(
-            "A check whose command gives the verdict is cheap: write as many as the change needs, and always one for the repository's full test suite, if it has one, naming its command once. A check an agent has to judge (inspect, ui, api) is not: at most {cap} per task, and as many again for the change as a whole; over that the least important are left out. Never write two checks that say the same thing."
+            "Always write one check for the repository's full test suite, if it has one, naming its command once. A check an agent has to judge (inspect, ui, api) is costly: at most {cap} per task, and as many again for the change as a whole; over that the least important are left out. Never write two checks that say the same thing."
         )
     }
 

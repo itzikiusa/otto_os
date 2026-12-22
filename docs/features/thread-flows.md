@@ -102,7 +102,7 @@ Every built-in flow goes through the same stages:
 | Blueprint | The plan becomes the goal, the tasks, the checklist and the stages this run needs. |
 | Build | Tasks run in parallel worktrees and are merged into your folder by the files each task owns. |
 | Verify | Every open check is verified with evidence. Failing checks go back to agents to fix, a few rounds at most, then to you. |
-| Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones. Then the checklist is verified again. |
+| Review | Reviewers look at the change through the lenses that fit it, a second agent confirms each finding, and fixers fix the confirmed ones (notes stay for you). Then the checklist is verified again. |
 | Summary | The final report, and the offer to open a pull request. |
 
 The blueprint can drop stages a run does not need, for example Review for a
@@ -167,11 +167,13 @@ heredoc or a chain (one leading `cd <dir> &&` is fine).
 Priority never makes Otto skip a check. It tells you how much a failing check
 is worth when you decide what to do with it.
 
-The blueprint derives checks rather than picking a few: each requirement in
-your request, each task's normal case, error paths and edge cases, the
-behaviour around the files it touches, the repository's build, tests, lint,
-types and formatting, and the states of anything you can see or call. A small
-change gets a few checks and a large one dozens. Each check records the rung
+The blueprint picks the checks that matter most, about 3 to 8 for each task's
+worth of request, so that you can read and approve them: what the request asks
+for, the case most likely to break, the existing behaviour most at risk, the
+repository's build, tests, lint and types, and one look at anything you can
+see or call. Other cases belong in the tests the tasks write. It is told not
+to write mutation tests, or a check that a file is unchanged unless your
+request says so. Each check records the rung
 it stands on, strongest first: shape, static analysis, test, formal, runtime,
 feedback loop, and agent judgment, which is kept for what no tool can decide.
 Before the plan is accepted, one coverage turn by the plan reviewer adds what
@@ -210,11 +212,14 @@ on for its items). A pass then costs seconds
 of machine time and no agent turn; the evidence says **Run by Otto · 6s**
 (an agent-run check says **Run by the agent**).
 
-- **Once per tree.** What Otto ran on a tree is not run again on that same
-  tree, whichever step asks: a task's check answers for Verify when the merged
-  tree is the same. The evidence then says "earlier on this same code". Only
-  Otto's own runs count, never what an agent says it ran. **Fix it** and
-  reopening a check always run it again.
+- **A pass counts once per tree.** What passed when Otto ran it is not run
+  again on that same tree, whichever step asks: a task's check answers for
+  Verify when the merged tree is the same. The evidence then says "earlier on
+  this same code". Only Otto's own runs count, never what an agent says it
+  ran. A failed check is always run again, and so are **Fix it** and a
+  reopened check.
+- **Its own temp folder.** Each command gets a private `TMPDIR`, removed when
+  it ends, so agents and checks running beside it cannot delete its files.
 - **Not what an agent wrote later.** A command an agent added or changed after
   the plan stays with the verifier agent.
 - **Missing packages are not a failure.** Otto's checkout is fresh. A command
@@ -239,8 +244,9 @@ of machine time and no agent turn; the evidence says **Run by Otto · 6s**
 - **Failures.** A failure goes to the builder or a fixer with the command,
   exit code and output; afterwards Otto runs only the failed checks again
   (plus passes whose tasks' files a fix changed). A failing check is also
-  run once on the starting tree: if it fails there too it is marked
-  pre-existing, not charged to the change.
+  run once on the starting tree: if it fails there in the same way, and never
+  passed in this run, it is marked pre-existing, not charged to the change. A
+  check for something a task adds fails there too, which says nothing.
 - **Blocked.** When the command could not start (not installed), the sandbox
   denied it, or it needs network, a running service or a variable — and no
   test runner judged it — the check shows **Blocked: needs …** and waits for
@@ -261,8 +267,8 @@ and the risk, and the run waits for you. Each stuck check offers:
 - **Skip** (in **⋯**): accept it as unmet. The summary lists it as an open risk.
 - **Not relevant** (in **⋯**): out of scope for this change.
 
-A check that already failed before the flow changed anything is marked as
-such and comes to you instead of to a fixer, unless a task was meant to fix it.
+A check that already failed in the same way before the flow changed anything
+is marked as such and comes to you instead of to a fixer, unless a task was meant to fix it.
 
 For a check you judge, choose **Passed**, or in **⋯** **Fails…** with a note
 (the note becomes the evidence for a fix round), **Skip** or **Not relevant**.
@@ -275,7 +281,10 @@ with open questions, and opens the checklist first.
 
 Review stops after a round with no confirmed blocker or major finding, often
 round 1. Confirmed minor findings from that round get one fix pass and no
-further review round; the closing checklist verification covers them. Only a
+further review round; the closing checklist verification covers them. A
+**note**, the lowest severity, is never fixed by itself: it stays in Findings
+for you. A fixer gets the list of approved checks its fix must not break, and
+two reviewers who say the same about the same line make one finding. Only a
 round with a confirmed blocker or major finding gets a fix and another review
 round, up to the preset's fix rounds. Each reviewer also gives the change a
 score out of 10 through its lens. The score is the reviewer's opinion and

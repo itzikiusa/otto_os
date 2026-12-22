@@ -850,6 +850,10 @@ pub trait StructuredDriver: Send + 'static {
         None
     }
 
+    /// Before a resumed session starts: the provider's running cost total Otto
+    /// last recorded for it ([`TurnTokenUsage::session_cost_usd`]), if any.
+    fn resume_cost(&mut self, _total: Option<f64>) {}
+
     /// Seed the initial sideband watermark on resume (`session/load`) before
     /// the child spawns so historical steps on disk are skipped in `O(1)`.
     fn init_sideband_resume(&mut self, _seed: SidebandResumeSeed) {}

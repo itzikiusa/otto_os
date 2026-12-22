@@ -100,13 +100,30 @@ pub(crate) struct Ran {
     /// When it ended.
     #[serde(default)]
     pub(crate) at: DateTime<Utc>,
-    /// Otto's earlier run on the same tree, not run again.
+    /// Otto's earlier pass on the same tree, not run again.
     #[serde(default)]
     pub(crate) reused: bool,
 }
 
 impl Ran {
-    /// The command itself decided: the same tree gives the same answer.
+    /// The same failure as `other`: exit code and output, whatever numbers
+    /// (times, counts, checkout paths' ids) differ.
+    pub(super) fn fails_like(&self, other: &Ran) -> bool {
+        let words = |r: &Ran| {
+            let mut words: Vec<String> = (r.output_tail.split_whitespace())
+                .filter(|w| !w.contains('/'))
+                .map(|w| w.chars().filter(|c| !c.is_ascii_digit()).collect())
+                .collect();
+            words.retain(|w| !w.is_empty());
+            words
+        };
+        !self.passed
+            && !other.passed
+            && self.exit_code == other.exit_code
+            && words(self) == words(other)
+    }
+
+    /// The command itself decided, not its surroundings.
     fn settled(&self) -> bool {
         self.exit_code.is_some()
             && !self.timed_out
@@ -217,6 +234,23 @@ impl Runner<'_> {
         if let Some(path) = &self.path {
             env.push(("PATH".into(), path.clone()));
         }
+        // Its own temp folder, gone when it ends: commands and agents running
+        // beside it cannot delete each other's files. Short, for sockets.
+        let temp = match tempfile::Builder::new().prefix("otto-ck-").tempdir() {
+            Ok(temp) => temp,
+            Err(error) => {
+                ran.not_run = Some(format!("no temp folder for it: {error}"));
+                return Some(ran);
+            }
+        };
+        env.push(("TMPDIR".into(), temp.path().to_string_lossy().into_owned()));
+        let sandbox = self.sandbox.map(|policy| {
+            let mut policy = policy.clone();
+            let real = temp.path().canonicalize();
+            policy.writable_roots.push(temp.path().to_path_buf());
+            policy.writable_roots.extend(real);
+            policy
+        });
         let cwd = self.cwd.to_string_lossy();
         let tag = format!("flow-{}", self.run_id);
         let timeout = if heavy {
@@ -226,7 +260,7 @@ impl Runner<'_> {
         };
         let spec = Spec {
             env: &env,
-            sandbox: self.sandbox,
+            sandbox: sandbox.as_ref(),
             cache_tag: Some(&tag),
             output_cap: CAPTURE_BYTES,
             ..Spec::new(&cwd, command, timeout)
@@ -397,8 +431,8 @@ pub(super) fn ran_tree_key(check: &str) -> String {
 
 impl Stage<'_> {
     /// Run `jobs` in `cwd`; with `stamp` that is a checkout of Otto's own, of
-    /// that tree, and what Otto already ran on it is not run again (whatever
-    /// step asked). Only its own runs count, never an agent's word. `Off` when
+    /// that tree, and what already passed on it is not run again (whatever
+    /// step asked); a failure always is. Only its own runs count, never an agent's word. `Off` when
     /// the preset turned the runner off, the daemon wired no host, or a
     /// read-only run's verifier would get the forced read-only profile Otto
     /// cannot reproduce without a sandbox.
@@ -423,6 +457,8 @@ impl Stage<'_> {
                     .checkpoint(&self.run.id, &ran_key(stamp, command))
                     .await?
                 && let Ok(ran) = serde_json::from_value::<Ran>(prior)
+                // A failure may be chance (a neighbour, a port): run it again.
+                && ran.passed
                 && job.since.is_none_or(|since| ran.at > since)
             {
                 out.insert(
@@ -480,7 +516,7 @@ impl Stage<'_> {
             self.service
                 .store
                 .change(&self.run.id, |_, out| {
-                    for ran in ran.values().filter(|r| r.settled()) {
+                    for ran in ran.values().filter(|r| r.passed) {
                         checkpoint(out, &ran_key(stamp, &ran.command), ran);
                     }
                     Ok(())
@@ -513,23 +549,24 @@ impl Stage<'_> {
         }
     }
 
-    /// Whether `command` also fails on the run's starting tree, run once per
-    /// command in a checkout of it (kept for the run); `None` when that is
-    /// unknown (no Git, Otto off, it could not decide).
-    pub(super) async fn fails_on_base(&self, command: &str, heavy: bool) -> Result<Option<bool>> {
+    /// How `command` ends on the run's starting tree, run once per command in a
+    /// checkout of it (kept for the run); `None` when that is unknown (no Git,
+    /// Otto off, it could not decide).
+    pub(super) async fn on_base(&self, command: &str, heavy: bool) -> Result<Option<Ran>> {
         let Some(base) = self.repo.baseline() else {
             return Ok(None);
         };
         let key = format!("otto-baseline-{}", short_hash(command.trim()));
         if let Some(prior) = self.prior(&key).await? {
-            return Ok(prior.as_bool());
+            // An earlier build kept only whether it failed.
+            return Ok(serde_json::from_value(prior).ok());
         }
         let path = (self.service.worktrees.join(&self.run.id))
             .join(format!("otto-baseline-{}", self.step.step_order));
         self.ready_checkout(&path, self.workspace(&path, &base))
             .await?;
         let cwd = self.subdir(&path);
-        let Pass::Ran(ran) = self
+        let Pass::Ran(mut ran) = self
             .run_commands(
                 &cwd,
                 Some(&base),
@@ -543,14 +580,11 @@ impl Stage<'_> {
         else {
             return Ok(None);
         };
-        let fails = ran
-            .get(command.trim())
-            .filter(|r| r.settled())
-            .map(|r| !r.passed);
-        if let Some(fails) = fails {
-            self.mark(&key, serde_json::json!(fails)).await?;
+        let ran = ran.remove(command.trim()).filter(Ran::settled);
+        if let Some(ran) = &ran {
+            self.mark(&key, serde_json::json!(ran)).await?;
         }
-        Ok(fails)
+        Ok(ran)
     }
 
     /// Passed command checks Otto ran whose linked tasks' files the fixes

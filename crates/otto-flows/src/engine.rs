@@ -30,7 +30,7 @@ pub use check_runner::CheckHost;
 pub(crate) use check_runner::asked_again_key;
 
 pub(crate) use record::RECORD_STEP;
-pub(crate) use verify::evidence_type;
+pub(crate) use verify::{evidence_type, recount};
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where

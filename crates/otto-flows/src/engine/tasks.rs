@@ -31,17 +31,21 @@ const PAUSE_QUESTION: &str = "Review the checklist, then continue";
 const API_REQUESTS: &str = "requests: for an api check, [{name, method, url on {{base_url}}, headers, body, assertions: [{kind: status|json_path|duration_ms, path, op: eq|ne|contains|lt|gt, value: a literal, never a {{var}}}], extract: [{path, var}]: a saved var fills {{var}} in a later request's url, headers and body only}]";
 /// How performance work is checked.
 const METRICS: &str = "For performance work, metric checks with the measured baseline, target and a measuring command printing OTTO_METRIC <name>=<number> on its own line per metric. Use one identical command for every metric from the same workload (e.g. search p50, p95 and allocations). It will run once. Keep full builds and cross-task benchmarks on the integrated tree. Prefer targeted commands for each isolated task.";
+/// What a check looks like, at every depth: a person approves the list.
+const READABLE: &str = "A person reads and approves this list, so keep it short and plain: about 3 to 8 checks for each task's worth of request, each one a person understands from its title and command. \
+     Prefer the repository's own test suite and a test the task adds, named by its command, over a long inline script (node -e, python -c, sh -c); a case a test in the suite covers needs no check of its own. \
+     No mutation tests: never a check that edits, copies or breaks the code to see tests fail. \
+     No check that a file is unchanged or keeps its text, unless the request says so.";
 /// How the blueprint covers the change with checks.
-const COVERAGE: &str = "Derive the checks; do not pick a few. There is no target number: a small change has few checks and a twenty-task change has dozens. Write: \
-     at least one check for every requirement and constraint stated in the request, quoting the requirement in the check's detail; \
-     for every task, the behaviour it adds or changes in the normal case, each error path, and the edge cases of its inputs (empty, large, duplicate, concurrent, unauthorised, malformed, where they apply); \
-     regressions: the existing behaviour around every file the tasks touch that must not change, tied to the existing tests when they cover it and to a new command when they do not; \
-     the general set found in the repository: build, the test suites, lint, types, formatting, each as its own check; \
-     one check per rule of every selected skill that applies to the change; \
-     for a user-facing change, each state of the surface (loading, empty, failure, loaded), narrow width, and the visible check; \
-     for an API change, each response field and status, compatibility with existing clients, and the request-based check; \
-     for performance work, the metric, and guardrails for correctness and for the other paths that share the changed code. \
-     Keep each check one statement and cheap to run: many checks may share one command (a test suite run once verifies every check that names it), and checks that share a command name the same command verbatim.";
+const COVERAGE: &str = "Choose the checks that matter most: \
+     what the request asks for, one check per requirement or constraint, quoting the requirement in the check's detail; \
+     the error or edge case most likely to break in each task (the others belong in the tests the task writes); \
+     the existing behaviour most at risk, through the existing tests that cover it; \
+     the repository's own build, test suite, lint and types, where it has them; \
+     a rule of a selected skill that the change could break; \
+     for a user-facing change, the visible check; for an API change, the request-based check; \
+     for performance work, the metric and one guardrail for correctness. \
+     Keep each check one statement and cheap to run: checks that share a command name the same command verbatim, and it runs once.";
 /// A standing check the plan links but cannot change: the preset's, or the
 /// Record step's replay checks.
 fn standing(check: &ThreadFlowCheck) -> bool {
@@ -49,15 +53,37 @@ fn standing(check: &ThreadFlowCheck) -> bool {
 }
 
 /// The owner's verification ladder, strongest rung first.
-const LADDER: &str = "Walk the verification ladder from the top: for everything that must hold, write the check on the highest rung the repository supports or can cheaply gain in this change, and set method to that rung. \
+const LADDER: &str = "Walk the verification ladder from the top: write each check on the highest rung the repository supports or can cheaply gain in this change, and set method to that rung. \
      shape: types that make illegal states unrepresentable, deep modules and clear boundaries, codemods that edit the syntax tree, deleting dead code and legacy APIs (usually tasks, not checks). \
      static: type checking, custom lint rules, formatters, architecture, import-boundary and dependency rules, dead-code and unused-export detection. \
-     test: integration and end-to-end tests over unit tests, snapshot and golden tests, property-based tests and fuzzing, model-based, differential and contract tests, mutation testing. \
+     test: integration and end-to-end tests over unit tests, snapshot and golden tests, property-based tests and fuzzing, model-based, differential and contract tests. \
      formal: model checking, proof assistants, SMT solvers, design by contract; only where the repository already uses them or the problem is a protocol or invariant examples cannot cover. \
      runtime: assertions and invariants, deterministic simulation, record and replay, tracing. \
      loop: CI gates, hermetic builds, fast test loops, evals. \
      judgment: rules, skills, prompts and code review, only for what no tool above can decide; say why in why_judgment. \
      A task may add the means of verification (a property test, a lint rule, a contract test) when the change warrants it. Use the verification inventory from the prior phases.";
+
+/// The approved checks fix task `id` must leave passing.
+fn must_keep(id: &str, checks: &[ThreadFlowCheck]) -> String {
+    let kept: Vec<String> = (checks.iter())
+        .filter(|c| {
+            !c.task_ids.iter().any(|t| t == id)
+                && c.kind != CheckKind::Human
+                && matches!(c.status, CheckStatus::Passed | CheckStatus::Pending)
+        })
+        .map(|c| match &c.command {
+            Some(command) => format!("- {}: `{}`", clip(&c.title, 200), clip(command, 600)),
+            None => format!("- {}", clip(&c.title, 200)),
+        })
+        .collect();
+    if kept.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nA person approved these checks and they must still pass after your fix. If the fix cannot be made without breaking one, leave that part and say so in your summary; run the ones your change can affect:\n{}",
+        clip(&kept.join("\n"), 16_000)
+    )
+}
 
 impl Stage<'_> {
     pub(super) async fn make_tasks(&self) -> Result<Option<String>> {
@@ -146,7 +172,7 @@ impl Stage<'_> {
             };
             format!(
                 "QUICK: this is a small change. Be brief and say each thing once. {first} Use one task unless parts are truly independent; its description is what to do, in a few sentences.\n\
-                 Checklist: one check for each thing the request asks for, the edge or error case most likely to break, one for existing behaviour that must stay as it is, and the full test suite. Usually 3 to 7 in all; do not split one behaviour over several. Leave out every field that adds nothing to the title, and leave method and why_judgment out.\n\
+                 Checklist: one check for each thing the request asks for, the edge or error case most likely to break, one for existing behaviour that must stay as it is, and the full test suite. Usually 3 to 7 in all; do not split one behaviour over several. Leave out every field that adds nothing to the title, and leave method and why_judgment out. {READABLE}\n\
                  {limit}\n\
                  Each check must fail if the work were broken. Selected skills ({skills}): one check for each rule that applies, with skill set to its name. {measured} A change to a web page or an API gets one ui or api check of it (an api check's requests go to {{{{base_url}}}}, each with an assertion); a command-line tool's output is a command check, never a terminal capture."
             )
@@ -162,7 +188,7 @@ impl Stage<'_> {
              {limit}\n\
              Kinds: command (a command exits 0), api (a request returns the stated fields), ui (a behaviour shown by captured images or an HTML snapshot), metric (a measured number meets a target), inspect (an independent agent confirms it by reading the code and cites file and line), human (only the person can judge). Priority says how much a failing check is worth fixing; every check is still verified.\n\
              Apply one test to every check: would this check fail if the work were broken? Rewrite or drop any check that would not.\n\
-             {COVERAGE}\n{LADDER}"
+             {COVERAGE}\n{READABLE}\n{LADDER}"
             )
         };
         let base_prompt = format!(
@@ -659,8 +685,8 @@ impl Stage<'_> {
         let prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. CHECKLIST COVERAGE REVIEW: read the request, the blueprint's tasks and its checklist below, and return ONLY what is missing or unfalsifiable as one JSON object: \
              {{summary, checklist: [{{title, detail, kind, priority, command: one command whose exit code is the verdict, never one that starts a service, how, expect, skill, metric, {API_REQUESTS}, method, why_judgment, tasks: [0-based task indexes it concerns], replaces: the index of the existing check it replaces}}], revert: [indexes of high-priority test checks whose test would still pass with the change reverted]}}.\n\
-             Add a check for each case the rules below call for that the checklist misses. Replace a check that would still pass if the work were broken, and a judgment check a tool could decide, with one that fails. Return an empty checklist when nothing is missing; never repeat a check that is there.\n\
-             {COVERAGE}\n{limit}\n{LADDER}\n{presets}Tasks: {rows}\nChecklist: {checks}",
+             Add a check only where something the request asks for has none: a list that already covers it stays as it is. Replace a check that would still pass if the work were broken, and a judgment check a tool could decide, with one that fails. Return an empty checklist when nothing is missing; never repeat a check that is there.\n\
+             {COVERAGE}\n{READABLE}\n{limit}\n{LADDER}\n{presets}Tasks: {rows}\nChecklist: {checks}",
             limit = self.check_limit(),
         );
         let call = Call::new(AgentRole::PlanReviewer, "task-list-coverage", &prompt)
@@ -959,6 +985,9 @@ impl Stage<'_> {
         if let Some(notes) = &task.review_notes {
             use std::fmt::Write as _;
             let _ = write!(prompt, "\nReview changes requested: {}", clip(notes, 4000));
+        }
+        if fix {
+            prompt.push_str(&must_keep(id, &flow_checks));
         }
         prompt.push_str("\nReturn skill_checks including concrete evidence for every required skill and its evaluation (if enabled). Use only the listed ownership.");
         let role = if fix {

@@ -1893,7 +1893,8 @@ published on the streaming path, never through the internal bus.
   provider named it (`claude-opus-5-6` for a turn asked for `opus`). `provider_turn.turn_token_usage.cost_usd` is what the turn
   cost where the provider says (Claude `total_cost_usd`, ACP
   `usage_update.cost`, pi `usage.cost.total` — each the difference of a
-  running total). A `dynamic_tool` item may list `image_files` (paths served
+  running total). `session_cost_usd` (Claude) is that running total itself,
+  which a resumed session goes on from; never add it up. A `dynamic_tool` item may list `image_files` (paths served
   by api.md `GET …/items/{item_id}/images/{n}`). Streaming upserts of one item arrive at most once
   per 50 ms (always the latest text). A failed tool item
   (`command_execution`, `dynamic_tool`, `web_search`, `file_change`) carries
