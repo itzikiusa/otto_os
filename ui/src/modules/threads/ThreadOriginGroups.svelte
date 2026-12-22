@@ -35,6 +35,19 @@
     const ids = new Set(g.items.map((s) => s.id));
     return g.items.filter((s) => !ids.has(threadParentId(s) ?? '')).length;
   };
+  /** What a folded group's note rolls up: one thread per run (the one that needs
+   *  you, else its lead), so it counts runs; an agent's own failure is its run's to handle. */
+  const noteItems = (g: OriginGroup): Session[] => {
+    if (!g.nested) return g.items;
+    const byRun = new Map<string, Session>();
+    const ids = new Set(g.items.map((s) => s.id));
+    for (const s of g.items) {
+      const parent = threadParentId(s);
+      const run = parent && ids.has(parent) ? parent : s.id;
+      if (!byRun.has(run) || threadNeedsYou(s.id) || (run === s.id && !threadNeedsYou(byRun.get(run)!.id))) byRun.set(run, s);
+    }
+    return [...byRun.values()];
+  };
   /** A run that needs you first, then the newest; its agents fold under it. */
   const rowsOf = (g: OriginGroup): FamilyRow[] => g.nested
     ? inboxOrder(g.items, (s) => (!s.archived && threadNeedsYou(s.id) ? 0 : 1), threadParentId, folds.isFolded)
@@ -69,7 +82,7 @@
       <button type="button" class="ssh-btn og-toggle" aria-expanded={expanded} onclick={() => (open = { ...open, [g.key]: !expanded })}>
         <span class="og-disclosure"><Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={12} /></span>
         <span class="ssh-title">{g.label}</span>
-        {#if !expanded}<ThreadGroupNote items={g.items} testid="threads-group-note-{g.key}" />{/if}
+        {#if !expanded}<ThreadGroupNote items={noteItems(g)} testid="threads-group-note-{g.key}" />{/if}
         <span class="ssh-count og-count" aria-label={plural(count, g.nested ? 'run' : 'thread')}>{count}</span>
       </button>
     </div>
