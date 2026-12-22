@@ -19,7 +19,7 @@ const target = (over: Record<string, unknown> = {}) => ({
 function setup(over: Record<string, unknown> = {}) {
   const c = componentFunctions(new URL('../src/modules/factory/flows/SecurityReviewSetup.svelte', import.meta.url), ['load', 'follow', 'apply', 'act', 'showSaved'], {
     ...sr, workspaceId: 'w1', targets: [target()], cfg: { targets: [{ target_id: 't1', primary: 'p1', secondary: null }] }, loading: false, busy: false, error: '', failure: null,
-    targetForm: null, profileForm: null, formNote: null, gone: '', confirming: null, loadReqId: 0, followSeq: 0, owed: false, actions: 0, loadErrorText: String,
+    targetForm: null, profileForm: null, formNote: null, profileNote: null, gone: '', confirming: null, loadReqId: 0, followSeq: 0, owed: false, actions: 0, loadErrorText: String,
     listSecurityTargets: async () => [target({ name: 'gateway 2' })], ...over,
   });
   return c;
@@ -68,7 +68,7 @@ test('a login test elsewhere does not touch the open form', async () => {
   });
   await c.follow();
   assert.equal(c.profileForm.draft.value, 'typed');
-  assert.equal(c.formNote, null);
+  assert.equal(c.profileNote, null);
 });
 
 test('a form whose object was deleted makes it again; an account asks for its secret', async () => {
@@ -78,7 +78,23 @@ test('a form whose object was deleted makes it again; an account asks for its se
 
   const p = setup({ profileForm: { targetId: 't1', draft: sr.profileDraft(account()) }, listSecurityTargets: async () => [target({ profiles: [] })] });
   await p.follow();
-  assert.deepEqual(plain([p.profileForm.draft.id, p.profileForm.draft.has_secret, p.formNote]), [null, false, 'deleted']);
+  assert.deepEqual(plain([p.profileForm.draft.id, p.profileForm.draft.has_secret, p.profileNote]), [null, false, 'deleted']);
+});
+
+test('with both forms open each follows its own object', async () => {
+  const other = target({ id: 't2', name: 'shop', profiles: [account({ id: 'p2', target_id: 't2', name: 'bob' })] });
+  const c = setup({
+    targets: [target(), other], targetForm: { ...sr.targetDraft(target()), name: 'mine' }, profileForm: { targetId: 't2', draft: sr.profileDraft(other.profiles[0]) },
+    listSecurityTargets: async () => [other],
+  });
+  await c.follow();
+  await c.follow();
+  assert.equal(c.formNote, 'deleted');
+  assert.deepEqual(plain([c.profileForm.draft.id, c.profileForm.draft.has_secret, c.profileNote]), ['p2', true, null], 'the account still exists');
+  c.listSecurityTargets = async () => [{ ...other, profiles: [{ ...other.profiles[0], name: 'bobby' }] }];
+  await c.follow();
+  assert.equal(c.profileForm.draft.name, 'bobby');
+  assert.equal(c.formNote, 'deleted');
 });
 
 test('addresses under review are dropped when the host moved, and kept otherwise', async () => {
