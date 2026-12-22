@@ -284,7 +284,7 @@
 {/snippet}
 {#snippet filters()}
   <div class="filters">
-    <select aria-label="Filter history by result" title="Filter the loaded results" bind:value={pageState.historyOutcome}>
+    <select class="input" aria-label="Filter history by result" title="Filter the loaded results" bind:value={pageState.historyOutcome}>
       <option value="all">All results</option>
       <option value="failed">Failed</option>
       <option value="succeeded">2xx success</option>

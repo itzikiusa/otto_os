@@ -763,7 +763,7 @@
   .segmented.view { align-self: center; }
   .body-tools { display: inline-flex; align-items: center; gap: 6px; }
   .rbody { flex: 1; min-height: 0; overflow: auto; padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
-  .filter { display: flex; align-items: center; gap: 6px; height: 32px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
+  .filter { display: flex; align-items: center; gap: 6px; height: 32px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--control-border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
   .filter:focus-within { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .filter input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); outline: none; }
   .filter input::placeholder { color: var(--text-dim); opacity: 1; }

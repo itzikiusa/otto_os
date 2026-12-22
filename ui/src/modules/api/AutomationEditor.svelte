@@ -440,7 +440,7 @@
             {chipLabel} · {passedCount}/{showRun.steps.length}
           </button>
         {/if}
-        <button class="btn small" onclick={() => void save()} disabled={!canEdit || !dirty || apiClient.running} title="Save automation (⌘S)">Save</button>
+        <button class="btn small" onclick={() => void save()} disabled={!canEdit || !dirty || apiClient.running} title={!canEdit ? 'You have viewer access' : !dirty ? 'No unsaved changes' : 'Save automation (⌘S)'}>Save</button>
         {#if liveRunActive && liveRun}
           <button class="btn small" onclick={() => void stopRun(liveRun.id)} disabled={stopping} data-testid="automation-stop" title="Stop the active run — steps already sent stay sent"><Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop run'}</button>
         {/if}
@@ -471,7 +471,7 @@
     <details class="disclosure">
       <summary>Run once per data row (advanced)</summary>
       <p class="hint">A JSON array of objects. Each object runs every step once, with its keys available as <code>{'{{variables}}'}</code> on top of the environment. Values stay in memory. Up to 1 MiB and 1,000 requests per run.</p>
-      <textarea dir="ltr" class="input mono" aria-label="Dataset rows" rows="4" bind:value={datasetText} placeholder={'[{"customer_id":"cus_1"},{"customer_id":"cus_2"}]'} disabled={apiClient.running}></textarea>
+      <textarea dir="ltr" class="input mono grow" style:--min-rows={6} aria-label="Dataset rows" bind:value={datasetText} placeholder={'[{"customer_id":"cus_1"},{"customer_id":"cus_2"}]'} disabled={apiClient.running}></textarea>
       {#if datasetError}<p class="err" use:announceShown={{ text: datasetError, assertive: true }}>{datasetError}</p>{/if}
     </details>
 

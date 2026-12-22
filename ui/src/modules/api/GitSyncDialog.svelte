@@ -96,7 +96,7 @@
     <div class="field">
       <label for="git-repo">Repository</label>
       <select id="git-repo" class="input" bind:value={repoId}>
-        {#each repos as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
+        {#each repos as r (r.id)}<option value={r.id}>{r.name} · {r.path}</option>{/each}
       </select>
     </div>
     <div class="field">
