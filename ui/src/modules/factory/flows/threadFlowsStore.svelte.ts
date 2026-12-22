@@ -5,6 +5,7 @@
 // socket resync (events may have been lost), refetch that run's snapshot.
 // Loaded only with the lazy run pages, so no page's first paint carries it.
 import { appLive, onLive, type LiveEvent } from '../../../lib/live';
+import { withStepWords } from '../../../lib/flowWords';
 import { loadErrorText } from '../../../lib/loadError';
 import { syncResource } from '../../../lib/resourceSync';
 import * as flowsApi from '../../../lib/api/thread-flows';
@@ -96,7 +97,8 @@ class ThreadFlowsStore {
   }
 
   private put(snap: FlowRunSnapshot): void {
-    this.snapshots = { ...this.snapshots, [snap.run.id]: snap };
+    const steps = withStepWords(snap.steps);
+    this.snapshots = { ...this.snapshots, [snap.run.id]: steps === snap.steps ? snap : { ...snap, steps } };
   }
 
   /** Refetch one run (coalesced). Null when it failed (`errorFor` says why). */

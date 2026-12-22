@@ -144,20 +144,4 @@ export function reportMarkdown(md: string): string {
     .replace(/Fix the cause above and start a new run;/g, 'Fix the cause above, then press Continue;');
 }
 
-/** An engine job's label as people read it. The engine names a job "<step> ·
- *  <key>" ("Plan & Architecture · planner-0"): a key that says who works reads
- *  as that, any other machine key (ids, digests, rounds) leaves the step. */
-export function agentTitle(label: string): string {
-  const at = label.indexOf(' · ');
-  if (at < 0) return label;
-  const step = label.slice(0, at);
-  const job = label.slice(at + 3).trim();
-  const planner = /^planner-(\d+)$/.exec(job);
-  if (planner) return `${step} · Planner${planner[1] === '0' ? '' : ` ${Number(planner[1]) + 1}`}`;
-  const scanner = /^discovery-\d+-(\d+)$/.exec(job);
-  if (scanner) return `${step} · Scanner ${scanner[1]}`;
-  const lens = /^lens-\d+-(.+)$/.exec(job);
-  if (lens) return `${step} · ${lens[1].replace(/[-_]/g, ' ')}`;
-  if (/^(verifier|triage)-/.test(job)) return `${step} · Verifier`;
-  return /^\S*[-_:]\S*$/.test(job) ? step : label;
-}
+export { agentTitle } from '../../flowWords.ts';

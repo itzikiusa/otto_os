@@ -9,6 +9,7 @@
   import { knownThread } from '../threadReveal';
   import { threads } from '../threadsStore.svelte';
   import { threadsChrome } from '../threadsChrome.svelte';
+  import { isEnginePrompt } from '../../../lib/flowWords';
   import { childOf, firstLine } from './childThreads';
   import { councilOf } from './council';
   import { runtimeThreads } from './runtimeThreads.svelte';
@@ -44,6 +45,8 @@
   const task = $derived.by(() => {
     const first = runtimeViews.projections[threadId]?.items.find((i) => i.type === 'user_message');
     if (first?.type !== 'user_message') return '';
+    // A run's agent is already named by its title.
+    if (isEnginePrompt(first.text)) return null;
     return firstLine(messageAttribution(first.text)?.body ?? first.text);
   });
 </script>
