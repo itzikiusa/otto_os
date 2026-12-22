@@ -77,6 +77,8 @@
   const PAGE = 200;
   const MAX_PAGE = 1000;
   let refreshing = false;
+  /** The list changed under an action or a "Load more" here: read it after. */
+  let missed = false;
   let generation = 0;
   let moreSeq = 0;
   let destroyed = false;
@@ -89,7 +91,8 @@
    *  loaded, with no loading state, and keeps them when it fails. */
   async function load(background = false): Promise<boolean> {
     // Let "Load more" finish: replacing its list would drop the page it adds.
-    if (background && loadingMore) return true;
+    if (background && loadingMore) { missed = true; return true; }
+    missed = false;
     // Overtaking a load that still shows its skeleton means finishing it.
     const quiet = background && !loading;
     const request = ++generation;
@@ -122,6 +125,11 @@
     }
   }
 
+  async function follow(): Promise<boolean> {
+    if (busy.size || bulkBusy) { missed = true; return true; }
+    return load(true);
+  }
+
   /** Does this event need the list read again? A status flip is applied to
    *  its row instead: a working agent sends many. */
   function onSessionEvent(ev: LiveEvent): boolean {
@@ -137,7 +145,7 @@
   // Session events reach the owner, their workspace's admins and root; for
   // anyone else who may open this page the read every 30 s is what follows.
   usePageLiveQuery({
-    run: () => (busy.size || bulkBusy ? true : load(true)),
+    run: follow,
     on: ['session_status', 'session_created', 'session_removed', 'session_renamed', 'session_archive_changed'],
     match: onSessionEvent,
     fallbackMs: 30_000,
@@ -159,7 +167,10 @@
     } catch (e) {
       if (generation === request && seq === moreSeq) toastError('Couldn’t load more sessions', e);
     } finally {
-      if (generation === request && seq === moreSeq) loadingMore = false;
+      if (generation === request && seq === moreSeq) {
+        loadingMore = false;
+        if (missed) void load(true);
+      }
     }
   }
 
@@ -219,6 +230,7 @@
     } catch (e) {
       if (typeof destroyed === 'boolean' && destroyed) return;
       toastError(`Couldn’t terminate “${title}”`, e);
+      if (missed) void load(true); // an action that worked reads it anyway
     }
   }
 
@@ -237,6 +249,7 @@
     } catch (e) {
       if (typeof destroyed === 'boolean' && destroyed) return;
       toastError(`Couldn’t delete “${title}”`, e);
+      if (missed) void load(true);
     }
   }
 

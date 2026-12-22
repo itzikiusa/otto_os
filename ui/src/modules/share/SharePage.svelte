@@ -272,7 +272,7 @@
     // Pause background rechecks while the tab is hidden; run one catch-up check on return.
     const poller = pollWhileVisible(
       (signal) => recheckAccess(signal),
-      { ms: 15_000, immediate: false },
+      { ms: 15_000, immediate: false, maxBackoff: 4 },
     );
     const onFocus = (): void => poller.now({ background: true });
     window.addEventListener('focus', onFocus);
