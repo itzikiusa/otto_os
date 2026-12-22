@@ -67,19 +67,26 @@ test('an event that lands while the list loads is newer than it', async () => {
 
 test('the Factory badge counts items that need you and earlier runs that wait; a failed one is not counted', async () => {
   const s = liveStub();
-  const factoryNeeds = { items: 0, runs: 0, working: 0 };
-  let items = [{ state: 'needs_you' }, { state: 'failed' }, { state: 'running' }, { state: 'failing' }, { state: 'paused' }];
+  const factoryNeeds = { items: 0, runs: 0, working: 0, workingRuns: [] as string[] };
+  const counts = () => ({ items: factoryNeeds.items, runs: factoryNeeds.runs, working: factoryNeeds.working });
+  const asked: string[] = [];
+  let items = [{ id: 'n', state: 'needs_you' }, { id: 'f', state: 'failed' }, { id: 'a', state: 'running' }, { id: 'b', state: 'failing' }, { id: 'p', state: 'paused' }];
   let runs = [{ run_id: 'r1', status: 'waiting_input' }, { run_id: 'r2', status: 'failed' }];
   const { followFactoryNeeds } = loadSource(new URL('../src/lib/stores/factoryNeedsLive.svelte.ts', import.meta.url), {
     svelte: { untrack: (f: () => unknown) => f() },
-    '../api/factory': { listFactoryItems: async () => ({ items }), listEarlierRuns: async () => ({ runs }) },
+    '../api/factory': { listFactoryItems: async () => ({ items }), getFactoryItem: async (id: string) => { asked.push(id); return { flow_run_id: id === 'b' && asked.length < 3 ? null : `run-${id}` }; }, listEarlierRuns: async () => ({ runs }) },
     '../live': s.module,
     './auth.svelte': {}, './workspace.svelte': {}, './factoryNeeds.svelte': { factoryNeeds },
   });
   const stop = followFactoryNeeds('w1');
   const load = () => Promise.all(s.queries.map((q) => q.run()));
   await load();
-  assert.deepEqual(factoryNeeds, { items: 1, runs: 1, working: 2 }, 'working items count in the status bar');
+  assert.deepEqual(counts(), { items: 1, runs: 1, working: 2 }, 'working items count in the status bar');
+  assert.equal(factoryNeeds.workingRuns.join(), 'run-a', 'the runs behind them; b has none yet');
+  await load();
+  assert.equal(factoryNeeds.workingRuns.join(), 'run-a,run-b');
+  await load();
+  assert.equal(asked.join(), 'a,b,b', 'a known run is not asked for again');
 
   const [itemQuery, runQuery] = s.queries;
   assert.equal(itemQuery.match!({ workspace_id: 'w1', item_id: 'i1' }), true);
@@ -93,9 +100,10 @@ test('the Factory badge counts items that need you and earlier runs that wait; a
   items = [];
   runs = [];
   await load();
-  assert.deepEqual(factoryNeeds, { items: 0, runs: 0, working: 0 });
-  items = [{ state: 'needs_you' }];
+  assert.deepEqual(counts(), { items: 0, runs: 0, working: 0 });
+  assert.equal(factoryNeeds.workingRuns.length, 0);
+  items = [{ id: 'n', state: 'needs_you' }];
   await load();
   stop();
-  assert.deepEqual(factoryNeeds, { items: 0, runs: 0, working: 0 }, 'another workspace starts from nothing');
+  assert.deepEqual(counts(), { items: 0, runs: 0, working: 0 }, 'another workspace starts from nothing');
 });

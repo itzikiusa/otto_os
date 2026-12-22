@@ -191,10 +191,11 @@ test('a list older than an event does not undo it', async () => {
 test('every "N working" adds the structured threads', () => {
   assert.match(src('lib/stores/workspace.svelte.ts'), /threadsWorkingCount: number = \$derived\([^\n]*runtimeWorking\.count\(this\.needsYou\)/);
   for (const [file, needle] of [
-    ['shell/StatusBar.svelte', /ws\.threadsWorkingCount/],
-    ['shell/NavNow.svelte', /ws\.threadsWorkingCount/],
-    ['shell/installShell.svelte.ts', /ws\.threadsWorkingCount/],
-    ['modules/home/boxes/SessionsBox.svelte', /ws\.threadsWorkingCount/],
+    ['lib/workingNow.ts', /ws\.threadsWorkingCount/],
+    ['shell/StatusBar.svelte', /workingNow\(\)/],
+    ['shell/NavNow.svelte', /workingNow\(\)/],
+    ['shell/installShell.svelte.ts', /workingNow\(\)/],
+    ['modules/home/boxes/SessionsBox.svelte', /workingNow\(\)/],
     ['modules/ide/editor/IdeStatusStrip.svelte', /ws\.threadsWorkingCount/],
     ['modules/home/today.svelte.ts', /runtimeWorking\.list\(/],
     ['shell/NavWorkspace.svelte', /runtimeWorking\.list\(/],

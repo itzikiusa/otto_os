@@ -14,10 +14,7 @@
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
   import { toasts } from '../lib/toast.svelte';
   import { barStore } from '../lib/stores/bar.svelte';
-  import { ws } from '../lib/stores/workspace.svelte';
-  import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
-  import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
-  import { factoryNeeds } from '../lib/stores/factoryNeeds.svelte';
+  import { workingNow, workingPlaces } from '../lib/workingNow';
   import { auth } from '../lib/stores/auth.svelte';
   import { events } from '../lib/events.svelte';
   import { pageChrome } from '../lib/stores/pageChrome.svelte';
@@ -46,25 +43,10 @@
   });
   const listener = $derived(listenerIndicator(auth.meta?.network_listener, daemonStatus.posture));
 
-  const sessionsWorking = $derived(ws.workingCount);
-  const personalAgentsWorking = $derived(agentRunsWorking.countBeside(runtimeWorking.list(ws.needsYou)));
-  const threadsWorking = $derived(ws.threadsWorkingCount);
-  const wfWorking = $derived(
-    ws.activeWorkflowRuns.filter(
-      (r) =>
-        r.overview?.state !== 'paused' &&
-        !(r.overview ? ['needs_you', 'blocked', 'exhausted'].includes(r.overview.state) : r.waiting_approval),
-    ).length,
-  );
-  const totalWorking = $derived(sessionsWorking + personalAgentsWorking + threadsWorking + wfWorking + factoryNeeds.working);
+  const now = $derived(workingNow());
 
   function onWorkingClick(e: MouseEvent): void {
-    const active: { label: string; icon: string; count: number; route: string }[] = [];
-    if (sessionsWorking > 0) active.push({ label: 'Agents', icon: 'terminal', count: sessionsWorking, route: 'agents' });
-    if (personalAgentsWorking > 0) active.push({ label: 'Personal Agents', icon: 'sparkle', count: personalAgentsWorking, route: 'personal-agents' });
-    if (threadsWorking > 0) active.push({ label: 'Threads', icon: 'threads', count: threadsWorking, route: 'threads' });
-    if (wfWorking > 0) active.push({ label: 'Workflows', icon: 'split', count: wfWorking, route: 'workflows' });
-    if (factoryNeeds.working > 0) active.push({ label: 'Factory', icon: 'layers', count: factoryNeeds.working, route: 'factory' });
+    const active = workingPlaces(now);
     if (active.length <= 1) {
       router.go(active[0]?.route ?? 'agents');
       return;
@@ -122,8 +104,8 @@
       onclick={onWorkingClick}
       title={live ? 'Working activity — click to jump' : 'Working activity (last known — reconnecting) — click to jump'}
     >
-      <span class="working-dot" class:on={totalWorking > 0} class:stale={!live} aria-hidden="true"></span>
-      All activity · {totalWorking} working
+      <span class="working-dot" class:on={now.total > 0} class:stale={!live} aria-hidden="true"></span>
+      All activity · {now.total} working
     </button>
     <span class="sr-only" role="status" aria-live="polite">
       {triage.items.length > 0 ? `${triage.items.length} ${triage.items.length === 1 ? 'needs' : 'need'} you` : ''}

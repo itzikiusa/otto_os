@@ -5,10 +5,11 @@
 // the runtime events. Which thread works is lib/runtimeAgents.ts's rule.
 import type { Id, RuntimeEvent, RuntimeSession } from '../api/types';
 import { api } from '../api/client';
+import { factoryRunId } from '../factoryRuns.ts';
 import { personalAgentOf } from '../personalAgentBadges.ts';
 import { runtimeWorks } from '../runtimeAgents.ts';
 
-type Row = Pick<RuntimeSession, 'id' | 'title' | 'provider' | 'workspace_id' | 'cwd' | 'last_active_at'> & { personal_agent?: string };
+type Row = Pick<RuntimeSession, 'id' | 'title' | 'provider' | 'workspace_id' | 'cwd' | 'last_active_at'> & { personal_agent?: string; run_id?: string };
 type Work = Pick<RuntimeSession, 'status' | 'background_tasks'>;
 interface Known { row: Row; seq: number; work: Work }
 
@@ -65,7 +66,7 @@ class RuntimeWorking {
       listed.add(r.id);
       this.unlisted.delete(r.id);
       const { id, title, provider, workspace_id, cwd, last_active_at, status, background_tasks } = r;
-      const row = { id, title, provider, workspace_id, cwd, last_active_at, personal_agent: personalAgentOf(r.meta) ?? undefined };
+      const row = { id, title, provider, workspace_id, cwd, last_active_at, personal_agent: personalAgentOf(r.meta) ?? undefined, run_id: factoryRunId(r) ?? undefined };
       const had = this.known.get(id);
       // An event that arrived first knows better than this list.
       if (had && had.seq > r.last_sequence) this.known.set(id, { ...had, row });

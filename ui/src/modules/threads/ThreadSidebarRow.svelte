@@ -30,7 +30,8 @@
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import { councilOf } from './runtime/council';
   import { inboxClass, statusWord, subagentWord, threadInboxClass, threadScrollRoot } from './threadInbox';
-  import { flowPresetName, isFlowRootSession, threadOrigin, threadParentId } from './threadOrigins';
+  import { isFlowRootSession } from '../../lib/factoryRuns.ts';
+  import { flowPresetName, threadOrigin, threadParentId } from './threadOrigins';
   import { threadsChrome } from './threadsChrome.svelte';
   import { wordTone } from '../../lib/statusWords';
   import { childRollup, familyCountLabel } from './runtime/childThreads';

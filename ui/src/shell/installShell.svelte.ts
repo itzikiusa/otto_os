@@ -26,6 +26,7 @@ import { installFieldHistoryGuard } from '../lib/fieldHistory';
 import { liveQuery } from '../lib/live';
 import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
 import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
+import { workingNow } from '../lib/workingNow';
 import { reloadAgentRuns, reloadThreadWork } from '../lib/stores/workResync';
 import { registerBrowserView } from '../lib/browserPort';
 import { registerSqlResults } from '../lib/sqlResultsPort';
@@ -104,7 +105,7 @@ export function installShell(deps: PaletteDeps): () => void {
     $effect(() => {
       if (auth.phase !== 'ready') return;
       const counts = trayStatusCounts({
-        running: ws.workingCount + ws.threadsWorkingCount,
+        running: workingNow().listed,
         notices: notifications.displayed,
         approvalsCount: triage.activeApprovals.length,
       });

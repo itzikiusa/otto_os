@@ -19,7 +19,7 @@
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import StatusDot from '../../lib/components/StatusDot.svelte';
   import ThreadSubagentsStrip from './ThreadSubagentsStrip.svelte';
-  import { factoryRunId } from './threadOrigins';
+  import { factoryRunId } from '../../lib/factoryRuns.ts';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { events } from '../../lib/events.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';

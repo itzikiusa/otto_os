@@ -11,7 +11,8 @@ import { toasts } from '../../lib/toast.svelte';
 import { bulkFailureText, ws } from '../../lib/stores/workspace.svelte';
 import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { reviveLegacyThread } from './threadMenu';
-import { isFlowRootSession, threadParentId } from './threadOrigins';
+import { isFlowRootSession } from '../../lib/factoryRuns.ts';
+import { threadParentId } from './threadOrigins';
 import { threads } from './threadsStore.svelte';
 import { threadMeta } from './threadMeta.svelte';
 

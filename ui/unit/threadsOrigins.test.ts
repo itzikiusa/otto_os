@@ -5,9 +5,12 @@ import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 import { linkedChildren } from '../src/modules/threads/runtime/council.ts';
 import { openDescendants } from '../src/modules/threads/threadClosePlan.ts';
-import type { RuntimeSession } from '../src/lib/api/types';
+import { factoryRunId as runIdOf } from '../src/lib/factoryRuns.ts';
+import type { RuntimeSession, Session } from '../src/lib/api/types';
 
-const { threadOrigin, threadParentId, originGroups, factoryRunId, EMBEDDED_THREAD_SOURCES } = loadSource(
+const factoryRunId = (s: { id: string; meta: Record<string, unknown> } | null) => runIdOf(s as Pick<Session, 'id' | 'meta'> | null);
+
+const { threadOrigin, threadParentId, originGroups, EMBEDDED_THREAD_SOURCES } = loadSource(
   new URL('../src/modules/threads/threadOrigins.ts', import.meta.url),
   {},
   {},

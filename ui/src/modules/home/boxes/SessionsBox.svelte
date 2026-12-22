@@ -16,6 +16,7 @@
   import { router } from '../../../lib/router.svelte';
   import { events } from '../../../lib/events.svelte';
   import { sessionState, type SessionStateInfo } from '../../../lib/status';
+  import { workingNow } from '../../../lib/workingNow';
   import type { Session } from '../../../lib/api/types';
   import { rel } from '../../../lib/stores/now.svelte';
   import type { HomeBox } from '../home.svelte';
@@ -45,7 +46,7 @@
   const threadIds = $derived(new Set(threads.map((s) => s.id)));
   const sessions = $derived(sessionRoster(ws.plainAgentSessions, threads, stateOf));
   const idle = $derived(sessions.filter(({ session: s }) => (ws.statusMap[s.id] ?? s.status) === 'idle').length);
-  const working = $derived(ws.workingCount + (ws.threadsWorkingCount ?? 0));
+  const working = $derived(workingNow().listed);
   const needsYou = $derived(ws.needsYouCount + (ws.threadsNeedsYouCount ?? 0));
   // Runtime threads waiting on a person are counted, not listed: one row.
   const moreThreads = $derived(unlistedWaiting(ws.threadsNeedsYouCount, threads.filter((s) => ws.needsYou[s.id] === true).length));
