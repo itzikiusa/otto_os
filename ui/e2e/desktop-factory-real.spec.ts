@@ -367,3 +367,86 @@ test('a security review is set up in the form, and its run gets the confirmed ta
     await ctx.dispose();
   }
 });
+
+/** The page's event socket, still the daemon's own, that a test can cut. */
+async function cuttableSocket(page: Page): Promise<{ cut: () => Promise<void>; mend: () => void }> {
+  const open = new Set<{ close: () => Promise<void> }>();
+  let down = false;
+  await page.routeWebSocket('**/ws/events*', (socket) => {
+    if (down) return void socket.close();
+    socket.connectToServer();
+    open.add(socket);
+  });
+  return {
+    cut: async () => {
+      down = true;
+      await Promise.all([...open].map((s) => s.close()));
+      open.clear();
+    },
+    mend: () => (down = false),
+  };
+}
+
+test('an open item follows the daemon from every way in: a link, the form, another workspace, after a lost socket', async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  const f = folders();
+  const { ctx, base } = await apiCtx();
+  const api = `${base}/api/v1`;
+  const ws = (await json(await ctx.post(`${api}/workspaces`, { data: { name: 'Live items', root_path: f.root } }))).id as string;
+  const elsewhere = (await json(await ctx.post(`${api}/workspaces`, { data: { name: 'Another one', root_path: f.elsewhere } }))).id as string;
+  const repo = (await json(await ctx.post(`${api}/workspaces/${ws}/repos`, { data: { path: join(f.root, 'app'), name: 'app' } }))).id as string;
+  const held = async (title: string): Promise<string> =>
+    (await json(await ctx.post(`${api}/workspaces/${ws}/factory/items`, { data: { request: title, title, repo_id: repo, start: false } }))).id;
+  const control = async (id: string, action: string) => json(await ctx.post(`${api}/factory/items/${id}/control`, { data: { action } }));
+  const rename = async (id: string, title: string) => json(await ctx.patch(`${api}/factory/items/${id}`, { data: { title } }));
+  // Events, not the 30 s poll of a page whose socket is down, must bring each change.
+  const soon = { timeout: 8_000 };
+  const state = page.getByTestId('item-state');
+  const socket = await cuttableSocket(page);
+  await page.addInitScript((w) => { if (!localStorage.getItem('otto_workspace')) localStorage.setItem('otto_workspace', w as string); }, ws);
+
+  // A link opened (or the page reloaded): no queue was ever on screen.
+  const linked = await held('Opened from a link');
+  await page.goto(`/#/factory/${linked}`);
+  await expect(page.getByTestId('item-start')).toBeVisible({ timeout: 20_000 });
+  await control(linked, 'stop');
+  await expect(state).toHaveText('Stopped', soon);
+
+  // Created from the form, opened straight away.
+  await page.goto('/#/factory/new');
+  await page.reload();
+  await expect(page.getByTestId('factory-repo')).toContainText('app', { timeout: 20_000 });
+  await page.getByLabel('What should change?').fill('Made in the form');
+  await expect(page.getByTestId('factory-create-hold')).toBeEnabled({ timeout: 15_000 });
+  await page.getByTestId('factory-create-hold').click();
+  await expect(page.getByTestId('item-start')).toBeVisible({ timeout: 20_000 });
+  const made = page.url().split('/').pop()!;
+  await control(made, 'stop');
+  await expect(state).toHaveText('Stopped', soon);
+
+  // An item of one workspace while another one is current, its queue on screen before.
+  await page.evaluate((w) => localStorage.setItem('otto_workspace', w), elsewhere);
+  await page.goto('/#/factory');
+  await page.reload();
+  await expect(page.getByText('No work items yet')).toBeVisible({ timeout: 20_000 });
+  const foreign = await held('Of another workspace');
+  await page.goto(`/#/factory/${foreign}`);
+  await expect(page.getByRole('heading', { name: 'Of another workspace' })).toBeVisible({ timeout: 20_000 });
+  await rename(foreign, 'Renamed meanwhile');
+  await expect(page.getByRole('heading', { name: 'Renamed meanwhile' })).toBeVisible(soon);
+
+  // A change made while the socket was down shows once it is back.
+  await socket.cut();
+  await expect(page.locator('.statusbar')).toContainText('Reconnecting', { timeout: 15_000 });
+  await rename(foreign, 'Renamed while offline');
+  socket.mend();
+  await expect(page.getByRole('heading', { name: 'Renamed while offline' })).toBeVisible({ timeout: 25_000 });
+  await expect(page.locator('.statusbar')).not.toContainText('Reconnecting', { timeout: 25_000 });
+  await control(foreign, 'stop');
+  await expect(state).toHaveText('Stopped', soon);
+
+  await ctx.dispose();
+  expect(errors, errors.join('\n')).toEqual([]);
+});
