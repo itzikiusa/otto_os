@@ -974,7 +974,7 @@ async fn rest_contract_exercises_preset_crud_and_workspace_roles() {
         body::{Body, to_bytes},
         http::{Request, StatusCode},
     };
-    use otto_core::auth::{AuthUser, BoxFuture, RoleChecker};
+    use otto_core::auth::{AuthContext, AuthUser, BoxFuture, RoleChecker};
     use otto_core::domain::{User, WorkspaceRole};
     use tower::ServiceExt;
 
@@ -1023,16 +1023,19 @@ async fn rest_contract_exercises_preset_crud_and_workspace_roles() {
         .await
         .unwrap();
     let run_path = format!("/thread-flows/{}", run.run.id);
-    let router = crate::api_router(Arc::new(TestCtx(svc, Arc::new(Roles)))).layer(Extension(
-        AuthUser(User {
-            id: "editor".into(),
-            username: "editor".into(),
-            display_name: "Editor".into(),
-            is_root: false,
-            disabled: false,
-            created_at: Utc::now(),
-        }),
-    ));
+    let user = User {
+        id: "editor".into(),
+        username: "editor".into(),
+        display_name: "Editor".into(),
+        is_root: false,
+        disabled: false,
+        created_at: Utc::now(),
+    };
+    let unsigned = crate::api_router(Arc::new(TestCtx(svc, Arc::new(Roles))))
+        .layer(Extension(AuthUser(user.clone())));
+    let router = unsigned
+        .clone()
+        .layer(Extension(AuthContext::automation(&user, "test")));
     let request = |method: &str, path: &str, value: Value| {
         router.clone().oneshot(
             Request::builder()
@@ -1068,6 +1071,33 @@ async fn rest_contract_exercises_preset_crud_and_workspace_roles() {
     let added: ThreadFlowCheck =
         serde_json::from_slice(&to_bytes(added.into_body(), 262144).await.unwrap()).unwrap();
     let check_path = format!("{run_path}/checks/{}", added.id);
+    // Without a person's credential nothing of a run is settled.
+    for (method, path, body) in [
+        (
+            "PATCH",
+            check_path.clone(),
+            json!({"status":"not_relevant"}),
+        ),
+        (
+            "POST",
+            format!("{run_path}/control"),
+            json!({"action":"cancel"}),
+        ),
+        (
+            "POST",
+            format!("{run_path}/questions/q/answer"),
+            json!({"answer":"Go"}),
+        ),
+    ] {
+        let asked = Request::builder()
+            .method(method)
+            .uri(&path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let denied = unsigned.clone().oneshot(asked).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
     let patched = request("PATCH", &check_path, json!({"status":"not_relevant"}))
         .await
         .unwrap();
