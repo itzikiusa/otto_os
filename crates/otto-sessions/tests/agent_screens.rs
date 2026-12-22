@@ -1,9 +1,34 @@
 //! `awaits_approval` against real agent CLI screens, captured by
 //! `scripts/capture-agent-screens.sh` into `fixtures/screens/<family>/<state>.txt`
-//! (one terminal row per line). A new file there is picked up on its own.
+//! (one terminal row per line). A new file there also goes into `CAPTURED`.
 
 use otto_sessions::screen::awaits_approval;
 use std::path::Path;
+
+/// Every captured screen, so that a deleted file does not pass unnoticed.
+const CAPTURED: &[(&str, &[&str])] = &[
+    (
+        "agy",
+        &[
+            "approval", "composer", "plain", "question", "trust", "working",
+        ],
+    ),
+    ("claude", &["approval", "composer", "plain", "question"]),
+    (
+        "codex",
+        &["approval", "composer", "plain", "question", "working"],
+    ),
+    (
+        "grok",
+        &[
+            "approval", "composer", "plain", "question", "trust", "working",
+        ],
+    ),
+    (
+        "opencode",
+        &["approval", "composer", "plain", "question", "working"],
+    ),
+];
 
 /// `(family, state, rows)` of every captured screen.
 #[allow(clippy::disallowed_methods)] // sync test: a plain directory walk is fine
@@ -22,8 +47,16 @@ fn fixtures() -> Vec<(String, String, Vec<String>)> {
             ));
         }
     }
-    assert!(!out.is_empty(), "no fixtures under {}", root.display());
     out.sort();
+    let found: Vec<_> = out
+        .iter()
+        .map(|(f, s, _)| (f.as_str(), s.as_str()))
+        .collect();
+    let expected: Vec<_> = CAPTURED
+        .iter()
+        .flat_map(|(family, states)| states.iter().map(move |state| (*family, *state)))
+        .collect();
+    assert_eq!(found, expected, "files under {}", root.display());
     out
 }
 
