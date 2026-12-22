@@ -45,6 +45,7 @@ import type {
   IdeRunConfig, IdeRunState, IdeSearchItem, IdeSearchMode, IdeShellEnvResp, IdeSymbolNode, IdeTargetSpec,
   IdeTextEdit, IdeVariable,
 } from './store/ideTypes';
+import { restoreBottomTab } from './store/ideTypes';
 
 import { newPickerDraft } from './shell/pickerDraft';
 
@@ -127,9 +128,7 @@ class IdeStore {
   keepTestcontainersAlive = $state(false);
   pendingTerminalCwd = $state<{ cwd: string; seq: number } | null>(null);
   bottomDockOpen = $state(lsGet(DOCK_OPEN_KEY) === '1');
-  activeBottomTab = $state<IdeBottomTab>(
-    (['debug', 'run', 'services', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'console', 'goopt'].includes(lsGet(DOCK_TAB_KEY) ?? '') ? lsGet(DOCK_TAB_KEY) : 'run') as IdeBottomTab,
-  );
+  activeBottomTab = $state<IdeBottomTab>(restoreBottomTab(lsGet(DOCK_TAB_KEY)));
 
   // Delegated sub-store accessors (single source of truth on `envState` / `debugState` / `collabState`)
   get toolchains() { return this.envState.toolchains; } set toolchains(v) { this.envState.toolchains = v; }
