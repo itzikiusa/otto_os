@@ -12,6 +12,15 @@ export function personalSlackTool(name: string): boolean {
   return bare === 'slack_upload_file' || bare === 'slack_mark_unread' || bare === 'set_personal_agent_slack_as_me';
 }
 
+/** The Slack team of a post or reaction that acts AS THE PERSON (the daemon
+ *  resolved it before asking); null for the bot and every other tool. */
+export function asPersonTeam(a: McpApproval): string | null {
+  if (!a.tool || !slackBotTool(a.tool)) return null;
+  const args = safeJsonParseObject<Record<string, unknown>>(a.args_redacted_json, {});
+  const as = typeof args.as === 'string' ? args.as.trim() : '';
+  return (as === 'user' || as === 'me') && typeof args.team === 'string' && args.team ? args.team : null;
+}
+
 /** A mandatory decision cannot be remembered. Keep the Slack argument check
  *  for pending cards from daemons that labelled personal actions dangerous. */
 export function canOfferRule(a: McpApproval): boolean {
