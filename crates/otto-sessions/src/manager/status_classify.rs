@@ -14,6 +14,8 @@
 //!    turn is `Idle` however the TUI repaints; an open one is `Working` through
 //!    a quiet tool call — unless the screen shows an approval prompt (the agent
 //!    is waiting on a person, and the monitor must be able to say so).
+//!    A session whose own turn is closed is still `Working` while an agent it
+//!    started is ([`super::child_agents`]).
 //! 2. **Otherwise the screen content**: the visible text, with spinner glyphs
 //!    and clock / elapsed-time digits masked ([`crate::screen::mask_volatile`]),
 //!    must have changed — a repaint changes nothing.
@@ -32,6 +34,7 @@ use otto_core::Id;
 use otto_pty::PtyHandle;
 use otto_state::SessionsRepo;
 
+use super::child_agents::{started_at, with_children, AgentsRunning, ChildProbe, Settle};
 use super::{read_tail, SessionManager, REAP_UNRESUMABLE_GRACE, WORKING_WINDOW};
 use crate::attention::{Waiting, WaitingKind};
 use crate::screen::{awaits_approval, blank_row_print, closing_question, screen_prints};
@@ -76,13 +79,35 @@ const LOCATE_RETRY: Duration = Duration::from_secs(60);
 /// When a session's PTY has printed zero new bytes since the last tick, back
 /// off `TranscriptProbe`'s `spawn_blocking` + `stat()` cadence to 10 s instead
 /// of hitting the filesystem every 2 s for dozens of quiet sessions.
-const QUIET_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const QUIET_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A turn end reaches the transcript and Otto's hook together. A hook this much
 /// newer than the transcript's own turn mark is about a turn the file never
 /// got (Claude moved to another one, e.g. with its own `/resume`), so its
 /// question is an old one.
 const QUESTION_HOOK_LAG: Duration = Duration::from_secs(10);
+
+/// The time of one tick, on the clock the terminal uses and on the files'.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Clock {
+    pub now: Instant,
+    pub wall: SystemTime,
+}
+
+impl Clock {
+    fn read() -> Self {
+        Self {
+            now: Instant::now(),
+            wall: SystemTime::now(),
+        }
+    }
+
+    /// The moment `wall` was, as an [`Instant`]. Now, for a time to come.
+    fn instant_of(self, wall: SystemTime) -> Instant {
+        let ago = self.wall.duration_since(wall).unwrap_or_default();
+        self.now.checked_sub(ago).unwrap_or(self.now)
+    }
+}
 
 /// A turn verdict and the moment it was true.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,9 +340,9 @@ impl ScreenTracker {
 /// cached byte offset when the file appends rather than re-reading 64 KiB.
 pub(super) struct TranscriptProbe {
     family: String,
-    session: Session,
+    pub session: Session,
     roots: otto_transcript::roots::TranscriptRoots,
-    repo: SessionsRepo,
+    pub repo: SessionsRepo,
     path: Option<PathBuf>,
     next_locate: Instant,
     last_probe: Option<Instant>,
@@ -330,7 +355,7 @@ pub(super) struct TranscriptProbe {
     mark: Option<TurnMark>,
     /// The question the last closed turn ended with, and when it was written.
     /// Read from the transcript, so it is known again after a restart.
-    question: Option<(String, Instant)>,
+    pub question: Option<(String, Instant)>,
 }
 
 impl TranscriptProbe {
@@ -386,7 +411,8 @@ impl TranscriptProbe {
         self.last_probe = None;
     }
 
-    async fn mark(&mut self, pty_moved: bool, now: Instant) -> Option<TurnMark> {
+    async fn mark(&mut self, pty_moved: bool, clock: Clock) -> Option<TurnMark> {
+        let now = clock.now;
         if self.path.is_none() {
             if now < self.next_locate {
                 return None;
@@ -464,9 +490,7 @@ impl TranscriptProbe {
         self.file_len = len;
         self.offset = next_offset;
         if let Some(tail) = tail {
-            let at = Instant::now()
-                .checked_sub(mtime.elapsed().unwrap_or_default())
-                .unwrap_or_else(Instant::now);
+            let at = clock.instant_of(mtime);
             let parsed = otto_transcript::turn::tail_open(&self.family, &tail)
                 .map(|open| TurnMark { open, at });
             let question = match parsed {
@@ -520,12 +544,116 @@ impl TranscriptProbe {
     }
 }
 
+/// What one tick read from the terminal, apart from its text.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reading {
+    pub current: SessionStatus,
+    /// It printed something since the last tick.
+    pub moved: bool,
+    pub last_input: Option<Instant>,
+    pub quiet_for: Duration,
+    pub burst: bool,
+    pub touched: bool,
+}
+
+/// What one tick decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Verdict {
+    pub status: SessionStatus,
+    /// The status without the children.
+    pub own: SessionStatus,
+    pub agents: AgentsRunning,
+}
+
+/// Decides the status of one process, tick by tick.
+pub(super) struct Judge {
+    pub transcript: Option<TranscriptProbe>,
+    pub children: Option<ChildProbe>,
+    input_reopens: bool,
+    /// An open mark already outlived [`OPEN_TURN_SILENCE`]: ignored from then
+    /// on, so a later stray repaint cannot revive it (a flap every repaint).
+    spent_open: Option<Instant>,
+    settle: Settle,
+    /// The session's own status while only its children keep it `Working`.
+    held: Option<SessionStatus>,
+}
+
+impl Judge {
+    pub fn new(
+        family: &str,
+        transcript: Option<TranscriptProbe>,
+        children: Option<ChildProbe>,
+    ) -> Self {
+        Self {
+            transcript,
+            children,
+            input_reopens: family != "claude",
+            spent_open: None,
+            settle: Settle::default(),
+            held: None,
+        }
+    }
+
+    pub async fn decide(
+        &mut self,
+        r: &Reading,
+        screen: &ScreenTracker,
+        hooks: &HookMarks,
+        clock: Clock,
+    ) -> Verdict {
+        let now = clock.now;
+        let transcript = match self.transcript.as_mut() {
+            Some(p) => {
+                p.heed(hooks, now);
+                p.mark(r.moved, clock).await
+            }
+            None => None,
+        };
+        let working = match self.children.as_mut() {
+            Some(c) => {
+                let path = self.transcript.as_ref().and_then(|t| t.path.clone());
+                c.working(path, r.moved, clock).await
+            }
+            None => 0,
+        };
+        let spent = self.spent_open;
+        let mark = newer(hooks.turn, transcript).filter(|m| !(m.open && Some(m.at) == spent));
+        if let Some(m) = mark.filter(|m| m.open && r.quiet_for >= OPEN_TURN_SILENCE) {
+            self.spent_open = Some(m.at);
+        }
+        let held = self.held.filter(|_| r.current == SessionStatus::Working);
+        let age = |t: Instant| now.saturating_duration_since(t);
+        let own = classify(&Observation {
+            current: held.unwrap_or(r.current),
+            turn: effective_turn(mark, r.last_input, self.input_reopens, now),
+            awaiting_approval: screen.awaiting_approval,
+            quiet_for: r.quiet_for,
+            content_age: screen.changed_at.map(age),
+            burst: r.burst,
+            busy_age: screen.busy_at.map(age),
+            touched: r.touched,
+        });
+        let own_turn = own == SessionStatus::Working;
+        let settling = self.settle.observe(working, own_turn, now);
+        let asks = screen.awaiting_approval;
+        let status = with_children(own, r.current, asks, working, settling);
+        self.held = (status != own).then_some(own);
+        let shown = if own_turn || asks { 0 } else { working };
+        Verdict {
+            status,
+            own,
+            agents: AgentsRunning { working, shown },
+        }
+    }
+}
+
 /// One status task's classifier state (see the module doc).
 pub(super) struct StatusClassifier {
     id: Id,
     handle: Arc<PtyHandle>,
     marks: TurnMarks,
-    input_reopens: bool,
+    judge: Judge,
+    agents: AgentsRunning,
     interactive_agent: bool,
     screen: ScreenTracker,
     /// The CLI's replies are only read from the screen
@@ -538,10 +666,6 @@ pub(super) struct StatusClassifier {
     waiting: Option<Waiting>,
     family: String,
     seen_rev: Option<u64>,
-    transcript: Option<TranscriptProbe>,
-    /// An open mark already outlived [`OPEN_TURN_SILENCE`]: ignored from then
-    /// on, so a later stray repaint cannot revive it (a flap every repaint).
-    spent_open: Option<Instant>,
     /// Re-adopted after a daemon restart: it may be mid-work with no new
     /// input, so its output counts from the first tick ([`Observation::touched`]).
     adopted: bool,
@@ -588,11 +712,19 @@ impl StatusClassifier {
                 manager.transcript_roots_for(session),
             )
         });
+        let children = ChildProbe::new(
+            &family,
+            session.clone(),
+            manager.repo.clone(),
+            started_at(&handle),
+            adopted,
+        );
         Self {
             id: session.id.clone(),
             handle,
             marks: Arc::clone(&manager.turn_marks),
-            input_reopens: family != "claude",
+            judge: Judge::new(&family, transcript, children),
+            agents: AgentsRunning::default(),
             interactive_agent: crate::attention::attention_wanted(session) && family != "shell",
             screen: ScreenTracker::default(),
             asks_on_screen: matches!(family.as_str(), "agy" | "grok" | "opencode"),
@@ -601,8 +733,6 @@ impl StatusClassifier {
             waiting: None,
             family,
             seen_rev: None,
-            transcript,
-            spent_open: None,
             adopted,
         }
     }
@@ -612,21 +742,29 @@ impl StatusClassifier {
         self.waiting.as_ref()
     }
 
-    /// An approval dialog, else the question an idle agent ended its turn with.
-    fn waits_on(&mut self, status: SessionStatus, hook: Option<TurnMark>) -> Option<Waiting> {
+    /// The session's child agents, as of the last [`Self::next`].
+    pub(super) fn agents(&self) -> AgentsRunning {
+        self.agents
+    }
+
+    /// An approval dialog, else the question an idle agent ended its turn
+    /// with. `own` is its status without its children: the question is open
+    /// while they work.
+    fn waits_on(&mut self, own: SessionStatus, hook: Option<TurnMark>) -> Option<Waiting> {
         if self.screen.awaiting_approval {
             return Some(Waiting {
                 kind: WaitingKind::Approval,
                 text: None,
             });
         }
-        if !self.interactive_agent || status != SessionStatus::Idle {
+        if !self.interactive_agent || own != SessionStatus::Idle {
             return None;
         }
         if let Some(rows) = self.unread_rows.take() {
             self.screen_question = closing_question(&self.family, &rows);
         }
-        let written = self.transcript.as_ref().and_then(|p| p.question.as_ref());
+        let written = self.judge.transcript.as_ref();
+        let written = written.and_then(|p| p.question.as_ref());
         let text = match written {
             Some((q, at)) => question_is_current(hook, *at).then(|| q.clone()),
             None => self.screen_question.clone(),
@@ -641,7 +779,8 @@ impl StatusClassifier {
     /// the screen only when new bytes arrived since the last tick (one grid
     /// walk on the blocking pool), and the transcript only when it moved.
     pub async fn next(&mut self, current: SessionStatus) -> SessionStatus {
-        let now = Instant::now();
+        let clock = Clock::read();
+        let now = clock.now;
         let last_out = self.handle.last_output_at();
         let mut burst = false;
         let rev = self.handle.screen_revision();
@@ -668,44 +807,25 @@ impl StatusClassifier {
         }
         let hooks = self.marks.get(&self.id).map(|m| m.clone());
         let hooks = hooks.unwrap_or_default();
-        let transcript = match self.transcript.as_mut() {
-            Some(p) => {
-                p.heed(&hooks, now);
-                p.mark(pty_moved, now).await
-            }
-            None => None,
-        };
-        let hook = hooks.turn;
-        let spent = self.spent_open;
-        let mark = newer(hook, transcript).filter(|m| !(m.open && Some(m.at) == spent));
-        let quiet_for = last_out.elapsed();
-        if let Some(m) = mark.filter(|m| m.open && quiet_for >= OPEN_TURN_SILENCE) {
-            self.spent_open = Some(m.at);
-        }
         let last_input = self.handle.last_input_at();
-        let status = classify(&Observation {
+        let reading = Reading {
             current,
-            turn: effective_turn(mark, last_input, self.input_reopens, now),
-            awaiting_approval: self.screen.awaiting_approval,
-            quiet_for,
-            content_age: self
-                .screen
-                .changed_at
-                .map(|t| now.saturating_duration_since(t)),
+            moved: pty_moved,
+            last_input,
+            quiet_for: last_out.elapsed(),
             burst,
-            busy_age: self
-                .screen
-                .busy_at
-                .map(|t| now.saturating_duration_since(t)),
             touched: self.adopted || last_input.is_some(),
-        });
-        self.waiting = self.waits_on(status, hook);
-        status
+        };
+        let judge = &mut self.judge;
+        let verdict = judge.decide(&reading, &self.screen, &hooks, clock).await;
+        self.agents = verdict.agents;
+        self.waiting = self.waits_on(verdict.own, hooks.turn);
+        verdict.status
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use otto_core::domain::SessionStatus::{Idle, Running, Working};
 
@@ -1032,7 +1152,7 @@ mod tests {
         assert!(old.observe((80, 3), redrawn(), now, false));
     }
 
-    async fn probe(family: &str, path: &std::path::Path) -> TranscriptProbe {
+    pub(in crate::manager) async fn probe(family: &str, path: &std::path::Path) -> TranscriptProbe {
         let dir = tempfile::tempdir().unwrap();
         let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
         crate::test_tmp::keep_until_exit(dir);
@@ -1061,35 +1181,35 @@ mod tests {
         use std::io::Write;
         let mut f = tempfile::NamedTempFile::new().unwrap();
         let mut p = probe("codex", f.path()).await;
-        let now = Instant::now();
+        let clock = Clock::read();
         let mut append = |v: serde_json::Value| writeln!(f, "{v}").unwrap();
         let event = |p: serde_json::Value| serde_json::json!({"type": "event_msg", "payload": p});
         let asked = |p: &TranscriptProbe| p.question.as_ref().map(|(q, _)| q.clone());
         append(event(
             serde_json::json!({"type": "task_started", "turn_id": "t"}),
         ));
-        assert!(p.mark(true, now).await.is_some_and(|m| m.open));
+        assert!(p.mark(true, clock).await.is_some_and(|m| m.open));
         append(
             serde_json::json!({"type": "response_item", "payload": {"type": "function_call",
             "name": "request_user_input_async",
             "arguments": r#"{"questions":[{"title":"Red or blue?","options":["Red","Blue"]}]}"#}}),
         );
-        p.mark(true, now).await;
+        p.mark(true, clock).await;
         assert_eq!(asked(&p), None, "the turn still runs");
         append(event(
             serde_json::json!({"type": "task_complete", "turn_id": "t",
             "last_agent_message": "I've sent the question."}),
         ));
-        assert!(p.mark(true, now).await.is_some_and(|m| !m.open));
+        assert!(p.mark(true, clock).await.is_some_and(|m| !m.open));
         assert_eq!(asked(&p).as_deref(), Some("Red or blue?"));
         // A line that says nothing about the turn keeps it, the next turn clears it.
         append(event(serde_json::json!({"type": "token_count"})));
-        p.mark(true, now).await;
+        p.mark(true, clock).await;
         assert_eq!(asked(&p).as_deref(), Some("Red or blue?"));
         append(event(
             serde_json::json!({"type": "task_started", "turn_id": "t2"}),
         ));
-        p.mark(true, now).await;
+        p.mark(true, clock).await;
         assert_eq!(asked(&p), None);
     }
 
@@ -1137,7 +1257,7 @@ mod tests {
                 ..Default::default()
             };
             p.heed(&cleared, Instant::now());
-            p.mark(true, Instant::now()).await;
+            p.mark(true, Clock::read()).await;
             assert_eq!(p.path, opened, "{id:?}");
         }
     }

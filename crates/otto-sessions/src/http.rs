@@ -171,6 +171,27 @@ struct SessionOut {
     /// How the status is known ([`SessionManager::status_source`]); left out
     /// for a session that is no agent.
     status_source: Option<&'static str>,
+    /// Child agents that keep the session Working after its own turn ended.
+    /// Left out when there are none.
+    working_agents: usize,
+}
+
+impl SessionOut {
+    fn of(mgr: &SessionManager, session: Session, live: bool, held: bool) -> Self {
+        Self {
+            waiting: mgr.waiting(&session.id).filter(|_| live),
+            status_source: mgr.status_source(&session),
+            working_agents: if live {
+                mgr.working_agents(&session.id)
+            } else {
+                0
+            },
+            viewers: mgr.attached_count(&session.id) as u32,
+            session,
+            live,
+            held,
+        }
+    }
 }
 
 impl serde::Serialize for SessionOut {
@@ -192,7 +213,7 @@ impl serde::Serialize for SessionOut {
             archived,
             meta,
         } = &self.session;
-        let mut s = serializer.serialize_struct("SessionOut", 20)?;
+        let mut s = serializer.serialize_struct("SessionOut", 21)?;
         s.serialize_field("id", id)?;
         s.serialize_field("workspace_id", workspace_id)?;
         s.serialize_field("kind", kind)?;
@@ -216,6 +237,10 @@ impl serde::Serialize for SessionOut {
         match self.status_source {
             Some(status_source) => s.serialize_field("status_source", &status_source)?,
             None => s.skip_field("status_source")?,
+        }
+        match self.working_agents {
+            0 => s.skip_field("working_agents")?,
+            working_agents => s.serialize_field("working_agents", &working_agents)?,
         }
         s.end()
     }
@@ -443,15 +468,7 @@ async fn visible_out(
     states
         .into_iter()
         .map(|(session, live, in_holder)| {
-            let viewers = mgr.attached_count(&session.id) as u32;
-            SessionOut {
-                waiting: mgr.waiting(&session.id).filter(|_| live),
-                status_source: mgr.status_source(&session),
-                session,
-                live,
-                viewers,
-                held: persistence && in_holder,
-            }
+            SessionOut::of(mgr, session, live, persistence && in_holder)
         })
         .collect()
 }
@@ -536,15 +553,7 @@ async fn get_session(
     let mgr = ctx.manager();
     let (live, in_holder) = mgr.live_and_holder(&session.id);
     let held = in_holder && mgr.persistence_enabled().await;
-    let viewers = mgr.attached_count(&session.id) as u32;
-    Ok(Json(SessionOut {
-        waiting: mgr.waiting(&session.id).filter(|_| live),
-        status_source: mgr.status_source(&session),
-        session,
-        live,
-        viewers,
-        held,
-    }))
+    Ok(Json(SessionOut::of(mgr, session, live, held)))
 }
 
 /// GET /sessions/{id}/screen — the CURRENT terminal screen as plain text
@@ -1125,11 +1134,37 @@ mod list_query_tests {
             .unwrap();
             let rows = visible_out(&ctx, &user, vec![session]).await;
             let row = serde_json::to_value(&rows).unwrap()[0].take();
+            assert_eq!(row.get("working_agents"), None, "no agents, no field");
             // Left out, not null, when there is nothing to say.
             assert_eq!(
                 row.get("status_source"),
                 source.map(serde_json::Value::from).as_ref(),
                 "{kind} {provider}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_say_how_many_agents_keep_them_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let (events, _rx) = tokio::sync::broadcast::channel(16);
+        let repo = otto_state::SessionsRepo::new(pool);
+        let mgr = SessionManager::new(repo, events, crate::providers::ProviderRegistry::new(None));
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": "s1", "workspace_id": "ws1", "kind": "agent", "provider": "claude",
+            "title": "t", "status": "working", "cwd": "/tmp", "created_by": "u1",
+            "created_at": "2026-12-22T10:00:00Z", "last_active_at": "2026-12-22T10:00:00Z",
+            "archived": false, "meta": {},
+        }))
+        .unwrap();
+        for (working, field) in [(0, None), (2, Some(2))] {
+            mgr.set_working_agents(&session.id, working);
+            let row = SessionOut::of(&mgr, session.clone(), true, false);
+            let row = serde_json::to_value(row).unwrap();
+            assert_eq!(
+                row.get("working_agents"),
+                field.map(serde_json::Value::from).as_ref()
             );
         }
     }

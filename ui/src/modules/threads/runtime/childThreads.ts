@@ -367,8 +367,9 @@ export function subagentTally(tones: readonly ChildTone[]): { text: string; tone
 // Commands and timers are not subagents (Background tasks). The one source
 // the details card and the sidebar read (unit/threadsSubagents.test.ts).
 
-/** Limited: failed on the provider's usage limit — rolls up as Failed. */
-export type SubagentWord = 'Queued' | 'Working' | 'Needs you' | 'Done' | 'Failed' | 'Limited' | 'Stopped';
+/** Limited: failed on the provider's usage limit — rolls up as Failed. Quiet:
+ *  a terminal agent that can't report that it finished. */
+export type SubagentWord = 'Queued' | 'Working' | 'Needs you' | 'Done' | 'Quiet' | 'Failed' | 'Limited' | 'Stopped';
 
 export interface SubagentRow {
   id: string;

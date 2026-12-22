@@ -1118,6 +1118,8 @@ pub struct SessionManager {
     /// Live agents that show an approval dialog or ended their turn with a
     /// question (`manager/status_task.rs`). Never persisted.
     waiting: Arc<DashMap<Id, crate::attention::Waiting>>,
+    /// Child agents working per live session (`manager/child_agents.rs`).
+    agents: child_agents::AgentsMap,
     repo: SessionsRepo,
     networks: Arc<crate::network::SessionNetworks>,
     events: broadcast::Sender<Event>,
@@ -1263,6 +1265,7 @@ impl SessionManager {
             last_touch: Arc::new(DashMap::new()),
             turn_marks: Default::default(),
             waiting: Default::default(),
+            agents: Default::default(),
             repo,
             networks,
             events,
@@ -2986,6 +2989,7 @@ impl SessionManager {
         self.passive_resume.remove(id);
         self.turn_marks.remove(id);
         self.waiting.remove(id);
+        self.agents.remove(id);
     }
 
     /// Register an engine turn driver as a watcher of `id` for as long as the
@@ -3026,7 +3030,7 @@ impl SessionManager {
         else {
             return false;
         };
-        let engine_open = self.engine_turn_open(id);
+        let engine_open = self.engine_or_agents_busy(id);
         let Ok(session) = self.repo.get(id).await else {
             // Unreadable row: say busy — a caller only ever defers on it.
             return true;
@@ -4150,13 +4154,13 @@ impl SessionManager {
 
     /// Cheap idle guards shared by the sweep's suspend and reap; caller holds
     /// the session's resume lock. False when not live, recently loud, watched
-    /// by a viewer, or inside an engine turn.
+    /// by a viewer, inside an engine turn, or while its agents work.
     fn idle_guards_hold(&self, id: &Id, grace: Duration) -> bool {
         let quiet = self
             .live
             .get(id)
             .map(|h| h.value().last_output_at().elapsed() >= grace);
-        quiet == Some(true) && !self.engine_turn_open(id) && !self.is_watched(id)
+        quiet == Some(true) && !self.engine_or_agents_busy(id) && !self.is_watched(id)
     }
 
     /// `reason` is stamped as `meta.suspended = {reason, at}` (review A4) so
@@ -4439,8 +4443,8 @@ impl SessionManager {
             // chat keep-alive ping within VIEW_HOLD (an open conversation
             // view mounts no terminal; its 60 s touch is its attachment),
             // and no engine turn driver still consuming the turn.
-            if self.engine_turn_open(&id) {
-                self.note_hold(&id, "engine turn", "");
+            if self.engine_or_agents_busy(&id) {
+                self.note_hold(&id, "engine turn or working agents", "");
                 continue;
             }
             if self.is_watched(&id) {
@@ -6026,6 +6030,8 @@ fn missing_cwd_refusal_in(session: &Session, otto_data: &std::path::Path) -> Opt
 
 #[path = "manager/background_archive.rs"]
 mod background_archive;
+#[path = "manager/child_agents.rs"]
+mod child_agents;
 #[path = "manager/child_usage.rs"]
 mod child_usage;
 #[path = "manager/cli_flags.rs"]

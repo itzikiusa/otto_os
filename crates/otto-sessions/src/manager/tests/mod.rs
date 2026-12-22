@@ -722,6 +722,8 @@ async fn create_refuses_while_the_daemon_shuts_down() {
 mod agent_cwd;
 #[path = "archive.rs"]
 mod archive;
+#[path = "child_agents.rs"]
+mod child_agents;
 #[path = "grid.rs"]
 mod grid;
 #[path = "submit.rs"]

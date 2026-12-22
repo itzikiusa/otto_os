@@ -75,11 +75,17 @@ page.
   to this window's own flag (a turn it saw end off screen). A terminal
   thread whose agent can't report that it finished says **Quiet** instead
   ([agent sessions](./agent-sessions.md#what-otto-knows-about-each-agent)).
+- **Background agents keep a thread Working** after its own turn ended, in
+  structured and terminal threads; the tooltip says "Working: 2 agents
+  running". A background command or timer does not: the thread then reads
+  "Background task running". Every "N working" (sidebar, status bar, Home,
+  menu bar) counts these threads, also before you open Threads.
 - **Subagents** (threads started from a thread) fold under it by default;
   the row says "N subagents" (or "N compared" for compared models) and, when one of them needs you, the
   thread's own word becomes **Needs you** (the tooltip names it). Opened,
   they are two-line rows with Working · Needs you · Done · Failed ·
-  Stopped. The focused thread's family opens itself.
+  Stopped (**Quiet** instead of Done for a terminal agent that can't report
+  that it finished). The focused thread's family opens itself.
 - **Pinned** sits on top when there are pins; **Working N** (running
   threads not waiting on you, open by default) and **History N** (moved to
   History + closed, folded) sit below the list. The focused thread stays

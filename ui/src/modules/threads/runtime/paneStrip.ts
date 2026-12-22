@@ -117,9 +117,9 @@ export interface StripChip {
   name: string;
   provider: string;
   state: PaneState;
-  /** Idle at its composer after asking a question: it needs you, but no turn
-   *  runs, so Stop all leaves it alone. */
-  asks?: boolean;
+  /** At its composer, no turn of its own running (it asked a question, or only
+   *  the agents it started work): Stop all leaves it alone. */
+  atRest?: boolean;
   /** Seat number; 0 = the synthesis; null outside a council. */
   seat: number | null;
   /** Reported tokens of its loaded turns (0 = none known). */
@@ -134,9 +134,9 @@ export interface StripInput {
   all: readonly RuntimeSession[];
   projections: Readonly<Record<string, RuntimeProjection | undefined>>;
   needsYou: (id: string) => boolean;
-  /** A terminal pane: its title, provider, `sessionState` key and
-   *  `asksQuestion`. */
-  legacy: (id: string) => { title: string; provider: string; stateKey: string; asks: boolean } | null;
+  /** A terminal pane: its title, provider, `sessionState` key and whether it
+   *  sits at its composer (`asksQuestion`, `onlyAgentsWork`). */
+  legacy: (id: string) => { title: string; provider: string; stateKey: string; atRest: boolean } | null;
   name: SeatNamer;
 }
 
@@ -180,7 +180,7 @@ export function stripModel(inp: StripInput): StripModel {
       if (s) return [chipOf(s, s.title, s.title, null)];
       const l = inp.legacy(id);
       if (!l) return [];
-      return [{ id, label: l.title, name: l.title, provider: l.provider, state: legacyState(l.stateKey), asks: l.asks, seat: null, tokens: 0, shown: true, focused: inp.focusedId === id }];
+      return [{ id, label: l.title, name: l.title, provider: l.provider, state: legacyState(l.stateKey), atRest: l.atRest, seat: null, tokens: 0, shown: true, focused: inp.focusedId === id }];
     });
   }
   return {
@@ -205,7 +205,7 @@ export function synthGate(chips: readonly StripChip[]): { enabled: boolean; reas
 }
 
 /** The chips Stop all stops: everything still working or waiting mid-turn. */
-export const stoppable = (chips: readonly StripChip[]): StripChip[] => chips.filter((x) => busy(x) && !x.asks);
+export const stoppable = (chips: readonly StripChip[]): StripChip[] => chips.filter((x) => busy(x) && !x.atRest);
 
 const PANE_COLLATOR = getCollator();
 

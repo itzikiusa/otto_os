@@ -35,7 +35,7 @@ test('workspaceActivity: working and needs-you per workspace, each session once'
   ];
   const act = workspaceActivity(rows, { a: 'working', b: 'idle', c: 'working', d: 'idle' }, { b: true, c: true });
   assert.deepEqual(act.get('w1'), { working: 1, needs: 1 });
-  assert.deepEqual(act.get('w2'), { working: 1, needs: 1 });
+  assert.deepEqual(act.get('w2'), { working: 0, needs: 1 }, 'its row reads Needs you');
   assert.equal(act.has('w3'), false);
   assert.equal(activityText(act.get('w1')), '1 working · 1 needs you');
   assert.equal(activityText({ working: 0, needs: 2 }), '2 need you');

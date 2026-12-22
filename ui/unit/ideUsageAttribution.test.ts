@@ -30,6 +30,7 @@ test('IDE councils and PTYs keep usage attribution separate from ordinary Thread
     ...common,
     '../../../lib/ideWorkspacePort.svelte': {},
     '../../../lib/loadError': {},
+    '../../../lib/status': {},
     '../../../lib/runtimeThreadPort': {},
     '../../../lib/stores/runtimeDrafts.svelte': {},
     '../../../lib/stores/transcript.svelte': { transcript: { recordOptimisticPrompt() {} } },

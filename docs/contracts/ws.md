@@ -745,7 +745,7 @@ every event it is allowed). Otto: `ui/src/lib/topicSocket.ts` (the tray).
 
 Every variant of `otto_core::event::Event` (`crates/otto-core/src/event.rs`). The tag is
 the `type` field (snake_case of the variant name); the remaining keys are the payload.
-Delivery scope: **session-family events** (`session_status`, `session_created`,
+Delivery scope: **session-family events** (`session_status`, `session_agents`, `session_created`,
 `session_meta_updated`, `session_renamed`, `session_archive_changed`, `session_removed`, `session_attention`, `trail_appended`,
 `tasks_updated`, `transcript_appended`, `transcript_live`, `artifact_added`, `agent_runtime_event`) reach only the session's owner (`created_by`), a workspace
 `admin`, or root — and only after the `viewer`+ membership gate on the event's
@@ -768,6 +768,7 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 
 ```json
 {"type":"session_status","session_id":"…","workspace_id":"…","status":{…SessionStatus…}}
+{"type":"session_agents","session_id":"…","workspace_id":"…","working_agents":2}
 {"type":"session_created","session":{…Session…}}
 {"type":"session_archive_changed","session":{…Session…}}
 {"type":"session_meta_updated","session_id":"…","workspace_id":"…","meta":{…}}
@@ -776,7 +777,12 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 {"type":"session_attention","session_id":"…","workspace_id":"…","reason":"turn_end"|"prompt"|"prompt_open"|"prompt_closed"|"question_open"|"question_closed","text":"…"?}
 ```
 
-- `session_status` — a session's live status changed (`SessionStatus` enum).
+- `session_status` — a session's live status changed (`SessionStatus` enum). `working` =
+  its own turn runs, or an agent it started (a background agent, a teammate, an agent of
+  those) is still working. A background command is not an agent.
+- `session_agents` — how many child agents keep a `working` session working after its own
+  turn ended: the list/get field `working_agents`. `0` = none (its own turn runs, or nothing
+  does). Sent on a change only; a `session_status` other than `working` also means none.
 - `session_archive_changed` — archive or restore committed; carries the complete authoritative
   session row (including `archived` and `status`). Clients update active/archive membership
   idempotently in every window. It has the same session-owner/workspace visibility as
@@ -797,7 +803,7 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 - `session_attention` — an AGENT session signal: `reason: "prompt"` (an interactive approval
   or question prompt is blocked on the operator: Claude's Notification hook or a confirmed
   terminal approval prompt on any agent provider — raises the SPA's sticky "needs you" flag)
-  or `"turn_end"` (its turn finished normally: Working→Idle confirmed idle for
+  or `"turn_end"` (its turn, and the last agent it started, finished normally: Working→Idle confirmed idle for
   `idle_notice_confirm_secs` with a quiet process tree, `monitor.rs`). Sent **whatever**
   Settings → Notifications "session events" says (that setting only gates persisted notices).
   For a live PTY, `"prompt_open"` and `"prompt_closed"` report the appearance and
@@ -811,7 +817,9 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
   the first question. An open prompt wins over a question: the question closes first and
   opens again after `prompt_closed` if it is still unanswered. A question raises no notice of
   its own; the turn's normal `turn_end` and `:idle` notice still follow.
-  A non-idle status clears the prompt or the question. Background sessions never send these
+  A non-idle status clears the prompt or the question; for a question that is still open
+  while the session's child agents work, `question_open` follows the `working` status again.
+  Background sessions never send these
   events.
 
 Sessions of the hidden scratch workspace (workspace-less sessions, see api.md

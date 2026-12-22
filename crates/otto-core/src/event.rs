@@ -59,6 +59,15 @@ pub enum Event {
         #[serde(default)]
         owner_id: Id,
     },
+    /// How many child agents keep a session Working after its own turn ended
+    /// (background agents, teammates and the agents those started). Sent when
+    /// the number changes; `0` when they are done, or when the session works or
+    /// waits for its own reasons.
+    SessionAgents {
+        session_id: Id,
+        workspace_id: Id,
+        working_agents: usize,
+    },
     /// An agent changed its attention state: `"turn_end"` (confirmed idle),
     /// `"prompt"` (a permission / question notice), `"prompt_open"` /
     /// `"prompt_closed"` (state of a visible PTY dialog), or
@@ -831,6 +840,7 @@ impl Event {
             Event::SessionMetaUpdated { .. } => "session_meta_updated",
             Event::SessionRenamed { .. } => "session_renamed",
             Event::SessionRemoved { .. } => "session_removed",
+            Event::SessionAgents { .. } => "session_agents",
             Event::SessionAttention { .. } => "session_attention",
             Event::Notice { .. } => "notice",
             Event::Notification { .. } => "notification",
@@ -991,6 +1001,11 @@ mod tests {
                 session_id: "s".into(),
                 workspace_id: "w".into(),
                 owner_id: "u".into(),
+            },
+            Event::SessionAgents {
+                session_id: "s".into(),
+                workspace_id: "w".into(),
+                working_agents: 2,
             },
             Event::SessionAttention {
                 session_id: "s".into(),

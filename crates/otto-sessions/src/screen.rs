@@ -106,6 +106,12 @@ pub fn awaits_approval(rows: &[String]) -> bool {
     // Choices listed above a submit footer (the scan runs bottom-up).
     let (mut radio_footer, mut radios) = (false, 0);
     let (mut list_footer, mut listed) = (false, 0);
+    // agy counts the agents that wait for an approval in its last row, below
+    // the composer, where the scan stops.
+    let footer = rows.iter().rev().find(|r| !r.trim().is_empty());
+    if footer.is_some_and(|r| r.contains('⚑') && r.contains(" needs you")) {
+        return true;
+    }
     // The yes / no answers on the three rows below the current one.
     let mut below: [Option<Answer>; 3] = [None; 3];
     // A rule below the current row: the lower edge of a composer, perhaps.
@@ -570,6 +576,32 @@ mod tests {
             "   2. No".to_string(),
         ];
         assert!(awaits_approval(&claude_permission));
+    }
+
+    /// agy shows the approval of an agent it started above the composer, and
+    /// counts it in the last row.
+    #[test]
+    fn an_agy_agent_that_waits_for_approval_is_an_approval() {
+        let rows = |footer: &str| -> Vec<String> {
+            let screen = [
+                "┃ self: run the tests needs approval for Bash",
+                "┃ ctrl+k approve · alt+j manage",
+                "────────────────────",
+                ">",
+                "────────────────────",
+                footer,
+                "",
+            ];
+            screen.map(String::from).to_vec()
+        };
+        let waits = "? for shortcuts · 1 subagent · /agents · ⚑ 1 needs you · alt+[ agents";
+        assert!(awaits_approval(&rows(waits)));
+        let works = "? for shortcuts · 1 subagent · /agents · alt+[ agents";
+        assert!(!awaits_approval(&rows(works)));
+        // The words alone, in a reply.
+        let mut reply = rows(works);
+        reply.insert(0, "⚑ 1 needs you".into());
+        assert!(!awaits_approval(&reply));
     }
 
     #[test]

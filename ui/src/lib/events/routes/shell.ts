@@ -2,6 +2,7 @@
 // view read them from the first frame), so these routes never lazy-load.
 import { ws } from '../../stores/workspace.svelte';
 import { noteRuntimeWaiting } from '../../stores/runtimeAttention.svelte';
+import { runtimeWorking } from '../../stores/runtimeWorking.svelte';
 import { notifications } from '../../stores/notifications.svelte';
 import { activity } from '../../stores/activity.svelte';
 import { transcript } from '../../stores/transcript.svelte';
@@ -17,7 +18,7 @@ function scheduleNotificationsReload(): void {
 }
 
 /** The workspace store's own events (`ws.applyEvent` switches on them). */
-const toWorkspace = (ev: EventOf<'session_status' | 'session_created' | 'session_archive_changed' | 'session_renamed' | 'session_attention' | 'notice'>): void => {
+const toWorkspace = (ev: EventOf<'session_status' | 'session_agents' | 'session_created' | 'session_archive_changed' | 'session_renamed' | 'session_attention' | 'notice'>): void => {
   ws.applyEvent(ev);
 };
 
@@ -49,12 +50,15 @@ export const shellRoutes: EventRoutes = {
     }
   },
   session_status: toWorkspace,
+  session_agents: toWorkspace,
   session_created: toWorkspace,
   session_archive_changed: toWorkspace,
   session_renamed: toWorkspace,
   session_attention: toWorkspace,
-  // Runtime threads raise / lower "needs you" like a PTY session's prompt.
+  // Runtime threads raise / lower "needs you" like a PTY session's prompt, and
+  // count in "N working" like one.
   agent_runtime_event: ({ event: e }) => {
+    runtimeWorking.applyEvent(e);
     if (e.type === 'session.closed' || e.type === 'session.deleted' || e.type === 'turn.terminal') {
       noteRuntimeWaiting(e.session_id, false);
       if (ws.needsYou[e.session_id]) ws.clearNeedsYou(e.session_id);

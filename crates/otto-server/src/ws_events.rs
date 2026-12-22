@@ -536,6 +536,11 @@ fn scope_of(event: &Event) -> Scope<'_> {
             workspace_id,
             ..
         }
+        | Event::SessionAgents {
+            session_id,
+            workspace_id,
+            ..
+        }
         | Event::SessionAttention {
             session_id,
             workspace_id,
@@ -1286,6 +1291,11 @@ mod tests {
                 meta: serde_json::Value::Null,
             },
             // "Needs you" is as session-private as the status it accompanies.
+            Event::SessionAgents {
+                session_id: "s1".into(),
+                workspace_id: "ws1".into(),
+                working_agents: 1,
+            },
             Event::SessionAttention {
                 session_id: "s1".into(),
                 workspace_id: "ws1".into(),
