@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
+import { openRightPanelTab } from './helpers';
 
 // ── E2E: the agent session's right-panel "Canvas" tab ──────────────────────────
 //
@@ -51,9 +52,9 @@ test('Canvas panel: attach a scene, preview it, open it in Design Hall, detach',
   await page.goto(`/#/agents/${sessionId}`);
   await expect(page.locator('.term-host').first()).toBeVisible({ timeout: 30_000 });
 
-  // Collapsed by default — the icon strip's "Canvas" button opens the panel
-  // straight onto that tab (RightPanel.svelte's openRight()).
-  await page.locator('.rstrip').getByRole('button', { name: 'Canvas' }).click();
+  // Closed by default: the header's Side panel button opens it, and its "+"
+  // picker adds the Canvas tab.
+  await openRightPanelTab(page, 'Canvas');
   const panel = page.locator('.canvas-panel');
   await expect(panel).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText('No canvases referenced')).toBeVisible({ timeout: 10_000 });
@@ -105,7 +106,7 @@ test('Canvas panel: a live API attach (canvas_refs_changed) updates the panel wi
   await page.goto(`/#/agents/${sessionId}`);
   await expect(page.locator('.term-host').first()).toBeVisible({ timeout: 30_000 });
 
-  await page.locator('.rstrip').getByRole('button', { name: 'Canvas' }).click();
+  await openRightPanelTab(page, 'Canvas');
   const panel = page.locator('.canvas-panel');
   await expect(panel).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText('No canvases referenced')).toBeVisible({ timeout: 10_000 });

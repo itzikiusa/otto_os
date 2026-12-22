@@ -299,14 +299,14 @@ export async function runBarCommand(page: Page, title: string): Promise<void> {
   });
 }
 
-/** Show a Side-panel tab by name: click its rail icon unless it is already
- *  the one shown (a second click would collapse the panel to the rail). */
+/** Show a tab of the closed Side panel by name: the header's button opens the
+ *  panel, its "+" picker adds the tab. */
 export async function openRightPanelTab(page: Page, name: string): Promise<void> {
-  const btn = page.locator('.rstrip').getByRole('button', { name, exact: true });
-  await expect(btn).toBeVisible();
-  if ((await btn.getAttribute('aria-pressed')) !== 'true') await btn.click();
-  await expect(btn).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.locator('.rpanel .rpanel-title')).toHaveText(name);
+  await page.getByRole('button', { name: 'Side panel', exact: true }).click();
+  await page.getByTestId('rpanel-add-tab').click();
+  // A badge count can follow the name.
+  await page.getByRole('menuitemcheckbox', { name: new RegExp(`^${name}( |$)`) }).click();
+  await expect(page.getByTestId('rpanel-tabs').getByRole('tab', { selected: true })).toHaveAccessibleName(name);
 }
 
 /** The flattened PNG a snip annotated-save POSTs, as base64. The editor sends
