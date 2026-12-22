@@ -85,31 +85,6 @@ export class SkillReviewBus {
 }
 export const skillReviewBus = new SkillReviewBus();
 
-export class ReviewBus {
-  tick: number = $state(0);
-  reviewId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  apply(workspaceId: string, reviewId: string, status: string): void {
-    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status; this.tick += 1;
-  }
-}
-export const reviewBus = new ReviewBus();
-
-export class FindingBus {
-  tick: number = $state(0);
-  reviewId: string = $state('');
-  workspaceId: string = $state('');
-  status: string = $state('');
-  action: string = $state('');
-  sessionId: string | null = $state(null);
-  apply(workspaceId: string, reviewId: string, status: string, action: string, sessionId?: string | null): void {
-    this.workspaceId = workspaceId; this.reviewId = reviewId; this.status = status;
-    this.action = action; this.sessionId = sessionId ?? null; this.tick += 1;
-  }
-}
-export const findingBus = new FindingBus();
-
 export class BudgetBus {
   tick: number = $state(0);
   provider: string = $state('');
@@ -271,17 +246,6 @@ const busRoutes: EventRoutes = {
   skill_eval_updated: (parsed) => skillEvalBus.apply(parsed.workspace_id, parsed.run_id, parsed.status),
   // Skills Lab review advanced — refresh the matching review.
   skill_review_updated: (parsed) => skillReviewBus.apply(parsed.workspace_id, parsed.review_id, parsed.status),
-  // Review panel: refresh the matching review + findings + merge-readiness on
-  // the event instead of waiting for its visibility-gated poll.
-  review_changed: (parsed) => reviewBus.apply(parsed.workspace_id, parsed.review_id, parsed.status),
-  // Findings board: refetch the matching review's findings on every triage
-  // action / transition (status changed).
-  finding_updated: (parsed) =>
-    findingBus.apply(parsed.workspace_id, parsed.review_id, parsed.status, '', null),
-  // An agent-backed action (fix/verify/regression-test) spawned a live
-  // session — let the board reflect the in-flight action.
-  finding_action_started: (parsed) =>
-    findingBus.apply(parsed.workspace_id, parsed.review_id, '', parsed.action, parsed.session_id),
   // Surface a budget cap crossing/recovery to any subscribed banner.
   budget_exceeded: (parsed) => budgetBus.apply(parsed.provider, parsed.spend_usd, parsed.cap_usd, parsed.direction),
   // Live canvas edits: the open Canvas editor re-renders the matching scene.

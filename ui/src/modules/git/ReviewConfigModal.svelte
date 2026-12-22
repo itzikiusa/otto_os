@@ -17,6 +17,8 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -87,6 +89,8 @@
     repo: null,
   };
   let activeLoadedBaseline: ReviewConfig | null = null;
+  /** Scopes whose saved config changed elsewhere under unsaved edits. */
+  let changedElsewhere: Record<'global' | 'repo', boolean> = $state({ global: false, repo: false });
 
   let addAgentBtnEl = $state<HTMLButtonElement | null>(null);
   let addPresetBtnEl = $state<HTMLButtonElement | null>(null);
@@ -132,6 +136,7 @@
         );
         // Open on the scope the repo actually reviews with.
         scopeDrafts = { global: null, repo: null };
+        changedElsewhere = { global: false, repo: false };
         configScope = binding.scope === 'global' ? 'global' : 'repo';
         selectedPresetId = binding.preset_id ?? '';
         seedEditFields(configScope === 'global' ? cfg : binding.config);
@@ -161,12 +166,58 @@
     return !sameReviewConfig(current, base, defaultAgentProvider());
   }
 
+  /** Another preset is picked than the one the repository uses. */
+  function presetPicked(): boolean {
+    return configScope === 'repo' && selectedPresetId !== (repoCfg?.preset_id ?? '');
+  }
+
+  /** Show the saved config of the open tab, dropping its edits. */
+  function showSaved(): void {
+    changedElsewhere[configScope] = false;
+    scopeDrafts[configScope] = null;
+    if (configScope === 'global') {
+      if (!globalCfg) return;
+      editPresets = (globalCfg.custom_presets ?? []).map((p) => normalizeReviewAgent({ ...p }, defaultAgentProvider()));
+      seedEditFields(globalCfg);
+    } else if (repoCfg) {
+      selectedPresetId = repoCfg.preset_id ?? '';
+      seedEditFields(repoCfg.config);
+    }
+  }
+
+  /** The saved config changed (another window, the API): an untouched tab
+   *  follows it; a tab with edits keeps them and says so. */
+  async function syncSaved(): Promise<void> {
+    if (configLoading || configSaving) return;
+    const rid = repoId;
+    const [cfg, presets, binding] = await Promise.all([
+      api.bg.get<ReviewConfig>('/settings/pr-review'),
+      api.bg.get<ReviewConfigPreset[]>('/settings/pr-review/presets'),
+      api.bg.get<RepoReviewConfigResp>(`/repos/${encodeURIComponent(rid)}/review-config`),
+    ]);
+    if (disposed || configLoading || configSaving || rid !== repoId) return;
+    const moved = {
+      global: JSON.stringify(cfg) !== JSON.stringify(globalCfg),
+      repo: JSON.stringify([binding.scope, binding.preset_id, binding.config]) !== JSON.stringify([repoCfg?.scope, repoCfg?.preset_id, repoCfg?.config]),
+    };
+    const edited = isCurrentScopeDirty() || presetPicked();
+    const other = configScope === 'global' ? 'repo' : 'global';
+    globalCfg = cfg;
+    namedPresets = presets;
+    repoCfg = binding;
+    if (moved[other] && scopeDrafts[other]) changedElsewhere[other] = true;
+    if (!moved[configScope]) return;
+    if (edited) changedElsewhere[configScope] = true;
+    else showSaved();
+  }
+  useResourceSync({ kinds: ['review_config', 'settings'], ignoreOwn: true, refetch: syncSaved });
+
   function setConfigScope(scope: 'global' | 'repo'): void {
     if (scope === configScope) return;
-    scopeDrafts[configScope] = {
-      cfg: currentEditConfig(configScope === 'global'),
-      presetId: selectedPresetId,
-    };
+    // Only edits are kept: an untouched tab shows the saved config again.
+    scopeDrafts[configScope] = isCurrentScopeDirty() || presetPicked()
+      ? { cfg: currentEditConfig(configScope === 'global'), presetId: selectedPresetId }
+      : null;
     configScope = scope;
     const draft = scopeDrafts[scope];
     if (draft) {
@@ -456,6 +507,9 @@
           This repository
         </button>
       </div>
+      {#if changedElsewhere[configScope]}
+        <Notice title="The saved config was changed elsewhere" action={{ label: 'Use the saved one', onclick: showSaved }}>Your edits are still here. Saving replaces that change.</Notice>
+      {/if}
       {#if configScope === 'global'}
         {#if repoCfg && repoCfg.scope !== 'global'}
           <p class="dim cfg-scope-note">

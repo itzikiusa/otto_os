@@ -54,7 +54,6 @@ test('8: a stash made on disk', async ({ browser }) => {
     change: async () => { writeFileSync(join(r.dir, 'a.txt'), 'two\n'); r.git('stash', 'push', '-u', '-m', 'made on disk'); },
     shows: async () => (await count(a.page, 'Stashes')) === 1,
     reads: async () => `Stashes ${await text(side(a.page, 'Stashes'))}; Pop ${(await pop.count()) === 0 ? 'not on the toolbar' : (await pop.isDisabled()) ? 'disabled' : 'enabled'}`,
-    gap: 'B/G6: repo_status_changed moves no branch, so the stash list and count are not re-read',
   });
   await a.close();
 });
@@ -76,7 +75,6 @@ test('8: a repository removed in B while its tab is open in A', async ({ browser
     },
     shows: async () => (await tab.count()) === 0,
     reads: async () => `tab: ${await text(tab)}; notice: ${await text(a.page.locator('.toast'))}`,
-    gap: 'B/G2: reopening the tabs from memory hides the removal, so the tab stays',
   });
   await b.close();
   await a.close();
@@ -84,7 +82,7 @@ test('8: a repository removed in B while its tab is open in A', async ({ browser
 
 /** A finished review of PR 1 with one open finding and one draft comment. The
  *  PR comes from a stub (no forge); the review is the daemon's own. */
-async function reviewed(browser: import('@playwright/test').Browser, findingPath = 'a.txt'): Promise<{ a: Win; review: string; finding: string; comment: string; reopen: () => Promise<void> }> {
+async function reviewed(browser: import('@playwright/test').Browser, findingPath = 'a.txt'): Promise<{ a: Win; repoId: string; review: string; finding: string; comment: string; reopen: () => Promise<void> }> {
   const r = await repo();
   const review = (await api.post(`/workspaces/${ws}/__e2e/review`, { repo_id: r.id, pr_number: 1, status: 'done', agents: [] })).id;
   const finding = (await api.post(`/workspaces/${ws}/__e2e/findings`, { review_id: review, repo_id: r.id, pr_number: 1, path: findingPath, line: 1, title: 'Live finding', body: 'Body', severity: 'high', status: 'open' })).id;
@@ -121,7 +119,7 @@ async function reviewed(browser: import('@playwright/test').Browser, findingPath
   };
   await a.page.evaluate((h) => { location.hash = h; }, `#/git/${r.id}/pr/1`);
   await reopen();
-  return { a, review, finding, comment, reopen };
+  return { a, repoId: r.id, review, finding, comment, reopen };
 }
 
 // Dismissing a finding also declines the draft comment on the same line, and
@@ -137,7 +135,6 @@ for (const linked of [true, false]) {
       change: () => api.post(`/findings/${finding}/false-positive`, { reason: 'Checked by hand' }),
       shows: async () => (await box.innerText()).includes('No open findings'),
       reads: async () => `readiness: ${await text(box)}; board: ${await text(board.locator('.fb-card-top'))}`,
-      gap: linked ? undefined : 'B/G17: finding_updated is not read by the readiness box',
     });
     await a.close();
   });
@@ -152,7 +149,6 @@ test('8: a review comment declined elsewhere', async ({ browser }) => {
     change: () => api.post(`/pr-review-comments/${comment}/decline`),
     shows: async () => (await card.innerText()).includes('declined'),
     reads: () => text(card),
-    gap: 'B/G16: declining a comment sends no review_changed, so A still offers to post it',
   });
   await a.close();
 });
@@ -170,7 +166,6 @@ test('extra G1: a repository added to another workspace', async ({ browser }) =>
     change: async () => { added = (await repo(true, other)).name; },
     shows: async () => (await landing(a, added).count()) > 0,
     reads: async () => `${await a.page.getByTestId('git-repo-row').count()} rows`,
-    gap: 'B/G1: the cue names the other workspace and is dropped, though the page lists every workspace',
   });
   await a.close();
 });
@@ -186,7 +181,6 @@ test('extra G3: a repository registered by detection', async ({ browser }) => {
     change: () => api.post(`/workspaces/${ws}/repos/detect`, { path: found.dir }),
     shows: async () => (await landing(a, leaf).count()) > 0,
     reads: async () => `${await a.page.getByTestId('git-repo-row').count()} rows`,
-    gap: 'B/G3: repos/detect sends no cue',
   });
   await a.close();
 });
@@ -200,7 +194,6 @@ test('extra G7: a worktree added on disk', async ({ browser }) => {
     change: async () => { r.git('worktree', 'add', '-q', '-b', 'wt', `${r.dir}-wt`); },
     shows: async () => (await count(a.page, 'Worktrees')) === 2,
     reads: async () => `Worktrees ${await text(side(a.page, 'Worktrees'))}`,
-    gap: 'B/G7: .git/worktrees is not watched and a new branch on a known commit reloads nothing',
   });
   await a.close();
 });
@@ -216,7 +209,6 @@ test('extra G8: a submodule added on disk', async ({ browser }) => {
     change: async () => { r.git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub.dir, 'sub'); },
     shows: async () => (await subs()) === 1,
     reads: async () => `Submodules ${await subs()}`,
-    gap: 'B/G8: submodules are read with the graph only',
   });
   await a.close();
 });
@@ -235,7 +227,6 @@ test('extra G15: a local review started elsewhere', async ({ browser }) => {
     change: () => api.post(`/repos/${r.id}/local-review`, { base: 'main' }),
     shows: async () => (await runs.count()) > 0,
     reads: () => text(runs),
-    gap: 'B/G15: the panel follows only a review it already shows',
   });
   await a.close();
 });
@@ -275,5 +266,96 @@ test('12: a review finding changed while the socket was down', async ({ browser 
     shows: async () => /False positive/i.test(await card.innerText()),
     reads: () => text(card),
   });
+  await a.close();
+});
+
+test('extra G5: the state words of a repository on the landing page', async ({ browser }) => {
+  const r = await repo();
+  const a = await openWindow(browser, 'git', ws, QUIET);
+  const row = landing(a, r.name);
+  // Only rows on screen are kept live, and earlier cases left theirs above.
+  await a.page.getByPlaceholder(/^Filter repositories/).fill(r.name);
+  // Nobody opened this repository: the row asks for its own status.
+  await expect(row).toContainText('not published', { timeout: 30_000 });
+  await prove({
+    row: 'B/G5', what: 'a file edited on disk', a,
+    change: async () => { writeFileSync(join(r.dir, 'a.txt'), 'edited\n'); },
+    shows: async () => /1 file changed/.test(await row.innerText()),
+    reads: () => text(row),
+  });
+  await a.close();
+});
+
+test('extra G9: the stash browser while a stash is made on disk', async ({ browser }) => {
+  const r = await repo();
+  writeFileSync(join(r.dir, 'a.txt'), 'first\n');
+  r.git('stash', 'push', '-m', 'first stash');
+  const a = await graphOf(browser, r);
+  const dialog = a.page.getByRole('dialog');
+  const open = async (): Promise<void> => {
+    await expect(side(a.page, 'Stashes')).toHaveText('1', { timeout: 30_000 });
+    await a.page.getByRole('button', { name: 'Stashes', exact: true }).click();
+    await a.page.getByRole('menuitem', { name: /^Browse/ }).click();
+    await expect(dialog).toContainText('first stash', { timeout: 30_000 });
+  };
+  await open();
+  await prove({
+    row: 'B/G9, stashes', what: 'git stash push in a terminal', a,
+    change: async () => { writeFileSync(join(r.dir, 'a.txt'), 'second\n'); r.git('stash', 'push', '-m', 'second stash'); },
+    shows: async () => (await dialog.innerText()).includes('second stash'),
+    reads: () => text(dialog),
+  });
+  await a.close();
+});
+
+test('12: a stash and a worktree made while the socket was down', async ({ browser }) => {
+  const r = await repo();
+  const a = await graphOf(browser, r);
+  await expect(side(a.page, 'Stashes')).toHaveText('0');
+  await prove({
+    row: 'B/G6 and B/G7, dropped socket', what: 'git stash and git worktree add while the event socket was cut, then reconnected', a,
+    change: () => a.whileCut(async () => {
+      writeFileSync(join(r.dir, 'a.txt'), 'two\n');
+      r.git('stash', 'push', '-m', 'offline');
+      r.git('worktree', 'add', '-q', '-b', 'wt', `${r.dir}-wt`);
+    }, async () => (await count(a.page, 'Stashes')) > 0),
+    shows: async () => (await count(a.page, 'Stashes')) === 1 && (await count(a.page, 'Worktrees')) === 2,
+    reads: async () => `Stashes ${await text(side(a.page, 'Stashes'))}, Worktrees ${await text(side(a.page, 'Worktrees'))}`,
+  });
+  await a.close();
+});
+
+test('extra G14: another review of the open pull request', async ({ browser }) => {
+  const { a, repoId } = await reviewed(browser);
+  const past = a.page.locator('.rp-history-toggle');
+  await expect(past).toHaveCount(0);
+  // The fixture writes the row without an event, so A learns of it on the
+  // reconnect; the event itself is covered by unit/reviewLive.test.ts.
+  await prove({
+    row: 'B/G14', what: 'a second review of the PR while the event socket was cut, then reconnected', a, reopen: async () => { await expect(past).toBeVisible({ timeout: 30_000 }); },
+    change: () => a.whileCut(() => api.post(`/workspaces/${ws}/__e2e/review`, { repo_id: repoId, pr_number: 1, status: 'done', agents: [] }), async () => (await past.count()) > 0),
+    shows: async () => (await past.count()) > 0,
+    reads: () => text(past),
+  });
+  await a.close();
+});
+
+test('extra G16: a draft comment changed elsewhere while it is edited here', async ({ browser }) => {
+  const { a, comment } = await reviewed(browser);
+  await a.page.getByTestId('rp-edit-comment').first().click();
+  const box = a.page.getByTestId('rp-edit-body');
+  await box.fill('My own words');
+  await box.evaluate((el: HTMLTextAreaElement) => { el.focus(); el.setSelectionRange(3, 6); });
+  const note = a.page.getByText('This comment was changed elsewhere');
+  await prove({
+    row: 'B/G16, open edit', what: 'the same draft edited over REST', a,
+    change: () => api.patch(`/pr-review-comments/${comment}`, { body: 'Their words' }),
+    shows: async () => (await note.count()) > 0,
+    reads: () => text(note),
+    proof: async () => undefined,
+  });
+  await expect(box).toHaveValue('My own words');
+  await expect(box).toBeFocused();
+  expect(await box.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd])).toEqual([3, 6]);
   await a.close();
 });

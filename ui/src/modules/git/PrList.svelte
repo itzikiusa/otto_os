@@ -36,7 +36,7 @@
   import { CLEARED_FILTERS, DEFAULT_PREFS, activeFilters, authorItems, filterItems, listToken, prListUrl, readPrefs, sortItems, writePrefs, type PrListPrefs } from './pr-list-prefs';
   import { tick, untrack } from 'svelte';
   import { latestOnly } from '../../lib/latest';
-  import { getCachedPrChecks } from './prChecksCache';
+  import { ciRecheck, getCachedPrChecks } from './prChecksCache';
   import { mapLimit, pollWhileVisible } from '../../lib/poll';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
@@ -224,6 +224,10 @@
       page1Count = r.items.length;
       if (page === 1) hasMore = r.has_more;
       lastUpdated = Date.now();
+      // Checks finish without the list noticing: ask again about a few rows.
+      const again = ciRecheck(prs, lastRechecked);
+      lastRechecked = again.at(-1)?.number ?? 0;
+      void loadCi(again, true);
     } catch (e) {
       if (manual && revision === loadRevision) {
         moreError = '';
@@ -373,6 +377,7 @@
   const ciFailed = $derived(ciFilter ? candidates.filter(p => p.ci_status === 'unknown') : []);
   const ciBatch = $derived(ciMissing.slice(0, 8));
   let lastRetried = 0;
+  let lastRechecked = 0;
   const ciReads = latestOnly();
   let ciBusy = $state(false);
   $effect(() => {
@@ -387,11 +392,12 @@
     lastRetried = batch.at(-1)?.number ?? 0;
     await loadCi(batch);
   }
-  async function loadCi(batch = ciBatch): Promise<void> {
+  /** `quiet`: a re-check behind the rows; a failed one keeps what is shown. */
+  async function loadCi(batch = ciBatch, quiet = false): Promise<void> {
     if (ciBusy || !batch.length) return;
     const id = repoId;
     const ticket = ciReads.begin();
-    ciBusy = true;
+    ciBusy = !quiet;
     try {
       await mapLimit(batch, 2, async p => {
         if (!ticket.current) return;
@@ -400,10 +406,10 @@
           const cached = !p.ci_status && p.head_sha && getCachedPrChecks(`${id}#${p.number}@${p.head_sha}`);
           const data = cached || await api.bg.get<PrChecksResp>(`/repos/${id}/prs/${p.number}/checks`, ticket.signal);
           state = data.ci.state;
-        } catch { /* show unavailable count and Retry below */ }
+        } catch { if (quiet) return; /* else show unavailable count and Retry below */ }
         // A newer list or detail read replaces the row object, invalidating
         // the probe even when the PR number didn't change.
-        if (ticket.current && prs.includes(p)) prs = prs.map(row => row === p ? { ...p, ci_status: state } : row);
+        if (ticket.current && prs.includes(p) && p.ci_status !== state) prs = prs.map(row => row === p ? { ...p, ci_status: state } : row);
       });
     } finally {
       if (ticket.current) ciBusy = false;

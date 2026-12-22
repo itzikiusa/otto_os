@@ -111,6 +111,7 @@ test('ReviewPanel.load resets per-PR transient state and resolves pending postCo
     pollCount: 15,
     pollStale: true,
     editingBody: { c1: 'unsaved' },
+    newerRun: true,
     diffExpanded: { c1: true },
     historyExpanded: { 0: true },
     actionBusy: { c1: 'edit' },
@@ -314,6 +315,7 @@ test('LocalReviewPanel drops stale loadRefs, loadExisting, poll and startReview 
     MAX_POLLS: 10,
     budgetWarned: false,
     checked: {},
+    newer: null,
     git: { refs: () => refsDef.promise },
     api: {
       get: (url: string) => (url.endsWith('/local-reviews') ? existingDef.promise : pollDef.promise),

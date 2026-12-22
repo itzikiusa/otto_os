@@ -18,8 +18,9 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { git } from '../../lib/stores/git.svelte';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import type { Session } from '../../lib/api/types';
+  import type { Repo, Session } from '../../lib/api/types';
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import ThreadRowSlot from './ThreadRowSlot.svelte';
   import ThreadHistoryBrowser from './ThreadHistoryBrowser.svelte';
@@ -141,19 +142,22 @@
   });
 
   // A worktree thread files under its main checkout (worktreeProjects): learn
-  // the worktrees of each repo a thread works in, once per repo.
-  $effect(() => {
-    const seen = new Set<string>();
+  // the worktrees of each repo a thread works in, once per repo and again when
+  // one is added, removed or switched in a terminal.
+  const worktreeRepos = $derived.by(() => {
+    const seen = new Map<string, Repo>();
     // A busy project may have hundreds of
     // conversations in the same checkout.
     const folders = new Set(allLiveThreads.map((s) => s.cwd));
     for (const cwd of folders) {
       const r = cwd ? worktreeRepo(cwd) : null;
-      if (r && !seen.has(r.id)) {
-        seen.add(r.id);
-        worktreeProjects.ensure(r);
-      }
+      if (r) seen.set(r.id, r);
     }
+    return [...seen.values()];
+  });
+  useRepoStatuses(() => worktreeRepos.map((r) => r.id));
+  $effect(() => {
+    for (const r of worktreeRepos) worktreeProjects.ensure(r, git.sideRev[r.id] ?? 0);
   });
 
   // Distinct project roots across workspaces, repos and threads for the filter pill.

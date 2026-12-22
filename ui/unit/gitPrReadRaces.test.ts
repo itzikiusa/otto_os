@@ -8,7 +8,7 @@ test('older CI reads cannot replace a new head resolved from cache', async () =>
   const result = new Promise(resolve => { finish = resolve; });
   const cached = { ci: { state: 'success' } };
   const state = componentFunctions(new URL('../src/modules/git/PrDetail.svelte', import.meta.url), ['loadChecks'], {
-    repoId: 'a', number: 7, checksSeq: 0, disposed: false, checksLoading: false, checksError: null,
+    repoId: 'a', number: 7, checksSeq: 0, checksAt: 0, disposed: false, checksLoading: false, checksError: null,
     pr: { head_sha: 'old' }, checks: null, onloaded: null, loadErrorText: String,
     getCachedPrChecks: (key: string) => key === 'a#7@new' ? cached : null,
     setCachedPrChecks() {}, api: { bg: { get: () => result } },

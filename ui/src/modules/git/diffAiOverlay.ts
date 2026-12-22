@@ -49,6 +49,8 @@ export interface AiOverlayIndex {
 
 export interface DiffAiOverlayActions {
   onEditComment?: (comment: ReviewComment, body: string) => Promise<boolean>;
+  /** A card's text editor opened or closed: a live refresh leaves it alone. */
+  onEditing?: (commentId: string, editing: boolean) => void;
   onPostComment?: (comment: ReviewComment) => Promise<boolean>;
   onDismissItem?: (item: AiOverlayItem) => Promise<boolean>;
   onFixItem?: (item: AiOverlayItem) => Promise<boolean>;

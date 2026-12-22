@@ -192,33 +192,15 @@ test('6: branch label on an Agents row after git checkout on disk', async ({ bro
   const git = gitRepo();
   await api.post(`/workspaces/${ws}/repos`, { path: root, name: 'live-branch' });
   const s = await api.post(`/workspaces/${ws}/sessions`, { kind: 'agent', provider: 'shell', title: 'In the repo', cwd: root, meta: { origin: 'e2e' } });
-  const a = await openWindow(browser, 'git', ws, { otto_nav_all_ws: '0', otto_right_open: '0' });
+  const a = await openWindow(browser, 'agents', ws, { otto_nav_all_ws: '0', otto_right_open: '0' });
   const row = a.page.getByTestId(`agents-row-${s.id}`);
-  // Agents never asks for a branch itself: the row names the folder until some
-  // Git surface of this window has read the repository. So visit Git first.
-  const viaGit = async (): Promise<void> => {
-    await a.page.evaluate(() => { location.hash = '#/git'; });
-    const tab = a.page.locator('.git-tab', { hasText: 'live-branch' });
-    // After a reload the tab comes back by itself, a moment later.
-    if (!(await tab.waitFor({ timeout: 5_000 }).then(() => true, () => false))) {
-      await a.page.locator('.git-tab-new').click({ timeout: 30_000 });
-      await a.page.locator('.ctx-menu .ctx-search-input').fill('live-branch');
-      await a.page.locator('.ctx-menu').getByRole('menuitem', { name: 'live-branch' }).first().click();
-    }
-    await expect(a.page.locator('.git-tab', { hasText: 'live-branch' })).toBeVisible({ timeout: 30_000 });
-    await expect(a.page.locator('.git-tab', { hasText: 'live-branch' })).toContainText(/main|probe/, { timeout: 30_000 });
-    await a.page.evaluate(() => { location.hash = '#/agents'; });
-    await expect(row).toBeVisible({ timeout: 30_000 });
-  };
-  await viaGit();
+  // No Git page was opened in this window: the row asks for its own branch.
   await expect(row).toContainText('main', { timeout: 30_000 });
   await prove({
     row: 'A/Branch label: Agents row', what: 'git checkout -b probe in a terminal', a,
     change: async () => git('checkout', '-q', '-b', 'probe'),
     shows: async () => (await row.innerText()).includes('probe'),
     reads: () => text(row),
-    reopen: viaGit,
-    gap: 'A/Branch label: repo_status_changed only marks the repo dirty while no Git surface is open',
   });
   await a.close();
 });
@@ -235,8 +217,6 @@ for (const card of [true, false]) {
       change: async () => git('checkout', '-q', '-b', 'probe'),
       shows: async () => (await label.innerText()) === 'probe',
       reads: () => text(label),
-      // The card follows the repository, and the row reads the same status.
-      gap: card ? undefined : 'A/Branch label: repo_status_changed only marks the repo dirty while no Git surface is open',
     });
     await a.close();
   });

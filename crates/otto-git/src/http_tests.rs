@@ -3512,3 +3512,72 @@ async fn git_account_token_expiry_is_keep_clear_or_set() {
     assert_eq!(cleared.token_expires_at, None);
     assert_eq!(stored().await, None);
 }
+
+/// Finding a session's repository registers it (G3): every other window must
+/// hear of the new row, once, and a repeat or a failed detect says nothing.
+#[tokio::test]
+async fn detect_announces_only_a_newly_registered_repo() {
+    let pool = mem_pool().await;
+    let user = seed_user(&pool, "owner").await;
+    let ws = seed_workspace(&pool).await;
+    let (events, mut rx) = tokio::sync::broadcast::channel(16);
+    let ctx = TestCtx {
+        store: GitStore::new(pool.clone()),
+        workspaces: WorkspacesRepo::new(pool.clone()),
+        secrets: Arc::new(FixedSecret),
+        roles: Arc::new(AllowAll),
+        events,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    let out = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let detect_in = |ws: &Id, path: std::path::PathBuf| {
+        detect_repo(
+            State(dyn_ctx(&ctx)),
+            Extension(auth(&user, false)),
+            Path(ws.clone()),
+            Json(DetectRepoReq {
+                path: path.to_string_lossy().into_owned(),
+            }),
+        )
+    };
+    let detect = |path| detect_in(&ws, path);
+    assert!(detect(tmp.path().join("missing")).await.is_err());
+    assert!(rx.try_recv().is_err(), "a failed detect announces nothing");
+
+    let Json(repo) = detect(root.clone()).await.unwrap();
+    match rx.try_recv().expect("the new row is announced") {
+        otto_core::event::Event::ResourceChanged {
+            kind,
+            op,
+            workspace_id,
+            id,
+            user_id,
+            ..
+        } => {
+            assert_eq!(kind, "repo");
+            assert_eq!(op, otto_core::event::ResourceOp::Created);
+            assert_eq!(workspace_id.as_deref(), Some(ws.as_str()));
+            assert_eq!(id.as_deref(), Some(repo.id.as_str()));
+            assert_eq!(user_id, None);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(rx.try_recv().is_err(), "announced once");
+
+    let Json(again) = detect(root.clone()).await.unwrap();
+    assert_eq!(again.id, repo.id);
+    assert!(rx.try_recv().is_err(), "a known repo announces nothing");
+
+    // A folder has one row: another workspace gets that row, not a new one.
+    let other = seed_workspace(&pool).await;
+    let Json(theirs) = detect_in(&other, root).await.unwrap();
+    assert_eq!(theirs.id, repo.id);
+    assert!(rx.try_recv().is_err(), "nothing was added there");
+}

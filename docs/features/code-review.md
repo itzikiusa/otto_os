@@ -205,6 +205,11 @@ portable upgrade procedure for workflows configured on another machine.
 Reviewers are real, openable sessions. Agent cards show pending, running, waiting,
 done, skipped or error states, findings and a short progress note. Open a session
 to inspect its output. Updates use `review_changed` events with fallback polling.
+A review started in another window or by an agent opens here by itself; the one
+you were looking at moves to **Past reviews**. If you are editing a comment, or
+changed which local findings are picked, a notice says so and yours stays until
+you are done. Drafts edited, posted or declined elsewhere, and findings triaged
+elsewhere, show in the panel and in the Files tab at once.
 The summarizer also has an openable managed session on its configured provider.
 
 - **Stop** cancels one active reviewer and leaves other reviewers running.
@@ -293,6 +298,8 @@ Configure review agents in the Review panel. Repositories can inherit the global
 configuration, follow a named preset, or store their own configuration. A preset
 reference follows later preset edits; editing it into a custom repo configuration
 does not silently change the shared preset. Global settings writes require root.
+While the dialog is open it follows a config saved elsewhere; with unsaved edits
+it keeps them and offers **Use the saved one**.
 
 | Field | Meaning |
 |---|---|

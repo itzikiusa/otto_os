@@ -1,4 +1,4 @@
-import type { Review } from '../../lib/api/types';
+import type { Review, ReviewComment } from '../../lib/api/types';
 
 /** Structural equality check on two Review payloads — avoids JSON.stringify on every WS/poll tick. */
 export function sameReviewPayload(a: Review | null, b: Review): boolean {
@@ -77,4 +77,50 @@ export function collectSnippetPaths(
     if (!expanded.has(p)) ordered.push(p);
   }
   return ordered.slice(0, cap);
+}
+
+/** Who drafted the comments: the summarizer (last agent row) plus the lenses
+ *  it merged. Null for reviews without agent rows. */
+export function reviewDrafter(review: Review | null): { provider: string; model: string; lenses: string[] } | null {
+  const ag = review?.agents ?? [];
+  if (ag.length === 0) return null;
+  const summ = ag[ag.length - 1];
+  const reviewers = ag.length > 1 ? ag.slice(0, -1) : ag;
+  const lenses = [...new Set(reviewers.map((a) => a.lens ?? a.name).filter((n) => n.trim() !== ''))];
+  return { provider: summ.provider, model: summ.model, lenses };
+}
+
+type Picks = Record<string, boolean>;
+
+/** Every comment picked, or none. */
+export function pickAll(comments: readonly ReviewComment[], on: boolean): Picks {
+  return Object.fromEntries(comments.map((c) => [c.id, on]));
+}
+
+/** The default picks (all but declined comments); a re-read keeps `prev`. */
+export function pickDefault(comments: readonly ReviewComment[], prev: Picks = {}): Picks {
+  return Object.fromEntries(comments.map((c) => [c.id, prev[c.id] ?? c.state !== 'declined']));
+}
+
+/** True when someone changed the picks of a finished review: another run then
+ *  waits for them instead of replacing what they are working on. */
+export function picksTouched(review: Review | null, picks: Picks): boolean {
+  if (review?.status !== 'done') return false;
+  const base = pickDefault(review.comments);
+  return review.comments.some((c) => (picks[c.id] ?? false) !== base[c.id]);
+}
+
+/** What the local panel shows after its runs were read again. Only a RUNNING
+ *  review opens by itself, never over touched picks: then it is `offered`. */
+export function followLocalRuns(
+  runs: readonly Review[],
+  shownId: string | null,
+  offeredId: string | null,
+  touched: boolean,
+): { shown: Review | null; offered: Review | null; open: Review | null } {
+  const shown = runs.find((r) => r.id === shownId) ?? null;
+  const offered = runs.find((r) => r.id === offeredId) ?? null;
+  const running = runs.find((r) => r.status === 'running');
+  if (!running || running.id === shownId) return { shown, offered, open: null };
+  return touched ? { shown, offered: running, open: null } : { shown, offered, open: running };
 }
