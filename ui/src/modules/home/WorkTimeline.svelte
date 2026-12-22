@@ -108,7 +108,8 @@
     try {
       const next = await fetchTimelineData(wsId, signal, snap);
       if (signal.aborted || mine !== seq || scopeKey !== expected) return;
-      next.sources = settleParts(reads, snap.sources, next.sources, false);
+      if (next.prsUnasked) prsAt = 0;
+      next.sources = settleParts(reads, snap.sources, next.sources, false, next.prsUnasked ? ['prs'] : []);
       loaded = { scope: expected, data: next };
       loading = false;
       if (announce) statusNotice = 'Work timeline refreshed.';
@@ -153,7 +154,12 @@
     if (signal.aborted || mine !== seq || scopeKey !== expected) return;
     // What was read shows at once. One failed background read says nothing; the
     // second marks its source, with Retry.
-    next.sources = settleParts(reads, prev.sources, next.sources, true, keepPrs ? ['prs'] : []);
+    next.sources = settleParts(reads, prev.sources, next.sources, true, keepPrs || next.prsUnasked ? ['prs'] : []);
+    if (next.prsUnasked) {
+      // The daemon didn't answer: no miss for their host, no wait. Marked with Git.
+      prsAt = 0;
+      if (reads.count('git') < 2) next.sources = next.sources.map((s) => (s.id === 'prs' && prev.sources.find((p) => p.id === 'prs')) || s);
+    }
     await keepPlace(() => { loaded = { scope: expected, data: next }; });
     return !reads.count('git') && !reads.count('workflows');
   }

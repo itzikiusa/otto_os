@@ -166,8 +166,8 @@
     const focused = rootEl?.contains(document.activeElement) ? document.activeElement : null;
     const ok = await loadOne(id, expected, id === 'reviews' && allRepos, true);
     if (scopeKey !== expected) return;
-    // Pull requests that couldn't be read are not up to date.
-    if (ok && !(id === 'reviews' && reads.count('prs'))) lastRefreshedAt = Date.now();
+    // While pull requests can't be read, not everything is up to date.
+    if (ok && !reads.count('prs')) lastRefreshedAt = Date.now();
     await tick();
     // The row being used was resolved elsewhere and is gone: stay in the panel.
     if (focused && !focused.isConnected && document.activeElement === document.body) void focusAfterRemoval();

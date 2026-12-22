@@ -44,6 +44,8 @@ export interface TimelineSnapshots {
   reviews: TimelineReviewRaw[];
   receipts: Receipt[];
   sources: TimelineSourceStatus[];
+  /** The repositories couldn't be listed, so no pull request host was asked. */
+  prsUnasked?: boolean;
 }
 
 export function emptyTimelineSnapshots(): TimelineSnapshots {
@@ -182,6 +184,7 @@ export async function fetchTimelineData(
     if (gitRes.status === 'error') ({ repos: out.repos, commits: out.commits, prs: out.prs, reviews: out.reviews } = prev);
     const detail = gitRes.status === 'error' ? gitRes.detail : undefined;
     const failed = gitRes.status === 'error';
+    out.prsUnasked = failed && !keepPrs;
     out.sources.push({ id: 'git', label: 'Git history', status: gitRes.status, detail, failed });
     out.sources.push(keptPrs ?? { id: 'prs', label: 'Pull requests', status: gitRes.status, detail, failed });
   }

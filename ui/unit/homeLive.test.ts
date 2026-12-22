@@ -233,13 +233,34 @@ test('a new commit shows although the pull request host is unreachable, and the 
   assert.equal(prs(), 'ok');
 });
 
+test('an unreachable daemon is not held against the pull request host: back again, it is asked at once', async () => {
+  let down = false;
+  const calls: string[] = [];
+  const { fetchTimelineData } = loadSource(new URL('../src/modules/home/timeline/sources.ts', import.meta.url), stubs(api(() => (down ? '/' : ''), calls)), {}, { relative: true });
+  const first = await fetchTimelineData('W', new AbortController().signal);
+  const page = timeline([], { fetchTimelineData, loaded: { scope: 'k', data: first } });
+  const status = (id: string) => page.loaded.data.sources.find((s: { id: string }) => s.id === id).status;
+  down = true;
+  await page.follow();
+  assert.deepEqual([status('git'), status('prs')], ['ok', 'ok'], 'the first failure says nothing');
+  for (let i = 0; i < 5; i++) await page.follow();
+  assert.deepEqual([status('git'), status('prs')], ['error', 'error']);
+  assert.equal(page.reads.count('prs'), 0);
+  assert.equal(page.loaded.data.prs.length, 1, 'the entries stay');
+  down = false;
+  calls.length = 0;
+  await page.follow();
+  assert.ok(calls.some((c) => c.includes('/prs')), 'no back-off: its host never failed');
+  assert.deepEqual([status('git'), status('prs')], ['ok', 'ok']);
+});
+
 test('the briefing shows a finished review although the pull request host is unreachable, and marks the outage', async () => {
   const { host, client } = offline();
   const { fetchBriefingReviews } = loadSource(new URL('../src/modules/home/briefing/sources.ts', import.meta.url), stubs(client), {}, { relative: true });
   host.down = false;
   const first = await fetchBriefingReviews('W', true, emptySnapshots().reviews.data, new AbortController().signal, true);
   host.down = true;
-  const { page } = briefing([], { fetchBriefingReviews, allRepos: true, snap: { ...emptySnapshots(), reviews: first } });
+  const { page } = briefing([{ status: 'ok', data: ['new'] }], { fetchBriefingReviews, allRepos: true, snap: { ...emptySnapshots(), reviews: first } });
   host.review = 'done';
   assert.notEqual(await page.follow('reviews'), false);
   assert.equal(page.snap.reviews.data.localReviews[0].review.status, 'done');
@@ -258,6 +279,9 @@ test('the briefing shows a finished review although the pull request host is unr
   assert.equal(page.snap.reviews.data.prs.length, 1);
   await page.follow('reviews');
   assert.equal(page.snap.reviews.status, 'stale', 'still marked by a read that skipped them');
+  await page.follow('insights');
+  assert.deepEqual(page.snap.insights.data, ['new']);
+  assert.equal(page.lastRefreshedAt, 0, 'another source is read: "Updated" still waits for the pull requests');
   host.down = false;
   page.prsAt = 0;
   await page.follow('reviews');
