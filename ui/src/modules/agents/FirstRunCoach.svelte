@@ -245,9 +245,9 @@
         },
         { route: true },
       );
-      if (destroyed) return;
+      // The opened session usually replaces this coach first: still remember it.
       remember();
-      ondismiss();
+      if (!destroyed) ondismiss();
     } catch (e) {
       if (!destroyed) toastError('Couldn’t start session', e);
     } finally {
