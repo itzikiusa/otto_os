@@ -585,7 +585,7 @@ pub fn person_only_reason(bare: &str) -> &'static str {
     } else if bare == "slack_mark_unread" {
         "agents always need your approval to mark messages read or unread as you in Slack"
     } else if bare.starts_with("slack_") {
-        "agents need your approval to act as you in Slack unless you allow this action for your account and channel"
+        "agents need your approval to act as you in Slack unless you allow it for one channel or everywhere in MCP"
     } else if bare.ends_with("_scheduled_task") {
         "a scheduled task that delivers outside Otto is your decision — approve to set it up as \
          yourself"

@@ -24,6 +24,7 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
+use otto_channels::slack_as_me;
 use otto_core::auth::AuthContext;
 use otto_core::Error;
 use otto_mcp::auto_approve::{
@@ -288,9 +289,19 @@ pub async fn create_rule(
     Json(req): Json<CreateAutoApproveReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     require_human(&auth).map_err(ApiError)?;
-    let new = req
-        .validate(&user.id, crate::mcp_outward::workspace_rules_never_apply)
-        .map_err(ApiError)?;
+    // "As me everywhere" names no account: Otto reads the person's own.
+    let new = if let Some(want) = &req.slack_as_me {
+        let me = slack_as_me::own_account(&ctx.secrets, &auth, want.team.as_deref()).await?;
+        let account = aa::personal::Account {
+            team_id: &me.team_id,
+            team: &me.team,
+            member_id: &me.user_id,
+            user: &me.user,
+        };
+        aa::personal::everywhere_rule(req, &user.id, &account)?
+    } else {
+        req.validate(&user.id, crate::mcp_outward::workspace_rules_never_apply)?
+    };
     if let Some(id) = &new.workspace_id {
         ctx.workspaces.get(id).await.map_err(ApiError)?;
     }
@@ -302,18 +313,8 @@ pub async fn create_rule(
         .as_ref()
         .filter(|f| f.contains_key(aa::SLACK_MEMBER))
     {
-        otto_channels::slack_user_tokens::refuse_impersonation(&auth).map_err(ApiError)?;
-        let teams = otto_channels::slack_user_tokens::list(&ctx.secrets, &user.id)
-            .await
-            .map_err(ApiError)?;
-        if !teams
-            .iter()
-            .any(|t| t.team_id == filter["team"] && t.user_id == filter[aa::SLACK_MEMBER])
-        {
-            return Err(ApiError(Error::Forbidden(
-                "Choose your own connected Slack account.".into(),
-            )));
-        }
+        let (team, member) = (&filter["team"], &filter[aa::SLACK_MEMBER]);
+        slack_as_me::require_own(&ctx.secrets, &auth, team, member).await?;
     }
     let rule = repo(&ctx).create(new).await.map_err(ApiError)?;
     ctx.audit(aa::catalog::change(&user, "create", &rule)).await;

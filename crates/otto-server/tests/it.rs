@@ -120,6 +120,8 @@ mod share_scope_guard;
 mod simulators_api;
 #[path = "slack_as_me.rs"]
 mod slack_as_me;
+#[path = "slack_as_me_everywhere.rs"]
+mod slack_as_me_everywhere;
 #[path = "transcript_long_session.rs"]
 mod transcript_long_session;
 #[path = "ui_control.rs"]
