@@ -624,7 +624,7 @@ impl FlowPresetConfig {
         self.question_auto_answer_secs.filter(|&secs| secs > 0)
     }
 
-    /// Checks the blueprint may link to one task.
+    /// Checks an agent has to judge that the plan may give one task.
     pub(crate) fn checks_per_task(&self) -> usize {
         self.max_checks_per_task
             .unwrap_or(depth_defaults(self.depth).checks_per_task)
@@ -657,6 +657,30 @@ pub(crate) fn shape_for_depth(config: &mut FlowPresetConfig) {
     if !keep.is_empty() {
         config.review_lenses = keep;
     }
+}
+
+/// The Plan step and the blueprint right after it (their indexes) when Quick
+/// does both in one: only the built-in's own two steps, as they ship. A step
+/// somebody added between them or changed runs by itself.
+pub(crate) fn one_step_plan(config: &FlowPresetConfig) -> Option<(usize, usize)> {
+    let as_shipped = |at: usize, (key, title, kind, description): Step| {
+        let s = &config.steps[at];
+        s.key == key
+            && s.title == title
+            && s.kind == kind
+            && s.description == description
+            && s.budget_secs == 0
+            && !s.multi_model
+            && !s.delegate_to_ai
+    };
+    let mut on = (0..config.steps.len()).filter(|&i| config.steps[i].enabled);
+    let plan = on.find(|&i| config.steps[i].kind == Plan)?;
+    let blueprint = on.next()?;
+    (config.depth == FlowDepth::Quick
+        && config.extra_planners.is_empty()
+        && as_shipped(plan, PLAN)
+        && as_shipped(blueprint, PIPELINE[0]))
+    .then_some((plan, blueprint))
 }
 
 fn merge(base: &mut Value, patch: Value) {

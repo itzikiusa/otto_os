@@ -249,7 +249,7 @@ impl<'a> CodexFolder<'a> {
 
     fn with_tokens(mut st: CodexState<'a>) -> CodexState<'a> {
         if let Some((model, input, output, cached)) = st.last_tokens.take() {
-            st.f.usage(&model, input.saturating_sub(cached), output, cached, 0);
+            st.f.usage(&model, input.saturating_sub(cached), output, cached, 0, 0);
         }
         st
     }
@@ -261,7 +261,7 @@ impl<'a> CodexFolder<'a> {
             if let Some(price) = self.st.f.opts.price {
                 stats.cost_usd = Some(
                     self.st.f.cost_usd
-                        + price(model, input.saturating_sub(*cached), *output, *cached, 0),
+                        + price(model, input.saturating_sub(*cached), *output, *cached, 0, 0),
                 );
             }
         }

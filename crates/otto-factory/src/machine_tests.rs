@@ -574,14 +574,13 @@ fn a_judged_check_is_not_called_run() {
         c.evidence.push(evidence(run_by, command));
         s.checks.push(c);
     }
+    s.checks[0].command = Some("cargo test".into());
     let body = mapping::pr_body("r", &s, &HashMap::new());
-    for line in [
-        "read (judged by the agent; no command ran)",
-        "ran (run by the agent, observed by Otto)",
-        "otto (run by Otto)",
-    ] {
-        assert!(body.contains(line), "{body}");
-    }
+    assert!(body.contains("- read (read through)\n"), "{body}");
+    assert!(
+        !body.contains("ran (read") && !body.contains("otto (read"),
+        "{body}"
+    );
     assert!(mapping::checks(&s)[0].judged && !mapping::checks(&s)[1].judged);
 }
 
@@ -626,6 +625,55 @@ fn a_failed_result_gives_the_reason_once() {
         result.summary
     );
     assert!(result.summary.contains("**Next:** Continue"));
+}
+
+/// A settled agent asked for `opus`, with the usage its provider reported.
+fn agent(usage: serde_json::Value) -> ThreadFlowAgent {
+    let now = Utc::now();
+    let n = |key: &str| usage[key].as_u64().unwrap_or(0);
+    serde_json::from_value(serde_json::json!({
+        "id": "a", "run_id": "r", "role": "implementer", "label": "Build",
+        "provider": "claude", "model": "opus", "status": "done", "activity": "",
+        "budget_secs": 0, "active_secs": 31, "lock_wait_secs": 0,
+        "tokens_in": n("input_tokens"), "tokens_out": n("output_tokens"),
+        "tokens_cached": n("cached_input_tokens"), "last_heartbeat_at": now,
+        "started_at": now, "finished_at": now, "usage": usage,
+    }))
+    .unwrap()
+}
+
+/// Three turns of a real run: build, its checker, Verify. Cached tokens are
+/// part of the input total and are charged once; the CLI's own figures are
+/// $0.54, $0.33 and $0.33.
+#[test]
+fn a_runs_cost_charges_each_token_once_at_the_answering_models_price() {
+    let turn = |input: u64, output: u64, read: u64, write: u64| {
+        serde_json::json!({"input_tokens": input, "output_tokens": output,
+            "cached_input_tokens": read, "cache_write_tokens": write,
+            "cache_write_1h_tokens": write, "answered_by": "claude-opus-5-6"})
+    };
+    let turns = [
+        (turn(213_327, 2_945, 157_459, 55_860), 0.54),
+        (turn(97_099, 1_261, 60_993, 36_102), 0.33),
+        (turn(96_927, 1_321, 60_906, 36_017), 0.33),
+    ];
+    let mut s = snap(RunStatus::Completed);
+    for (usage, dollars) in &turns {
+        s.agents = vec![agent(usage.clone())];
+        assert_eq!(mapping::cost(&s).usd, Some(*dollars));
+    }
+    s.agents = turns.iter().map(|(u, _)| agent(u.clone())).collect();
+    assert_eq!(mapping::cost(&s).usd, Some(1.19));
+    // What the provider itself says a turn cost wins.
+    let mut told = turns[0].0.clone();
+    told["cost_usd"] = serde_json::json!(0.61);
+    s.agents = vec![agent(told)];
+    assert_eq!(mapping::cost(&s).usd, Some(0.61));
+    // No price and no reported cost: no figure, rather than a wrong one.
+    let mut unknown = turns[0].0.clone();
+    unknown["answered_by"] = serde_json::json!("somebody-else-1");
+    s.agents.push(agent(unknown));
+    assert_eq!(mapping::cost(&s).usd, None);
 }
 
 #[test]
@@ -741,4 +789,136 @@ fn an_item_whose_run_is_gone_settles_where_it_stood() {
         (gone.state, gone.now.as_str()),
         (FactoryState::Failed, "It failed")
     );
+}
+
+/// What a small run left: two checks sharing the suite's command, a script, a
+/// reading, one that does not apply, and a summary for the person.
+fn small_run() -> FlowRunSnapshot {
+    let mut s = snap(RunStatus::Completed);
+    let mut row = |seq: usize, title: &str, kind: CheckKind, command: Option<&str>, status| {
+        let mut c = check(&format!("c{seq}"), status);
+        c.seq = seq;
+        c.title = title.into();
+        c.kind = kind;
+        c.command = command.map(Into::into);
+        s.checks.push(c);
+    };
+    let passed = CheckStatus::Passed;
+    let script = format!("node -e '{}'", "x".repeat(200));
+    row(
+        1,
+        "The full test suite passes",
+        CheckKind::Command,
+        Some("npm test"),
+        passed,
+    );
+    row(
+        2,
+        "The text output is unchanged",
+        CheckKind::Command,
+        Some("npm test"),
+        passed,
+    );
+    row(
+        3,
+        "--json prints one line",
+        CheckKind::Command,
+        Some(&script),
+        passed,
+    );
+    row(4, "The names are clear", CheckKind::Inspect, None, passed);
+    row(
+        5,
+        "A capture shows it",
+        CheckKind::Ui,
+        None,
+        CheckStatus::NotRelevant,
+    );
+    s.run.summary_markdown = Some(
+        "# Summary\n\n## What changed\n\n- `src/cli.js`: takes `--json`.\n\n## Checklist\n\n\
+         14 checks over the cap of 2 were set aside.\n"
+            .into(),
+    );
+    s
+}
+
+#[test]
+fn the_pull_request_body_says_why_what_and_what_really_ran() {
+    let body = crate::mapping::pr_body("Add a --json flag.", &small_run(), &HashMap::new());
+    assert_eq!(
+        body,
+        "## Why\n\nAdd a --json flag.\n\n\
+         ## What changed\n\n- `src/cli.js`: takes `--json`.\n\n\
+         ## How it was tested\n\n\
+         - `npm test`: The full test suite passes; The text output is unchanged\n\
+         - --json prints one line\n\
+         - The names are clear (read through)\n"
+    );
+    // What is open is said, and nothing that did not run is called tested.
+    let mut s = small_run();
+    s.checks[0].status = CheckStatus::Failed;
+    s.checks[1].status = CheckStatus::Pending;
+    s.run.summary_markdown = None;
+    s.run.goal = Some("Counts as JSON.".into());
+    let body = crate::mapping::pr_body(&"long ".repeat(200), &s, &HashMap::new());
+    assert!(body.starts_with("## Why\n\nCounts as JSON.\n"), "{body}");
+    assert!(!body.contains("npm test"), "{body}");
+    assert!(
+        body.ends_with(
+            "## Known issues\n\n- Does not pass yet: The full test suite passes\n\
+             - Not tested: The text output is unchanged\n"
+        ),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_check_that_does_not_apply_is_in_no_count() {
+    let (facts, marks, dismissed) = none();
+    let ship = wanted_gates(&facts, &small_run(), &marks, &dismissed);
+    let gate = ship.iter().find(|g| g.kind == GateKind::OpenPr).unwrap();
+    assert!(
+        gate.body.starts_with("4 of 4 checks passed"),
+        "{}",
+        gate.body
+    );
+    let mut s = small_run();
+    s.run.status = RunStatus::WaitingInput;
+    s.questions = vec![question("q", "Review the checklist, then continue", true)];
+    let plan = wanted_gates(&facts, &s, &marks, &dismissed);
+    let gate = plan
+        .iter()
+        .find(|g| g.kind == GateKind::ApprovePlan)
+        .unwrap();
+    assert!(
+        gate.body.contains("and 4 checks are ready"),
+        "{}",
+        gate.body
+    );
+}
+
+/// The summary is still being written: nothing to ship yet.
+#[test]
+fn the_pull_request_is_offered_only_when_the_run_is_over() {
+    let (facts, marks, dismissed) = none();
+    let mut s = small_run();
+    s.run.status = RunStatus::Running;
+    at_step(&mut s, "final_summary");
+    assert!(wanted_gates(&facts, &s, &marks, &dismissed).is_empty());
+}
+
+#[test]
+fn a_plan_is_shown_whole_and_a_huge_one_ends_on_a_line() {
+    let mut s = snap(RunStatus::WaitingInput);
+    let row = "| `src/cli.js` | parse the flag |\n";
+    let table = row.repeat(300);
+    s.steps[0].output_summary = Some(table.clone());
+    assert_eq!(crate::mapping::plan(&s).approach, Some(table));
+    s.steps[0].output_summary = Some(row.repeat(3_000));
+    let cut = crate::mapping::plan(&s).approach.unwrap();
+    assert!(cut.len() < 66_000);
+    let (kept, note) = cut.rsplit_once("\n\n").unwrap();
+    assert!(kept.ends_with(row.trim_end()), "cut inside a row");
+    let left = 3_000 - kept.lines().count();
+    assert_eq!(note, format!("_Cut here; {left} more lines._"));
 }

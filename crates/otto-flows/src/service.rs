@@ -1349,7 +1349,7 @@ impl FlowsService {
                     method: req.method.unwrap_or(CheckMethod::for_kind(req.kind)),
                     metric: req.metric,
                     requests: req.requests,
-                    source: "user".into(),
+                    source: if req.by_agent { BY_AGENT } else { "user" }.into(),
                     task_ids: req.task_ids,
                     status: CheckStatus::Pending,
                     attempts: 0,
@@ -1392,9 +1392,12 @@ impl FlowsService {
         req: UpdateFlowCheckReq,
     ) -> Result<ThreadFlowCheck> {
         let req_status = req.status.is_some();
+        // Run again, even on the same code: Otto's earlier run is no answer.
+        let again = req.status == Some(CheckStatus::Pending)
+            || req.decision == Some(CheckDecisionKind::Fix);
         let (check, resume) = self
             .store
-            .change(id, |snap, _| {
+            .change(id, |snap, out| {
                 ensure_open(snap)?;
                 let config = &snap.run.config;
                 let (rounds, explore) = (config.verify_fix_rounds, config.explore_rounds);
@@ -1427,6 +1430,15 @@ impl FlowsService {
                 set!(title, detail, kind, priority, command, how, expect, metric, requests, method, task_ids);
                 if edited {
                     reset(check);
+                }
+                // A replay check stays one: its verifier always runs it.
+                if commanded && req.by_agent && check.source != "record" {
+                    check.source = BY_AGENT.into();
+                } else if commanded && check.source == BY_AGENT {
+                    check.source = "user".into();
+                }
+                if again {
+                    checkpoint(out, &crate::engine::asked_again_key(&check.id), now);
                 }
                 match req.status {
                     None => {}

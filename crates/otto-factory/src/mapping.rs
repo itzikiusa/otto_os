@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use otto_core::agent_runtime::TurnTokenUsage;
 use otto_flows::types::*;
 
 use crate::honest::{self, clip};
@@ -58,7 +59,7 @@ pub fn plan(snap: &FlowRunSnapshot) -> FactoryPlan {
     let approach = of(StepKind::Plan)
         .chain(of(StepKind::TaskList))
         .find_map(|s| s.output_summary.clone().filter(|o| !o.trim().is_empty()))
-        .map(|s| clip(&s, 4_000));
+        .map(|s| honest::clip_lines(&s, 64 * 1024));
     let tasks = (snap.tasks.iter())
         .map(|t| {
             let owner = (snap.agents.iter())
@@ -349,29 +350,32 @@ pub fn stage_info(snap: &FlowRunSnapshot, derived: &Derived) -> Vec<FactoryStage
         .collect()
 }
 
-/// Tokens × each agent's model price ([`otto_usage::estimate_cost`]);
-/// `usd` is null when any agent that used tokens has no known price.
+/// What the run's agents cost: each turn's own figure where its provider
+/// reported one, else its tokens at the price of the model that answered
+/// ([`otto_usage::estimate_turn_cost`]); `usd` is null when an agent that used
+/// tokens has neither.
 pub fn cost(snap: &FlowRunSnapshot) -> FactoryCost {
     let mut usd = Some(0.0);
     let (mut tokens_in, mut tokens_out) = (0u64, 0u64);
     for a in &snap.agents {
         tokens_in = tokens_in.saturating_add(a.tokens_in);
         tokens_out = tokens_out.saturating_add(a.tokens_out);
-        if a.tokens_in + a.tokens_out + a.tokens_cached == 0 {
+        // A row from before the usage was kept has the three totals only.
+        let turn = a.usage.clone().unwrap_or_else(|| TurnTokenUsage {
+            input_tokens: a.tokens_in,
+            output_tokens: a.tokens_out,
+            cached_input_tokens: Some(a.tokens_cached),
+            ..TurnTokenUsage::default()
+        });
+        if turn.cost_usd.is_none() && turn.input_tokens + turn.output_tokens == 0 {
             continue;
         }
-        usd = match (usd, a.model.as_deref()) {
-            (Some(sum), Some(model)) if otto_usage::is_priced(model) => Some(
-                sum + otto_usage::estimate_cost(
-                    model,
-                    a.tokens_in,
-                    a.tokens_out,
-                    a.tokens_cached,
-                    0,
-                ),
-            ),
-            _ => None,
-        };
+        let model = turn.answered_by.as_deref().or(a.model.as_deref());
+        let cost = turn.cost_usd.or_else(|| {
+            let model = model.filter(|m| otto_usage::is_priced(m))?;
+            Some(otto_usage::estimate_turn_cost(model, &turn))
+        });
+        usd = usd.zip(cost).map(|(sum, cost)| sum + cost);
     }
     FactoryCost {
         usd: usd.map(|v| (v * 100.0).round() / 100.0),
@@ -469,46 +473,119 @@ pub fn result(
     })
 }
 
-/// The pull request body Factory proposes: the request, the checks with who
-/// ran them, and the accepted findings as known issues.
+/// The most lines "How it was tested" takes; the rest is counted.
+const TESTED: usize = 12;
+
+/// The pull request body Factory proposes: why, what changed, how it was
+/// tested (only what really ran and passed) and what is known to be open.
+/// It is the author's text: nothing of how Otto worked is in it.
 pub fn pr_body(request: &str, snap: &FlowRunSnapshot, marks: &HashMap<String, Mark>) -> String {
-    let mut body = format!("## Request\n\n{}\n", clip(request.trim(), 2_000));
-    let checks = checks(snap);
-    if !checks.is_empty() {
-        body.push_str("\n## Checks\n\n");
-        for c in &checks {
-            let mark = match c.status.as_str() {
-                "passed" => "✅",
-                "failed" => "❌",
-                "waived" => "➖",
-                _ => "⏳",
-            };
-            let by = match c.run_by.as_deref() {
-                Some("otto") => " (run by Otto)",
-                Some(_) if c.judged => " (judged by the agent; no command ran)",
-                Some(_) => " (run by the agent, observed by Otto)",
-                None => "",
-            };
-            body.push_str(&format!("- {mark} {}{by}\n", c.title));
+    let request = request.trim();
+    // A long request is a brief for the work; its goal says why in a line.
+    let goal = snap.run.goal.as_deref().map_or("", str::trim);
+    let why = if request.chars().count() > 600 && !goal.is_empty() {
+        goal
+    } else {
+        request
+    };
+    let mut body = format!("## Why\n\n{}\n", clip(why, 2_000));
+    let mut section = |title: &str, text: String| {
+        if !text.is_empty() {
+            body.push_str(&format!("\n## {title}\n\n{}\n", text.trim_end()));
         }
-    }
-    let issues = known_issues(snap, marks);
-    if !issues.is_empty() {
-        body.push_str("\n## Known issues\n\n");
-        for issue in issues {
-            body.push_str(&format!("- {issue}\n"));
+    };
+    let list = |lines: Vec<String>| {
+        (lines.iter())
+            .map(|line| format!("- {line}\n"))
+            .collect::<String>()
+    };
+    let written = (snap.run.summary_markdown.as_deref())
+        .and_then(|summary| markdown_section(summary, "what changed"))
+        .map(|text| honest::clip_lines(&text, 4_000));
+    section(
+        "What changed",
+        written.unwrap_or_else(|| {
+            let done = (snap.tasks.iter()).filter(|t| t.status == TaskStatus::Done);
+            list(done.map(|t| t.title.clone()).collect())
+        }),
+    );
+    section("How it was tested", list(tested(snap)));
+    let mut open = known_issues(snap, marks);
+    open.extend((snap.checks.iter()).filter_map(|c| match c.status {
+        CheckStatus::Failed => Some(format!("Does not pass yet: {}", c.title)),
+        CheckStatus::Pending | CheckStatus::NeedsDecision => {
+            Some(format!("Not tested: {}", c.title))
         }
-    }
-    if let Some(summary) = snap
-        .run
-        .summary_markdown
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        body.push_str(&format!(
-            "\n## Summary\n\n{}\n",
-            clip(summary.trim(), 6_000)
-        ));
-    }
+        _ => None,
+    }));
+    section("Known issues", list(open));
     body
+}
+
+/// What ran and passed, the important first: one line per command, however
+/// many checks it answered.
+fn tested(snap: &FlowRunSnapshot) -> Vec<String> {
+    let mut passed: Vec<&ThreadFlowCheck> = (snap.checks.iter())
+        .filter(|c| c.status == CheckStatus::Passed)
+        .collect();
+    passed.sort_by_key(|c| (c.priority as u8, c.seq));
+    let mut lines: Vec<(Option<&str>, String)> = Vec::new();
+    for c in passed {
+        // A planned command that an agent only read about did not run.
+        let read = c.kind == CheckKind::Inspect || c.evidence.last().is_some_and(honest::judged);
+        // A one-line command worth typing; a script is told by its title.
+        let command = (c.command.as_deref().filter(|_| !read).map(str::trim))
+            .filter(|_| matches!(c.kind, CheckKind::Command | CheckKind::Metric))
+            .filter(|s| !s.is_empty() && s.len() <= 80 && !s.contains(['\n', '`']));
+        let title = c.title.trim().trim_end_matches('.');
+        if let Some((_, line)) = (lines.iter_mut()).find(|(of, _)| of.is_some() && *of == command) {
+            line.push_str(&format!("; {title}"));
+            continue;
+        }
+        let how = match c.kind {
+            CheckKind::Human => " (checked by hand)",
+            _ if read => " (read through)",
+            _ => "",
+        };
+        let line = match command {
+            Some(command) => format!("`{command}`: {title}"),
+            None => format!("{title}{how}"),
+        };
+        lines.push((command, line));
+    }
+    let more = lines.len().saturating_sub(TESTED);
+    let mut lines: Vec<String> = (lines.into_iter().take(TESTED))
+        .map(|(_, line)| line)
+        .collect();
+    if more > 0 {
+        lines.push(format!("and {more} more that passed"));
+    }
+    lines
+}
+
+/// The text under the heading `title` of a Markdown document, whatever the
+/// heading's level; `None` without one, or with nothing under it.
+fn markdown_section(markdown: &str, title: &str) -> Option<String> {
+    let level = |line: &str| {
+        let marks = line.bytes().take_while(|b| *b == b'#').count();
+        ((1..=6).contains(&marks) && line[marks..].starts_with(' ')).then_some(marks)
+    };
+    let (mut under, mut fenced, mut text) = (None, false, Vec::new());
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        match (under, level(line).filter(|_| !fenced)) {
+            (None, Some(at)) => {
+                let name = line[at..].trim().trim_end_matches(':');
+                if name.eq_ignore_ascii_case(title) {
+                    under = Some(at);
+                }
+            }
+            (Some(of), Some(at)) if at <= of => break,
+            (Some(_), _) => text.push(line),
+            (None, None) => {}
+        }
+    }
+    Some(text.join("\n").trim().to_string()).filter(|t| !t.is_empty())
 }

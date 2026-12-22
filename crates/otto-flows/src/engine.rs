@@ -27,6 +27,7 @@ pub(crate) mod tasks;
 mod verify;
 
 pub use check_runner::CheckHost;
+pub(crate) use check_runner::asked_again_key;
 
 pub(crate) use record::RECORD_STEP;
 pub(crate) use verify::evidence_type;
@@ -690,11 +691,16 @@ async fn drive_steps(
         if stage.spec.kind == StepKind::TaskList {
             stage.skip_coverage_at_quick().await?;
         }
-        let Some(mut summary) = stage.run().await? else {
+        // Quick's unchanged Plan step is left to the blueprint after it.
+        let one_step = crate::presets::one_step_plan(&snap.run.config);
+        let ran = match one_step {
+            Some((plan, _)) if plan == index => Some(depth::ONE_STEP.to_string()),
+            _ => stage.run().await?,
+        };
+        let Some(mut summary) = ran else {
             return Ok(());
         };
         match stage.spec.kind {
-            StepKind::TaskList => summary.push_str(&stage.cap_checks().await?),
             StepKind::Implement if stage.add_followups().await? > 0 => {
                 let Some(more) = stage.run().await? else {
                     return Ok(());
@@ -1528,16 +1534,22 @@ impl Stage<'_> {
             None
         };
         // The summarizer runs there when isolated, else in the run's folder.
-        let checks = crate::token_opt::context_file(
-            final_isolated
-                .as_deref()
-                .unwrap_or(Path::new(&self.run.cwd)),
-            &self.run.id,
-            "summary-checklist.json",
-            &checks,
-            "index",
-        )
-        .await?;
+        // A small change's checklist fits the prompt: no file to open.
+        let quick = self.run.config.depth == FlowDepth::Quick;
+        let checks = if quick && serde_json::to_vec(&checks)?.len() <= 8_000 {
+            json!(checks).to_string()
+        } else {
+            crate::token_opt::context_file(
+                final_isolated
+                    .as_deref()
+                    .unwrap_or(Path::new(&self.run.cwd)),
+                &self.run.id,
+                "summary-checklist.json",
+                &checks,
+                "index",
+            )
+            .await?
+        };
         let findings = if serde_json::to_vec(&findings)?.len() > 8_000 {
             crate::token_opt::context_file(
                 final_isolated
@@ -1577,8 +1589,13 @@ impl Stage<'_> {
         } else {
             ""
         };
+        let shape = if quick {
+            "Write a final summary in Markdown of a small change: at most 120 words, nothing said twice. Sections: What changed (at most 4 bullets, each a file and what it now does); Tested (what ran and its result, in one or two lines); Open (only when a check failed or did not run, or a finding stands). The records below hold all you need to say it."
+        } else {
+            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it."
+        };
         let prompt = format!(
-            "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it. {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
+            "{shape} {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
             findings,
             json!(measured),

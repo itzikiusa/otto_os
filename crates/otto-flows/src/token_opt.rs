@@ -591,7 +591,7 @@ fn location(symbol: Option<&str>, line: Option<u32>) -> String {
         })
 }
 
-fn title_words(title: &str) -> Vec<String> {
+pub(crate) fn title_words(title: &str) -> Vec<String> {
     let mut words: Vec<_> = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
