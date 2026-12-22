@@ -191,7 +191,8 @@
         </summary>
         <div class="sec-pill-group" role="group" aria-label="Review reported evidence">
           {#each states as state (state)}
-            <button class="chip" type="button" disabled={!summary.evidenceCounts[state]} aria-pressed={reachFilter === state}
+            <button class="chip" type="button" disabled={!summary.evidenceCounts[state]}
+              title={summary.evidenceCounts[state] ? undefined : 'No findings with this evidence'} aria-pressed={reachFilter === state}
               onclick={() => onReviewGaps(state)}>{reachLabels[state]} · {summary.evidenceCounts[state]}</button>
           {/each}
           {#if summary.crossRootCount}
@@ -390,7 +391,7 @@
   .coverage-gap {
     padding: var(--sp-4);
     background: var(--warning-soft);
-    border-inline-start: 2px solid var(--warning);
+    border-radius: var(--radius-s);
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
   }

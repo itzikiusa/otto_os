@@ -328,7 +328,9 @@
   textarea.ip-field {
     flex: 1;
     min-inline-size: 0;
-    block-size: 26px;
+    field-sizing: content;
+    min-block-size: 26px;
+    max-block-size: 90px;
     padding-block: 4px;
     padding-inline: 8px;
     font: inherit;

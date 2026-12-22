@@ -367,7 +367,8 @@
   }
   .st-search-box:focus-within { border-color: var(--accent); }
   .st-search-in { flex: 1; min-inline-size: 0; border: 0; background: transparent; color: var(--text); font-size: var(--fs-xs); outline: none; }
-  .st-tree { flex: 1; min-block-size: 0; overflow-y: auto; padding: 4px 8px 10px; }
+  /* `scroll`: WebKit leaves the rows under a scrollbar that appears later (see Modal.svelte). */
+  .st-tree { flex: 1; min-block-size: 0; overflow-y: scroll; padding-block: 4px 10px; padding-inline: 8px 0; }
   .st-right { flex: 1; min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; background: var(--bg); }
   .st-right-hdr {
     display: flex; align-items: center; gap: 10px; padding: 8px 16px;

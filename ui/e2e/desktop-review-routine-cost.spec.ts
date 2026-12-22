@@ -127,7 +127,7 @@ test('ordinary review journey: per-step requests, time and heap; zero model invo
     // Optional generated work: a separate visible action that only drafts.
     const composer = page.getByTestId('ide-agent-composer');
     await step('optional: AI Audit draft (not sent)', async () => {
-      await page.getByRole('button', { name: 'AI Audit', exact: true }).click();
+      await page.getByRole('button', { name: 'AI audit', exact: true }).click();
       await expect(composer).toBeVisible({ timeout: 20_000 });
       await expect(composer).toHaveValue(/security-audit/);
       await expect(page.getByText(/^Exported (SARIF report|review counts)$/)).toHaveCount(0);

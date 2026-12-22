@@ -207,6 +207,13 @@
     cfgPasteOpen = false;
     toasts.success(`Imported ${plural(items.length, 'override')}`);
   }
+
+  /** "[repo] Go run ." → the repo gets its own line: in a project of several
+   *  repositories the prefix filled the row and hid what each one runs. */
+  function splitRepo(name: string): { name: string; repo?: string } {
+    const m = /^\[([^\]]+)\]\s+(.+)$/.exec(name);
+    return m ? { name: m[2], repo: m[1] } : { name };
+  }
 </script>
 
 <div class="env-cfg-layout" role="tabpanel" id="ide-env-panel-configs" aria-labelledby="ide-env-tab-configs">
@@ -223,14 +230,16 @@
         <p class="env-empty-note">No configurations yet — fill in the form to create your first one.</p>
       {:else}
         {#each savedConfigs as cfg (cfg.id)}
-          <SideRow title={cfg.name} selected={!isNewDraft && cfgDraft.id === cfg.id} onclick={() => onselect(cfg)}>
+          {@const label = splitRepo(cfg.name)}
+            <SideRow title={label.name} meta={label.repo} tip={cfg.name} selected={!isNewDraft && cfgDraft.id === cfg.id} onclick={() => onselect(cfg)}>
             {#snippet trailing()}{runnerShortLabel(cfg.runner)}{/snippet}
           </SideRow>
         {/each}
         {#if detectedConfigs.length > 0}
           <SideSection title="Auto-detected" count={detectedConfigs.length}>
             {#each detectedConfigs as cfg (cfg.id)}
-              <SideRow title={cfg.name} selected={ide.selectedConfigId === cfg.id && cfgDraft.autoDetected} onclick={() => onselect(cfg)}>
+              {@const label = splitRepo(cfg.name)}
+              <SideRow title={label.name} meta={label.repo} tip={cfg.name} selected={ide.selectedConfigId === cfg.id && cfgDraft.autoDetected} onclick={() => onselect(cfg)}>
                 {#snippet trailing()}{runnerShortLabel(cfg.runner)}{/snippet}
               </SideRow>
             {/each}
@@ -304,7 +313,9 @@
       {:else if f === 'env_file'}
         <div class="field" data-testid="ide-cfg-field-env_file">
           <label for="cfg-env-file">.env file</label>
-          <input id="cfg-env-file" class="input" type="text" dir="ltr" list="cfg-dotenv-datalist" placeholder={dotenvPath || '.env'} bind:value={cfgDraft.env_file} />
+          <PathField bind:value={cfgDraft.env_file} files start={ide.target.root} disabled={ide.target.kind === 'ssh'}>
+            <input id="cfg-env-file" class="input" type="text" dir="ltr" list="cfg-dotenv-datalist" placeholder={dotenvPath || '.env'} bind:value={cfgDraft.env_file} />
+          </PathField>
           <datalist id="cfg-dotenv-datalist">
             {#each ide.dotenvFiles as df (df)}<option value={df}>{df}</option>{/each}
           </datalist>
@@ -321,6 +332,7 @@
             label="Inherit login shell environment (~/.zshrc, ~/.zshenv)"
             onchange={(next) => (cfgDraft.inherit_shell_env = next)}
           />
+          <span aria-hidden="true">Inherit login shell environment <span class="dim mono">~/.zshrc, ~/.zshenv</span></span>
         </div>
       {/if}
     {/snippet}
@@ -372,8 +384,8 @@
       {#if cfgPasteOpen}
         <div class="env-paste-inline">
           <textarea
-            class="input env-paste-ta"
-            rows="3"
+            class="grow input env-paste-ta"
+            style:--min-rows={5}
             dir="ltr"
             aria-label="Paste KEY=VALUE environment overrides"
             placeholder={'GO_DEBUGGING_PARAMS="--headless"\nENV=local'}

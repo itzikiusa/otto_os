@@ -578,6 +578,7 @@
     min-block-size: 0;
     min-inline-size: 0;
     background: var(--surface);
+    container-type: inline-size;
   }
   .prob-bar {
     display: flex;
@@ -693,6 +694,23 @@
   }
   .prob-agent-btn {
     color: var(--accent-text);
+  }
+  /* A narrow dock: the message keeps a line of its own over its source and
+     place (they used to squeeze it to a few letters a line). */
+  @container (max-width: 820px) {
+    .prob-jump {
+      flex-wrap: wrap;
+      row-gap: 2px;
+    }
+    .prob-msg {
+      flex-basis: calc(100% - 32px);
+    }
+    .prob-meta {
+      margin-inline-start: 20px;
+      flex-shrink: 1;
+      min-inline-size: 0;
+      overflow-wrap: anywhere;
+    }
   }
   @media (max-width: 640px) {
     .prob-search {

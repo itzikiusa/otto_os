@@ -142,7 +142,7 @@
 <section class="sec-routes-card" data-testid="security-routes-panel" data-security-panel="routes" aria-label="Discovered API routes and OpenAPI">
   <header class="sec-routes-head">
     <div class="sec-routes-title">
-      <h3>Discovered API Surface &amp; OpenAPI</h3>
+      <h3>Discovered API routes</h3>
       {#if report}
         <span class="sec-muted">
           {report.endpoints.length} {report.endpoints.length === 1 ? 'route' : 'routes'} across {report.roots_scanned.length} {report.roots_scanned.length === 1 ? 'repo' : 'repos'}
