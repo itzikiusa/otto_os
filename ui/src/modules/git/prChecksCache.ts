@@ -25,19 +25,32 @@ export function checksDue(shown: string | null | undefined, readAt: number, pr: 
   return now - readAt >= CHECKS_SETTLED_MS;
 }
 
-/** The next rows of a PR list whose known check result may have changed:
- *  running ones first, then failed or unreadable ones, a few at a time. The
- *  walk continues after `last`, so a long list gets its turn. */
-export function ciRecheck<T extends { number: number; state: string; ci_status?: string | null }>(rows: readonly T[], last: number, cap = 6): T[] {
-  const open = rows.filter((r) => r.state === 'open');
-  const walk = (list: T[]): T[] => {
-    const next = list.findIndex((r) => r.number === last) + 1;
-    return [...list.slice(next), ...list.slice(0, next)];
-  };
-  return [
-    ...walk(open.filter((r) => r.ci_status === 'pending')),
-    ...walk(open.filter((r) => r.ci_status === 'failure' || r.ci_status === 'unknown')),
-  ].slice(0, cap);
+/** What one commit of a pull request is remembered under. */
+export const prChecksKey = (repoId: string, number: number, headSha: string | null | undefined): string => `${repoId}#${number}@${headSha ?? ''}`;
+
+/** When each commit's checks were last asked for, answered or not. */
+const asked = new Map<string, number>();
+const ASKED_MAX = 1000;
+
+export function noteChecksAsked(key: string): void {
+  asked.delete(key);
+  asked.set(key, Date.now());
+  if (asked.size > ASKED_MAX) asked.delete(asked.keys().next().value!);
+}
+export const checksAskedAt = (key: string): number => asked.get(key) ?? 0;
+
+/** The next rows of a PR list whose known check result may have changed: the
+ *  running ones first, then failed, unreadable and missing ones, and passed
+ *  ones after {@link CHECKS_SETTLED_MS}. A few at a time, the longest unasked
+ *  first; running ones leave a third of the places to the others. */
+export function ciRecheck<T extends { state: string; ci_status?: string | null }>(rows: readonly T[], askedAt: (row: T) => number, now = Date.now(), cap = 6): T[] {
+  const due = rows
+    .filter((r) => r.state === 'open' && r.ci_status && (r.ci_status !== 'success' || now - askedAt(r) >= CHECKS_SETTLED_MS))
+    .sort((a, b) => askedAt(a) - askedAt(b));
+  const running = due.filter((r) => r.ci_status === 'pending');
+  const rest = due.filter((r) => r.ci_status !== 'pending');
+  const places = Math.min(rest.length, Math.max(cap - running.length, Math.ceil(cap / 3)));
+  return [...running.slice(0, cap - places), ...rest.slice(0, places)];
 }
 
 export function getCachedPrChecks(key: string): PrChecksResp | null {
@@ -56,4 +69,5 @@ export function setCachedPrChecks(key: string, data: PrChecksResp): void {
     if (oldest !== undefined) memo.delete(oldest);
   }
   memo.set(key, { at: Date.now(), data });
+  noteChecksAsked(key);
 }

@@ -47,7 +47,7 @@
   import PrSideColumn from './PrSideColumn.svelte';
   import PrMetadata from './PrMetadata.svelte';
   import PrHeadPill from './PrHeadPill.svelte';
-  import { headMoved, headMovedLabel, newCommitCount } from './pr-head-follow';
+  import { headMoved, headMovedLabel, newCommitCount, prMoved } from './pr-head-follow';
   import { pickLabel, pickTarget, pinQuery, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
   import { withComment } from './pr-comments';
   import { handleEditKeydown, isCompactPrHeaderTab, prCloseLabels, type PrTabId } from './gitUiHelpers';
@@ -261,35 +261,35 @@
     untrack(() => void loadChecks(rid, num));
   });
 
-  const POLL_MS = 2 * 60_000;
   /** A fresher copy of the PR than the one on screen (head or activity moved). */
   let pending = $state.raw<PrDetail | null>(null);
   /** Said once the files followed a push (pr-head-follow.ts). */
   let headNote = $state<string | null>(null);
   $effect(() => {
     const rid = repoId; const num = number;
-    const poller = pollWhileVisible(async (signal) => {
-      if (disposed || !pr) return;
-      prDetailCache.delete(prKey(rid, num));
-      try {
-        const raw = await api.get<PrDetail>(`/repos/${encodeURIComponent(rid)}/prs/${num}`, signal);
-        if (disposed || signal.aborted || rid !== repoId || num !== number || !pr) return;
-        if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
-        const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
-        prDetailCache.set(prKey(rid, num), next);
-        onloaded?.(forRow(next));
-        if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num); if (!checksLoading && checksDue(checks?.ci.state, checksAt, next)) void loadChecks(rid, num, false, true);
-        if (ownReviewSettled && next.state === pr.state && next.comments.length === pr.comments.length) { pr = next; pending = null; return; }
-        const moved = next.updated_at !== pr.updated_at || next.state !== pr.state || next.comments.length !== pr.comments.length;
-        pending = moved ? next : null;
-      } catch (e) {
-        if (isAbortError(e) || signal.aborted) return;
-        if (!disposed && rid === repoId && num === number && isPrUnavailableError(e)) { clearStalePrState(rid, num); prError = loadErrorText(e); }
-        return false;
-      }
-    }, { ms: POLL_MS });
+    const poller = pollWhileVisible((signal) => pollPr(rid, num, signal), { ms: 2 * 60_000 });
     const stopSync = syncPollerWithPageActive(poller, isPageActive); return () => { stopSync(); poller.stop(); };
   });
+  async function pollPr(rid: string, num: number, signal: AbortSignal): Promise<void | false> {
+    if (disposed || !pr) return;
+    prDetailCache.delete(prKey(rid, num));
+    try {
+      const raw = await api.get<PrDetail>(`/repos/${encodeURIComponent(rid)}/prs/${num}`, signal);
+      if (disposed || signal.aborted || rid !== repoId || num !== number || !pr) return;
+      if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
+      const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
+      prDetailCache.set(prKey(rid, num), next);
+      onloaded?.(forRow(next));
+      if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num);
+      if (!checksLoading && checksDue(checks?.ci.state, checksAt, next)) void loadChecks(rid, num, false, true);
+      if (ownReviewSettled && next.state === pr.state && next.comments.length === pr.comments.length) { pr = next; pending = null; return; }
+      pending = prMoved(pr, next) ? next : null;
+    } catch (e) {
+      if (isAbortError(e) || signal.aborted) return;
+      if (!disposed && rid === repoId && num === number && isPrUnavailableError(e)) { clearStalePrState(rid, num); prError = loadErrorText(e); }
+      return false;
+    }
+  }
   async function applyPending(): Promise<boolean> {
     pending = null;
     headNote = null;

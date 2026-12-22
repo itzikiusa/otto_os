@@ -26,6 +26,11 @@ export function headMovedLabel(count: number | null): string {
   return `${plural(count, 'new commit')} · files updated`;
 }
 
+/** Whether the background copy `next` has activity the one on screen lacks. */
+export function prMoved(shown: { updated_at?: string | null; state: string; comments: readonly unknown[] }, next: typeof shown): boolean {
+  return next.updated_at !== shown.updated_at || next.state !== shown.state || next.comments.length !== shown.comments.length;
+}
+
 /** Whether the background copy `next` of the PR is at another head than the
  *  one on screen (`shown`; '' = not known yet, which never counts as moved). */
 export function headMoved(shown: string | null | undefined, next: string | null | undefined): boolean {
