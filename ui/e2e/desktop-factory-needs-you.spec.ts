@@ -99,6 +99,14 @@ test('real daemon: a waiting run is signalled outside Factory, live; a failed on
   await expect(entry).toHaveAccessibleName(/, 1 waiting on you$/);
   await json(await ctx.post(`${api}/factory/items/${asking.id}/control`, { data: { action: 'stop' } }));
   await expect(entry).not.toHaveAccessibleName(/waiting on you/);
+
+  // The failed one goes on, or starts over: a run of its own for the same request.
+  const first = await item(broken.id);
+  await page.goto(`/#/factory/${broken.id}`);
+  await expect(page.getByTestId('result-continue')).toHaveText('Continue', { timeout: 20_000 });
+  await page.getByTestId('result-start_over').click();
+  await expect.poll(async () => { const d = await item(broken.id); return d.state === 'failed' && !!d.flow_run_id && d.flow_run_id !== first.flow_run_id; }, { timeout: 60_000 }).toBe(true);
+  expect((await item(broken.id)).request).toBe(first.request);
   expect(errors).toEqual([]);
   await ctx.dispose();
 });

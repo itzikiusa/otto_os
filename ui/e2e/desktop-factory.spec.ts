@@ -292,7 +292,7 @@ test('files that mix your edits with the run\'s block the pull request, with the
   await page.getByTestId('stage-row-ship').click();
   await page.getByTestId('gate-action-open_pr').click();
   const why = page.getByTestId('pr-blocked');
-  await expect(why).toContainText('commit or revert them first');
+  await expect(why).toContainText('Commit or revert them');
   await expect(why).toContainText('crates/otto-git/src/refs.rs');
   await expect(page.getByTestId('pr-open')).toBeDisabled();
   await shot(page, 'pr-sheet-blocked-light');
