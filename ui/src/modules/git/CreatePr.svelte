@@ -10,6 +10,7 @@
   import type { BranchInfo, Collaborator, DraftPrResp, PrSummary, RepoFileAtRevResp } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import SearchSelect from '../../lib/components/SearchSelect.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { git } from '../../lib/stores/git.svelte';
@@ -397,9 +398,8 @@
   <div class="row branch-row" style="gap: 12px; margin-bottom: 12px">
     <div class="field grow" style="margin: 0">
       <label for="pr-src">Source</label>
-      <select id="pr-src" class="input createpr-input" bind:value={source} disabled={busy}>
-        {#each branches as b (b.name)}<option value={b.name}>{b.name}</option>{/each}
-      </select>
+      <SearchSelect id="pr-src" class="input createpr-input" value={source} disabled={busy} noun="branches"
+        options={branches.map((b) => ({ value: b.name, label: b.name }))} onchange={(v) => (source = v)} />
     </div>
     <button
       type="button"
@@ -412,9 +412,8 @@
     ><Icon name="swap" size={14} /></button>
     <div class="field grow" style="margin: 0">
       <label for="pr-tgt">Target</label>
-      <select id="pr-tgt" class="input createpr-input" bind:value={target} disabled={busy}>
-        {#each targetNames as n (n)}<option value={n}>{n}</option>{/each}
-      </select>
+      <SearchSelect id="pr-tgt" class="input createpr-input" value={target} disabled={busy} noun="branches"
+        options={targetNames.map((n) => ({ value: n, label: n }))} onchange={(v) => (target = v)} />
     </div>
   </div>
 
@@ -493,7 +492,7 @@
 
   <div class="field">
     <label for="pr-desc">Description <span class="dim">(markdown)</span></label>
-    <textarea dir="auto" id="pr-desc" class="input createpr-input" rows="6" bind:value={description} disabled={busy} onkeydown={onSubmitKey}></textarea>
+    <textarea dir="auto" id="pr-desc" class="grow input createpr-input" style:--min-rows={8} style:--max-rows={20} bind:value={description} disabled={busy} onkeydown={onSubmitKey}></textarea>
   </div>
   <!-- Outward: say where it goes and who sees it before the button does it. -->
   <p class="cp-where dim">
@@ -527,7 +526,7 @@
   /* Selects must be able to shrink inside the flex row so a long branch name
      never forces the modal wider than the viewport. */
   .branch-row .field { min-width: 0; }
-  .branch-row .createpr-input { inline-size: 100%; min-inline-size: 0; }
+  .branch-row :global(.createpr-input) { inline-size: 100%; min-inline-size: 0; }
   .branch-swap { flex: none; align-self: center; color: var(--text-dim); }
   .branch-swap:hover:not(:disabled) { color: var(--text); }
   .draft-row {
@@ -642,8 +641,8 @@
       transform: rotate(90deg);
     }
     /* Scoped to this modal's own controls so nothing leaks to other pages. */
-    .createpr-input { font-size: var(--fs-l); }
-    :is(input, select).createpr-input { block-size: 40px; }
+    .createpr-input, .branch-row :global(.createpr-input) { font-size: var(--fs-l); }
+    input.createpr-input, .branch-row :global(.createpr-input) { block-size: 40px; }
     .draft-row > button { min-block-size: var(--hit-min); }
   }
 </style>

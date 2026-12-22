@@ -134,7 +134,7 @@
     <div class="cc-text">
       <p class="cc-title">{checking ? 'Checking for a pull request…' : CLEAN_TITLE[next.kind]}</p>
       <p class="cc-sub">
-        {#if branch}<span class="mono" dir="ltr">{branch}</span> · {/if}{stateWords({ changes: 0, ahead: s.ahead, behind: s.behind, upstream: s.upstream, branch })}{#if pr}<span> · pull request #{pr.number} is open</span>{/if}
+        {#if branch}<span class="mono" dir="ltr">{branch}</span>{' · '}{/if}{stateWords({ changes: 0, ahead: s.ahead, behind: s.behind, upstream: s.upstream, branch })}{#if pr}<span> · pull request #{pr.number} is open</span>{/if}
       </p>
     </div>
     <div class="cc-actions">

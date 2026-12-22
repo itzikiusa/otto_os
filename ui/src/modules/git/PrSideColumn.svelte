@@ -190,7 +190,7 @@
 
 <style>
   .sc { display: flex; flex-direction: column; gap: 18px; font-size: var(--fs-s); min-width: 0; padding-block-end: 14px; }
-  .sc > section:not(.sc-doors) { padding-inline: 14px; }
+  .sc > :global(section:not(.sc-doors)) { padding-inline: 14px; }
   .sc-doors { border-block-end: 1px solid var(--border); }
   .h {
     margin: 0 0 8px;

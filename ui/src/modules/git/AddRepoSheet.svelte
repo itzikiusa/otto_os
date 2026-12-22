@@ -318,6 +318,7 @@
       <button
         class="btn primary"
         disabled={busy || (addMode === 'register' ? addPath.trim() === '' : addUrl.trim() === '')}
+        title={(addMode === 'register' ? addPath : addUrl).trim() ? undefined : addMode === 'register' ? 'Pick a folder first' : 'Enter a URL first'}
         onclick={addRepo}
       >
         {busy ? (addMode === 'clone' ? 'Cloning…' : 'Adding…') : addMode === 'clone' ? 'Clone' : 'Add repository'}
@@ -364,6 +365,7 @@
   }
   .ar-path-input {
     flex: 1;
+    min-width: 0;
   }
   .remote-list {
     max-height: 280px;
@@ -406,6 +408,11 @@
   }
   /* ≤1024px: full-width segmented/path rows so nothing spills past the
      (already viewport-clamped) modal edge. */
+  @media (pointer: coarse) {
+    .ar-browse {
+      min-height: 36px;
+    }
+  }
   @media (max-width: 1024px) {
     .add-mode {
       display: flex;
@@ -415,15 +422,6 @@
       flex: 1;
       height: 32px;
       white-space: nowrap;
-    }
-    .path-row {
-      flex-wrap: wrap;
-    }
-    .ar-path-input {
-      flex: 1 1 100%;
-    }
-    .ar-browse {
-      min-height: 36px;
     }
     .remote-list {
       max-height: 50vh;

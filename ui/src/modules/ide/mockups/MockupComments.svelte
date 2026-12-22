@@ -47,7 +47,7 @@
             <button class="icon-btn" type="button" aria-label="Remove pin" title="Remove pin" disabled={feedback.busy} onclick={() => feedback.pin = null}><Icon name="x" size={12} /></button>
           </div>
         {/if}
-        <textarea dir="auto" class="input" id="review-draft" placeholder="What would you change?" aria-label="New comment" rows="3" maxlength="4000"
+        <textarea dir="auto" class="grow input" id="review-draft" placeholder="What would you change?" aria-label="New comment" style:--min-rows={3} maxlength="4000"
           onkeydown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void add(e); }}
           disabled={feedback.busy} bind:value={feedback.draft}></textarea>
         <div class="review-row">

@@ -144,6 +144,6 @@
   li span { min-inline-size: 0; flex: 1 1 240px; }
   ul { padding: 0; max-block-size: min(42dvh, 380px); overflow-y: auto; }
   .gap { color: var(--warning); }
-  .omitted { padding: var(--sp-3); background: var(--warning-soft); color: var(--text); border-inline-start: 2px solid var(--warning); }
+  .omitted { padding: var(--sp-3); background: var(--warning-soft); color: var(--text); border-radius: var(--radius-s); }
   .error { color: var(--danger); }
 </style>

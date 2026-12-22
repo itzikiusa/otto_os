@@ -122,8 +122,8 @@
     <div class="afc-edit">
       <textarea
         dir="auto"
-        class="input afc-textarea"
-        rows="3"
+        class="grow input afc-textarea"
+        style:--min-rows={4} style:--max-rows={16}
         aria-label="Edit draft review comment"
         bind:value={draftBody}
         disabled={busy === 'edit'}

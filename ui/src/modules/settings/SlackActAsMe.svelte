@@ -189,14 +189,17 @@
         <button class="btn small" onclick={() => void copyWithToast(scopes.map(([, list]) => list).join(' '), 'Slack scopes')}>Copy all scopes</button></li>
       <li>Install / reinstall the app to your workspace and copy the <strong>User OAuth Token</strong> (starts with <span class="mono">xoxp-</span>, not the <span class="mono">xoxb-</span> bot token). Keep token rotation off.</li>
     </ol>
-    <label class="field-label" for="slack-as-me-token">User OAuth Token</label>
+    <div class="field">
+    <label for="slack-as-me-token">User OAuth Token</label>
     <input id="slack-as-me-token" class="input mono" type="password" autocomplete="off" spellcheck="false"
       placeholder="xoxp-…" bind:value={fToken} data-testid="slack-as-me-token" />
     <p class="hint">Stored in the macOS Keychain under your Otto user. Otto checks it with Slack (auth.test) before saving.</p>
+    </div>
     {#if sheetError}<p class="error-text" use:announceShown={sheetError}>{sheetError}</p>{/if}
     {#snippet footer()}
       <button class="btn" onclick={() => (sheet = null)}>Cancel</button>
-      <button class="btn primary" disabled={busy !== null || !fToken.trim().startsWith('xox')} onclick={() => void saveToken()}>
+      <button class="btn primary" disabled={busy !== null || !fToken.trim().startsWith('xox')}
+        title={fToken.trim().startsWith('xox') ? undefined : 'Paste a token that starts with xoxp- first'} onclick={() => void saveToken()}>
         {busy === 'sheet' ? 'Checking…' : sheet === '' ? 'Connect' : 'Replace'}
       </button>
     {/snippet}
@@ -289,11 +292,6 @@
     flex-direction: column;
     gap: 6px;
     font-size: var(--fs-s);
-  }
-  .field-label {
-    font-size: var(--fs-s);
-    font-weight: 500;
-    color: var(--text-dim);
   }
   .error-text {
     color: var(--danger);

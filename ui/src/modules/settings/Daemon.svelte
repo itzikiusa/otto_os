@@ -17,6 +17,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { harnessLabel } from '../../lib/providers';
   import SettingToggle from './SettingToggle.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import { guardUnsaved } from '../../lib/leaveGuard';
@@ -382,6 +383,7 @@
           aria-invalid={!!portError}
           aria-describedby={portError ? 'dm-port-err' : undefined}
         />
+        <span class="hint">{enabled ? '1024–65535. Default 7701.' : 'Turn on the network listener to change its port (default 7701).'}</span>
         {#if portError}<span class="hint port-error" id="dm-port-err" use:announceShown={{ text: portError, assertive: true }}>{portError}</span>{/if}
       </div>
     </SettingsGroup>
@@ -408,6 +410,7 @@
           <option value="loopback">Loopback only</option>
           <option value="none">No network</option>
         </select>
+        {#if !sandboxEnabled}<span class="hint">Applies once the sandbox is on.</span>{/if}
         {#if sandboxEnabled && sandboxNetwork !== 'full'}
           <p class="warn-note"><Icon name="warning" size={12} /> <span>Without full network access, agent CLIs can’t reach their model API. Use this only for offline shells.</span></p>
         {/if}
@@ -422,7 +425,7 @@
             </p>
             {#each exemptOptions as p (p)}
               <SettingToggle
-                label={p}
+                label={harnessLabel(p)}
                 checked={sandboxExemptSet.has(p)}
                 disabled={!sandboxEnabled}
                 title={sandboxEnabled ? undefined : 'Turn on the sandbox to choose which providers it skips'}

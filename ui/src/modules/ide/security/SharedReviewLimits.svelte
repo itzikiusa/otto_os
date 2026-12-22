@@ -249,7 +249,7 @@
       </div>
       {#if noteAction}
         <label>{noteLabel}
-          <textarea class="input" rows="2" autocomplete="off" dir="auto" bind:value={note} disabled={busy}
+          <textarea class="grow input" style:--min-rows={3} autocomplete="off" dir="auto" bind:value={note} disabled={busy}
             aria-invalid={noteError ? 'true' : undefined} aria-describedby={noteId}></textarea>
         </label>
         <div id={noteId}>
@@ -340,7 +340,7 @@
   .previews { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: var(--sp-2); }
   .comparison { align-content: start; padding: var(--sp-2); border-radius: var(--radius-s); background: var(--surface-2); }
   select, textarea { inline-size: 100%; min-inline-size: 0; }
-  textarea { box-sizing: border-box; min-block-size: 3.5em; resize: vertical; }
+  textarea { box-sizing: border-box; }
   .saved-note { white-space: pre-wrap; user-select: text; }
   button { justify-self: start; }
   p, ol { margin: 0; }

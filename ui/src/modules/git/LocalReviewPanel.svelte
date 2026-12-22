@@ -19,6 +19,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import SearchSelect from '../../lib/components/SearchSelect.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { rel } from '../../lib/stores/now.svelte';
@@ -452,14 +453,9 @@
     {:else if refsError}
       <LoadState what="branches" error={refsError} empty variant="compact" onretry={() => void loadRefs(repoId)} />
     {:else}
-      <select id="lrp-base" class="lrp-select" bind:value={selectedBase} disabled={starting}>
-        {#each allBranches as b (b.value)}
-          <option value={b.value}>{b.label}</option>
-        {/each}
-        {#if allBranches.length === 0}
-          <option value="">No branches found</option>
-        {/if}
-      </select>
+      <div class="lrp-select">
+        <SearchSelect id="lrp-base" value={selectedBase} options={allBranches} noun="branches" disabled={starting} onchange={(v) => (selectedBase = v)} />
+      </div>
     {/if}
     <!-- The view's one primary until a finished review offers "Send to agent". -->
     <button
@@ -733,14 +729,8 @@
     white-space: nowrap;
   }
   .lrp-select {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 4px 8px;
+    flex: 0 1 320px;
     min-width: 180px;
-    max-width: 260px;
   }
   .lrp-select-loading {
     width: 200px;

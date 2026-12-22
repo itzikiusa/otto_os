@@ -254,7 +254,7 @@
         </EmptyState>
       </SettingsGroup>
     {:else}
-      <SectionIntro>1. Connect the Mac and phone to the same Tailscale network. 2. Turn on Phone access. 3. Choose Pair phone and scan the QR code.</SectionIntro>
+      <SectionIntro>Use Otto from your phone over your own Tailscale network: turn on Phone access, then pair the phone with a QR code.</SectionIntro>
 
       <LoadState what="Tailscale and pairing status" variant="compact" {loading} error={loadError} empty={!status || !!loadError} onretry={() => void load(false)} rows={3}>
         {#if status && !status.installed}

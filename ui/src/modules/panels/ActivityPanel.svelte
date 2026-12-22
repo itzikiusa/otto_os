@@ -273,11 +273,11 @@
               aria-label="Task title"
             />
             <textarea dir="auto"
-              class="task-input desc"
+              class="grow task-input desc"
               placeholder="Details (optional)"
               bind:value={draft.taskDesc}
               onkeydown={onTaskKeydown}
-              rows="2"
+              style:--min-rows={3}
               spellcheck="false"
               aria-label="Task description"
             ></textarea>
