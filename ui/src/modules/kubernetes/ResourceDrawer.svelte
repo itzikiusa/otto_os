@@ -24,6 +24,8 @@
   import { toasts } from '../../lib/toast.svelte';
   import { isAbortError } from '../../lib/api/client';
   import { fetchResourceSections } from '../../lib/k8s/extApi';
+  import { keepIfSame } from '../../lib/quietRead';
+  import { followDrawer } from './drawerLive.svelte';
   import { resolveDrawerTab } from '../../lib/k8s/viewState';
   import { k8s, type K8sDrawerTab } from '../../lib/stores/k8s.svelte';
   import type { K8sEvent, K8sResourceDetail, K8sResourceKind, K8sRow } from '../../lib/api/types';
@@ -207,11 +209,7 @@
       detailLoading = true;
     }
     detailError = '';
-    const cid = clusterId;
-    const k = kind;
-    const n = ns;
-    const nm = name;
-    await fetchResourceSections(cid, k, n, nm, ['manifest'], undefined, sig)
+    await fetchResourceSections(clusterId, kind, ns, name, ['manifest'], undefined, sig)
       .then((d) => {
         if (sig.aborted) return;
         detail = d;
@@ -304,6 +302,15 @@
       refreshing = false;
     }
   }
+  followDrawer({
+    target: () => ({ clusterId, kind, ns, name, uid: objectUid }), tab: () => activeTab, row: () => row,
+    busy: () => refreshing || detailLoading || describeLoading || eventsLoading,
+    apply: (d) => {
+      if (d.manifest && keepIfSame(detail?.manifest, d.manifest) !== detail?.manifest) [detail, detailError] = [d, ''];
+      if (d.describe && !d.describe_error) [describeText, describeLoaded, describeError] = [d.describe, true, ''];
+      if (activeTab === 'events' && d.events && !d.events_error) [eventsList, eventsLoaded, eventsError] = [keepIfSame(eventsList, d.events), true, ''];
+    },
+  });
   let seenNonce = untrack(() => reloadNonce);
   $effect(() => {
     const n = reloadNonce;
@@ -315,11 +322,9 @@
   // Rapid target changes (j/k with the drawer open — ~30 Hz on key repeat,
   // each re-keying this drawer) settle for 150 ms before the manifest GET
   // goes out; the overview renders from the row meanwhile.
+  const target = $derived([clusterId, kind, ns, name].join('\n')); // a re-read cluster list is no new target
   $effect(() => {
-    void clusterId;
-    void kind;
-    void ns;
-    void name;
+    void target;
     let timer: ReturnType<typeof setTimeout> | undefined;
     untrack(() => {
       current?.abort();

@@ -6,7 +6,7 @@
   // and height-capped (scrolls) so a cluster with hundreds of namespaces stays
   // reachable (AGENTS.md "Floating UI must survive long content"). Phones get
   // a native <select> instead.
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -47,6 +47,21 @@
     // phone's auto-capitalized "Mscasino" doesn't turn into a 403.
     if (q && !names.some((n) => n.toLowerCase() === q)) list.push({ value: q, label: `Use “${q}”` });
     return list;
+  });
+
+  // A namespace created meanwhile shifts the open list: the highlight (what
+  // Enter picks) stays on its option.
+  let listed: typeof options = [];
+  let listedFor = '';
+  $effect.pre(() => {
+    const now = options;
+    untrack(() => {
+      const was = listedFor === query ? listed[active] : undefined;
+      const at = was && now[active]?.value !== was.value ? now.findIndex((o) => o.value === was.value) : -1;
+      if (at >= 0) active = at;
+      listed = now;
+      listedFor = query;
+    });
   });
 
   const shown = $derived(value === ALL ? 'All namespaces' : value);
