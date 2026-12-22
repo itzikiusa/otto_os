@@ -106,9 +106,9 @@
   /** Derive whether the OTP branch is active (email field has content). */
   const isOtpShare = $derived(recipientEmail.trim() !== '');
 
-  // `quiet`: behind the list — no loading state, and a failed read keeps it.
+  // `quiet`: behind the list — no loading state, and a failed read keeps it. During the first load it takes that load's place, state and all.
   async function loadShares(quiet = false): Promise<void> {
-    if (sharesLoading) return;
+    if (sharesLoading) { if (!quiet) return; quiet = false; }
     const sid = sessionId;
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     if (ctl && typeof sharesAbort !== 'undefined') {
