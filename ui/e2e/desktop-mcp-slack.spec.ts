@@ -256,7 +256,7 @@ test('Phone search stays above twenty rules, scoped details lead to exact audit 
   await expect(dialog).toContainText('Workspace · Studio · Bot only');
   await expect(dialog).toContainText('#daily');
   await expect(dialog).toContainText('#channel-1');
-  await expect(dialog.getByTestId('mcp-auto-' + tool)).not.toBeChecked();
+  await expect(dialog.getByRole('switch', { name: 'As the bot: send without asking' })).not.toBeChecked();
   await page.screenshot({ path: info.outputPath('phone-details.png'), animations: 'disabled' });
   await dialog.getByRole('button', { name: 'Daily bot' }).click();
   const selected = page.locator('[data-rule-id="rule0"]');

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { componentFunctions } from './componentFunctions.ts';
 import { argsLine, pendingOf, recentDenials, summarySentences } from '../src/modules/mcp/mcpHome.ts';
-import { catalogRows, firstSentence, parseRuleFilter, toolState } from '../src/modules/mcp/toolCatalog.ts';
+import { asMeEverywhere, catalogRows, firstSentence, parseRuleFilter, toolState } from '../src/modules/mcp/toolCatalog.ts';
 
 const tool = (name: string, category: string, enabled = true, mutating = false, extra = {}) => ({ name, category, enabled, mutating, description: `Does ${name}. Then more detail.`, ...extra });
 const CATALOG = [tool('otto.git_status', 'Git'), tool('otto.git_push', 'Git', true, true), tool('otto.git_delete', 'Git', false, true), tool('otto.run_workflow', 'Workflows', true, true, { approval_exempt: true })];
@@ -117,11 +117,48 @@ test('the catalog distinguishes a workspace rule, a global rule and Slack identi
   assert.equal(toolState(post(), true), 'Asks first');
   assert.equal(toolState(post(scoped), true), 'Scoped Slack rules');
   assert.equal(toolState(post({ auto_approved_by: [{ scope: 'global', narrowed: true }] }), true), 'Scoped Slack rules');
-  assert.equal(toolState(post(global), true), 'Bot auto-approved');
-  assert.equal(toolState(post(), false), 'Bot auto-approved');
+  assert.equal(toolState(post(global), true), 'Bot won’t ask · posts as you still ask');
+  assert.equal(toolState(post(), false), 'Bot won’t ask · posts as you still ask');
   assert.equal(toolState({ ...post(global), person_only: true }, false), 'Asks first');
   assert.equal(toolState(tool('otto.slack_upload_file', 'Channels', true, true, global), false), 'Asks first');
   assert.equal(toolState(tool('otto.slack_mark_unread', 'Channels', true, true, global), false), 'Asks first');
+});
+
+test('a Slack tool says who still asks, and never counts another person’s rule or an uncovered account', () => {
+  const acme = { team_id: 'T1', user_id: 'U1' }, globex = { team_id: 'T2', user_id: 'U7' };
+  const bot = { scope: 'global' };
+  const me = (extra = {}) => ({ scope: 'global', narrowed: true, slack_as_me: { team: 'T1', slack_member_id: 'U1', everywhere: true, mine: true, ...extra } });
+  const post = (...auto_approved_by: object[]) => tool('otto.slack_post_message', 'Channels', true, true, { auto_approved_by });
+  const react = { ...post(bot), name: 'otto.slack_react' };
+  const cases: [object, typeof acme[] | null, string][] = [
+    [post(bot, me()), [acme], 'Runs without asking'],
+    [post(bot), [acme], 'Bot won’t ask · posts as you still ask'],
+    [react, [acme], 'Bot won’t ask · reactions as you still ask'],
+    [post(me()), [acme], 'Posts as you won’t ask · bot still asks'],
+    [post(me(), { scope: 'session' }), [acme], 'Posts as you won’t ask · bot sometimes asks'],
+    // Another person's rule, or one for an account no longer connected.
+    [post(bot, me({ mine: false })), [acme], 'Bot won’t ask · posts as you still ask'],
+    [post(me({ mine: false })), [acme], 'Asks first'],
+    [post(bot, me()), [], 'Bot won’t ask · posts as you still ask'],
+    [post(bot, me({ slack_member_id: 'U9' })), [acme], 'Bot won’t ask · some posts as you still ask'],
+    // One of two accounts, one channel, or accounts not read yet.
+    [post(bot, me()), [acme, globex], 'Bot won’t ask · some posts as you still ask'],
+    [post(bot, me(), me({ team: 'T2', slack_member_id: 'U7' })), [acme, globex], 'Runs without asking'],
+    [post(bot, me({ everywhere: false })), [acme], 'Bot won’t ask · some posts as you still ask'],
+    [post(me({ everywhere: false })), [acme], 'Scoped Slack rules'],
+    [post(bot, me()), null, 'Bot won’t ask · some posts as you still ask'],
+  ];
+  for (const [t, accounts, want] of cases) assert.equal(toolState(t as typeof react, true, accounts), want);
+  assert.equal(toolState(post(me()), false, [acme]), 'Runs without asking', 'default approvals off covers the bot only');
+});
+
+test('the as-you switch finds only its own person, account, tool and shape', () => {
+  const rule = { scope: 'global' as const, target: 'slack_post_message', created_by: 'me', args_match: { team: 'T1', slack_member_id: 'U1', channel: '*' } };
+  const is = (r: object, name = 'otto.slack_post_message') => asMeEverywhere({ ...rule, ...r }, name, 'me', { team_id: 'T1', user_id: 'U1' });
+  assert.equal(is({}), true);
+  assert.equal(is({}, 'otto.slack_react'), false);
+  for (const other of [{ created_by: 'bob' }, { scope: 'workspace' }, { args_match: null }, { args_match: { ...rule.args_match, channel: 'C00000001' } }, { args_match: { ...rule.args_match, slack_member_id: 'U2' } }])
+    assert.equal(is(other), false, JSON.stringify(other));
 });
 
 test('incomplete argument filters never silently broaden auto-approval', () => {

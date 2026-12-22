@@ -152,7 +152,7 @@ pub async fn status(pool: &DbPool, user_id: &otto_core::Id) -> Result<Value> {
                 tool_rules.entry(r.target.as_str()).or_default().push((
                     idx,
                     r.allow_irreversible,
-                    aa::envelope_ref(r),
+                    aa::personal::catalog_ref(r, user_id),
                 ));
             }
             aa::TARGET_CATEGORY => {

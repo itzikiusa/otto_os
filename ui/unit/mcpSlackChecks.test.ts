@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mcpApprovalResponse, validateMcpApprovalFixture } from '../e2e/mcp-fixture-contract.ts';
+import { asPersonTeam } from '../src/lib/mcpApprovals.ts';
 import { slackMessage } from '../src/lib/slackMessage.ts';
 import type { McpApproval } from '../src/lib/api/types/mcp.ts';
 
@@ -70,4 +71,15 @@ test('Slack approval preserves the full thread reply, sender, reason and destina
   assert.equal(slackMessage({ ...bot, detail: 'Another server format' }), null);
   assert.equal(slackMessage({ ...bot, server_id: 'external' }), null);
   assert.equal(slackMessage({ ...bot, args_redacted_json: 'broken' }), null);
+});
+test('only a post or reaction as the person offers the as-you permission', () => {
+  const as = (args: object, name = tool) => asPersonTeam({ ...card, tool: name, args_redacted_json: JSON.stringify(args) });
+  assert.equal(as(args), 'T1');
+  assert.equal(as({ ...args, as: ' me ' }, 'slack_react'), 'T1');
+  assert.equal(as({ ...args, as: 'bot' }), null);
+  assert.equal(as({ ...args, as: undefined }), null);
+  assert.equal(as({ ...args, team: undefined }), null);
+  assert.equal(as(args, 'otto.slack_upload_file'), null);
+  assert.equal(as(args, 'otto.slack_mark_unread'), null);
+  assert.equal(asPersonTeam({ ...card, args_redacted_json: 'broken' }), null);
 });
