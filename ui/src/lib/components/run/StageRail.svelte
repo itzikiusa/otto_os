@@ -5,6 +5,7 @@
   // centre column shows. Optional `lead` rows sit above (a "Result" entry).
   // Arrow keys move between rows. No feature imports: Factory and Workflows
   // both feed `RunStageRow`s.
+  import Icon, { type IconName } from '../Icon.svelte';
   import StatusGlyph from '../StatusGlyph.svelte';
   import type { RunStageRow } from './runFormat';
 
@@ -16,11 +17,13 @@
     onselect: (id: string) => void;
     /** Rows above the stages (e.g. "Result"), drawn the same way. */
     lead?: readonly RunStageRow[];
+    /** Rows below the stages that are not stages (Setup, Run details). */
+    trail?: readonly { id: string; label: string; icon: IconName; summary?: string }[];
     /** `horizontal`: one scrolling row of compact steps (phone / a narrow pane). */
     orientation?: 'vertical' | 'horizontal';
     testid?: string;
   }
-  let { label, rows, value, onselect, lead = [], orientation = 'vertical', testid }: Props = $props();
+  let { label, rows, value, onselect, lead = [], trail = [], orientation = 'vertical', testid }: Props = $props();
   let nav = $state<HTMLElement | null>(null);
 
   function onkey(e: KeyboardEvent): void {
@@ -68,6 +71,18 @@
   <ol class="sr-list">
     {#each rows as r, i (r.id)}{@render row(r, i === rows.length - 1)}{/each}
   </ol>
+  {#if trail.length}
+    <ul class="sr-list sr-trail">
+      {#each trail as r (r.id)}
+        <li class="sr-item last">
+          <button type="button" class="sr-row" class:selected={r.id === value} aria-current={r.id === value ? 'page' : undefined} data-testid="stage-row-{r.id}" onclick={() => onselect(r.id)} onkeydown={onkey}>
+            <span class="sr-glyph"><Icon name={r.icon} size={16} /></span>
+            <span class="sr-text"><span class="sr-label">{r.label}</span>{#if r.summary && orientation === 'vertical'}<span class="sr-summary" dir="auto">{r.summary}</span>{/if}</span>
+          </button>
+        </li>
+      {/each}
+    </ul>
+  {/if}
 </nav>
 
 <style>
@@ -86,6 +101,20 @@
   .sr-lead {
     padding-block-end: var(--sp-4);
     border-block-end: 1px solid var(--separator);
+  }
+  .sr-trail {
+    padding-block-start: var(--sp-4);
+    border-block-start: 1px solid var(--separator);
+  }
+  .sr-trail .sr-glyph {
+    background: transparent;
+    color: var(--text-dim);
+  }
+  .horizontal .sr-trail {
+    padding-block-start: 0;
+    border-block-start: 0;
+    padding-inline-start: var(--sp-2);
+    border-inline-start: 1px solid var(--separator);
   }
   .sr-item {
     position: relative;
