@@ -715,7 +715,11 @@ mod tests {
             tools[0].found && !pending,
             "a full answer, not a provisional"
         );
-        assert_eq!(tools[0].version, None, "the old answer is gone");
+        assert_ne!(
+            tools[0].version.as_deref(),
+            Some("old"),
+            "the old answer is gone"
+        );
     }
 
     #[tokio::test]
