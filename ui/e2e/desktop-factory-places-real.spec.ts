@@ -155,7 +155,7 @@ test('an agent’s own work folder is never registered or handed over: /feat get
     ...feat.config, max_ram_percent: 100, min_free_disk_gb: 0,
     steps: feat.config.steps.filter((s: { key: string }) => ['task_list', 'implement', 'final_summary'].includes(s.key)),
     roles: Object.fromEntries(Object.keys(feat.config.roles).map((k) => [k, claude])),
-    instructions: `Local test only.\nOTTO_FAKE: sleep 6000\nOTTO_FAKE: reply ${JSON.stringify({ goal: 'Hello', summary: 'One task.', tasks: [task], checklist: [] })}`,
+    instructions: `Local test only.\nOTTO_FAKE: sleep 25000\nOTTO_FAKE: reply ${JSON.stringify({ goal: 'Hello', summary: 'One task.', tasks: [task], checklist: [] })}`,
   } } }));
   const item = await json(await p.ctx.post(`${p.api}/workspaces/${p.ws}/factory/items`, { data: { request: 'Say hello', path: p.app, flow_id: mine.id, autonomy: 'hands_off' } }));
   const sessions = async (): Promise<{ id: string; cwd: string }[]> => json(await p.ctx.get(`${p.api}/workspaces/${p.ws}/runtime-sessions`));
@@ -165,7 +165,25 @@ test('an agent’s own work folder is never registered or handed over: /feat get
   await page.goto(`/#/threads/${agent!.id}`);
   const thread = page.getByTestId(`runtime-thread-${agent!.id}`);
   await expect(thread).toBeVisible({ timeout: 30_000 });
+  // It is named after its work, never after the task's id.
+  await expect(page.getByTestId(`thread-row-${agent!.id}`)).toContainText(/Plan and checks|Build · Builder/);
+  await expect(page.getByTestId(`thread-row-${agent!.id}`)).not.toContainText('task-');
+  await expect(page.getByTestId('runtime-subagent-of')).toHaveText(/^\s*Subagent of Say hello\s*(Back to Say hello)?\s*$/);
   const box = thread.getByRole('textbox');
+  // Its Changes say whose folder it is, as a fact: nothing to retry.
+  await box.fill('/diff');
+  await box.press('Enter');
+  const changes = page.getByTestId('inspector-changes-tab');
+  await expect(changes).toContainText('Otto’s own folder', { timeout: 15_000 });
+  await expect(changes.getByRole('button', { name: /retry/i })).toHaveCount(0);
+  await shot(page, 'places-agent-thread');
+  // Another thread from here starts in the repository.
+  await box.fill('/new');
+  await box.press('Enter');
+  await expect(page.getByTestId('new-thread-project')).toContainText('app', { timeout: 15_000 });
+  await expect(page.getByTestId('new-thread-project')).not.toContainText('task-');
+  await page.getByTestId(`thread-row-${agent!.id}`).click();
+  await expect(thread).toBeVisible({ timeout: 30_000 });
   await box.fill('/feat Print totals at the end');
   await box.press('Enter');
   await page.getByRole('dialog').getByRole('button', { name: 'Send to Factory' }).click();
