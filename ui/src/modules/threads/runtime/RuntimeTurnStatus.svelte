@@ -20,6 +20,8 @@
   import type { RuntimeProjection } from './projection';
   import { formatEffortShort } from '../../../lib/providerModels';
   import { latestTurn, workLabel, type TurnOutcome } from './timeline';
+  import { workingAgents } from '../../../lib/runtimeAgents';
+  import { turnEnd } from './turnEnd';
   import type { FailureView } from './turnFailure';
   import { turnUsageBreakdown, turnUsageText } from './turnUsage';
   import { runtimeThreads } from './runtimeThreads.svelte';
@@ -90,19 +92,15 @@
     return id ? providerAccounts().find((a) => a.id === id)?.label ?? 'Named account' : null;
   });
 
-  // A turn this view saw running is announced once when it ends.
+  // A turn this view saw running is announced once when it and its agents end.
   let watching: string | null = null;
   $effect(() => {
-    const t = turn;
-    if (!t) return;
-    if (t.status === 'running' || t.status === 'pending') {
-      watching = t.id;
-      return;
-    }
-    if (watching !== t.id) return;
-    watching = null;
-    if (t.status === 'completed') announce(`${agentName} finished`);
-    else if (t.status === 'failed') announce(`Turn failed. ${failure?.title ?? ''}`, { assertive: true });
+    if (!turn) return;
+    const { end, ...next } = turnEnd(watching, turn, workingAgents(background));
+    watching = next.watching;
+    if (!end) return;
+    if (end === 'completed') announce(`${agentName} finished`);
+    else if (end === 'failed') announce(`Turn failed. ${failure?.title ?? ''}`, { assertive: true });
     else announce('Turn stopped');
   });
 </script>

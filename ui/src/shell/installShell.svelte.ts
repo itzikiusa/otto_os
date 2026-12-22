@@ -23,6 +23,8 @@ import { installPaletteSources, type PaletteDeps } from './paletteSources.svelte
 import { keyContext } from '../lib/keys';
 import { selectAllInScope } from '../lib/selectall';
 import { installFieldHistoryGuard } from '../lib/fieldHistory';
+import { liveQuery } from '../lib/live';
+import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
 import { registerBrowserView } from '../lib/browserPort';
 import { registerSqlResults } from '../lib/sqlResultsPort';
 import {
@@ -61,6 +63,18 @@ export function installShell(deps: PaletteDeps): () => void {
     const badge = badgeWriter(desktopBadgeSink);
     $effect(() => badge.set(ws.needsYouCount));
     return () => badge.flush(0);
+  });
+  const stopThreads = $effect.root(() => {
+    // The structured threads behind "N working": one background read, again
+    // after a reconnect; the event route keeps them (lib/events/routes/shell.ts).
+    $effect(() => {
+      if (auth.phase !== 'ready' || !auth.me?.id) return;
+      const q = liveQuery({ run: (signal) => runtimeWorking.load(signal), on: [], fallbackMs: 60_000, hidden: 'pause' });
+      return () => {
+        q.stop();
+        runtimeWorking.reset();
+      };
+    });
   });
   const stopTrayStatus = $effect.root(() => {
     // Menu-bar glyph & tooltip: driven from the primary app window so the
@@ -130,6 +144,7 @@ export function installShell(deps: PaletteDeps): () => void {
     stopLight();
     stopKnown();
     stopTrayStatus();
+    stopThreads();
     stopBadge();
     disposed = true;
     stopWork?.();

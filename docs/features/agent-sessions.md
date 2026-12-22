@@ -660,7 +660,7 @@ ticks every **2 s** (`STATUS_TICK`):
 | Status | Meaning |
 |---|---|
 | `running` | Child alive; no recent output classified yet (initial state on spawn/resume). |
-| `working` | An active turn or meaningful terminal activity indicates work. |
+| `working` | An active turn or meaningful terminal activity indicates work, or an agent the session started is still working ([Agents a session starts](#agents-a-session-starts)). |
 | `idle` | No active work was detected, or an agent is waiting for a decision. Shown as **Idle**, or **Quiet** for an agent that doesn't report when it finishes. |
 | `exited` | Child process exited. The terminal WS stays open so you can read the final output. |
 | `reconnectable` | The PTY is gone (idle-suspend, or a daemon restart of a session that was not kept running) but the conversation can be resumed on demand — **0 RAM**. |
@@ -698,8 +698,78 @@ stay Idle.
 | OpenCode | Estimated from the screen | Screen | Screen | Screen |
 | Pi, Muse, other custom CLIs | Estimated from the screen | Not tested | Not tested | Not detected |
 
+#### Agents a session starts
+
+A session is **Working** while its own turn runs *or* any agent it started is
+still working: background agents, teammates (also one that a message woke up)
+and the agents those started. When only its agents keep it so, the tooltip says
+why: "Working: 2 agents running". It becomes Idle or Quiet, marks the row
+unread and sends its one "finished responding" notice when the last of them
+ends and no new turn follows. A question or a permission dialog still shows as
+**Needs you** while agents work, also when the dialog belongs to one of them. A
+background command (a dev server, a watcher) is not an agent and never makes a
+session Working.
+
+Otto reads this from the files each CLI keeps about its agents:
+
+| Agent in a terminal session | How Otto sees the agents it started |
+|---|---|
+| Claude, and custom providers built on it | Each agent's transcript beside the session's (`<session>/subagents/agent-*.jsonl`), at any depth, and the stop calls in the session's own transcript |
+| Codex, and custom providers built on it | The `SubAgentActivity` lines in the session's rollout, then each agent's own rollout |
+| Antigravity (`agy`) | The records in `brain/<conversation>/.system_generated/subagents`, then each agent's transcript |
+| Grok | `subagents/<agent>/meta.json` in the session's folder, then the agent's own turn events |
+| OpenCode, and custom providers built on it | The child sessions in OpenCode's database (`opencode.db`), read-only, and each one's last message. See [OpenCode](#opencode-which-session-a-terminal-runs) |
+| Pi, Muse, other custom CLIs | Not seen: no reliable record is known. Their status follows the screen alone |
+
+Structured threads need no files: the agent reports its background agents, and
+the thread is Working while one runs. A command or a timer alone reads
+"Background task running".
+
+An agent stops counting when its own record says that its turn ended, failed or
+was stopped. An Antigravity agent also ends its turn to wait for a command or a
+timer of its own, which wakes it; it counts as working until that is over. Three bounds cover the ones that never say so:
+
+- **An earlier process.** Only agents that wrote something since the session's
+  current process started count, so agents cut off by a restart of the CLI or
+  the Mac do not hold a resumed session. A session whose terminal survived a
+  daemon restart keeps its agents.
+- **15 minutes of silence** (`CHILD_SILENCE`). An agent that crashed leaves an
+  open record. A healthy one can be silent for one whole tool call, at most 10
+  minutes in Claude, plus the reply after it, and must not be dropped.
+- **4 seconds after the last agent ends** (`CHILD_SETTLE`) the session stays
+  Working, because its answer usually starts a new turn of the session itself.
+  Not for Codex, which shows the answer and starts no turn.
+
+##### OpenCode: which session a terminal runs
+
+OpenCode does not record which of its sessions a terminal runs, and every
+OpenCode process of the user shares one database. Otto works it out:
+
+1. A session named in the provider's arguments (`-s`, `--session`) is the terminal's.
+2. Otherwise the candidates are the top-level sessions in the terminal's folder
+   that were created, or got a message, since its process started. The ones that
+   got a message within 5 seconds of input to this terminal are its own, and
+   only their agents count.
+3. If somebody typed here but no candidate matches, or the terminal was kept
+   through a daemon restart, every candidate that no other Otto terminal
+   claims counts.
+
+Rule 3, and typing in two terminals of one folder within the same few seconds,
+can show a terminal as Working for an agent of another one, until that agent
+ends. Otto prefers that to showing Idle over running work. Otto reads the
+database only when its files changed. It never writes to it, and OpenCode does
+not wait for it.
+
 Known limits:
 
+- An agent that was killed without a trace keeps its session Working for up to 15 minutes.
+- One silent tool call of more than 15 minutes, in any CLI, drops a healthy agent until its files move again. The same goes for an Antigravity agent that waits that long for its own command.
+- An Antigravity agent that ends its reply and leaves a server running reads as working until the command ends, the agent is killed or 15 minutes pass without a sign of it.
+- A command that an Antigravity *session* itself left running does not make it Working, although Antigravity wakes the session when it is over: only agents count.
+- When you switch an Antigravity or Grok terminal to another conversation inside the CLI, Otto keeps following the first one until the CLI restarts: agents of the new one are not seen.
+- Antigravity can take longer than 4 seconds to take up an agent's answer: the session then reads Quiet for a moment, without a notice.
+- Claude teammates in their own tmux or iTerm panes are processes of their own and are not counted.
+- A session or thread that an agent opens in Otto (`otto.thread_open`, a delegated session) has its own row and status. It does not make the opener Working.
 - A question stays until the session's next turn, also when you have dealt with it elsewhere.
 - Otto follows Claude to its new conversation after `/clear`, but not after Claude's own `/resume`: working and finished still show, but a plain question asked there is missed.
 - After a daemon restart, a question Claude asked before `/clear` can show again until the next turn.
@@ -931,6 +1001,10 @@ when **all** of these hold:
    the bound, one un-answered notification tail would pin an engine session's
    PTY, agent process and MCP sidecar forever, re-opening the exact fd leak
    that grace exists to close.
+7. **No working agents** — an agent the session started is still working
+   ([Agents a session starts](#agents-a-session-starts)). Stopping the CLI
+   would stop them with it. The live-session cap, the clean-up of sessions
+   that cannot be resumed and the restart after a CLI update wait for them too.
 
 **Live-session cap.** After the idle pass the same sweep enforces a soft cap on
 live agent CLIs (every agent provider except the plain `shell`; connection
@@ -941,7 +1015,7 @@ ones first — ordered by the later of their last PTY output and their last use
 manual grace, but never takes a session that is watched (terminal viewer,
 Threads chat, engine turn driver), pinned, `working`, printed anything in the
 last 2 minutes (or the idle grace, if set lower), has a busy process tree, has
-a fresh open turn, or cannot be resumed. If everything over the cap is in use
+a fresh open turn or working agents, or cannot be resumed. If everything over the cap is in use
 the cap stays exceeded until the next sweep and the daemon logs
 `live-session cap exceeded`; it never kills work to get under it.
 

@@ -117,7 +117,7 @@
   const subs = $derived(
     kids.length === 0
       ? null
-      : childRollup(kids.map((id) => ({ title: ws.getSession(id)?.title ?? runtimeThreads.get(id)?.title ?? '', word: subagentWord(threadStateById(id)?.key, { limited: threadStateById(id)?.label === 'Limited' }) }))),
+      : childRollup(kids.map((id) => ({ title: ws.getSession(id)?.title ?? runtimeThreads.get(id)?.title ?? '', word: subagentWord(threadStateById(id)?.key, { limited: threadStateById(id)?.label === 'Limited', quiet: threadStateById(id)?.label === 'Quiet' }) }))),
   );
   const subNeeds = $derived(!history && !!subs && subs.needsYou > 0);
   const flowRun = $derived(flowRunState.forSession(s.id));
@@ -137,7 +137,7 @@
     s.archived ? 'Closed' :
     !history && flowStatus === 'waiting_input' ? 'Question' :
     !history && flowStatus === 'failed' ? 'Failed' :
-    child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited' }) :
+    child ? subagentWord(cls === 'working' ? 'working' : st.key, { limited: st.label === 'Limited', quiet: st.label === 'Quiet' }) :
     subNeeds ? 'Needs you' : statusWord(cls, {
       kinds: inboxLive.kindsOf(s.id),
       workingSince: cls === 'working' ? inboxLive.workingSince(s.id, s.meta as Record<string, unknown> | null) : null,

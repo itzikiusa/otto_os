@@ -29,6 +29,8 @@ impl SessionManager {
         let (id, workspace_id) = (session.id.clone(), session.workspace_id.clone());
         let waiting_map = Arc::clone(&self.waiting);
         waiting_map.remove(&id);
+        let agents_map = Arc::clone(&self.agents);
+        agents_map.remove(&id);
         let provider = session.provider.clone();
         if self.cli_family(&provider) == "muse" {
             if let Some(pid) = handle.pid() {
@@ -81,6 +83,7 @@ impl SessionManager {
             let mut exit_rx = handle.on_exit();
             let mut current = SessionStatus::Running;
             let mut waiting: Option<Waiting> = None;
+            let mut agents = child_agents::AgentsRunning::default();
             // A re-adopted handle's (back-dated) last-output clock: while it
             // still reads this, nothing new happened since the restart.
             let mut adopted_quiet_at = readopted.then(|| handle.last_output_at());
@@ -105,7 +108,8 @@ impl SessionManager {
                         }
                         let next = classifier.next(current).await;
                         let next_waiting = classifier.waiting();
-                        if next != current || next_waiting != waiting.as_ref() {
+                        let next_agents = classifier.agents();
+                        if next != current || next_waiting != waiting.as_ref() || next_agents != agents {
                             // A lifecycle op in flight owns the status right
                             // now: don't wait behind it (a respawn can take
                             // seconds) — retry on the next tick instead.
@@ -117,7 +121,23 @@ impl SessionManager {
                                 // Superseded: the exit arm finishes this task.
                                 continue;
                             }
+                            if next_agents != agents {
+                                agents_map.insert(id.clone(), next_agents);
+                                if next_agents.shown != agents.shown {
+                                    let _ = events.send(Event::SessionAgents {
+                                        session_id: id.clone(),
+                                        workspace_id: workspace_id.clone(),
+                                        working_agents: next_agents.shown,
+                                    });
+                                }
+                                agents = next_agents;
+                            }
+                            // A client drops the open question when a session
+                            // starts to work. With its agents working it stays
+                            // open: say so again.
+                            let mut reopened = false;
                             if next != current {
+                                reopened = next == SessionStatus::Working && waiting.is_some();
                                 let quiet = adopted_quiet_at
                                     .is_some_and(|at| handle.last_output_at() == at);
                                 let wrote = if quiet {
@@ -146,7 +166,7 @@ impl SessionManager {
                             // an already idle screen. Publish these edges
                             // independently of unread notices and without
                             // stamping new activity.
-                            if next_waiting != waiting.as_ref() {
+                            if next_waiting != waiting.as_ref() || reopened {
                                 let before = std::mem::replace(&mut waiting, next_waiting.cloned());
                                 match &waiting {
                                     Some(w) => waiting_map.insert(id.clone(), w.clone()),
@@ -180,6 +200,7 @@ impl SessionManager {
                             // A real exit of the current process (the CLI quit,
                             // crashed, or `kill_session` killed it in place).
                             waiting_map.remove(&id);
+                            agents_map.remove(&id);
                             suspend_cpu.remove(&id);
                             suspend_hold.remove(&id);
                             passive_resume.remove(&id);

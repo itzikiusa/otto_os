@@ -42,13 +42,14 @@ export function waitingWord(kinds: readonly string[]): 'Approval' | 'Question' {
 
 /** The status word of a subagent row (a thread working under another one):
  *  exactly Working · Needs you · Done · Failed · Limited · Stopped (Limited:
- *  a failure on the usage limit — `limited`, the state label lib/status.ts gives it). */
-export function subagentWord(key: string | null | undefined, opts?: { limited?: boolean }): 'Working' | 'Needs you' | 'Done' | 'Failed' | 'Limited' | 'Stopped' {
+ *  a failure on the usage limit — `limited`, the state label lib/status.ts gives it),
+ *  or Quiet for Done when Otto can't tell that it finished (`quiet`, the same label). */
+export function subagentWord(key: string | null | undefined, opts?: { limited?: boolean; quiet?: boolean }): 'Working' | 'Needs you' | 'Done' | 'Quiet' | 'Failed' | 'Limited' | 'Stopped' {
   if (key === 'needs-you') return 'Needs you';
   if (key === 'working' || key === 'running' || key === 'stale') return 'Working';
   if (key === 'failed') return opts?.limited ? 'Limited' : 'Failed';
   if (key === 'stopped') return 'Stopped';
-  return 'Done';
+  return opts?.quiet ? 'Quiet' : 'Done';
 }
 
 /** "18s", "4m", "1h 5m" for a positive span. */

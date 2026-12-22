@@ -465,34 +465,6 @@ fn parse_opencode_tokens(tok: Option<&Value>) -> Option<TurnTokenUsage> {
 }
 
 pub(crate) fn default_opencode_data_dir() -> Option<String> {
-    if let Ok(dir) = std::env::var("OTTO_OPENCODE_DATA_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    if otto_core::e2e::isolated() {
-        return None;
-    }
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(
-                PathBuf::from(trimmed)
-                    .join("opencode")
-                    .display()
-                    .to_string(),
-            );
-        }
-    }
-    let home = std::env::var("HOME").ok()?;
-    let trimmed = home.trim();
-    (!trimmed.is_empty()).then(|| {
-        PathBuf::from(trimmed)
-            .join(".local")
-            .join("share")
-            .join("opencode")
-            .display()
-            .to_string()
-    })
+    let dir = otto_transcript::roots::opencode_data_dir()?;
+    Some(dir.display().to_string())
 }

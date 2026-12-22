@@ -32,7 +32,7 @@ Threads (Experimental) is a conversation-first workspace for coding agents. It s
 - **An inbox**: one list across projects. Threads that need you come first, then failed ones, then finished ones you have not opened (**Done**), then the most recent.
 - **Each row says it in a word**: **Approval**, **Question**, **Failed**, **Done** or **Working 18s**, beside the project. Under the title: the branch (or the folder) and the agent.
 - A thread with anything waiting on you — its agent's approval, an MCP server's question or a subagent's approval — reads **Approval** or **Question** and moves out of **Working** straight away.
-- **Pinned** keeps key threads on top. **Working** holds threads that are busy and not waiting on you. **History** keeps threads you moved there and closed ones.
+- **Pinned** keeps key threads on top. **Working** holds threads that are busy and not waiting on you, also when only the background agents they started are still running. **History** keeps threads you moved there and closed ones.
 - **Group by project** (the filter menu) shows a folder per project instead. Otto remembers it on this device.
 - **Undo**: pinning, moving to History and dismissing a side chat happen at once. The notice offers **Undo** for 5 seconds, or press **⌘Z** outside a text field.
 - **Usage meter**: the footer shows how much of the focused agent's tightest plan limit is used (for example **5h 62%**). It turns amber at 80 % and red at 95 %. Hover it to see every limit and when it resets; click it to open Usage.

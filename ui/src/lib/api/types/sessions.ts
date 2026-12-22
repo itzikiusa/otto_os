@@ -58,6 +58,11 @@ export interface Session {
    *  an idle one reads "Quiet". Absent for shells and connections, and from an
    *  older daemon. */
   status_source?: 'turns' | 'screen';
+  /** Transient (list/get only): the child agents (background agents,
+   *  teammates, the agents those started) that keep a `working` session
+   *  working after its own turn ended. Absent when there are none, and on an
+   *  older daemon. Updated by `session_agents`. */
+  working_agents?: number;
 }
 
 /** `text` is the question; null for an approval dialog. */

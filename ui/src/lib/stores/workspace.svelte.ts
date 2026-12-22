@@ -17,7 +17,8 @@ import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
-import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, NOT_WAITING, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, waitingChange, withStatusSource, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
+import { runtimeWorking } from './runtimeWorking.svelte';
+import { agentsChange, applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, statusEnds, waitingChange, withStatusSource, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
 import { BUCKET_COLLATOR, bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
@@ -471,7 +472,7 @@ class WorkspaceStore {
   needsYouCount: number = $derived(
     this.buckets.foregroundActive.filter((s) => this.needsYou[s.id] === true).length,
   );
-  threadsWorkingCount: number = $derived(this.buckets.threads.filter((s) => this.statusMap[s.id] === 'working').length);
+  threadsWorkingCount: number = $derived(visibleWorkingCount([this.buckets.threads], this.statusMap, this.needsYou) + runtimeWorking.count(this.needsYou));
   threadsNeedsYouCount: number = $derived(this.buckets.threads.filter((s) => this.needsYou[s.id] === true).length + runtimeFlagged(this.needsYou));
 
   /** Foreground live sessions (the scope of the badge counts) — exported for
@@ -1930,6 +1931,11 @@ class WorkspaceStore {
 
   /** Patch one session in whichever list holds it; a list without it (or an
    *  unchanged patch) keeps its identity, so nothing downstream re-runs. */
+  private changeSession(id: Id, change: Partial<Session>): void {
+    this.recordListUpdate(id, change);
+    this.patchSession(id, (s) => ('title' in change && s.title === change.title ? s : { ...s, ...change }));
+  }
+
   private patchSession(id: Id, patch: (s: Session) => Session): void {
     const mine = patchSessionIn(this.sessions, id, patch);
     if (mine !== this.sessions) this.sessions = mine;
@@ -1986,10 +1992,9 @@ class WorkspaceStore {
         const id = ev.session_id;
         const change = waitingChange(ev);
         if (change) {
-          this.recordListUpdate(id, change);
+          this.changeSession(id, change);
           if (change.waiting) this.attention.setPrompt(id, true);
           else this.attention.resolve(id);
-          this.patchSession(id, s => ({ ...s, ...change }));
         } else if (ev.reason === 'prompt') {
           this.markNeedsYou(id);
         } else if (this.needsYou[id] && !this.attention.isPrompting(id)) {
@@ -1997,6 +2002,9 @@ class WorkspaceStore {
         }
         break;
       }
+      case 'session_agents':
+        this.changeSession(ev.session_id, agentsChange(ev));
+        break;
       case 'session_status': {
         // Unread dot: a background tab's session just finished a stretch of
         // work (working → idle/exited) while the user was looking elsewhere.
@@ -2016,15 +2024,11 @@ class WorkspaceStore {
         // went working → idle showed "37m idle · suspending…").
         // Coalesced (R6): one `sessions` write per frame for a burst.
         const at = new Date().toISOString();
-        this.recordListUpdate(ev.session_id, {
-          status: ev.status, last_active_at: at, ...(ev.status === 'idle' ? {} : NOT_WAITING),
-        });
+        this.recordListUpdate(ev.session_id, { status: ev.status, last_active_at: at, ...statusEnds(ev.status) });
         this.queueStatus(ev.session_id, { status: ev.status, at });
         // Resolving, restarting or leaving the process ends any active prompt or question.
-        if (ev.status !== 'idle') {
-          if (this.attention.isPrompting(ev.session_id)) this.patchSession(ev.session_id, s => ({ ...s, ...NOT_WAITING }));
-          this.attention.resolve(ev.session_id);
-        }
+        if (this.attention.isPrompting(ev.session_id) || this.sessionById.get(ev.session_id)?.working_agents) this.patchSession(ev.session_id, s => ({ ...s, ...statusEnds(ev.status) }));
+        if (ev.status !== 'idle') this.attention.resolve(ev.session_id);
         // R11: a finished workflow STEP session (PTY suspended → reconnectable, or
         // exited) no longer needs a tab. Auto-close it to declutter — but KEEP the
         // session (closeTab never deletes; the run detail's "Open session" reopens
@@ -2058,16 +2062,12 @@ class WorkspaceStore {
       case 'session_created':
         this.rememberCreated(ev.session, true);
         break;
-      case 'session_meta_updated': {
-        this.recordListUpdate(ev.session_id, { meta: ev.meta });
-        this.patchSession(ev.session_id, (s) => ({ ...s, meta: ev.meta }));
+      case 'session_meta_updated':
+        this.changeSession(ev.session_id, { meta: ev.meta });
         break;
-      }
-      case 'session_renamed': {
-        this.recordListUpdate(ev.session_id, { title: ev.title });
-        this.patchSession(ev.session_id, (s) => (s.title === ev.title ? s : { ...s, title: ev.title }));
+      case 'session_renamed':
+        this.changeSession(ev.session_id, { title: ev.title });
         break;
-      }
       case 'session_removed':
         this.sessionRemoved(ev.session_id);
         break;

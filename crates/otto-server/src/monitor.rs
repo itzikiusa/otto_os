@@ -548,6 +548,9 @@ pub fn spawn_session_event_listener(ctx: ServerCtx) {
     let mut rx = ctx.events.subscribe();
     otto_core::supervise::spawn_boxed(async move {
         let mut last: HashMap<Id, SessionStatus> = HashMap::new();
+        // A session that works again before its idle is confirmed gets one
+        // notice, for its last end.
+        let mut confirming: HashMap<Id, tokio::task::JoinHandle<()>> = HashMap::new();
         loop {
             match rx.recv().await {
                 Ok(Event::SessionStatus {
@@ -560,10 +563,15 @@ pub fn spawn_session_event_listener(ctx: ServerCtx) {
                     if matches!(status, SessionStatus::Exited) {
                         last.remove(&session_id);
                     }
-                    handle_session_transition(&ctx, &session_id, prev, status).await;
+                    if let Some(earlier) = confirming.remove(&session_id) {
+                        earlier.abort();
+                    }
+                    let confirm = handle_session_transition(&ctx, &session_id, prev, status).await;
+                    confirming.extend(confirm.map(|task| (session_id, task)));
                 }
                 Ok(Event::SessionRemoved { session_id, .. }) => {
                     last.remove(&session_id);
+                    confirming.remove(&session_id);
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -597,12 +605,13 @@ const PROMPT_CONFIRM: Duration = Duration::from_secs(3);
 /// The needles live with the status task that also reads them.
 pub(crate) use otto_sessions::screen::awaits_approval as screen_awaits_approval;
 
+/// Returns the task that waits to confirm an idle.
 async fn handle_session_transition(
     ctx: &ServerCtx,
     session_id: &Id,
     prev: Option<SessionStatus>,
     status: SessionStatus,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     // Only notify for transitions out of real Working into idle/exited — never
     // `Running -> Idle`, which fires 2s after daemon boot re-adopts quiet held
     // sessions that haven't run a turn in days.
@@ -612,7 +621,7 @@ async fn handle_session_transition(
         SessionStatus::Idle if was_active => {
             let ctx = ctx.clone();
             let id = session_id.clone();
-            otto_core::supervise::spawn_boxed(async move {
+            return Some(otto_core::supervise::spawn_boxed(async move {
                 let confirm = idle_confirm(&ctx).await;
                 let first_wait = confirm.min(PROMPT_CONFIRM);
                 tokio::time::sleep(first_wait).await;
@@ -662,16 +671,16 @@ async fn handle_session_transition(
                 if notice {
                     emit_session_notice(&ctx, &id, s, SessionStatus::Idle, blocked).await;
                 }
-            });
+            }));
         }
         SessionStatus::Exited => {
-            let Ok(s) = ctx.manager.get(session_id).await else {
-                return;
-            };
-            emit_session_notice(ctx, session_id, s, SessionStatus::Exited, false).await;
+            if let Ok(s) = ctx.manager.get(session_id).await {
+                emit_session_notice(ctx, session_id, s, SessionStatus::Exited, false).await;
+            }
         }
         _ => {}
     }
+    None
 }
 
 /// Broadcast [`Event::SessionAttention`] for `s` — independent of the
@@ -1068,6 +1077,72 @@ mod tests {
             scan_chunk(&mut tail, b"ged in\n", REAUTH_NEEDLES, TAIL_CAP),
             Some("you are not logged in")
         );
+    }
+
+    /// An agent's answer can wake the parent a moment after the session went
+    /// idle: that is one finish, however often the status flips on the way.
+    #[tokio::test]
+    async fn a_session_that_works_again_and_ends_gives_one_notice() {
+        use otto_core::domain::{SessionKind, SessionStatus};
+        use otto_core::event::Event;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let ctx = crate::ServerCtx::for_tests(&pool, dir.path()).await;
+        for sql in [
+            "INSERT INTO users (id, username, password_hash, display_name, is_root, created_at) \
+             VALUES ('u', 'u', 'x', 'U', 0, '2026-12-22T10:00:00Z')",
+            "INSERT INTO workspaces (id, name, root_path, created_at) \
+             VALUES ('w', 'w', '/tmp', '2026-12-22T10:00:00Z')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        let sessions = otto_state::SessionsRepo::new(pool.clone());
+        let new = otto_state::NewSession {
+            workspace_id: "w".into(),
+            kind: SessionKind::Agent,
+            provider: "claude".into(),
+            title: "t".into(),
+            cwd: "/tmp".into(),
+            provider_session_id: None,
+            connection_id: None,
+            created_by: "u".into(),
+            meta: serde_json::json!({}),
+        };
+        let id = sessions.create(new).await.unwrap().id;
+        sessions
+            .update_status(&id, SessionStatus::Idle)
+            .await
+            .unwrap();
+        otto_state::SettingsRepo::new(pool)
+            .put("idle_notice_confirm_secs", &serde_json::json!(2))
+            .await
+            .unwrap();
+        super::spawn_session_event_listener(ctx.clone());
+        let mut events = ctx.events.subscribe();
+        for status in [
+            SessionStatus::Working,
+            SessionStatus::Idle,
+            SessionStatus::Working,
+            SessionStatus::Idle,
+        ] {
+            let _ = ctx.events.send(Event::SessionStatus {
+                session_id: id.clone(),
+                workspace_id: "w".into(),
+                status,
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let mut ends = 0;
+        let count = async {
+            loop {
+                if let Event::SessionAttention { reason, .. } = events.recv().await.unwrap() {
+                    ends += usize::from(reason == "turn_end");
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), count).await;
+        assert_eq!(ends, 1);
     }
 
     /// Only an agent that reports its turns "finished"; one Otto merely sees

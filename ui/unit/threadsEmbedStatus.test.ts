@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { embedStatus } from '../src/modules/threads/runtime/embedStatus.ts';
 
-const base = { status: 'idle' as const, backgroundTasks: 0, turnRunning: false, pendingRequests: 0 };
+const base = { status: 'idle' as const, backgroundTasks: 0, workingAgents: 0, turnRunning: false, pendingRequests: 0 };
 
 test('idle when nothing runs or waits (and before the row loads)', () => {
   assert.equal(embedStatus(base), 'idle');
