@@ -27,6 +27,7 @@
   let repeat = $state(true);
   let job = $state<AudioJob | null>(null);
   let clips = $state.raw<TtsClip[]>([]);
+  let kept: { sound: TtsClip[]; music: TtsClip[] } = { sound: [], music: [] };
   let starting = $state(false);
   let repeating = $state<Record<string, boolean>>({});
   let clipsSeq = 0;
@@ -52,6 +53,7 @@
       stopPoller();
       job = null;
       clips = [];
+      kept = { sound: [], music: [] };
       void createStore.loadSoundEngine();
       if (id) void loadClips(id);
     });
@@ -65,15 +67,16 @@
     refetch: () => (ws.currentId ? loadClips(ws.currentId) : undefined),
   });
 
-  /** A failed read keeps the sounds already shown. */
+  /** Sounds and music are read apart: a failed one keeps what it showed. */
   async function loadClips(wsId: string): Promise<void> {
     const seq = ++clipsSeq;
     const [s, m] = await Promise.all([
       mapi.listTtsClips({ workspace_id: wsId, kind: 'sound', limit: 30 }).catch(() => null),
       mapi.listTtsClips({ workspace_id: wsId, kind: 'music', limit: 30 }).catch(() => null),
     ]);
-    if (seq !== clipsSeq || destroyed || ws.currentId !== wsId || !s || !m) return;
-    clips = [...s, ...m].sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+    if (seq !== clipsSeq || destroyed || ws.currentId !== wsId) return;
+    kept = { sound: s ?? kept.sound, music: m ?? kept.music };
+    clips = [...kept.sound, ...kept.music].sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
   }
 
   async function make(): Promise<void> {

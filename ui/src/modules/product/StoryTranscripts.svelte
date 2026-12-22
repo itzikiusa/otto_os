@@ -33,6 +33,7 @@
     untrack(() => void product.loadTranscripts());
   });
   $effect(() => product.onSync(() => product.syncTranscripts()));
+  $effect(() => product.keepText(() => !!(newTranscriptTitle.trim() || newTranscriptBody.trim())));
 
   async function doAddTranscript(): Promise<void> {
     if (!newTranscriptBody.trim()) return;

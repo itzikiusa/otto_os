@@ -39,7 +39,7 @@
   import DraftEditor from './DraftEditor.svelte';
   import StoryDesignsLine from './StoryDesignsLine.svelte';
   import ChildrenBoard from './ChildrenBoard.svelte';
-  import { escapeHtml, unescapeHtml } from '../../lib/html';
+  import { bodyImageIds, fillBodyImages } from './bodyImages';
   import JiraIssueSection from './JiraIssueSection.svelte';
   import { JiraIssue } from './jiraIssue.svelte';
 
@@ -88,13 +88,20 @@
   // body column, mirroring Jira's own inline-edit affordances).
   let editingTitle = $state(false);
   let titleDraft = $state('');
+  let titleSaving = $state(false);
+  let titleBase = $state(''); // the saved title the editor was opened from
+  /** The title was changed elsewhere while its editor is open. */
+  const titleChanged = $derived(editingTitle && !titleSaving && !!story && story.title !== titleBase);
   /** Inline validation for the title editor — Save stays disabled while empty. */
   const titleEmpty = $derived(!titleDraft.trim());
-  let titleSaving = $state(false);
   let descBase = $state(''); // the saved text the editor was opened from
   let editingDesc = $state(false);
   let descDraft = $state('');
   let descSaving = $state(false);
+
+  // Typed text keeps a story that was deleted elsewhere on screen (ProductSync).
+  $effect(() => product.keepText(() => (editingTitle && titleDraft !== titleBase) || (editingDesc && descDraft !== descBase) ||
+    jira.editingField !== null || !!comment.text.trim() || !!tagInput.trim()));
 
   // Collapsible sections
   let collapsed = $state<Record<string, boolean>>({
@@ -225,15 +232,8 @@
   });
 
   async function resolveAttachmentTokens(html: string, seq: number): Promise<void> {
-    // Match literal markdown image syntax `![alt](attachment:<id>)` in the HTML
-    // (renderMarkdown outputs these as-is since it doesn't handle image syntax).
-    const tokenRe = /!\[([^\]]*)\]\(attachment:([A-Za-z0-9]+)\)/g;
-    const matches: Array<{ full: string; alt: string; id: string }> = [];
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(html)) !== null) {
-      matches.push({ full: m[0], alt: m[1], id: m[2] });
-    }
-    if (matches.length === 0) {
+    const ids = bodyImageIds(html);
+    if (ids.length === 0) {
       resolvedBody = html;
       return;
     }
@@ -241,7 +241,7 @@
     // overlapping passes and frees a blob that lands after a story switch).
     const urls: Record<string, string> = {};
     await Promise.all(
-      matches.map(async ({ id }) => {
+      ids.map(async (id) => {
         const url = await bodyAtts.load(id);
         if (url) urls[id] = url;
         else if (bodyAtts.errors[id]) console.warn('[OverviewTab] attachment token resolution failed', id, bodyAtts.errors[id]);
@@ -250,19 +250,7 @@
     // A newer pass (or a story switch) owns resolvedBody now: never let A's
     // body replace B's description.
     if (destroyed || seq !== resolveSeq) return;
-    // Replace each markdown image token with an <img> tag using the blob URL.
-    let out = html;
-    for (const { full, alt, id } of matches) {
-      const blobUrl = urls[id];
-      if (blobUrl) {
-        // `alt` comes from already-rendered HTML (entities escaped once):
-        // decode, then escape for the attribute — escaping again showed
-        // "&amp;amp;". A replacer function keeps `$&`/`$1` in alt literal.
-        const img = `<img class="body-attachment" alt="${escapeHtml(unescapeHtml(alt))}" src="${escapeHtml(blobUrl)}">`;
-        out = out.replace(full, () => img);
-      }
-    }
-    resolvedBody = out;
+    resolvedBody = fillBodyImages(html, urls);
   }
 
   // Status, assignee and the editmeta field editor live in jira/ (the
@@ -273,7 +261,7 @@
   // ── Title (summary) edit ──────────────────────────────────────────────────
   function beginEditTitle(): void {
     if (!story) return;
-    titleDraft = story.title;
+    titleDraft = titleBase = story.title;
     editingTitle = true;
   }
   function cancelEditTitle(): void {
@@ -556,6 +544,7 @@
           </button>
           <button class="btn small" onclick={cancelEditTitle} disabled={titleSaving}>Cancel</button>
           {#if titleEmpty}<p class="title-err" id="ov-title-err">The title can’t be empty.</p>{/if}
+          {#if titleChanged}<ChangedElsewhere change="changed" noun="title" />{/if}
         </div>
       {:else if !isDraft}
         <!-- The page header already names the story; this row is the Jira

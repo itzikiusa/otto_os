@@ -141,6 +141,8 @@
     if (backgroundTurn && next.at(-1)?.role !== 'user') backgroundTurn = false;
   }
   $effect(() => product.onSync(syncThread));
+  /** A message typed here, waiting in another conversation, or on its way. */
+  $effect(() => product.keepText(() => sending || !!inputText.trim() || [...drafts].some(([id, text]) => id !== tid && !!text.trim())));
 
   async function stopTurn(): Promise<void> {
     if ((!sending && !stopping) || stopping || !activeTurnId) return;

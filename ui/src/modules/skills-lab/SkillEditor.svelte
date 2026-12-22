@@ -96,7 +96,10 @@
   let docKey = $state(0);
   let wrapOverride = $state<Record<string, boolean>>({});
   const wrap = $derived(wrapOverride[currentFile] ?? /\.md$/i.test(currentFile));
-  const dirty = $derived(editable && content !== original);
+  /** The editor holds LF only, whatever line endings the file has. */
+  const lf = (text: string): string => text.replace(/\r\n?/g, '\n');
+  const savedText = $derived(lf(original));
+  const dirty = $derived(editable && lf(content) !== savedText);
   $effect(() => {
     ondirty?.(dirty);
   });
@@ -185,7 +188,7 @@
     const view = el && EditorView.findFromDOM(el);
     content = original = text;
     originalHash = hash;
-    if (view) view.dispatch({ changes: changedSpan(view.state.doc.toString(), text.replace(/\r\n?/g, '\n')) });
+    if (view) view.dispatch({ changes: changedSpan(view.state.doc.toString(), lf(text)) });
     else docKey++;
   }
   /** The open file, other than SKILL.md, was saved elsewhere. */

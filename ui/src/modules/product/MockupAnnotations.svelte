@@ -106,6 +106,7 @@
     if (seq === loadSeq && notes === before) { notes = keepSame(before, next); loadError = null; }
   }
   $effect(() => product.onSync(syncNotes));
+  $effect(() => product.keepText(() => !!pending && !!pendingBody.trim()));
 
   /** Svelte action: focus the node when it mounts (replaces the `autofocus`
    *  attribute, which the a11y linter flags). */

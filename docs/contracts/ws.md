@@ -2256,7 +2256,8 @@ computer) shows in every other client without a reload.
   `product_story` (a story and everything on its tabs: draft, questions, notes,
   attachments and their pins, transcripts, chats, versions, test cases,
   analyses), `product_learning`, `design_project`, `media_provider` (3D and
-  voice), `media_clip`, `media_job` (3D, sound and page-asset runs),
+  voice), `media_clip`, `media_job` (3D and sound jobs; page-asset and film productions when
+  a person starts, steers, edits or cancels one),
   `golden_task`, `eval_matrix`, `browser_tab`, `browser_annotation`,
   `browser_credential`, `browser_settings`.
 - **Sent by the daemon itself**, in the same shape and with no `origin`, when no
@@ -2278,8 +2279,9 @@ computer) shows in every other client without a reload.
   - `room_recap` — to the recap owner only: capture started, paused or stopped,
     or a draft summary finished or failed.
 - `media_job`, `media_clip` and `product_story` are also sent by the daemon
-  itself when it writes one without a request (a job ends or saves its clip, a
-  chat message or a watched change is stored): `op: "updated"`, the object's
+  itself when it writes one without a request (a 3D or sound job ends, a sound
+  job or a production saves a clip, a chat message or a watched change is
+  stored; a production's own progress sends no cue): `op: "updated"`, the object's
   workspace and id, no `origin` (`Event::resource_updated`).
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,

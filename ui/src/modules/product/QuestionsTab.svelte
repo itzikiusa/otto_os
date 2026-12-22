@@ -47,6 +47,19 @@
   let filterStatus = $state<StatusFilter>('all');
   let filterCat = $state<CatFilter>('all');
 
+  // ── Inline edit state (declared first: `editedRow` reads it at once) ─
+  let editingId = $state<string | null>(null);
+  let editText = $state('');
+  let editRationale = $state('');
+  let editCategory = $state('');
+
+  let editInitial = '';
+  let answeringId = $state<string | null>(null);
+  let answerText = $state('');
+  let answerInitial = '';
+
+  let savingId = $state<string | null>(null);
+
   /** A question deleted elsewhere stays while its edit or answer form is open. */
   const edited = editedRow({
     rows: () => product.questions,
@@ -102,17 +115,6 @@
     newCategory = 'scope';
   });
 
-  // ── Inline edit state ──────────────────────────────────────────────────────
-  let editingId = $state<string | null>(null);
-  let editText = $state('');
-  let editRationale = $state('');
-  let editCategory = $state('');
-
-  let editInitial = '';
-  let answeringId = $state<string | null>(null);
-  let answerText = $state('');
-  let answerInitial = '';
-
   function questionDirty(): boolean {
     return !!((editingId && editInitial !== JSON.stringify([editText, editRationale, editCategory])) ||
       (answeringId && answerInitial !== answerText) || (addOpen && (newText || newRationale || newCategory !== 'scope')));
@@ -167,7 +169,6 @@
   }
 
   // ── Busy flags ─────────────────────────────────────────────────────────────
-  let savingId = $state<string | null>(null);
   let postingIds = $state(false);
   let deletingId = $state<string | null>(null);
 

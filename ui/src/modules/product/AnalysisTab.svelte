@@ -1,7 +1,7 @@
 <script lang="ts">
   // Analysis tab — multi-provider per-lens config, summarizer select, live polling.
-  const ANALYSIS_COLLATOR = getCollator(); import { rel } from '../../lib/stores/now.svelte';
-  import type { Poller } from '../../lib/poll'; import { getCollator } from '../../lib/intlCache'; import { FALLBACK_LENSES, parseFindings } from './analysisFindings';
+  import { anStatus, newestRun, runWhen } from './analysisRuns';
+  import type { Poller } from '../../lib/poll'; import { FALLBACK_LENSES, parseFindings } from './analysisFindings';
   import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { untrack } from 'svelte';
   import { product } from '../../lib/stores/product.svelte';
@@ -10,18 +10,13 @@
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
-  import { runStatus, type StatusInfo } from '../../lib/status';
-  /** Shared run vocabulary (lib/status.ts); `partial` (some agents failed)
-   *  is analysis-specific and reads as a warning. */
-  function anStatus(s: string): StatusInfo {
-    return s === 'partial' ? { key: 'partial', label: 'Partial', tone: 'warning' } : runStatus(s);
-  }
   import { toasts } from '../../lib/toast.svelte';
   import { runStateLabel } from '../../lib/labels';
   import { loadErrorText } from '../../lib/loadError';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { toastError } from '../../lib/toastError';
-  import type { ProductAnalysis, ProductAnalysisDetail, ProductAnalysisAgent } from './types';
+  import NewerRun from './NewerRun.svelte';
+  import type { ProductAnalysisDetail, ProductAnalysisAgent } from './types';
   import type { ProductLens } from '../../lib/api/types';
 
   // ── Lens definitions ─────────────────────────────────────────────────────────
@@ -79,6 +74,7 @@
 
   // ── Focus input ───────────────────────────────────────────────────────────────
   let focusText = $state<string>('');
+  $effect(() => product.keepText(() => !!focusText.trim()));
 
   // ── Other UI state ────────────────────────────────────────────────────────────
   let running = $state(false);
@@ -86,6 +82,10 @@
   let historyLoaded = $state(false);
   let activeDetail = $state.raw<ProductAnalysisDetail | null>(null);
   let activeId = $state<string | null>(null);
+  /** The run on screen is the person's choice (picked, started or retried
+   *  here), so a newer one is offered (`newerId`) instead of shown. */
+  let picked = false;
+  let newerId = $state<string | null>(null);
   // Loading / failure of the picked past run's detail, shown inline in the run
   // area (a failure used to toast and leave the "start a new run" invitation).
   let detailLoading = $state(false);
@@ -93,10 +93,7 @@
   let collapsed = $state<Record<string, boolean>>({});
 
   // ── Load provider list + lens catalog on mount ────────────────────────────────
-  $effect(() => {
-    void initConfig();
-    return () => {};
-  });
+  $effect(() => { void initConfig(); });
 
   // ── Polling ────────────────────────────────────────────────────────────────────
   let pollTimer: Poller | null = null;
@@ -208,7 +205,8 @@
     product.selectedId;
     untrack(() => {
       activeDetail = null;
-      activeId = null;
+      activeId = newerId = null;
+      picked = false;
       pollStopped = null;
       detailLoading = false;
       detailError = null;
@@ -264,7 +262,7 @@
         summarizer_provider: summarizerProvider || defaultAgentProvider(),
         focus: trimmedFocus,
       });
-      if (owned() && generation === viewGeneration) startPolling(analysis.id);
+      if (owned() && generation === viewGeneration) { picked = true; newerId = null; startPolling(analysis.id); }
     } catch (e) {
       if (owned()) toastError('Couldn’t start the analysis', e);
     } finally {
@@ -285,10 +283,8 @@
       if (!owned()) return;
       historyLoaded = true;
       // Open on the latest run, not on an empty "select a past run" pane.
-      if (!activeId && !running && product.selectedId === sid && product.analyses.length > 0) {
-        const latest = product.analyses.reduce((best, cur) => (ANALYSIS_COLLATOR.compare(cur.created_at ?? '', best.created_at ?? '') > 0 ? cur : best));
-        void selectHistory(latest);
-      }
+      const latest = newestRun(product.analyses);
+      if (latest && !activeId && !running && product.selectedId === sid) void selectRun(latest.id);
     } catch (e) {
       if (owned()) historyError = loadErrorText(e);
     } finally {
@@ -297,13 +293,17 @@
   }
 
   /** A run started, retried or finished elsewhere: the list gets it, and the
-   *  run on screen moves on. The person's pick stays. */
+   *  tab shows it, unless the person chose the run on screen. */
   async function syncRuns(): Promise<void> {
     if (!historyLoaded || loadingHistory) return;
+    const owned = product.captureSelection();
+    const before = newestRun(product.analyses)?.id;
     await product.loadAnalyses();
-    if (!activeId && !running && product.analyses.length > 0) {
-      void selectHistory(product.analyses.reduce((best, cur) => (ANALYSIS_COLLATOR.compare(cur.created_at ?? '', best.created_at ?? '') > 0 ? cur : best)));
-      return;
+    if (!owned()) return;
+    const newest = newestRun(product.analyses)?.id;
+    if (newest && newest !== activeId && !running) {
+      if (!picked) { void selectRun(newest); return; }
+      if (newest !== before) newerId = newest;
     }
     await pollOnce();
     // Retried elsewhere: follow it to the end, as a run started here is.
@@ -311,8 +311,17 @@
   }
   $effect(() => product.onSync(syncRuns));
 
-  async function selectHistory(a: ProductAnalysis): Promise<void> {
-    await selectRun(a.id);
+  async function pickRun(id: string): Promise<void> {
+    picked = true;
+    if (id === newerId) newerId = null;
+    await selectRun(id);
+  }
+  /** Back on the newest run, the tab follows new ones again. */
+  function showNewer(): void {
+    const id = newerId;
+    newerId = null;
+    picked = false;
+    if (id) void selectRun(id);
   }
 
   /** Load a past run into the run area. Re-picking the run whose load failed
@@ -373,7 +382,7 @@
       await product.retryAgent(analysisId, agentId);
       toasts.info(`Re-running ${agentName}…`);
       // Resume polling so results refresh automatically.
-      if (owned() && generation === viewGeneration && analysisId === activeId) startPolling(analysisId);
+      if (owned() && generation === viewGeneration && analysisId === activeId) { picked = true; startPolling(analysisId); }
     } catch (e) {
       toastError('Couldn’t retry the analysis', e);
     } finally {
@@ -409,11 +418,6 @@
 
   function toggleCollapse(key: string): void {
     collapsed = { ...collapsed, [key]: !collapsed[key] };
-  }
-
-  function fmtDate(s: string | null): string {
-    if (!s) return '';
-    try { return rel(s); } catch { return s; }
   }
 
   // Separate summarizer agent from regular lens agents
@@ -525,8 +529,7 @@
         onfocus={loadHistory}
         onchange={(e) => {
           const id = (e.target as HTMLSelectElement).value;
-          const found = product.analyses.find((a) => a.id === id);
-          if (found) void selectHistory(found);
+          if (id) void pickRun(id);
         }}
         disabled={loadingHistory}
         value={activeId ?? ''}
@@ -534,7 +537,7 @@
         <option value="">— select a past run —</option>
         {#each product.analyses as a (a.id)}
           <option value={a.id}>
-            {fmtDate(a.created_at)} · {runStateLabel(a.status)}
+            {runWhen(a.created_at)} · {runStateLabel(a.status)}
           </option>
         {/each}
       </select>
@@ -546,6 +549,8 @@
         <span class="dim-sm">No runs yet — configure the lenses above and run the first analysis.</span>
       {/if}
     </section>
+
+    {#if newerId}<NewerRun onshow={showNewer} />{/if}
 
     <!-- ── Poll health: a failing or abandoned check says why, with a way back. -->
     {#if pollStopped && pollStopped.id === activeId}

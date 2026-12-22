@@ -117,6 +117,7 @@
   let studio = $state<DesignStudio>('frames');
   let asking = $state(false);
   const ready = $derived(!!brief.trim() && !asking && canEdit);
+  $effect(() => product.keepText(() => !!brief.trim()));
 
   function studioMenu(e: MouseEvent): void {
     ctxMenu.showAt(
