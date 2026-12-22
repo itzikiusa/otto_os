@@ -10,7 +10,7 @@
   import type { BranchInfo, Collaborator, DraftPrResp, PrSummary, RepoFileAtRevResp } from '../../lib/api/types';
   import { toasts } from '../../lib/toast.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import SearchSelect from '../../lib/components/SearchSelect.svelte';
+  import SearchSelect from '../../lib/pick/SearchSelect.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { git } from '../../lib/stores/git.svelte';
@@ -398,7 +398,7 @@
   <div class="row branch-row" style="gap: 12px; margin-bottom: 12px">
     <div class="field grow" style="margin: 0">
       <label for="pr-src">Source</label>
-      <SearchSelect id="pr-src" class="input createpr-input" value={source} disabled={busy} noun="branches"
+      <SearchSelect id="pr-src" class="createpr-input" missing="not in this repository" value={source} disabled={busy} noun="branches"
         options={branches.map((b) => ({ value: b.name, label: b.name }))} onchange={(v) => (source = v)} />
     </div>
     <button
@@ -412,7 +412,7 @@
     ><Icon name="swap" size={14} /></button>
     <div class="field grow" style="margin: 0">
       <label for="pr-tgt">Target</label>
-      <SearchSelect id="pr-tgt" class="input createpr-input" value={target} disabled={busy} noun="branches"
+      <SearchSelect id="pr-tgt" class="createpr-input" missing="not in this repository" value={target} disabled={busy} noun="branches"
         options={targetNames.map((n) => ({ value: n, label: n }))} onchange={(v) => (target = v)} />
     </div>
   </div>

@@ -6,9 +6,13 @@
     hint?: string;
     title?: string;
     disabled?: boolean;
+    /** Stays in the menu whatever is typed ("Custom path…"). */
+    pinned?: boolean;
   }
   /** Past this many choices, a plain list is slower to scan than to filter. */
   export const SEARCH_FROM = 12;
+  /** A list index or a ULID: typing "1" must not match every row's id. */
+  const OPAQUE = /^(\d+|[0-9A-HJKMNP-TV-Z]{26})$/;
 </script>
 
 <script lang="ts">
@@ -51,8 +55,8 @@
 
   function open(e: MouseEvent): void {
     const items: MenuItem[] = rows.map((o) => ({
-      label: o.label, hint: o.hint, searchText: o.hint, title: o.title, disabled: o.disabled,
-      checked: o.value === value, pinned: o.value === '',
+      label: o.label, hint: o.hint, searchText: `${OPAQUE.test(o.value) ? '' : o.value} ${o.hint ?? ''}`, title: o.title, disabled: o.disabled,
+      checked: o.value === value, pinned: o.pinned || o.value === '',
       action: () => { if (o.value !== value) onchange(o.value); },
     }));
     ctxMenu.showAt(e.currentTarget as HTMLElement, items, { filter: true, filterPlaceholder: `Filter ${noun}…`, maxVisible: 200, wide: true });
@@ -61,14 +65,16 @@
 </script>
 
 {#if long}
+  <!-- It stands in for a <select>, whose error state screen readers do say. -->
+  <!-- svelte-ignore a11y_role_supports_aria_props_implicit -->
   <button type="button" {id} class="input ss {klass}" {disabled} title={title ?? current?.label} aria-label={ariaLabel ? `${ariaLabel}: ${current?.label ?? 'none'}` : undefined}
-    aria-haspopup="menu" aria-expanded={expanded} aria-describedby={describedby} data-invalid={invalid || undefined} data-testid={testid} data-value={value} onclick={open}>
-    <span class="ss-label" class:dim={!value}>{current?.label ?? 'Choose…'}</span><Icon name="chevronDown" size={12} />
+    aria-haspopup="menu" aria-expanded={expanded} aria-describedby={describedby} aria-invalid={invalid || undefined} data-testid={testid} data-value={value} onclick={open}>
+    <span class="ss-label" class:dim={!value} dir="auto">{current?.label ?? 'Choose…'}</span><Icon name="chevronDown" size={12} />
   </button>
 {:else}
   <select {id} class="input ss {klass}" {value} {disabled} {title} aria-label={ariaLabel} data-testid={testid} aria-invalid={invalid} aria-describedby={describedby}
     onchange={(e) => onchange(e.currentTarget.value)}>
-    {#if !current}<option value={value} disabled>Choose…</option>{/if}
+    {#if !current}<option value={value} disabled>{options.length ? 'Choose…' : `No ${noun} found`}</option>{/if}
     {#each rows as o (o.value)}<option value={o.value} disabled={o.disabled} title={o.title}>{o.label}{o.hint ? ` · ${o.hint}` : ''}</option>{/each}
   </select>
 {/if}

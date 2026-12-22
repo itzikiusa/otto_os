@@ -31,6 +31,9 @@
   const current = $derived(options.find((o) => o.value === value));
   const text = $derived(current ? (current.label ?? current.value) : value || placeholder);
 
+  let seq = $state(-1);
+  const expanded = $derived(ctxMenu.open && seq === ctxMenu.seq);
+
   function open(e: MouseEvent): void {
     ctxMenu.showAt(
       e.currentTarget as HTMLElement,
@@ -44,6 +47,7 @@
       })),
       { filter: options.length > 8, filterPlaceholder: `Find a ${label.toLowerCase()}…`, wide: true },
     );
+    seq = ctxMenu.seq;
   }
 </script>
 
@@ -53,6 +57,7 @@
   class:block
   disabled={disabled || !options.length}
   aria-haspopup="menu"
+  aria-expanded={expanded}
   aria-label="{label}: {text}"
   title={title ?? (options.length ? `${label}: ${text}` : `No ${label.toLowerCase()} to choose`)}
   onclick={open}
