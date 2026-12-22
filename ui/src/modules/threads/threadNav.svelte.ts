@@ -25,19 +25,34 @@ import { threads } from './threadsStore.svelte';
 import { threadsChrome } from './threadsChrome.svelte';
 import { revealThread } from './threadReveal';
 import { inboxLive } from './threadInbox.svelte';
+import { threadOrigin } from './threadOrigins';
+import { threadRunStates } from './threadRunStates.svelte';
 
-/** A thread waits on the person: its runtime row has a pending request, or
- *  the sticky flag is up (a terminal thread's prompt, a live event). */
+/** A thread waits on the person: its runtime row has a pending request, the
+ *  sticky flag is up (a terminal thread's prompt, a live event), or the
+ *  Factory run it leads needs an answer. */
 export function threadNeedsYou(id: string): boolean {
-  return ws.needsYou[id] === true || runtimeThreads.get(id)?.status === 'awaiting_permission' || isRuntimeWaiting(id);
+  return ws.needsYou[id] === true || runtimeThreads.get(id)?.status === 'awaiting_permission' || isRuntimeWaiting(id) || threadRunStates.waits(id);
+}
+
+/** The lead thread of a Factory run says what its run waits for: the thread
+ *  itself is idle then. A waiting run outranks everything but the thread's
+ *  own request; a failed one only speaks for a calm thread. */
+function withRunState(s: Session, st: SessionStateInfo): SessionStateInfo {
+  const run = threadRunStates.of(s.id);
+  if (!run || s.archived || st.key === 'needs-you' || st.key === 'stale') return st;
+  if (run === 'waiting_input') return { ...st, key: 'needs-you', label: 'Needs you', tone: 'warning', hint: 'Its Factory run waits for your answer' };
+  // The person's own thread, where a flow once ran, moved on; a run's lead has not.
+  if (urgency(st) < 3 || threadOrigin(s) !== 'factory') return st;
+  return { ...st, key: 'failed', label: 'Failed', tone: 'danger', hint: 'Its Factory run failed. Open the run to see why' };
 }
 
 function stateWithConnectivity(s: Session, stale: boolean): SessionStateInfo {
   const needs = ws.needsYou[s.id] === true || runtimeThreads.get(s.id)?.status === 'awaiting_permission' || mcpAsks.waiting(s.id);
-  return withBackgroundState(
+  return withRunState(s, withBackgroundState(
     sessionState(s, ws.statusMap[s.id] ?? s.status, needs, { stale }),
     runtimeThreads.get(s.id)?.background_tasks?.length ?? 0,
-  );
+  ));
 }
 
 /** The one state a Threads list row shows for `s` (dot, label, tooltip). */

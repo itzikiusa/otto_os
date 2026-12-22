@@ -12,7 +12,9 @@
   let { value = $bindable(''), start = '', files = false, disabled = false, onpick, children }: Props = $props();
   let open = $state(false);
   const initial = $derived.by(() => {
-    const path = value && !value.includes('{{') ? value : start;
+    // Only a full path says where to open. A relative one (".env") would be
+    // read against the daemon's own folder, not the project the field is about.
+    const path = /^[/~]/.test(value) && !value.includes('{{') ? value : start;
     return files && path.includes('/') ? path.slice(0, path.lastIndexOf('/')) || '/' : path;
   });
 </script>

@@ -236,3 +236,11 @@ describe('one breakpoint list (I2-11)', () => {
     assert.equal(groups[0].rows[0].preview, '', 'file not loaded: just the line');
   });
 });
+
+it('an outdated debugger offers the update, not the raw code', () => {
+  const card = debugErrorCard(null, { state: 'error', language: 'go', error: 'tool_outdated:go:dap — Delve is too old for Go 1.27. Update Delve.' });
+  assert.deepEqual(card, {
+    title: 'Delve is out of date', message: 'Delve is too old for Go 1.27. Update Delve.',
+    primary: { id: 'install', label: 'Update Delve' }, canRetry: false, ecosystem: 'go',
+  });
+});

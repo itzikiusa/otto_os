@@ -8,6 +8,7 @@ import { loadSource } from './sourceHarness.ts';
 function badgeFor(states: (string | null)[]) {
   const activeWorkflowRuns = states.map((s, i) => ({ run_id: `r${i}`, ...(s ? { overview: { state: s } } : {}) }));
   const { navBadge } = loadSource(new URL('../src/lib/navBadge.ts', import.meta.url), {
+    './stores/factoryNeeds.svelte': { factoryNeeds: { count: 0 } },
     './stores/workspace.svelte': { ws: { activeWorkflowRuns } },
   });
   return navBadge('workflows');
@@ -28,6 +29,7 @@ test('nothing waits on you: the running count, calm; a paused run is not running
 
 test('an older daemon without an overview: an approval wait still counts as waiting on you (CR1-063)', () => {
   const { navBadge } = loadSource(new URL('../src/lib/navBadge.ts', import.meta.url), {
+    './stores/factoryNeeds.svelte': { factoryNeeds: { count: 0 } },
     './stores/workspace.svelte': { ws: { activeWorkflowRuns: [{ run_id: 'r0', status: 'running', waiting_approval: true }, { run_id: 'r1', status: 'running' }] } },
   });
   const b = navBadge('workflows');
@@ -49,7 +51,17 @@ test('the Now block\'s running count: working agents + threads + runs neither pa
     { run_id: 'e', status: 'running' },
   ];
   const { runningCount } = loadSource(new URL('../src/lib/navBadge.ts', import.meta.url), {
+    './stores/factoryNeeds.svelte': { factoryNeeds: { count: 0 } },
     './stores/workspace.svelte': { ws: { activeWorkflowRuns, workingCount: 2, threadsWorkingCount: 1 } },
   });
   assert.equal(runningCount(), 2 + 1 + 2);
+});
+
+test('Factory: what waits for the person, in the warning tone; nothing waiting is no badge', () => {
+  const factory = (count: number) => loadSource(new URL('../src/lib/navBadge.ts', import.meta.url), {
+    './stores/factoryNeeds.svelte': { factoryNeeds: { count } },
+    './stores/workspace.svelte': { ws: { activeWorkflowRuns: [] } },
+  }).navBadge('factory');
+  assert.deepEqual([factory(2).count, factory(2).tone, factory(2).spoken], [2, 'needs', ', 2 waiting on you']);
+  assert.equal(factory(0), null);
 });

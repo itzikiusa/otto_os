@@ -365,7 +365,7 @@ impl DapWireClient {
             .map_err(|_| Error::Upstream(format!("DAP adapter closed during '{command}'")))?;
         if !resp.success {
             let reason = resp
-                .message
+                .refusal()
                 .unwrap_or_else(|| format!("DAP '{command}' failed"));
             return Err(Error::Invalid(reason));
         }

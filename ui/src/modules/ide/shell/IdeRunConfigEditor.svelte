@@ -313,7 +313,7 @@
       {:else if f === 'env_file'}
         <div class="field" data-testid="ide-cfg-field-env_file">
           <label for="cfg-env-file">.env file</label>
-          <PathField bind:value={cfgDraft.env_file} files start={ide.target.root} disabled={ide.target.kind === 'ssh'}>
+          <PathField bind:value={cfgDraft.env_file} files start={ide.target.root && `${ide.target.root.replace(/\/+$/, '')}/`} disabled={ide.target.kind === 'ssh'}>
             <input id="cfg-env-file" class="input" type="text" dir="ltr" list="cfg-dotenv-datalist" placeholder={dotenvPath || '.env'} bind:value={cfgDraft.env_file} />
           </PathField>
           <datalist id="cfg-dotenv-datalist">
