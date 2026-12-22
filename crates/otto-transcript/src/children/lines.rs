@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 
 use super::ChildFamily;
-use crate::turn::parse_ts;
+use crate::turn::{parse_ts, INTERRUPTED};
 
 /// The child's turn is open (or closed) as of this line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,10 +54,7 @@ fn claude(v: &Value) -> Option<bool> {
     };
     match v["type"].as_str()? {
         "user" => {
-            let cut = |t: &Value| {
-                t.as_str()
-                    .is_some_and(|t| t.starts_with("[Request interrupted by user"))
-            };
+            let cut = |t: &Value| t.as_str().is_some_and(|t| t.starts_with(INTERRUPTED));
             Some(!(cut(content) || texts().any(|b| cut(&b["text"]))))
         }
         "assistant" => {
@@ -98,6 +95,16 @@ fn agy(v: &Value) -> Option<bool> {
     }
 }
 
+/// What an agent of agy left running in the background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Task {
+    Command,
+    /// Over the first time it speaks.
+    Timer,
+    /// Speaks again and again.
+    Cron,
+}
+
 /// Whether a step of time `at` (whole seconds) is of the process that started at
 /// `since`.
 pub(super) fn written_since(at: SystemTime, since: SystemTime) -> bool {
@@ -107,9 +114,9 @@ pub(super) fn written_since(at: SystemTime, since: SystemTime) -> bool {
 /// Follows a child's background commands and timers through one line of its
 /// transcript. agy ends the child's turn while one runs ("Waiting for the
 /// build") and wakes the child when it is over. `tasks`: the ones that run,
-/// by id, and whether each is over the first time it speaks. One started before
-/// `since`, the start of the process, is gone with the earlier process.
-pub(super) fn agy_tasks(line: &[u8], since: SystemTime, tasks: &mut BTreeMap<String, bool>) {
+/// by id. One started before `since`, the start of the process, is gone with the
+/// earlier process.
+pub(super) fn agy_tasks(line: &[u8], since: SystemTime, tasks: &mut BTreeMap<String, Task>) {
     const STARTED: &str = "with task id: ";
     let ends = !tasks.is_empty();
     if !(has(line, STARTED) || ends && (has(line, "task-") || has(line, "CANCELED"))) {
@@ -127,20 +134,26 @@ pub(super) fn agy_tasks(line: &[u8], since: SystemTime, tasks: &mut BTreeMap<Str
             }
             let id = text.split_once(STARTED).map(|(_, rest)| rest);
             if let Some(id) = id.and_then(|rest| rest.split_whitespace().next()) {
-                // "Cron:" speaks again and again, a command to report progress.
-                let once = text.contains("Task Description: Timer:");
-                tasks.insert(id.to_string(), once);
+                let task = if text.contains("Task Description: Timer:") {
+                    Task::Timer
+                } else if text.contains("Task Description: Cron:") {
+                    Task::Cron
+                } else {
+                    // It speaks to report progress.
+                    Task::Command
+                };
+                tasks.insert(id.to_string(), task);
             }
         }
         // The child was interrupted.
         Some("CANCELED") => tasks.clear(),
-        _ => tasks.retain(|id, once| {
+        _ => tasks.retain(|id, task| {
             let says = |what: String| text.contains(&what);
             let over = says(format!("Task id \"{id}\" finished"))
                 || says(format!("Task id \"{id}\" was cancel"))
                 || says(format!("{id} cancelled"))
                 || says(format!("{id}\" cancelled"))
-                || (*once && says(format!("sender={id} ")));
+                || (*task == Task::Timer && says(format!("sender={id} ")));
             !over
         }),
     }

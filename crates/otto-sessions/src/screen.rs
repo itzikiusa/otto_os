@@ -129,6 +129,21 @@ pub fn agy_turn_runs(rows: &[String]) -> Option<bool> {
     footer.starts_with("? for shortcuts").then_some(false)
 }
 
+/// Whether an agy screen shows a command of its own that still runs: the last row
+/// counts them (`1 task(s)`), and a list below the composer names them. A narrow
+/// terminal cuts the count off.
+pub fn agy_shows_command(rows: &[String]) -> bool {
+    let up = rows.iter().rev().map(|r| r.trim());
+    let mut up = up.filter(|r| !r.is_empty());
+    if up.next().is_some_and(|footer| footer.contains(" task(s)")) {
+        return true;
+    }
+    // The composer has no such rows, and nothing above it is looked at.
+    up.skip_while(|r| is_rule(r))
+        .take_while(|r| !is_rule(r))
+        .any(|r| r.starts_with("● ["))
+}
+
 /// True when the bottom of an agent PTY screen holds an interactive
 /// permission / approval / question prompt (as opposed to an idle composer).
 /// Shared by the status task (an agent blocked on approval is not working,
@@ -669,6 +684,40 @@ mod tests {
         assert_eq!(says(&[runs, ">", rests]), Some(false));
         assert_eq!(says(&[runs, "↑/↓ navigate · enter select"]), None);
         assert_eq!(says(&[]), None);
+    }
+
+    /// Recorded: a command agy waits for or that outlived an Esc, and no command.
+    #[test]
+    fn agys_screen_shows_its_commands() {
+        let rule = "─".repeat(80);
+        let shows = |list: &[&str], footer: &str| {
+            let mut rows = vec!["● [10:00:00] text".to_string(), rule.clone()];
+            rows.extend([">".to_string(), rule.clone()]);
+            rows.extend(list.iter().map(|r| r.to_string()));
+            rows.push(footer.to_string());
+            agy_shows_command(&rows)
+        };
+        let row = "  ● [23:40:54] sleep 60 running";
+        let counted =
+            "? for shortcuts                   auto · Gemini Neon · high · 1 task(s) · /tasks";
+        let cut = "? for shortcuts                   auto · Gemini Neon · high";
+        let agent = "  ● Agent(self: Sleep Runner) · Gemini Neon  Sleep for 45 seconds · 8s";
+        assert!(shows(&[row, &rule], counted));
+        assert!(shows(&[row, &rule], cut));
+        assert!(!shows(&[], cut));
+        assert!(!shows(&[agent, &rule], cut));
+        assert!(!agy_shows_command(&[]));
+        // Esc: agy's own words ask nothing.
+        let mut rows = vec![
+            "○ Running (sleep 60) (ctrl+o to expand)".to_string(),
+            "".into(),
+        ];
+        rows.push("  ⎿  Interrupted · What should Antigravity CLI do instead?".into());
+        rows.extend([rule.clone(), ">".into(), rule.clone(), row.into(), rule]);
+        rows.push(counted.into());
+        assert!(agy_shows_command(&rows));
+        assert_eq!(closing_question("agy", &rows), None);
+        assert!(!awaits_approval(&rows));
     }
 
     /// 80 columns cut the footer before its count.

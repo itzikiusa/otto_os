@@ -717,6 +717,17 @@ goes on when the command is over. So an Antigravity session is also Working
 while a command or timer of its own runs. The tooltip then says "Working: its own
 command is running", and the session takes messages as if it were idle.
 
+**After Esc** a terminal session is Idle or Quiet within a few seconds, and what
+the turn left running does not make it Working again:
+
+- Codex and Claude write the interrupt down. Only a new turn, or an agent still
+  at work, makes the session Working again.
+- Antigravity writes nothing. Otto takes the turn as interrupted when the footer
+  has shown no running turn for 4 seconds while the transcript's turn is open. It
+  no longer waits for the command then, nor for one that the screen has stopped
+  listing.
+- Grok and OpenCode are read from the screen, which stands still after Esc.
+
 Otto reads this from the files each CLI keeps about its agents:
 
 | Agent in a terminal session | How Otto sees the agents it started |
@@ -792,6 +803,9 @@ Known limits:
 - Antigravity can take longer than 4 seconds to take up an agent's answer: the session then reads Quiet for a moment, without a notice.
 - Claude teammates in their own tmux or iTerm panes are processes of their own and are not counted.
 - A session or thread that an agent opens in Otto (`otto.thread_open`, a delegated session) has its own row and status. It does not make the opener Working.
+- After Enter in Codex, a closed turn no longer decides until the next one starts, because Codex does not announce its `/new`. A slash command that repaints the screen can show Working for some seconds.
+- When Claude is stopped so early that it writes no interrupt, the session reads Working until its terminal has been silent for 2 minutes.
+- An Antigravity command left over from an interrupted turn counts again once a later turn has ended, for as long as the screen lists it.
 - A question stays until the session's next turn, also when you have dealt with it elsewhere.
 - Otto follows Claude to its new conversation after `/clear`, but not after Claude's own `/resume`: working and finished still show, but a plain question asked there is missed.
 - After a daemon restart, a question Claude asked before `/clear` can show again until the next turn.

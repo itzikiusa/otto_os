@@ -86,17 +86,21 @@ pub struct CodexScan {
     pub last_agent_message: Option<String>,
     /// Highest `ordinal` seen on an `event_msg` line (the idle-confirm clock).
     pub last_event_ordinal: u64,
+    /// A turn ended whose `task_started` is not among the lines read.
+    ended_unseen: bool,
 }
 
 impl CodexScan {
     /// Is the latest turn still running? `Some(true)` = a `task_started` with
     /// no `task_complete` / `turn_aborted` of the SAME turn yet (a stale
     /// turn's completion never closes the live one); `None` = no turn seen.
+    /// The first turn's instructions alone can outgrow a window, so an end
+    /// without a start counts until a turn starts.
     pub fn tail_open(&self) -> Option<bool> {
-        if self.turn_complete || (self.latest_turn.is_none() && self.aborted_at.is_some()) {
-            Some(false)
+        if self.latest_turn.is_some() {
+            Some(!self.turn_complete)
         } else {
-            self.latest_turn.as_ref().map(|_| true)
+            (self.aborted_at.is_some() || self.ended_unseen).then_some(false)
         }
     }
 }
@@ -139,7 +143,7 @@ pub fn tail_question(provider: &str, text: &str) -> Option<String> {
             for line in text.lines() {
                 st.feed_line(line);
             }
-            if st.tail_open() != Some(false) {
+            if !st.tail_end_turn {
                 return None;
             }
             closing_question(st.scan.last_turn_text.as_deref()?)
@@ -309,7 +313,13 @@ pub struct ClaudeScanState {
     saw_queue_after_end_turn: bool,
     /// A parent message line was folded (`tail_open` has something to say).
     saw_message: bool,
+    /// The last message line says that the user stopped the turn.
+    interrupted: bool,
 }
+
+/// How the line begins that Claude writes for the user when a turn is stopped
+/// (`Esc`, "No" to a permission). It then waits for the next prompt.
+pub(crate) const INTERRUPTED: &str = "[Request interrupted by user";
 
 impl ClaudeScanState {
     /// The scan as of the lines fed so far.
@@ -322,11 +332,13 @@ impl ClaudeScanState {
     }
 
     /// Is the parent mid-turn as of the lines fed so far? `Some(true)` = the
-    /// last message line is not an assistant `end_turn`, or a delivered
-    /// notification since then will wake it; `None` = no parent message line
-    /// yet (a fresh or unparseable window says nothing about the turn).
+    /// last message line is neither an assistant `end_turn` nor an interrupt, or
+    /// a delivered notification since then will wake it; `None` = no parent
+    /// message line yet (a fresh or unparseable window says nothing about the
+    /// turn).
     pub fn tail_open(&self) -> Option<bool> {
-        self.saw_message.then_some(!self.tail_end_turn)
+        self.saw_message
+            .then_some(!self.tail_end_turn && !self.interrupted)
     }
 
     /// Fold one line (without its `\n`).
@@ -378,8 +390,10 @@ impl ClaudeScanState {
         if w.is_sidechain.0 == Some(true) {
             return;
         }
+        let mut interrupted = false;
         if w.is_meta.0 != Some(true) && w.is_compact_summary.0 != Some(true) {
             if let Some(t) = msg.and_then(ClaudeMsgWire::user_prompt_text) {
+                interrupted = t.starts_with(INTERRUPTED);
                 s.last_user_text = Some(t);
                 s.user_turns += 1;
                 s.completed_before_last_user = s.completed_turns;
@@ -392,6 +406,7 @@ impl ClaudeScanState {
 
         if is_message {
             self.saw_message = true;
+            self.interrupted = interrupted;
             if ts.is_some() {
                 s.last_message_at = ts;
             }
@@ -491,6 +506,7 @@ impl ClaudeScanState {
                 let removed = is_queue_op && w.operation.as_deref() == Some("remove");
                 if !removed && kind != "attachment" {
                     self.tail_end_turn = false;
+                    self.interrupted = false;
                     if !is_queue_op {
                         // A real wake-up line: the tail is no longer queue-only.
                         self.post_end_turn_queue_only = false;
@@ -1113,6 +1129,7 @@ pub fn feed_codex_line(s: &mut CodexScan, line: &str, after_ordinal: Option<u64>
             s.turn_complete = true;
             s.last_agent_message = payload.last_agent_message.as_deref().map(str::to_string);
         }
+        "turn_aborted" | "task_complete" if s.latest_turn.is_none() => s.ended_unseen = true,
         _ => {}
     }
 }
@@ -1484,6 +1501,27 @@ mod tests {
         assert_eq!(tail_open("agy", &format!("{USER}\n")), None);
     }
 
+    /// Esc, or "No" to a permission: Claude writes this line and waits.
+    #[test]
+    fn claude_tail_is_closed_after_an_interrupt() {
+        for cut in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            let cut = serde_json::json!({"type": "user", "message": {"role": "user",
+                "content": [{"type": "text", "text": cut}]}});
+            let text = format!("{USER}\n{cut}\n");
+            assert_eq!(tail_open("claude", &text), Some(false), "{cut}");
+            assert!(!scan_claude(&text).tail_is_assistant_end_turn, "no reply");
+            let next = format!("{text}{USER}\n");
+            assert_eq!(tail_open("claude", &next), Some(true), "{cut}");
+            let asked = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Red or blue?"}]}}"#;
+            assert!(tail_question("claude", asked).is_some());
+            let later = format!("{asked}\n{text}");
+            assert_eq!(tail_question("claude", &later), None, "an older reply");
+        }
+    }
+
     #[test]
     fn codex_tail_open_follows_the_latest_turn_without_a_baseline() {
         // No `ordinal` at all: the sweep's window has no submit baseline.
@@ -1510,6 +1548,16 @@ mod tests {
             Some(true),
             "a stale turn's completion does not close the live one"
         );
+        // The window can begin after the start of a turn. What the turn left
+        // behind may still write.
+        let item = ev("item_completed", "t1");
+        for end in ["turn_aborted", "task_complete"] {
+            assert_eq!(open(&[ev(end, "t1")]), Some(false), "{end}");
+            assert_eq!(open(&[ev(end, "t1"), item.clone()]), Some(false), "{end}");
+            let next = [ev(end, "t1"), ev("task_started", "t2")];
+            assert_eq!(open(&next), Some(true), "{end}");
+        }
+        assert_eq!(open(&[item]), None);
         // The oracle's baseline still filters (ordinal-less lines are 0).
         assert_eq!(scan_codex(&ev("task_started", "t1"), 0).latest_turn, None);
     }
