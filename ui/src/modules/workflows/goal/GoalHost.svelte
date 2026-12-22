@@ -3,12 +3,13 @@
   // Workflows page. It loads the form on first open, registers ⌘K "New
   // goal…", and opens the form filled from a staged draft (Insights, the
   // Automate guide, an older loop's Continue). Nothing starts until Start goal.
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { router } from '../../../lib/router.svelte';
   import { api } from '../../../lib/api/client';
   import type { GoalLoopDetail, Repo } from '../../../lib/api/types';
   import { loadErrorText } from '../../../lib/loadError';
   import { registry } from '../../../lib/commands.svelte';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { takeStagedGoalDraft } from './goalDraft';
@@ -18,6 +19,7 @@
 
   let { workspaceId }: { workspaceId: string } = $props();
 
+  const isPageActive = usePageActive();
   let alive = true;
   let fromArchive = false;
   function closeForm(started = false) {
@@ -30,7 +32,9 @@
       else router.backTo('loops');
     }
   }
-  onMount(() => {
+  /** Workflows stays mounted while other pages show, so a handoff is taken
+   *  each time the page is shown, not only the first. */
+  function takeHandoff() {
     // Consume the archive shortcut once. A page reload must not launch a
     // second goal or consume another producer's staged handoff.
     if (router.parts[1] === 'runs' && router.parts[2] === 'goal-from-loops') {
@@ -42,8 +46,19 @@
     if (draft?.loopId) void continueLoop(draft.loopId);
     // A blank draft (the Automate guide's Goal row) opens an empty form.
     // goalForm loads with the form itself (off the Workflows first paint).
-    else if (draft) void (draft.prompt ? import('./goalForm').then(({ fromStaged }) => alive && goalLauncher.open(fromStaged(draft))) : goalLauncher.open());
+    else if (draft) void (draft.prompt ? import('./goalForm').then(({ fromStaged }) => shown() && goalLauncher.open(fromStaged(draft))) : goalLauncher.open());
+  }
+  const shown = () => alive && isPageActive();
+  $effect(() => {
+    void router.parts;
+    if (isPageActive()) untrack(takeHandoff);
+  });
+  onMount(() => {
+    // The Automate guide's Goal row on this page: the route doesn't change.
+    const staged = () => { if (shown()) takeHandoff(); };
+    window.addEventListener('ottogoaldraft', staged);
     return () => {
+      window.removeEventListener('ottogoaldraft', staged);
       alive = false;
       goalLauncher.close();
     };
@@ -60,9 +75,9 @@
         api.get<GoalLoopDetail>(`/goal-loops/${encodeURIComponent(id)}?summary=true`),
         api.get<Repo[]>(`/workspaces/${encodeURIComponent(workspaceId)}/repos`).catch(() => [] as Repo[]),
       ]);
-      if (alive && goalLauncher.generation === generation) goalLauncher.open(fromLoop(detail.loop, repos));
+      if (shown() && goalLauncher.generation === generation) goalLauncher.open(fromLoop(detail.loop, repos));
     } catch (e) {
-      if (alive) toasts.push('error', 'Couldn’t open the loop to continue', loadErrorText(e), 12000, { action: { label: 'Retry', run: () => continueLoop(id) } });
+      if (shown()) toasts.push('error', 'Couldn’t open the loop to continue', loadErrorText(e), 12000, { action: { label: 'Retry', run: () => continueLoop(id) } });
     }
   }
 

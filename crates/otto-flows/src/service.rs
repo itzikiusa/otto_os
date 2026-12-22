@@ -1076,7 +1076,6 @@ impl FlowsService {
                                     if added_questions > 0 {
                                         snap.steps[idx].status = if delegated { StepStatus::Pending } else { StepStatus::WaitingInput };
                                         snap.steps[idx].finished_at = None;
-                                        snap.steps[idx].active_secs = 0;
                                         snap.run.current_step_id = Some(step_id);
                                         snap.run.status = if delegated { RunStatus::Running } else { RunStatus::WaitingInput };
                                         return Ok((false, false));
@@ -1119,7 +1118,6 @@ impl FlowsService {
                                 let step = &mut snap.steps[idx];
                                 step.status = StepStatus::Pending;
                                 step.finished_at = None;
-                                step.active_secs = 0;
                             }
                         }
                         if blocking_questions(snap) {

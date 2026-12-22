@@ -82,7 +82,8 @@ impl Factory {
         }
     }
 
-    /// The item started or settled: the files are not needed any more.
+    /// The item is done or deleted: the files are not needed any more. Until
+    /// then it may start over.
     pub(crate) async fn drop_files(&self, item: &str) {
         let _ = tokio::fs::remove_dir_all(self.files_dir(item)).await;
     }
@@ -101,7 +102,7 @@ impl Factory {
                 continue;
             };
             let waits = match self.store.item(&id).await {
-                Ok(item) => item.startable() || item.starting_run_id.is_some(),
+                Ok(item) => item.state != crate::types::FactoryState::Done,
                 Err(Error::NotFound(_)) => false,
                 Err(_) => true,
             };

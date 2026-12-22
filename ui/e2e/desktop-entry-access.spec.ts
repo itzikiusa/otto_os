@@ -106,7 +106,12 @@ test('an empty search temporarily replaces the API tree and announces its count'
             { id: 'product', name: 'Product', method: 'GET', url: 'https://example.invalid/item', collection_id: 'inventory' },
             { id: 'orders', name: 'Orders', method: 'GET', url: 'https://example.invalid/orders', collection_id: null },
           ]
-        : [];
+        : path.endsWith('/requests/product')
+          ? {
+              id: 'product', workspace_id: 'scratch', collection_id: 'inventory', name: 'Product', method: 'GET',
+              url: 'https://example.invalid/item', headers: [], query: [], body_mode: 'none', body: '', auth: { type: 'none' },
+            }
+          : [];
     return route.fulfill({ json });
   });
   await page.goto('/#/api');

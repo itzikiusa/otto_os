@@ -3609,6 +3609,10 @@ async fn unlimited_step_budget_is_default_and_resume_lifts_legacy_time_cap() {
         .await
         .unwrap();
     assert_eq!(resumed.steps[0].budget_secs, 0);
+    assert_eq!(
+        resumed.steps[0].active_secs, 600,
+        "the time already worked stays"
+    );
     let finished = until(&svc, &done.run.id, RunStatus::Completed).await;
     assert_eq!(finished.run.status, RunStatus::Completed);
 }

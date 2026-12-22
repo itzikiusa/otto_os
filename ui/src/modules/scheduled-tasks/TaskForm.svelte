@@ -20,6 +20,7 @@
   import { announce, announceShown } from '../../lib/announce.svelte';
   import type { EmailSenderResp, Integration, ScheduledTask, Workflow } from '../../lib/api/types';
   import { allProviders, defaultAgentProvider } from '../../lib/providers';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { harnessLabel } from '../../lib/providerRegistry';
@@ -129,25 +130,28 @@
   /** Standard 5-field cron (minute hour day-of-month month day-of-week). */
   const cronFieldCount = $derived(fCronExpr.trim() ? fCronExpr.trim().split(/\s+/).length : 0);
 
+  const isPageActive = usePageActive();
   // Live registry (built-ins + custom); shell is valid for scheduled tasks.
   const PROVIDERS = $derived(allProviders());
 
-  // Reset the picker on workspace changes and consume any draft staged by Insights.
+  // Reset the picker on workspace changes.
   $effect(() => {
-    const id = ws.currentId;
+    void ws.currentId;
     wfSeq++;
     wfLoading = false;
     wfLoaded = false;
     wfOptions = [];
     wfError = '';
-    if (!id) return;
+  });
+
+  // Take a draft staged by Insights each time this kept-mounted page is shown.
+  $effect(() => {
+    if (!ws.currentId || !isPageActive()) return;
     untrack(() => {
       const draft = takeStagedTaskDraft();
-      if (draft) {
-        startCreate();
-        fName = draft.title;
-        fPrompt = draft.prompt;
-      }
+      if (!draft) return;
+      startCreate();
+      fName = draft.title; fPrompt = draft.prompt;
     });
   });
 

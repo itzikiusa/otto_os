@@ -39,6 +39,9 @@ test('F7: compiled guide links resolve and infrastructure guides match the sideb
     id: row.getAttribute('data-guide')!, title: row.querySelector('.side-row-title')!.textContent!.trim(),
   })));
   const ids = new Set(guides.map(guide => guide.id));
+  // Product is an optional plugin, off on a new device: its guide is not in
+  // the list, but a link to it must still open it and say how to turn it on.
+  expect(ids.has('product')).toBe(false);
   // Plain angle-bracket placeholders can be parsed as HTML and disappear
   // between the source markdown and the visible, sanitized article.
   const labels: Record<string, string[]> = {
@@ -52,7 +55,7 @@ test('F7: compiled guide links resolve and infrastructure guides match the sideb
     settings: ['Open ‹pane›'],
     threads: ['‹Agent› commands', '‹titles›', 'What should we build?'],
   };
-  let links = 0;
+  let links = 0, productLinks = 0;
   for (const { id, title } of guides) {
     await page.locator(`[data-guide="${id}"]`).press('Enter');
     await expect(article).toHaveAttribute('data-guide-id', id);
@@ -62,9 +65,20 @@ test('F7: compiled guide links resolve and infrastructure guides match the sideb
     for (const label of labels[id] ?? []) await expect(body).toContainText(label);
     for (const href of await body.locator('a').evaluateAll(rows => rows.map(row => row.getAttribute('href') ?? ''))) {
       if (!href.startsWith('#/walkthroughs/')) continue;
+      if (href === '#/walkthroughs/product') { productLinks++; continue; }
       expect(ids.has(href.slice('#/walkthroughs/'.length)), `${id} → ${href}`).toBe(true);
       links++;
     }
+  }
+  expect(productLinks).toBeGreaterThan(0);
+  await page.locator('[data-guide="workflows"]').press('Enter');
+  await article.getByRole('link', { name: 'Product', exact: true }).press('Enter');
+  await expect(article).toHaveAttribute('data-guide-id', 'product');
+  await expect(article.locator('.guide-head h2')).toHaveText('Product');
+  await expect(article).toContainText('Settings → Appearance → Built-in plugins');
+  for (const label of labels.product) await expect(article.locator('.guide-body')).toContainText(label);
+  for (const href of await article.locator('.guide-body a').evaluateAll(rows => rows.map(row => row.getAttribute('href') ?? ''))) {
+    if (href.startsWith('#/walkthroughs/')) expect(ids.has(href.slice('#/walkthroughs/'.length)), `product → ${href}`).toBe(true);
   }
   console.log('Rendered Help guides', guides.length, 'internal links', links);
   const search = page.getByTestId('guide-search');
@@ -190,11 +204,11 @@ test('F7: Help links reach first connection, updated Home guide, and first saved
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
 
-  // Connections guide matches single-click inspect / double-click open and reaches visible New connection control
+  // Connections guide matches one-click open / info-button inspect and reaches visible New connection control
   await page.goto('/#/walkthroughs/connections');
   const article = page.getByTestId('guide-article');
   await expect(article).toHaveAttribute('data-guide-id', 'connections');
-  await expect(article).toContainText('Double-click, press Enter, or choose Open');
+  await expect(article).toContainText('Click or tap a row once to open it. Use its info button to inspect');
   await page.getByRole('button', { name: 'Open Connections' }).click();
   await expect(page).toHaveURL(/#\/connections/);
   const empty = page.getByTestId('page-empty').filter({ hasText: 'No connections yet' });

@@ -196,12 +196,17 @@ pub(crate) fn build(
                 )
         })
         .count();
-    let mut work_paths = vec![work_root(
-        snap.run.branch.as_deref(),
-        snap.run.worktree_path.as_deref(),
-        &snap.run.cwd,
-    )];
-    for t in &snap.tasks {
+    let cancelled = snap.run.status == RunStatus::Cancelled;
+    let mut work_paths = Vec::new();
+    // A cancelled run's worktrees are removed: its branch holds the work.
+    if !(cancelled && snap.run.branch.is_some()) {
+        work_paths.push(work_root(
+            snap.run.branch.as_deref(),
+            snap.run.worktree_path.as_deref(),
+            &snap.run.cwd,
+        ));
+    }
+    for t in snap.tasks.iter().filter(|_| !cancelled) {
         if let Some(path) = &t.worktree_path
             && t.status != TaskStatus::Done
             && !work_paths.contains(path)
@@ -222,7 +227,9 @@ pub(crate) fn build(
     lock_waits.truncate(5);
     let kept = kept_in(snap.run.branch.as_deref());
     let next_action = match kind {
-        "cancelled" => format!("Start a new run; the integrated work stays {kept}."),
+        "cancelled" => format!(
+            "To do the work again, start it over from its request. The integrated work stays {kept}."
+        ),
         _ if stop.resume.is_empty() => {
             format!(
                 "Fix the cause above, then press Continue: the failed step runs again. The integrated work stays {kept}."
@@ -232,7 +239,7 @@ pub(crate) fn build(
     };
     let outcome = FlowOutcome {
         kind: kind.into(),
-        reason: stop.reason.clone(),
+        reason: plain_reason(&stop.reason),
         next_action: next_action.clone(),
         resume: stop.resume.clone(),
         recoverable: !stop.resume.is_empty(),
@@ -545,9 +552,16 @@ pub fn plain_reason(reason: &str) -> String {
         "not found: ",
         "internal: ",
     ];
-    let mut text = reason.trim();
+    // In front, and after the step an older run named ("Build · task: ").
+    let mut text = reason.trim().to_string();
     while let Some(rest) = CLASSES.iter().find_map(|c| text.strip_prefix(c)) {
-        text = rest;
+        text = rest.to_string();
+    }
+    if let Some((step, rest)) = text.split_once(": ")
+        && step.contains(" · ")
+        && let Some(why) = CLASSES.iter().find_map(|c| rest.strip_prefix(c))
+    {
+        text = format!("{step}: {why}");
     }
     if text.contains("did not return the requested JSON report") {
         return "An agent finished without the report Otto asked for, also when asked again. \
@@ -570,6 +584,10 @@ mod plain_reason_tests {
         assert_eq!(
             plain_reason("upstream: forge returned 422"),
             "Forge returned 422"
+        );
+        assert_eq!(
+            plain_reason("upstream: Build · Add the gate: upstream: the task broke"),
+            "Build · Add the gate: the task broke"
         );
         assert_eq!(plain_reason("Paused by you"), "Paused by you");
         assert_eq!(plain_reason(""), "");

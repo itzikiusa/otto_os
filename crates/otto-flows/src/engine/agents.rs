@@ -224,9 +224,13 @@ impl Stage<'_> {
                         .await?;
                     return Ok(None);
                 }
+                // The task by its title; a job's key means nothing to a person.
+                let snap = self.service.store.snapshot(&self.run.id).await?;
+                let task = (job.task).and_then(|id| snap.tasks.iter().find(|t| &t.id == id));
+                let job = task.map_or(job.key, |t| clip(&t.title, 120));
                 return Err(Error::Upstream(format!(
-                    "{} · {}: {error}",
-                    self.spec.title, job.key
+                    "{} · {job}: {error}",
+                    self.spec.title
                 )));
             }
             // A person wrote into the thread meanwhile and the reply answers

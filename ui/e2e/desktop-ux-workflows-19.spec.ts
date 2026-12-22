@@ -371,12 +371,18 @@ for (const width of [375, 1440]) {
     await expect(page.getByText(/Report history is unavailable. Check that/)).toBeVisible();
     await retry.click();
     await expect(page.getByText(/Report history is unavailable. Check the connection/)).toBeVisible();
+    // Right after a boot the client repeats a read that answers 504 before it
+    // reports the failure (lib/daemonReads.ts), so count from the settled state.
+    const reports = calls.reports;
+    expect(reports).toBeGreaterThanOrEqual(2);
     expect(calls.settings).toBe(1);
     await page.getByRole('tab', { name: 'Health' }).click();
     await expect(page.getByText(/Otto could not check which features are ready/)).toBeVisible();
     await retry.click();
     await expect(page.getByText(/features are ready. Check the connection/)).toBeVisible();
-    expect(calls.reports).toBe(2);
+    const health = calls.health;
+    expect(health).toBeGreaterThanOrEqual(2);
+    expect(calls.reports).toBe(reports);
     const schedule = page.getByRole('button', { name: 'Schedule settings', exact: true });
     if (await schedule.isVisible()) await schedule.click();
     else {
@@ -384,9 +390,11 @@ for (const width of [375, 1440]) {
       await page.getByRole('menuitem', { name: 'Schedule settings' }).click();
     }
     await expect(page.getByText(/Scheduled report times cannot be checked or edited/)).toBeVisible();
+    const settings = calls.settings;
+    expect(settings).toBeGreaterThanOrEqual(2);
     await retry.click();
-    await expect.poll(() => calls.settings).toBe(3);
-    expect(calls.health).toBe(2);
+    await expect.poll(() => calls.settings).toBeGreaterThan(settings);
+    expect(calls.health).toBe(health);
     await page.goBack();
     await expect(page).toHaveURL(/#\/insights\/health$/);
     await expect(page.getByRole('tab', { name: 'Health' })).toHaveAttribute('aria-selected', 'true');

@@ -183,10 +183,13 @@ async fn list(
         .await?;
     let view = f.queue_view(&wid).await?;
     let items: Vec<_> = rows.iter().map(|r| f.summary(r, &view)).collect();
+    let (working, waiting) = crate::again::split_slots(&f.store.holders(&wid).await?);
     Ok(Json(json!({
         "items": items,
         "running": view.running,
         "max_running": view.max,
+        "working": working,
+        "waiting_for_you": waiting,
     })))
 }
 

@@ -67,19 +67,30 @@ that does the work.
    fails. It opens the item. Pausing or stopping it yourself sends none.
 4. **Steer.** Send directions to the lead at any time while the run is open,
    or pause, resume and stop. A failed item has **Continue**: the failed step
-   runs again and finished work is kept. A stopped item cannot be resumed;
-   **Start over…** opens New work item with the same request and set-up.
+   runs again and finished work is kept. A stopped item cannot be
+   resumed, but it can **start over**.
 5. **Ship.** "Open pull request…" shows the preview: the repository and the
    base, the branch, the files, files that mix your own edits with the run's
    (these block creation), and who will see it. The body lists the request,
    the checks and the accepted findings as known issues. Nothing is sent
-   until you confirm. When none can be opened (no remote, files that mix
-   edits), the action is not offered and Ship says why. You can also finish
-   without a pull request; the changes stay on the item's branch, and Ship
-   gives the commands to look at it and to merge it into your checkout.
+   until you confirm. When no pull request can be opened (no remote, no Git
+   account), the item says why instead. You can also finish without a pull
+   request; the changes stay on the item's branch, and Ship gives the commands
+   to look at it and to merge it into your checkout.
 6. **Archive.** A done, stopped or failed item can be deleted. This only
    archives it: the run, branch and pull request are untouched, and its
    number is never reused.
+
+## Restarts, stops and starting over
+
+- When Otto restarts, an item that was working goes on by itself. Otto leaves
+  it to you, and tells you, when it had asked you something, its own copy of
+  the repository is gone, it works in your own folder, more items are running
+  than the workspace allows, or it was cut short twice within 10 minutes.
+- A **stopped** or **failed** item can **start over**: the same request with a
+  fresh run on a new branch. A failed or paused one can also continue where it
+  stopped.
+- A task that was built again shows which attempt this is and why.
 
 ## When a task needs another file
 
@@ -151,7 +162,7 @@ models per role, the budgets, and how much runs at once:
 - **Items at once** (default 3). Further items wait with their place in the
   queue and start by themselves, oldest first, when an item finishes, stops
   or is paused by a person. An item that a daemon restart paused keeps its
-  slot: resume or stop it. An item that needs you keeps its slot, also while its finished
+  slot until it goes on or you stop it. An item that needs you keeps its slot, also while its finished
   run waits for a pull request: open it or finish without one to free it.
 - **Agents at once** lowers the limit of every flow. A number set on the item
   itself still wins.
@@ -178,7 +189,7 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 
 | Page | Address | What it is for |
 |------|---------|----------------|
-| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits, **Start now** and **Run next**; held items have a group of their own (**On hold**) with **Put in the queue**; a failed row has **Continue**, a paused one **Resume** (one a daemon restart paused is under **Needs you** and counts in the badge) and a stopped one **Start over…**. Times are the agents' working time. **Earlier flow runs** lists runs that were not started from a work item; the filter searches them too. |
+| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits, **Start now** and **Run next**; held items have a group of their own (**On hold**) with **Put in the queue**; a failed row has **Continue**, a paused one **Resume** (one a restart or a limit paused is under **Needs you** and counts in the badge) and a stopped one **Start over**. Times are the agents' working time. **Earlier flow runs** lists runs that were not started from a work item; the filter searches them too. |
 | New work item | `#/factory/new` | The request with files, the repository, the flow, and **How it will run** beside it. |
 | Flows | `#/factory/flows/<id>` | Every flow, built in and yours, with the full editor. |
 | Settings | `#/factory/settings` | What is in force right now, the workspace's defaults and limits, and the folders searched for repositories. |

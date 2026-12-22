@@ -85,6 +85,22 @@ words!(GateStatus {
     Expired = "expired",
 });
 
+// `restart`: Otto restarted and could not carry it on by itself. `limit`: a
+// provider limit or a budget. `problem`: the run parked itself.
+words!(PausedBy {
+    Restart = "restart",
+    Limit = "limit",
+    Person = "person",
+    Problem = "problem",
+});
+
+impl PausedBy {
+    /// It waits for its person like an item that needs them.
+    pub fn asks(self) -> bool {
+        matches!(self, Self::Restart | Self::Limit)
+    }
+}
+
 impl FactoryStage {
     /// The track every item shows in slice 1 (no `deploy`).
     pub const TRACK: [Self; 6] = [
@@ -185,6 +201,12 @@ pub struct FactoryItemSummary {
     pub queue_reason: Option<String>,
     /// Queued but not in the start queue: a person starts or queues it.
     pub held: bool,
+    /// Why it is paused; null when it is not.
+    pub paused_by: Option<PausedBy>,
+    /// `resume` or `retry` goes on where it stopped.
+    pub can_continue: bool,
+    /// `start_over` starts it again from its request.
+    pub can_start_over: bool,
 }
 
 /// `Some(None)` for an explicit `null`, `None` for a missing field.
@@ -258,6 +280,8 @@ pub enum ControlVerb {
     Resume,
     Stop,
     Retry,
+    /// Run a stopped or failed item again from its request.
+    StartOver,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -305,6 +329,9 @@ pub struct FactoryStageInfo {
     pub finished_at: Option<DateTime<Utc>>,
     pub active_secs: u64,
     pub summary: Option<String>,
+    /// 1 = the first try, 0 = not started.
+    pub attempt: u32,
+    pub retry_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +398,10 @@ pub struct FactoryTask {
     pub owner: String,
     pub provider: Option<String>,
     pub status: String,
+    /// Times an agent built it (1 = the first try, 0 = not started).
+    pub attempt: u32,
+    /// Why it was built again the last time.
+    pub retry_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -410,6 +441,8 @@ pub struct FactoryCheck {
     pub command: Option<String>,
     pub status: String,
     pub run_by: Option<String>,
+    /// An agent judged it by reading: no command ran.
+    pub judged: bool,
     pub exit_code: Option<i32>,
     pub duration_secs: Option<u64>,
     pub output_tail: Option<String>,
@@ -503,6 +536,7 @@ pub struct FactoryItemDetail {
     pub flow_run_id: Option<Id>,
     pub thread_session_id: Option<Id>,
     pub error: Option<String>,
+    pub pull_request: PullRequestReady,
     pub estimate: Option<Estimate>,
     pub stage_info: Vec<FactoryStageInfo>,
     pub gates: Vec<FactoryGate>,
@@ -710,6 +744,36 @@ pub struct FactorySettingsView {
     pub settings: FactorySettings,
     pub defaults: FactorySettings,
     pub limits: FactoryLimits,
+    pub flow_roles: Vec<FlowRoleView>,
+}
+
+/// What a role runs with when the workspace names nothing for it.
+#[derive(Debug, Clone, Serialize)]
+pub struct FlowRoleView {
+    pub role: String,
+    pub label: String,
+    /// The flows of the four kinds do not agree.
+    pub varies: bool,
+    pub flows: Vec<RoleInFlow>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleInFlow {
+    pub flow_id: Id,
+    pub flow_name: String,
+    pub kinds: Vec<FactoryKind>,
+    pub provider: String,
+    pub provider_name: String,
+    pub model: Option<String>,
+    pub model_label: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Whether a pull request can be opened now and, when not, why.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PullRequestReady {
+    pub can_open: bool,
+    pub reason: Option<String>,
 }
 
 /// A flow run no Factory item stands for.

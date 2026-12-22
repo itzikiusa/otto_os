@@ -29,6 +29,15 @@ pub async fn pull_request_preview(
     crate::pull_request::preview(ctx, user, run, req).await
 }
 
+/// Why `user` cannot open a pull request of `run`; `None` when they can.
+pub async fn pull_request_blocker(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    run: &str,
+) -> Result<Option<String>> {
+    crate::pull_request::blocker(ctx, user, run).await
+}
+
 /// Open the run's pull request (the route without `dry_run`).
 pub async fn open_pull_request(
     ctx: &dyn FlowsCtx,

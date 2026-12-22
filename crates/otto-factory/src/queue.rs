@@ -173,7 +173,6 @@ impl Factory {
                         Some(FactoryStage::Spec),
                     )
                     .await?;
-                self.drop_files(id).await;
             }
             // The daemon is going down: the claim stays, and the next boot
             // puts the item back in the queue.
@@ -210,7 +209,7 @@ impl Factory {
 
     /// Who the item's run starts for, checked again now: they may have lost
     /// the workspace since they asked.
-    async fn starter(&self, item: &ItemRow) -> Result<(User, StartAs)> {
+    pub(crate) async fn starter(&self, item: &ItemRow) -> Result<(User, StartAs)> {
         let who = item.starts_for();
         let gone = |_| Error::Forbidden("who asked for this item is no longer here".into());
         let user = (otto_state::UsersRepo::new(self.ctx.pool())
