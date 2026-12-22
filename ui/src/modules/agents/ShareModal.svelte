@@ -11,7 +11,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
-  import type { CreateShareReq, CreateShareResp, LiveResourceKind, ShareInfo, EmailSenderResp } from '../../lib/api/types';
+  import type { CreateShareReq, CreateShareResp, ShareInfo, EmailSenderResp } from '../../lib/api/types';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -71,7 +71,7 @@
     void loadShares();
     void loadEmailSender();
   });
-  useResourceSync({ kinds: ['share_link' as string as LiveResourceKind], ignoreOwn: true, refetch: () => loadShares(true) }); // made or revoked elsewhere
+  useResourceSync({ kinds: ['share_link'], ignoreOwn: true, refetch: () => loadShares(true) }); // made or revoked elsewhere
 
   onDestroy(() => {
     destroyed = true;
