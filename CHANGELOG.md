@@ -7,6 +7,21 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.11
+
+- **Factory works with any repository.** Search every repository you have, paste a path, or use **Browse…** to pick a folder. A folder outside Git works too, and the page says what that means: agents change its files directly, with no branch and no pull request.
+- **Make your own flows.** **Factory → Flows → New flow** starts from a copy of any flow. Change its steps, models, limits, checks and skills, and give it a `/word` shortcut that works in Threads.
+- **See and change how an item will run.** New work item shows the limits, the model for each role and the steps before you start. **Customize…** changes them for one item, and **Factory → Settings** holds the workspace defaults: a flow for each kind of work, depth, autonomy, base branch, and how many items and agents run at once.
+- **Manage the queue.** Waiting items can run next, be put on hold or be started by hand. An item starts once even when Otto restarts, and cleaning up old runs in Storage no longer blocks the queue.
+- **Know when a run needs you.** Otto sends a notice when a work item or a flow run needs you or fails. Factory shows a count in the sidebar, and Threads marks the run. An open work item stays up to date however you opened it.
+- **Clearer results.** Failures, plans, checks and reviews are explained in plain words. A failed or stopped item offers **Continue** or **Try again**.
+- **Flows moved from Threads to Factory.** Factory is now the one place to start and follow them, earlier runs included. In Threads, type `/` to hand a draft to a flow.
+- **Slack without asking, also as you.** **MCP → Tools → otto.slack_post_message → Details** has a switch for posts from the bot and one for posts from your own account. Both cover every channel and direct message. The labels now say which of the two still asks. File uploads always ask.
+- **Workflow reviews count every ruled claim.** A review no longer ends with "review incomplete — not a verdict" when the summarizer wrote a rejected claim's ID in the text instead of its own field.
+- **Room to read and type.** The globs box in **IDE → Security → Settings** and text boxes, lists and dialogs across the app show more. Text boxes grow as you type and can be resized. Long lists such as time zones, AWS regions, branches and tools can be searched. Pages fit at 120% zoom and on a phone.
+- **Go debugging says what is wrong.** When Delve is too old for your Go version, Otto says so and offers **Update Delve**, instead of only "Failed to launch".
+- **Updates are found among more releases.** Otto now checks the newest 30 releases, not 5, so an update is not missed when many were published close together.
+
 #### 0.8.6-rc.10
 
 - **Factory (new).** A new **Factory** page under Build takes a piece of work from request to pull request: spec, plan, build, verify, review and ship, with one Thread Flows run behind it on its own `factory/F-n` branch. The queue shows what needs you first. Each decision is one card that says what every choice does, checks say who ran them, and the pull request is always shown before it is opened. Otto never merges or deploys.
