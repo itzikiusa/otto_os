@@ -25,7 +25,8 @@ the option to preview and open a pull request.
 item. Nothing starts until you start it there. A draft that begins with a
 flow's shortcut (`/feat Add an audit column`) shows **Send to Factory with
 Feature Implementation**; pressing Enter asks whether to send it there or
-start a plain thread.
+start a plain thread. Type `/` in a thread to see the workspace's shortcuts
+under **Send to Factory**.
 
 You need workspace Editor access and Agents Edit to start or control a run.
 Workspace Viewer and Agents View grant access to its progress and evidence.
@@ -780,8 +781,9 @@ composer. **Open thread** shows it full size in Threads.
 
 The lead thread and every worker are ordinary structured threads. In the
 Threads list they fold into one **Factory runs** group, closed by default. A
-thread of a run that needs you opens the group, counts in the **Needs you**
-filter and notifies like any other. A run's workers stay out of History. Each
+run that waits for you, or a thread of it that does, opens the group and counts
+in the **Needs you** filter. The **Factory** entry in the sidebar counts the
+work items that need you and the runs without one that wait for an answer. A run's workers stay out of History. Each
 of these threads shows one line under its title: the run it is part of, the
 run's status and **Open in Factory**. A thread of your own that you attached a
 run to stays in the main list, with the same line.
