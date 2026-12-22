@@ -65,7 +65,6 @@ struct Host {
     http: reqwest::Client,
     pool: DbPool,
     agent: Arc<Agent>,
-    flows: Arc<FlowsService>,
     owner: User,
     ws: Workspace,
     repo: Repo,
@@ -128,7 +127,7 @@ impl Host {
             turns: Mutex::default(),
             refuse: Mutex::default(),
         });
-        let (base, flows, server) = serve(&pool, &dir, &agent).await;
+        let (base, _, server) = serve(&pool, &dir, &agent).await;
         let owner = otto_state::UsersRepo::new(pool.clone())
             .create("owner", "x", "Owner", true)
             .await
@@ -148,7 +147,6 @@ impl Host {
             http: reqwest::Client::new(),
             pool,
             agent,
-            flows,
             owner,
             ws,
             repo,
