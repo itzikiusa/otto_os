@@ -27,7 +27,8 @@
     if (!watch || !isPageActive()) return;
     const stop = ideDiskChange.start(ide, conflicts);
     const unsubSaved = subscribeIdeFileSaved((p) => ideDiskChange.forget(p, conflicts()));
-    const unsubConflict = subscribeIdeDiskConflict(() => void ideDiskChange.check(ide, conflicts()));
+    // The refused save is proof: read the file, whatever a (cached) folder listing says.
+    const unsubConflict = subscribeIdeDiskConflict(() => void ideDiskChange.check(ide, conflicts(), undefined, { force: true }));
     return () => { stop(); unsubSaved(); unsubConflict(); };
   });
 
