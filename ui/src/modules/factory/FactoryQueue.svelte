@@ -4,6 +4,7 @@
   // Finished this week. Every row is one InboxRow: repository … the state
   // WORD (with its glyph), the key and title, then the `now` line, the
   // six-step track, wall time, cost (≈ when estimated) and what it waits on.
+  import Icon from '../../lib/components/Icon.svelte';
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import StatusGlyph from '../../lib/components/StatusGlyph.svelte';
@@ -15,8 +16,10 @@
     groups: readonly QueueGroup[];
     onopen: (id: string) => void;
     onmenu: (e: MouseEvent, it: FactoryItemSummary) => void;
+    /** Start a queued item now, whatever the limit says. */
+    onstart: (it: FactoryItemSummary) => void;
   }
-  let { groups, onopen, onmenu }: Props = $props();
+  let { groups, onopen, onmenu, onstart }: Props = $props();
 </script>
 
 <div class="queue" data-testid="factory-queue">
@@ -39,7 +42,10 @@
             oncontextmenu={(e) => onmenu(e, it)}
           >
             {#snippet context()}
-              <span class="q-ctx"><StatusGlyph status={w.glyph} size={14} /><span>{KIND_LABEL[it.kind]}</span></span>
+              <span class="q-ctx"><StatusGlyph status={w.glyph} size={14} /><span>{KIND_LABEL[it.kind]}</span>{#if it.flow_name}<span class="q-flow ellipsis" title={it.flow_name}>· {it.flow_name}</span>{/if}</span>
+            {/snippet}
+            {#snippet actions()}
+              {#if it.state === 'queued'}<button type="button" class="btn small" data-testid="queue-start-{it.key}" aria-label="Start {it.key} now" onclick={(e) => { e.stopPropagation(); onstart(it); }}><Icon name="play" size={12} />Start now</button>{/if}
             {/snippet}
             {#snippet line3()}
               <span class="q-l3">
@@ -72,7 +78,15 @@
     gap: var(--sp-2);
     color: var(--text-dim);
     font-size: var(--fs-s);
+    flex: 0 1 auto;
+    min-inline-size: 0;
+  }
+  .q-ctx > :global(*) {
     flex: none;
+  }
+  .q-ctx > .q-flow {
+    flex: 0 1 auto;
+    min-inline-size: 0;
   }
   .q-l3 {
     display: flex;

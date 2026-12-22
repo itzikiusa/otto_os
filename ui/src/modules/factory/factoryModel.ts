@@ -106,6 +106,8 @@ function rowOrder(a: FactoryItemSummary, b: FactoryItemSummary): number {
   const fa = a.state === 'failing' ? 0 : 1;
   const fb = b.state === 'failing' ? 0 : 1;
   if (fa !== fb) return fa - fb;
+  // Queued items stand in the order they will start.
+  if (a.position && b.position) return a.position - b.position;
   return b.updated_at < a.updated_at ? -1 : b.updated_at > a.updated_at ? 1 : 0;
 }
 
@@ -180,10 +182,22 @@ export function trackText(stages: readonly { stage: FactoryStage; status: StageS
     .join(', ');
 }
 
+/** Where a queued item stands: "2nd in the queue · Waiting for a free slot: 3 of 3 running". */
+export function queueLine(it: Partial<Pick<FactoryItemSummary, 'position' | 'queue_reason'>>): string | null {
+  if (it.position) return [`${ordinal(it.position)} in the queue`, it.queue_reason].filter(Boolean).join(' · ');
+  return it.queue_reason?.trim() || null;
+}
+function ordinal(n: number): string {
+  const t = n % 100;
+  return `${n}${t > 10 && t < 14 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')}`;
+}
+
 /** A queue row's "now" line, saying the wait once: the daemon's `now`, plus
  *  what it waits on — unless `now` already names it, or `now` is itself a
  *  "Waiting…" line, which the more specific `waiting_on` replaces. */
-export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'>): string {
+export function nowLine(it: Pick<FactoryItemSummary, 'now' | 'waiting_on'> & Partial<Pick<FactoryItemSummary, 'state' | 'position' | 'queue_reason'>>): string {
+  const queue = it.state === 'queued' ? queueLine(it) : null;
+  if (queue) return queue;
   const w = it.waiting_on?.trim();
   if (!w || it.now.toLowerCase().includes(w.toLowerCase())) return it.now;
   if (!it.now.trim() || /^waiting\b/i.test(it.now.trim())) return `Waiting on ${w}`;
@@ -221,7 +235,8 @@ export function estimateLabel(e: FactoryEstimate | null | undefined): string {
 
 // ── Item page ────────────────────────────────────────────────────────────
 
-export type ItemView = FactoryStage | 'result';
+/** The stages, the Result, and the item's own two pages: its settings and the full run. */
+export type ItemView = FactoryStage | 'result' | 'setup' | 'run';
 
 /** What the Result view may offer: only what the daemon accepts for the
  *  item's state. A failed run resumes from its failed step (flows resume only
@@ -280,7 +295,9 @@ export function upsertRow(list: readonly FactoryItemSummary[], row: FactoryItemS
 /** The list row a detail carries (the detail extends the summary). */
 export function summaryOf(d: FactoryItemDetail): FactoryItemSummary {
   const { id, key, workspace_id, title, kind, source, repo_id, repo_name, stage, state, now, waiting_on, open_gates, stages,
-    created_by, created_at, updated_at, finished_at, elapsed_secs, active_secs, cost, pr, rev } = d;
+    created_by, created_at, updated_at, finished_at, elapsed_secs, active_secs, cost, pr, rev, flow_name, position, queue_reason } = d;
   return { id, key, workspace_id, title, kind, source, repo_id, repo_name, stage, state, now, waiting_on, open_gates, stages,
-    created_by, created_at, updated_at, finished_at, elapsed_secs, active_secs, cost, pr, rev };
+    created_by, created_at, updated_at, finished_at, elapsed_secs, active_secs, cost, pr, rev,
+    // The detail names its flow in full; the row carries the name.
+    flow_name: flow_name ?? d.flow?.name ?? null, position, queue_reason };
 }

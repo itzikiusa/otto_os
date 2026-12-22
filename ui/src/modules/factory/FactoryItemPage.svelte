@@ -11,6 +11,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import StageRail from '../../lib/components/run/StageRail.svelte';
   import GateCard from '../../lib/components/run/GateCard.svelte';
   import ResultSummary from '../../lib/components/run/ResultSummary.svelte';
@@ -22,7 +23,7 @@
   import type { FactoryGateAction, FactoryStage } from '../../lib/api/types';
   import { factory } from './factoryStore.svelte';
   import { controlItem, copyItemLink, deleteItem, renameItem, resolveGate } from './factoryActions';
-  import { costLabel, costTitle, defaultView, formatDuration, isFinished, openGate, resultRetry, stageStatusWord, stateWord, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
+  import { costLabel, costTitle, defaultView, formatDuration, isFinished, openGate, queueLine, resultRetry, stageStatusWord, stateWord, AUTONOMY_LABEL, DEPTH_LABEL, STAGE_LABEL, STAGES, type ItemView } from './factoryModel';
   import AgentsPane from './AgentsPane.svelte';
   import SpecView from './SpecView.svelte';
   import PlanView from './PlanView.svelte';
@@ -31,6 +32,8 @@
   import ReviewView from './ReviewView.svelte';
   import ShipView from './ShipView.svelte';
   import PrSheet from './PrSheet.svelte';
+  import RunDetails from './RunDetails.svelte';
+  import SetupView from './SetupView.svelte';
 
   let { id, onback }: { id: string; onback: () => void } = $props();
 
@@ -109,6 +112,15 @@
       : [],
   );
   const word = $derived(d ? stateWord(d.state) : null);
+  const trail = $derived(
+    d
+      ? [
+          { id: 'setup', label: 'Setup', icon: 'sliders' as const, summary: [d.flow?.name ?? d.flow_name, d.config_changes?.length ? 'customized' : null].filter(Boolean).join(' · ') || 'Flow, models and limits' },
+          ...(d.flow_run_id ? [{ id: 'run', label: 'Run details', icon: 'listCheck' as const, summary: 'Checklist, tasks, agents, findings' }] : []),
+        ]
+      : [],
+  );
+  const VIEW_NAME: Partial<Record<ItemView, string>> = { result: 'Result', setup: 'Setup', run: 'Run details' };
 
   const more = (): MenuItem[] => {
     if (!d) return [];
@@ -116,7 +128,8 @@
     return [
       ...(d.state === 'paused' ? [{ label: 'Resume', icon: 'play', action: () => void controlItem(d, 'resume') }] : []),
       // A queued item has no run yet: the daemon starts it on `resume` and refuses a pause.
-      ...(d.state === 'queued' ? [{ label: 'Start', icon: 'play', action: () => void controlItem(d, 'resume', 'Started') }] : []),
+      ...(d.state === 'queued' ? [{ label: 'Start now', icon: 'play', action: () => void controlItem(d, 'resume', 'Started') }] : []),
+      ...(d.state === 'queued' && !d.position ? [{ label: 'Add to the queue', icon: 'clock', action: () => void controlItem(d, 'queue') }] : []),
       ...(!finished && d.state !== 'paused' && d.state !== 'queued' ? [{ label: 'Pause', icon: 'pause', action: () => void controlItem(d, 'pause') }] : []),
       ...(!finished ? [{ label: 'Stop…', icon: 'stop', danger: true, action: () => void controlItem(d, 'stop') }] : []),
       { separator: true },
@@ -140,7 +153,7 @@
     {#if word}<Badge tone={word.tone === 'danger' ? 'bad' : word.tone === 'warning' ? 'warn' : word.tone === 'success' ? 'ok' : 'neutral'} label={word.word} testid="item-state" />{/if}
   {/snippet}
   {#snippet actions()}
-    {#if d && d.state === 'queued'}<button type="button" class="btn small primary" data-testid="item-start" onclick={() => void controlItem(d, 'resume', 'Started')}><Icon name="play" size={12} /> Start</button>{/if}
+    {#if d && d.state === 'queued'}<button type="button" class="btn small primary" data-testid="item-start" onclick={() => void controlItem(d, 'resume', 'Started')}><Icon name="play" size={12} /> Start now</button>{/if}
   {/snippet}
 </PageHeader>
 
@@ -152,10 +165,11 @@
       {#if d}
         <div class="item-grid" class:agents-open={d.agents.some((a) => a.status !== 'done' && a.status !== 'failed')}>
           <aside class="col-rail" aria-label="Lifecycle and facts">
-            <StageRail label="Lifecycle" {rows} {lead} value={view} onselect={(v) => go(v as ItemView)} orientation={viewport.isPhone ? 'horizontal' : 'vertical'} testid="stage-rail" />
+            <StageRail label="Lifecycle" {rows} {lead} {trail} value={view} onselect={(v) => go(v as ItemView)} orientation={viewport.isPhone ? 'horizontal' : 'vertical'} testid="stage-rail" />
             {#if !viewport.isPhone}
               <dl class="facts">
-                <div><dt>Where</dt><dd class="mono" dir="ltr" title={d.branch ?? undefined}>{d.branch ? `On branch ${d.branch}` : 'In your checkout'}</dd></div>
+                <div><dt>Where</dt><dd class="mono" dir="ltr" title={d.branch ?? undefined}>{d.branch ? `On branch ${d.branch}` : d.state === 'queued' ? 'Gets its own branch' : 'In your checkout'}</dd></div>
+                {#if d.flow?.name ?? d.flow_name}<div><dt>Flow</dt><dd title={d.flow?.name ?? d.flow_name}>{d.flow?.name ?? d.flow_name}</dd></div>{/if}
                 <div><dt>Depth</dt><dd>{DEPTH_LABEL[d.depth]}</dd></div>
                 <div><dt>Autonomy</dt><dd>{AUTONOMY_LABEL[d.autonomy]}</dd></div>
                 <div><dt>Elapsed</dt><dd>{formatDuration(d.elapsed_secs)}</dd></div>
@@ -163,7 +177,10 @@
               </dl>
             {/if}
           </aside>
-          <section class="col-main" aria-label="{view === 'result' ? 'Result' : STAGE_LABEL[view as FactoryStage]}">
+          <section class="col-main" aria-label={VIEW_NAME[view] ?? STAGE_LABEL[view as FactoryStage]}>
+            {#if d.state === 'queued' && view !== 'setup'}
+              <Notice title={d.position ? 'Waiting in the queue.' : 'Not started.'} action={{ label: 'See the set-up', onclick: () => go('setup') }} testid="item-queued">{queueLine(d) ?? 'It waits until you start it.'}</Notice>
+            {/if}
             {#if gate && gate.stage !== view}
               <GateCard {gate} variant="strip" jumpLabel={STAGE_LABEL[gate.stage]} onjump={() => go(gate.stage)} />
             {/if}
@@ -193,6 +210,10 @@
               <ReviewView item={d} onfile={goFile} />
             {:else if view === 'ship'}
               <ShipView item={d} />
+            {:else if view === 'setup'}
+              <SetupView item={d} />
+            {:else if view === 'run' && d.flow_run_id}
+              <RunDetails runId={d.flow_run_id} workspaceId={d.workspace_id} />
             {/if}
           </section>
           <AgentsPane item={d} />
