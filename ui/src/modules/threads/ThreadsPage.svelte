@@ -763,6 +763,10 @@
   @container (max-inline-size: 380px) {
     .th-page.kb-tight :global(.rt-foot) { flex: 1 0 100%; gap: 1px; justify-content: space-between; }
   }
+  /* On one row the chips would leave the text a few words per line. */
+  @container (min-inline-size: 380.02px) {
+    .th-page.kb-tight :global(.rt-foot :is([data-testid='runtime-model'], [data-testid='runtime-access'])) { display: none; }
+  }
   .th-page.kb-tight :global(.rt-foot :is(.rt-grow, [data-testid='runtime-ask-agent'])) {
     display: none;
   }
