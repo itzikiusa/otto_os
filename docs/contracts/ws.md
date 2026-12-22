@@ -2163,8 +2163,11 @@ computer) shows in every other client without a reload.
 - **Scope:**
   - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
     has one), delivered to that workspace's viewers+ (root receives all);
-  - a per-user kind (`api_token`, `name_theme`) → `user_id` = the actor
-    (+ `id`), delivered to that user's own windows and devices only;
+  - a per-user kind (`api_token`, `name_theme`, `slack_identity`,
+    `provider_account`, `share_link`, `email_sender`, `phone`) → `user_id` =
+    the actor (+ `id`), delivered to that user's own windows and devices only;
+  - `memory` → `workspace_id` and never an `id`: a workspace's list also holds
+    private entries, so its viewers learn only that the list changed;
   - any other route → no `workspace_id`, no `id`: every authenticated client
     gets the bare cue and the list refetch applies visibility (as
     `connections_changed` does). The `workspace` kind is always this shape (a
@@ -2179,7 +2182,18 @@ computer) shows in every other client without a reload.
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
-  `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
+  `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`,
+  `channel` (a workspace's Slack / Telegram / webhook setup), `slack_identity`
+  (your "act as me" tokens and default workspace), `workspace_context`,
+  `memory` (remembered material: add, edit, state, forget, merge, import),
+  `provider_account`, `share_link` (made, revoked), `email_sender`, `phone`
+  (paired devices, serving), `storage` (automatic clean-up settings),
+  `database_storage` (compacted, or a compaction scheduled).
+- **Sent by the daemon itself**, in the same shape and with no `origin`, when no
+  request made the change: `plugin` when a plugin's process exits by itself,
+  `settings` after the nightly CLI update records its run, `storage` after a
+  clean-up (asked for or automatic) removed something, and `phone` to the
+  owner when a phone finishes pairing.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window

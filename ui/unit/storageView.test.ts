@@ -13,7 +13,7 @@ test('sleeping store retains its folder size and separate files while table size
   };
   const folder = { ...usage, id: 'usage-other', bytes: 2048, parts: [{ label: 'server files', bytes: 2048 }], cleanable: false };
   const report: StorageReport = {
-    computed_at: '', data_dir_bytes: 3072, db_file_bytes: 0, db_free_bytes: 0,
+    computed_at: '', outdated: false, data_dir_bytes: 3072, db_file_bytes: 0, db_free_bytes: 0,
     usage_store_bytes: 2048, usage_store_note: 'Sleeping', categories: [usage, folder],
   };
   assert.equal(groupSummary(report, 'usage'), '3 KB');
@@ -83,7 +83,7 @@ test('a group lists its own categories, largest first', () => {
   const cat = (id: string, group: 'database' | 'usage' | 'files', bytes: number) =>
     ({ id, label: id, group, hint: '', bytes, parts: [], cleanable: false, retention_days: 0 });
   const report = {
-    computed_at: '', data_dir_bytes: 0, db_file_bytes: 0, db_free_bytes: 0, usage_store_bytes: 0, usage_store_note: null,
+    computed_at: '', outdated: false, data_dir_bytes: 0, db_file_bytes: 0, db_free_bytes: 0, usage_store_bytes: 0, usage_store_note: null,
     categories: [cat('a', 'database', 1), cat('b', 'files', 9), cat('c', 'database', 5)],
   } as StorageReport;
   assert.deepEqual(groupCategories(report, 'database').map((c) => c.id), ['c', 'a']);

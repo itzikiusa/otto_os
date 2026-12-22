@@ -86,7 +86,7 @@ pub async fn build_ctx(
     orchestrator.set_admission_hook(manager.background_admission_hook());
     let improve_engine = improve_engine(&pool, &events, &workspaces, &orchestrator, cfg);
     let memory = memory_service(&pool);
-    let plugins = plugin_manager(cfg, &pool);
+    let plugins = plugin_manager(cfg, &pool, &events);
     let channel_bridge = webhook_channel_bridge(&pool, &manager, &workspaces, &root_user_id);
 
     let ctx = ServerCtx::from_parts(CtxParts {
@@ -362,7 +362,11 @@ fn memory_service(pool: &DbPool) -> Arc<otto_memory::MemoryService> {
 /// Runtime custom-plugin supervisor. Plugins live under $OTTO_PLUGINS_HOME (or
 /// ~/otto-plugins); enabled ones are spawned after listen as sidecar processes
 /// Otto reverse-proxies. The sidecars call back to the scoped host API.
-fn plugin_manager(cfg: &BootConfig, pool: &DbPool) -> Arc<crate::plugins::PluginManager> {
+fn plugin_manager(
+    cfg: &BootConfig,
+    pool: &DbPool,
+    events: &broadcast::Sender<Event>,
+) -> Arc<crate::plugins::PluginManager> {
     let plugins_home = std::env::var_os("OTTO_PLUGINS_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -370,12 +374,13 @@ fn plugin_manager(cfg: &BootConfig, pool: &DbPool) -> Arc<crate::plugins::Plugin
                 .unwrap_or_else(|| cfg.data_dir.clone())
                 .join("otto-plugins")
         });
-    Arc::new(crate::plugins::PluginManager::new(
+    let manager = crate::plugins::PluginManager::new(
         otto_state::PluginsRepo::new(pool.clone()),
         plugins_home,
         cfg.data_dir.clone(),
         format!("http://127.0.0.1:{}/api/v1/plugin-host", cfg.port),
-    ))
+    );
+    Arc::new(manager.with_events(events.clone()))
 }
 
 /// Resolve the root user once — owns sessions spawned on behalf of inbound

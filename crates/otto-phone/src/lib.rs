@@ -50,4 +50,7 @@ pub trait PhoneCtx: Send + Sync + 'static {
     fn is_human(&self, auth: &AuthContext) -> bool;
     /// Best-effort audit append.
     fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()>;
+    /// `owner`'s phones changed by a call with no signed-in user behind it
+    /// (the phone's own pairing poll): tell their open windows.
+    fn devices_changed(&self, _owner: &otto_core::Id) {}
 }

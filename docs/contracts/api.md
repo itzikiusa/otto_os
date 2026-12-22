@@ -3931,7 +3931,7 @@ Asked by the update dialog before "Restart to update" (and usable by any restart
 
 | Method & path | Auth | Request | Response |
 |---|---|---|---|
-| GET /admin/storage | root | `?refresh=true` re-measures | `StorageReport {computed_at, data_dir_bytes, db_file_bytes, db_free_bytes, usage_store_bytes, usage_store_note: string\|null, categories: StorageCategory[]}`; `StorageCategory` = `{id, label, group: "database"\|"usage"\|"files"\|"outside" (`outside` = size-only folders outside the data dir: `agent-context` per `<provider>/<project>` bundle of `~/.otto/context` labelled with its last use, `otto-temp` = `$TMPDIR/otto-*`), hint, bytes, parts: {label, bytes}[] (largest first, ≤ 12), cleanable, retention_days (0 = off)}` |
+| GET /admin/storage | root | `?refresh=true` re-measures; `?cached=true` never measures | `StorageReport {computed_at, data_dir_bytes, db_file_bytes, db_free_bytes, usage_store_bytes, usage_store_note: string\|null, categories: StorageCategory[], outdated: bool}` (`null` for `cached=true` when nothing is measured yet or a measurement is running); `StorageCategory` = `{id, label, group: "database"\|"usage"\|"files"\|"outside" (`outside` = size-only folders outside the data dir: `agent-context` per `<provider>/<project>` bundle of `~/.otto/context` labelled with its last use, `otto-temp` = `$TMPDIR/otto-*`), hint, bytes, parts: {label, bytes}[] (largest first, ≤ 12), cleanable, retention_days (0 = off)}` |
 | POST /admin/storage/{id}/clean | root; deleting needs a person's own credential | `{older_than_days: 1..3650, dry_run?: bool, confirm?: bool}` — `dry_run: true` is the preview; otherwise `confirm: true` is required | `StorageCleanReport {category, older_than_days, applied, items: {kind: "rows"\|"partition"\|"folder"\|"file", what, count, bytes}[], total_bytes, compaction: "reclaimed"\|"next_restart"\|null}` · 400 size-only category / window out of range / no `confirm` · 404 unknown id · 409 a clean-up already runs (or the usage store is not running) |
 | PUT /admin/storage/{id}/retention | root, a person's own credential | `{days: 0 \| 1..3650}` (0 = off) | `{id, days}` · 400 size-only category |
 
@@ -3940,6 +3940,10 @@ Asked by the update dialog before "Restart to update" (and usable by any restart
   table) and `system.parts` (ClickHouse, waking a parked store once without
   keeping it awake) off the async runtime; the result is cached until a
   refresh or a clean-up. Nothing measures at start-up or for another page.
+- **`?cached=true`** returns the last measurement with the current
+  `retention_days`, for a page that follows changes made elsewhere (the
+  `storage` cue of `resource_changed`). After a clean-up its sizes carry
+  `outdated: true`; the next plain `GET` measures again.
 - **Categories** come from one registry (`crates/otto-storage/src/lib.rs`,
   `CATEGORIES`): `database` (reviews, flows, run history, self-improvement,
   vault index, memories, activity trail, audit & event logs, other tables),

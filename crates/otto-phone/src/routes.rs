@@ -664,6 +664,9 @@ async fn poll(
                 json!({ "pairing_id": req.pairing_id, "name": device.name }),
             ))
             .await;
+            if let Some(owner) = DevicesRepo::new(ctx.pool()).owner_of(&device.id).await? {
+                ctx.devices_changed(&owner);
+            }
             PairPollResult {
                 status: "approved".into(),
                 token: Some(token),
@@ -689,6 +692,7 @@ mod tests {
     struct Ctx {
         pool: DbPool,
         cli: Arc<FakeCli>,
+        told: Arc<StdMutex<Vec<Id>>>,
     }
 
     impl PhoneCtx for Ctx {
@@ -713,6 +717,9 @@ mod tests {
                     .insert(entry)
                     .await;
             })
+        }
+        fn devices_changed(&self, owner: &Id) {
+            self.told.lock().unwrap().push(owner.clone());
         }
     }
 
@@ -748,6 +755,7 @@ mod tests {
             cli: Arc::new(FakeCli::new(
                 &serve.replace("7700", &tailscale::daemon_port().to_string()),
             )),
+            told: Default::default(),
         };
         (ctx, user)
     }
@@ -861,6 +869,7 @@ mod tests {
         )
         .await;
         assert_eq!(p["status"], "pending");
+        assert!(ctx.told.lock().unwrap().is_empty(), "nothing is paired yet");
         let (s, _) = call(
             &ctx,
             Some(person(&u)),
@@ -882,6 +891,8 @@ mod tests {
         .await;
         assert_eq!(p["status"], "approved");
         assert_eq!(p["next"], "threads/T1");
+        // The owner's open Phone access page is told about the new phone.
+        assert_eq!(*ctx.told.lock().unwrap(), std::slice::from_ref(&u.id));
         let token = p["token"].as_str().unwrap();
         assert_eq!(token.len(), 64);
         // The device token signs the phone in.

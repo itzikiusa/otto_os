@@ -36,8 +36,10 @@ use std::time::Duration;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use otto_core::agent_runtime::MUSE_NO_AUTO_UPDATE;
 use otto_core::domain::{NoticeKind, NoticeSeverity, SessionKind};
+use otto_core::event::{Event, ResourceOp};
 use otto_state::{NewNotice, SettingsRepo};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -316,7 +318,7 @@ pub async fn run(ctx: &ServerCtx, cfg: &CliAutoUpdateConfig) {
     let mut pairs = ctx.manager.provider_update_commands().await;
     if pairs.is_empty() {
         info!("cli_auto_update: no providers have an update command; nothing to do");
-        let _ = settings.put(LAST_RUN_KEY, &json_now()).await;
+        record_run(&settings, &ctx.events).await;
         return;
     }
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -366,7 +368,7 @@ pub async fn run(ctx: &ServerCtx, cfg: &CliAutoUpdateConfig) {
         None
     };
 
-    let _ = settings.put(LAST_RUN_KEY, &json_now()).await;
+    record_run(&settings, &ctx.events).await;
 
     // Summary notice (system-wide, de-duped by source key).
     let any_update_failed = outcomes.iter().any(|o| !o.ok);
@@ -607,6 +609,21 @@ async fn reload_when_idle(
     }
 }
 
+/// Record when the pass ran and tell open Settings pages, which show it: no
+/// request made this write, so `live_resources` cannot.
+async fn record_run(settings: &SettingsRepo, events: &broadcast::Sender<Event>) {
+    if settings.put(LAST_RUN_KEY, &json_now()).await.is_ok() {
+        let _ = events.send(Event::ResourceChanged {
+            kind: "settings".into(),
+            op: ResourceOp::Updated,
+            workspace_id: None,
+            id: None,
+            user_id: None,
+            origin: None,
+        });
+    }
+}
+
 fn json_now() -> serde_json::Value {
     serde_json::Value::String(Utc::now().to_rfc3339())
 }
@@ -623,6 +640,25 @@ mod tests {
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(parse_hhmm("7"), None);
         assert_eq!(parse_hhmm("aa:bb"), None);
+    }
+
+    #[tokio::test]
+    async fn a_run_is_recorded_and_open_settings_pages_are_told() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        otto_state::migrator().run(&pool).await.unwrap();
+        let settings = SettingsRepo::new(pool);
+        let (tx, mut rx) = broadcast::channel(4);
+        record_run(&settings, &tx).await;
+        assert!(read_last_run(&settings).await.is_some());
+        assert_eq!(
+            serde_json::to_value(rx.try_recv().expect("announced")).unwrap(),
+            serde_json::json!({"type": "resource_changed", "kind": "settings", "op": "updated"})
+        );
+        assert!(rx.try_recv().is_err(), "once");
     }
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {

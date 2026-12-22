@@ -663,6 +663,15 @@ impl DevicesRepo {
         Ok(rows.iter().map(|r| device_from_row(r, current)).collect())
     }
 
+    /// Whose device this is.
+    pub async fn owner_of(&self, id: &str) -> Result<Option<Id>> {
+        sqlx::query_scalar("SELECT user_id FROM phone_devices WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db("device owner"))
+    }
+
     /// Rename one of `user_id`'s devices.
     pub async fn rename(&self, user_id: &Id, id: &str, name: &str) -> Result<PhoneDevice> {
         let name = clean_device_name(name).ok_or_else(|| Error::Invalid("name is empty".into()))?;

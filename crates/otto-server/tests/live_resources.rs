@@ -94,9 +94,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/skill-reviews", OWN),
     ("/notifications", OWN), // notifications_changed
     ("/access/{}/{}/preview", ACTION),
-    ("/access/groups", GAP), // resource_access_changed, but no list consumer
-    ("/access/roles", GAP),
-    ("/access", OWN), // resource_access_changed
+    ("/access", OWN), // resource_access_changed (groups and presets too)
     ("/users/{}/grants", OWN),
     ("/users/{}/plugin-grants", OWN),
     ("/mcp/approvals", OWN), // mcp_approval_changed
@@ -138,8 +136,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/canvas", GAP),
     ("/workspaces/{}/memory/recall", ACTION),
     ("/workspaces/{}/memory/search", ACTION),
-    ("/workspaces/{}/memory", GAP),
-    ("/workspaces/{}/memories", GAP),
     ("/workspaces/{}/goals", GAP),
     ("/goal-loops", GAP),
     ("/golden-tasks/{}/run", ACTION),
@@ -149,12 +145,9 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/eval-matrices", ACTION),
     ("/workspaces/{}/integrations/{}/test", ACTION),
     ("/workspaces/{}/integrations/slack", ACTION),
-    ("/workspaces/{}/integrations/seed-from-loom", ACTION),
-    ("/workspaces/{}/integrations", GAP),
-    ("/integrations", GAP), // the person's own Slack identities
+    ("/integrations/slack/me/{}/test", ACTION),
     ("/workspaces/{}/context/preview", ACTION),
     ("/workspaces/{}/context/materialize", ACTION),
-    ("/workspaces/{}/context", GAP),
     ("/workspaces/{}/projects", GAP),
     ("/projects", GAP),
     ("/workspaces/{}/security-targets", GAP),
@@ -171,8 +164,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/room-paste", PUBLIC),
     ("/room-prompt", PUBLIC),
     ("/phone/pair", PUBLIC),
-    ("/phone/serve", ACTION),
-    ("/phone", GAP), // paired devices / pairings
+    ("/phone/pairings", ACTION), // a new phone is announced by its poll
     ("/snips", GAP),
     ("/repo-rules", GAP),
     ("/scratches", LIVE),
@@ -189,14 +181,9 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/usage", ACTION),
     ("/insights/config", GAP),
     ("/insights", ACTION),
-    ("/admin/storage/{}/retention", GAP),
-    ("/admin", ACTION), // compact, impersonate, secrets, storage clean
+    ("/admin", ACTION), // impersonate, secrets, storage clean (announces itself)
     ("/auth/provider-accounts/{}/login", ACTION),
-    ("/auth/provider-accounts", GAP),
-    ("/auth/shares", GAP),
-    ("/auth", ACTION), // login / logout
-    ("/email-sender/verify", ACTION),
-    ("/email-sender", GAP),
+    ("/auth", ACTION),              // login / logout
     ("/workspaces/{}/mcp", ACTION), // context-packet, session-attach
     ("/workspaces/{}/broadcast", ACTION),
     ("/workspaces/{}/relay", ACTION),
@@ -214,7 +201,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/upload", ACTION),
     ("/fs", ACTION),
     ("/api/v1/mcp", PUBLIC), // ottod's remote MCP endpoint
-    ("/api/v1/workspaces/{}/memory", GAP),
 ];
 
 fn seg_match(pattern: &str, path: &str) -> bool {
@@ -505,5 +491,122 @@ async fn writes_reach_other_clients_with_access_only() {
         "{root_got:?}"
     );
     assert_eq!(root_got[3]["user_id"], root.id.as_str());
+    server.abort();
+}
+
+/// The Settings pages: a workspace's own settings reach its members, a
+/// person's own settings reach that person alone, a daemon-wide one is a bare
+/// cue, and a refused write says nothing.
+#[tokio::test]
+async fn settings_writes_reach_the_right_people() {
+    let temp = tempfile::tempdir().unwrap();
+    let pool = otto_state::open(&temp.path().join("otto.db"))
+        .await
+        .unwrap();
+    let ctx = otto_server::ServerCtx::for_tests(&pool, temp.path()).await;
+    let users = otto_state::UsersRepo::new(pool.clone());
+    let root = users.create("root", "unused", "Root", true).await.unwrap();
+    let member = users
+        .create("member", "unused", "Member", false)
+        .await
+        .unwrap();
+    let outsider = users
+        .create("outsider", "unused", "Outsider", false)
+        .await
+        .unwrap();
+    let ws = ctx
+        .workspaces
+        .create("Shared", temp.path().to_str().unwrap(), &root.id)
+        .await
+        .unwrap();
+    ctx.workspaces
+        .set_member(&ws.id, &member.id, WorkspaceRole::Viewer)
+        .await
+        .unwrap();
+    let auth = otto_rbac::AuthRepo::new(pool.clone());
+    let root_tok = auth.issue(&root.id).await.unwrap();
+    let member_tok = auth.issue(&member.id).await.unwrap();
+    let outsider_tok = auth.issue(&outsider.id).await.unwrap();
+
+    let (api, extra) = otto_server::modules::module_routers(&ctx);
+    let app = otto_server::build_router(ctx, api, extra);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut root_ws = subscribe(addr, &root_tok).await;
+    let mut member_ws = subscribe(addr, &member_tok).await;
+    let mut outsider_ws = subscribe(addr, &outsider_tok).await;
+
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}/api/v1");
+    let send = |method: Method, path: String, tok: String, body: Value| {
+        let req = http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(tok)
+            .json(&body);
+        async move { req.send().await.unwrap() }
+    };
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            format!("/workspaces/{}/context", ws.id),
+            json!({ "context_version": 0, "goal_md": "Use British spelling." }),
+        ),
+        (
+            Method::POST,
+            format!("/workspaces/{}/memories", ws.id),
+            json!({ "scope": "workspace", "kind": "fact", "title": "t", "body": "b", "source_kind": "manual" }),
+        ),
+        (
+            Method::PUT,
+            "/admin/storage/logs/retention".to_string(),
+            json!({ "days": 30 }),
+        ),
+        (
+            Method::POST,
+            "/auth/provider-accounts".to_string(),
+            json!({ "provider": "claude", "label": "Work" }),
+        ),
+    ] {
+        let r = send(method, path.clone(), root_tok.clone(), body).await;
+        let status = r.status();
+        assert!(status.is_success(), "{path}: {status} {:?}", r.text().await);
+    }
+    // Refused: a viewer may not edit the workspace's context.
+    let refused = send(
+        Method::PUT,
+        format!("/workspaces/{}/context", ws.id),
+        member_tok.clone(),
+        json!({ "context_version": 0, "goal_md": "no" }),
+    )
+    .await;
+    assert!(!refused.status().is_success(), "{}", refused.status());
+
+    let wait = Duration::from_millis(600);
+    let kinds = |v: Vec<Value>| -> Vec<String> {
+        v.iter()
+            .map(|e| {
+                let ws = e["workspace_id"].as_str().unwrap_or("-");
+                format!("{}@{ws}", e["kind"].as_str().unwrap())
+            })
+            .collect()
+    };
+    let context = format!("workspace_context@{}", ws.id);
+    let memory = format!("memory@{}", ws.id);
+    assert_eq!(
+        kinds(drain(&mut member_ws, wait).await),
+        [context.as_str(), memory.as_str(), "storage@-"]
+    );
+    assert_eq!(kinds(drain(&mut outsider_ws, wait).await), ["storage@-"]);
+    assert_eq!(
+        kinds(drain(&mut root_ws, wait).await),
+        [
+            context.as_str(),
+            memory.as_str(),
+            "storage@-",
+            "provider_account@-"
+        ]
+    );
     server.abort();
 }

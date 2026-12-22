@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use ops::{clean_confirmed, report, run_retention, set_retention};
+pub use ops::{cached_report, clean_confirmed, report, run_retention, set_retention};
 
 /// What the host (otto-server) hands Storage.
 pub trait StorageCtx: Send + Sync {
@@ -46,6 +46,8 @@ pub trait StorageCtx: Send + Sync {
     fn clickhouse(&self) -> Option<Arc<ClickHouse>>;
     /// Best-effort audit append.
     fn audit(&self, entry: NewAuditEntry) -> BoxFuture<'_, ()>;
+    /// A clean-up removed something: tell open Storage pages.
+    fn changed(&self) {}
 }
 
 /// Where a category's bytes are.
@@ -391,6 +393,9 @@ pub fn category(id: &str) -> Option<&'static Category> {
 #[derive(Debug, Clone, Serialize)]
 pub struct StorageReport {
     pub computed_at: String,
+    /// A clean-up ran after this measurement (only a `cached` read answers
+    /// with such a report; a plain one measures again).
+    pub outdated: bool,
     /// Everything under the data dir.
     pub data_dir_bytes: u64,
     /// `otto.db` with its WAL, and the part of it that is free pages.
@@ -492,6 +497,7 @@ pub(crate) async fn measure_with_wake(
     };
     Ok(StorageReport {
         computed_at: otto_state::convert::fmt(Utc::now()),
+        outdated: false,
         data_dir_bytes: fs.top.iter().map(|(_, b)| b).sum(),
         db_file_bytes: DB_FILES.iter().map(|f| top(f)).sum(),
         db_free_bytes: stats.free_bytes().max(0) as u64,

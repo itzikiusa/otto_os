@@ -30,6 +30,8 @@ export interface StorageReport {
   usage_store_bytes: number;
   usage_store_note: string | null;
   categories: StorageCategory[];
+  /** Data was cleaned up since: the sizes are from before that. */
+  outdated: boolean;
 }
 
 export interface StorageCleanReq {
