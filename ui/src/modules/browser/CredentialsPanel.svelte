@@ -290,7 +290,7 @@
         </label>
         <label>
           <span>Notes</span>
-          <textarea dir="auto" bind:value={fNotes} rows="2"></textarea>
+          <textarea class="grow" style:--min-rows={3} dir="auto" bind:value={fNotes}></textarea>
         </label>
         <label class="checkbox">
           <input type="checkbox" bind:checked={fAllowAgentUse} />

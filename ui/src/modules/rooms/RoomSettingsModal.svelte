@@ -55,18 +55,18 @@
   {:else}
     <p>To invite people on other computers, configure an HTTPS address that reaches this Otto daemon. An address beginning with localhost or 127.0.0.1 only works on this computer.</p>
     <div class="fields">
-      <label>Public HTTPS origin <input dir="ltr" type="url" bind:value={origin} placeholder="https://otto.example.com" /></label>
-      <label>STUN servers, one per line <textarea dir="ltr" rows="2" bind:value={stun} placeholder="stun:stun.example.com:3478"></textarea></label>
-      <label>TURN servers, one per line <textarea dir="ltr" rows="2" bind:value={turn} placeholder="turns:turn.example.com:5349"></textarea></label>
-      <label>TURN shared secret <input type="password" bind:value={secret} autocomplete="new-password" placeholder={configured ? 'Saved in Keychain — leave empty to keep' : 'Not configured'} disabled={clearSecret} /></label>
+      <label>Public HTTPS origin <input class="input mono" dir="ltr" type="url" bind:value={origin} placeholder="https://otto.example.com" /></label>
+      <label>STUN servers, one per line <textarea class="input mono grow" style:--min-rows={3} dir="ltr" spellcheck="false" bind:value={stun} placeholder="stun:stun.example.com:3478"></textarea></label>
+      <label>TURN servers, one per line <textarea class="input mono grow" style:--min-rows={3} dir="ltr" spellcheck="false" bind:value={turn} placeholder="turns:turn.example.com:5349"></textarea></label>
+      <label>TURN shared secret <input class="input" type="password" bind:value={secret} autocomplete="new-password" placeholder={configured ? 'Saved in Keychain — leave empty to keep' : 'Not configured'} disabled={clearSecret} /></label>
       {#if configured}<label class="check"><input type="checkbox" bind:checked={clearSecret} /> Remove the saved TURN secret</label>{/if}
       <label class="check"><input type="checkbox" bind:checked={relayOnly} /> Require the TURN relay for voice and screens</label>
     </div>
     <p>TURN helps voice and screen sharing cross different networks. The shared secret stays in the host’s Keychain; guests receive short-lived credentials.</p>
   {/if}
   {#if error}<p class="form-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
-  {#snippet footer()}<button class="btn" onclick={onclose} disabled={busy}>Cancel</button><button class="btn primary" disabled={!loaded || loading || busy || !origin.trim()} onclick={save}>{busy ? 'Saving…' : 'Save settings'}</button>{/snippet}
+  {#snippet footer()}<button class="btn" onclick={onclose} disabled={busy}>Cancel</button><button class="btn primary" disabled={!loaded || loading || busy || !origin.trim()} title={loaded && !origin.trim() ? 'Enter the public HTTPS origin first' : undefined} onclick={save}>{busy ? 'Saving…' : 'Save settings'}</button>{/snippet}
 </Modal>
 <style>
-  p { line-height: 1.5; color: var(--text-dim); } .fields, label { display: grid; gap: 8px; } .fields { gap: 16px; } input, textarea { width: 100%; } textarea { resize: vertical; } .check { display: flex; align-items: center; gap: 8px; } .check input { width: auto; } .form-error { color: var(--danger); }
+  p { line-height: 1.5; color: var(--text-dim); } .fields, label { display: grid; gap: 8px; } .fields { gap: 16px; } label { font-size: var(--fs-s); } .input { width: 100%; } .check { display: flex; align-items: center; gap: 8px; } .check input { width: auto; } .form-error { color: var(--danger); }
 </style>
