@@ -318,7 +318,7 @@ test('Summary: a page open since before the repositories were found refetches an
   // The digest lands: its run event leaves the digest out and asks for a refetch.
   m.runPatch = { context_digest: { repos: repos.map((folder) => ({ folder, branch: 'main' })) } };
   m.send({ kind: 'run', payload: { id: 'run1', status: 'running', updated_at: '2026-12-04T08:01:00Z', _clipped: true } });
-  await expect(rows).toHaveText([/^svc-ledger\s*Pull request once the flow finishes/, /^svc-wallet\s*Pull request once the flow finishes/]);
+  await expect(rows).toHaveText([/^svc-ledger\s*Pull request once the run finishes/, /^svc-wallet\s*Pull request once the run finishes/]);
   expect(m.snapshotGets).toBe(gets + 1);
 
   // The run finishes: a plain header, and each repository offers its own pull request.

@@ -24,7 +24,7 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
       { label: 'File or folder', icon: 'file', hint: '@', action: onmention },
       ...(can.images || can.files ? [{ label: can.files ? (can.images ? 'Image or PDF…' : 'PDF…') : 'Image…', icon: 'image', action: () => pickFiles(input, can) }] : []),
-      { label: 'Attach text or code…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(input) },
+      { label: 'Text or code file…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(input) },
       ...(oncontext ? [{ label: 'Add workspace context…', icon: 'folder', action: oncontext }] : []),
       { label: 'Insert emoji…', icon: 'smile', hint: ':', action: onemoji },
       ...(onfactory || onterminal ? [{ separator: true }] : []),

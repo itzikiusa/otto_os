@@ -548,7 +548,7 @@
       {#snippet below(m)}
         {#if draftFlow}
           <p class="nt-note" data-testid="new-thread-flow-note">
-            {draftFlow.token} runs in Factory now · <button type="button" class="nt-link" data-testid="new-thread-to-factory" onclick={() => composer && void toFactory(composer.handoff())}>Send to Factory with {draftFlow.name}</button>
+            {draftFlow.token} runs in Factory now. <button type="button" class="nt-link" data-testid="new-thread-to-factory" onclick={() => composer && void toFactory(composer.handoff())}>Send to Factory with {draftFlow.name}</button>
           </p>
         {/if}
         {#if m.accessShown}

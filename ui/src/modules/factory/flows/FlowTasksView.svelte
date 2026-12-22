@@ -148,6 +148,13 @@
     flex-direction: column;
     gap: 8px;
   }
+  /* A wide run page: cards side by side, each as tall as its row. */
+  @container flow-monitor (min-width: 860px) {
+    .ftv {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+    }
+  }
   .ftv-group {
     display: flex;
     flex-direction: column;

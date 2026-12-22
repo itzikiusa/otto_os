@@ -108,7 +108,7 @@
       {#if preview}
         {#if branch}
           <p class="fpr-note dim" data-testid="flow-pr-branch">
-            <Icon name="branch" size={13} /> <span>The flow worked on its own branch <span class="mono">{branch}</span>; check it out in Git, or apply it to your checkout.</span>
+            <Icon name="branch" size={13} /> <span>The run worked on its own branch <span class="mono">{branch}</span>; check it out in Git, or apply it to your checkout.</span>
           </p>
         {/if}
         {#if !registered}
@@ -124,7 +124,7 @@
 
         {#if blocked.length > 0}
           <div class="fpr-blocked" data-testid="flow-pr-blocked">
-            <p><Icon name="warning" size={13} /> {plural(blocked.length, 'file')} mix your own edits, made before or during the flow, with the flow’s. Open the pull request by hand.</p>
+            <p><Icon name="warning" size={13} /> {plural(blocked.length, 'file')} mix your own edits, made before or during the run, with the run’s. Open the pull request by hand.</p>
             <ul class="fpr-files">{#each blocked as f (f)}<li class="mono">{f}</li>{/each}</ul>
           </div>
         {/if}
@@ -151,7 +151,7 @@
           {#if preview.files.length}
             <ul class="fpr-files" data-testid="flow-pr-files">{#each preview.files as f (f)}<li class="mono">{f}</li>{/each}</ul>
           {:else}
-            <p class="dim">The flow wrote no files.</p>
+            <p class="dim">The run wrote no files.</p>
           {/if}
         </section>
 
@@ -166,9 +166,9 @@
           <!-- Outward: where it goes and who sees it, before the button does it. -->
           <p class="fpr-where dim">
             {#if branch}
-              Pushes the flow’s own branch <span class="mono">{preview.branch}</span> to origin as it is and opens the pull request in {preview.repository}. Your checkout is not touched. Everyone with access to the repository can see the pull request.
+              Pushes the run’s own branch <span class="mono">{preview.branch}</span> to origin as it is and opens the pull request in {preview.repository}. Your checkout is not touched. Everyone with access to the repository can see the pull request.
             {:else}
-              Creates <span class="mono">{preview.branch}</span> from your HEAD with only the flow’s changes, pushes it to origin and opens the pull request in {preview.repository}. Your checkout is not committed in or switched. Everyone with access to the repository can see the pull request.
+              Creates <span class="mono">{preview.branch}</span> from your HEAD with only the run’s changes, pushes it to origin and opens the pull request in {preview.repository}. Your checkout is not committed in or switched. Everyone with access to the repository can see the pull request.
             {/if}
           </p>
         {/if}

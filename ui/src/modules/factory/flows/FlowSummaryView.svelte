@@ -57,7 +57,7 @@
     return unit && !t.endsWith(unit) ? `${t}${unit}` : t;
   };
   const noSummary = $derived(
-    run.status === 'failed' || run.status === 'cancelled' ? 'The flow stopped before writing a summary.' : 'The final summary appears when the flow finishes.',
+    run.status === 'failed' || run.status === 'cancelled' ? 'The run stopped before writing a summary.' : run.status === 'completed' ? 'This run finished without a written summary. Its report has the results.' : 'The final summary appears when the run finishes.',
   );
   const gauges = $derived(
     res
@@ -105,7 +105,7 @@
           <Icon name="pr" size={13} /> <span>#{pr.number} {pr.title}</span> <Icon name="external" size={12} />
         </button>
         {#if !run.branch}
-          <p class="fsv-dim">The flow’s changes are still uncommitted in your checkout; <span class="mono">{pr.branch}</span> holds them.</p>
+          <p class="fsv-dim">The run’s changes are still uncommitted in your checkout; <span class="mono">{pr.branch}</span> holds them.</p>
         {/if}
       </div>
     {/if}
@@ -124,7 +124,7 @@
                 <Icon name="pr" size={13} /> Create pull request
               </button>
             {:else}
-              <span class="fsv-dim">Pull request once the flow finishes</span>
+              <span class="fsv-dim">Pull request once the run finishes</span>
             {/if}
           </li>
         {/each}

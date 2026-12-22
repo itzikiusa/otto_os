@@ -101,7 +101,8 @@
     </button>
   {/if}
 
-  <span class="nt-spacer"></span>
+  <!-- One group: it wraps whole, never a lone button on a second row. -->
+  <div class="nt-meta-end">
 
   {#if threads.paneIds.length > 0}
     <button
@@ -163,6 +164,7 @@
       <span>Plan</span>
     </button>
   {/if}
+  </div>
 </div>
 
 <style>
@@ -174,8 +176,13 @@
     padding-inline: 6px;
     min-inline-size: 0;
   }
-  .nt-spacer {
-    flex: 1;
+  .nt-meta-end {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-inline-size: 0;
+    margin-inline-start: auto;
   }
   .nt-meta-btn {
     display: inline-flex;

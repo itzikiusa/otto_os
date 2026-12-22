@@ -353,7 +353,7 @@ carry into another conversation.
   composition. Text only.
 - **Mention a path** with `@` and select a file or folder. The chip contains
   the resolved path. The agent must be able to read it in its environment.
-  Use **+ → Attach text or code…** to include contents directly. You can
+  Use **+ → Text or code file…** to include contents directly. You can
   also paste or drop files. Read each chip before sending. The text becomes
   part of the message and can later be included in a handoff. Otto rejects
   empty, binary, non-UTF-8 and oversized files and some common credential

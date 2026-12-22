@@ -373,6 +373,8 @@
     gap: 10px;
     max-inline-size: var(--settings-col);
   }
+  /* A toggle after a choice's help text needs the gap a section title gives. */
+  .hint-line + .toggle-block { margin-block-start: 14px; }
   .tg {
     display: flex;
     align-items: flex-start;

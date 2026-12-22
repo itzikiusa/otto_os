@@ -459,7 +459,7 @@
           </button>
         {/if}
         <!-- The row's own ▾, in one column with Open in ▾ and Commit ▾; the row button is the one the keyboard reaches. -->
-        <button type="button" class="icon-btn dc-more" tabindex="-1" aria-hidden="true" title="Switch branch" onclick={openBranches}><Icon name="chevronDown" size={12} /></button>
+        <button type="button" class="icon-btn dc-more" tabindex="-1" aria-hidden="true" aria-label="Switch branch" title="Switch branch" onclick={openBranches}><Icon name="chevronDown" size={12} /></button>
       </div>
       {#if action.kind !== 'none' && !agents}
       <div class="dc-line">

@@ -35,7 +35,7 @@
   // keyboard alike (arrow keys click the next tab). Pass `activate: 'click'`
   // when the switch is async or can be refused (an unsaved-changes guard), so
   // focus never lands on a tab that didn't take.
-  import type { Snippet } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
   import { tabKeys, type TabKeyOptions } from '../tabKeys';
   import { scrollBehavior } from '../motion';
@@ -151,10 +151,15 @@
     void tabs.length;
     const list = listEl;
     if (!list) return;
-    queueMicrotask(() => {
+    const reveal = (): void => {
       const on = list.querySelector<HTMLElement>('[aria-selected="true"]');
-      on?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-      scheduleMeasureWrap();
+      (on?.closest('.otab-pair') ?? on)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    };
+    queueMicrotask(() => {
+      reveal();
+      measureWrap();
+      // The "More tabs" chevron may just have taken room from the strip.
+      void tick().then(reveal);
     });
   });
 
@@ -327,6 +332,11 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+  }
+  /* A revealed tab clears the edge fade. */
+  .otab,
+  .otab-pair {
+    scroll-margin-inline: 28px;
   }
   .otab {
     display: inline-flex;
