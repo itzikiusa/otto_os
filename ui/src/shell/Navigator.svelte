@@ -12,7 +12,6 @@
   import { navUsage } from '../lib/stores/navUsage.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import NotificationBell from './NotificationBell.svelte';
-  import { confirmer } from '../lib/confirm.svelte';
   import { router } from '../lib/router.svelte';
   import { navPending } from '../lib/navPending.svelte';
   import { ui, RAIL_MIN, RAIL_MAX } from '../lib/stores/ui.svelte';
@@ -162,16 +161,6 @@
   // Escape exits customize mode cleanly.
   function onWinKey(e: KeyboardEvent): void {
     if (e.key === 'Escape' && ui.sidebarEditMode && !ui.overlayOpen && !ctxMenu.open) { e.preventDefault(); ui.sidebarEditMode = false; }
-  }
-  let resetting = false, destroyed = false;
-  $effect(() => () => { destroyed = true; });
-  async function confirmReset(): Promise<void> {
-    if ((typeof resetting === 'boolean' && resetting) || (typeof destroyed === 'boolean' && destroyed) || !ui.sidebarEditMode) return;
-    if (typeof resetting === 'boolean') resetting = true;
-    try {
-      const ok = await confirmer.ask('This restores the default module order, section order, and visibility, and clears your Favorites.', { title: 'Reset sidebar to default?', confirmLabel: 'Reset sidebar', danger: true });
-      if (ok && !(typeof destroyed === 'boolean' && destroyed) && ui.sidebarEditMode) ui.resetSidebar();
-    } finally { if (typeof resetting === 'boolean') resetting = false; }
   }
   function showAllHidden(): void { for (const id of [...ui.sidebarHidden]) ui.toggleSidebarHidden(id); }
 
@@ -459,8 +448,6 @@
         <div class="edit-hint">
           <div class="edit-hint-bar">
             <span class="edit-hint-title">Customize sidebar</span>
-            <button type="button" class="edit-link" onclick={() => void confirmReset()}>Reset</button>
-            <button type="button" class="btn small primary edit-done" onclick={() => ui.toggleSidebarEdit()}>Done</button>
           </div>
           <p class="edit-hint-copy">Drag rows or headers (or ⌥↑ / ⌥↓). Star to pin, eye to hide, Esc to finish.</p>
           {#if hiddenCount > 0}
@@ -941,7 +928,6 @@
   }
   .edit-link:hover { background: var(--hover); }
   .edit-link:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-  .edit-done { flex-shrink: 0; }
   .fav-drop-empty {
     display: flex;
     align-items: center;

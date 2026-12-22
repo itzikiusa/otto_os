@@ -719,7 +719,7 @@
             disabled={executing}
             placeholder="Describe what you want… e.g. 'spawn 3 claude agents and tell them to fix the failing tests'"
             onkeydown={onEnglishKey}
-            rows="3"
+            class="grow" style:--min-rows={3} style:--max-rows={10}
             spellcheck="false"
           ></textarea>
           <div class="pal-english-row">
