@@ -2033,6 +2033,18 @@ impl PersonalAgentsRepo {
         row.as_ref().map(row_to_run).transpose()
     }
 
+    /// Every run in flight, as `(run id, agent id, workspace id)`: what "N
+    /// working" shows before any run event reached a window.
+    pub async fn running_runs(&self) -> Result<Vec<(String, String, String)>> {
+        sqlx::query_as(
+            "SELECT id, agent_id, workspace_id FROM personal_agent_runs \
+             WHERE status = 'running' ORDER BY started_at",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(dberr("running personal agent runs"))
+    }
+
     /// [`Self::list_runs`] for the Activity feed (perf N5): the same rows,
     /// with `summary` cut in SQL to [`FEED_SUMMARY_CHARS`] + 1 characters, so
     /// a long report summary is not read and copied only to be clipped.

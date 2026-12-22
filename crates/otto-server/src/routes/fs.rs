@@ -105,6 +105,10 @@ pub struct FsStat {
     pub is_dir: bool,
     /// True when the directory is itself a git repo (has a `.git` directory).
     pub is_git_repo: bool,
+    /// Opaque: another value once the file was written ([`file_version`]).
+    /// Files only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +135,22 @@ pub struct FsRead {
     pub language: String,
     /// True when the file was larger than ~400 KB or appeared binary.
     pub truncated: bool,
+    /// `/fs/read`: the [`FsStat::version`] taken before the content was read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Tells one content of a file from the next without reading it: its
+/// modification time and size. `None` for anything but a regular file.
+fn file_version(metadata: &std::fs::Metadata) -> Option<String> {
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
+    let at = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    Some(format!("{at:x}-{:x}", metadata.len()))
 }
 
 /// [`otto_core::paths::expand_home_strict`] (`~`, `~/…`; `~user/…` refused)
@@ -490,6 +510,7 @@ fn stat_sync_with(
         path: p.to_string_lossy().into_owned(),
         is_dir: false,
         is_git_repo: false,
+        version: None,
     };
     let canonical = match verified_canonical {
         Some(c) => c,
@@ -518,6 +539,7 @@ fn stat_sync_with(
         path: canonical.to_string_lossy().into_owned(),
         is_dir,
         is_git_repo: is_dir && canonical.join(".git").is_dir(),
+        version: file_version(&metadata),
     })
 }
 
@@ -570,6 +592,7 @@ fn read_file_sync(path: &str, restricted: bool) -> ApiResult<FsRead> {
             canonical.display()
         ))));
     }
+    let version = file_version(&metadata);
     let path_str = canonical.to_string_lossy().into_owned();
     let language = lang_from_path(&canonical);
     let raw_bytes = read_at_most(&canonical, (MAX_READ_BYTES + 1) as usize)
@@ -584,6 +607,7 @@ fn read_file_sync(path: &str, restricted: bool) -> ApiResult<FsRead> {
             content: String::new(),
             language,
             truncated: true,
+            version,
         });
     }
 
@@ -613,6 +637,7 @@ fn read_file_sync(path: &str, restricted: bool) -> ApiResult<FsRead> {
         content,
         language,
         truncated: truncated_by_size,
+        version,
     })
 }
 
@@ -1280,6 +1305,35 @@ mod tests {
             super::stat_sync("  "),
             Err(crate::error::ApiError(otto_core::Error::Invalid(_)))
         ));
+    }
+
+    /// An open file is followed by its version: it moves with the content and
+    /// stays put otherwise. A folder or a missing path has none.
+    #[test]
+    fn stat_names_the_version_of_a_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("note.txt");
+        std::fs::write(&file, "one").unwrap();
+        let version = |p: &std::path::Path| {
+            let s = super::stat_sync_with(&p.display().to_string(), None, true).unwrap();
+            serde_json::to_value(s).unwrap()["version"].clone()
+        };
+        let first = version(&file);
+        assert!(first.is_string(), "{first}");
+        assert_eq!(version(&file), first);
+        std::fs::write(&file, "one two").unwrap();
+        assert_ne!(version(&file), first);
+        // The same length again: the time tells them apart.
+        let second = version(&file);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_ne!(version(&file), second);
+        assert!(version(temp.path()).is_null());
+        assert!(version(&temp.path().join("nope")).is_null());
     }
 
     #[tokio::test]

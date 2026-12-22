@@ -75,6 +75,9 @@ export interface FsRead {
   content: string;
   language: string;
   truncated: boolean;
+  /** `GET /fs/read`: the `FsStat.version` the content was read at. Absent
+   *  elsewhere and on older daemons. */
+  version?: string | null;
 }
 
 // ---------------------------------------------------------------------------
