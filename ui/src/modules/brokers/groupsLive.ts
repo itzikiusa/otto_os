@@ -12,9 +12,19 @@ const DETAIL_MS = 30_000;
 /** The open group with "5s auto" on. */
 const FAST_MS = 5_000;
 
-export function followGroups(o: { active: () => boolean; fast: boolean; list: PollRun; detail: PollRun }): () => void {
-  const list = pagePollWhileVisible(o.list, { ms: LIST_MS, immediate: false }, o.active);
-  const detail = pagePollWhileVisible(o.detail, { ms: o.fast ? FAST_MS : DETAIL_MS, immediate: false }, o.active);
+/** `ready`: nothing in the way (a load, a reset). `read`: false when it failed. */
+interface GroupRead { ready: () => boolean; read: () => Promise<boolean> | void }
+const runOf = (r: GroupRead): PollRun => async () => (r.ready() ? r.read() : true);
+
+/** A failed background read of the open group: said at once with "5s auto" on
+ *  (someone is watching the number), else from the second failure in a row. */
+export function showDetailError(failures: number, fast: boolean): boolean {
+  return fast || failures >= 2;
+}
+
+export function followGroups(o: { active: () => boolean; fast: boolean; list: GroupRead; detail: GroupRead }): () => void {
+  const list = pagePollWhileVisible(runOf(o.list), { ms: LIST_MS, immediate: false }, o.active);
+  const detail = pagePollWhileVisible(runOf(o.detail), { ms: o.fast ? FAST_MS : DETAIL_MS, immediate: false }, o.active);
   return () => {
     list.stop();
     detail.stop();
