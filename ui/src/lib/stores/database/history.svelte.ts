@@ -71,7 +71,7 @@ export class DbHistoryStore {
       request === this.historyRequest && this.host.selectedConnId() === id && accessEpoch === this.host.accessEpoch();
     if (!quiet) this.historyLoading = true;
     try {
-      const rows = await api.get<DbHistoryEntry[]>(`${this.connBase(id)}/history?limit=${this.historyLimit}`);
+      const rows = await api.get<DbHistoryEntry[]>(`${this.connBase(id)}/history?limit=${this.historyLimit}`, undefined, { noDedupe: quiet });
       if (current()) { this.history = rows; this.historyError = null; }
     } catch (e) {
       if (current() && !quiet) this.historyError = loadErrorText(e);

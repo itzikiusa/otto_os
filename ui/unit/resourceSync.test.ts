@@ -129,6 +129,22 @@ test("ignoreOwn skips this window's own echo; others still refetch", () => {
   assert.equal(plain.fetches(), 1, 'without ignoreOwn the own echo refetches');
 });
 
+test('onCue tells which cues a refetch is for; null when some may have been missed', () => {
+  const seen: (string | null)[] = [];
+  const t = setup({ ignoreOwn: true, onCue: (c: { id?: string } | null) => seen.push(c && (c.id ?? 'no id')) });
+  t.cue({ id: 'a' });
+  t.cue({ id: 'other-workspace', workspace_id: 'w2' });
+  t.cue({ id: 'own', origin: 'me' });
+  t.cue();
+  t.source.resync();
+  assert.deepEqual(seen, ['a', 'no id', null]);
+  t.document.set('hidden');
+  t.cue({ id: 'b' });
+  t.clock.advance(5 * 60_000);
+  t.document.set('visible');
+  assert.deepEqual(seen.slice(3), ['b', null]);
+});
+
 test('a reconnect / lag resync refetches', () => {
   const t = setup();
   t.source.resync();

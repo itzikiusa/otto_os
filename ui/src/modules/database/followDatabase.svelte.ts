@@ -3,6 +3,7 @@
 import { untrack } from 'svelte';
 import { useResourceSync } from '../../lib/resourceSync.svelte';
 import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+import type { ResourceChangedCue } from '../../lib/resourceSync';
 import type { PageActiveGetter } from '../../lib/pageActive.svelte';
 import { database } from '../../lib/stores/database.svelte';
 
@@ -19,18 +20,40 @@ export function historyChanged(): Promise<void> | void {
   if (id && database.sideTab === 'history') return database.loadHistory(id, true);
 }
 
-/** One slow look at the schema on screen. */
+/** One slow look at the schema on screen: the tree, the open structure. */
 export async function lookAgain(): Promise<boolean> {
   if (database.activePane) return true;
-  const ok = await database.tree.refreshQuietly();
-  if (ok && database.mainTab === 'structure') await database.objects.refreshObjectQuietly();
-  return ok;
+  // 'connections' has shown the tree since the list became its own page.
+  const treeShown = database.sideTab === 'schema' || database.sideTab === 'connections';
+  if (treeShown && !(await database.tree.refreshQuietly())) return false;
+  if (database.mainTab === 'structure') await database.objects.refreshObjectQuietly();
+  return true;
+}
+
+/** Which connections a burst of `db_schema` cues is about. Undefined: any of
+ *  them, because a shared connection's cue names none or cues were missed. */
+export function schemaCues() {
+  let ids = new Set<string>();
+  let any = false;
+  return {
+    note(cue: ResourceChangedCue | null): void {
+      if (cue?.id) ids.add(cue.id);
+      else any = true;
+    },
+    take(): string[] | undefined {
+      const out = any ? undefined : [...ids];
+      ids = new Set();
+      any = false;
+      return out;
+    },
+  };
 }
 
 /** Call during the page's init. */
 export function followDatabase(isPageActive: PageActiveGetter): void {
   useResourceSync({ kinds: ['db_history'], refetch: historyChanged, debounceMs: 500 });
-  useResourceSync({ kinds: ['db_schema'], refetch: () => database.tree.schemaChanged(), debounceMs: 500 });
+  const cues = schemaCues();
+  useResourceSync({ kinds: ['db_schema'], onCue: cues.note, refetch: () => database.tree.schemaChanged(cues.take()), debounceMs: 500 });
   $effect(() => {
     if (database.selectedConnId && database.sideTab === 'history') database.conn.ensureHistoryLoaded(database.selectedConnId);
   });

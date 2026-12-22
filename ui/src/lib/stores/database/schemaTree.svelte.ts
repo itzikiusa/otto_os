@@ -62,12 +62,15 @@ export class DbSchemaTreeStore {
   }
 
   private rootRequests = new Map<Id, symbol>();
+  /** Root loads a person waited for, per connection. */
+  private rootLoads = new Map<Id, number>();
 
   /** Load the root; true when it loaded. */
   async loadSchemaRoot(id: Id): Promise<boolean> {
     const epoch = this.db.epochs.of(id);
     const request = Symbol();
     this.rootRequests.set(id, request);
+    this.rootLoads.set(id, (this.rootLoads.get(id) ?? 0) + 1);
     const current = () => this.rootRequests.get(id) === request && this.db.epochs.live(id, epoch);
     if (this.db.selectedConnId === id) this.db.schemaLoading = true;
     // Preserve any prior serverVersion/latency across a refresh's connecting dip.
@@ -127,6 +130,7 @@ export class DbSchemaTreeStore {
     this.db.childrenCache = new Map();
     this.db.builderTablesCache = new Map();
     this.db.expanded = new Set();
+    this.outdated.delete(id);
     this.db.objects?.invalidateCache?.(id);
     // Clear the daemon's smart-completion snapshot too so suggestions reflect
     // the schema the user just refreshed (fire-and-forget; non-blocking).
@@ -138,10 +142,19 @@ export class DbSchemaTreeStore {
    *  each is read again when it is next on screen. */
   private outdated = new Set<Id>();
 
-  /** The schema of some connection changed (`db_schema`: a statement run in
-   *  another window, by another person or by an agent). */
-  schemaChanged(): Promise<boolean> {
-    for (const id of this.db.conn.snapshots.keys()) this.outdated.add(id);
+  /** Background reads of a tree, one per connection; `again`: the schema
+   *  changed while it was on the wire. */
+  private refreshes = new Map<Id, { again: boolean; done: Promise<boolean> }>();
+
+  /** The schema of these connections changed (`db_schema`: a statement run in
+   *  another window, by another person or by an agent). Without ids it may be
+   *  any of them. */
+  schemaChanged(ids?: readonly Id[]): Promise<boolean> {
+    const selected = this.db.selectedConnId;
+    const open = new Set(this.db.conn.snapshots.keys());
+    if (selected) open.add(selected);
+    for (const id of ids ?? open) if (open.has(id)) this.outdated.add(id);
+    if (!selected || (ids && !ids.includes(selected))) return Promise.resolve(true);
     return this.refreshQuietly(true);
   }
 
@@ -154,19 +167,48 @@ export class DbSchemaTreeStore {
   /** Read the tree on screen again in the background: the root and the open
    *  branches. Nothing is cleared, collapsed or marked loading, a branch the
    *  person touches meanwhile is theirs, and a failed read keeps the tree
-   *  (`false`, so a poll backs off). `changed` says the schema did change;
-   *  without it (the slow poll, for changes made outside Otto) what is derived
-   *  from the tree is dropped only when the answer differs. */
-  async refreshQuietly(changed = false): Promise<boolean> {
+   *  (`false`, so a poll backs off). `changed` says the schema did change: a
+   *  read already on the wire may predate that, so one more follows it. */
+  refreshQuietly(changed = false): Promise<boolean> {
     const id = this.db.selectedConnId;
-    if (!id || this.db.connStatus.get(id)?.phase !== 'ready') return true;
-    if (this.rootRequests.has(id) || this.db.schemaLoading) {
-      if (changed) this.outdated.add(id);
-      return true;
+    if (!id) return Promise.resolve(true);
+    const running = this.refreshes.get(id);
+    if (running) {
+      if (changed) running.again = true;
+      return running.done;
     }
+    const run = { again: false, done: Promise.resolve(true) };
+    this.refreshes.set(id, run);
+    run.done = this.refreshUntilCurrent(id, run);
+    return run.done;
+  }
+
+  private async refreshUntilCurrent(id: Id, run: { again: boolean }): Promise<boolean> {
+    try {
+      let ok: boolean;
+      do {
+        run.again = false;
+        ok = await this.readAgain(id, run);
+      } while (run.again);
+      return ok;
+    } finally {
+      this.refreshes.delete(id);
+    }
+  }
+
+  /** One read for `refreshQuietly`. For a tree not known to be outdated (the
+   *  slow poll, for changes made outside Otto) what is derived from it is
+   *  dropped only when the answer differs. */
+  private async readAgain(id: Id, run: { again: boolean }): Promise<boolean> {
+    // Not on screen, or still loading: an outdated one is read when it stands.
+    if (this.db.selectedConnId !== id || this.db.connStatus.get(id)?.phase !== 'ready') return true;
+    if (this.rootRequests.has(id) || this.db.schemaLoading) return true;
+    const changed = this.outdated.has(id);
     const epoch = this.db.epochs.of(id);
+    const loads = this.rootLoads.get(id);
+    // A load the person asked for meanwhile is newer than this one.
     const stale = (): boolean =>
-      !this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id || this.rootRequests.has(id);
+      !this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id || this.rootLoads.get(id) !== loads;
     const bg = new AbortController().signal;
     // A Redis branch is a key scan, not a catalog read: only its databases.
     const branches = this.db.selectedConn?.kind !== 'redis';
@@ -243,7 +285,7 @@ export class DbSchemaTreeStore {
         this.db.childrenCache = next;
       }
     }
-    if (complete) this.outdated.delete(id);
+    if (complete && !run.again) this.outdated.delete(id);
     if (changed || differs) {
       this.db.builderTablesCache = new Map();
       this.db.objects?.invalidateCache?.(id);
