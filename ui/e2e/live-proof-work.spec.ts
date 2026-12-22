@@ -99,7 +99,6 @@ test('3: Workflows All tab: the active count when a run starts', async ({ browse
     change: async () => { runId = await run(id, false); await expect.poll(async () => (await api.get(`/workflow-runs/${runId}`)).status, { timeout: 20_000 }).toBe('running'); },
     shows: async () => /active|Running|In progress/.test(await row.innerText()),
     reads: () => text(row),
-    gap: 'A/Workflows: the All tab does not read workflow_run_updated, so the active count is the one from when it opened',
   }).finally(() => api.post(`/workflow-runs/${runId}/cancel`).catch(() => undefined));
   await a.close();
 });
@@ -114,7 +113,6 @@ test('3: Workflows All tab: the last run when a run ends', async ({ browser }) =
     change: () => run(id, true),
     shows: async () => (await row.getByTestId('wf-last-run-none').count()) === 0,
     reads: () => text(row),
-    gap: 'A/Workflows: the All tab does not read workflow_run_updated, so "last run" is the one from when it opened',
   });
   await a.close();
 });
@@ -139,7 +137,6 @@ test('4: Insights: a report made while the page is open', async ({ browser }) =>
     },
     shows: async () => /24 Sep|Sep 24/.test(await list.innerText()) || (await rows.count()) > count,
     reads: async () => `${await rows.count()} rows; first: ${await text(rows)}`,
-    gap: 'A/Insights: nothing on the page reads insight_ready',
   });
   await a.close();
 });
@@ -253,7 +250,6 @@ test('7: a workflow open and unedited in A, saved by someone else', async ({ bro
     change: () => api.patch(`/workflows/${id}`, { name: 'Edited twice', description: '', graph: two }),
     shows: async () => (await canvasNode(a.page, 'added').count()) > 0 || (await a.page.getByText(/changed (elsewhere|in another|by)|newer version/i).count()) > 0,
     reads: async () => `${await a.page.getByTestId('wf-node').count()} steps on the canvas`,
-    gap: 'A/Workflows: the editor loads once per workflow id and follows no event',
   });
   await a.close();
 });
