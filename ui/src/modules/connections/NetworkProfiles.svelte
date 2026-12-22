@@ -5,6 +5,8 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import type { Connection, NetworkEndpoint, NetworkProfile, NetworkProfileInput } from '../../lib/api/types';
   let { workspaceId, profiles, onsaved }: { workspaceId: string; profiles: NetworkProfile[]; onsaved: (profile: NetworkProfile) => void } = $props();
   let connections = $state.raw<Connection[]>([]);
@@ -50,6 +52,25 @@
     }).catch((e) => { if (current) connectionsError = loadErrorText(e); })
       .finally(() => { if (current) connectionsLoading = false; });
     return () => { current = false; };
+  });
+  // An SSH connection added, renamed or removed elsewhere: the choices follow.
+  // The form (the chosen connection included) stays as it is, and a failed read
+  // keeps the list.
+  async function refreshConnections(): Promise<boolean> {
+    if (connectionsLoading) return true;
+    const scope = workspaceId;
+    try {
+      const rows = await api.get<Connection[]>(`/workspaces/${encodeURIComponent(scope)}/connections`, undefined, { noDedupe: true });
+      if (scope !== workspaceId) return true;
+      connections = rows.filter((c) => c.kind === 'ssh');
+      connectionsError = null;
+      return true;
+    } catch { return false; }
+  }
+  const pageShowing = usePageActive();
+  $effect(() => {
+    const p = pageLiveQuery({ run: refreshConnections, on: ['connections_changed'], fallbackMs: 60_000, immediate: false }, pageShowing);
+    return () => p.stop();
   });
   let baseline = $state('');
   function snapshotForm(): string {
@@ -137,6 +158,7 @@
   <label>SSH connection<select aria-label="SSH connection" bind:value={sshId} disabled={busy || connectionsLoading || !!connectionsError}>
     <option value="">Choose SSH connection</option>
     {#each connections as connection (connection.id)}<option value={connection.id}>{connection.name}</option>{/each}
+    {#if sshId && !connectionsLoading && !connectionsError && !connections.some((c) => c.id === sshId)}<option value={sshId}>Removed SSH connection</option>{/if}
   </select></label>
   <LoadState what="SSH connections" loading={connectionsLoading} error={connectionsError} empty={connections.length === 0} variant="compact" onretry={() => attempt++} />
   {#if !connectionsLoading && !connectionsError && !connections.length}<p>Create an SSH connection in Connections before saving a network profile.</p>{/if}

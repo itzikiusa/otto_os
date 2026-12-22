@@ -9,7 +9,7 @@ import { deferred, loadSource } from './sourceHarness.ts';
 
 function store(ws = { currentId: 'w1' }, saved = new Map<string, string>()) {
   const calls: { path: string; opts?: { noDedupe?: boolean }; response: ReturnType<typeof deferred<any>> }[] = [];
-  const get = (path: string, _signal?: AbortSignal, opts?: { noDedupe?: boolean }) => { const response = deferred<any>(); calls.push({ path, opts, response }); return response.promise; };
+  const get = (path: string, _signal?: AbortSignal, opts?: { noDedupe?: boolean }) => { if (path === '/connections/checks') return Promise.resolve([]); const response = deferred<any>(); calls.push({ path, opts, response }); return response.promise; };
   const { connectionList } = loadSource(new URL('../src/lib/stores/connectionList.svelte.ts', import.meta.url), {
     '../api/client': { api: { get } },
     './workspace.svelte': { ws },
