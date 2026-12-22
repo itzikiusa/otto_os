@@ -76,6 +76,30 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 `factory_item_updated` on `/ws/events`
 ([ws.md](../contracts/ws.md#factory-item-updates)).
 
+## The screens
+
+| Page | Address | What it is for |
+|------|---------|----------------|
+| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits and **Start now**. **Earlier flow runs** lists runs that were not started from a work item. |
+| New work item | `#/factory/new` | The request with files, the repository, the flow, and **How it will run** beside it. |
+| Flows | `#/factory/flows/<id>` | Every flow, built in and yours, with the full editor. |
+| Settings | `#/factory/settings` | What is in force right now, the workspace's defaults and limits, and the folders searched for repositories. |
+| Work item | `#/factory/<id>` | The stages, then **Setup** (how it runs) and **Run details** (the checklist, tasks, agents, questions, findings and summary of its run). |
+| Earlier run | `#/factory/run/<id>` | The same run details for a run without a work item. |
+
+- **How it will run** comes from the preview route: the limits, each role's
+  model and where it was decided, the steps, and whether the item starts now
+  or waits. **Customize…** changes any value for this item only. Changed
+  values are listed with a **Reset** each, and **Save as a new flow…** keeps
+  them.
+- **Setup** shows the same panel on the item. It can be edited until the item
+  starts. After that it shows the settings the run was started with; the run
+  does not record who chose each model, so none is named.
+- **Your own flow**: open Flows, then **+**, or duplicate a built-in flow.
+  An edited built-in flow can be reset to its default.
+- `#/factory?new=1` opens New work item, prefilled when another page left a
+  draft (`ui/src/lib/stores/factoryDraft.svelte.ts`).
+
 ## Limits (slice 1)
 
 - Otto never merges and never deploys; `deploy` is in the stage type but not

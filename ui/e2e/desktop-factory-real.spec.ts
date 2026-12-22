@@ -64,7 +64,7 @@ test('a real queued item lists, opens, stops and deletes without a page error', 
   await shot(page, 'real-queue');
 
   await row.locator('button.tr-main').click();
-  await expect(page.getByRole('heading', { name: /Export: add --dry-run/ }).or(page.getByText('Export: add --dry-run').first())).toBeVisible();
+  await expect(page.getByRole('heading', { name: /Export: add --dry-run/ })).toBeVisible();
   await expect(page.getByText('Spec', { exact: true }).first()).toBeVisible();
   await expect(page.getByText('Ship', { exact: true }).first()).toBeVisible();
   // A queued item has no run: it offers Start, and never a Pause the daemon refuses.
