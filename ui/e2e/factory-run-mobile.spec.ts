@@ -475,7 +475,7 @@ test('phone: + from an open thread shows a stage without the flow strip, and its
   await shot(page, 'new-thread');
   await offer.scrollIntoViewIfNeeded();
   await offer.tap();
-  await expect(page).toHaveURL(/#\/factory\?new=1/);
+  await expect(page).toHaveURL(/#\/factory\/new/);
   expect(errors).toEqual([]);
 });
 

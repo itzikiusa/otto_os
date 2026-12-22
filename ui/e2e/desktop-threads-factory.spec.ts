@@ -180,7 +180,8 @@ test('real daemon: the stage starts threads only; a draft and an old flow shortc
   const item = page.getByRole('menuitem', { name: 'Send to Factory…' });
   await expectFullyInViewport(page, item, 'Send to Factory');
   await item.click();
-  await expect(page).toHaveURL(/#\/factory\?new=1/);
+  await expect(page).toHaveURL(/#\/factory\/new/);
+  await expect(page.getByLabel('What should change?')).toHaveValue('Add single sign-on');
 
   // An old shortcut says where it runs now.
   await page.goto('/#/threads/new');
@@ -197,7 +198,10 @@ test('real daemon: the stage starts threads only; a draft and an old flow shortc
   expect(await sessions(), 'nothing started').toHaveLength(0);
   await input.press('Enter');
   await ask.getByRole('button', { name: 'Send to Factory' }).click();
-  await expect(page).toHaveURL(/#\/factory\?new=1/);
+  await expect(page).toHaveURL(/#\/factory\/new/);
+  // The flow is picked, and its shortcut is no longer part of the request.
+  await expect(page.getByLabel('What should change?')).toHaveValue('Add single sign-on');
+  await expect(page.getByTestId('factory-flow')).toContainText('Feature Implementation');
 
   // A plain draft still starts a thread.
   await page.goto('/#/threads/new');
