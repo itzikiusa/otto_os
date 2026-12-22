@@ -138,8 +138,8 @@ fn build(turn: &FlowTurn, second: Second) -> Value {
         }
         AgentRole::Skeptic if has("Independently validate") => {
             let claims = turn.prompt.lines().filter(|l| l.starts_with("[{"));
-            let claims = claims.filter_map(|l| serde_json::from_str::<Vec<Value>>(l).ok());
-            let claims = claims.last().expect("the findings");
+            let mut claims = claims.filter_map(|l| serde_json::from_str::<Vec<Value>>(l).ok());
+            let claims = claims.next_back().expect("the findings");
             let verified = |c: &Value| json!({"id": c["id"], "status": "verified", "note": "seen"});
             json!({"verifications": claims.iter().map(verified).collect::<Vec<_>>()})
         }
@@ -2114,7 +2114,7 @@ async fn a_quick_item_runs_every_check_the_person_approved() {
          - `grep -qx TWO kept.txt`: The second line of kept.txt is loud\n\
          - `grep -qx one kept.txt`: The other lines are unchanged\n\
          - `grep -qx three kept.txt`: The last line is kept\n\
-         - `sh test.sh`: The full test suite passes; The old tests still pass\n"
+         - `sh test.sh`: The full test suite passes; The old tests still pass"
     );
 }
 
