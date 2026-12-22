@@ -197,6 +197,26 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
    are not copied) and opens the sheet.
 4. Viewers are refused with a "Read-only" toast.
 
+**When the request was saved elsewhere** (another window, an agent, the REST
+API) while it is open here:
+
+- A tab without edits takes the new version by itself, also in the background,
+  after a reload, and after the connection to Otto was down.
+- A tab with edits keeps them and shows *This request was changed elsewhere*
+  with **Load newer version** (asks before it discards your edits).
+- **Save** then asks: **Keep my version** replaces the newer one, **Discard my
+  edits & load newer** drops yours, **Cancel** changes nothing.
+- A rename or move elsewhere raises no question; a save here keeps the new name
+  and place.
+
+A tab counts as edited when it differs from the version it was loaded from,
+which it remembers across reloads. The daemon enforces the same rule: Save sends
+that version (`expected_updated_at`), and a request saved since answers 409 with
+nothing written. A caller that sends no version (an agent's
+`otto.api_upsert_request`, a script) saves over whatever is stored. A tab stored
+by a release that did not remember versions is asked about if it differs from
+the saved request.
+
 > **What gets saved:** A saved request persists `name`, `method`, `url`,
 > `headers`, `query`, `body_mode`, `body`, `auth`, the **SSH tunnel** choice
 > (`ssh_connection_id`), its `collection_id`/`position`, **and** an `extras`
@@ -1008,6 +1028,7 @@ scripts it did not intend to change.
 | `request timed out after 60s` | Default timeout. Raise it in **Settings → Request timeout** (ms). |
 | TLS / certificate errors | Turn off **Settings → Verify TLS certificate** for that request to accept self-signed/invalid certs. gRPC has no such toggle; it trusts the macOS trust store (an internal / corporate CA you installed) plus the bundled Mozilla roots, like REST. |
 | "Read-only" toast on Save/edit | You have **Viewer** access to this workspace; you need **Editor** to save, mutate, or execute. |
+| Save asks *Changed elsewhere* | Another window, an agent or a script saved this request after your tab loaded it. Keep your version, load theirs, or cancel and compare first (open the request in another window). |
 | Nothing loads / empty lists | No workspace is selected — the API client is workspace-scoped. |
 | My Scripts / Docs / Settings vanished after loading a saved request | They persist now (in `extras`) — requests saved before this feature landed have none stored; re-save the request once to attach them. |
 | Auth field shows "•••••• stored in Keychain" | The value was migrated to the macOS Keychain; it is used at execute time. Type into the field to replace it. |
@@ -1041,7 +1062,7 @@ scripts it did not intend to change.
 | Editor / response / left pane | `RequestBuilder.svelte`, `ResponseViewer.svelte` (+ `JsonTree.svelte`), `CollectionsTree.svelte`, `HistoryList.svelte`, `AutomationsView.svelte` |
 | Main-area editors / sheets | `EnvironmentsView.svelte`, `AutomationEditor.svelte`, `SaveRequestDialog.svelte`, `ImportDialog.svelte`, `GitSyncDialog.svelte`, `RetentionDialog.svelte` (compact panel: `EnvSelector.svelte`) |
 | Plain-language helpers | `ui/src/lib/api/apiVars.ts` (variable resolution, method/status tones), `ui/src/lib/api/jsonTree.ts` |
-| UI store / scripts / import / codegen | `ui/src/lib/stores/apiClient.svelte.ts` (façade over `ui/src/lib/stores/apiClient/{model,tabs.svelte,drafts.svelte,execute.svelte,curl,cookies.svelte,collectionsSync,automations.svelte}.ts`), `apiStream.svelte.ts`, `ui/src/lib/api/scripts.ts`, `importers.ts`, `codegen.ts` |
+| UI store / scripts / import / codegen | `ui/src/lib/stores/apiClient.svelte.ts` (façade over `ui/src/lib/stores/apiClient/{model,revisions,tabs.svelte,drafts.svelte,execute.svelte,curl,cookies.svelte,collectionsSync,automations.svelte}.ts`), `apiStream.svelte.ts`, `ui/src/lib/api/scripts.ts`, `importers.ts`, `codegen.ts` |
 | Backend (REST handlers) | `crates/otto-server/src/routes/api_client.rs` (+ `api_client/*`: handler groups and `ctx.rs`, the `ApiClientCtx` impl for the server), `grpc.rs`, `api_stream.rs`, `api_automation_runs.rs`, `api_oauth.rs` |
 | REST execute engine | `crates/otto-apiclient/src/engine/` — environment + Keychain resolution (`env.rs`), secret ↔ host binding (`binding.rs`), cookie jars and clients (`client.rs`), SSH/SOCKS tunnels (`tunnel.rs`), send (`send.rs`, `auth.rs`, `multipart.rs`), history + retention (`history.rs`), ad-hoc and saved execute (`execute.rs`), automation steps (`steps.rs`); everything it needs from the daemon goes through the `ApiClientCtx` trait (`mod.rs`) |
 | Request / environment secrets | `crates/otto-apiclient/src/secrets.rs` (Keychain blobs, `$secret` markers, scrubbing) |

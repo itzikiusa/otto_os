@@ -47,7 +47,7 @@ export class ApiClientStore {
   constructor() {
     const ref = new WeakRef(this);
     const offConn = appLive.onConnection((up) => { const s = ref.deref(); if (!s) offConn(); else if (!up) s.wsHistoryLive = false; });
-    const offResync = appLive.onResync(() => { const s = ref.deref(); if (!s) offResync(); else s.reconcileHistoryAfterReconnect(); });
+    const offResync = appLive.onResync(() => { const s = ref.deref(); if (!s) offResync(); else { s.reconcileHistoryAfterReconnect(); s.drafts.reloadAfterReconnect(); } });
   }
 
   // Raw: both lists are replaced wholesale (map/filter/spread), and a deep
@@ -475,6 +475,7 @@ export class ApiClientStore {
   /** A row changed in ANY workspace (the lists hold them all). */
   noteClientChanged(ev: { workspace_id: Id; kind: string; id: Id | null; deleted: boolean }): void {
     const wid = this.wsId();
+    if (ev.kind === 'request' && ev.id) this.drafts.noteHeard(ev.id);
     if (!wid || this.loadedAt?.wid !== wid) {
       if (ev.kind === 'automation') this.automationsLoadedAt = null;
       return;
@@ -586,7 +587,9 @@ export class ApiClientStore {
 
   // ── Requests ────────────────────────────────────────────────────────────
 
-  async saveRequest(req: UpsertApiRequestReq, id?: Id): Promise<ApiRequest | null> {
+  /** `onStale`: the daemon holds a newer version than `expected_updated_at` and
+   *  wrote nothing (409); called instead of the error toast. */
+  async saveRequest(req: UpsertApiRequestReq, id?: Id, onStale?: () => void): Promise<ApiRequest | null> {
     const current = this.workspaceOwner();
     const wid = this.wsId();
     const base = this.base();
@@ -598,11 +601,12 @@ export class ApiClientStore {
         : await api.post<ApiRequest>(`${base}/requests`, req);
       if (finish && !finish()) return null;
       if (!current()) return saved;
-      this.drafts.recordOwnRequestWrite(this.echoKey(wid, saved.id, false));
-      this.upsertRequest(saved);
+      this.drafts.storeOwnWrite(saved, this.echoKey(wid, saved.id, false), !!this.changeQueue?.requests.has(saved.id));
       return saved;
     } catch (e) {
+      if (id) this.drafts.takeHeard(id);
       if ((finish && !finish()) || !current()) return null;
+      if (onStale && (e as { status?: number }).status === 409) { onStale(); return null; }
       toasts.error('Couldn’t save the request', loadErrorText(e));
       return null;
     }
@@ -779,7 +783,10 @@ export class ApiClientStore {
   /** (part host) Cache a saved / re-fetched full row and patch its tree row. */
   upsertRequest(r: ApiRequest): void { this.drafts.upsertRequest(r); }
   private dropRequest(id: Id): void { this.drafts.dropRequest(id); }
+  patchRequest(id: Id, patch: { name?: string; collection_id?: Id | null }): Promise<ApiRequest | null> { return this.drafts.patchRequest(id, patch); }
   isDirty(d: ApiDraft, intent?: 'discard'): boolean { return this.drafts.isDirty(d, intent); }
+  changedElsewhere(d: ApiDraft): boolean { return this.drafts.changedElsewhere(d); }
+  loadNewerVersion(): Promise<void> { return this.drafts.loadNewerVersion(); }
   loadHistoryIntoDraft(h: ApiHistoryEntry): Promise<void> { return this.drafts.loadHistoryIntoDraft(h); }
   recordedHistoryEnv(tabId: string | null | undefined = this.draft?.tabId): Id | null { return this.drafts.recordedHistoryEnv(tabId); }
   clearRecordedHistoryEnv(tabId: string | null | undefined = this.draft?.tabId): void { this.drafts.clearRecordedHistoryEnv(tabId); }

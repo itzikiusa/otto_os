@@ -37,12 +37,26 @@ export interface ApiCookie {
   path: string;
 }
 
+/** The saved version a tab was loaded from: its `updated_at` and name, and
+ *  fingerprints of the rest (./revisions.ts). */
+export interface SavedBase {
+  version: string;
+  name: string;
+  auth: string;
+  body: string;
+  bodyLength: number;
+  rest: string;
+}
+
 /** The editable request the builder/panel work on (a request not yet saved). */
 export interface ApiDraft {
   /** Stable local ownership key, independent of the saved request id. */
   tabId?: string;
   /** When the draft came from a saved request, its id (for "Save" = update). */
   requestId: Id | null;
+  /** The version of it this tab came from. Absent with a `requestId`: a tab
+   *  stored before versions were remembered. */
+  base?: SavedBase;
   name: string;
   /** Transport kind (UI-only; HTTP executes via /execute, others stream). */
   kind: ApiRequestKind;
@@ -262,6 +276,12 @@ export interface PersistedTabs {
 const DRAFT_KINDS: ApiRequestKind[] = ['http', 'sse', 'websocket', 'grpc'];
 const BODY_MODES: ApiBodyMode[] = ['none', 'json', 'raw', 'form', 'multipart', 'graphql'];
 
+function isBase(b: unknown): b is SavedBase {
+  if (typeof b !== 'object' || b === null) return false;
+  const o = b as Record<string, unknown>;
+  return ['version', 'name', 'auth', 'body', 'rest'].every((k) => typeof o[k] === 'string') && typeof o.bodyLength === 'number';
+}
+
 /** Rebuild a draft from an untrusted persisted blob; null when hopeless.
  *  Lenient by design (schema drift across versions must not lose a tab), but
  *  every field the builder renders is coerced to a safe shape. */
@@ -283,6 +303,7 @@ export function sanitizeDraft(raw: unknown): ApiDraft | null {
     ...d,
     tabId: typeof d.tabId === 'string' ? d.tabId : newId(),
     requestId: typeof d.requestId === 'string' ? d.requestId : null,
+    base: typeof d.requestId === 'string' && isBase(d.base) ? d.base : undefined,
     name: str(d.name, ''),
     kind: DRAFT_KINDS.includes(d.kind as ApiRequestKind) ? (d.kind as ApiRequestKind) : 'http',
     method: str(d.method, 'GET') || 'GET',

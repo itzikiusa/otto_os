@@ -26,12 +26,10 @@ import {
   blankDraft, emptySlot, MAX_TAB_RESPONSE_BYTES, MAX_TAB_RESPONSES, sanitizeDraft, tabResponseBytes, tabsKey, TABS_FALLBACK_BODY_MAX, TABS_WRITE_DELAY_MS,
   type ApiDraft, type PersistedTabs, type TabResponse,
 } from './model';
+import { bodyUntouched, followRow, RESTORE_SAVED_BODY_REASON, rowDraft, savedBase } from './revisions';
 import { requestLabels } from './tabLabels';
 import { newId } from '../../id';
 
-/** Reason marker for clean saved requests whose >200 KB body was omitted from
- *  localStorage and should be reloaded automatically from the daemon (UX #75). */
-export const RESTORE_SAVED_BODY_REASON = 'Restoring large request body from saved request…';
 const MAX_SESSION_BODY_BYTES = 10 * 1024 * 1024;
 
 /** The store members this part reads and calls (its whole contract with the façade). */
@@ -93,7 +91,8 @@ export class ApiTabs {
       return stripped;
     }
     if (this.wid) this.rememberSessionBody(this.wid, stripped.tabId, stripped.body);
-    const matchesSaved = Boolean(stripped.requestId && saved && stripped.body === saved.body);
+    const matchesSaved = Boolean(stripped.requestId &&
+      (stripped.base ? bodyUntouched(stripped, stripped.base) : saved && stripped.body === saved.body));
     return {
       ...stripped,
       body: '',
@@ -168,7 +167,7 @@ export class ApiTabs {
   /** Single batched dirty-tab confirmation for multi-tab close operations. */
   private async confirmCloseBatch(targets: readonly ApiDraft[]): Promise<boolean> {
     const dirty = targets.filter((t) => this.host.isDirty(t, 'discard'));
-    const uncertain = dirty.some(t => t.requestId && !this.host.fullRequests.has(t.requestId));
+    const uncertain = dirty.some(t => t.requestId && !t.base && !this.host.fullRequests.has(t.requestId));
     if (dirty.length === 0) return true;
     if (dirty.length === 1) {
       const t = dirty[0];
@@ -204,6 +203,29 @@ export class ApiTabs {
         this.activeTab = Math.min(this.activeTab, remaining.length - 1);
       }
     }
+    this.persist();
+  }
+
+  /** Bumped when a newer saved version replaced a tab's URL, so the builder
+   *  drops its half-typed copy of the old one. */
+  loads = $state(0);
+
+  /** The saved request now reads `row`: bring the tabs showing it along
+   *  (`followRow`), except those `hold` keeps back. */
+  follow(row: ApiRequest, hold: (tab: ApiDraft) => boolean): void {
+    if (!this.tabs.some((t) => t.requestId === row.id)) return;
+    const next = savedBase(row);
+    const tabs = this.tabs.map((t) => (t.requestId !== row.id || hold(t) ? t : followRow(t, row, next)));
+    if (tabs.every((t, i) => t === this.tabs[i])) return;
+    if (tabs.some((t, i) => t.url !== this.tabs[i].url || t.query !== this.tabs[i].query)) this.loads++;
+    this.tabs = tabs;
+    this.persist();
+  }
+
+  /** Replace a tab's content, edits included, by a saved version. */
+  showRow(tabId: string | undefined, row: ApiRequest, name = row.name): void {
+    this.tabs = this.tabs.map((t) => (t.tabId === tabId ? { ...rowDraft(row), tabId, name } : t));
+    this.loads++;
     this.persist();
   }
 
@@ -350,8 +372,10 @@ export class ApiTabs {
    * keeping auth edits made after the flow started. Saved values are markers. */
   applySavedAuth(wid: Id, request: ApiRequest, previousAuth: ApiAuth): void {
     const before = JSON.stringify(previousAuth);
+    // The new auth is this window's own, so it is part of what the tab came
+    // from; `follow` then sees any other change the row carries.
     const update = (tab: ApiDraft): ApiDraft => tab.requestId === request.id && JSON.stringify(tab.auth) === before
-      ? {...tab,auth:{...request.auth}} : tab;
+      ? {...tab,auth:{...request.auth},base:tab.base && {...tab.base,auth:savedBase(request).auth}} : tab;
     if (this.wid === wid) {
       this.tabs = this.tabs.map(update); this.persist();
       if (this.host.wsId() === wid) this.host.upsertRequest(request);

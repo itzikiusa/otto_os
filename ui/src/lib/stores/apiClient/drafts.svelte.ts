@@ -14,8 +14,16 @@ import type { ApiClientStore } from '../apiClient.svelte';
 import {
   blankDraft, defaultSettings, draftToExtras, extrasToDraft, FULL_REQUESTS_MAX, hasDraftInput, historyResponse, requestItem, type ApiDraft,
 } from './model';
-import { RESTORE_SAVED_BODY_REASON } from './tabs.svelte';
+import { authKey, contentEdited, editedSince, isNewer, rowDraft, rowUpsert, sameContent, savedBase } from './revisions';
+import { confirmer } from '../../confirm.svelte';
 import { newId } from '../../id';
+
+/** Versions a save looks past (each one saved elsewhere meanwhile) before it gives up. */
+const MAX_REBASES = 5;
+
+/** What a save changes besides the content. `renames` is undefined when the tab
+ *  doesn't know which name it was loaded with. */
+interface SaveIntent { renames: boolean | undefined; moves: boolean }
 
 /** The store members this part reads and calls (its whole contract with the façade). */
 export type DraftsHost = Pick<
@@ -25,6 +33,9 @@ export type DraftsHost = Pick<
   | 'draft'
   | 'environments'
   | 'fullRequests'
+  | 'listsSettledFor'
+  | 'loadCollections'
+  | 'loadRequests'
   | 'replayIssue'
   | 'requests'
   | 'saveRequest'
@@ -100,24 +111,14 @@ export class ApiDrafts {
     for (const id of missing) if (id) this.dropRequest(id);
   }
 
-  /** Hydrate open tabs' saved rows and auto-restore clean >200 KB bodies
-   *  omitted from localStorage (UX #75). */
+  /** Load the open tabs' saved rows and bring the tabs along: untouched ones
+   *  take a newer version, clean >200 KB bodies omitted from localStorage come
+   *  back (UX #75). */
   hydrateOpenTabs(current: () => boolean): void {
     for (const t of this.host.tabSet.tabs) {
       if (!t.requestId) continue;
-      const tabId = t.tabId;
-      const rid = t.requestId;
-      void this.ensureRequest(rid).then((full) => {
-        if (!full || !current()) return;
-        const idx = this.host.tabSet.tabs.findIndex((tab) => tab.tabId === tabId && tab.requestId === rid);
-        if (
-          idx >= 0 &&
-          this.host.tabSet.tabs[idx].body === '' &&
-          this.host.tabSet.tabs[idx].historyReplay?.reason === RESTORE_SAVED_BODY_REASON
-        ) {
-          this.host.tabSet.tabs[idx] = { ...this.host.tabSet.tabs[idx], body: full.body, historyReplay: undefined };
-          this.host.tabSet.persist();
-        }
+      void this.ensureRequest(t.requestId).then((full) => {
+        if (full && current()) this.follow(full);
       });
     }
   }
@@ -156,8 +157,118 @@ export class ApiDrafts {
     if (tabId) this.historyEnvs.delete(tabId);
   }
 
-  private saves = new Map<string, Promise<ApiRequest | null>>();
+  /** Save key → the last save of that tab under way, and the name it submits. */
+  private saves = new Map<string, { done: Promise<ApiRequest | null>; name: string }>();
   private writes = new Map<Id, Set<symbol>>();
+  /** Requests a change event named while a write of ours was on its way: that
+   *  may have been our own echo, so the next one is not skipped as such. */
+  private heard = new Set<Id>();
+  /** Requests read again during one of our saves; its reply may be older. */
+  private missed = new Set<Id>();
+  /** Save key → how often its queued saves were called off (a refused save was
+   *  cancelled, or the tab took the newer version). */
+  private calledOff = new Map<string, number>();
+
+  /** The reply to a create or save of ours: cached, and the change event it
+   *  causes is skipped, unless one came first (`queued`: not handled yet). That
+   *  may have been the echo, so the next one can be news. */
+  storeOwnWrite(row: ApiRequest, echoKey: string, queued: boolean): void {
+    if (!this.takeHeard(row.id) && !queued) this.recordOwnRequestWrite(echoKey);
+    this.upsertRequest(row, true);
+  }
+
+  /** Change events were lost: the lists, and through them the open tabs, learn
+   *  what they missed. */
+  reloadAfterReconnect(): void {
+    const wid = this.host.wsId();
+    if (!wid || this.host.listsSettledFor !== wid) return;
+    void this.host.loadRequests();
+    void this.host.loadCollections();
+  }
+
+  /** Tabs whose save is being written: the version it stores is cached a moment
+   *  before the tab is based on it, and is not news. */
+  private writing = new Set<string | undefined>();
+
+  noteHeard(id: Id): void { if (this.writes.has(id)) this.heard.add(id); }
+  takeHeard(id: Id): boolean { return this.heard.delete(id); }
+
+  /** ⌘S's queue key for a tab ('' for a tab without an identity). */
+  private saveKey(tabId: string | undefined): string {
+    const wid = this.host.wsId();
+    return tabId && wid ? JSON.stringify([wid, tabId]) : '';
+  }
+  private callOff(tabId: string | undefined): void {
+    const key = this.saveKey(tabId);
+    this.calledOff.set(key, (this.calledOff.get(key) ?? 0) + 1);
+  }
+
+  /** The saved request now reads `row`: untouched tabs take it, edited ones keep
+   *  their text (./revisions.ts). A tab being saved is left to its save. */
+  private follow(row: ApiRequest, own = false): void {
+    this.host.tabSet.follow(row, (tab) => {
+      const saving = this.saves.has(this.saveKey(tab.tabId));
+      if (saving && !own) this.missed.add(row.id);
+      return saving;
+    });
+  }
+
+  /** The (edited) tab was loaded from a version that has been replaced since. */
+  changedElsewhere(d: ApiDraft): boolean {
+    if (this.writing.has(d.tabId)) return false;
+    const saved = d.requestId ? this.host.fullRequests.get(d.requestId) : undefined;
+    return !!saved && !!d.base && saved.updated_at !== d.base.version;
+  }
+
+  /** The saved row as it is now, past every cache; null (with a toast) when it
+   *  can't load. `own`: read for a save of ours, not news to it. */
+  private async readRow(id: Id, failed: string, own = false): Promise<ApiRequest | null> {
+    const base = this.host.base(), before = this.host.fullRequests.get(id);
+    if (!base) return null;
+    try {
+      const row = await api.get<ApiRequest>(`${base}/requests/${encodeURIComponent(id)}`, undefined, { noDedupe: true });
+      if (this.host.base() !== base) return null;
+      // A save that finished during the read may be newer than what it saw.
+      const cached = this.host.fullRequests.get(id);
+      if (cached && cached !== before && isNewer(cached, row)) return cached;
+      this.upsertRequest(row, own);
+      return row;
+    } catch (e) {
+      if (this.host.base() === base) toasts.error(failed, loadErrorText(e));
+      return null;
+    }
+  }
+
+  /** The notice's action: show the newer saved version in the active tab. */
+  async loadNewerVersion(): Promise<void> {
+    const tab = this.host.draft;
+    if (!tab.requestId) return;
+    const row = await this.readRow(tab.requestId, 'Couldn’t load the newer version');
+    // An untouched tab took it just now; one edited meanwhile keeps its text.
+    if (!row || this.host.draft !== tab) return;
+    if (this.isDirty(tab) && !(await confirmer.ask(
+      'Loading the newer version discards your unsaved edits in this tab.',
+      { title: 'Load the newer version?', confirmLabel: 'Discard my edits', danger: true },
+    ))) return;
+    if (this.host.draft !== tab) return;
+    this.callOff(tab.tabId);
+    this.host.tabSet.showRow(tab.tabId, row);
+  }
+
+  /** Rename or move a saved request without touching the rest of it: applied to
+   *  the version that is saved now, never to an older cached one. */
+  async patchRequest(id: Id, patch: { name?: string; collection_id?: Id | null }): Promise<ApiRequest | null> {
+    const failed = 'Couldn’t save the request';
+    for (let tries = 0; tries < MAX_REBASES; tries++) {
+      const row = tries === 0 ? await this.ensureRequest(id) : await this.readRow(id, failed);
+      if (!row) return null;
+      let stale = false;
+      const saved = await this.host.saveRequest({ ...rowUpsert(row), ...patch, expected_updated_at: row.updated_at }, id, () => { stale = true; });
+      if (!stale) return saved;
+    }
+    toasts.error(failed, 'It keeps changing elsewhere. Try again.');
+    return null;
+  }
 
   /** A completed delete revokes outstanding PATCH responses for that row. */
   beginWrite(id: Id): () => boolean {
@@ -181,26 +292,48 @@ export class ApiDrafts {
     const wid = this.host.wsId(), tabId = d.tabId;
     // ⌘S remains usable during a PATCH. Serialize this tab's snapshots, so
     // the daemon writes them in edit order, including after a tab switch.
-    const key = tabId && wid ? JSON.stringify([wid, tabId]) : '';
+    const key = this.saveKey(tabId);
     const previous = this.saves.get(key);
+    const calledOff = this.calledOff.get(key);
+    // What the person changes with this save, against what they saw. By the time
+    // it is written, a save before it may have taken a new name or place along.
+    const seen = previous?.name ?? d.base?.name;
+    const intent = {
+      renames: seen === undefined ? undefined : name !== seen,
+      moves: (collectionId ?? null) !== (this.host.requests.find((r) => r.id === d.requestId)?.collection_id ?? null),
+    };
     const persist = async () => {
       let requestId = d.requestId;
       if (previous) {
-        const prior = await previous;
+        const prior = await previous.done;
         const tab = this.host.tabSet.tabs.find(t => t.tabId === tabId);
         requestId ??= prior?.id ?? null;
+        if (this.calledOff.get(key) !== calledOff) return null;
         if (!tab || this.host.wsId() !== wid || tab.requestId !== requestId) return null;
       }
-      return this.persistDraft(d, name, collectionId, requestId);
+      return this.persistDraft(d, name, collectionId, requestId, intent);
     };
     if (!key) return persist();
-    const pending = persist();
+    const pending = { done: persist(), name };
     this.saves.set(key, pending);
-    try { return await pending; }
-    finally { if (this.saves.get(key) === pending) this.saves.delete(key); }
+    try { return await pending.done; }
+    finally {
+      if (this.saves.get(key) === pending) {
+        this.saves.delete(key);
+        const id = this.host.tabSet.tabs.find(t => t.tabId === tabId)?.requestId;
+        if (id && this.host.wsId() === wid) this.catchUp(id);
+      }
+    }
   }
 
-  private async persistDraft(d: ApiDraft, name: string, collectionId: Id | null, requestId: Id | null): Promise<ApiRequest | null> {
+  /** A save ended: what was held back from its tab meanwhile. */
+  private catchUp(id: Id): void {
+    const row = this.host.fullRequests.get(id), base = this.host.base();
+    if (row) this.follow(row);
+    if (this.missed.delete(id) && base) void this.fetchChangedRequestBody(base, id, () => {});
+  }
+
+  private async persistDraft(d: ApiDraft, name: string, collectionId: Id | null, requestId: Id | null, intent: SaveIntent): Promise<ApiRequest | null> {
     const wid = this.host.wsId(), tabId = d.tabId;
     const submittedName = d.name;
     const submittedAuth = JSON.stringify(d.auth);
@@ -219,7 +352,9 @@ export class ApiDrafts {
       // the request now — a reload no longer discards them.
       extras: draftToExtras(d),
     };
-    const saved = await this.host.saveRequest(body, requestId ?? undefined);
+    const { saved, mine } = requestId
+      ? await this.saveOver(requestId, d, body, intent)
+      : { saved: await this.host.saveRequest(body), mine: true };
     if (saved) {
       // Re-adopt the SAVED auth: secret members the daemon just moved to the
       // Keychain come back as `$secret` markers, and the builder shows them
@@ -228,14 +363,94 @@ export class ApiDrafts {
       const index = this.host.tabSet.tabs.findIndex(t => t.tabId === tabId);
       if (index >= 0) {
         const current = this.host.tabSet.tabs[index];
-        this.host.tabSet.tabs[index] = { ...current, requestId: saved.id,
-          name: current.name === submittedName ? saved.name : current.name,
+        const name = current.name === submittedName ? saved.name : current.name;
+        if (!mine) {
+          if (!current.base || !contentEdited(current, current.base)) this.host.tabSet.showRow(tabId, saved, name);
+        } else this.host.tabSet.tabs[index] = { ...current, requestId: saved.id, base: savedBase(saved), name,
           auth: JSON.stringify(current.auth) === submittedAuth ? {...saved.auth} : current.auth };
         this.host.tabSet.persist();
       }
       toasts.success('Request saved', saved.name);
     }
     return saved;
+  }
+
+  /** PATCH `body` (the draft `d`) over the version its tab came from. When the
+   *  daemon has a newer one: a rename or move elsewhere is kept and the save goes
+   *  on; edits here that the newer version clashes with are put to the person.
+   *  `mine` is false when only a new name or place was written, over a newer
+   *  version's content. */
+  private async saveOver(id: Id, d: ApiDraft, body: UpsertApiRequestReq, { renames, moves }: SaveIntent): Promise<{ saved: ApiRequest | null; mine: boolean }> {
+    const wid = this.host.wsId(), failed = 'Couldn’t save the request';
+    const tab = this.host.tabSet.tabs.find((t) => t.tabId === d.tabId);
+    // An earlier save of this tab moved its base on; `d` may predate that.
+    let base = tab?.requestId === id ? tab.base : d.base;
+    const listed = moves ? undefined : this.host.requests.find((r) => r.id === id);
+    let mine = !base || contentEdited(d, base);
+    let req = {
+      ...body,
+      name: renames === false && base ? base.name : body.name,
+      collection_id: listed ? listed.collection_id : body.collection_id,
+      expected_updated_at: base?.version,
+    };
+    for (let tries = 0; tries < MAX_REBASES; tries++) {
+      if (base) {
+        let stale = false;
+        this.writing.add(d.tabId);
+        const saved = await this.host.saveRequest(req, id, () => { stale = true; });
+        this.writing.delete(d.tabId);
+        if (!stale) return { saved, mine: tries === 0 || mine };
+      }
+      const newer = await this.readRow(id, failed, true);
+      if (!newer || this.host.wsId() !== wid) break;
+      const next = savedBase(newer);
+      const named: boolean = renames !== false && req.name !== (base ?? next).name;
+      if (!base) mine = contentEdited(d, next);
+      const clash = base
+        ? (mine && !sameContent(base, next) && contentEdited(d, next)) || (named && next.name !== base.name && next.name !== req.name)
+        : mine || named;
+      if (base && !mine && !named && !moves) {
+        // Nothing of the person's to save: show the newer version instead.
+        const now = this.host.tabSet.tabs.find((t) => t.tabId === d.tabId);
+        if (now?.requestId !== id || (now.base && editedSince(now, now.base))) break;
+        this.callOff(d.tabId);
+        this.host.tabSet.showRow(d.tabId, newer);
+        toasts.info('Newer version loaded', 'This request was saved elsewhere. This tab had no edits to save.');
+        break;
+      }
+      if (clash) {
+        const { value } = await confirmer.choose(
+          base
+            ? 'This request was saved elsewhere after you opened it. Loading the newer version discards your unsaved edits in this tab; keeping yours replaces the newer version.'
+            : 'This tab differs from the saved request, which may be newer. Loading the saved version discards what this tab has; keeping yours replaces the saved version.',
+          {
+            title: 'Changed elsewhere',
+            options: [
+              { label: 'Discard my edits & load newer', value: 'reload', kind: 'danger' },
+              { label: 'Keep my version', value: 'overwrite', kind: 'danger' },
+            ],
+          },
+        );
+        if (this.host.wsId() !== wid) break;
+        if (value !== 'overwrite') {
+          this.callOff(d.tabId);
+          if (value === 'reload' && this.host.tabSet.tabs.some((t) => t.tabId === d.tabId && t.requestId === id)) {
+            this.host.tabSet.showRow(d.tabId, newer);
+          }
+          break;
+        }
+        tries = 0; // answered: not one of the silent ones
+      }
+      req = {
+        ...(mine ? body : rowUpsert(newer)),
+        name: named ? req.name : newer.name,
+        collection_id: moves ? body.collection_id : newer.collection_id,
+        expected_updated_at: newer.updated_at,
+      };
+      base = next;
+      if (tries === MAX_REBASES - 1) toasts.error(failed, 'It keeps changing elsewhere. Try again.');
+    }
+    return { saved: null, mine };
   }
 
   /** Open a fresh request in a new tab (optionally "in" a collection, which
@@ -253,6 +468,7 @@ export class ApiDrafts {
     this.host.tabSet.openTab({
       ...copy,
       requestId: null,
+      base: undefined,
       name: `${src.name?.trim() || this.host.tabSet.tabLabel(src)} copy`,
       collectionHint: saved?.collection_id ?? src.collectionHint ?? null,
     });
@@ -286,25 +502,7 @@ export class ApiDrafts {
   loadRequestIntoDraft(r: ApiRequest): void {
     // The tab's saved baseline (dirty check, secret stripping).
     if (this.host.fullRequests.get(r.id) !== r) this.cacheFull(r);
-    this.placeDraft(extrasToDraft(
-      {
-        tabId: newId(),
-        requestId: r.id,
-        name: r.name,
-        kind: 'http',
-        method: r.method,
-        url: r.url,
-        headers: r.headers.map((h) => ({ ...h })),
-        query: r.query.map((q) => ({ ...q })),
-        body_mode: r.body_mode,
-        body: r.body,
-        auth: { ...r.auth },
-        ssh_connection_id: r.ssh_connection_id ?? null,
-        proto: '',
-        grpc_method: '',
-      },
-      r.extras,
-    ));
+    this.placeDraft(rowDraft(r));
   }
 
   /** Choosing a history row supersedes a pending collection open. */
@@ -364,9 +562,9 @@ export class ApiDrafts {
     return p;
   }
 
-  /** Cache a full row; beyond FULL_REQUESTS_MAX the oldest entries not open
-   *  in a tab are dropped. */
-  cacheFull(r: ApiRequest): void {
+  /** Cache a full row and bring its open tabs along; beyond FULL_REQUESTS_MAX
+   *  the oldest entries not open in a tab are dropped. */
+  cacheFull(r: ApiRequest, own = false): void {
     this.fullInflight.delete(r.id);
     const next = new Map(this.host.fullRequests);
     next.delete(r.id);
@@ -379,12 +577,14 @@ export class ApiDrafts {
       }
     }
     this.host.fullRequests = next;
+    this.follow(r, own);
   }
 
-  /** A saved (or re-fetched) full request: cache it and patch its tree row. */
-  upsertRequest(r: ApiRequest): void {
+  /** A saved (or re-fetched) full request: cache it and patch its tree row.
+   *  `own`: the reply to a write of ours. */
+  upsertRequest(r: ApiRequest, own = false): void {
     this.refreshing.delete(r.id);
-    this.cacheFull(r);
+    this.cacheFull(r, own);
     const item = requestItem(r);
     this.host.requests = this.host.requests.some((x) => x.id === r.id)
       ? this.host.requests.map((x) => (x.id === r.id ? item : x))
@@ -401,7 +601,7 @@ export class ApiDrafts {
       tabs.tabs = tabs.tabs.map(t => {
         if (t.requestId !== id) return t;
         const { blanked: _, ...copy } = forDuplicate(t);
-        return { ...copy, requestId: null };
+        return { ...copy, requestId: null, base: undefined };
       });
       tabs.persist();
     }
@@ -413,11 +613,13 @@ export class ApiDrafts {
     }
   }
 
-  /** True when a tab's draft differs from its saved request (or is a
-   * non-empty unsaved draft) — includes the extras fields (scripts / docs /
-   * settings / GraphQL variables / transport). Drives the tab's unsaved dot. */
+  /** True when a tab's draft differs from the saved version it came from, not
+   * from a newer one saved elsewhere (or is a non-empty unsaved draft) —
+   * includes the extras fields (scripts / docs / settings / GraphQL variables /
+   * transport). Drives the tab's unsaved dot. */
   isDirty(d: ApiDraft, intent?: 'discard'): boolean {
     const saved = d.requestId ? this.host.fullRequests.get(d.requestId) : undefined;
+    if (d.requestId && d.base && saved?.updated_at !== d.base.version) return editedSince(d, d.base);
     // A restored tab may contain edits while its saved row is unavailable.
     // Protect it before replacement or close, but wait to show a dirty dot.
     if (d.requestId && !saved) {
@@ -455,7 +657,7 @@ export class ApiDrafts {
     return (
       kvDiff(d.headers, saved.headers) ||
       kvDiff(d.query, saved.query) ||
-      JSON.stringify(d.auth) !== JSON.stringify(saved.auth) ||
+      authKey(d.auth) !== authKey(saved.auth) ||
       // Compare only editable fields, with defaults and key order normalized.
       JSON.stringify(draftToExtras(d)) !== JSON.stringify(draftToExtras(extrasToDraft(extrasBase, saved.extras)))
     );

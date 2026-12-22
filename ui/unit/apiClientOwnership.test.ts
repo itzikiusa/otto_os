@@ -100,7 +100,7 @@ test('save completion belongs to the initiating tab, never the newly active tab'
   v.draft = {...v.draft, url: 'https://a.test',name:'A'};
   const saving = v.saveDraft('A',null);
   v.newDraft(); v.draft = {...v.draft,url:'https://b.test',name:'B'};
-  resolve({id:'saved-a',name:'A',auth:{type:'bearer',token:{$secret:'a-secret'}}});
+  resolve({...savedReq('saved-a','https://a.test',{type:'bearer',token:{$secret:'a-secret'}}),name:'A'});
   await saving;
   assert.equal(v.draft.url,'https://b.test'); assert.equal(v.draft.requestId,null);
   assert.equal(v.tabs[0].requestId,'saved-a');
@@ -131,10 +131,10 @@ test('OAuth completion updates originating inactive tab and keeps later auth edi
   const original={type:'oauth2',access_token:''};
   v.draft={...v.draft,requestId:'oauth',auth:original};
   v.newDraft();const current=v.draft.tabId;
-  v.applySavedAuth('A',{id:'oauth',auth:{type:'oauth2',access_token:{$secret:'stored'}}},original);
+  v.applySavedAuth('A',savedReq('oauth','https://a.test',{type:'oauth2',access_token:{$secret:'stored'}}),original);
   assert.equal(v.draft.tabId,current);assert.equal(v.tabs[0].auth.access_token.$secret,'stored');
   v.tabs[0].auth={type:'bearer',token:'user-edit'};
-  v.applySavedAuth('A',{id:'oauth',auth:{type:'oauth2',access_token:{$secret:'new'}}},original);
+  v.applySavedAuth('A',savedReq('oauth','https://a.test',{type:'oauth2',access_token:{$secret:'new'}}),original);
   assert.equal(v.tabs[0].auth.token,'user-edit');
 });
 
@@ -223,7 +223,8 @@ test('a full request read issued before a successful save cannot replace its sav
   const full = savedReq('r1','https://a.test');
   const saved = {...full, body:'saved now'};
   const {v} = setup({get: () => pending.promise, patch: async () => saved});
-  v.draft = {...v.draft, requestId: 'r1', name:'r1', url:full.url, body:saved.body};
+  const base = {version:'t1', name:'r1', auth:'', body:'', bodyLength:0, rest:''};
+  v.draft = {...v.draft, requestId: 'r1', base, name:'r1', url:full.url, body:saved.body};
   const hydrate = v.ensureRequest('r1');
   await v.saveDraft('r1', null);
   pending.resolve(full);
