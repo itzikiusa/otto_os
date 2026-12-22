@@ -184,6 +184,8 @@ export class DatabaseStore {
   ensureKeepAlive(): void { this.conn.ensureKeepAlive(); }
   keepAliveTick(): Promise<void> { return this.conn.keepAliveTick(); }
   onDaemonRestart(): void { this.conn.onDaemonRestart(); }
+  /** Events were lost: ask how agents' queries ended and what the assistant proposed. */
+  resyncAfterGap(): void { void this.mcp.catchUp(); void this.assist.catchUp(); }
   focusKafka(id: Id): void { this.conn.focusKafka(id); }
   focusSsh(id: Id): void { this.conn.focusSsh(id); }
   addSshTab(tab: SshTab): void { this.conn.addSshTab(tab); }
@@ -931,7 +933,7 @@ export class DatabaseStore {
   saveActiveTab(name: string): Promise<DbSavedQuery | null> { return this.saved.saveActiveTab(name); }
   deleteSavedQuery(id: Id): Promise<void> { return this.saved.deleteSavedQuery(id); }
   openSavedQuery(q: DbSavedQuery): void { this.saved.openSavedQuery(q); }
-  loadHistory(connId?: Id): Promise<void> { return this.hist.loadHistory(connId); }
+  loadHistory(connId?: Id, quiet = false): Promise<void> { return this.hist.loadHistory(connId, quiet); }
   loadMoreHistory(): Promise<void> { return this.hist.loadMoreHistory(); }
   get canLoadMoreHistory(): boolean { return this.hist.canLoadMoreHistory; }
   openHistory(h: DbHistoryEntry): Promise<void> { return this.hist.openHistory(h); }

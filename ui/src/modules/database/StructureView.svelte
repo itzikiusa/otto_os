@@ -90,6 +90,7 @@
   // per object (tracks `detail`); the user can still collapse it afterwards.
   $effect(() => {
     const d = detail;
+    if (d && d === database.objects?.quietDetail) return; // the same object, read again in the background
     ddlOpen = !!d?.ddl && (d.kind === 'procedure' || d.kind === 'function' || d.columns.length === 0);
     openIdxDef = null;
     colQuery = '';

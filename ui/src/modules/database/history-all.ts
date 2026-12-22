@@ -54,6 +54,20 @@ export function buildAllHistoryPath(opts: {
   return `/db/history?${params.toString()}`;
 }
 
+/** The newest page over the rows on screen. Rows read further back stay while
+ *  the two overlap; more than a page of new rows leaves a hole between them,
+ *  so then (and when the page is the whole history) the page stands alone. */
+export function mergeNewestPage(
+  rows: readonly AllHistoryRow[],
+  page: Pick<AllHistoryPageResp, 'items' | 'next_cursor'>,
+): { rows: AllHistoryRow[]; keptOlder: boolean } {
+  const key = (r: AllHistoryRow): string => `${r.connection_id}\0${r.id}`;
+  const fresh = new Set(page.items.map(key));
+  const last = rows.findLastIndex((r) => fresh.has(key(r)));
+  const older = last >= 0 && page.next_cursor ? rows.slice(last + 1) : [];
+  return { rows: [...page.items, ...older], keptOlder: older.length > 0 };
+}
+
 const HIST_COLLATOR = getCollator();
 const histHaystackCache = new WeakMap<DbHistoryEntry, string>();
 function histHaystack(h: DbHistoryEntry): string {

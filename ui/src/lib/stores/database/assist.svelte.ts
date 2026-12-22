@@ -11,8 +11,8 @@
 // (meta.source = 'db_assist'). State is ephemeral (no persistence) — Close
 // (DELETE) kills the session + discards the working dir.
 
-import { dbAssistClose, dbAssistStart, dbAssistSummary } from '../../api/client';
-import type { DbAssistMode, Id } from '../../api/types';
+import { api, dbAssistClose, dbAssistStart, dbAssistSummary } from '../../api/client';
+import type { DbAssistMode, DbAssistResp, Id } from '../../api/types';
 import { auth } from '../auth.svelte';
 import { confirmer } from '../../confirm.svelte';
 import { toasts } from '../../toast.svelte';
@@ -256,6 +256,24 @@ export class DbAssistStore {
     if (!this.adoptAssist(assistId, connId)) return;
     if (sql) this.assistProposedSql = sql;
     if (note) this.assistNote = note;
+  }
+
+  /** The event socket dropped: read what the agent proposed meanwhile. A closed
+   *  or replaced panel is left alone, and a failed read keeps the last proposal. */
+  async catchUp(): Promise<void> {
+    const conn = this.assistConnId, aid = this.assistId, gen = this.gen;
+    if (!this.assistOpen || !conn || !aid) return;
+    const before = this.assistProposedSql, note = this.assistNote;
+    try {
+      const now = await api.get<DbAssistResp>(`/connections/${encodeURIComponent(conn)}/db/assist/${encodeURIComponent(aid)}`);
+      if (gen !== this.gen || this.assistId !== aid) return;
+      if (now.session_id) this.assistSessionId = now.session_id;
+      // An update that arrived while this read was on the wire is newer.
+      if (this.assistProposedSql !== before || this.assistNote !== note) return;
+      this.applyAssistUpdate(aid, conn, now.sql, now.note);
+    } catch {
+      /* the next event or reconnect brings it */
+    }
   }
 
   /** True when an event's `assist_id` belongs to this open panel — either it

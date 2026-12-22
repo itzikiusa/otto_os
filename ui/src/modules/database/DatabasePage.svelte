@@ -43,7 +43,7 @@
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { buildDbCliSnippet, cliLabelForKind } from '../../lib/database/cliSnippet';
   import { copyWithToast } from '../../lib/clipboard';
-  import { databaseAccessChild } from '../../lib/access-options';
+  import { databaseAccessChild } from '../../lib/access-options'; import { followDatabase } from './followDatabase.svelte';
   import { database, engineGlyph, type DbMainTab, type DbSideTab, type SshTab } from '../../lib/stores/database.svelte';
   import { orderedWorkbenchTabs, workbenchTabCloseMenuItems, type WorkbenchTabRef } from '../../lib/database/workbenchTabs';
   import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
@@ -362,7 +362,7 @@
     dashboardsFor = wid;
     void database.loadDashboards();
   });
-  $effect(() => { if (database.selectedConnId && database.sideTab === 'history') database.conn.ensureHistoryLoaded(database.selectedConnId); });
+  followDatabase(isPageActive);
   /** The first connection load + workbench restore has finished, so "no tab
    *  open" is real, not "not restored yet". */
   let connsSettled = $state(false);
