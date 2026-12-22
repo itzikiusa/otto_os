@@ -1374,7 +1374,7 @@
   .method { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .url-wrap { position: relative; flex: 1; min-width: 0; }
   .url-layer { height: 32px; line-height: 30px; padding: 0 10px; font-family: var(--font-mono); font-size: var(--fs-s); letter-spacing: 0; white-space: pre; overflow: hidden; border: 1px solid transparent; border-radius: var(--radius-s); box-sizing: border-box; }
-  .url-input { width: 100%; border-color: var(--border); background: transparent; color: var(--text); position: relative; z-index: 1; }
+  .url-input { width: 100%; border-color: var(--control-border); background: transparent; color: var(--text); position: relative; z-index: 1; }
   .url-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .url-input::placeholder { color: var(--text-dim); }
   .url-highlight { position: absolute; inset: 0; z-index: 0; color: transparent; background: var(--surface-2); pointer-events: none; }
@@ -1442,7 +1442,7 @@
   .set-label { min-width: 150px; }
   .set-control { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .set-num { width: 110px; }
-  .set-select { min-width: 200px; max-width: 300px; }
+  .set-select { min-width: 0; max-width: min(300px, 100%); }
   .set-unit { font-size: var(--fs-xs); color: var(--text-dim); }
   .ws-setting .section-title { margin: 6px 0 8px; }
   .code-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px; }

@@ -50,5 +50,5 @@
   {#snippet footer()}<button class="btn" onclick={onclose}>Done</button><button class="btn primary" disabled={!loaded || loading || busy} onclick={save}>{busy ? 'Checking…' : 'Save and check'}</button>{/snippet}
 </Modal>
 <style>
-  p { line-height: 1.5; color: var(--text-dim); } .fields, label { display: grid; gap: 8px; } .fields { gap: 16px; } label { font-size: var(--fs-s); } .input { width: 100%; } dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 8px; } dd { margin: 0; overflow-wrap: anywhere; } .form-error { color: var(--danger); }
+  p { line-height: 1.5; color: var(--text-dim); } .fields, label { display: grid; gap: 8px; } .fields { gap: 16px; } label { font-size: var(--fs-s); } input, select { width: 100%; } dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 8px; } dd { margin: 0; overflow-wrap: anywhere; } .form-error { color: var(--danger); }
 </style>

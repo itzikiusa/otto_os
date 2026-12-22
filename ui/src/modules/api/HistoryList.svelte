@@ -300,7 +300,7 @@
   </div>
 {/snippet}
 {#snippet retentionInfo()}
-  <span class="ret" title="History retention">{retentionText}{#if gauge} · {formatBytes(gauge.history_bytes)}{/if}</span>
+  <span class="ret" title="History retention">{retentionText}{#if gauge}{` · ${formatBytes(gauge.history_bytes)}`}{/if}</span>
 {/snippet}
 
 <ListPane

@@ -382,7 +382,7 @@
   label select {
     height: 28px;
   }
-  .form > .btn {
+  .form > button {
     align-self: flex-start;
   }
   .narrow {

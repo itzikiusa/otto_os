@@ -68,5 +68,5 @@
   {#snippet footer()}<button class="btn" onclick={onclose} disabled={busy}>Cancel</button><button class="btn primary" disabled={!loaded || loading || busy || !origin.trim()} title={loaded && !origin.trim() ? 'Enter the public HTTPS origin first' : undefined} onclick={save}>{busy ? 'Saving…' : 'Save settings'}</button>{/snippet}
 </Modal>
 <style>
-  p { line-height: 1.5; color: var(--text-dim); } .fields, label { display: grid; gap: 8px; } .fields { gap: 16px; } label { font-size: var(--fs-s); } .input { width: 100%; } .check { display: flex; align-items: center; gap: 8px; } .check input { width: auto; } .form-error { color: var(--danger); }
+  p { line-height: 1.5; color: var(--text-dim); } .fields, label { display: grid; gap: 8px; } .fields { gap: 16px; } label { font-size: var(--fs-s); } input, textarea { width: 100%; } .check { display: flex; align-items: center; gap: 8px; } .check input { width: auto; } .form-error { color: var(--danger); }
 </style>

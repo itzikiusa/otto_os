@@ -628,7 +628,7 @@
     gap: 6px;
   }
   .imp-input[type='file'] {
-    padding-block: 3px;
+    padding-block: 2px;
   }
   .imp-dir .imp-input {
     flex: 1;

@@ -404,7 +404,7 @@
     justify-content: space-between;
     gap: 12px;
   }
-  .ct-mount-foot .btn {
+  .ct-mount-foot button {
     flex: none;
   }
   .ct-run-form {
