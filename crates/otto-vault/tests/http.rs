@@ -354,6 +354,43 @@ async fn asset_route_refuses_key_like_files() {
     }
 }
 
+/// An open file is re-read whenever the vault moves: the browser must never
+/// answer that read from its cache, and an unchanged file costs no body.
+#[tokio::test]
+async fn asset_route_revalidates_instead_of_caching() {
+    use axum::http::header;
+
+    let (app, td, id) = fixture(WorkspaceRole::Viewer).await;
+    std::fs::write(td.path().join("page.html"), b"<h1>one</h1>").unwrap();
+    let get = |tag: Option<String>| {
+        let mut req = Request::builder().uri(format!(
+            "/workspaces/{WS}/vault/vaults/{id}/asset?path=page.html"
+        ));
+        if let Some(tag) = tag {
+            req = req.header(header::IF_NONE_MATCH, tag);
+        }
+        app.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let first = get(None).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(first.headers()[header::CACHE_CONTROL], "private, no-cache");
+    let tag = first.headers()[header::ETAG].to_str().unwrap().to_string();
+
+    let same = get(Some(tag.clone())).await.unwrap();
+    assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(same.headers()[header::ETAG], tag.as_str());
+    assert!(to_bytes(same.into_body(), 64).await.unwrap().is_empty());
+
+    std::fs::write(td.path().join("page.html"), b"<h1>two, longer</h1>").unwrap();
+    let changed = get(Some(tag.clone())).await.unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_ne!(changed.headers()[header::ETAG], tag.as_str());
+    assert_eq!(
+        &to_bytes(changed.into_body(), 64).await.unwrap()[..],
+        b"<h1>two, longer</h1>"
+    );
+}
+
 #[tokio::test]
 async fn asset_route_hardens_active_content_headers() {
     use axum::http::header;

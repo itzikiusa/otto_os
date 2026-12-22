@@ -4250,7 +4250,7 @@ DTOs (`Vault`, `VaultStatus`, `VaultDirListing`, `VaultNote`, `VaultNoteMeta`,
 | GET /workspaces/{ws}/vault/vaults/{id}/history | ws viewer | `?path=&before=` | `VaultRevision[]` — newest first, up to 200; optional exact path; `before` is the last ID from the previous page |
 | GET /workspaces/{ws}/vault/vaults/{id}/history/{entry} | ws viewer | — | `VaultRevisionDetail` — revision metadata plus `before: string|null`, `after: string`; snapshot checksum mismatch → 409 |
 | POST /workspaces/{ws}/vault/vaults/{id}/history/{entry}/restore | ws editor | `{version: "before"|"after", if_hash: string}` | 204 — guarded restore, creates a new revision; stale current hash → 409; `if_hash: ""` requires absent destination; missing before-version → 400 |
-| GET /workspaces/{ws}/vault/vaults/{id}/asset | ws viewer | `?path=` | attachment bytes with sniffed content type (traversal-guarded); 403 for key-like file names (`id_rsa`, `*.pem`, `.env`, …) and for paths inside Otto's data dir / a credential dir unless the vault root itself is there (same guard on every note/file path) |
+| GET /workspaces/{ws}/vault/vaults/{id}/asset | ws viewer | `?path=` | attachment bytes with sniffed content type (traversal-guarded); 403 for key-like file names (`id_rsa`, `*.pem`, `.env`, …) and for paths inside Otto's data dir / a credential dir unless the vault root itself is there (same guard on every note/file path). `Cache-Control: private, no-cache` + a weak `ETag` of the file's identity, size and mtime: `If-None-Match` with it → `304` while the file is unchanged |
 
 Notes:
 - Every file op canonicalizes and guards paths (no `..`, absolutes, hidden or
