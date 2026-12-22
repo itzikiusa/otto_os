@@ -7,7 +7,9 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { api } from '../../lib/api/client';
   import { toastError } from '../../lib/toastError';
+  import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { toasts } from '../../lib/toast.svelte';
@@ -150,6 +152,25 @@
       saving = false;
     }
   }
+
+  function pickTool(e: MouseEvent): void {
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      catalog.flatMap((group) => group.tools.map((t) => {
+        const value = t.name.replace(/^otto\./, '');
+        return {
+          label: t.name,
+          hint: personOnly(t) ? 'always asks' : t.irreversible ? 'irreversible' : group.category,
+          searchText: group.category,
+          title: personOnly(t) ? 'A person always decides this one' : undefined,
+          checked: value === tool,
+          disabled: personOnly(t),
+          action: () => { tool = value; },
+        };
+      })),
+      { filter: true, filterPlaceholder: 'Find a tool or category…', wide: true },
+    );
+  }
 </script>
 
 <Modal {title} width={560} {onclose}>
@@ -184,16 +205,10 @@
           {/if}
         {/if}
       {:else}
-        <select bind:value={tool} aria-label="Tool" data-testid="mcp-auto-approve-tool">
-          <option value="" disabled>Choose a tool that can change things…</option>
-          {#each catalog as group (group.category)}
-            <optgroup label={group.category}>
-              {#each group.tools as t (t.name)}
-                <option disabled={personOnly(t)} value={t.name.replace(/^otto\./, '')}>{t.name}{personOnly(t) ? ' — always asks' : t.irreversible ? ' — irreversible' : ''}</option>
-              {/each}
-            </optgroup>
-          {/each}
-        </select>
+        <button type="button" class="pick" aria-haspopup="menu" aria-label="Tool: {tool || 'none chosen'}" data-testid="mcp-auto-approve-tool" onclick={pickTool}>
+          <span class="mono">{tool ? `otto.${tool}` : 'Choose a tool that can change things…'}</span>
+          <Icon name="chevronDown" size={12} />
+        </button>
       {/if}
     </fieldset>
 
@@ -283,7 +298,7 @@
 
   {#snippet footer()}
     <button class="btn" onclick={onclose} disabled={saving}>Cancel</button>
-    <button class="btn primary" onclick={() => void save()} disabled={!canSave} data-testid="mcp-auto-approve-save">
+    <button class="btn primary" onclick={() => void save()} disabled={!canSave} title={canSave || saving ? undefined : 'Complete the fields above first'} data-testid="mcp-auto-approve-save">
       {saving ? 'Saving…' : saveLabel}
     </button>
   {/snippet}
@@ -317,15 +332,35 @@
     gap: 6px 14px;
   }
   input:not([type='radio']):not([type='checkbox']),
-  select {
+  select,
+  .pick {
     width: 100%;
     box-sizing: border-box;
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 6px 8px;
     font-size: var(--fs-m);
+  }
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  select,
+  .pick {
+    height: 32px;
+  }
+  .pick {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    text-align: start;
+    cursor: pointer;
+  }
+  .pick span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .check {
     display: flex;

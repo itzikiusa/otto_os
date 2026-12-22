@@ -56,7 +56,7 @@
   </div>
   {#snippet footer()}
     <button class="btn" disabled={busy} onclick={onclose}>Cancel</button>
-    <button class="btn primary" disabled={!valid || unchanged || busy} onclick={submit}>{busy ? 'Scaling…' : 'Scale'}</button>
+    <button class="btn primary" disabled={!valid || unchanged || busy} title={!valid ? 'Enter a whole number from 0 to 1000' : unchanged ? 'Already at this number of replicas' : undefined} onclick={submit}>{busy ? 'Scaling…' : 'Scale'}</button>
   {/snippet}
 </Modal>
 

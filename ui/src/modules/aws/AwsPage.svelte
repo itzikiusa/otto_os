@@ -192,7 +192,7 @@
 <PageHeader
   title={routeAccountId && account ? account.name : 'AWS'}
   crumbs={routeAccountId && account && !viewport.navDrawer ? [{ label: 'AWS', onclick: openOverview }] : []}
-  subtitle={!routeAccountId && aws.installed ? `S3, SQS, EC2, Athena, EKS and RDS through the aws CLI${aws.status?.version ? ` ${aws.status.version}` : ''}` : undefined}
+  subtitle={!routeAccountId && aws.installed ? `S3, SQS, EC2, Athena, EKS, RDS and CloudWatch Logs through the aws CLI${aws.status?.version ? ` ${aws.status.version}` : ''}` : undefined}
 >
   {#snippet badge()}
     {#if routeAccountId && account}

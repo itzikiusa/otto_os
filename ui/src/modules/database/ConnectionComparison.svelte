@@ -58,7 +58,7 @@
         </div>
         <label class="source-label">
           <span>Source</span>
-          <select aria-label="Comparison source" value={`${source.connId}:${source.tab.id}`} onchange={(event) => selectSource(event.currentTarget.value)}>
+          <select class="input" aria-label="Comparison source" value={`${source.connId}:${source.tab.id}`} onchange={(event) => selectSource(event.currentTarget.value)}>
             {#each tabs as entry (`${entry.connId}:${entry.tab.id}`)}
               <option value={`${entry.connId}:${entry.tab.id}`}>{sourceLabel(entry.connId, entry.tab.name)}</option>
             {/each}

@@ -294,7 +294,7 @@
     apiClient.draft = { ...draft, [k]: v };
   }
   const settings = $derived(draft.settings ?? defaultSettings());
-  const settingsChanged = $derived(settings.timeout_ms != null || !settings.follow_redirects || !settings.verify_ssl || !!draft.ssh_connection_id);
+  const sshMissing = $derived(!!draft.ssh_connection_id && !apiClient.sshConnections.some((c) => c.id === draft.ssh_connection_id)); const settingsChanged = $derived(settings.timeout_ms != null || !settings.follow_redirects || !settings.verify_ssl || !!draft.ssh_connection_id);
   function setSetting<K extends keyof ApiSettings>(k: K, v: ApiSettings[K]): void {
     apiClient.draft = { ...draft, settings: { ...settings, [k]: v } };
   }
@@ -875,7 +875,7 @@
       </div>
       <input
         class="url-layer url-input"
-        placeholder={draft.kind === 'websocket' ? 'wss://echo.example.com/socket' : draft.kind === 'grpc' ? 'https://grpc.example.com:443' : 'https://api.example.com/v1/users  or  {{base_url}}/users'}
+        placeholder={draft.kind === 'websocket' ? 'wss://echo.example.com/socket' : draft.kind === 'grpc' ? 'https://grpc.example.com:443' : '{{base_url}}/users or https://…'}
         value={shownUrl}
         oninput={(e) => onUrlInput((e.currentTarget as HTMLInputElement).value)}
         onscroll={syncUrlScroll}
@@ -1240,10 +1240,10 @@
               <select class="input set-select" value={draft.ssh_connection_id ?? ''}
                 onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; apiClient.draft = { ...draft, ssh_connection_id: v === '' ? null : v }; }}>
                 <option value="">Directly from this Mac</option>
-                {#each apiClient.sshConnections as c (c.id)}<option value={c.id}>SSH tunnel: {c.name}</option>{/each}
+                {#each apiClient.sshConnections as c (c.id)}<option value={c.id}>SSH tunnel: {c.name}</option>{/each}{#if sshMissing}<option value={draft.ssh_connection_id}>SSH tunnel: no longer available</option>{/if}
               </select>
               <span class="set-unit">
-                {apiClient.sshConnections.length === 0 ? 'Add an SSH connection on the Connections page to call IP-restricted APIs from a bastion.' : 'For APIs that only accept calls from a whitelisted IP.'}
+                {sshMissing ? 'This request’s SSH connection was deleted, or you can’t see it. Choose another one, or send directly.' : apiClient.sshConnections.length === 0 ? 'Add an SSH connection on the Connections page to call IP-restricted APIs from a bastion.' : 'For APIs that only accept calls from a whitelisted IP.'}
               </span>
             </span>
           </label>
@@ -1369,12 +1369,12 @@
   .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .edited { flex: none; color: var(--warning); }
   .urlbar { display: flex; gap: 6px; align-items: stretch; }
-  .kind, .method { height: 32px; border-radius: var(--radius-s); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0 6px; cursor: pointer; flex-shrink: 0; }
+  .kind, .method { height: 32px; border-radius: var(--radius-s); border: 1px solid var(--control-border); background: var(--surface-2); color: var(--text); font-size: var(--fs-s); font-weight: 600; padding: 0 6px; cursor: pointer; flex-shrink: 0; }
   .kind { font-weight: 500; }
   .method { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
   .url-wrap { position: relative; flex: 1; min-width: 0; }
   .url-layer { height: 32px; line-height: 30px; padding: 0 10px; font-family: var(--font-mono); font-size: var(--fs-s); letter-spacing: 0; white-space: pre; overflow: hidden; border: 1px solid transparent; border-radius: var(--radius-s); box-sizing: border-box; }
-  .url-input { width: 100%; border-color: var(--border); background: transparent; color: var(--text); position: relative; z-index: 1; }
+  .url-input { width: 100%; border-color: var(--control-border); background: transparent; color: var(--text); position: relative; z-index: 1; }
   .url-input:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
   .url-input::placeholder { color: var(--text-dim); }
   .url-highlight { position: absolute; inset: 0; z-index: 0; color: transparent; background: var(--surface-2); pointer-events: none; }
@@ -1432,17 +1432,17 @@
   .gql-kind { font-size: var(--fs-xs); color: var(--text-dim); }
   .gql-fields { color: var(--text-dim); padding: 2px 14px 6px; word-break: break-word; }
   .scripts-pane { display: flex; flex-direction: column; gap: 10px; }
-  .script-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; min-width: 0; }
-  .script-hint { font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .script-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; margin-bottom: 4px; min-width: 0; }
+  .script-hint { font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; }
   .script-editor { height: 140px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
   .settings-pane { display: flex; flex-direction: column; gap: 12px; padding: 2px; }
   .set-row { display: flex; align-items: center; gap: 10px; font-size: var(--fs-m); color: var(--text); flex-wrap: wrap; }
   .set-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .set-toggle-text { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
   .set-label { min-width: 150px; }
-  .set-control { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .set-control { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: 8px; flex-wrap: wrap; }
   .set-num { width: 110px; }
-  .set-select { min-width: 200px; max-width: 300px; }
+  .set-select { min-width: 0; max-width: min(300px, 100%); }
   .set-unit { font-size: var(--fs-xs); color: var(--text-dim); }
   .ws-setting .section-title { margin: 6px 0 8px; }
   .code-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 8px; }

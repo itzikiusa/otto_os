@@ -7,7 +7,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import Modal from '../../lib/components/Modal.svelte';
-  import FolderPicker from '../../lib/components/FolderPicker.svelte';
+  import PathField from '../../lib/components/PathField.svelte';
   import { brokers } from '../../lib/stores/brokers.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -47,7 +47,9 @@
   const editing = init !== null;
 
   let name = $state(init?.name ?? '');
-  let bootstrap = $state(init?.bootstrap_servers ?? '');
+  // Edited one broker per line; stored (and compared) as Kafka's comma list.
+  const brokerList = (text: string): string => text.split(/[\s,]+/).filter(Boolean).join(',');
+  let bootstrap = $state(brokerList(init?.bootstrap_servers ?? '').replaceAll(',', '\n'));
   let security = $state<SecurityProtocol>(init?.security_protocol ?? 'plaintext');
   let mechanism = $state<SaslMechanism>(init?.sasl_mechanism ?? 'plain');
   let saslUser = $state(init?.sasl_username ?? '');
@@ -70,7 +72,7 @@
   let submitted = $state(false);
   const nameErr = $derived(submitted && !name.trim() ? 'Give the cluster a name.' : null);
   const bootstrapErr = $derived(
-    submitted && !bootstrap.trim() ? 'Enter at least one broker, e.g. broker1:9092.' : null,
+    submitted && !brokerList(bootstrap) ? 'Enter at least one broker, e.g. broker1:9092.' : null,
   );
 
   // SSH tunnel (bastion) — for private clusters like AWS MSK in a VPC.
@@ -79,7 +81,6 @@
   let tunPort = $state(init?.ssh?.port != null ? String(init.ssh.port) : '');
   let tunUser = $state(init?.ssh?.user ?? '');
   let tunIdentity = $state(init?.ssh?.identity_file ?? '');
-  let showTunnelFilePicker = $state(false);
   const tunHostErr = $derived(
     submitted && tunnelOpen && !tunHost.trim() ? 'Enter the bastion host, or turn the SSH tunnel off.' : null,
   );
@@ -91,7 +92,7 @@
   );
   const savedConnKey = init
     ? connectionSettingsKey({
-        bootstrap: init.bootstrap_servers ?? '',
+        bootstrap: brokerList(init.bootstrap_servers ?? ''),
         security: init.security_protocol ?? 'plaintext',
         mechanism: init.sasl_mechanism ?? 'plain',
         saslUser: init.sasl_username ?? '',
@@ -110,7 +111,7 @@
     : '';
   const currentConnKey = $derived(
     connectionSettingsKey({
-      bootstrap,
+      bootstrap: brokerList(bootstrap),
       security,
       mechanism,
       saslUser,
@@ -149,7 +150,7 @@
 
   function onFormKeydown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229) return;
-    if (showTunnelFilePicker || saving) return;
+    if (saving) return;
     if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === 'Enter') {
       if (!isTopmostModalSheet(formEl)) return;
       e.preventDefault();
@@ -163,7 +164,7 @@
     // ssh: omit on create (keep) when off; send null on edit to clear. Only the
     // host is required — a blank user falls back server-side to ~/.ssh/config
     // or $USER, exactly like the connections form.
-    if (!name.trim() || !bootstrap.trim() || (tunnelOpen && !tunHost.trim())) return;
+    if (!name.trim() || !brokerList(bootstrap) || (tunnelOpen && !tunHost.trim())) return;
     let ssh: SshTunnelConfig | null | undefined;
     if (tunnelOpen && tunHost.trim()) {
       ssh = {
@@ -179,7 +180,7 @@
     }
     const req: UpsertClusterReq = {
       name: name.trim(),
-      bootstrap_servers: bootstrap.trim(),
+      bootstrap_servers: brokerList(bootstrap),
       security_protocol: security,
       sasl_mechanism: usesSasl ? mechanism : null,
       sasl_username: usesSasl ? saslUser.trim() || null : null,
@@ -223,7 +224,8 @@
     </label>
     <label class="field">
       <span>Bootstrap servers</span>
-      <input dir="ltr" bind:value={bootstrap} placeholder="broker1:9092,broker2:9092" aria-invalid={bootstrapErr ? 'true' : undefined} />
+      <textarea class="grow" style:--min-rows={3} dir="ltr" spellcheck="false" bind:value={bootstrap} placeholder={'broker1:9092\nbroker2:9092'} aria-invalid={bootstrapErr ? 'true' : undefined}></textarea>
+      <span class="note">host:port, one per line or separated by commas. Two or three are enough: the rest are discovered.</span>
       {#if bootstrapErr}<span class="field-err">{bootstrapErr}</span>{/if}
     </label>
 
@@ -336,7 +338,7 @@
           </label>
           <label class="field" style="flex: 0 0 90px;">
             <span>Port</span>
-            <input type="number" bind:value={tunPort} placeholder="22" />
+            <input type="number" min="1" max="65535" bind:value={() => tunPort, (v) => (tunPort = String(v ?? ''))} placeholder="22" title="Default 22" />
           </label>
         </div>
         <label class="field">
@@ -345,10 +347,9 @@
         </label>
         <label class="field">
           <span>Identity file <em>(optional — defaults to ssh-agent)</em></span>
-          <div class="file-input-row">
+          <PathField files start="~/.ssh/" bind:value={tunIdentity}>
             <input dir="ltr" bind:value={tunIdentity} placeholder="~/.ssh/id_rsa" spellcheck="false" />
-            <button type="button" class="btn browse-btn" onclick={() => (showTunnelFilePicker = true)}>Browse…</button>
-          </div>
+          </PathField>
         </label>
       </div>
     {/if}
@@ -404,7 +405,7 @@
     </div>
     <label class="check">
       <input type="checkbox" bind:checked={readOnly} />
-      <span>Read-only (block produce / delete / config edits without confirm)</span>
+      <span>Read-only <em>(no producing, replaying, deleting topics or changing topic config)</em></span>
     </label>
     {#if activeTestResult}
       <div class="test-status" class:ok={activeTestResult.ok} class:err={!activeTestResult.ok}>
@@ -441,16 +442,6 @@
   {/snippet}
 </Modal>
 
-{#if showTunnelFilePicker}
-  <FolderPicker
-    title="Choose Identity File"
-    start={tunIdentity ? tunIdentity.replace(/\/[^/]+$/, '') : ''}
-    files={true}
-    onpick={(path) => { tunIdentity = path; showTunnelFilePicker = false; }}
-    onclose={() => (showTunnelFilePicker = false)}
-  />
-{/if}
-
 <style>
   .form {
     display: flex;
@@ -465,6 +456,7 @@
     flex: 1;
   }
   .field {
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -481,14 +473,25 @@
     font-style: normal;
     opacity: 0.7;
   }
+  .field textarea {
+    font-family: var(--font-mono);
+  }
+  .field .note {
+    font-size: var(--fs-xs);
+  }
   .field input,
-  .field select {
+  .field select,
+  .field textarea {
     padding: 6px 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
     font-size: var(--fs-m);
+  }
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  .field select {
+    height: 32px;
   }
   .pass-wrap {
     display: flex;
@@ -574,19 +577,6 @@
     border: 1px solid var(--accent-line);
     background: var(--accent-faint);
   }
-  .file-input-row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-  .file-input-row input {
-    flex: 1;
-    min-width: 0;
-  }
-  .browse-btn {
-    flex-shrink: 0;
-    white-space: nowrap;
-  }
 
   @media (max-width: 640px) {
     /* Stack side-by-side fields and bump text so the form is comfortable on a
@@ -607,11 +597,15 @@
       align-items: stretch;
     }
     .field input,
-    .field select {
+    .field select,
+    .field textarea {
       width: 100%;
       box-sizing: border-box;
       font-size: 16px; /* ui-guards: allow — ≥16px prevents iOS Safari zoom-on-focus */
       padding: 10px 10px;
+    }
+    .field select {
+      height: 42px;
     }
     .check {
       font-size: var(--fs-m);
