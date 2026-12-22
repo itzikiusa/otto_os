@@ -4,12 +4,17 @@
   import Modal from '../../lib/components/Modal.svelte';
   import PathField from '../../lib/components/PathField.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import {loadErrorText} from '../../lib/loadError';
+  import {useResourceSync} from '../../lib/resourceSync.svelte';
   import {recapRequest} from './recap-client';
   import type {RecapCapabilities, RecapEngineSettings} from '../../lib/api/room-recap-types';
   let {onclose}: {onclose: () => void} = $props();
   let config = $state<RecapEngineSettings>({whisper_executable: '', whisper_model: '', language: 'auto', threads: 2});
   let capability = $state<RecapCapabilities | null>(null), loading = $state(true), busy = $state(false), error = $state(''), loaded = $state(false), loadError = $state('');
+  // The saved version the form was filled from, and one saved in another window under unsaved edits.
+  let saved = '', owed = false;
+  let newer = $state.raw<RecapEngineSettings | null>(null);
   let loadSeq = 0, loadAbort: AbortController | null = null, destroyed = false;
   onMount(() => { void load(); });
   onDestroy(() => { destroyed = true; loadSeq++; loadAbort?.abort(); loadAbort = null; });
@@ -19,7 +24,7 @@
     try {
       const [nextCfg, nextCap] = await Promise.all([recapRequest<RecapEngineSettings>('/room-recap-settings', undefined, ctl?.signal), recapRequest<RecapCapabilities>('/room-recap-capabilities', undefined, ctl?.signal)]);
       if (destroyed || seq !== loadSeq || ctl?.signal.aborted) return;
-      config = nextCfg; capability = nextCap; loaded = true;
+      config = nextCfg; capability = nextCap; loaded = true; saved = JSON.stringify(nextCfg); newer = null;
     } catch (e) {
       if (destroyed || seq !== loadSeq || ctl?.signal.aborted) return;
       loadError = loadErrorText(e); if (loaded) error = loadError;
@@ -28,10 +33,26 @@
       if (loadAbort === ctl) loadAbort = null;
     }
   }
+  // Another window saved: an untouched form takes it, with no loading state.
+  useResourceSync({kinds: ['room_settings'], ignoreOwn: true, refetch: () => follow()});
+  async function follow(): Promise<void> {
+    owed = busy;
+    if (busy || loading || !loaded) return;
+    const seq = ++loadSeq;
+    try {
+      const [next, cap] = await Promise.all([recapRequest<RecapEngineSettings>('/room-recap-settings'), recapRequest<RecapCapabilities>('/room-recap-capabilities')]);
+      if (destroyed || seq !== loadSeq) return;
+      capability = cap;
+      const mine = JSON.stringify(config), theirs = JSON.stringify(next);
+      if (mine === saved || mine === theirs) showSaved(next);
+      else newer = theirs === saved ? null : next;
+    } catch { /* the form stays; the next change reads it */ }
+  }
+  function showSaved(next: RecapEngineSettings) { config = {...next}; saved = JSON.stringify(next); newer = null; }
   async function save() {
     if (busy) return;
     busy = true; error = '';
-    try { await recapRequest('/room-recap-settings', config, undefined, 'PUT'); if (!destroyed) await load(); } catch (e) { if (!destroyed) error = e instanceof TypeError ? loadErrorText(e) : e instanceof Error ? e.message : 'Couldn’t save settings.'; } finally { if (!destroyed) busy = false; }
+    try { await recapRequest('/room-recap-settings', config, undefined, 'PUT'); if (!destroyed) await load(); } catch (e) { if (!destroyed) error = e instanceof TypeError ? loadErrorText(e) : e instanceof Error ? e.message : 'Couldn’t save settings.'; } finally { if (!destroyed) { busy = false; if (owed) void follow(); } }
   }
 </script>
 <Modal title="Local recap engines" width={600} {onclose}>
@@ -39,7 +60,7 @@
   {#if !loaded}
     <!-- Never offer the form before the saved values arrived: Save would overwrite them with defaults. -->
     <LoadState what="local engine settings" variant="compact" {loading} error={loadError} empty={true} onretry={load} />
-  {:else}<div class="fields">
+  {:else}{#if newer}<SavedElsewhere what="These settings" disabled={busy} onshow={() => { if (newer) showSaved(newer); }} />{/if}<div class="fields">
     <label>whisper.cpp executable <PathField files bind:value={config.whisper_executable}><input class="input mono" dir="ltr" bind:value={config.whisper_executable} placeholder="/absolute/path/to/whisper-cli" spellcheck="false" /></PathField></label>
     <label>Multilingual model file <PathField files bind:value={config.whisper_model}><input class="input mono" dir="ltr" bind:value={config.whisper_model} placeholder="/absolute/path/to/ggml-model.bin" spellcheck="false" /></PathField></label>
     <label>Speech language <select class="input" bind:value={config.language}><option value="auto">Detect automatically</option><option value="en">English</option><option value="he">Hebrew</option></select></label>

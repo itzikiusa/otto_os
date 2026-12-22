@@ -210,6 +210,14 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/insights/runs/{}/cancel"],
         scope: Path,
     },
+    // Daemon-wide, for root only: the public address, STUN / TURN and the local
+    // recap engines. A cue says no more than "changed"; the TURN secret never
+    // leaves the Keychain.
+    ResourceRule {
+        kind: "room_settings",
+        routes: &["/room-settings", "/room-recap-settings"],
+        scope: Path,
+    },
     // The settings of one workspace, and an edit decided by a person: the runs
     // themselves send `improvement_*`, a decision sends nothing else.
     ResourceRule {
@@ -1038,6 +1046,18 @@ mod tests {
         }
         let t = "/security-targets/{id}/resolve";
         assert!(changes_for(&Method::POST, t, t).is_empty());
+    }
+
+    #[test]
+    fn room_settings_are_a_bare_cue() {
+        for t in ["/room-settings", "/room-recap-settings"] {
+            let c = one(Method::PUT, t, t);
+            assert_eq!(
+                (c.kind, c.op, c.workspace_id, c.id, c.scope),
+                ("room_settings", ResourceOp::Updated, None, None, Path),
+                "{t}"
+            );
+        }
     }
 
     #[test]

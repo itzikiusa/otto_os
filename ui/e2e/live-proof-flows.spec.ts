@@ -125,6 +125,56 @@ test('Rooms: a recap prepared elsewhere', async ({ browser }) => {
   await a.close();
 });
 
+test('Rooms: connection settings and recap engines saved elsewhere, with and without typed text', async ({ browser }) => {
+  const ice = await api.get('/room-settings');
+  const engine = await api.get('/room-recap-settings');
+  const put = (over: Record<string, unknown>): Promise<unknown> =>
+    api.put('/room-settings', { public_origin: ice.public_origin, stun_urls: ice.stun_urls, turn_urls: ice.turn_urls, relay_only: ice.relay_only, ...over });
+  const a = await openWindow(browser, 'rooms', ws);
+  const open = async (): Promise<void> => { await a.page.getByRole('button', { name: 'Connection settings' }).first().click({ timeout: 30_000 }); };
+  await open();
+  const origin = a.page.getByLabel('Public HTTPS origin');
+  const stun = a.page.getByLabel('STUN servers, one per line');
+  await expect(origin).toHaveValue(ice.public_origin, { timeout: 30_000 });
+  await prove({
+    row: 'final, room settings', what: 'PUT /room-settings', a,
+    change: () => put({ stun_urls: ['stun:one.example.test:3478'] }),
+    shows: async () => (await stun.inputValue()).includes('one.example.test'),
+    reads: () => stun.inputValue(),
+    reopen: open,
+  });
+  await origin.fill('https://mine.example.test');
+  const notice = a.page.getByTestId('saved-elsewhere');
+  await prove({
+    row: 'final, room settings, typed text', what: 'the STUN servers changed over REST', a,
+    change: () => put({ stun_urls: ['stun:two.example.test:3478'] }),
+    shows: async () => (await notice.count()) > 0,
+    reads: async () => `origin: "${await origin.inputValue()}"; notice: ${await text(notice)}`,
+    reopen: open,
+  });
+  await expect(origin).toHaveValue('https://mine.example.test');
+  await expect(origin).toBeFocused();
+  await notice.getByRole('button', { name: 'Show saved version' }).click();
+  await expect(stun).toHaveValue('stun:two.example.test:3478');
+  await put({});
+  await a.close();
+
+  const b = await openWindow(browser, 'rooms/recaps', ws);
+  const engines = async (): Promise<void> => { await b.page.getByRole('button', { name: 'Local engines…' }).click({ timeout: 30_000 }); };
+  await engines();
+  const language = b.page.getByLabel('Speech language');
+  await expect(language).toHaveValue(engine.language, { timeout: 30_000 });
+  await prove({
+    row: 'final, recap engines', what: 'PUT /room-recap-settings', a: b,
+    change: () => api.put('/room-recap-settings', { ...engine, language: engine.language === 'he' ? 'en' : 'he' }),
+    shows: async () => (await language.inputValue()) !== engine.language,
+    reads: () => language.inputValue(),
+    reopen: engines,
+  });
+  await api.put('/room-recap-settings', engine);
+  await b.close();
+});
+
 test('Security review set-up: a target added, changed under typed text, and deleted elsewhere', async ({ browser }) => {
   const spec = { base_url: 'http://127.0.0.1:9', repo_path: root, environment: 'local', unsafe_methods_ok: false, path_excludes: [], expected: [], rate_rps: 3 };
   await api.post(`/workspaces/${ws}/security-targets`, { ...spec, name: 'first' });

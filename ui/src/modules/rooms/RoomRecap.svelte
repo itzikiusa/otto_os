@@ -14,6 +14,7 @@
   import RecapSettingsModal from './RecapSettingsModal.svelte';
   import RecapPanel from './RecapPanel.svelte';
   import {loadErrorText} from '../../lib/loadError';
+  import {useResourceSync} from '../../lib/resourceSync.svelte';
   import {announce} from '../../lib/announce.svelte';
   let {room, connected, send, audioSources, screenStreams}: {room: RoomSnapshot; connected: boolean; send: (action: RoomAction) => boolean; audioSources: () => ReadonlyMap<string, RoomRecapAudioSource>; screenStreams: () => ReadonlyMap<string, MediaStream>} = $props();
   let prepare = $state(false), panel = $state(false), settings = $state(false), busy = $state(false), partial = $state(false);
@@ -80,6 +81,16 @@
       error = null;
       if (!capability.speech_ready) announce('Speech recognition is not ready. You can continue without a spoken transcript.');
     } catch (e) { if (prepare && (!hasSeq || seq === prepareSeq)) fail('Couldn’t check the local recap engines.', e, true); } finally { if (!hasSeq || seq === prepareSeq) busy = false; }
+  }
+  // The local engines were set up in another window: the open dialog says so by itself.
+  useResourceSync({kinds: ['room_settings'], ignoreOwn: true, refetch: () => followCapability()});
+  async function followCapability(): Promise<void> {
+    if (!prepare || busy || settings || !capability) return;
+    const seq = prepareSeq;
+    try {
+      const next = await recapRequest<RecapCapabilities>('/room-recap-capabilities');
+      if (prepare && !busy && seq === prepareSeq) capability = next;
+    } catch { /* what the dialog says stays */ }
   }
   async function create() { busy = true; error = null; try { await recapRequest(`/rooms/${encodeURIComponent(room.room_id)}/recaps`, {allow_unavailable_speech: partial}); prepare = false; } catch (e) { fail('Couldn’t prepare the recap.', e, false); } finally { busy = false; } }
   // Speech-capture trouble is announced at its edge; the visible line is not a live region.

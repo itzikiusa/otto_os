@@ -2240,7 +2240,8 @@ computer) shows in every other client without a reload.
   `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
   continued as a goal), `insights_config` (the report schedule and agent),
   `insight_report`, `self_improvement` (its settings, and a suggested edit
-  approved, rejected or rolled back), `room`, `room_recap`, `scheduled_task`, `agent_room` (rooms and their
+  approved, rejected or rolled back), `room`, `room_recap`, `room_settings`
+  (connection and local recap engines), `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
   vault), `ide_run_config` (environments, attached folders and run configurations),

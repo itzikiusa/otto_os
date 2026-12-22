@@ -89,6 +89,9 @@ infrastructure; it does not provision a certificate, reverse proxy or relay.
 The TURN shared secret is saved in the host Keychain and is never returned by
 the settings API. Admitted participants receive short-lived relay credentials.
 The optional relay-only setting requires TURN for voice and video.
+Both dialogs, this one and the recaps' **Local engines…**, take settings saved in
+another window (`resource_changed`, kind `room_settings`). With unsaved edits
+they keep your text and offer **Show saved version**.
 
 WebRTC voice and video also need network connectivity between participants.
 STUN helps discover a reachable address; TURN relays media when direct paths

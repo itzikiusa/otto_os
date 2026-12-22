@@ -728,6 +728,7 @@ export const LIVE_RESOURCE_KINDS = [
   'self_improvement',
   'room',
   'room_recap',
+  'room_settings',
   'scheduled_task',
   'agent_room',
   'skill',

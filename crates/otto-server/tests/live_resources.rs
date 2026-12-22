@@ -146,8 +146,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/security-targets/{}/resolve", ACTION),
     ("/rooms", ACTION),    // …/invites
     ("/room-recaps", OWN), // the room's own socket
-    ("/room-recap-settings", GAP),
-    ("/room-settings", GAP),
     ("/room-join", PUBLIC),
     ("/room-paste", PUBLIC),
     ("/room-prompt", PUBLIC),
