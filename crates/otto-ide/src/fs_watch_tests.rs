@@ -250,3 +250,32 @@ async fn broad_roots_are_never_watched() {
     );
     assert_eq!(reg.watched_roots(), 0);
 }
+
+/// A content write leaves the folder's own stamp alone, but its listing holds
+/// the file's size and mtime: the cached one must not outlive the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_in_place_refreshes_the_cached_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let file = root.join("main.py");
+    std::fs::write(&file, b"v1").unwrap();
+    let (tx, _rx) = broadcast::channel(256);
+    let reg = Arc::new(FsWatchRegistry::new());
+    set(&reg, "w1", &root, vec![spelled(&root, "")], &tx).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let size = || {
+        crate::target::list_local_dir_canonical_sync(&root, false, false)
+            .unwrap()
+            .iter()
+            .find(|e| e.name == "main.py")
+            .unwrap()
+            .size
+    };
+    let before = size();
+    std::fs::write(&file, b"an agent wrote this").unwrap();
+    let t0 = Instant::now();
+    while size() == before && t0.elapsed() < Duration::from_secs(8) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(size(), before, "the listing still shows the old file");
+}

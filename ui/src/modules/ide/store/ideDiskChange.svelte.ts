@@ -46,6 +46,7 @@ const dirOf = (p: string): string => { const i = p.lastIndexOf('/'); return i > 
 export class IdeDiskChangeWatch {
   notices = $state<Record<string, IdeDiskNotice>>({});
   private checking = false;
+  private forceAgain = false;
   private metaByPath = new Map<string, { sha: string; size: number; mtime: string }>();
 
   has(path: string): boolean { return path in this.notices; }
@@ -92,7 +93,7 @@ export class IdeDiskChangeWatch {
   }
 
   async check(host: IdeDiskWatchHost, conflicts: ConflictSet | null, read?: (url: string) => Promise<IdeFileReadResp>, opts: { force?: boolean } = {}): Promise<void> {
-    if (this.checking) return;
+    if (this.checking) { this.forceAgain ||= !!opts.force; return; }
     this.checking = true;
     try {
       const watched = this.watched(host);
@@ -131,6 +132,7 @@ export class IdeDiskChangeWatch {
       };
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, watched.length) }, () => worker()));
     } finally { this.checking = false; }
+    if (this.forceAgain) { this.forceAgain = false; await this.check(host, conflicts, read, { force: true }); }
   }
 
   /** "Keep mine": the disk copy becomes the base, so the next save overwrites it knowingly

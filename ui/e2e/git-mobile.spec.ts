@@ -42,6 +42,7 @@ let workspaceId = '';
 let repoId = '';
 // A repo left mid-merge with a real conflict → drives the Conflict Resolver.
 let conflictRepoId = '';
+let conflictDir = '';
 // A repo with a dirty working tree → drives the WIP staging/commit flow.
 let dirtyRepoId = '';
 
@@ -50,7 +51,9 @@ test.beforeAll(async () => {
   workspaceId = await seedWorkspace(ctx, base);
   const r = await seedGitRepo(ctx, base, workspaceId);
   repoId = r.repoId;
-  conflictRepoId = (await seedConflictRepo(ctx, base, workspaceId)).repoId;
+  const conflict = await seedConflictRepo(ctx, base, workspaceId);
+  conflictRepoId = conflict.repoId;
+  conflictDir = conflict.dir;
   dirtyRepoId = (await seedDirtyRepo(ctx, base, workspaceId)).repoId;
   const git = (...args: string[]) =>
     execFileSync('git', ['-C', r.dir, ...args], { stdio: 'ignore' });
@@ -618,6 +621,21 @@ test('conflict: on a phone the files list is the page and a file is pushed', asy
   await expect(row).toBeVisible();
   await expect(row.locator('[aria-current="true"]')).toBeVisible();
   await expectFitsWidth(page);
+});
+
+test('conflict: a branch made elsewhere leaves the open resolver alone', async ({ page }) => {
+  await page.goto(`/#/git/${conflictRepoId}/graph`);
+  await page.locator('.repoview .notice button').filter({ hasText: /^Resolve conflicts$/ }).tap();
+  const resolver = page.locator('.resolver');
+  await expect(resolver).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('conflict-file').first()).toBeVisible({ timeout: 10_000 });
+  // An agent or a terminal moves a ref: the page reads the refs again.
+  const reread = page.waitForResponse((r) => new URL(r.url()).pathname.endsWith(`/repos/${conflictRepoId}/refs`), { timeout: 20_000 });
+  execFileSync('git', ['-C', conflictDir, 'branch', `made-elsewhere-${Date.now()}`], { stdio: 'ignore' });
+  await (await reread).finished();
+  await page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+  await expect(resolver).toBeVisible();
+  await expect(page.getByTestId('conflict-file').first()).toBeVisible();
 });
 
 // ────────────────────────────────────────────────────────────────────────────

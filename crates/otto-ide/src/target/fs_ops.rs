@@ -249,7 +249,7 @@ fn is_hidden_tree_entry(name: &str) -> bool {
 }
 
 #[allow(clippy::disallowed_methods)] // runs inside spawn_blocking (pure 1-level read_dir, <1ms)
-pub(super) fn list_local_dir_canonical_sync(
+pub(crate) fn list_local_dir_canonical_sync(
     dir_path: &Path,
     show_hidden: bool,
     restricted: bool,
