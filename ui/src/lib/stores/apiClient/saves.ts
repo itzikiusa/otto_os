@@ -126,7 +126,7 @@ export class ApiSaves {
       // not handled yet). That may have been it, so the next one can be news.
       const heard = this.heard.delete(saved.id) || this.host.changeQueued(saved.id);
       if (!heard) this.recordOwnWrite(wid, saved.id, false);
-      this.host.drafts.storeWritten(saved);
+      this.host.drafts.storeReply(saved, true);
       return saved;
     } catch (e) {
       if (id) this.heard.delete(id);
@@ -179,7 +179,7 @@ export class ApiSaves {
       // A save that finished during the read may be newer than what it saw.
       const cached = this.host.fullRequests.get(id);
       if (cached && cached !== before && isNewer(cached, row)) return cached;
-      this.host.drafts.upsertRequest(row, own);
+      this.host.drafts.storeReply(row, own);
       return row;
     } catch (e) {
       if (this.host.base() === base) toasts.error(failed, loadErrorText(e));
@@ -200,7 +200,12 @@ export class ApiSaves {
     ))) return;
     if (this.host.draft !== tab) return;
     this.callOff(tab.tabId);
-    this.host.tabSet.showRow(tab.tabId, row);
+    this.host.tabSet.showRow(tab.tabId, this.latest(row));
+  }
+
+  /** `row`, or the version that was read while the person was answering. */
+  private latest(row: ApiRequest): ApiRequest {
+    return this.host.fullRequests.get(row.id) ?? row;
   }
 
   // ── Each tab's save queue ─────────────────────────────────────────────────
@@ -382,7 +387,7 @@ export class ApiSaves {
         if (this.host.wsId() !== wid) break;
         if (answer !== 'overwrite') {
           this.callOff(d.tabId);
-          if (answer === 'reload' && this.shows(d.tabId, id)) this.host.tabSet.showRow(d.tabId, newer);
+          if (answer === 'reload' && this.shows(d.tabId, id)) this.host.tabSet.showRow(d.tabId, this.latest(newer));
           break;
         }
         tries = 0; // answered: not one of the silent ones

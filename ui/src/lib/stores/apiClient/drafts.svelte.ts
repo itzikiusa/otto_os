@@ -128,11 +128,11 @@ export class ApiDrafts {
     if (tabId) this.historyEnvs.delete(tabId);
   }
 
-  /** The reply to a create or save of ours. Storing it discards a read under
-   *  way, which may have seen a version after ours: read again. */
-  storeWritten(row: ApiRequest): void {
+  /** The reply to a write or read of ./saves.ts. Storing it discards another
+   *  read under way, which may have seen a version after this one: read again. */
+  storeReply(row: ApiRequest, own: boolean): void {
     const base = this.refreshing.has(row.id) ? this.host.base() : null;
-    this.upsertRequest(row, true);
+    this.upsertRequest(row, own);
     if (base) void this.fetchChangedRequestBody(base, row.id, () => {});
   }
 

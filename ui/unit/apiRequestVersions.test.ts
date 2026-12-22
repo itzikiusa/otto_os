@@ -60,7 +60,7 @@ type Daemon = ReturnType<typeof daemon>;
 /** One window: its own store on a shared daemon. `disk` survives a reload. */
 function open(d: Daemon, disk = new Map<string, string>()) {
   const dialogs: { message: string; options?: any[] }[] = [];
-  const answers: (string | null)[] = [];
+  const answers: (string | null | Promise<string>)[] = [];
   const toasts: string[] = [];
   const say = (title: string, body = '') => { toasts.push(`${title}: ${body}`); };
   const parts = apiClientParts();
@@ -80,12 +80,12 @@ function open(d: Daemon, disk = new Map<string, string>()) {
         choose: async (message: string, opts: any) => {
           dialogs.push({ message: `${opts.title}: ${message}`, options: opts.options });
           assert.ok(answers.length, `unexpected dialog: ${message}`);
-          return { value: answers.shift(), remember: false };
+          return { value: await answers.shift(), remember: false };
         },
         ask: async (message: string) => {
           dialogs.push({ message });
           assert.ok(answers.length, `unexpected dialog: ${message}`);
-          return answers.shift() === 'yes';
+          return (await answers.shift()) === 'yes';
         },
       } }],
       ['/apiHistory', { HistoryRefresh, HistoryDetail }],
@@ -400,6 +400,42 @@ test('the notice loads the newer version, asking first when that drops edits', a
   assert.equal(w.v.draft.body, 'theirs');
   assert.equal(w.v.changedElsewhere(w.v.draft), false);
   assert.match(w.dialogs[0].message, /discard/i);
+});
+
+test('a read for the notice or a save that overtakes a newer read is followed by another', async () => {
+  for (const how of ['load', 'load, answered late', 'save']) {
+    const d = daemon();
+    d.seed('r1');
+    const w = await openWith(d, 'r1');
+    w.type({ body: 'mine' });
+    d.change('r1', { body: 'second' });
+    await w.told('r1');
+    const get = d.api.get;
+    const held: (() => void)[] = [];
+    d.api.get = async (url: string) => {
+      const row = await get(url);
+      if (held.length < 2) await new Promise<void>((r) => { held.push(r); });
+      return row;
+    };
+    let answer = () => {};
+    w.answers.push(how === 'save' ? 'reload' : how === 'load' ? 'yes' : new Promise((r) => { answer = () => r('yes'); }));
+    const reading = how === 'save' ? w.save() : w.v.loadNewerVersion();
+    await settle();
+    d.change('r1', { body: 'third' });
+    const told = w.told('r1');
+    await settle();
+    assert.equal(held.length, 2, how);
+    held[0]();
+    await settle();
+    held[1]();
+    await settle();
+    answer();
+    await Promise.all([reading, told]);
+    await settle();
+    assert.equal(w.v.draft.body, 'third', how);
+    assert.equal(w.v.changedElsewhere(w.v.draft), false, how);
+    assert.equal(w.v.isDirty(w.v.draft), false, how);
+  }
 });
 
 test('the notice loads a renamed version into a tab that still lacks a credential', async () => {
