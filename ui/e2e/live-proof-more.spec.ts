@@ -49,7 +49,6 @@ test('Settings > Sharing: a share link made elsewhere', async ({ browser }) => {
     change: () => api.post(`/sessions/${id}/share`, { role: 'viewer', ttl_secs: 600 }),
     shows: async () => (await mine.count()) > 0,
     reads: async () => `${await mine.count()} links for the session`,
-    gap: 'C/76: share links send no event',
   });
   await api.post('/auth/shares/revoke-all').catch(() => undefined);
   await a.close();
@@ -202,7 +201,6 @@ test('Settings > Groups & access: a group added elsewhere', async ({ browser }) 
     change: () => api.post('/access/groups', { name }),
     shows: async () => (await list.innerText()).includes(name),
     reads: async () => `the group is ${(await list.innerText()).includes(name) ? 'listed' : 'not listed'}`,
-    gap: 'C/100: group writes send no event',
   });
   await a.close();
 });
@@ -218,7 +216,6 @@ test('Settings > Workspace context: the goal changed elsewhere', async ({ browse
     change: () => api.put(`/workspaces/${ws}/context`, { context_version, goal_md: 'Goal from elsewhere' }),
     shows: async () => (await goal.inputValue()) === 'Goal from elsewhere',
     reads: async () => `goal: "${await goal.inputValue()}"`,
-    gap: 'C/102: the context write sends no event',
   });
   await a.close();
 });

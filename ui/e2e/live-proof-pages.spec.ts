@@ -198,7 +198,6 @@ test('11: Settings > Sessions: a session started elsewhere', async ({ browser })
     change: async () => { second = (await make('Session two')).id; },
     shows: async () => (await rows.filter({ hasText: 'Session two' }).count()) > 0,
     reads: () => text(status),
-    gap: 'C/98: the page reads the list once and follows no session event',
   });
   for (const id of [first.id, second]) await api.del(`/sessions/${id}`).catch(() => undefined);
   await a.close();
@@ -255,7 +254,6 @@ test('11: Plugins: a helper that crashed', async ({ browser }) => {
       },
       shows: async () => /Error|isn.t running/.test(await row.innerText()),
       reads: () => text(row.locator('.pname')),
-      gap: 'C/68: a helper that exits sends no event',
     });
     await a.close();
   } finally {
