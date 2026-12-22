@@ -54,8 +54,12 @@
   /** Calls were recorded while this is open: new totals, no loading state, and
    *  a failed read keeps the ones shown. */
   async function refreshQuietly(): Promise<void> {
-    if (loading) return;
-    const gen = generation;
+    if (loading) {
+      // The read on the wire may predate the call: ask once it has landed.
+      setTimeout(() => void refreshQuietly(), 500);
+      return;
+    }
+    const gen = ++generation;
     try {
       const next = await mcpCpApi.cpStats();
       if (gen !== generation) return;

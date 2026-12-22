@@ -117,7 +117,12 @@
    *  and its result stay, and a failed read keeps the rows. */
   async function refreshTools(): Promise<void> {
     const id = selectedServerId;
-    if (!id || loading) return;
+    if (!id || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (loading) {
+      // The read on the wire may predate the change: ask once it has landed.
+      setTimeout(() => void refreshTools(), 500);
+      return;
+    }
     const generation = toolsGeneration;
     const before = tools;
     try {
