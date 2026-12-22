@@ -1,6 +1,6 @@
 {
   "productName": "Otto",
-  "version": "0.8.6-rc.10",
+  "version": "0.8.6-rc.11",
   "identifier": "com.otto.app",
   "app": {
     "windows": [

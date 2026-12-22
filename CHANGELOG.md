@@ -9,19 +9,24 @@ from this file (`packaging/release-manifest.py notes`).
 
 #### 0.8.6-rc.11
 
-- **Factory works with any repository.** Search every repository you have, paste a path, or use **Browse…** to pick a folder. A folder outside Git works too, and the page says what that means: agents change its files directly, with no branch and no pull request.
+- **Factory works with any repository.** Otto offers the repositories it finds in your home folder and in every workspace, and you can add more folders to search. Search by any words of the name, paste a path, or use **Browse…** to pick a folder. A folder outside Git works too, and the page says what that means: agents change its files directly, with no branch and no pull request.
 - **Make your own flows.** **Factory → Flows → New flow** starts from a copy of any flow. Change its steps, models, limits, checks and skills, and give it a `/word` shortcut that works in Threads.
 - **See and change how an item will run.** New work item shows the limits, the model for each role and the steps before you start. **Customize…** changes them for one item, and **Factory → Settings** holds the workspace defaults: a flow for each kind of work, depth, autonomy, base branch, and how many items and agents run at once.
 - **Small changes go faster, and what you approve is what runs.** Quick plans in one step and checks a single task once. Otto runs the check commands itself, the project's full test suite included, and once per version of the code. No check is dropped after you approve the plan. The pull request text is short: why, what changed, how it was tested and what is known to be open.
 - **Costs are right.** Factory counted cached tokens twice and priced newer Claude models at an older price. Each turn now counts at the price of the model that answered.
 - **Manage the queue.** Waiting items can run next, be put on hold or be started by hand. An item starts once even when Otto restarts, and cleaning up old runs in Storage no longer blocks the queue.
 - **Know when a run needs you.** Otto sends a notice when a work item or a flow run needs you or fails. Factory shows a count in the sidebar, and Threads marks the run. An open work item stays up to date however you opened it.
-- **Clearer results.** Failures, plans, checks and reviews are explained in plain words. A failed or stopped item offers **Continue** or **Try again**.
+- **What you approve is what runs.** The plan shows each task with its files and what has to pass, and Otto runs those checks itself, the full test suite included. A finding you accept as a known issue shows as one in the result and in the pull request.
+- **Small work finishes sooner.** **Quick** plans in one step, checks once, and writes a short summary. A command that already ran on the same files is not run again.
+- **See retries and the real cost.** A task that is built again says which attempt it is on and why. Costs use the prices of the model that answered and count cached tokens once; before, a run could show almost double.
+- **Always a next step.** Failures are explained in plain words. A failed item offers **Continue**, a stopped one **Start over**, and work that a restart interrupted carries on by itself when that is safe.
+- **Only you answer for yourself.** An agent can no longer answer a run's questions, stop it, or open its pull request without your approval, or go past the limits of the workspace. When a provider is unavailable the queue waits and tries again, instead of failing every item.
 - **Flows moved from Threads to Factory.** Factory is now the one place to start and follow them, earlier runs included. In Threads, type `/` to hand a draft to a flow.
 - **Slack without asking, also as you.** **MCP → Tools → otto.slack_post_message → Details** has a switch for posts from the bot and one for posts from your own account. Both cover every channel and direct message. The labels now say which of the two still asks. File uploads always ask.
 - **Workflow reviews count every ruled claim.** A review no longer ends with "review incomplete — not a verdict" when the summarizer wrote a rejected claim's ID in the text instead of its own field.
 - **Room to read and type.** The globs box in **IDE → Security → Settings** and text boxes, lists and dialogs across the app show more. Text boxes grow as you type and can be resized. Long lists such as time zones, AWS regions, branches and tools can be searched. Pages fit at 120% zoom and on a phone.
 - **Go debugging says what is wrong.** When Delve is too old for your Go version, Otto says so and offers **Update Delve**, instead of only "Failed to launch".
+- **Fixes across the app.** Handing work to a goal or a scheduled task works again on pages you already opened. **Enable budget** in Usage can be clicked, the Jira comment box unlocks after you leave the page, ⌘B works in the code editor, and Insights says when a refresh failed. Links opened from Otto in a browser no longer tell the other site Otto's address.
 - **Updates are found among more releases.** Otto now checks the newest 30 releases, not 5, so an update is not missed when many were published close together.
 
 #### 0.8.6-rc.10
