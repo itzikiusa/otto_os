@@ -70,10 +70,15 @@ impl ChildFamily {
     }
 }
 
+/// The longest pause between two searches for a child's missing transcript.
+const LOOK_MAX: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Default)]
 struct Child {
     /// Its transcript, once it exists.
     path: Option<PathBuf>,
+    /// While it does not: when to look again, and the pause after that.
+    look: Option<(SystemTime, Duration)>,
     /// Length and time of the transcript at the last read.
     seen: Option<(u64, SystemTime)>,
     /// Complete lines read so far, in bytes.
@@ -250,7 +255,7 @@ impl ChildWatch {
         while !turn.is_empty() {
             let mut found = Vec::new();
             for id in turn {
-                self.refresh(&id, oldest, &mut found);
+                self.refresh(&id, now, oldest, &mut found);
             }
             turn = self.add(found);
         }
@@ -275,7 +280,7 @@ impl ChildWatch {
     }
 
     /// Catch up with one child's files.
-    fn refresh(&mut self, id: &str, oldest: SystemTime, found: &mut Vec<String>) {
+    fn refresh(&mut self, id: &str, now: SystemTime, oldest: SystemTime, found: &mut Vec<String>) {
         let (family, since) = (self.family, self.since);
         let Some(child) = self.children.get_mut(id) else {
             return;
@@ -289,6 +294,14 @@ impl ChildWatch {
             child.touched = child.touched.max(mtime);
         }
         if child.path.is_none() {
+            // Codex and Grok: the search lists whole folders.
+            if matches!(family, ChildFamily::Codex | ChildFamily::Grok) {
+                let (at, wait) = child.look.unwrap_or((now, Duration::from_secs(1)));
+                if now < at {
+                    return;
+                }
+                child.look = Some((now + wait, LOOK_MAX.min(wait * 2)));
+            }
             child.path = match family {
                 ChildFamily::Claude => crate::subagents::subagent_path(&self.parent, id),
                 ChildFamily::Codex => find_rollout(&self.parent, id),

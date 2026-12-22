@@ -441,6 +441,21 @@ fn a_codex_child_that_starts_again_right_after_an_abort_is_working() {
     assert_eq!(w.poll(f.at(57)), 0);
 }
 
+/// Looking for a rollout lists whole day folders, so not on every poll.
+#[test]
+fn a_child_whose_file_is_missing_is_looked_for_less_and_less_often() {
+    let f = Files::new();
+    f.turn(ROOT, 1, "task_started");
+    let mut w = f.codex(true);
+    f.activity(ROOT, 2, "started", KID);
+    for s in (2..=100).step_by(2) {
+        assert_eq!(w.poll(f.at(s)), 0);
+    }
+    f.turn(KID, 101, "task_started");
+    assert_eq!(w.poll(f.at(102)), 0, "looked for a moment ago");
+    assert_eq!(w.poll(f.at(162)), 1);
+}
+
 #[test]
 fn a_codex_child_of_a_child_counts_and_its_root_does_not() {
     let f = Files::new();
@@ -582,6 +597,51 @@ fn an_agy_child_that_waits_for_its_own_command_is_working() {
     assert_eq!(f.agy().poll(f.at(42)), 1);
     // Never past the silence bound.
     assert_eq!(w.poll(f.at(42) + CHILD_SILENCE), 0);
+}
+
+/// The steps of a recorded child, one look after each.
+#[test]
+fn an_agy_child_is_working_at_every_step_until_its_last_answer() {
+    let f = Files::new();
+    let mut w = f.agy();
+    f.sidecar(0, "SUBAGENT_STATE_ALIVE");
+    let calls = |name: &str| json!({"tool_calls":[{"name":name}]});
+    let steps: [(u64, &dyn Fn(u64)); 8] = [
+        (1, &|s| {
+            f.step(s, "SYSTEM_MESSAGE", "DONE", json!({"content":"task"}))
+        }),
+        (1, &|s| {
+            f.step(s, "PLANNER_RESPONSE", "DONE", calls("run_command"))
+        }),
+        (7, &|s| f.agy_starts(s, "task-2", "sleep 45")),
+        (15, &|s| f.agy_says(s)),
+        (59, &|s| {
+            f.agy_hears(
+                s,
+                "task-2",
+                "Task id \"kid/task-2\" finished with result: 0",
+            )
+        }),
+        (59, &|s| {
+            f.step(s, "PLANNER_RESPONSE", "DONE", calls("send_message"))
+        }),
+        (63, &|s| {
+            f.step(s, "GENERIC", "DONE", json!({"content":"Message sent"}))
+        }),
+        (64, &|s| f.agy_says(s)),
+    ];
+    let mut next = steps.iter().enumerate().peekable();
+    for now in (0..=80).step_by(2) {
+        let mut done = false;
+        while let Some((i, (s, write))) = next.next_if(|(_, (s, _))| *s <= now) {
+            write(*s);
+            done = i == 7;
+            // Every step is seen alone, also two of the same second.
+            assert_eq!(w.poll(f.at(now)), usize::from(!done), "after step {i}");
+        }
+        done |= next.peek().is_none();
+        assert_eq!(w.poll(f.at(now)), usize::from(!done), "second {now}");
+    }
 }
 
 #[test]
