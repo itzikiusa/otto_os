@@ -2422,6 +2422,15 @@ pub(crate) fn record_finding(
                 && (f.fingerprint == key || near_duplicate(f, &req))
         })
         .map(|f| f.id.clone());
+    // One finding stands for both: at the graver of the two severities.
+    if let Some(first) = snap.findings.iter_mut().find(|f| {
+        duplicate_of.as_ref() == Some(&f.id)
+            && f.status == FindingStatus::Unverified
+            && (req.severity as u8) < f.severity as u8
+    }) {
+        first.severity = req.severity;
+        first.updated_at = now;
+    }
     let f = ThreadFlowFinding {
         id: new_id(),
         run_id: snap.run.id.clone(),

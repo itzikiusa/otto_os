@@ -552,6 +552,9 @@ pub(crate) fn near_duplicate(finding: &ThreadFlowFinding, report: &ReportFlowFin
         .line_start
         .zip(report.line_start)
         .is_some_and(|(a, b)| a.abs_diff(b) <= 8);
+    if same_statement(finding, report) {
+        return true;
+    }
     if report.file_path.is_empty()
         || normalized_path(&finding.file_path) != normalized_path(&report.file_path)
         || !same_symbol.unwrap_or(near_line)
@@ -567,6 +570,24 @@ pub(crate) fn near_duplicate(finding: &ThreadFlowFinding, report: &ReportFlowFin
         .count();
     let union = left.len() + right.len() - overlap;
     (!left.is_empty() && left == right) || (overlap >= 3 && overlap * 5 >= union * 4)
+}
+
+/// Two reviewers saying the same about the same line, in other words. One
+/// reviewer's two findings on a line are two findings.
+fn same_statement(finding: &ThreadFlowFinding, report: &ReportFlowFindingReq) -> bool {
+    if finding.lens == report.lens
+        || report.file_path.is_empty()
+        || finding.line_start.is_none()
+        || finding.line_start != report.line_start
+        || normalized_path(&finding.file_path) != normalized_path(&report.file_path)
+    {
+        return false;
+    }
+    let (left, right) = (title_words(&finding.title), title_words(&report.title));
+    let overlap = (left.iter())
+        .filter(|word| right.binary_search(word).is_ok())
+        .count();
+    overlap >= 4 && overlap * 5 >= left.len().min(right.len()) * 3
 }
 
 fn lens_group(lens: &str) -> &str {
