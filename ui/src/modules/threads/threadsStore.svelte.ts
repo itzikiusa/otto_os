@@ -139,7 +139,7 @@ class ThreadsStore {
       p.inspectorTab === 'changes' ||
       p.inspectorTab === 'side' ||
       p.inspectorTab === 'pr' ||
-      p.inspectorTab === 'browser' || p.inspectorTab === 'flow' || p.inspectorTab === 'connections'
+      p.inspectorTab === 'browser' || p.inspectorTab === 'connections'
     ) {
       this.inspectorTab = p.inspectorTab;
     }

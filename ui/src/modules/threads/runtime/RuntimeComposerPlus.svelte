@@ -41,7 +41,7 @@
   function open(e: MouseEvent): void {
     const items: MenuItem[] = [
       ...(canImages || canFiles ? [{ label: canFiles ? (canImages ? 'Attach an image or PDF…' : 'Attach a PDF…') : 'Attach an image…', icon: 'image', hint: 'or paste / drop', action: () => pickFiles(fileEl, { images: canImages, files: canFiles }) }] : []),
-      { label: 'Attach text or code…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(fileEl) },
+      { label: 'Text or code file…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(fileEl) },
       ...(oncontext ? [{ label: 'Add workspace context…', icon: 'folder', action: oncontext }] : []),
       { label: 'Mention a file or agent', icon: 'link', hint: '@', action: onmention },
       { label: 'Insert emoji…', icon: 'smile', hint: ':', action: onemoji },

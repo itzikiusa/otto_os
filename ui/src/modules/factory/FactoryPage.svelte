@@ -1,8 +1,12 @@
 <script lang="ts">
-  // Factory (slice 1): work items that move spec → plan → build → verify →
-  // review → ship, each one run by agents behind one otto-flows run.
-  //   #/factory        the triage queue (or the Board, remembered per device)
-  //   #/factory/<id>   one work item
+  // Factory: work items that move spec → plan → build → verify → review →
+  // ship, each one run by agents behind one otto-flows run.
+  //   #/factory                  Work: the queue (or the board, remembered per device)
+  //   #/factory/new              New work item (`#/factory?new=1` from a hand-over)
+  //   #/factory/flows[/<id>]     the flow library
+  //   #/factory/settings         this workspace's defaults and limits
+  //   #/factory/run/<runId>      a run Factory did not start
+  //   #/factory/<id>             one work item
   // Live: the store refetches an item on its `factory_item_updated`; this
   // page's liveQuery reloads the queue after a socket resync and every 30 s
   // only while the socket is down.
@@ -12,6 +16,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import Tabs from '../../lib/components/Tabs.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
@@ -20,39 +25,34 @@
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { nowMinute } from '../../lib/stores/now.svelte';
+  import { lsGet, lsSet } from '../../lib/storage';
   import type { FactoryItemSummary } from '../../lib/api/types';
   import { factory } from './factoryStore.svelte';
   import { boardColumns, filterItems, groupQueue, reposOf } from './factoryModel';
-  import { copyItemLink } from './factoryActions';
+  import { controlItem, copyItemLink } from './factoryActions';
+  import { factoryRoute } from './factoryRoute';
+  import EarlierRuns from './EarlierRuns.svelte';
   import FactoryQueue from './FactoryQueue.svelte';
   import FactoryBoard from './FactoryBoard.svelte';
   import FactoryItemPage from './FactoryItemPage.svelte';
-  import NewItemModal from './NewItemModal.svelte';
+  import FlowsTab from './FlowsTab.svelte';
+  import NewItemPage from './NewItemPage.svelte';
+  import RunPage from './RunPage.svelte';
+  import SettingsTab from './SettingsTab.svelte';
 
   const VIEW_KEY = 'otto.factory.view';
-  let view = $state<'queue' | 'board'>(readView());
-  function readView(): 'queue' | 'board' {
-    try {
-      return localStorage.getItem(VIEW_KEY) === 'board' ? 'board' : 'queue';
-    } catch {
-      return 'queue';
-    }
-  }
+  const uid = $props.id();
+  let view = $state<'queue' | 'board'>(lsGet(VIEW_KEY) === 'board' ? 'board' : 'queue');
   function setView(v: 'queue' | 'board'): void {
     view = v;
-    try {
-      localStorage.setItem(VIEW_KEY, v);
-    } catch {
-      /* private mode: remembered for this visit */
-    }
+    lsSet(VIEW_KEY, v);
   }
 
   let q = $state('');
   let repo = $state<string | null>(null);
   let mine = $state(false);
-  let creating = $state(false);
 
-  const openId = $derived(router.module === 'factory' ? (router.parts[1] ?? null) : null);
+  const route = $derived(factoryRoute(router.parts));
   const wid = $derived(ws.currentId);
   const loadedHere = $derived(factory.listWs === wid);
   const items = $derived(loadedHere ? factory.items : []);
@@ -64,12 +64,18 @@
   const repos = $derived(reposOf(items));
   const filtered = $derived(!!repo || mine || !!q.trim());
   const empty = $derived(loadedHere && factory.listLoaded && items.length === 0);
+  const canEdit = $derived(auth.can('agents', 'edit'));
+
+  // `?new=1` is the hand-over's address; the form has its own.
+  $effect(() => {
+    if (route.view === 'new' && router.parts[1] !== 'new') router.replace('factory/new');
+  });
 
   // The queue: first load, a resync refetch, and a 30 s poll only while the
   // event socket is down (item events refresh rows through the store).
   $effect(() => {
     const id = wid;
-    if (!id || openId) return;
+    if (!id || route.view !== 'work') return;
     const poll = liveQuery({ run: (signal) => factory.loadList(id, signal), on: [], fallbackMs: 30_000 });
     return () => poll.stop();
   });
@@ -81,25 +87,29 @@
     if (id === viewWs) return;
     const was = viewWs;
     viewWs = id;
-    if (was !== null) untrack(() => { if (openId) router.go('factory'); });
+    if (was !== null) untrack(() => { if (route.view === 'item' || route.view === 'run') router.go('factory'); });
   });
 
-  const open = (id: string) => router.go(`factory/${id}`);
+  const home = (): void => router.go('factory');
+  const create = (): void => router.go('factory/new');
+  const open = (id: string): void => router.go(`factory/${encodeURIComponent(id)}`);
+  const start = (it: FactoryItemSummary): Promise<boolean> => controlItem(it, 'resume', 'Started');
   function rowMenu(e: MouseEvent, it: FactoryItemSummary): void {
     ctxMenu.show(e, [
       { label: 'Open', icon: 'external', action: () => open(it.id) },
+      ...(it.state === 'queued' ? [{ label: 'Start now', icon: 'play', action: () => void start(it) }] : []),
       { label: 'Copy link', icon: 'link', action: () => void copyItemLink(it.id) },
     ]);
   }
   function filterMenu(e: MouseEvent): void {
-    const items: MenuItem[] = [
+    const menu: MenuItem[] = [
       { label: 'Everyone’s items', checked: !mine, action: () => (mine = false) },
       { label: 'Only mine', checked: mine, action: () => (mine = true) },
       { separator: true },
       { label: 'All repositories', checked: repo === null, action: () => (repo = null) },
       ...repos.map((r) => ({ label: r.name, checked: repo === r.id, action: () => (repo = r.id) })),
     ];
-    ctxMenu.show(e, items, { maxVisible: 12, filter: repos.length > 8, filterPlaceholder: 'Filter repositories' });
+    ctxMenu.show(e, menu, { maxVisible: 12, filter: repos.length > 8, filterPlaceholder: 'Filter repositories' });
   }
   function clearFilters(): void {
     q = '';
@@ -107,82 +117,112 @@
     mine = false;
   }
 
+  const TABS = [
+    { id: 'work', label: 'Work', testid: 'factory-tab-work' },
+    { id: 'flows', label: 'Flows', testid: 'factory-tab-flows' },
+    { id: 'settings', label: 'Settings', testid: 'factory-tab-settings' },
+  ] as const;
+  type TabId = (typeof TABS)[number]['id'];
+  const tab = $derived<TabId>(route.view === 'flows' || route.view === 'settings' ? route.view : 'work');
+
   $effect(() =>
     registry.register('factory', [
-      { id: 'factory.new', title: 'New work item…', group: 'Factory', keywords: 'factory create feature bug build agents', run: () => (creating = true) },
-      { id: 'factory.queue', title: 'Show the queue', group: 'Factory', keywords: 'factory list triage', run: () => { setView('queue'); router.go('factory'); } },
-      { id: 'factory.board', title: 'Show the board', group: 'Factory', keywords: 'factory columns kanban stages', run: () => { setView('board'); router.go('factory'); } },
+      { id: 'factory.new', title: 'New work item…', group: 'Factory', keywords: 'factory create feature bug build agents', run: create },
+      { id: 'factory.queue', title: 'Show the queue', group: 'Factory', keywords: 'factory list triage work', run: () => { setView('queue'); home(); } },
+      { id: 'factory.board', title: 'Show the board', group: 'Factory', keywords: 'factory columns kanban stages', run: () => { setView('board'); home(); } },
+      { id: 'factory.flows', title: 'Show flows', group: 'Factory', keywords: 'factory flow library steps models custom', run: () => router.go('factory/flows') },
+      { id: 'factory.settings', title: 'Factory settings', group: 'Factory', keywords: 'factory limits parallel models defaults repositories folders', run: () => router.go('factory/settings') },
     ]),
   );
 </script>
 
 <div class="factory">
-  {#if openId}
-    {#key openId}
-      <FactoryItemPage id={openId} onback={() => router.go('factory')} />
+  {#if route.view === 'item'}
+    {#key route.id}
+      <FactoryItemPage id={route.id} onback={home} />
     {/key}
+  {:else if route.view === 'run' && wid}
+    {#key route.id}<RunPage id={route.id} onback={home} />{/key}
+  {:else if route.view === 'new' && wid}
+    {#key wid}<NewItemPage workspaceId={wid} onback={home} oncreated={open} />{/key}
   {:else}
     <PageHeader title="Factory" icon="layers">
       {#snippet tabs()}
-        <div class="segmented" role="group" aria-label="View">
-          <button type="button" class:active={view === 'queue'} aria-pressed={view === 'queue'} onclick={() => setView('queue')}>Queue</button>
-          <button type="button" class:active={view === 'board'} aria-pressed={view === 'board'} onclick={() => setView('board')}>Board</button>
-        </div>
+        <Tabs tabs={TABS} value={tab} onchange={(t: TabId) => router.go(t === 'work' ? 'factory' : `factory/${t}`)} label="Factory" idBase={uid} />
       {/snippet}
       {#snippet actions()}
-        {#if !empty}
-          <label class="input-group f-search">
-            <Icon name="search" size={13} />
-            <input type="search" placeholder="Search" aria-label="Search work items" dir="auto" bind:value={q} />
-          </label>
-          <button type="button" class="btn small" data-icon="filter" data-label="Filter" aria-label="Filter work items" title="Filter by repository or owner" aria-haspopup="menu" onclick={filterMenu}>
-            <Icon name="filter" size={13} />{#if !viewport.isPhone}{repo || mine ? 'Filtered' : 'Filter'}{/if}
-          </button>
-          {#if wid}<button type="button" class="btn small primary" data-testid="factory-new" onclick={() => (creating = true)}>New work item</button>{/if}
-        {/if}
+        {#if tab === 'work' && !empty && wid}<button type="button" class="btn small primary" data-testid="factory-new" onclick={create}>New work item</button>{/if}
       {/snippet}
     </PageHeader>
-    <PageBody width={view === 'board' ? 'full' : 'readable'}>
+    <div class="f-panel" role="tabpanel" id="{uid}-panel-{tab}" aria-labelledby="{uid}-tab-{tab}">
       {#if !wid}
-        <EmptyState variant="page" icon="layers" title="No workspace" body="Work items belong to a workspace." />
+        <PageBody><EmptyState variant="page" icon="layers" title="No workspace" body="Work items belong to a workspace." /></PageBody>
+      {:else if tab === 'flows'}
+        {#key wid}<FlowsTab workspaceId={wid} id={route.id || null} {canEdit} />{/key}
+      {:else if tab === 'settings'}
+        {#key wid}<SettingsTab workspaceId={wid} {canEdit} />{/key}
       {:else}
-        <LoadState
-          what="work items"
-          variant="page"
-          loading={factory.listLoading || !loadedHere}
-          error={loadedHere ? factory.listError : null}
-          empty={items.length === 0}
-          onretry={() => wid && void factory.loadList(wid)}
-        >
-          {#snippet emptyView()}
-            <EmptyState variant="page" icon="layers" title="No work items yet" body="Describe a change and agents take it from spec to a pull request, asking you at each gate." actionLabel="New work item" onaction={() => (creating = true)} />
-          {/snippet}
-          {#if filtered && !shown.length}
-            <EmptyState variant="panel" icon="search" title="No work items match" body="Try another search or show every repository." actionLabel="Clear filters" actionKind="secondary" onaction={clearFilters} />
-          {:else if view === 'board'}
-            <FactoryBoard {columns} onopen={open} onmenu={rowMenu} />
-          {:else}
-            <FactoryQueue {groups} onopen={open} onmenu={rowMenu} />
+        <PageBody width={view === 'board' ? 'full' : 'readable'}>
+          {#if !empty && loadedHere && factory.listLoaded}
+            <div class="f-tools">
+              <div class="segmented" role="group" aria-label="View">
+                <button type="button" class:active={view === 'queue'} aria-pressed={view === 'queue'} onclick={() => setView('queue')}>Queue</button>
+                <button type="button" class:active={view === 'board'} aria-pressed={view === 'board'} onclick={() => setView('board')}>Board</button>
+              </div>
+              <span class="f-gap"></span>
+              <label class="input-group f-search">
+                <Icon name="search" size={13} />
+                <input type="search" placeholder="Filter work items" aria-label="Filter work items by text" dir="auto" bind:value={q} />
+              </label>
+              <button type="button" class="btn small" aria-label="Filter work items" title="Filter by repository or owner" aria-haspopup="menu" onclick={filterMenu}>
+                <Icon name="filter" size={13} />{#if !viewport.isPhone}{repo || mine ? 'Filtered' : 'Filter'}{/if}
+              </button>
+            </div>
           {/if}
-        </LoadState>
+          <LoadState what="work items" variant="page" loading={factory.listLoading || !loadedHere} error={loadedHere ? factory.listError : null} empty={items.length === 0} onretry={() => wid && void factory.loadList(wid)}>
+            {#snippet emptyView()}
+              <EmptyState variant="page" icon="layers" title="No work items yet" body="Describe a change and agents take it from spec to a pull request, asking you at each gate." actionLabel="New work item" onaction={create} />
+            {/snippet}
+            {#if filtered && !shown.length}
+              <EmptyState variant="panel" icon="search" title="No work items match" body="Try another search or show every repository." actionLabel="Clear filters" actionKind="secondary" onaction={clearFilters} />
+            {:else if view === 'board'}
+              <FactoryBoard {columns} onopen={open} onmenu={rowMenu} />
+            {:else}
+              <FactoryQueue {groups} onopen={open} onmenu={rowMenu} onstart={(it) => void start(it)} />
+            {/if}
+          </LoadState>
+          {#key wid}<EarlierRuns workspaceId={wid} onopen={(id) => router.go(`factory/run/${encodeURIComponent(id)}`)} />{/key}
+        </PageBody>
       {/if}
-    </PageBody>
+    </div>
   {/if}
 </div>
 
-{#if creating && wid}
-  <NewItemModal workspaceId={wid} onclose={() => (creating = false)} oncreated={(id) => { creating = false; open(id); }} />
-{/if}
-
 <style>
-  .factory {
+  .factory,
+  .f-panel {
     display: flex;
     flex-direction: column;
-    height: 100%;
-    min-height: 0;
+    min-block-size: 0;
+    min-inline-size: 0;
+  }
+  .factory {
+    block-size: 100%;
+  }
+  .f-panel {
+    flex: 1;
+  }
+  .f-tools {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    padding-block-end: var(--sp-5);
+  }
+  .f-gap {
+    flex: 1;
   }
   .f-search {
-    inline-size: 200px;
-    max-inline-size: 40vw;
+    flex: 0 1 220px;
+    min-inline-size: 0;
   }
 </style>

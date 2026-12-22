@@ -133,6 +133,10 @@
   const revision = $derived(repo ? git.liveRev[repo.id] : undefined);
   const stats = $derived(changeStats(status ? changeCount(status) : undefined, totals, status ? changeNoun(status) : 'file'));
   const branch = $derived(status?.branch || null);
+  function openBranches(): void {
+    const id = repo?.id;
+    if (repo && branchEl) void openBranchMenu(branchEl, repo, () => repo?.id === id);
+  }
   const forge = $derived(forgeLabel(repo));
   const pr = $derived(threadPrs.prFor(repo, branch));
   const action = $derived(
@@ -439,10 +443,9 @@
   <div class="dc-group">
     {#if repo}
       <div class="dc-line">
-        <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch" data-testid="details-branch" onclick={() => { const id = repo.id; if (branchEl) void openBranchMenu(branchEl, repo, () => repo?.id === id); }}>
+        <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch: {branch ?? 'detached HEAD'}" data-testid="details-branch" onclick={openBranches}>
           <Icon name="branch" size={14} />
           <span class="dc-label mono" dir="ltr">{branch ?? 'Detached HEAD'}</span>
-          <Icon name="chevronDown" size={12} />
         </button>
         {#if branch}
           <button
@@ -455,6 +458,8 @@
             <Icon name="copy" size={12} />
           </button>
         {/if}
+        <!-- The row's own ▾, in one column with Open in ▾ and Commit ▾; the row button is the one the keyboard reaches. -->
+        <button type="button" class="icon-btn dc-more" tabindex="-1" aria-hidden="true" aria-label="Switch branch" title="Switch branch" onclick={openBranches}><Icon name="chevronDown" size={12} /></button>
       </div>
       {#if action.kind !== 'none' && !agents}
       <div class="dc-line">

@@ -1,10 +1,8 @@
 <script lang="ts">
-  // Flow Monitor › Steps: the phases and how each went. Every agent and its
-  // thread is in the flow's story, the root thread's body (FlowStory).
+  // Run › Steps: the phases and how each went. Every agent and its thread is
+  // in the run's history, the tab's other view (FlowStory).
   import type { FlowRunSnapshot } from '../../../lib/api/types';
   import FlowBadge from './FlowBadge.svelte';
-  import { flowRunState } from './flowRunState.svelte';
-  import FlowThreadLink from './FlowThreadLink.svelte';
   import { flowActivity, taskProgress } from './flowCapacity';
   import { durationLabel, isTaskStep, stagesShown, stepMeta } from './flowModel';
 
@@ -14,10 +12,9 @@
   const progress = $derived(taskProgress(snap));
 </script>
 
-<p class="fav-story"><span>{activity || 'Every agent’s thread is in the flow’s history.'}</span><FlowThreadLink sessionId={snap.run.root_session_id} label="Open history" testid="flow-open-story" beforeopen={() => flowRunState.show(snap.run.id, 'history')} /></p>
+{#if activity}<p class="fav-activity">{activity}</p>{/if}
 
 {#if stages.shown.length > 0}
-  <h4 class="fav-h">Steps</h4>
   <ol class="fav-steps" data-testid="flow-steps">
     {#each stages.shown as s (s.id)}
       <li class="fav-step" class:now={s.id === snap.run.current_step_id}>
@@ -45,14 +42,6 @@
 {/if}
 
 <style>
-  .fav-h {
-    margin: 0 0 6px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--text-dim);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-  }
   .fav-steps {
     list-style: none;
     margin: 0 0 12px;
@@ -124,11 +113,7 @@
     padding-inline-start: 24px;
     overflow-wrap: anywhere;
   }
-  .fav-story {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
+  .fav-activity {
     margin: 0 0 10px;
     font-size: var(--fs-xs);
     color: var(--text-dim);

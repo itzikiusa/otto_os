@@ -1,21 +1,19 @@
-// Thread Flows' live store: presets, and one FlowRunSnapshot per run the
-// Threads UI shows. Zero polling: every `thread_flow_updated` event is applied
+// Flow runs' live store: the flows (presets), and one FlowRunSnapshot per run
+// Factory shows. Zero polling: every `thread_flow_updated` event is applied
 // to its snapshot at once (flowModel.applyFlowEvent returns a new object —
 // the raw state is replaced, never mutated); an event it can't apply, and a
 // socket resync (events may have been lost), refetch that run's snapshot.
-// Loaded only with the lazy flow components, so page:threads never carries it.
+// Loaded only with the lazy run pages, so no page's first paint carries it.
 import { appLive, onLive, type LiveEvent } from '../../../lib/live';
 import { loadErrorText } from '../../../lib/loadError';
 import { syncResource } from '../../../lib/resourceSync';
 import * as flowsApi from '../../../lib/api/thread-flows';
-import type { AddFlowCheckReq, FlowControlAction, FlowPreset, FlowRunSnapshot, FlowRunStatus, StartThreadFlowReq, ThreadFlowCheck, ThreadFlowRun, UpdateFlowCheckReq } from '../../../lib/api/types';
-import { runtimeThreads } from '../../threads/runtime/runtimeThreads.svelte';
-import { applyFlowEvent, defaultMonitorTab, type FlowEvent, type MonitorTab } from './flowModel';
-import { flowRunState } from './flowRunState.svelte';
+import type { AddFlowCheckReq, FlowControlAction, FlowPreset, FlowRunSnapshot, StartThreadFlowReq, ThreadFlowCheck, UpdateFlowCheckReq } from '../../../lib/api/types';
+import { applyFlowEvent, type FlowEvent, type MonitorTab } from './flowModel';
 
-const sessionRef = (r: ThreadFlowRun) => ({
-  runId: r.id, rootSessionId: r.root_session_id ?? null, status: r.status, presetName: r.preset_name, createdAt: r.created_at, updatedAt: r.updated_at,
-});
+/** The run page's views that share a tab with another one. */
+export type FlowView = 'run' | 'graph' | 'history' | 'report';
+const VIEW_TAB: Record<FlowView, MonitorTab> = { run: 'overview', graph: 'tasks', history: 'agents', report: 'summary' };
 
 class ThreadFlowsStore {
   presets = $state.raw<FlowPreset[]>([]);
@@ -23,31 +21,21 @@ class ThreadFlowsStore {
   presetsError = $state<string | null>(null);
   /** runId → snapshot. */
   snapshots = $state.raw<Record<string, FlowRunSnapshot>>({});
-  /** session id (a flow's root thread, or one of its worker threads) → its run id. */
-  bySession = $state.raw<Record<string, string>>({});
-  /** sessionId → lookup status ('loading' | 'error:…') for Flow Monitor feedback. */
-  sessionLookup = $state.raw<Record<string, { loading: boolean; error: string | null }>>({});
   /** runId → why its last (re)fetch failed; cleared by the next good one. */
   runErrors = $state.raw<Record<string, string>>({});
-  /** runId → the Flow Monitor's open view (the banner's badges jump to one). */
+  /** runId → the run page's open tab. Only a person's navigation changes it, never an event. */
   monitorTabs = $state.raw<Record<string, MonitorTab>>({});
+  /** `${runId}:${tab}` → the second view of that tab is open (Graph, History, Report). */
+  private alternates = $state.raw<Record<string, boolean>>({});
   /** `${runId}:${questionId}` → an answer typed but not sent yet. */
   answerDrafts = $state.raw<Record<string, string>>({});
   /** runId → how many findings the Review tab showed last (its "new" count). */
   seenFindings = $state.raw<Record<string, number>>({});
   private presetsFor: string | null | undefined = undefined;
-  /** Sessions whose runs were looked up (sessionId → workspaceId). */
-  private watched = new Map<string, string>();
-  /** Plain non-reactive in-flight & failed lookup sets so reading them never
-   *  subscribes a caller's $effect to `sessionLookup` (prevents auto-retry loops). */
-  private lookupsInFlight = new Set<string>();
-  private failedLookups = new Map<string, string>();
   private loading = new Map<string, Promise<FlowRunSnapshot | null>>();
   /** Events that arrived while their run was being (re)fetched: replayed in
    *  order onto the fetched snapshot, which may predate them. */
   private pending = new Map<string, FlowEvent[]>();
-  /** Workspaces whose recent runs seeded the threads' flow status (`seedActiveRuns`). */
-  private seeded = new Set<string>();
   private offs: (() => void)[] = [];
 
   /** Subscribe once, on first use. */
@@ -59,16 +47,25 @@ class ThreadFlowsStore {
     );
   }
 
-  snapshotFor(sessionId: string | null | undefined): FlowRunSnapshot | null {
-    const id = sessionId ? this.bySession[sessionId] : undefined;
-    return id ? (this.snapshots[id] ?? null) : null;
-  }
-
   tabFor(runId: string | null | undefined): MonitorTab {
-    return (runId && this.monitorTabs[runId]) || defaultMonitorTab(runId ? this.snapshots[runId] : null);
+    return (runId && this.monitorTabs[runId]) || 'overview';
   }
   setTab(runId: string, tab: MonitorTab): void {
     if (this.monitorTabs[runId] !== tab) this.monitorTabs = { ...this.monitorTabs, [runId]: tab };
+  }
+
+  /** The tab shows its second view: Tasks its graph, Steps the history, Summary the report. */
+  alternate(runId: string, tab: MonitorTab): boolean {
+    return this.alternates[`${runId}:${tab}`] === true;
+  }
+  setAlternate(runId: string, tab: MonitorTab, on: boolean): void {
+    if (this.alternate(runId, tab) !== on) this.alternates = { ...this.alternates, [`${runId}:${tab}`]: on };
+  }
+  /** Open one view of a run, on the tab that holds it. */
+  show(runId: string, view: FlowView): void {
+    const tab = VIEW_TAB[view];
+    if (view !== 'run') this.setAlternate(runId, tab, true);
+    this.setTab(runId, tab);
   }
 
   answerDraft(runId: string, questionId: string): string {
@@ -92,22 +89,7 @@ class ThreadFlowsStore {
     if (typeof ev.run_id !== 'string') return;
     this.pending.get(ev.run_id)?.push(ev);
     const cur = this.snapshots[ev.run_id];
-    if (!cur) {
-      const sid = ev.root_session_id;
-      // A run we don't hold: its thread's row still shows the live status
-      // (unless the thread's held run — newer — speaks for it)…
-      if (sid && !this.bySession[sid] && ev.kind === 'run' && typeof ev.payload?.status === 'string') {
-        flowRunState.sync(sid, {
-          runId: ev.run_id, rootSessionId: sid, status: ev.payload.status as FlowRunStatus,
-          presetName: typeof ev.payload.preset_name === 'string' ? ev.payload.preset_name : undefined,
-          createdAt: typeof ev.payload.created_at === 'string' ? ev.payload.created_at : undefined,
-          updatedAt: typeof ev.payload.updated_at === 'string' ? ev.payload.updated_at : undefined,
-        }, true);
-      }
-      // …and it is fetched when it belongs to a thread on screen.
-      if (sid && this.watched.has(sid)) void this.loadRun(ev.run_id);
-      return;
-    }
+    if (!cur) return; // a run nobody opened
     const next = applyFlowEvent(cur, ev);
     if (next === null) void this.loadRun(ev.run_id);
     else if (next !== cur) this.put(next);
@@ -115,20 +97,6 @@ class ThreadFlowsStore {
 
   private put(snap: FlowRunSnapshot): void {
     this.snapshots = { ...this.snapshots, [snap.run.id]: snap };
-    const sid = snap.run.root_session_id;
-    const ref = sessionRef(snap.run);
-    if (sid) {
-      const prev = this.snapshots[this.bySession[sid] ?? ''];
-      // The newest run of a thread wins.
-      if (!prev || prev.run.created_at <= snap.run.created_at) {
-        if (this.bySession[sid] !== snap.run.id) this.bySession = { ...this.bySession, [sid]: snap.run.id };
-      }
-    }
-    for (const [mappedSid, mappedRunId] of Object.entries(this.bySession)) {
-      if (mappedRunId === snap.run.id) {
-        flowRunState.sync(mappedSid, ref);
-      }
-    }
   }
 
   /** Refetch one run (coalesced). Null when it failed (`errorFor` says why). */
@@ -167,72 +135,9 @@ class ThreadFlowsStore {
     return p;
   }
 
-  /** Find a thread's latest run (once per thread; events keep it fresh after).
-   *  A flow's worker thread (`meta.run_id`, not `flow_root`) shows its run. */
-  async ensureForSession(workspaceId: string, sessionId: string, force = false): Promise<void> {
-    this.live();
-    if (this.lookupsInFlight.has(sessionId)) return;
-    if (!force && (this.watched.has(sessionId) || this.failedLookups.has(sessionId))) return;
-    this.lookupsInFlight.add(sessionId);
-    this.failedLookups.delete(sessionId);
-    // Watched before the lookup: a run event that lands meanwhile loads its run.
-    this.watched.set(sessionId, workspaceId);
-    this.sessionLookup = { ...this.sessionLookup, [sessionId]: { loading: true, error: null } };
-    try {
-      const meta = runtimeThreads.get(sessionId)?.meta;
-      const workerRun = meta && meta.flow_root !== true && typeof meta.run_id === 'string' ? meta.run_id : null;
-      const runId = workerRun ?? (await flowsApi.listFlowRuns(workspaceId, { session_id: sessionId, limit: 1 })).runs[0]?.id;
-      if (runId) {
-        const snap = await this.loadRun(runId);
-        if (!snap) throw new Error(this.runErrors[runId] ?? 'Couldn’t load the flow snapshot');
-        if (this.bySession[sessionId] !== runId && snap.run.root_session_id !== sessionId) {
-          this.bySession = { ...this.bySession, [sessionId]: runId };
-          flowRunState.sync(sessionId, sessionRef(snap.run));
-        }
-      }
-      this.sessionLookup = { ...this.sessionLookup, [sessionId]: { loading: false, error: null } };
-    } catch (e) {
-      // Track failed sessions separately: normal renders stay on a stable Retry
-      // state without re-requesting, while reconnect (`resync`) retries them.
-      this.failedLookups.set(sessionId, workspaceId);
-      this.sessionLookup = { ...this.sessionLookup, [sessionId]: { loading: false, error: loadErrorText(e) } };
-    } finally {
-      this.lookupsInFlight.delete(sessionId);
-    }
-  }
-
-  /** A cold sidebar: ONE lean list of the workspace's recent runs marks the
-   *  threads that host a flow with its status (no snapshots); run events keep
-   *  it live after. Once per workspace (a failure lets the next call retry). */
-  async seedActiveRuns(workspaceId: string, force = false): Promise<void> {
-    if (this.seeded.has(workspaceId) && !force) return;
-    this.seeded.add(workspaceId);
-    this.live();
-    const before = { ...flowRunState.bySession };
-    try {
-      const { runs } = await flowsApi.listFlowRuns(workspaceId, { limit: 20 });
-      const done = new Set<string>();
-      for (const r of runs) {
-        const sid = r.root_session_id;
-        // Newest first: a thread's latest run wins; a held snapshot is fresher.
-        if (!sid || done.has(sid)) continue;
-        done.add(sid);
-        if (!this.bySession[sid] && flowRunState.bySession[sid] === before[sid]) {
-          flowRunState.sync(sid, sessionRef(r));
-        }
-      }
-    } catch {
-      this.seeded.delete(workspaceId);
-    }
-  }
-
-  /** Events may have been lost: refetch every held run, re-check every
-   *  watched thread for a newer run, retry failed lookups and preset loads. */
+  /** Events may have been lost: refetch every held run, retry a failed flow list. */
   resync(): void {
     for (const id of Object.keys(this.snapshots)) void this.loadRun(id);
-    // Every looked-up thread is watched (failed ones too): a newer run may have started.
-    for (const [sid, wid] of this.watched) void this.ensureForSession(wid, sid, true);
-    for (const wid of this.seeded) void this.seedActiveRuns(wid, true);
     if (this.presetsError && this.presetsFor !== undefined) void this.loadPresets(this.presetsFor, true);
   }
 
@@ -301,7 +206,6 @@ class ThreadFlowsStore {
   async start(workspaceId: string, req: StartThreadFlowReq): Promise<FlowRunSnapshot> {
     this.live();
     const snap = await flowsApi.startFlowRun(workspaceId, req);
-    if (snap.run.root_session_id) this.watched.set(snap.run.root_session_id, workspaceId);
     this.put(snap);
     return snap;
   }

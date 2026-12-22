@@ -1,8 +1,7 @@
 <script lang="ts">
   import type { FlowRunSnapshot } from '../../../lib/api/types';
-  import { announceShown } from '../../../lib/announce.svelte';
   import { plural } from '../../../lib/plural';
-  import type { FlowView } from './flowRunState.svelte';
+  import type { FlowView } from './threadFlowsStore.svelte';
   import { inventory, speedGoal, type GraphTarget } from './factoryModel';
   import { linkedLimit } from './flowCapacity.svelte';
   import { durationLabel, needsYou, runMeta, type MonitorTab } from './flowModel';
@@ -68,9 +67,6 @@
       <i aria-hidden="true" style:--portion={Math.min(100, 100 * (performance ? info.candidates.length : info.confirmed.length) / (info.count || snap.findings.length || 1)) + '%'}></i>
     </button>
   </div>
-  {#if run.error_message}
-    <div class="notice" class:problem={run.status === 'failed'} use:announceShown={run.error_message} dir="auto">{run.error_message}</div>
-  {/if}
   <div class="split">
     <div class="workers">
       <div class="line">
@@ -181,14 +177,12 @@
   .entry b { flex-shrink: 0; font-weight: 500; }
   .text-link { padding-inline: 0; color: var(--accent-text); }
   .text-link:hover { text-decoration: underline; }
-  p, .notice { margin: 8px 0; line-height: 1.5; overflow-wrap: anywhere; }
+  p { margin: 8px 0; line-height: 1.5; overflow-wrap: anywhere; }
   .why { font-size: var(--fs-xs); }
-  .notice, .attention { padding: 10px; border-radius: var(--radius-m); background: var(--accent-soft); color: var(--accent-text); }
-  .attention { inline-size: 100%; margin-block: 6px; color: var(--warning); background: var(--warning-soft); }
+  .attention { padding: 10px; border-radius: var(--radius-m); inline-size: 100%; margin-block: 6px; color: var(--warning); background: var(--warning-soft); }
   .attention .ellipsis { flex: 1; min-inline-size: 0; }
   .attention:hover { text-decoration: underline; }
   .warn { color: var(--warning); }
-  .problem { color: var(--danger); background: var(--danger-soft); }
   .direction, .finished { border-block-start: 1px solid var(--border); padding-block-start: 10px; }
   summary { cursor: pointer; color: var(--text-dim); }
   @container factory (max-width: 580px) { .split { grid-template-columns: minmax(0, 1fr); } }

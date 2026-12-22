@@ -7,7 +7,7 @@ import { linkedChildren } from '../src/modules/threads/runtime/council.ts';
 import { openDescendants } from '../src/modules/threads/threadClosePlan.ts';
 import type { RuntimeSession } from '../src/lib/api/types';
 
-const { threadOrigin, threadParentId, originGroups, EMBEDDED_THREAD_SOURCES } = loadSource(
+const { threadOrigin, threadParentId, originGroups, factoryRunId, EMBEDDED_THREAD_SOURCES } = loadSource(
   new URL('../src/modules/threads/threadOrigins.ts', import.meta.url),
   {},
   {},
@@ -37,21 +37,28 @@ test('embedded and background sources are helpers (one notion with the session b
   assert.equal(threadOrigin(row({ source: 'channel' })), 'helper');
 });
 
-test('flow roots and workers stay in main, including archived and unlinked workers', () => {
-  const newRoot = row({ surface: 'threads', flow_root: true, run_id: 'run1' });
+test('a run’s lead and its agents are Factory’s, one nested group first; the person’s own attached thread stays theirs', () => {
+  const lead = row({ surface: 'threads', flow_root: true, run_id: 'run1', read_only: false });
+  const attached = row({ surface: 'threads', flow_root: true, run_id: 'run3' });
   const legacyRoot = row({ source: 'thread_flow', run_id: 'run2', root_session_id: null });
-  const selfRoot = { id: 'root-self', title: 'x', last_active_at: '2026-11-12T10:00:00Z', archived: false, meta: { source: 'thread_flow', root_session_id: 'root-self' } };
-  const linkedWorker = row({ source: 'thread_flow', surface: 'threads', flow_root: false, run_id: 'run1', root_session_id: newRoot.id });
-  const closedWorker = { ...linkedWorker, id: 'closed-worker', archived: true };
-  const unlinkedWorker = row({ source: 'thread_flow', surface: 'threads', flow_root: false, run_id: 'run1', root_session_id: null });
-  assert.equal(threadOrigin(newRoot), 'main');
-  assert.equal(threadOrigin(legacyRoot), 'main');
-  assert.equal(threadOrigin(selfRoot), 'main');
-  assert.equal(threadOrigin(linkedWorker), 'main');
-  assert.equal(threadOrigin(unlinkedWorker), 'main');
-  assert.equal(threadOrigin(closedWorker), 'main');
-  const groups = originGroups([newRoot, legacyRoot, linkedWorker, closedWorker, unlinkedWorker]);
-  assert.equal(groups.length, 0);
+  const worker = row({ source: 'thread_flow', surface: 'threads', flow_root: false, run_id: 'run1', root_session_id: lead.id });
+  const closed = { ...worker, id: 'closed-worker', archived: true };
+  const unlinked = row({ source: 'thread_flow', surface: 'threads', flow_root: false, run_id: 'run1', root_session_id: null });
+  for (const s of [lead, legacyRoot, worker, closed, unlinked]) assert.equal(threadOrigin(s), 'factory');
+  assert.equal(threadOrigin(attached), 'main');
+  const groups = originGroups([attached, row({ source: 'personal_agent', run_id: 'r1' }), lead, legacyRoot, worker, closed, unlinked]);
+  assert.deepEqual(Array.from(groups, (g: { key: string }) => g.key), ['factory-runs', 'agent-runs']);
+  assert.equal(groups[0].label, 'Factory runs');
+  assert.equal(groups[0].nested, true);
+  assert.equal(groups[0].items.length, 5);
+});
+
+test('a thread names the run it belongs to; a personal agent’s run id is not one', () => {
+  assert.equal(factoryRunId(row({ source: 'thread_flow', run_id: 'run1' })), 'run1');
+  assert.equal(factoryRunId(row({ flow_root: true, run_id: 'run3' })), 'run3', 'an attached thread too');
+  assert.equal(factoryRunId(row({ source: 'personal_agent', run_id: 'r1' })), null);
+  assert.equal(factoryRunId(row({})), null);
+  assert.equal(factoryRunId(null), null);
 });
 
 test('groups: Agent runs first, newest first; helpers by label; main threads left out', () => {

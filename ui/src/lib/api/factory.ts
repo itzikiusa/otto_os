@@ -7,15 +7,22 @@ import type {
   FactoryControlReq,
   FactoryDiffResp,
   FactoryDirectionReq,
+  FactoryEarlierRun,
   FactoryGateReq,
   FactoryItemDetail,
   FactoryItemSummary,
   FactoryPatchReq,
+  FactoryPreview,
+  FactoryPreviewReq,
   FactoryPrPreview,
   FactoryPullRequestReq,
+  FactoryReposResp,
+  FactorySettings,
+  FactorySettingsResp,
 } from './types';
 
 const enc = encodeURIComponent;
+const inWs = (wid: string, rest: string): string => `/workspaces/${enc(wid)}/factory/${rest}`;
 const item = (id: string): string => `/factory/items/${enc(id)}`;
 
 export function listFactoryItems(
@@ -61,4 +68,28 @@ export function openFactoryPr(id: string, req: FactoryPullRequestReq): Promise<F
 /** Only when the item is done / stopped / failed; archives it (never the flow run, branch or PR). */
 export function deleteFactoryItem(id: string): Promise<{ deleted: true }> {
   return api.del(item(id));
+}
+
+/** Repositories registered here, in the other workspaces the person can open,
+ *  and found on this Mac. `q` is matched on the daemon, before `limit`. */
+export function listFactoryRepos(workspaceId: string, q: { q?: string; limit?: number } = {}, signal?: AbortSignal): Promise<FactoryReposResp> {
+  const p = new URLSearchParams();
+  if (q.q) p.set('q', q.q);
+  if (q.limit) p.set('limit', String(q.limit));
+  const qs = p.toString();
+  return api.get(inWs(workspaceId, `repos${qs ? `?${qs}` : ''}`), signal);
+}
+/** What a create would run. Creates nothing. */
+export function previewFactoryItem(workspaceId: string, req: FactoryPreviewReq, signal?: AbortSignal): Promise<FactoryPreview> {
+  return api.post(inWs(workspaceId, 'preview'), { request: '', ...req }, signal);
+}
+export function getFactorySettings(workspaceId: string, signal?: AbortSignal): Promise<FactorySettingsResp> {
+  return api.get(inWs(workspaceId, 'settings'), signal);
+}
+export function putFactorySettings(workspaceId: string, settings: FactorySettings): Promise<FactorySettingsResp> {
+  return api.put(inWs(workspaceId, 'settings'), settings);
+}
+/** Flow runs with no Factory item (started from Threads before), newest first. */
+export function listEarlierRuns(workspaceId: string, signal?: AbortSignal): Promise<{ runs: FactoryEarlierRun[] }> {
+  return api.get(inWs(workspaceId, 'runs'), signal);
 }

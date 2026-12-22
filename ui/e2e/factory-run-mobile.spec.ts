@@ -5,18 +5,11 @@ import type { FlowCheckKind, FlowCheckStatus, ThreadFlowAgent, ThreadFlowCheck, 
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } from './helpers';
 
-// Mobile Thread Flows & Threads list readability on phones (iPhone 14 Pro Max,
-// iPhone SE, landscape, Android):
-//   1. Threads list clearly distinguishes Flow threads (preset badge), wraps
-//      long titles across two lines, and renders clear status pills.
-//   2. New Thread stage + Flow Quick Config (even with Options expanded on
-//      iPhone SE) keeps the composer textarea & Launch button inside the
-//      viewport with >= 16px input font-size (preventing iOS auto-zoom).
-//   3. Launching a flow on a phone lands on the conversation (not hijacked by
-//      a full-screen inspector sheet), keeps the flow banner collapsed by
-//      default, keeps the composer visible and on-top even with the virtual
-//      keyboard up, and makes the Flow Monitor sheet (all six tabs) reachable
-//      with zero horizontal overflow.
+// A run on phones (iPhone 14 Pro Max, iPhone SE, landscape, Android): its
+// threads fold into one group in the Threads list and carry one line that opens
+// the run; the run's page in Factory shows every view by touch without
+// sideways scroll or a field that makes iOS zoom; and the new-thread stage,
+// free of the flow strip, keeps its composer reachable and hands a draft over.
 
 test.use({ serviceWorkers: 'block' });
 
@@ -98,7 +91,7 @@ interface Fixture {
   setStatus: (status: 'running' | 'failed') => void;
 }
 
-async function setupMobileFlows(page: Page): Promise<Fixture> {
+async function setupRunOnPhone(page: Page): Promise<Fixture> {
   const { ctx, base } = await apiCtx();
   const workspaceId = await seedWorkspace(ctx, base);
   await ctx.dispose();
@@ -282,7 +275,6 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
 
   await page.routeWebSocket('**/ws/events*', () => {});
   await page.route(/\/api\/v1\/thread-flows\/presets(\?.*)?$/, (r) => json(r, { presets }));
-  await page.route(/\/api\/v1\/workspaces\/[^/]+\/thread-flows\/start$/, (r) => json(r, snapshot(), 201));
   await page.route(/\/api\/v1\/workspaces\/[^/]+\/thread-flows(\?.*)?$/, (r) => json(r, { runs: [snapshot().run] }));
   await page.route(/\/api\/v1\/thread-flows\/run-mob-1$/, (r) => json(r, snapshot()));
   await page.route(/\/api\/v1\/thread-flows\/run-mob-1\/questions\/q1\/answer$/, (r) => {
@@ -355,97 +347,29 @@ async function setupMobileFlows(page: Page): Promise<Fixture> {
   };
 }
 
-test('phone: threads list shows Flow badges, clear titles, and zero overflow', async ({ page }, info) => {
+test('phone: the list keeps a run’s threads in their group, and the run’s thread opens its run', async ({ page }, info) => {
   test.skip(!PHONES.test(info.project.name), 'phones only');
-  await setupMobileFlows(page);
-  await page.goto('/#/threads/flow-perf-root');
-  await expect(page.getByTestId('runtime-thread-flow-perf-root')).toBeVisible({ timeout: 20_000 });
-
-  await showThreadList(page);
-  const side = page.getByTestId('threads-sidebar');
-  await expect(side).toBeVisible();
-  await expect(side.getByTestId('thread-flow-badge-flow-perf-root')).toHaveText('Performance Optimization');
-  await expect(side.getByTestId('thread-row-plain-thread-1')).toBeVisible();
-  // Working flow thread stays at the top of the Threads list (above idle threads, never dropped to the bottom).
-  const workingY = (await side.getByTestId('thread-row-flow-perf-root').boundingBox())!.y;
-  const idleY = (await side.getByTestId('thread-row-plain-thread-1').boundingBox())!.y;
-  expect(workingY, 'working threads must render above idle threads').toBeLessThan(idleY);
-  await expectNoHorizontalOverflow(page);
-  await shot(page, 'threads-list');
-});
-
-test('phone: New Thread stage + Flow Quick Config keeps composer visible & >=16px font', async ({ page }, info) => {
-  test.skip(!PHONES.test(info.project.name), 'phones only');
-  await setupMobileFlows(page);
-  await page.goto('/#/threads/new');
-  const stage = page.getByTestId('new-thread-stage');
-  await expect(stage).toBeVisible({ timeout: 20_000 });
-
-  const composer = stage.getByTestId('new-thread-input');
-  await expect(composer).toBeVisible();
-  await expectFullyInViewport(page, composer, 'new-thread composer');
-  const fontSize = await composer.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
-  expect(fontSize, 'composer font-size avoids iOS Safari auto-zoom').toBeGreaterThanOrEqual(16);
-
-  // Pick Performance Optimization flow and expand Options
-  await stage.getByTestId('flow-picker').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: /Performance Optimization/ }).click();
-  await expect(stage.getByTestId('flow-quick-config')).toBeVisible();
-  await stage.getByTestId('flow-quick-options-toggle').click();
-  await expect(stage.getByTestId('flow-quick-skills')).toBeVisible();
-  await stage.getByTestId('flow-perf-example').click();
-  await expect(stage.getByTestId('flow-capacity')).toContainText('30 scan turns');
-  await expect(stage.getByTestId('flow-verify-attempts')).toHaveValue('5');
-  const trees = stage.getByTestId('flow-quick-worktrees');
-  await trees.fill('2');
-  await trees.blur();
-  await expect(stage.getByTestId('flow-capacity')).toContainText('2 writing');
-  await stage.getByTestId('flow-match-trees').click();
-  await expect(trees).toHaveValue('6');
-  await expect(stage.getByTestId('flow-capacity')).toContainText('6 writing');
-  await expect(stage.getByRole('checkbox', { name: 'Let AI answer questions' })).toBeChecked();
-  await expectNoHorizontalOverflow(page);
-  await shot(page, 'new-thread-flow-config');
-
-  // Scroll composer into view if needed (on short screens with Options open) and verify it is reachable and interactive
-  await composer.scrollIntoViewIfNeeded();
-  await expectFullyInViewport(page, composer, 'composer with flow options open');
-  await composer.fill('Optimize wallet p99 latency');
-  await expect(stage.getByTestId('flow-launch')).toBeVisible();
-
-  // Launch flow on phone: must NOT open full-screen inspector over the conversation
-  await stage.getByTestId('flow-launch').click();
-  await expect(page.getByTestId('runtime-thread-flow-perf-root')).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByTestId('thread-flow-monitor')).toBeHidden();
-});
-
-test('phone: active & failed Flow thread keeps composer visible (incl. keyboard up) and Monitor sheet works', async ({ page }, info) => {
-  test.skip(!PHONES.test(info.project.name), 'phones only');
-  const fx = await setupMobileFlows(page);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const fx = await setupRunOnPhone(page);
   fx.setStatus('failed');
   await page.goto('/#/threads/flow-perf-root');
   const thread = page.getByTestId('runtime-thread-flow-perf-root');
   await expect(thread).toBeVisible({ timeout: 20_000 });
 
-  // Flow banner renders collapsed by default on phones, with error reason + Continue + Monitor
-  const banner = page.getByTestId('thread-flow-banner');
-  await expect(banner).toBeVisible();
-  await expect(banner.getByTestId('thread-flow-error')).toContainText('go test');
-  await expect(banner.getByTestId('thread-flow-retry')).toBeVisible();
-  await expect(banner.getByTestId('thread-flow-open-monitor')).toBeVisible();
-  const bannerBox = (await banner.boundingBox())!;
-  expect(bannerBox.height, 'collapsed flow banner stays compact on phone').toBeLessThan(200);
-
-  // Composer and Send button stay fully visible and clickable on top
+  // One line, not a banner: what it is part of, how it stands, the way there.
+  const line = page.getByTestId('thread-run-line');
+  await expect(page.getByTestId('thread-run-status')).toHaveText('Failed');
+  expect((await line.boundingBox())!.height, 'one line').toBeLessThan(60);
   const composer = thread.getByTestId('runtime-composer');
   const send = thread.getByTestId('runtime-send');
-  await expectFullyInViewport(page, composer, 'flow thread composer');
-  await expectFullyInViewport(page, send, 'flow thread send');
+  await expectFullyInViewport(page, composer, 'run thread composer');
+  await expectFullyInViewport(page, send, 'run thread send');
   expect(await onTop(page, composer), 'composer is not covered by another layer').toBe(true);
   await expectNoHorizontalOverflow(page);
-  await shot(page, 'failed-flow-thread');
+  await shot(page, 'run-thread');
 
-  // Simulate virtual keyboard open (portrait phones shrink height to ~48%)
+  // The virtual keyboard (portrait phones shrink to ~48%) never hides it.
   const vp = page.viewportSize()!;
   if (vp.height > vp.width) {
     await composer.click();
@@ -455,30 +379,53 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
     await expectFullyInViewport(page, composer, 'composer with keyboard up');
     await expectFullyInViewport(page, send, 'send with keyboard up');
     expect(await onTop(page, composer), 'composer stays on top with keyboard up').toBe(true);
-    await shot(page, 'failed-flow-keyboard');
     await page.setViewportSize(vp);
   }
 
-  // Drive each tab by touch and check the sheet itself as well as the page.
-  await banner.getByTestId('thread-flow-open-monitor').tap();
-  const inspector = page.getByTestId('threads-inspector');
-  const mon = inspector.getByTestId('thread-flow-monitor');
-  await expect(mon).toBeVisible();
-  const panel = mon.getByRole('tabpanel');
+  await showThreadList(page);
+  const side = page.getByTestId('threads-sidebar');
+  const group = side.getByTestId('threads-group-factory-runs');
+  await expect(side.getByTestId('thread-row-plain-thread-1')).toBeVisible();
+  // Its group is open, on the thread the person came from.
+  await expect(group.getByTestId('thread-flow-badge-flow-perf-root')).toHaveText('Performance Optimization');
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'threads-list');
 
+  await group.getByTestId('thread-row-flow-perf-root').tap();
+  await page.getByTestId('thread-run-open').tap();
+  await expect(page).toHaveURL(/#\/factory\/run\/run-mob-1/);
+  await expect(page.getByTestId('thread-flow-status')).toHaveText('Failed');
+  expect(errors).toEqual([]);
+});
+
+test('phone: every view of a run fits, answers without zoom, and a worker’s thread links back', async ({ page }, info) => {
+  test.skip(!PHONES.test(info.project.name), 'phones only');
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const fx = await setupRunOnPhone(page);
+  fx.setStatus('failed');
+  await page.goto('/#/factory/run/run-mob-1');
+  const mon = page.getByTestId('thread-flow-monitor');
+  await expect(mon.getByTestId('flow-monitor-error')).toContainText('go test', { timeout: 20_000 });
+  await expectFullyInViewport(page, mon.getByTestId('thread-flow-retry'), 'Continue');
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'run-overview');
+
+  const panel = mon.getByRole('tabpanel');
   const tabs = [
     ['checklist', 'p99 of GET /wallet/balance at or under 200 ms'],
     ['tasks', 'Pool HTTP transport connections in wallet client'],
     ['questions', 'Should we include staging clusters or production only?'],
     ['review', 'Unbounded slice allocation in hot parser loop'],
     ['summary', 'Baseline captured and 2 hot paths optimized.'],
-    ['agents', 'Every agent’s thread is in the flow’s history.'],
+    ['agents', 'Baseline & Scope Scan'],
   ] as const;
   for (const [tab, text] of tabs) {
     await mon.getByTestId(`flow-tab-${tab}`).tap();
-    await expect(panel.getByText(text, { exact: true })).toBeVisible();
+    await expect(panel.getByText(text, { exact: true }).first()).toBeVisible();
     await expectNoHorizontalOverflow(page);
     expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth), `${tab} panel overflow`).toBeLessThanOrEqual(1);
+    await shot(page, `run-${tab}`);
     if (tab === 'questions') {
       const qInput = panel.getByTestId('flow-question-input-q1');
       await expect(qInput).toBeVisible();
@@ -489,54 +436,47 @@ test('phone: active & failed Flow thread keeps composer visible (incl. keyboard 
       await expect(panel.locator('.fqv-answer')).toContainText('Production only');
     }
   }
-  await shot(page, 'flow-monitor-agents');
-  await panel.getByTestId('flow-open-story').tap();
-  await expect(inspector).toBeHidden();
-  await thread.getByTestId('flow-story-open-baseline-agent').tap();
+  for (const [tab, view] of [['tasks', 'Graph'], ['summary', 'Report'], ['agents', 'History']] as const) {
+    await mon.getByTestId(`flow-tab-${tab}`).tap();
+    await panel.getByRole('button', { name: view, exact: true }).tap();
+    await expectNoHorizontalOverflow(page);
+    expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth), `${view} overflow`).toBeLessThanOrEqual(1);
+    await shot(page, `run-${view.toLowerCase()}`);
+  }
+  await panel.getByTestId('flow-story-open-baseline-agent').tap();
   await expect(page.getByTestId('runtime-thread-flow-perf-child')).toBeVisible();
-  const back = page.getByTestId('threads-back-to-parent');
-  await expect(back).toBeVisible();
-  await back.tap();
-  await expect(thread).toBeVisible();
+  await expect(page.getByTestId('thread-run-line')).toBeVisible();
+  expect(errors).toEqual([]);
 });
 
-test('phone: tapping + from Threads with an open thread lets user tap Run a flow and composer (nt-back never intercepts)', async ({ page }, info) => {
+test('phone: + from an open thread shows a stage without the flow strip, and its draft goes to Factory', async ({ page }, info) => {
   test.skip(!PHONES.test(info.project.name), 'phones only');
-  await setupMobileFlows(page);
-  // Open an existing thread first so threads.paneIds is non-empty and
-  // NewThreadStage renders its `.nt-back` ("Back to thread") button.
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await setupRunOnPhone(page);
+  // An open thread first, so the stage renders its "Back to thread" button.
   await page.goto('/#/threads/plain-thread-1');
   await expect(page.getByTestId('runtime-thread-plain-thread-1')).toBeVisible({ timeout: 20_000 });
-
-  // Return to the Threads list and tap + ("New thread")
   await showThreadList(page);
   await page.getByTestId('threads-new-btn').tap();
   const stage = page.getByTestId('new-thread-stage');
   await expect(stage).toBeVisible({ timeout: 20_000 });
   await expect(stage.getByTestId('new-thread-back')).toBeVisible();
-
-  // Verify `.nt-back`'s touch hit area stays strictly on itself and NEVER covers
-  // the composer, Run a flow button, or Manage presets button.
   const composer = stage.getByTestId('new-thread-input');
-  const flowPicker = stage.getByTestId('flow-picker');
-  const managePresets = stage.getByTestId('flow-presets-all');
-  await expect(flowPicker).toBeVisible();
+  await expectFullyInViewport(page, composer, 'new-thread composer');
   expect(await onTop(page, composer), 'composer must not be intercepted by nt-back').toBe(true);
-  expect(await onTop(page, flowPicker), 'Run a flow button must not be intercepted by nt-back').toBe(true);
-  expect(await onTop(page, managePresets), 'Manage presets button must not be intercepted by nt-back').toBe(true);
-  await shot(page, 'new-thread-from-open-thread');
+  expect(await composer.evaluate((el) => parseFloat(getComputedStyle(el).fontSize)), 'no iOS auto-zoom').toBeGreaterThanOrEqual(16);
+  await expect(stage.getByTestId('flow-picker')).toHaveCount(0);
 
-  // Real touch tap on Run a flow -> pick preset from 10-item filterable menu -> Launch
-  await flowPicker.tap();
-  const menu = page.locator('.ctx-menu');
-  await expect(menu).toBeVisible();
-  await menu.getByRole('menuitem', { name: /Performance Optimization/ }).tap();
-  await expect(stage.getByTestId('flow-quick-config')).toBeVisible();
-  await expect(stage, 'picking a flow must stay on NewThreadStage, never jump back to Threads').toBeVisible();
-
-  await composer.fill('Profile slow endpoints');
-  await stage.getByTestId('flow-launch').tap();
-  await expect(page.getByTestId('runtime-thread-flow-perf-root')).toBeVisible({ timeout: 20_000 });
+  await composer.fill('/perf Profile slow endpoints');
+  const offer = stage.getByTestId('new-thread-to-factory');
+  await expect(offer).toHaveText('Send to Factory with Performance Optimization');
+  await expectNoHorizontalOverflow(page);
+  await shot(page, 'new-thread');
+  await offer.scrollIntoViewIfNeeded();
+  await offer.tap();
+  await expect(page).toHaveURL(/#\/factory\?new=1/);
+  expect(errors).toEqual([]);
 });
 
 test('phone: tapping + on a history-only Threads list opens New Thread stage repeatedly', async ({ page }, info) => {

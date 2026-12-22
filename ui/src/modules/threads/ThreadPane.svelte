@@ -6,8 +6,8 @@
   const RuntimeThread = lazyComponent(() => import('./runtime/RuntimeThread.svelte'));
   // A plain shell thread's terminal (and its wrapper) loads with the first one.
   const ShellTerminal = lazyComponent(() => import('../../lib/components/LazyTerminal.svelte'));
-  // Thread Flows: the live flow bar (renders nothing for a thread with no flow).
-  const FlowBanner = lazyComponent(() => import('../factory/flows/ThreadFlowBanner.svelte'));
+  // A thread of a Factory run says which one, with a way there.
+  const RunLine = lazyComponent(() => import('./ThreadRunLine.svelte'));
   const LegacyConversation = lazyComponent(() => import('../agents/conversation/ConversationView.svelte')); // ui-guards: allow — experimental threads embeds shared ConversationView
 </script>
 
@@ -19,6 +19,7 @@
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import StatusDot from '../../lib/components/StatusDot.svelte';
   import ThreadSubagentsStrip from './ThreadSubagentsStrip.svelte';
+  import { factoryRunId } from './threadOrigins';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { events } from '../../lib/events.svelte';
   import { focusOnMount } from '../../lib/focusOnMount';
@@ -71,6 +72,7 @@
 
   const runtime = $derived(runtimeThreads.get(paneId));
   const session = $derived(ws.getSession(paneId) ?? (runtime ? asThreadSession(runtime) : ws.archivedSessions.find(s => s.id === paneId) ?? null));
+  const runId = $derived(factoryRunId(runtime ? asThreadSession(runtime) : null));
   const archived = $derived(!runtime && !!session?.archived);
   // An explicit native-agent start has a PTY, even if its family has no
   // transcript parser. Keep that terminal in the pane across reloads.
@@ -447,8 +449,7 @@
   {/if}
 
   {#if session}{#key paneId}<ThreadSubagentsStrip session={runtime ? asThreadSession(runtime) : session} />{/key}{/if}
-  <!-- Keyed by thread: the bar's collapsed / busy / error-open state never carries to another thread. -->
-  {#if runtime}{#key paneId}<LazyMount lazy={FlowBanner} what="the flow" variant="compact" quiet props={{ sessionId: paneId, workspaceId: runtime.workspace_id }} />{/key}{/if}
+  {#if runtime && runId}<LazyMount lazy={RunLine} what="the Factory run" variant="compact" quiet props={{ runId, workspaceId: runtime.workspace_id }} />{/if}
   <div class="tp-body">
     {#if !session}
       <EmptyState

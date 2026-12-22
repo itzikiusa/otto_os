@@ -1,34 +1,23 @@
 <script lang="ts">
   import { getDateTimeFormat } from '../../../lib/intlCache';
-  // The flow's story — the root thread's body (docs/features/thread-flows.md,
-  // "The story"): the person's request, then each stage and every worker
-  // thread it opened, in order, with the run's questions, decisions, review
-  // scores and pull request between them. Entries mount their conversation
-  // only while open (FlowStoryEntry).
-  import { untrack } from 'svelte';
+  // The run's history (docs/features/thread-flows.md, "The history"): the
+  // person's request, then each stage and every agent thread it opened, in
+  // order, with the run's questions, decisions, review scores and pull request
+  // between them. Entries mount their conversation only while open
+  // (FlowStoryEntry), so a run without a lead thread reads the same.
+  import type { FlowRunSnapshot } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
-  import Skeleton from '../../../lib/components/Skeleton.svelte';
-  import LoadState from '../../../lib/components/LoadState.svelte';
   import { authedBlobUrl } from '../../../lib/api/client';
   import { flowAttachmentPath } from '../../../lib/api/thread-flows';
   import { isHttpUrl } from '../../../lib/safeUrl';
   import FlowBadge from './FlowBadge.svelte';
-  import FlowFactory from './FlowFactory.svelte';
-  import { flowRunState } from './flowRunState.svelte';
   import FlowStoryEntry from './FlowStoryEntry.svelte';
   import { checkMeta, durationLabel, questionMeta, reviewRoundLabel, stepMeta } from './flowModel';
   import { continueReadsFrom, flowStory, type StoryItem } from './flowStory';
-  import { threadFlows } from './threadFlowsStore.svelte';
 
-  let { sessionId, workspaceId }: { sessionId: string; workspaceId: string | null } = $props();
-  $effect(() => {
-    const sid = sessionId;
-    const wid = workspaceId;
-    if (wid) untrack(() => void threadFlows.ensureForSession(wid, sid));
-  });
-  const snap = $derived(threadFlows.snapshotFor(sessionId));
-  const story = $derived(snap && flowRunState.viewFor(snap.run.id) === 'history' ? flowStory(snap) : null);
-  const adopts = $derived(snap ? continueReadsFrom(snap) : null);
+  let { snap }: { snap: FlowRunSnapshot } = $props();
+  const story = $derived(flowStory(snap));
+  const adopts = $derived(continueReadsFrom(snap));
   /** An attached image's `src`, fetched with the session's auth; revoked when it goes. */
   function blobSrc(img: HTMLImageElement, path: string): { destroy(): void } {
     let url: string | null = null;
@@ -53,76 +42,63 @@
   }
 </script>
 
-{#if snap && snap.run.root_session_id === sessionId}
-  {#key snap.run.id}
-  <FlowFactory {snap}>
-  {#if story}
-  <section class="fst" aria-label="The flow’s story" data-testid="flow-story">
-    <article class="fst-card" data-testid="flow-story-prompt">
-      <p class="fst-who"><Icon name="user" size={12} /> You asked <time datetime={story.at}>{when(story.at)}</time></p>
-      <p class="fst-prompt" dir="auto">{story.prompt}</p>
-      {#if snap.run.attachments?.length}
-        <ul class="fst-files" aria-label="Attached files">
-          {#each snap.run.attachments as a, n (n)}
-            <li>
-              {#if a.mime.startsWith('image/')}
-                <img class="fst-thumb" alt={a.name} title={a.name} use:blobSrc={flowAttachmentPath(snap.run.id, n)} />
-              {:else}
-                <span class="fst-file" title={a.name}><Icon name="file" size={12} />{a.name}</span>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </article>
-    {#each story.stages as s (s.key)}
-      <section class="fst-stage" id="flow-story-stage-{s.step?.id ?? 'other'}" data-testid="flow-story-stage-{s.step?.step_key ?? 'other'}" aria-labelledby="flow-story-h-{s.key}">
-        <h3 class="fst-h" id="flow-story-h-{s.key}">
-          <span class="ellipsis">{s.title}{s.step && s.step.iteration > 0 ? ` · round ${s.step.iteration}` : ''}</span>
-          {#if s.step}<FlowBadge meta={stepMeta(s.step.status)} />{/if}
-          {#if s.step?.active_secs}<span class="fst-dim">{durationLabel(s.step.active_secs)}</span>{/if}
-        </h3>
-        {#if s.step?.output_summary}
-          <details class="fst-sum"><summary title="Show the whole summary"><span class="fst-sum-text" dir="auto">{s.step.output_summary}</span></summary></details>
-        {/if}
-        <ol class="fst-items">
-          {#each s.items as it, i (it.key)}
-            {@const round = newRound(s.items, i)}
-            {#if round != null}<li class="fst-round" aria-hidden="true">Round {round}</li>{/if}
-            {#if it.kind === 'thread'}
-              <FlowStoryEntry entry={it} {snap} {workspaceId} adopts={adopts === it.sessionId} />
-            {:else if it.kind === 'question'}
-              <li class="fst-event" data-testid="flow-story-question-{it.question.id}">
-                <Icon name="help" size={12} />
-                <span class="fst-event-text" dir="auto">{it.question.question}{#if it.question.answer}{' — '}<strong>{it.question.answer}</strong>{/if}</span>
-                <FlowBadge meta={questionMeta(it.question.status)} />
-              </li>
-            {:else if it.kind === 'decision'}
-              <li class="fst-event" data-testid="flow-story-decision-{it.check.id}">
-                <Icon name="listCheck" size={12} />
-                <span class="fst-event-text" dir="auto">{it.check.title}: {it.check.decision?.decision.replace('_', ' ')}{it.check.decision?.note ? ` — ${it.check.decision.note}` : ''}</span>
-                <FlowBadge meta={checkMeta(it.check.status)} />
-              </li>
+<section class="fst" aria-label="Run history" data-testid="flow-story">
+  <article class="fst-card" data-testid="flow-story-prompt">
+    <p class="fst-who"><Icon name="user" size={12} /> You asked <time datetime={story.at}>{when(story.at)}</time></p>
+    <p class="fst-prompt" dir="auto">{story.prompt}</p>
+    {#if snap.run.attachments?.length}
+      <ul class="fst-files" aria-label="Attached files">
+        {#each snap.run.attachments as a, n (n)}
+          <li>
+            {#if a.mime.startsWith('image/')}
+              <img class="fst-thumb" alt={a.name} title={a.name} use:blobSrc={flowAttachmentPath(snap.run.id, n)} />
             {:else}
-              <li class="fst-event" data-testid="flow-story-scores-{it.round}"><Icon name="check" size={12} /><span class="fst-event-text">{reviewRoundLabel(it.scores)}</span></li>
+              <span class="fst-file" title={a.name}><Icon name="file" size={12} />{a.name}</span>
             {/if}
-          {/each}
-        </ol>
-      </section>
-    {/each}
-    {#each story.tail as pr (pr.key)}
-      <p class="fst-event fst-pr" data-testid="flow-story-pr"><Icon name="pr" size={12} />{#if isHttpUrl(pr.url)}<a href={pr.url} target="_blank" rel="noopener noreferrer">#{pr.number} {pr.title}</a>{:else}<span>#{pr.number} {pr.title}</span>{/if}</p>
-    {/each}
-  </section>
-  {/if}
-  </FlowFactory>
-  {/key}
-{:else if !snap && threadFlows.sessionLookup[sessionId]?.loading}
-  <Skeleton rows={4} height={24} />
-{:else if !snap && threadFlows.sessionLookup[sessionId]?.error}
-  <LoadState what="this flow" variant="compact" error={threadFlows.sessionLookup[sessionId]?.error}
-    onretry={() => { if (workspaceId) void threadFlows.ensureForSession(workspaceId, sessionId, true); }} />
-{/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </article>
+  {#each story.stages as s (s.key)}
+    <section class="fst-stage" id="flow-story-stage-{s.step?.id ?? 'other'}" data-testid="flow-story-stage-{s.step?.step_key ?? 'other'}" aria-labelledby="flow-story-h-{s.key}">
+      <h3 class="fst-h" id="flow-story-h-{s.key}">
+        <span class="ellipsis">{s.title}{s.step && s.step.iteration > 0 ? ` · round ${s.step.iteration}` : ''}</span>
+        {#if s.step}<FlowBadge meta={stepMeta(s.step.status)} />{/if}
+        {#if s.step?.active_secs}<span class="fst-dim">{durationLabel(s.step.active_secs)}</span>{/if}
+      </h3>
+      {#if s.step?.output_summary}
+        <details class="fst-sum"><summary title="Show the whole summary"><span class="fst-sum-text" dir="auto">{s.step.output_summary}</span></summary></details>
+      {/if}
+      <ol class="fst-items">
+        {#each s.items as it, i (it.key)}
+          {@const round = newRound(s.items, i)}
+          {#if round != null}<li class="fst-round" aria-hidden="true">Round {round}</li>{/if}
+          {#if it.kind === 'thread'}
+            <FlowStoryEntry entry={it} {snap} adopts={adopts === it.sessionId} />
+          {:else if it.kind === 'question'}
+            <li class="fst-event" data-testid="flow-story-question-{it.question.id}">
+              <Icon name="help" size={12} />
+              <span class="fst-event-text" dir="auto">{it.question.question}{#if it.question.answer}{' — '}<strong>{it.question.answer}</strong>{/if}</span>
+              <FlowBadge meta={questionMeta(it.question.status)} />
+            </li>
+          {:else if it.kind === 'decision'}
+            <li class="fst-event" data-testid="flow-story-decision-{it.check.id}">
+              <Icon name="listCheck" size={12} />
+              <span class="fst-event-text" dir="auto">{it.check.title}: {it.check.decision?.decision.replace('_', ' ')}{it.check.decision?.note ? ` — ${it.check.decision.note}` : ''}</span>
+              <FlowBadge meta={checkMeta(it.check.status)} />
+            </li>
+          {:else}
+            <li class="fst-event" data-testid="flow-story-scores-{it.round}"><Icon name="check" size={12} /><span class="fst-event-text">{reviewRoundLabel(it.scores)}</span></li>
+          {/if}
+        {/each}
+      </ol>
+    </section>
+  {/each}
+  {#each story.tail as pr (pr.key)}
+    <p class="fst-event fst-pr" data-testid="flow-story-pr"><Icon name="pr" size={12} />{#if isHttpUrl(pr.url)}<a href={pr.url} target="_blank" rel="noopener noreferrer">#{pr.number} {pr.title}</a>{:else}<span>#{pr.number} {pr.title}</span>{/if}</p>
+  {/each}
+</section>
 
 <style>
   .fst {

@@ -22,8 +22,6 @@ import { plural } from '../../../lib/plural';
 import { lsGet, lsSet } from '../../../lib/storage';
 import type { StatusMeta } from './flowModel';
 
-export const SECURITY_PRESET_ID = 'security-audit';
-
 export const CHECKS: { key: SecurityCheckKey; label: string; live?: true }[] = [
   { key: 'sast', label: 'Source analysis' },
   { key: 'deps', label: 'Dependencies' },
@@ -359,11 +357,4 @@ export function keepSetup(workspaceId: string, s: KeptSetup): void {
   keptInMemory.set(workspaceId, structuredClone(s));
   const profileForm = s.profileForm && { ...s.profileForm, draft: { ...s.profileForm.draft, username: '', password: '', value: '' } };
   lsSet(keptKey(workspaceId), JSON.stringify({ ...s, profileForm }));
-}
-
-/** What Launch outside the wizard starts with: a kept set-up without live
- *  targets, as it would run (nothing outward to confirm). Null when there is
- *  none, or when it picks targets: those start from the wizard's Confirm step. */
-export function launchSetup(kept: KeptSetup | null): SecurityRunConfig | null {
-  return kept && !kept.cfg.targets.length ? runConfig(kept.cfg, [], false) : null;
 }

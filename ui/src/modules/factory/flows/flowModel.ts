@@ -18,7 +18,6 @@ import type {
   FlowRunStatus,
   FlowStepStatus,
   FlowTaskStatus,
-  PromptImage,
   ReviewScore,
   SecurityRunConfig,
   ThreadFlowCheck,
@@ -26,7 +25,6 @@ import type {
   ThreadFlowStep,
 } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte'; import { getCollator } from '../../../lib/intlCache.ts';
-import type { ComposerSlashCommand } from '../../../lib/slashActions';
 import { plural } from '../../../lib/plural'; import { safeJsonClone } from '../../../lib/safeJson.ts';
 
 /** A badge tone; each maps to one token pair in FlowBadge.svelte. */
@@ -167,122 +165,6 @@ const ICONS: Record<string, IconName> = {
 /** A preset's `icon` as an Icon name (unknown → split). */
 export function presetIcon(icon: string | null | undefined): IconName {
   return ICONS[icon ?? ''] ?? 'split';
-}
-
-/** What the new-thread strip hands the stage (FlowPresetBar.svelte). The
- *  stage's ONE send path runs `check` first (before a worktree is made), then
- *  its worktree + folder checks, then `launch` with the checked folder. */
-export interface FlowBarHandle {
-  /** A preset is picked: the stage's send launches it. */
-  active(): boolean;
-  /** The message has work in it beyond the shortcut (else it says so). */
-  check(message: string): boolean;
-  /** Capture workspace + preset + options BEFORE async worktree/folder checks. */
-  prepare?(message: string, workspaceId: string, attachments?: readonly PromptImage[], current?: () => boolean): ((dir: string) => Promise<boolean>) | null;
-  launch(message: string, dir: string, attachments?: readonly PromptImage[]): Promise<boolean>;
-}
-
-// ── Shortcuts ────────────────────────────────────────────────────────────
-
-const MODS = ['ctrl', 'alt', 'shift', 'meta'] as const;
-const MOD_ALIAS: Record<string, (typeof MODS)[number]> = { control: 'ctrl', ctrl: 'ctrl', alt: 'alt', option: 'alt', opt: 'alt', shift: 'shift', meta: 'meta', cmd: 'meta', command: 'meta' };
-const MOD_GLYPH: Record<string, string> = { ctrl: '⌃', alt: '⌥', shift: '⇧', meta: '⌘' };
-/** Slash words the composer itself acts on (slashActions.parseInteractiveSlashInput) —
- *  a preset can't take them. `/review` is the one a flow owns (the built-in PR review). */
-const RESERVED = new Set(['model', 'effort', 'thinking', 'plan', 'code', 'mode', 'permissions', 'status', 'cost', 'usage', 'stats', 'diff', 'changes', 'files', 'terminal', 'new', 'clear', 'new-beside', 'btw']);
-
-export const isChord = (s: string | null | undefined): boolean => !!s && s.includes('+');
-
-/** `feat` / `/Feat ` → `/feat`; '' stays ''. Chords canonicalize their
- *  modifier order: `Shift+Option+F` → `alt+shift+f`. */
-export function normalizeShortcut(raw: string | null | undefined): string {
-  const s = (raw ?? '').trim().toLowerCase();
-  if (!s) return '';
-  if (s.includes('+') && s.length > 1) {
-    const parts = s.split('+').map((p) => p.trim()).filter(Boolean);
-    const mods = new Set(parts.map((p) => MOD_ALIAS[p]).filter(Boolean));
-    const keys = parts.filter((p) => !MOD_ALIAS[p]);
-    return [...MODS.filter((m) => mods.has(m)), ...keys].join('+');
-  }
-  return `/${s.replace(/^\/+/, '').replace(/\s+/g, '-')}`;
-}
-
-/** A key event as a canonical chord (`alt+shift+f`), or null unless it is ⌥,
- *  or ⇧ with ⌃/⌘, plus a letter or digit — so ⌘C/⌘V/⌘A/⌘K and ⌥⌫ stay the
- *  editor's and the app's. Keys come from `code`, so ⌥F (types “ƒ” on a Mac) reads `f`. */
-export function chordFromEvent(e: { key: string; code?: string; ctrlKey: boolean; altKey: boolean; shiftKey: boolean; metaKey: boolean }): string | null {
-  const code = /^(?:Key([A-Z])|Digit(\d))$/.exec(e.code ?? '');
-  if (!code || !(e.altKey || (e.shiftKey && (e.ctrlKey || e.metaKey)))) return null;
-  return [e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift', e.metaKey && 'meta', (code[1] ?? code[2]).toLowerCase()].filter(Boolean).join('+');
-}
-
-/** How a shortcut reads on a pill: `/feat` stays, `alt+shift+f` → `⌥⇧F`. */
-export function shortcutLabel(s: string | null | undefined): string {
-  const n = normalizeShortcut(s);
-  if (!isChord(n)) return n;
-  return n.split('+').map((p) => MOD_GLYPH[p] ?? p.toUpperCase()).join('');
-}
-
-/** Why a shortcut can't be saved, or null. `selfId` is the preset being edited. */
-export function shortcutProblem(raw: string, presets: readonly FlowPreset[], selfId: string | null): string | null {
-  const s = normalizeShortcut(raw);
-  if (!s) return null;
-  if (isChord(s)) {
-    const parts = s.split('+');
-    const keys = parts.filter((p) => !(MODS as readonly string[]).includes(p));
-    const mods = parts.includes('alt') || (parts.includes('shift') && (parts.includes('ctrl') || parts.includes('meta')));
-    if (!mods || keys.length !== 1 || !/^[a-z0-9]$/.test(keys[0])) return 'A key combo is ⌥ (or ⇧ with ⌃/⌘) plus a letter or digit, like alt+shift+f.';
-  } else if (!/^\/[a-z0-9][a-z0-9_-]{0,23}$/.test(s)) return 'Use / plus up to 24 letters, digits, - or _, or a key combo like alt+shift+f.';
-  else if (RESERVED.has(s.slice(1))) return `${s} is a built-in composer command.`;
-  const clash = presets.find((p) => p.id !== selfId && normalizeShortcut(p.shortcut) === s);
-  return clash ? `${s} already opens “${clash.name}”.` : null;
-}
-
-function findByShortcut(presets: readonly FlowPreset[], pred: (p: FlowPreset) => boolean): FlowPreset | null {
-  let fallback: FlowPreset | null = null;
-  for (const p of presets) {
-    if (!pred(p)) continue;
-    if (p.workspace_id != null) return p;
-    fallback ??= p;
-  }
-  return fallback;
-}
-
-/** The preset a pressed key combo opens, else null. Workspace shortcuts take precedence over global ones. */
-export function matchChord(chord: string | null, presets: readonly FlowPreset[]): FlowPreset | null {
-  return chord ? findByShortcut(presets, (p) => isChord(p.shortcut) && normalizeShortcut(p.shortcut) === chord) : null;
-}
-
-/** The presets' slash shortcuts as composer `/` commands: listed FIRST in the
- *  popup (a built-in with the same name drops out), and the composer leaves
- *  their token alone on send, so `/review …` always starts the flow. */
-export function flowSlashCommands(presets: readonly FlowPreset[]): ComposerSlashCommand[] {
-  const byToken = new Map<string, FlowPreset>();
-  for (const p of presets) {
-    if (!p.shortcut || isChord(p.shortcut)) continue;
-    const token = normalizeShortcut(p.shortcut).slice(1);
-    const prev = byToken.get(token);
-    if (!prev || (prev.workspace_id == null && p.workspace_id != null)) byToken.set(token, p);
-  }
-  return [...byToken.entries()].map(([name, p]) => ({
-    name, description: `${p.name} flow`, hint: '[what to do]', source: 'interactive' as const, group: 'Flow presets',
-  }));
-}
-
-/** The preset whose slash shortcut opens the draft (`/feat add x`), else null. Workspace shortcuts take precedence over global ones. */
-export function matchShortcut(draft: string, presets: readonly FlowPreset[]): FlowPreset | null {
-  const m = /^\s*(\/[^\s/]+)(?:\s|$)/.exec(draft);
-  if (!m) return null;
-  const token = m[1].toLowerCase();
-  return findByShortcut(presets, (p) => normalizeShortcut(p.shortcut) === token);
-}
-
-/** The draft without its leading shortcut token. */
-export function stripShortcut(draft: string, shortcut: string | null | undefined): string {
-  const s = normalizeShortcut(shortcut);
-  if (!s || s.includes('+')) return draft.trim();
-  const m = /^\s*(\/[^\s/]+)(\s+|$)/.exec(draft);
-  return m && m[1].toLowerCase() === s ? draft.slice(m[0].length).trim() : draft.trim();
 }
 
 // ── Live events ──────────────────────────────────────────────────────────
@@ -431,66 +313,6 @@ export function presetSummary(c: FlowPresetConfig): string {
   return parts.join(' · ');
 }
 
-/** The quick-launch strip's editable fields. */
-export interface QuickConfig extends Pick<FlowPresetConfig, (typeof KNOBS)[number]> {
-  skills: string;
-  links: string;
-  /** Number of planners in each enabled multi-model plan or scan. */
-  planners?: number;
-  /** Security Review: the wizard's targets, accounts and scope (absent = static review). */
-  security?: SecurityRunConfig | null;
-}
-const KNOBS = ['max_parallel_agents', 'max_worktrees', 'review_fix_iterations', 'verify_fix_rounds', 'delegate_questions_to_ai', 'pause_after_planning', 'discovery_passes', 'finding_target', 'speedup_target'] as const;
-
-/** The strip's values for a freshly picked preset. */
-export function quickFrom(c: FlowPresetConfig): QuickConfig {
-  const { max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai, pause_after_planning } = c;
-  const { discovery_passes, finding_target, speedup_target, verify_fix_rounds } = c;
-  return { skills: c.skills.join(', '), links: '', max_parallel_agents, max_worktrees, review_fix_iterations, delegate_questions_to_ai, pause_after_planning, discovery_passes, finding_target, speedup_target, verify_fix_rounds };
-}
-
-/** What the quick-launch strip changes, as a `config_override` (only the
- *  fields that differ from the preset, so the server keeps its defaults).
- *  Edited skills replace the preset's (the server ADDS the request's own
- *  `skills` to the preset's, so a removed one would come back). */
-export function quickOverride(
-  c: FlowPresetConfig,
-  q: Pick<QuickConfig, (typeof KNOBS)[number]> & { skills?: string; planners?: number; security?: SecurityRunConfig | null },
-): Partial<FlowPresetConfig> | undefined {
-  const out: Partial<FlowPresetConfig> = {};
-  if (q.security) out.security = q.security;
-  if (q.planners != null && q.planners !== c.extra_planners.length + 1) {
-    // Preserve distinct picks. Additional workers repeat the configured planner.
-    out.extra_planners = Array.from({ length: q.planners - 1 }, (_, i) => c.extra_planners[i] ?? c.roles.planner);
-  }
-  for (const k of KNOBS) {
-    if (q[k] !== undefined && q[k] !== c[k]) (out as Record<string, unknown>)[k] = q[k];
-  }
-  const skills = q.skills === undefined ? c.skills : splitList(q.skills);
-  if (skills.join('\n') !== c.skills.join('\n')) out.skills = skills;
-  return Object.keys(out).length ? out : undefined;
-}
-
-/** The picked preset was saved (Edit preset): fields the person left as the
- *  old preset had them follow the new values; the ones they changed stay. */
-export function resyncQuick(q: QuickConfig, prev: FlowPresetConfig, next: FlowPresetConfig): QuickConfig {
-  const out = { ...q };
-  for (const k of KNOBS) if (q[k] === prev[k]) (out as Record<string, unknown>)[k] = next[k];
-  if (q.skills === prev.skills.join(', ')) out.skills = next.skills.join(', ');
-  return out;
-}
-
-/** The Token cap field: blank or 0 is "No cap" (null), anything else 1k…1B. */
-export function tokenCap(raw: string): number | null {
-  const n = Math.round(Number(raw.trim() || 0));
-  return Number.isFinite(n) && n > 0 ? Math.min(1e9, Math.max(1000, n)) : null;
-}
-
-/** Split a chips / links input on commas, whitespace and newlines; unique. */
-export function splitList(raw: string): string[] {
-  return [...new Set(raw.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean))];
-}
-
 /** A preset copy for "Duplicate" / "New": custom, no shortcut clash. */
 export function clonePreset(p: FlowPreset, name = `${p.name} (copy)`): FlowPreset {
   return {
@@ -513,15 +335,9 @@ export function clampInt(v: unknown, min: number, max: number, fallback: number)
 // ── Flow Monitor alerts ──────────────────────────────────────────────────
 
 /** The Flow Monitor's views (kept per run). */
-export type MonitorTab = 'checklist' | 'tasks' | 'agents' | 'questions' | 'review' | 'summary';
+export type MonitorTab = 'overview' | 'checklist' | 'tasks' | 'agents' | 'questions' | 'review' | 'summary';
 
-/** The view a run opens on until one is picked: its checklist while it runs
- *  (a run without checks, as older runs are, opens on Tasks). */
-export function defaultMonitorTab(s: FlowRunSnapshot | null | undefined): MonitorTab {
-  return s && runIsLive(s.run.status) && s.checks?.length ? 'checklist' : 'tasks';
-}
-
-/** What the Flow Monitor's tabs flag: checks waiting for the person, open
+/** What the run page's tabs flag: checks waiting for the person, open
  *  questions, findings posted since the Review tab was last looked at
  *  (`seen` = the count then), and whether the run has ended (the Summary is ready). */
 export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { checks: number; questions: number; newFindings: number; ended: boolean } {

@@ -17,8 +17,8 @@ export function copyItemLink(id: string): Promise<boolean> {
   return copyWithToast(itemLink(id), 'Work item link');
 }
 
-const CONTROL_VERB: Record<FactoryControlAction, string> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry' };
-const CONTROL_DONE: Record<FactoryControlAction, string> = { pause: 'Paused', resume: 'Resumed', stop: 'Stopped', retry: 'Retrying' };
+const CONTROL_VERB: Record<FactoryControlAction, string> = { pause: 'pause', resume: 'resume', stop: 'stop', retry: 'retry', queue: 'queue' };
+const CONTROL_DONE: Record<FactoryControlAction, string> = { pause: 'Paused', resume: 'Resumed', stop: 'Stopped', retry: 'Retrying', queue: 'Added to the queue' };
 
 /** Pause / resume / stop / retry. Stop asks first. Resolves true when it went through. */
 export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'title'>, action: FactoryControlAction, done: string = CONTROL_DONE[action]): Promise<boolean> {
@@ -32,10 +32,10 @@ export async function controlItem(d: Pick<FactoryItemDetail, 'id' | 'key' | 'tit
   }
   try {
     factory.put(await factoryApi.controlFactoryItem(d.id, { action }));
-    toasts.success(`${done} ${d.key}`);
+    toasts.success(action === 'queue' ? `${d.key} is in the queue` : `${done} ${d.key}`, action === 'queue' ? 'It starts by itself when a slot is free.' : undefined);
     return true;
   } catch (e) {
-    toastError(`Couldn’t ${CONTROL_VERB[action]} ${d.key}`, e);
+    toastError(`Couldn’t ${done === 'Started' ? 'start' : CONTROL_VERB[action]} ${d.key}`, e);
     return false;
   }
 }

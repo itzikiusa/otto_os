@@ -118,7 +118,7 @@ test('leaving the inspector source reader releases its editor and keeps scroll a
   const workspace = await seedWorkspace(ctx, base, 'Thread and files');
   await ctx.dispose();
   await page.setViewportSize({ width: 1580, height: 900 });
-  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'flow'] })));
+  await page.addInitScript(() => localStorage.setItem('otto_threads_chrome_v1', JSON.stringify({ surfaces: ['files', 'changes'] })));
   const sample = await samples(page);
   await setupFileThread(page, workspace, process.env.OTTO_TASK_THEME === 'dark');
   const draft = page.getByTestId('runtime-composer');
@@ -140,8 +140,8 @@ test('leaving the inspector source reader releases its editor and keeps scroll a
   for (let cycle = 0; cycle < cycles; cycle++) {
     await expect.poll(() => reader.evaluate(el => el.scrollTop)).toBeCloseTo(2200, 0);
     await sample('source', cycle);
-    await page.getByTestId('threads-tab-flow').press('Enter');
-    await expect(page.getByTestId('threads-tab-flow')).toHaveAttribute('aria-selected', 'true');
+    await page.getByTestId('threads-tab-changes').press('Enter');
+    await expect(page.getByTestId('threads-tab-changes')).toHaveAttribute('aria-selected', 'true');
     await sample('other', cycle);
     await expect(reader).toHaveCount(0);
     await page.getByTestId('threads-tab-files').press('Enter');

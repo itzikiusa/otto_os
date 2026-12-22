@@ -67,7 +67,7 @@
 </script>
 
 {#if snap.questions.length === 0}
-  <EmptyState icon="help" title="No questions" body={snap.run.config.delegate_questions_to_ai ? 'The conductor answers clarifying questions for this flow; they show here when asked.' : 'Agents ask here when they need a decision from you.'} />
+  <EmptyState icon="help" title="No questions" body={snap.run.config.delegate_questions_to_ai ? 'The conductor answers clarifying questions for this run; they show here when asked.' : 'Agents ask here when they need a decision from you.'} />
 {:else}
   <ul class="fqv" data-testid="flow-questions">
     {#each [...open, ...closed] as q (q.id)}
