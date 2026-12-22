@@ -13,6 +13,9 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { TableWindow } from '../../lib/tableWindow.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { keepRows } from '../../lib/quietRead';
   import type { BrokerCluster, SchemaSubject } from '../../lib/api/types';
   import type { SchemaSubjectsPage, SchemaVersionDetail } from './types';
   import SchemaVersionsPanel from './SchemaVersionsPanel.svelte';
@@ -21,6 +24,7 @@
     cluster: BrokerCluster;
   }
   let { cluster }: Props = $props();
+  const isPageActive = usePageActive();
 
   const PAGE_SIZE = 50;
   const BODY_CACHE_MAX = 32;
@@ -179,6 +183,51 @@
       });
   }
 
+  /** A version registered elsewhere: the page shown is read again, and the open
+   *  subject's schema when its version moved. Filter, scroll and pick stay. */
+  async function refreshQuietly(): Promise<boolean> {
+    if (loading || bodyLoading || error) return true;
+    const [req, clusterId, q] = [listReq, cluster.id, subjectQuery.trim()];
+    const qs = new URLSearchParams({ summary: 'true', offset: String(Math.max(0, (page - 1) * PAGE_SIZE)), limit: String(PAGE_SIZE) });
+    if (q) qs.set('q', q);
+    const base = `/brokers/clusters/${clusterId}/schema-registry/subjects`;
+    const current = () => req === listReq && cluster.id === clusterId;
+    try {
+      const res = await api.get<SchemaSubjectsPage>(`${base}?${qs.toString()}`);
+      if (!current()) return true;
+      subjects = keepRows(subjects, res.items, (s) => s.subject);
+      totalSubjects = res.total;
+      for (const s of res.items) if (bodyCache.get(s.subject)?.version !== s.version) bodyCache.delete(s.subject);
+      const open = selected;
+      const now = open && subjects.find((s) => s.subject === open.subject);
+      if (!now) {
+        // Deleted (the whole list is on this page): the first one, as on load.
+        if (res.total <= PAGE_SIZE && !q && subjects[0]) {
+          selected = subjects[0];
+          showVersions = false;
+          loadBody(subjects[0].subject);
+        }
+        return true;
+      }
+      selected = now;
+      if (selectedBody && selectedBody.version !== now.version) {
+        const breq = bodyReq;
+        const body = await api.get<SchemaVersionDetail>(`${base}/${encodeURIComponent(now.subject)}/versions/latest`);
+        if (!current() || breq !== bodyReq || selected?.subject !== body.subject) return true;
+        cacheBody(body.subject, body);
+        selectedBody = body;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  $effect(() => {
+    void cluster.id;
+    const p = untrack(() => pagePollWhileVisible(refreshQuietly, { ms: 60_000, immediate: false }, isPageActive));
+    return () => p.stop();
+  });
+
   $effect(() => {
     void cluster.id;
     bodyCache.clear();
@@ -331,7 +380,7 @@
             </div>
           </div>
           {#if showVersions}
-            <SchemaVersionsPanel cluster={cluster} subject={activeSubject.subject} />
+            <SchemaVersionsPanel cluster={cluster} subject={activeSubject.subject} latest={activeSubject.version} />
           {:else if bodyLoading && !selectedBody}
             <div class="pad-sm"><Skeleton rows={6} label="schema body" /></div>
           {:else if bodyError && !selectedBody}

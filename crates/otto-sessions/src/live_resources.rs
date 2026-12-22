@@ -87,6 +87,14 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         scope: Path,
     },
     ResourceRule {
+        kind: "broker_lag_alert",
+        routes: &[
+            "/brokers/clusters/{}/lag-alerts",
+            "/brokers/clusters/{}/lag-alerts/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
         kind: "jenkins_controller",
         routes: &[
             "/jenkins/controllers",
@@ -95,6 +103,11 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/jenkins/controllers/{}/env-presets",
         ],
         scope: Path,
+    },
+    ResourceRule {
+        kind: "jenkins_pin",
+        routes: &["/jenkins/pins"],
+        scope: Actor,
     },
     ResourceRule {
         kind: "argocd_connection",
@@ -467,6 +480,35 @@ mod tests {
         // The workspace list itself never scopes to the (maybe gone) workspace.
         let c = one(Method::DELETE, "/workspaces/{id}", "/workspaces/w1");
         assert_eq!((c.kind, c.workspace_id, c.id), ("workspace", None, None));
+    }
+
+    #[test]
+    fn jenkins_pins_and_lag_alerts_have_their_own_kinds() {
+        // Pins are per person: only their own windows hear about them.
+        for m in [Method::POST, Method::DELETE] {
+            let c = one(m, "/jenkins/pins", "/jenkins/pins");
+            assert_eq!((c.kind, c.scope), ("jenkins_pin", Actor));
+            assert_eq!((c.workspace_id, c.id), (None, None));
+        }
+        // Alerts belong to a cluster everyone may see: a bare cue, no ids.
+        let c = one(
+            Method::POST,
+            "/brokers/clusters/{id}/lag-alerts",
+            "/brokers/clusters/c1/lag-alerts",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id, c.id),
+            ("broker_lag_alert", None, None)
+        );
+        let c = one(
+            Method::DELETE,
+            "/brokers/clusters/{id}/lag-alerts/{alert_id}",
+            "/brokers/clusters/c1/lag-alerts/a1",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id, c.id),
+            ("broker_lag_alert", ResourceOp::Deleted, None, None)
+        );
     }
 
     #[test]
