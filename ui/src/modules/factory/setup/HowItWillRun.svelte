@@ -19,6 +19,8 @@
     loading?: boolean;
     error?: string | null;
     onretry?: () => void;
+    /** Why there is no plan to show, when that is said elsewhere in full. */
+    blocked?: string | null;
     /** What the item changed, over `base` (the same item unchanged). */
     patch?: FactoryConfigPatch;
     config?: FlowPresetConfig | null;
@@ -29,7 +31,7 @@
     onraise?: (worktrees: number) => void;
     footer?: Snippet;
   }
-  let { plan, title = 'How it will run', when = null, loading = false, error = null, onretry, patch = {}, config = null, base = null, onreset, oncustomize, onraise, footer }: Props = $props();
+  let { plan, title = 'How it will run', when = null, loading = false, error = null, onretry, blocked = null, patch = {}, config = null, base = null, onreset, oncustomize, onraise, footer }: Props = $props();
   const uid = $props.id();
   const changes = $derived(patchPaths(patch));
   const changedKeys = $derived(new Set(changes.map((p) => p.split('.')[0])));
@@ -47,6 +49,7 @@
     {#if oncustomize}<button type="button" class="btn small" disabled={!plan} data-testid="factory-customize" onclick={oncustomize}><Icon name="sliders" size={13} />Customize…</button>{/if}
   </header>
   <div class="hw-scroll">
+    {#if blocked}<p class="hw-blocked">{blocked}</p>{:else}
     <LoadState what="the plan for this item" variant="panel" rows={8} loading={loading && !plan} error={error && !plan ? error : null} empty={!plan} {onretry}>
       {#if plan}
         {#if error}<Notice tone="warn" title="Couldn’t refresh this." action={onretry ? { label: 'Retry', onclick: onretry } : undefined}>{error}</Notice>{/if}
@@ -92,7 +95,7 @@
         <h3>Steps</h3>
         <ol class="hw-steps" data-testid="factory-steps">{#each plan.steps as s, i (i)}<li>{s}</li>{/each}</ol>
       {/if}
-    </LoadState>
+    </LoadState>{/if}
   </div>
   {#if footer}<footer>{@render footer()}</footer>{/if}
 </section>
@@ -126,6 +129,11 @@
     margin: var(--sp-6) 0 var(--sp-3);
     font-size: var(--fs-s);
     font-weight: 600;
+    color: var(--text-dim);
+  }
+  .hw-blocked {
+    margin: 0;
+    font-size: var(--fs-m);
     color: var(--text-dim);
   }
   .hw-when {

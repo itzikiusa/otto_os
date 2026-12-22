@@ -51,6 +51,14 @@ class FactorySettingsStore {
     this.loading = false;
     this.resp = r;
   }
+
+  /** Search `folder` for repositories too: Settings' own list, saved at once. */
+  async addRoot(wid: string, folder: string): Promise<void> {
+    if (!this.of(wid)) await this.load(wid);
+    const s = this.of(wid)?.settings;
+    if (!s) throw new Error(this.error ?? 'The Factory settings are not loaded.');
+    if (!s.scan_roots.includes(folder)) await this.save(wid, { ...s, scan_roots: [...s.scan_roots, folder] });
+  }
 }
 
 export const factorySettings = new FactorySettingsStore();

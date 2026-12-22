@@ -104,7 +104,7 @@
   const home = (): void => router.go('factory');
   const create = (): void => router.go('factory/new');
   const open = (id: string): void => router.go(`factory/${encodeURIComponent(id)}`);
-  const ACTION_ICON: Record<ItemAction['id'], string> = { start: 'play', run_next: 'arrowUp', hold: 'pause', queue: 'clock', continue: 'play' };
+  const ACTION_ICON: Record<ItemAction['id'], string> = { start: 'play', run_next: 'arrowUp', hold: 'pause', queue: 'clock', continue: 'play', resume: 'play', start_over: 'refresh' };
   function rowMenu(e: MouseEvent, it: FactoryItemSummary): void {
     const acts = canEdit ? startActions(it, slots) : [];
     ctxMenu.show(e, [
@@ -195,7 +195,7 @@
           {/if}
           <LoadState what="work items" variant="page" loading={factory.listLoading || !loadedHere} error={loadedHere ? factory.listError : null} empty={items.length === 0} onretry={() => wid && void factory.loadList(wid)}>
             {#snippet emptyView()}
-              <EmptyState variant="page" icon="layers" title="No work items yet" body="Describe a change and agents take it from spec to a pull request, asking you at each gate." actionLabel={canEdit ? 'New work item' : undefined} onaction={canEdit ? create : undefined} />
+              <EmptyState variant="page" icon="layers" title="No work items yet" body="Describe a change and agents take it from spec to a pull request. They ask you when they need a decision, and nothing is sent before you say so." actionLabel={canEdit ? 'New work item' : undefined} onaction={canEdit ? create : undefined} />
             {/snippet}
             {#if filtered && !shown.length && q.trim() && earlier}
               <p class="f-none" use:announceShown={NONE_BUT_EARLIER}>{NONE_BUT_EARLIER}</p>

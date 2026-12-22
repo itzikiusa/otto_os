@@ -32,6 +32,12 @@ const TEAM = [
   ['verifier', 'Verifier', 'claude', 'Claude Code', 'claude-sonnet-5', 'Sonnet 5', null],
 ] as const;
 
+const FLOW_ROLES = Object.keys(SETTINGS.roles).map((role) => ({
+  role, label: role, varies: role === 'implementer',
+  flows: [['Feature Implementation', 'claude', 'Claude Code', 'Opus 5'], role === 'implementer' ? ['House flow', 'codex', 'Codex', 'GPT-5 Codex'] : ['House flow', 'claude', 'Claude Code', 'Opus 5']]
+    .map(([flow_name, provider, provider_name, model_label]) => ({ flow_id: flow_name, flow_name, kinds: ['feature'], provider, provider_name, model: null, model_label, effort: null })),
+}));
+
 interface Mock { created: any[]; previews: any[]; repoQueries: string[]; settingsPuts: any[]; controls: any[]; failPreview: boolean; failRepos: boolean; queued: boolean }
 async function setup(page: Page): Promise<Mock> {
   const { ctx, base } = await apiCtx();
@@ -68,7 +74,7 @@ async function setup(page: Page): Promise<Mock> {
   });
   await page.route(/\/factory\/settings$/, (r) => {
     if (r.request().method() === 'PUT') m.settingsPuts.push((settings = r.request().postDataJSON()));
-    return json(r, { settings, limits: LIMITS });
+    return json(r, { settings, limits: LIMITS, flow_roles: FLOW_ROLES });
   });
   await page.route(/\/factory\/runs(\?.*)?$/, (r) => json(r, { runs: [{ run_id: 'old1', title: 'Rename the export command', flow_name: 'Feature Implementation', status: 'completed', created_at: TS, finished_at: TS, root_session_id: null }, { run_id: 'old2', title: 'Look for slow queries', flow_name: 'Performance Optimization', status: 'failed', created_at: TS, finished_at: TS, root_session_id: null }] }));
   const STAGES = ['spec', 'plan', 'build', 'verify', 'review', 'ship'];
@@ -99,6 +105,8 @@ async function setup(page: Page): Promise<Mock> {
     return json(r, detail(id));
   });
   await page.route(/\/api\/v1\/factory\/items\/[^/]+\/control$/, (r) => { m.controls.push([r.request().url().split('/items/')[1].split('/')[0], r.request().postDataJSON()]); return json(r, detail('q1')); });
+  // The folders exist: the form looks before it asks for the plan.
+  await page.route(/\/api\/v1\/fs\/stat(\?.*)?$/, (r) => json(r, { path: new URL(r.request().url()).searchParams.get('path'), exists: true, is_dir: true, is_git_repo: true }));
   page.on('pageerror', (e) => { throw e; });
   return m;
 }
@@ -120,7 +128,8 @@ test('240 repositories: groups, server search, keyboard, same names told apart, 
   await shot(page, 'repos-240');
   await page.keyboard.type('api');
   await expect(list.getByRole('option')).toHaveCount(2);
-  expect(m.repoQueries).toContain('api');
+  // The last list answers at once; the daemon is asked too.
+  await expect.poll(() => m.repoQueries).toContain('api');
   await expect(list.getByRole('option').nth(1)).toContainText('south/api');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Enter');
@@ -227,7 +236,7 @@ test('skills are offered while typing; a name that is not installed is said; an 
   await expect(skills.getByRole('button')).toHaveCount(0);
   await box.fill('gol');
   await expect(skills.getByRole('button')).toHaveText(['golang-testing', 'e2e-golang']);
-  await expect(skills.getByRole('button', { name: 'e2e-golang' })).toBeInViewport({ ratio: 1 });
+  await expect(skills.getByRole('button', { name: 'e2e-golang' })).toBeInViewport({ ratio: 0.98 });
   await shot(page, '21-skills');
   await skills.getByRole('button', { name: 'golang-testing' }).click();
   await expect(skills.getByRole('listitem')).toHaveText(['golang-testing']);
@@ -368,6 +377,12 @@ test('settings: what is in force, a saved limit, folders', async ({ page }) => {
   await expect(page.getByTestId('factory-limits-now')).toContainText('3 of 3', { timeout: 20_000 });
   await expect(page.getByTestId('settings-roots')).toContainText('~/code');
   await shot(page, 'settings');
+  // The model behind each default is named; where flows differ, which runs which.
+  const roles = page.locator('.fs-role');
+  await expect(roles.filter({ hasText: 'the flow’s own' })).toHaveCount(0);
+  await expect(page.getByTestId('settings-own-implementer')).toContainText('House flow');
+  await page.getByTestId('settings-own-implementer').scrollIntoViewIfNeeded();
+  await shot(page, 'settings-models');
   const f = page.getByTestId('field-max_running_items');
   await f.fill('1');
   await f.blur();

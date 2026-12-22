@@ -30,6 +30,8 @@ export interface RunCheck {
   command: string | null;
   status: 'pending' | 'running' | 'passed' | 'failed' | 'blocked' | 'waived';
   run_by: 'agent' | 'otto' | null;
+  /** An agent judged it by reading: no command ran. */
+  judged?: boolean;
   exit_code: number | null;
   duration_secs: number | null;
   output_tail: string | null;
@@ -101,7 +103,8 @@ const AGENT_WORDS: Record<RunAgent['status'], string> = {
 export const agentWord = (a: Pick<RunAgent, 'status'>): string => AGENT_WORDS[a.status] ?? a.status;
 
 /** Who ran a check, honestly: only a command the daemon ran is "Run by Otto". */
-export function checkRunBy(c: Pick<RunCheck, 'run_by'> & Partial<Pick<RunCheck, 'command' | 'kind' | 'status'>>): string {
+export function checkRunBy(c: Pick<RunCheck, 'run_by'> & Partial<Pick<RunCheck, 'command' | 'kind' | 'status' | 'judged'>>): string {
+  if (c.judged) return 'Judged by an agent';
   // Nothing to run: an agent read the code, or a person decided.
   if (c.kind === 'manual' && !c.command) return c.run_by ? (c.status === 'pending' ? 'An agent judges it' : 'Judged by an agent') : c.status === 'passed' ? 'Checked by a person' : 'Not checked yet';
   if (c.run_by === 'otto') return 'Run by Otto';

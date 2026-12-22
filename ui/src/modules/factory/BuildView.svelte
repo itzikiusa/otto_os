@@ -4,6 +4,7 @@
   // changes again). Right, the open file's patch
   // (GET /factory/items/{id}/diff?path=) in the shared DiffViewer. An honest
   // location line: "On branch X", or "In your checkout" when there is none.
+  // While it is being built, the tasks and where each one is stand above.
   import { untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -14,13 +15,16 @@
   import { shortenHomePath } from '../../lib/homePath';
   import { router } from '../../lib/router.svelte';
   import * as factoryApi from '../../lib/api/factory';
-  import type { DiffResp, FactoryFileChange, FactoryItemDetail } from '../../lib/api/types';
+  import type { DiffResp, FactoryFileChange, FactoryItemDetail, FlowRunSnapshot } from '../../lib/api/types';
+  import TaskList from './TaskList.svelte';
+  import { isFinished } from './factoryModel';
   import { fileTree, patchToDiff, readViewed, viewedSig, writeViewed } from './factoryDiff';
 
-  let { item, focus = null }: { item: FactoryItemDetail; focus?: string | null } = $props();
+  let { item, run = null, focus = null }: { item: FactoryItemDetail; run?: FlowRunSnapshot | null; focus?: string | null } = $props();
   const files = $derived(item.changes.files);
   /** Built, and still nothing to list: the daemon could not read the change. */
-  const unread = $derived(!files.length && !!item.branch && item.stages.find((s) => s.stage === 'build')?.status === 'done');
+  const unread = $derived(!files.length && !!item.branch && !item.folder && item.stages.find((s) => s.stage === 'build')?.status === 'done');
+  const building = $derived(!isFinished(item.state) && item.stage === 'build' && item.plan.tasks.length > 0);
   const tree = $derived(fileTree(files));
   // The page is keyed by item id, so the ticks are read once per item.
   let viewed = $state(untrack(() => readViewed(item.id)));
@@ -73,10 +77,11 @@
       {#if item.changes.base}<span class="dim">{' · '}compared with <code class="mono" dir="ltr">{item.changes.base}</code></span>{/if}
     </span>
     <span class="where-actions">
-      {#if item.branch}<button type="button" class="btn small ghost" onclick={() => item.branch && void copyWithToast(item.branch, 'Branch name')}>Copy branch name</button>{/if}
+      {#if item.branch && !item.folder}<button type="button" class="btn small ghost" onclick={() => item.branch && void copyWithToast(item.branch, 'Branch name')}>Copy branch name</button>{/if}
       {#if item.repo_id}<button type="button" class="btn small ghost" onclick={() => router.go('ide')}>Open in IDE</button>{/if}
     </span>
   </div>
+  {#if building}<TaskList {item} {run} brief />{/if}
   {#if !files.length}
     <p class="dim" data-testid="build-empty">{#if item.changes.missing}Otto can’t list the changed files of this run. {item.changes.missing}.{:else if unread}Otto can’t list the changed files of this run. Its work is on branch <code class="mono" dir="ltr">{item.branch}</code>.{:else}No files changed yet.{/if}</p>
   {:else}
@@ -113,7 +118,9 @@
 </div>
 
 <style>
-  .build { display: flex; flex-direction: column; gap: var(--sp-5); min-inline-size: 0; }
+  .build { display: flex; flex-direction: column; gap: var(--sp-5); min-inline-size: 0; container: build / inline-size; }
+  /* Beside the agents the column is narrow: its tools go on a second line. */
+  .patch :global(.diff-toolbar) { flex-wrap: wrap; }
   .where { display: flex; flex-wrap: wrap; gap: var(--sp-4); align-items: center; justify-content: space-between; font-size: var(--fs-m); }
   .where-actions { display: flex; gap: var(--sp-2); }
   .dim { color: var(--text-dim); }
@@ -131,7 +138,7 @@
   .add { color: var(--success); font-variant-numeric: tabular-nums; }
   .del { color: var(--danger); font-variant-numeric: tabular-nums; }
   .patch { min-inline-size: 0; }
-  @container (max-width: 900px) {
+  @container build (max-width: 860px) {
     .split { grid-template-columns: minmax(0, 1fr); }
   }
 </style>

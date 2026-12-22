@@ -46,7 +46,10 @@ that does the work.
    plan and tasks, the changed files with a per-file diff, the checks (with
    who ran them), the verify rounds, the review findings with the code at
    each line, the agents with their live activity, the log, and the
-   estimated cost.
+   estimated cost. A stage or task that goes again says which attempt it is
+   on and why ("Attempt 3 of 4, because check … failed"). Plan lists what each
+   task does, its files and what has to pass. Review lists the reviewers of
+   every round with their scores, also when they found nothing.
 3. **Gates.** When the run needs you, the item turns `needs_you` and
    raises a gate:
    - a blocking question;
@@ -71,8 +74,9 @@ that does the work.
    (these block creation), and who will see it. The body lists the request,
    the checks and the accepted findings as known issues. Nothing is sent
    until you confirm. When no pull request can be opened (no remote, no Git
-   account), the item says why instead. You can also finish without a pull request; the
-   changes stay on the item's branch.
+   account), the item says why instead. You can also finish without a pull
+   request; the changes stay on the item's branch, and Ship gives the commands
+   to look at it and to merge it into your checkout.
 6. **Archive.** A done, stopped or failed item can be deleted. This only
    archives it: the run, branch and pull request are untouched, and its
    number is never reused.
@@ -108,7 +112,10 @@ allow the change, have the task built again without it, or stop the item.
   those in Settings to search it. Search takes words in any order
   (`checkout gate`), the name first. You can also paste an absolute or `~`
   path there or in **Browse…**, and it says when the path does not exist, is
-  not allowed or is not in Git. Picking a repository never adds it: a
+  not allowed or is not in Git. When nothing matches, it names the folders it
+  searched and offers **Add a folder to search…**. A folder Otto made for a
+  run is never offered or registered: `/feat` from an agent's thread hands
+  over the repository its run works on. Picking a repository never adds it: a
   start adds a repository Otto does not know to this workspace. One that
   belongs to another workspace stays there.
 - **A folder outside Git.** Agents change its files directly, one at a time.
@@ -129,7 +136,8 @@ is built from and where its pull request goes. If the item names one that the
 repository does not have, the item is refused (or fails, when the branch went
 away while it waited). If the workspace's branch is not in this repository, its
 default branch is used; the preview and the item's log say so. When nobody
-names one, the run starts from what is checked out.
+names one, the run starts from what is checked out. In New work item a folder
+or branch that does not exist is said beside its field and blocks Create.
 
 ## How it runs
 
@@ -181,7 +189,7 @@ See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 
 | Page | Address | What it is for |
 |------|---------|----------------|
-| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits, **Start now** and **Run next**; held items have a group of their own (**On hold**) with **Put in the queue**; a failed row has **Continue**. Times are the agents' working time. **Earlier flow runs** lists runs that were not started from a work item; the filter searches them too. |
+| Work | `#/factory` | The queue or the board. A waiting row shows its place, why it waits, **Start now** and **Run next**; held items have a group of their own (**On hold**) with **Put in the queue**; a failed row has **Continue**, a paused one **Resume** (one a restart or a limit paused is under **Needs you** and counts in the badge) and a stopped one **Start over**. Times are the agents' working time. **Earlier flow runs** lists runs that were not started from a work item; the filter searches them too. |
 | New work item | `#/factory/new` | The request with files, the repository, the flow, and **How it will run** beside it. |
 | Flows | `#/factory/flows/<id>` | Every flow, built in and yours, with the full editor. |
 | Settings | `#/factory/settings` | What is in force right now, the workspace's defaults and limits, and the folders searched for repositories. |
