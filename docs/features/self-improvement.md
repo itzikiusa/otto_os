@@ -82,7 +82,7 @@ reserved for recent user evidence and 1,500 for assistant context, so a verbose
 answer cannot erase the correction that prompted it.
 
 Recorded user prompts, notes and skill trail entries provide bounded evidence
-for every provider, including agy/Gemini and custom CLIs. Only the latest 100
+for every provider, including Antigravity (`agy`) and custom CLIs. Only the latest 100
 eligible entries inside the look-back window are considered; raw terminal
 output is not newly logged. A prompt is omitted only when its actual text is
 already in the transcript digest. Native agy database/protobuf conversation

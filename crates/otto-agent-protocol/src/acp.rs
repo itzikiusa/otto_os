@@ -1,5 +1,6 @@
 //! ACP (Agent Client Protocol, v1) client driver — used for Grok
-//! (`grok … agent stdio`), OpenCode, Antigravity (`agy`), Muse and the fake ACP test agent. Per-agent differences live in [`AcpFlavor`].
+//! (`grok … agent stdio`), OpenCode, Antigravity (`agy`), Muse and the fake
+//! ACP test agent. Per-agent differences live in [`AcpFlavor`].
 //!
 //! Wire types come from `agent-client-protocol` 5.0.0; this module handles
 //! JSON-RPC framing + request correlation while keeping the driver sans-IO so
@@ -3662,11 +3663,7 @@ mod tests {
 
     #[test]
     fn curated_context_is_a_separate_block_only_on_eligible_provider_prompts() {
-        for mut d in [
-            AcpDriver::muse("muse"),
-            AcpDriver::muse("muse"),
-            AcpDriver::grok(),
-        ] {
+        for mut d in [AcpDriver::muse("muse"), AcpDriver::grok()] {
             d.mark_builtin_context_target();
             let init = d.start(&ctx(None));
             let pending = d

@@ -213,7 +213,7 @@ fn claude_codex_and_pi_emit_subagent_child_parent_ids_completed_at_and_settlemen
 
 #[test]
 fn agy_muse_opencode_and_grok_emit_subagent_children_timers_and_prehandshake_checks() {
-    // 4. AcpDriver::muse pre-handshake image prompt + codebase_investigator subagent
+    // 4. AcpDriver::muse pre-handshake image prompt + subagent
     let mut muse = AcpDriver::muse("muse");
     muse.start(&launch_ctx("/w"));
     let mut img_req = RuntimePromptReq::of("look");
@@ -228,36 +228,36 @@ fn agy_muse_opencode_and_grok_emit_subagent_children_timers_and_prehandshake_che
 
     let mut muse = AcpDriver::muse("muse");
     acp_handshake_and_prompt(&mut muse, "/w", "muse-12345678");
-    let g_sub = muse.on_line(
+    let started = muse.on_line(
         &json!({
             "jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"g_inv","title":"codebase_investigator","status":"in_progress","rawInput":{"objective":"Trace auth"}}}
+            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"muse_sub","title":"subagent","status":"in_progress","rawInput":{"objective":"Trace auth"}}}
         })
         .to_string(),
     );
-    assert!(collect_items(&g_sub.events)
+    assert!(collect_items(&started.events)
         .iter()
-        .any(|i| i.id == "t1:tool:g_inv" && matches!(i.kind, TurnItemKind::Subagent { .. })));
-    let g_child = muse.on_line(
+        .any(|i| i.id == "t1:tool:muse_sub" && matches!(i.kind, TurnItemKind::Subagent { .. })));
+    let child = muse.on_line(
         &json!({
             "jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"g_read","title":"read_file","kind":"read","status":"completed","_meta":{"parentToolCallId":"g_inv"}}}
+            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call","toolCallId":"muse_read","title":"read_file","kind":"read","status":"completed","_meta":{"parentToolCallId":"muse_sub"}}}
         })
         .to_string(),
     );
-    assert!(collect_items(&g_child.events)
+    assert!(collect_items(&child.events)
         .iter()
-        .any(|i| i.parent_item_id.as_deref() == Some("t1:tool:g_inv")));
-    let g_done = muse.on_line(
+        .any(|i| i.parent_item_id.as_deref() == Some("t1:tool:muse_sub")));
+    let done = muse.on_line(
         &json!({
             "jsonrpc":"2.0","method":"session/update",
-            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call_update","toolCallId":"g_inv","status":"completed","rawOutput":"Traced"}}
+            "params":{"sessionId":"muse-12345678","update":{"sessionUpdate":"tool_call_update","toolCallId":"muse_sub","status":"completed","rawOutput":"Traced"}}
         })
         .to_string(),
     );
-    assert!(collect_items(&g_done.events)
+    assert!(collect_items(&done.events)
         .iter()
-        .any(|i| i.id == "t1:tool:g_inv" && i.completed_at.is_some()));
+        .any(|i| i.id == "t1:tool:muse_sub" && i.completed_at.is_some()));
 
     // 5. AcpDriver::agy subagent + schedule due_at + unrelated sender guard
     let mut agy = AcpDriver::agy("agy");

@@ -55,8 +55,8 @@ pub fn cli_signed_in_here(cli: &str, home: &std::path::Path) -> bool {
 /// The agent CLIs the structured runtime can drive (distinct from the PTY
 /// provider registry): `claude` over the Agent SDK's stream-json control
 /// protocol, `codex` over `codex app-server`, `grok` (`grok agent stdio`),
-/// `opencode` (`opencode acp`) and `muse` (Meta's Muse Code, `muse acp`) over ACP, `agy` (Antigravity) over its own
-/// ACP server, `pi` over its RPC mode.
+/// `opencode` (`opencode acp`) and `muse` (Meta's Muse Code, `muse acp`) over
+/// ACP, `agy` (Antigravity) over its own ACP server, `pi` over its RPC mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeProvider {

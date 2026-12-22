@@ -317,13 +317,12 @@ pub async fn rewrite(
         }
     }
 
-    // Resolve default provider (workspace → global → "claude"), mirroring analyze.
+    // Resolve the provider: request → workspace → global → "claude".
     let ws = ctx.workspaces().get(&ws_id).await.map_err(ApiError)?;
-    let default_provider = ctx
-        .resolve_provider(Some(&ws), None)
+    let provider = ctx
+        .resolve_provider(Some(&ws), req.provider.as_deref())
         .await
         .map_err(ApiError)?;
-    let provider = req.provider.clone().unwrap_or(default_provider);
 
     // Resolve cwd: req → story.cwd → temp dir, validated (S4-13).
     let cwd = resolve_agent_cwd(&ctx, &ws_id, req.cwd.clone(), story.cwd.clone()).await?;
@@ -377,13 +376,12 @@ pub async fn generate_tests(
         }
     }
 
-    // Resolve default provider (workspace → global → "claude"), mirroring rewrite.
+    // Resolve the provider: request → workspace → global → "claude".
     let ws = ctx.workspaces().get(&ws_id).await.map_err(ApiError)?;
-    let default_provider = ctx
-        .resolve_provider(Some(&ws), None)
+    let provider = ctx
+        .resolve_provider(Some(&ws), req.provider.as_deref())
         .await
         .map_err(ApiError)?;
-    let provider = req.provider.clone().unwrap_or(default_provider);
 
     // Resolve cwd: req → story.cwd → temp dir, validated (S4-13).
     let cwd = resolve_agent_cwd(&ctx, &ws_id, req.cwd.clone(), story.cwd.clone()).await?;

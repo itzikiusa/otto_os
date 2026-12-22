@@ -502,7 +502,7 @@ impl ProviderRegistry {
                     a.extend(home_add_dir.iter().cloned());
                     a
                 },
-                // agy (Antigravity Gemini CLI) mints its OWN conversation id and
+                // agy (Antigravity CLI) mints its OWN conversation id and
                 // records it under `~/.gemini/antigravity-cli` (the conversation
                 // file `conversations/<id>.db|.pb` plus a `cache/last_conversations.json`
                 // map of cwd -> most-recent conversation id). Like codex, Otto can't

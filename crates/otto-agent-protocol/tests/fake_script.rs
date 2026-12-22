@@ -1,9 +1,10 @@
 //! RT (test plan §1, §11.1): every `OTTO_FAKE:` verb on every fake agent,
 //! through the real `AgentRuntime` and the real drivers — `otto-fake-claude`,
 //! `otto-fake-codex`, `otto-fake-agent` as each ACP flavour (agy, grok,
-//! opencode, muse), and — in memory, with no process — the same fake programs behind the runtime's `ChildTransport` seam (`scripted`). A verb a fake cannot act out must answer
-//! "unsupported: <verb>"; the shared parser and the prompt finders are pinned
-//! on the engine's real prompt shapes.
+//! opencode, muse), and — in memory, with no process — the same fake programs
+//! behind the runtime's `ChildTransport` seam (`scripted`). A verb a fake cannot
+//! act out must answer "unsupported: <verb>"; the shared parser and the prompt
+//! finders are pinned on the engine's real prompt shapes.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
