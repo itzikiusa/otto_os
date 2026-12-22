@@ -1650,13 +1650,14 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
   `POST /repos/{id}/fetch`. It stops after 15 min with neither request, or when
   it is unregistered. At most 32 repos are watched at once (LRU). The OS
   watcher is FSEvents on macOS and inotify on Linux. A linked worktree also
-  watches its common git dir's `refs/` and `packed-refs`. A repo folder
+  watches its common git dir's `refs/`, `packed-refs` and `worktrees/`. A repo folder
   replaced at the same path (new device/inode) is re-armed on the next request.
 - Filtering: these changes are ignored:
   - `.git` internals other than `index`, `HEAD`, `packed-refs`, `refs/`,
     `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD`/`REBASE_HEAD`,
     `rebase-merge`/`rebase-apply`, `config`, `logs/refs/stash`,
-    `BISECT_LOG` and `sequencer`;
+    `BISECT_LOG`, `sequencer`, and the worktree list: `worktrees/<name>`
+    itself and its `HEAD`, `locked` and `gitdir` (never its index or logs);
   - `node_modules` (build folders such as `target`, `dist`, `build` are
     left to `.gitignore`: a tracked file there still counts);
   - paths ignored by the top-level and first-level `.gitignore` files, or by
@@ -1668,12 +1669,12 @@ repository's working tree, index or refs change on disk: an editor save, a CLI
   can't tell: more than 64 paths, a dropped-events rescan, or a change inside
   `.git` that can alter every file's diff (`index`, `HEAD`, branch refs,
   merge/rebase state). It is present and **empty** when only remote-tracking
-  refs or tags moved. Clients re-read `GET /repos/{id}/status` either way; it
+  refs, tags or the worktree list moved. Clients re-read `GET /repos/{id}/status` either way; it
   is local and lock-free (`GIT_OPTIONAL_LOCKS=0`), so it can't retrigger the
   watcher.
 - Payload: `refs` (always sent; absent from an older daemon) is true when the
-  burst moved refs, `HEAD`, the stash reflog, `config` (remotes, upstreams)
-  or operation state. Clients re-read branch / graph / stash lists exactly
+  burst moved refs, `HEAD`, the stash reflog, `config` (remotes, upstreams),
+  the worktree list or operation state. Clients re-read branch / graph / stash lists exactly
   then; without the field they guess (paths absent or empty → refs moved).
 - Scope: `Workspace`. The status read applies the per-repo role check.
 - UI routing: `events.svelte.ts` → `git.applyRepoChanged()`.

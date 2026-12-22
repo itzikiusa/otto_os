@@ -10,8 +10,8 @@
 //! (local, lock-free) status.
 //!
 //! Noise is filtered before anything is sent: `.git` internals other than the
-//! index / HEAD / refs / config / stash reflog / operation markers,
-//! `node_modules`, and
+//! index / HEAD / refs / config / stash reflog / operation markers and the
+//! list of linked worktrees, `node_modules`, and
 //! paths the repo's top-level `.gitignore` files (plus `info/exclude`) ignore —
 //! a `cargo build` in `target/` must not turn into a status storm. A path the
 //! filter can't classify counts as relevant: the cost of a false positive is
@@ -166,7 +166,29 @@ fn is_index_only_path(git_dir: &Path, path: &Path) -> bool {
     }
 }
 
+/// Does `path`, below `dir` (a repo's own or common git dir), change what
+/// `git worktree list` answers? `worktrees/<name>` coming or going, and its
+/// `HEAD`, `locked` and `gitdir` — never its index or logs, which every
+/// `git add` in that worktree rewrites.
+fn is_worktree_list_path(dir: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut c = rel.components().map(|c| c.as_os_str());
+    if c.next().is_none_or(|f| f != "worktrees") {
+        return false;
+    }
+    match (c.next(), c.next(), c.next()) {
+        (Some(_), Some(file), None) => ["HEAD", "locked", "gitdir"].iter().any(|n| file == *n),
+        (_, None, _) => true,
+        _ => false,
+    }
+}
+
 fn is_ref_metadata_path(git_dir: &Path, path: &Path) -> bool {
+    if is_worktree_list_path(git_dir, path) {
+        return true;
+    }
     let Ok(rel) = path.strip_prefix(git_dir) else {
         return false;
     };
@@ -190,7 +212,7 @@ fn note_touched(root: &Path, git_dir: &Path, path: &Path, t: &mut Touched) {
         let mut c = rel.components().map(|c| c.as_os_str());
         let first = c.next();
         let diff_neutral = first.is_some_and(|f| {
-            ["config", "logs", "BISECT_LOG", "sequencer"]
+            ["config", "logs", "BISECT_LOG", "sequencer", "worktrees"]
                 .iter()
                 .any(|n| f == *n)
         }) || (first.is_some_and(|f| f == "refs")
@@ -481,7 +503,11 @@ impl RepoWatchers {
                 }
                 let ignore = cb_state.ignore.read().unwrap_or_else(|e| e.into_inner());
                 let common = cb_state.common_dir.as_deref();
-                let common_hit = is_common_ref_path(common, p);
+                // A linked worktree's own git dir is one of the common dir's
+                // `worktrees/`: its HEAD is this repo's HEAD, not a list row.
+                let common_hit = is_common_ref_path(common, p)
+                    || (!p.starts_with(&cb_state.git_dir)
+                        && common.is_some_and(|c| is_worktree_list_path(c, p)));
                 if common_hit || relevant(&cb_state.root, &cb_state.git_dir, p, &ignore) {
                     hit = true;
                     if common_hit || is_ref_metadata_path(&cb_state.git_dir, p) {
@@ -523,8 +549,10 @@ impl RepoWatchers {
             let _ = watcher.watch(&git_dir, RecursiveMode::NonRecursive);
         }
         // Its branch refs live in the common dir: `refs/` and `packed-refs`.
+        // So do its sibling worktrees.
         if let Some(common) = common_dir.filter(|c| !c.starts_with(&root)) {
             let _ = watcher.watch(&common.join("refs"), RecursiveMode::Recursive);
+            let _ = watcher.watch(&common.join("worktrees"), RecursiveMode::Recursive);
             let _ = watcher.watch(&common, RecursiveMode::NonRecursive);
         }
         Some(Entry {
@@ -665,6 +693,7 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &IgnoreSet) -> boo
             Some(first) => {
                 GIT_DIR_RELEVANT.iter().any(|n| first.as_os_str() == *n)
                     || rel == Path::new("logs/refs/stash")
+                    || is_worktree_list_path(git_dir, path)
             }
         };
     }
@@ -728,6 +757,15 @@ mod tests {
         assert!(rel(".git/BISECT_LOG"));
         assert!(rel(".git/sequencer/todo"));
         assert!(!rel(".git/logs/refs/heads/main"));
+        // A linked worktree added, removed, locked, moved or switched.
+        assert!(rel(".git/worktrees"));
+        assert!(rel(".git/worktrees/wt"));
+        assert!(rel(".git/worktrees/wt/HEAD"));
+        assert!(rel(".git/worktrees/wt/locked"));
+        assert!(rel(".git/worktrees/wt/gitdir"));
+        // Its own index and logs are that worktree's business.
+        assert!(!rel(".git/worktrees/wt/index"));
+        assert!(!rel(".git/worktrees/wt/logs/HEAD"));
         assert!(!rel("target/debug/app"));
         // The ignored directory itself (inotify reports it on child writes).
         assert!(!rel("target"));
@@ -940,6 +978,73 @@ mod tests {
         git(&main, &["commit", "-q", "--allow-empty", "-m", "moved"]);
         let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
         assert_eq!(got, Some(("wt".to_string(), true)));
+    }
+
+    #[tokio::test]
+    async fn worktree_list_changes_emit_a_refs_event_and_worktree_edits_do_not() {
+        let (t, root) = real_repo(&["a.txt"]);
+        git(&root, &["branch", "b"]);
+        let base = t.path().canonicalize().unwrap();
+        let wt = base.join("wt");
+        let wt_s = wt.to_str().unwrap();
+        let other = base.join("other");
+        git(
+            &root,
+            &["worktree", "add", "-q", "-b", "o", other.to_str().unwrap()],
+        );
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"main".to_string(), &"w1".to_string(), &root, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        let steps: [&[&str]; 3] = [
+            &["worktree", "add", "-q", wt_s, "b"],
+            &["worktree", "lock", wt_s],
+            &["worktree", "remove", "-f", "-f", wt_s],
+        ];
+        for args in steps {
+            git(&root, args);
+            let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+            assert_eq!(got, Some(("main".to_string(), true)), "after git {args:?}");
+            drain(&mut rx).await;
+        }
+        // An agent staging files in its own worktree changes no list here.
+        std::fs::write(other.join("a.txt"), "2").unwrap();
+        git(&other, &["add", "a.txt"]);
+        assert_eq!(
+            next_change_refs(&mut rx, Duration::from_millis(1500)).await,
+            None
+        );
+        // Switching its branch does: the list names each worktree's branch.
+        git(&other, &["checkout", "-q", "--detach"]);
+        let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+        assert_eq!(got, Some(("main".to_string(), true)));
+    }
+
+    #[tokio::test]
+    async fn a_linked_worktree_hears_its_siblings_come_and_go() {
+        let (t, main) = real_repo(&["a.txt"]);
+        git(&main, &["branch", "c"]);
+        let base = t.path().canonicalize().unwrap();
+        let (wt, sib) = (base.join("wt"), base.join("sib"));
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "b", wt.to_str().unwrap()],
+        );
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"wt".to_string(), &"w1".to_string(), &wt, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        for args in [
+            vec!["worktree", "add", "-q", sib.to_str().unwrap(), "c"],
+            vec!["worktree", "remove", sib.to_str().unwrap()],
+        ] {
+            git(&main, &args);
+            let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+            assert_eq!(got, Some(("wt".to_string(), true)), "after git {args:?}");
+            drain(&mut rx).await;
+        }
     }
 
     #[tokio::test]
