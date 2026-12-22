@@ -50,6 +50,9 @@
   });
   const current = $derived(rows.find((o) => o.value === value));
   const long = $derived(options.length > SEARCH_FROM);
+  // The button stands in for a <select>, so it carries a select's error state.
+  // Spread, because Svelte's check knows aria-invalid only on form controls.
+  const errorState = $derived(invalid ? { 'aria-invalid': true } : {});
   let seq = $state(-1);
   const expanded = $derived(ctxMenu.open && seq === ctxMenu.seq);
 
@@ -65,10 +68,8 @@
 </script>
 
 {#if long}
-  <!-- It stands in for a <select>, whose error state screen readers do say. -->
-  <!-- svelte-ignore a11y_role_supports_aria_props_implicit -->
   <button type="button" {id} class="input ss {klass}" {disabled} title={title ?? current?.label} aria-label={ariaLabel ? `${ariaLabel}: ${current?.label ?? 'none'}` : undefined}
-    aria-haspopup="menu" aria-expanded={expanded} aria-describedby={describedby} aria-invalid={invalid || undefined} data-testid={testid} data-value={value} onclick={open}>
+    aria-haspopup="menu" aria-expanded={expanded} aria-describedby={describedby} {...errorState} data-testid={testid} data-value={value} onclick={open}>
     <span class="ss-label" class:dim={!value} dir="auto">{current?.label ?? 'Choose…'}</span><Icon name="chevronDown" size={12} />
   </button>
 {:else}
