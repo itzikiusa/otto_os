@@ -49,7 +49,7 @@ async function boot(page: Page, approvals: number): Promise<{ hits: number }> {
 
 test('calm by default: no Now block while nothing needs you and nothing runs', async ({ page }) => {
   const seen = await boot(page, 0);
-  await expect(page.getByTestId('nav-ws-switcher')).toBeVisible();
+  await expect(page.getByTestId('nav-ws-switcher').filter({ visible: true })).toBeVisible();
   // The first approvals poll has landed (empty), and the block is still absent.
   await expect.poll(() => seen.hits).toBeGreaterThan(0);
   await expect(page.getByTestId('nav-now')).toHaveCount(0);

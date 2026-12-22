@@ -93,6 +93,7 @@ for (const scheme of ['light', 'dark'] as const) {
     await setup(page, scheme);
     let fail = false;
     const writes: string[] = [];
+    const one = { id: 'one', name: 'Private demo', url: 'https://example.invalid/ping', method: 'GET', collection_id: null };
     await page.route('**/api-client/**', route => {
       if (route.request().method() !== 'GET') {
         writes.push(route.request().method());
@@ -101,8 +102,9 @@ for (const scheme of ['light', 'dark'] as const) {
       const path = new URL(route.request().url()).pathname;
       if (path.endsWith('/requests/summaries')) {
         if (fail) return route.fulfill({ status: 503, json: { code: 'internal', message: privateDetail } });
-        return route.fulfill({ json: [{ id: 'one', name: 'Private demo', url: 'https://example.invalid/ping', method: 'GET', collection_id: null }] });
+        return route.fulfill({ json: [one] });
       }
+      if (path.endsWith('/requests/one')) return route.fulfill({ json: { ...one, headers: [], query: [], body_mode: 'none', body: '', auth: { type: 'none' } } });
       return route.fulfill({ json: [] });
     });
     await page.goto('/#/api');

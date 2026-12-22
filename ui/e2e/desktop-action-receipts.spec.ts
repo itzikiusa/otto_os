@@ -6,10 +6,13 @@ test.use({ serviceWorkers: 'block' });
 
 async function openReceipts(page: Page) {
   await page.goto('/#/home');
-  const summary = page.locator('.receipts summary');
+  const receipts = page.locator('.receipts');
+  const summary = receipts.locator('summary');
   await expect(summary).toBeVisible();
-  await summary.press('Enter');
-  return page.locator('.receipts');
+  // Home stays mounted between visits, so the card can still be open.
+  if (!(await receipts.evaluate(el => (el as HTMLDetailsElement).open))) await summary.press('Enter');
+  await expect(receipts).toHaveAttribute('open');
+  return receipts;
 }
 
 test('receipt after a lost run response prevents repeat submissions across reloads and browser tabs', async ({ page, context }) => {
