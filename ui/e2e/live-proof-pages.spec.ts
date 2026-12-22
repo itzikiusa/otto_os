@@ -214,6 +214,41 @@ test('11: Skills Eval: the run list', async ({ browser }) => {
   await a.close();
 });
 
+test('Usage > Diagnostics: retention saved elsewhere, with and without typed text', async ({ browser }) => {
+  const saved = await api.get('/telemetry/config');
+  const put = (over: Record<string, unknown>): Promise<unknown> => api.put('/telemetry/config', { ...saved, ...over });
+  const a = await openWindow(browser, 'usage/otto', ws);
+  const traces = a.page.getByLabel('Trace retention (days)');
+  const open = async (): Promise<void> => {
+    await a.page.getByText('Retention, analysis and profiling', { exact: true }).click({ timeout: 30_000 });
+    await expect(traces).toBeVisible();
+  };
+  await open();
+  await prove({
+    row: 'final, telemetry', what: 'PUT /telemetry/config while collection is off', a,
+    change: () => put({ traces_days: 3 }),
+    shows: async () => (await traces.inputValue()) === '3',
+    reads: () => traces.inputValue(),
+    reopen: open,
+  });
+  await expect(traces, 'the section stays open').toBeVisible();
+  await traces.fill('9');
+  const notice = a.page.getByTestId('saved-elsewhere');
+  await prove({
+    row: 'final, telemetry, typed text', what: 'the log retention changed over REST', a,
+    change: () => put({ traces_days: 3, logs_days: 5 }),
+    shows: async () => (await notice.count()) > 0,
+    reads: async () => `traces: "${await traces.inputValue()}"; notice: ${await text(notice)}`,
+    reopen: open,
+  });
+  await expect(traces).toHaveValue('9');
+  await expect(traces).toBeFocused();
+  await notice.getByRole('button', { name: 'Show saved version' }).click();
+  await expect(a.page.getByLabel('Log retention (days)')).toHaveValue('5');
+  await api.put('/telemetry/config', saved);
+  await a.close();
+});
+
 test('11: Plugins: a helper that crashed', async ({ browser }) => {
   // A plugin of the test's own: a helper that answers its health check.
   const dir = join(root, 'live-helper');

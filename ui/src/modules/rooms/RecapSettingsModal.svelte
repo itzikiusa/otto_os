@@ -60,7 +60,7 @@
   {#if !loaded}
     <!-- Never offer the form before the saved values arrived: Save would overwrite them with defaults. -->
     <LoadState what="local engine settings" variant="compact" {loading} error={loadError} empty={true} onretry={load} />
-  {:else}{#if newer}<SavedElsewhere what="These settings" disabled={busy} onshow={() => { if (newer) showSaved(newer); }} />{/if}<div class="fields">
+  {:else}{#if newer}<SavedElsewhere what="The recap engine" disabled={busy} onshow={() => { if (newer) showSaved(newer); }} />{/if}<div class="fields">
     <label>whisper.cpp executable <PathField files bind:value={config.whisper_executable}><input class="input mono" dir="ltr" bind:value={config.whisper_executable} placeholder="/absolute/path/to/whisper-cli" spellcheck="false" /></PathField></label>
     <label>Multilingual model file <PathField files bind:value={config.whisper_model}><input class="input mono" dir="ltr" bind:value={config.whisper_model} placeholder="/absolute/path/to/ggml-model.bin" spellcheck="false" /></PathField></label>
     <label>Speech language <select class="input" bind:value={config.language}><option value="auto">Detect automatically</option><option value="en">English</option><option value="he">Hebrew</option></select></label>

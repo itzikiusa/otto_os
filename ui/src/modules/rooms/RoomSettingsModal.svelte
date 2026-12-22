@@ -80,7 +80,7 @@
     <!-- Never show the form until the saved values arrived: an empty form's Save would overwrite STUN/TURN with blanks. -->
     <LoadState what="room settings" variant="compact" {loading} error={loadError} empty={true} onretry={load} />
   {:else}
-    {#if newer}<SavedElsewhere what="Room settings" disabled={busy} onshow={() => { if (newer) show(newer); }} />{/if}
+    {#if newer}<SavedElsewhere what="The room connection" disabled={busy} onshow={() => { if (newer) show(newer); }} />{/if}
     <p>To invite people on other computers, configure an HTTPS address that reaches this Otto daemon. An address beginning with localhost or 127.0.0.1 only works on this computer.</p>
     <div class="fields">
       <label>Public HTTPS origin <input class="input mono" dir="ltr" type="url" bind:value={origin} placeholder="https://otto.example.com" /></label>

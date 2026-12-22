@@ -765,6 +765,7 @@ export const LIVE_RESOURCE_KINDS = [
   'phone',
   'storage',
   'database_storage',
+  'telemetry_config',
   'product_story',
   'product_learning',
   'design_project',

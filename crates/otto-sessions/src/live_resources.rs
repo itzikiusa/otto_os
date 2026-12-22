@@ -210,6 +210,12 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/insights/runs/{}/cancel"],
         scope: Path,
     },
+    // Collection on or off, retention and analysis (Usage › Diagnostics).
+    ResourceRule {
+        kind: "telemetry_config",
+        routes: &["/telemetry/config"],
+        scope: Path,
+    },
     // Daemon-wide, for root only: the public address, STUN / TURN and the local
     // recap engines. A cue says no more than "changed"; the TURN secret never
     // leaves the Keychain.
@@ -1049,12 +1055,16 @@ mod tests {
     }
 
     #[test]
-    fn room_settings_are_a_bare_cue() {
-        for t in ["/room-settings", "/room-recap-settings"] {
+    fn daemon_wide_settings_are_bare_cues() {
+        for (t, kind) in [
+            ("/room-settings", "room_settings"),
+            ("/room-recap-settings", "room_settings"),
+            ("/telemetry/config", "telemetry_config"),
+        ] {
             let c = one(Method::PUT, t, t);
             assert_eq!(
                 (c.kind, c.op, c.workspace_id, c.id, c.scope),
-                ("room_settings", ResourceOp::Updated, None, None, Path),
+                (kind, ResourceOp::Updated, None, None, Path),
                 "{t}"
             );
         }

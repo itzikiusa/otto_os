@@ -2260,6 +2260,7 @@ computer) shows in every other client without a reload.
   `provider_account`, `share_link` (made, revoked), `email_sender`, `phone`
   (paired devices, serving), `storage` (automatic clean-up settings),
   `database_storage` (compacted, or a compaction scheduled),
+  `telemetry_config` (local diagnostics: collection, retention, analysis),
   `product_story` (a story and everything on its tabs: draft, questions, notes,
   attachments and their pins, transcripts, chats, versions, test cases,
   analyses), `product_learning`, `design_project`, `media_provider` (3D and

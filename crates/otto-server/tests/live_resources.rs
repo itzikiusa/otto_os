@@ -159,7 +159,6 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/simulators", LIVE), // device state, own streams
     ("/containers", LIVE), // Docker state lives in the engine
     ("/state", ACTION),    // archive / git export / restore
-    ("/telemetry/config", GAP),
     ("/telemetry", ACTION),
     ("/usage/budgets", GAP),
     ("/usage/config", GAP),
