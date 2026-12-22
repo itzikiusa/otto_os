@@ -170,8 +170,10 @@
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
   const branchOf = (s: Session): string | null =>
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
-  // A checkout in a terminal or by an agent renames the row's branch at once.
-  useRepoStatuses(() => [...ptyRows, ...threadRows].filter((s) => !s.archived).map((s) => findRepoByPath(s.cwd, repoByPath)?.id));
+  const repoIdOf = (s: Session): string | null => (s.archived ? null : (findRepoByPath(s.cwd, repoByPath)?.id ?? null));
+  // Each rendered row keeps its own repo live. The search matches branch names
+  // of rows further down too.
+  useRepoStatuses(() => (query.trim() ? [...ptyRows, ...threadRows].map(repoIdOf) : []));
   const matchesText = $derived(sessionMatcher(query, wsName, branchOf));
   const matches = (s: Session): boolean =>
     (!ws.statusFilter || classOf(s) === ws.statusFilter) && matchesText(s);
@@ -554,6 +556,7 @@
     strong={!staleRow && (cls === 'needs' || cls === 'done')}
     kind={s.archived ? 'archived' : thread ? 'chat' : 'terminal'}
     branch={s.archived ? null : branchOf(s)}
+    repoId={repoIdOf(s)}
     selected={!sel.active && ws.activeSessionId === s.id && router.module !== 'threads'}
     inPane={ws.panes.includes(s.id)}
     tip={[s.title, st.hint ?? st.label, s.cwd].filter(Boolean).join('\n')}

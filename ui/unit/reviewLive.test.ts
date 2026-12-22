@@ -117,7 +117,7 @@ test('the hook hears runs, drafts, findings and the resync', () => {
 // ── the PR Review tab ───────────────────────────────────────────────────────
 function panel(latest: () => unknown, state: Record<string, unknown> = {}) {
   const readiness: string[] = [];
-  const s = componentFunctions(git('ReviewPanel.svelte'), ['adoptReview', 'openNewRun', 'refreshFromEvent', 'resetRunState'], {
+  const s = componentFunctions(git('ReviewPanel.svelte'), ['adoptReview', 'openNewRun', 'refreshFromEvent', 'resetRunState', 'isEditing', 'startReview'], {
     repoId: 'r1', prNumber: 7, reviewGeneration: 1, disposed: false, loading: false, loadError: null,
     review: null, history: [], lastAdopted: null, editingBody: {}, newerRun: false,
     pollTimer: null, pollCount: 0, pollStale: false, mergeReadiness: 'old', readinessError: null, triage: 'old',
@@ -142,7 +142,7 @@ test('a run started in another window opens; the shown one moves to the past rev
 });
 
 test('a new run waits for an open edit, and the typed text stays', async () => {
-  const { s } = panel(() => run('b', 'running'), { review: run('a'), history: [run('a')], editingBody: { c1: 'my words' } });
+  const { s } = panel(() => run('b', 'running'), { review: run('a', 'done', { comments: [comment('c1')] }), history: [run('a')], editingBody: { c1: 'my words' } });
   assert.deepEqual(list(await s.refreshFromEvent()), ['b'], 'still known as ours');
   assert.equal(s.review.id, 'a');
   assert.equal(s.newerRun, true);
@@ -151,6 +151,36 @@ test('a new run waits for an open edit, and the typed text stays', async () => {
   await s.refreshFromEvent();
   assert.equal(s.review.id, 'b');
   assert.equal(s.newerRun, false);
+});
+
+test('text left over from an earlier run holds nothing back', async () => {
+  const { s } = panel(() => run('b', 'running'), { review: run('a', 'done', { comments: [comment('c1')] }), history: [run('a')], editingBody: { old: 'typed on the run before' } });
+  await s.refreshFromEvent();
+  assert.equal(s.review.id, 'b');
+  assert.equal(s.newerRun, false);
+  assert.deepEqual({ ...s.editingBody }, {});
+});
+
+test('starting a run asks before it drops typed text, and leaves none behind', async () => {
+  let answer = false;
+  let asked = 0;
+  let posts = 0;
+  const { s } = panel(() => run('a'), {
+    review: run('a', 'done', { comments: [comment('c1')] }), history: [run('a')], editingBody: { c1: 'my words' },
+    starting: false, rerunOptionsOpen: false, attachedIssue: null, reviewContext: '', toastError() {},
+    confirmer: { ask: async () => { asked++; return answer; } },
+    api: { post: async () => { posts++; return run('b', 'running'); } },
+  });
+  await s.startReview();
+  assert.deepEqual([asked, posts, s.review.id, s.editingBody.c1], [1, 0, 'a', 'my words']);
+  answer = true;
+  await s.startReview();
+  assert.deepEqual([asked, posts, s.review.id], [2, 1, 'b']);
+  assert.deepEqual({ ...s.editingBody }, {});
+  s.review = run('b', 'done', { comments: [comment('c2')] });
+  s.editingBody = { c2: 'c2' };
+  await s.startReview();
+  assert.equal(asked, 2, 'an open editor without changes is nothing to ask about');
 });
 
 test('a draft posted elsewhere shows as posted and the readiness is read again', async () => {
@@ -239,6 +269,68 @@ test('the Files tab keeps the last drafts while a new run is going', async () =>
   o.set(run('b', 'done', { comments: [comment('c9')] }));
   await o.reread();
   assert.equal(o.current(), 'b');
+});
+
+test('an open card says why its text cannot be saved or what waits for it', async () => {
+  const o = overlay(run('a', 'done', { comments: [comment('c1'), comment('c2')] }));
+  await flush();
+  o.view.data.onEditing('c1', true);
+  assert.equal(o.view.data.editNotice('c1'), null);
+  o.set(run('a', 'done', { comments: [comment('c1', { state: 'approved', posted: true }), comment('c2')] }));
+  await o.reread();
+  assert.equal(o.view.data.editNotice('c1'), 'closed');
+  assert.equal(o.view.data.editNotice('c2'), null);
+  o.view.data.onEditing('c1', false);
+  await o.reread();
+  o.view.data.onEditing('c2', true);
+  o.set(run('b', 'done', { comments: [comment('c9')] }));
+  await o.reread();
+  assert.equal(o.view.data.editNotice('c2'), 'newer');
+  o.view.data.onEditing('c2', false);
+  await o.reread();
+  assert.equal(o.view.data.editNotice('c9'), null);
+});
+
+test('a card whose draft was closed elsewhere never sends its text', async () => {
+  let sent = 0;
+  const s = componentFunctions(git('DiffAiFindingCard.svelte'), ['saveEdit', 'cancelEdit'], {
+    item: { kind: 'comment', comment: comment('c1') }, draftBody: 'my words', editing: true, busy: null, notice: 'closed',
+    onEditComment: async () => { sent++; return true; },
+  });
+  await s.saveEdit();
+  assert.equal(sent, 0);
+  assert.equal(s.draftBody, 'my words');
+  s.notice = null;
+  await s.saveEdit();
+  assert.equal(sent, 1);
+});
+
+test('a linked local review follows its progress, its drafts and a resync', () => {
+  const on: Record<string, (ev: Record<string, unknown>) => void> = {};
+  let resync = () => {};
+  let sync: { kinds: string[]; refetch: () => void } | null = null;
+  let shown: string | null = 'rv';
+  const reads: string[] = [];
+  const { usePinnedReview } = loadSource(git('reviewLive.svelte.ts'), {
+    svelte: { onDestroy() {}, untrack: <T>(fn: () => T) => fn() },
+    '../../lib/api/client': { api: {} },
+    '../../lib/live': { appLive: { on: (types: string[], fn: never) => { for (const t of types) on[t] = fn; return () => {}; }, onResync: (fn: () => void) => { resync = fn; return () => {}; } } },
+    '../../lib/pageActive.svelte': { usePageActive: () => () => true },
+    '../../lib/resourceSync.svelte': { useResourceSync: (o: never) => { sync = o; } },
+    './reviewFollow': {},
+  }, { $effect: () => {} });
+  usePinnedReview(() => shown, (id: string) => { reads.push(id); });
+  on.review_changed({ review_id: 'other' });
+  assert.deepEqual(reads, []);
+  on.review_changed({ review_id: 'rv' });
+  assert.deepEqual(list(sync!.kinds), ['review_comment']);
+  sync!.refetch();
+  resync();
+  assert.deepEqual(reads, ['rv', 'rv', 'rv']);
+  shown = null;
+  sync!.refetch();
+  resync();
+  assert.equal(reads.length, 3);
 });
 
 test('a card being edited is not replaced by a new run; closing it catches up', async () => {

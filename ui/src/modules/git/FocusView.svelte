@@ -21,7 +21,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import IssueHandoff from './IssueHandoff.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
-  import { emptyPrList, freshPrs, groupPrRowsByForge, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
+  import { emptyPrList, freshPrs, groupPrRowsByForge, keepUnread, minePrRows, prCandidateRepos, savePrs, type FocusPrRow as PrRow } from './focusPrHelpers';
   import { fetchFocusPrs } from './focusPrLoader'; import { fmtLocalDateTime } from '../../lib/dateFmt';
   import { workTree, type WorkNode } from './focusWork'; import { useFocusLive } from './focusLive.svelte';
 
@@ -69,8 +69,8 @@
       if (quiet && res.rows.length === 0 && res.errors > 0) return;
       if (res.stale && !quiet) live.renewing();
       prErrors = res.errors;
-      prRows = res.rows;
-      savePrs(candidates, res.rows, res.errors, myHandles);
+      prRows = quiet && res.errors > 0 ? keepUnread(prRows, res.rows, candidates) : res.rows;
+      savePrs(candidates, prRows, res.errors, myHandles);
     } finally {
       if (prsAbort === ctl) prsAbort = null;
       if (!stale()) prsLoading = false;

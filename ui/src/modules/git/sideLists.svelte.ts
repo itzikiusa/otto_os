@@ -7,12 +7,19 @@ import { QuietRefresh } from '../../lib/quietRefresh';
 import { git } from '../../lib/stores/git.svelte';
 
 /** Call during component init. `run` re-reads quietly: no loading state, and
- *  selection, scroll and typed text stay. */
-export function useSideLists(repoId: () => string | null | undefined, run: (id: string) => unknown): void {
+ *  selection, scroll and typed text stay. While `busy()` (reactive: an action
+ *  or a first load of the view) a change waits, and is read when that ends. */
+export function useSideLists(repoId: () => string | null | undefined, run: (id: string) => unknown, busy: () => boolean = () => false): void {
   const active = usePageActive();
+  const ready = (): boolean => active() && !busy();
   const refresh = new QuietRefresh(
-    () => { const id = repoId(); return id ? run(id) : undefined; },
-    () => untrack(active) && !document.hidden,
+    async () => {
+      const id = repoId();
+      if (!id) return;
+      await run(id);
+      if (untrack(busy)) refresh.request(); // work began meanwhile, so `run` dropped its answer
+    },
+    () => untrack(ready) && !document.hidden,
   );
   let seen: { id: string; rev: number } | null = null;
   $effect(() => {
@@ -23,7 +30,7 @@ export function useSideLists(repoId: () => string | null | undefined, run: (id: 
     if (prev && prev.id === id && prev.rev !== rev) untrack(() => refresh.request());
   });
   $effect(() => {
-    if (active()) untrack(() => refresh.resume());
+    if (ready()) untrack(() => refresh.resume());
   });
   $effect(() => {
     const onShow = (): void => refresh.resume();

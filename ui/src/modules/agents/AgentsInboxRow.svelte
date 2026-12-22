@@ -5,6 +5,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import { rel } from '../../lib/stores/now.svelte';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import type { Session } from '../../lib/api/types';
   import type { StatusWord } from '../../lib/statusWords';
 
@@ -18,6 +19,8 @@
     /** `chat` — a structured thread; `archived` — in History. */
     kind: 'terminal' | 'chat' | 'archived';
     branch?: string | null;
+    /** The repository the branch comes from, kept live while the row shows. */
+    repoId?: string | null;
     selected: boolean;
     inPane: boolean;
     tip: string;
@@ -31,7 +34,9 @@
     close?: { title: string; onclose: () => void } | null;
   }
 
-  let { session: s, project, child = false, status, strong, kind, branch = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename, close = null }: Props = $props();
+  let { session: s, project, child = false, status, strong, kind, branch = null, repoId = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename, close = null }: Props = $props();
+  // A checkout in a terminal or by an agent renames the branch at once.
+  useRepoStatuses(() => [child ? null : repoId]);
   // A shell running an agent CLI names the agent (meta.nested_provider).
   const agent = $derived(typeof s.meta?.nested_provider === 'string' ? s.meta.nested_provider : s.provider);
   const provider = $derived(agent ? agent.charAt(0).toUpperCase() + agent.slice(1) : '');

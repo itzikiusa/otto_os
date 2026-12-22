@@ -132,7 +132,6 @@
   // daemon answers at most 200 per read) and the bisect state. The filter, the
   // scroll position, a rebase plan and the revisions typed here stay.
   useSideLists(() => id, async () => {
-    if (busy) return;
     const base = `/repos/${encodeURIComponent(id)}`;
     const held = Math.max(50, entries.filter((e) => !e.kept).length);
     const rows: GitRecoveryEntry[] = [];
@@ -147,7 +146,7 @@
     more = rows.filter((e) => !e.kept).length >= held;
     if (JSON.stringify(state) !== JSON.stringify(bisect)) bisect = state;
     void loadRefs();
-  });
+  }, () => busy);
 
   async function recover(entry: GitRecoveryEntry): Promise<void> {
     if (!alive || busy) return;

@@ -74,8 +74,6 @@ surfaces a temporary **Resolve conflicts** view.
 In **History → Changes**, open a file and choose **Prepare this diff for an agent**.
 The preview includes that file's displayed diff and surrounding lines. The action
 requires a complete text diff. Summary-only and binary files stay read-only.
-**Focus** re-reads your issues every two minutes and the pull requests about
-every six while it is on screen; **Refresh** asks at once.
 In **Focus**, open an issue and choose **Prepare this issue for an agent**.
 The draft includes the key, summary, type, status and description.
 Editors with a **Send to agent** selection button use this preview too.
@@ -775,7 +773,12 @@ The sheet also carries:
 shows where its review stands — **N approvals** (green), **Changes requested**
 (red) or **Awaiting review** (amber) — read from the list call itself
 (Bitbucket `fields=+values.participants`; GitHub one GraphQL read per page;
-GitLab rows show none). From PR detail
+GitLab rows show none). While the list is on screen it is re-read every two
+minutes, and up to six rows whose checks were loaded ask for them again:
+running ones first, then failed or missing ones, and passed ones after ten
+minutes. **Refresh** asks about all of them at once. **Focus** re-reads the
+pull requests about every six minutes and your issues every two; its
+**Refresh** asks at once. From PR detail
 you can read the diff, comments (inline + general, threaded), reviewers/approvals,
 CI status, and mergeability; comment; approve; request changes; merge; or decline.
 

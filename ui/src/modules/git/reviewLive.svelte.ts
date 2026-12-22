@@ -45,6 +45,15 @@ export function useReviewLive(host: ReviewLiveHost): ReviewFollow {
   return follow;
 }
 
+/** The one review a link opened, next to the live panel: its progress, its
+ *  drafts and a resync re-read it. */
+export function usePinnedReview(id: () => string | null | undefined, reload: (id: string) => unknown): void {
+  const again = (): unknown => { const shown = id(); return shown ? reload(shown) : undefined; };
+  onDestroy(appLive.on(['review_changed'], (ev) => { if (ev.review_id === id()) again(); }));
+  onDestroy(appLive.onResync(() => { again(); }));
+  useResourceSync({ kinds: ['review_comment'], refetch: again });
+}
+
 /** The repository's review config binding (for the badge next to "Configure
  *  agents…"), re-read when someone changes it. */
 export function useRepoReviewConfig(repoId: () => string): { value: RepoReviewConfigResp | null } {
