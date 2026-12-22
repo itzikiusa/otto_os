@@ -2,6 +2,7 @@
 // elsewhere it moves on, deleted elsewhere it closes, and one only pushed off the page stays.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { componentFunctions } from './componentFunctions.ts';
 import { loadSource } from './sourceHarness.ts';
 
 class ApiError extends Error { status: number; constructor(status: number) { super(String(status)); this.status = status; } }
@@ -29,4 +30,18 @@ test('a run missing from the list is gone only when the daemon says so', async (
   assert.deepEqual(deleted.asked, ['a']);
   assert.equal(await followRun(run('a'), [run('b')], reader(async () => run('a')).read), 'same', 'pushed off the page');
   assert.equal(await followRun(run('a'), [], reader(async () => { throw new Error('offline'); }).read), 'same');
+});
+
+test('starting a run or going back to the form ends the "run was deleted" notice', async () => {
+  const page = componentFunctions(new URL('../src/modules/vault/DocsAgentsView.svelte', import.meta.url), ['start', 'newRun'], {
+    vault: { wsId: 'w', current: { id: 'v' }, lookupGeneration: 1, docsRun: null, refreshDocsRuns() {} },
+    prompt: 'Document it', targetDir: '', agents: [{ provider: 'claude', model: '' }], sumProvider: 'claude', tplSkills: [], reviewEnabled: false,
+    starting: false, openTerminals: new Set(), openRunGone: true, startPoll() {}, toastError: assert.fail, runDocsAgents: async () => run('b', 'running'),
+  });
+  await page.start();
+  assert.equal(page.vault.docsRun.id, 'b');
+  assert.equal(page.openRunGone, false);
+  page.openRunGone = true;
+  page.newRun();
+  assert.equal(page.openRunGone, false);
 });

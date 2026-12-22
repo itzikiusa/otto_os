@@ -294,6 +294,7 @@
       });
       if (!current()) return;
       vault.docsRun = started;
+      openRunGone = false;
       openTerminals = new Set();
       void vault.refreshDocsRuns();
       startPoll();
@@ -375,6 +376,7 @@
   /** Back to the form (keeps the prompt so a tweak-and-rerun is one edit). */
   function newRun(): void {
     vault.docsRun = null;
+    openRunGone = false;
     openTerminals = new Set();
   }
 
