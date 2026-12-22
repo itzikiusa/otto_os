@@ -20,7 +20,7 @@
 //    view returns to its list with a calm inline notice instead of a 404.
 //
 // `unit/resourceSync.test.ts` fails on a kind in `LIVE_RESOURCE_KINDS` that no
-// source file passes to `syncResource`.
+// source file passes to `syncResource` (or to `cueMatches`, in a `liveQuery`).
 
 import { appLive, type LiveEvent, type LiveSource } from './live';
 import { inLane } from './api/lane';

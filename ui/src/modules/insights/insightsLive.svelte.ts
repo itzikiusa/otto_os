@@ -1,17 +1,16 @@
 // Runs, reports and the schedule change without the page: a scheduled run,
-// another window, Settings. Each cue is one quiet read behind it.
-import { liveQuery } from '../../lib/live';
-import { usePageActive } from '../../lib/pageActive.svelte';
-import { useResourceSync } from '../../lib/resourceSync.svelte';
+// another window, Settings. One quiet read behind the page follows them all: a
+// published report comes with two of these events.
+import { usePageLiveQuery } from '../../lib/pagePoll.svelte';
+import { cueMatches } from '../../lib/resourceSync';
 
 /** Call during the page's init; `follow` re-reads without a loading state and
  *  resolves false when it couldn't, so the poll backs off. */
 export function useInsightsLive(follow: () => Promise<boolean> | undefined): void {
-  const pageActive = usePageActive();
-  useResourceSync({ kinds: ['insight_report', 'insights_config'], refetch: follow });
-  $effect(() => {
-    if (!pageActive()) return;
-    const poller = liveQuery({ on: ['insight_ready'], run: () => follow(), fallbackMs: 300_000, immediate: false });
-    return () => poller.stop();
+  usePageLiveQuery({
+    on: ['insight_ready', 'resource_changed'],
+    match: (ev) => ev.type === 'insight_ready' || cueMatches(ev, ['insight_report', 'insights_config']),
+    run: () => follow(),
+    fallbackMs: 300_000,
   });
 }

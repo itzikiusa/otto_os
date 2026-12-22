@@ -63,12 +63,66 @@ test('a failed refresh says so to the poll, which then backs off', async () => {
   assert.equal(await store.follow(null), true);
   let run: (() => unknown) | undefined;
   const { useInsightsLive } = loadSource(new URL('../src/modules/insights/insightsLive.svelte.ts', import.meta.url), {
-    '../../lib/live': { liveQuery: (o: { run: () => unknown }) => { run = o.run; return { stop() {} }; } },
-    '../../lib/pageActive.svelte': { usePageActive: () => () => true },
-    '../../lib/resourceSync.svelte': { useResourceSync() {} },
-  }, { $effect: (fn: () => void) => fn() }, { relative: true });
+    '../../lib/pagePoll.svelte': { usePageLiveQuery: (o: { run: () => unknown }) => { run = o.run; } },
+    '../../lib/resourceSync': { cueMatches: () => true },
+  });
   useInsightsLive(async () => false);
   assert.equal(await run!(), false, 'handed on to the poll');
+});
+
+test('a published report, and a reconnect, read the open page once', async (t) => {
+  const lib = (f: string) => new URL(`../src/lib/${f}`, import.meta.url);
+  const lane = { inLane: (_: string, fn: () => unknown) => fn(), tagSignal() {} };
+  const live = loadSource(lib('live.ts'), { './poll': loadSource(lib('poll.ts'), { './api/lane': lane }) });
+  const source = new live.LiveRegistry();
+  source.setConnected(true);
+  const fast = { immediate: false, debounceMs: 5, resyncSpreadMs: 0 };
+  let query: { stop(): void } | undefined;
+  t.after(() => query?.stop());
+  const { cueMatches } = loadSource(lib('resourceSync.ts'), { './live': live, './api/lane': lane, './api/origin': { CLIENT_ORIGIN: 'me' } });
+  const { useInsightsLive } = loadSource(new URL('../src/modules/insights/insightsLive.svelte.ts', import.meta.url), {
+    '../../lib/pagePoll.svelte': { usePageLiveQuery: (o: object) => (query = live.liveQuery({ ...o, ...fast }, source)) },
+    '../../lib/resourceSync': { cueMatches },
+  });
+  let reads = 0;
+  useInsightsLive(async () => { reads++; return true; });
+  const settle = () => new Promise((r) => setTimeout(r, 30));
+  source.dispatch({ type: 'insight_ready', period: 'daily' });
+  source.dispatch({ type: 'resource_changed', kind: 'insight_report', op: 'created' });
+  await settle();
+  assert.equal(reads, 1);
+  source.resync();
+  await settle();
+  assert.equal(reads, 2);
+  source.dispatch({ type: 'resource_changed', kind: 'insights_config', op: 'updated' });
+  await settle();
+  assert.equal(reads, 3, 'the schedule was saved elsewhere');
+  source.dispatch({ type: 'resource_changed', kind: 'vault_doc', op: 'updated' });
+  await settle();
+  assert.equal(reads, 3);
+});
+
+test('a failed quiet refresh does not lock "Run now"; a list that never loaded does', async () => {
+  let down = true;
+  const runs: string[] = [];
+  const { store } = fixture({
+    listReports: async () => { if (down) throw new Error('offline'); return [day('2026-11-23')]; },
+    run: async () => { runs.push('run'); return { started: true, run_id: 'x' }; },
+  });
+  await store.load();
+  assert.equal(store.runLocked, true, 'nothing is known yet: Retry comes first');
+  await store.runNow(true);
+  assert.equal(runs.length, 0);
+  down = false;
+  await store.load();
+  assert.equal(store.runLocked, false);
+  down = true;
+  await store.follow(null);
+  assert.match(store.loadError, /offline/);
+  assert.equal(store.runLocked, false);
+  await store.runNow(true);
+  assert.equal(runs.length, 1);
+  assert.equal(store.runLocked, true, 'a run is on its way');
 });
 
 test('a refresh keeps an unchanged report the same object, and replaces a rewritten one', async () => {

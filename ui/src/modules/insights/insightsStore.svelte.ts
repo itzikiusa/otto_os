@@ -507,8 +507,14 @@ class InsightsStore {
     }
   }
 
+  /** No new run now: one is on its way, or no list was ever read (Retry comes
+   *  first). A failed refresh of a list that is shown locks nothing. */
+  get runLocked(): boolean {
+    return this.loading || (!!this.loadError && !this.loadedOnce) || this.running || !!this.pollRunId;
+  }
+
   async runNow(canRun: boolean, choice = this.runChoice): Promise<void> {
-    if (!canRun || this.loading || this.loadError || this.running || this.pollRunId) return;
+    if (!canRun || this.runLocked) return;
     const [p, o] = choice.split(':');
     this.running = true;
     this.runFailReason = null;

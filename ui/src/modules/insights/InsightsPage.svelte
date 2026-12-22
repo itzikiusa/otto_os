@@ -201,7 +201,7 @@
   // The list pane's ⋯: on a phone, where the list is the page and the page's
   // Run now / period select are not in the one header row, the runs live here.
   function paneMenu(): MenuItem[] {
-    const busy = s.loading || !!s.loadError || s.running || !!s.pollRunId;
+    const busy = s.runLocked;
     return [
       ...(canRun ? RUN_OPTIONS.map((o): MenuItem => ({ label: `Run report: ${o.label}`, icon: 'play', disabled: busy, action: () => void runNow(o.value) })) : []),
       ...(canRun ? [{ separator: true } as MenuItem] : []),
@@ -474,10 +474,10 @@
         </button>
       {:else if !detailOnly}
         {#if canRun && (s.reports.length > 0 || s.loading) && !viewport.navDrawer}
-          <button type="button" class="btn small ghost run-period" aria-haspopup="menu" disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} aria-label="Period to report on: {runLabel}" title="Period to report on" onclick={pickPeriod}>
+          <button type="button" class="btn small ghost run-period" aria-haspopup="menu" disabled={s.runLocked} aria-label="Period to report on: {runLabel}" title="Period to report on" onclick={pickPeriod}>
             {runLabel}<Icon name="chevronDown" size={12} />
           </button>
-          <button class="btn small primary" disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} onclick={() => void runNow()}>
+          <button class="btn small primary" disabled={s.runLocked} onclick={() => void runNow()}>
             <Icon name="play" size={12} />
             {s.running ? 'Starting…' : s.pollRunId ? 'Running…' : 'Run now'}
           </button>

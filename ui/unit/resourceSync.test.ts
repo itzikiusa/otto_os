@@ -278,7 +278,7 @@ function sources(dir: URL, out: string[] = []): string[] {
   return out;
 }
 
-test('every LIVE_RESOURCE_KINDS kind is passed to syncResource / useResourceSync somewhere in ui/src', () => {
+test('every LIVE_RESOURCE_KINDS kind is passed to syncResource / useResourceSync / cueMatches somewhere in ui/src', () => {
   const types = readFileSync(new URL('lib/api/types/events.ts', SRC), 'utf8');
   const block = /export const LIVE_RESOURCE_KINDS = \[([\s\S]*?)\] as const/.exec(types);
   assert.ok(block, 'LIVE_RESOURCE_KINDS in lib/api/types/events.ts');
@@ -287,6 +287,10 @@ test('every LIVE_RESOURCE_KINDS kind is passed to syncResource / useResourceSync
   const subscribed = new Set<string>();
   for (const src of sources(SRC)) {
     for (const call of src.matchAll(/(?:syncResource|useResourceSync)\(\{[\s\S]*?kinds:\s*\[([^\]]*)\]/g)) {
+      for (const k of call[1].matchAll(/'([a-z_]+)'/g)) subscribed.add(k[1]);
+    }
+    // A `liveQuery` that listens to other events too picks its cues itself.
+    for (const call of src.matchAll(/cueMatches\(ev, \[([^\]]*)\]/g)) {
       for (const k of call[1].matchAll(/'([a-z_]+)'/g)) subscribed.add(k[1]);
     }
   }
