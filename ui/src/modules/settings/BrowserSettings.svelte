@@ -19,6 +19,9 @@
   import { isEmbedded } from '../../lib/desktop';
   import { nativeBrowserAvailable } from '../../lib/nativeBrowser';
   import { formatBytes } from '../../lib/metric-format';
+  import { plural } from '../../lib/plural';
+  import { cueSource } from '../../lib/liveCues';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import type { BrowserChromeBuild, BrowserLiveSettings } from '../../lib/api/types';
   import SectionIntro from './SectionIntro.svelte';
@@ -32,6 +35,14 @@
   // daemon in a tight loop (a 403, a 5xx, a restarting daemon).
   $effect(() => {
     if (!browserLive.status && !browserLive.loading && !browserLive.loadError && browserLive.supported !== false) void browserLive.load();
+  });
+
+  // Settings saved, an engine installed or a live session opened or closed in
+  // another window or by an agent.
+  useResourceSync({
+    kinds: ['browser_settings'],
+    source: cueSource({ browser_live_session_updated: 'browser_settings' }),
+    refetch: () => (saving ? undefined : browserLive.sync()),
   });
 
   const st = $derived(browserLive.status);
@@ -88,7 +99,7 @@
         {:else if browserLive.loadError || browserLive.supported === false || !browserLive.ready}
           Use Reader in Browser while streamed live tabs are unavailable.
         {:else}Reader and streamed live tabs are available in Browser.{/if}
-        Remote engine · {browserLive.supported === false ? 'unavailable' : browserLive.loadError ? 'status unknown' : browserLive.engineState}.
+        Remote engine · {browserLive.supported === false ? 'unavailable' : browserLive.loadError ? 'status unknown' : browserLive.engineState}{st?.sessions ? `, ${plural(st.sessions, 'live session')} open` : ''}.
       </span>
     </SectionIntro>
 
