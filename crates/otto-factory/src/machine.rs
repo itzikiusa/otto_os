@@ -189,9 +189,18 @@ fn reviewing(snap: &FlowRunSnapshot) -> bool {
         })
 }
 
+/// A confirmed note nobody decided on: optional, so it is shown and stops nothing.
+pub fn open_note(f: &ThreadFlowFinding, marks: &HashMap<String, Mark>) -> bool {
+    f.severity == Severity::Note
+        && f.status == FindingStatus::Verified
+        && f.duplicate_of.is_none()
+        && !marks.contains_key(&f.id)
+}
+
 /// A verified finding no fixer took, which no person decided on yet.
 pub fn finding_needs_you(f: &ThreadFlowFinding, marks: &HashMap<String, Mark>) -> bool {
     f.status == FindingStatus::Verified
+        && f.severity != Severity::Note
         && f.assigned_task_id.is_none()
         && f.duplicate_of.is_none()
         && !marks.contains_key(&f.id)
@@ -480,6 +489,11 @@ pub fn wanted_gates(
             .filter(|c| c.status == CheckStatus::Passed)
             .count();
         let accepted = crate::mapping::known_issues(snap, marks).len();
+        let notes = match snap.findings.iter().filter(|f| open_note(f, marks)).count() {
+            0 => String::new(),
+            1 => " Review has an optional note.".into(),
+            n => format!(" Review has {n} optional notes."),
+        };
         let no_pr = match &facts.no_pr {
             _ if facts.outside_git => Some(
                 "The folder is not in Git, so there is no repository to open a pull request in",
@@ -496,7 +510,7 @@ pub fn wanted_gates(
                 "Ready for a pull request".into()
             },
             body: format!(
-                "{passed} of {} check{} passed; {accepted} known issue{}.{}",
+                "{passed} of {} check{} passed; {accepted} known issue{}.{}{notes}",
                 checks,
                 plural(checks),
                 plural(accepted),

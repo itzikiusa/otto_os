@@ -396,6 +396,36 @@ fn finding_status_map_and_cost() {
     let _ = FlowPresetConfig::default();
 }
 
+/// A note is optional: Review lists it, the last gate mentions it, and it
+/// neither stops the item nor counts as an open problem.
+#[test]
+fn a_note_is_shown_and_stops_nothing() {
+    let mut s = snap(RunStatus::Completed);
+    s.findings.push(finding("n", FindingStatus::Verified));
+    let look = |s: &FlowRunSnapshot| {
+        let marks = HashMap::new();
+        let derived = derive(&ItemFacts::default(), s, &[]);
+        (
+            wanted_gates(&ItemFacts::default(), s, &marks, &HashSet::new()),
+            mapping::result(s, &derived, &marks).unwrap().findings_open,
+        )
+    };
+    let (gates, open) = look(&s);
+    assert!(
+        kinds(&gates) != [GateKind::OpenPr] && open == 1,
+        "a major one asks"
+    );
+    s.findings[0].severity = Severity::Note;
+    let (gates, open) = look(&s);
+    assert_eq!((kinds(&gates), open), (vec![GateKind::OpenPr], 0));
+    assert!(
+        gates[0].body.ends_with("Review has an optional note."),
+        "{}",
+        gates[0].body
+    );
+    assert_eq!(mapping::findings(&s, &HashMap::new())[0].status, "open");
+}
+
 /// "Accept as known issue" in the engine's own question is read everywhere:
 /// the gate, Review, the result and the pull request.
 #[test]

@@ -465,7 +465,9 @@ pub fn result(
         checks_total: relevant.len() as u32,
         findings_fixed: count("fixed"),
         findings_accepted: count("accepted"),
-        findings_open: count("open") + count("fixing"),
+        findings_open: (listed.iter())
+            .filter(|f| f.status == "fixing" || (f.status == "open" && f.severity != "note"))
+            .count() as u32,
         known_issues: known_issues(snap, marks),
         not_done,
         how_to_try: None,

@@ -59,7 +59,8 @@ that does the work.
    - a blocking question;
    - plan approval (the checks it counts are exactly the ones that will run);
    - a verified finding that no fixer took (fix it, accept it as a known
-     issue, or dismiss it);
+     issue, or dismiss it). An optional note is listed in Review and
+     mentioned at the last gate, but asks nothing;
    - a check that needs a decision;
    - a pause or a daemon restart (resume);
    - a provider limit (the item waits);
