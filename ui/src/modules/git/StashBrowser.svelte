@@ -146,14 +146,13 @@
   // Stashed, popped or dropped elsewhere while this is open: the list follows
   // and the picked stash stays, with its open file, for as long as it exists.
   useSideLists(() => repoId, async (id) => {
-    if (busy || listLoading) return;
     const ticket = listReads.begin();
     const rows = await api.bg.get<StashInfo[]>(`/repos/${encodeURIComponent(id)}/stashes`, ticket.signal);
     if (destroyed || !ticket.current || repoId !== id || busy) return;
     if (JSON.stringify(rows) !== JSON.stringify(stashes)) stashes = rows;
     gitBridge.stashCount[id] = rows.length;
     listError = null;
-  });
+  }, () => busy !== '' || listLoading);
 
   let seq = 0;
   async function select(sha: string | null): Promise<void> {

@@ -68,7 +68,6 @@
   // `git remote …` in a terminal or another window: only the list changes; what
   // is typed in the form, its test result and its error stay.
   useSideLists(() => repoId, async (id) => {
-    if (busy || loading) return;
     const seq = ++loadSeq;
     const rows = await api.bg.get<RemoteInfo[]>(`/repos/${encodeURIComponent(id)}/remotes`);
     if (destroyed || seq !== loadSeq || repoId !== id || busy) return;
@@ -77,7 +76,7 @@
       loadFailed = false;
       error = null;
     }
-  });
+  }, () => busy !== '' || loading);
 
   /** `label` is the success title; `verb` names the failure ("Couldn’t add the
    *  remote"). `inline`: the failure shows only under the form (G-206). */

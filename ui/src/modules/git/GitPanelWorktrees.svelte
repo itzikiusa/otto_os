@@ -89,7 +89,7 @@
 
   // Added, removed, locked or switched in a terminal or by an agent. A quiet
   // read never replaces a first load still running.
-  useSideLists(() => repoId, (id) => (loading || busyPath !== '' ? undefined : load(id, true)));
+  useSideLists(() => repoId, (id) => load(id, true), () => loading || busyPath !== '');
 
   function cleanupRemovedTab(removedPath: string): void {
     const norm = normPath(removedPath);
