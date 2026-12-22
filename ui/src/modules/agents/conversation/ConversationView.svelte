@@ -178,6 +178,7 @@
   const { loadLater, loadEarlier, scrollToBottomAll, bindScrollTouch } = reading;
   const items = $derived(reading.items);
   const hasLater = $derived(reading.hasLater);
+  const session = $derived(sessionId ? ws.getSession(sessionId) : null);
   const status = $derived<SessionStatus>(sessionId ? (ws.statusMap[sessionId] ?? ws.getSession(sessionId)?.status ?? 'idle') : 'exited');
   const live = $derived(!!sessionId && (status === 'working' || status === 'running'));
   const canCompose = $derived(!!sessionId && !readonly && ws.myRole !== 'viewer');
@@ -276,17 +277,11 @@
   const alive = $derived(!!sessionId && status !== 'exited' && status !== 'reconnectable');
   /** Suspended (PTY freed, still resumable via the provider id) — the state a
    *  session lands in ~8 min after its chat was left (idle-suspend sweep). */
-  const suspended = $derived(
-    !!sessionId &&
-      status === 'reconnectable' &&
-      ws.getSession(sessionId)?.provider_session_id != null,
-  );
+  const suspended = $derived(status === 'reconnectable' && session?.provider_session_id != null);
 
   // ---- live state at the foot of the chat -------------------------------------
-  const sessionProvider = $derived((sessionId ? ws.getSession(sessionId)?.provider : null) ?? null);
-  const effectiveProvider = $derived(t?.provider ?? sessionProvider ?? 'claude');
+  const effectiveProvider = $derived(t?.provider ?? session?.provider ?? 'claude');
   const agentName = $derived(providerName(effectiveProvider));
-  const session = $derived(sessionId ? ws.getSession(sessionId) : null);
   const rawWorking = $derived(!!sessionId && status === 'working');
   /** The shared session vocabulary (lib/status): while the events socket is
    *  down a "working" claim may be minutes old, so the foot of the chat says

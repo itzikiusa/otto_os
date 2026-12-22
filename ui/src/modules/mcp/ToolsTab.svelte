@@ -27,6 +27,7 @@
   import McpPill from './McpPill.svelte';
   import ToolReviewBadge from './ToolReviewBadge.svelte';
   import { homeMember } from './serverScope';
+  import { searchTools } from './toolSearch';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
@@ -55,20 +56,7 @@
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
   let busyTool = $state<Record<string, boolean>>({});
-  const toolHayCache = new WeakMap<McpToolView, string>();
-  function toolHay(t: McpToolView): string {
-    let hay = toolHayCache.get(t);
-    if (hay === undefined) {
-      hay = `${t.name}\0${t.title ?? ''}\0${t.description ?? ''}\0${t.risk_label}`.toLowerCase();
-      toolHayCache.set(t, hay);
-    }
-    return hay;
-  }
-  const filteredTools = $derived.by(() => {
-    const q = toolQuery.trim().toLowerCase();
-    if (!q) return tools;
-    return tools.filter((t) => toolHay(t).includes(q));
-  });
+  const filteredTools = $derived(searchTools(tools, toolQuery));
   const lw = new ListWindow('.trow', { min: 60, overscan: 12, rowH: 56 });
   const win = $derived(lw.range(filteredTools.length));
   $effect(() => {

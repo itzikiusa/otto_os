@@ -103,7 +103,7 @@ test('ReviewPanel.poll enforces MAX_POLLS and resumePolling resets stale state',
 
 test('ReviewPanel.load resets per-PR transient state and resolves pending postConfirm', async () => {
   let resolvedWith: unknown = 'unset';
-  const s = componentFunctions(git('ReviewPanel.svelte'), ['load', 'cancelPendingPostConfirm'], {
+  const s = componentFunctions(git('ReviewPanel.svelte'), ['load', 'resetRunState', 'cancelPendingPostConfirm'], {
     reviewGeneration: 0,
     disposed: false,
     loading: false,
