@@ -380,7 +380,7 @@ differences are the renderer and a Sketch toggle:
 
 ## 6. Live updates (WebSocket)
 
-Two events flow over `WS /ws/events` (defined in `crates/otto-core/src/event.rs`,
+These events flow over `WS /ws/events` (defined in `crates/otto-core/src/event.rs`,
 dispatched in `ui/src/lib/events.svelte.ts`):
 
 | Event (`type`) | Payload | Effect |
@@ -389,9 +389,12 @@ dispatched in `ui/src/lib/events.svelte.ts`):
 | `canvas_session_started` | `{ workspace_id, scene_id, session_id }` | Emitted at the **start** of an Ask-AI turn so the Assistant panel attaches the agent's shell immediately (sets the open scene's `session_id`). |
 | `canvas_refs_changed` | `{ workspace_id, session_id }` | Emitted when a scene is attached to or detached from an agent session (see §7a). The session's Canvas panel refetches its ref list via `canvasRefsBus`. |
 
-All three are workspace-scoped (carry `workspace_id`) and reach workspace
-members per the standard event scoping. `docs/contracts/ws.md` now documents
-all three (`event.rs` remains authoritative for the payload shapes).
+| `design_source_changed` | `{ workspace_id, kind, id }` | Emitted when a person creates, saves, renames or deletes a scene. The Canvas editor page re-reads its scene list and its open board; a board with unsaved strokes keeps them and shows the conflict choice, and a board deleted elsewhere stays on screen with a notice. |
+
+After a lost connection the page re-reads the list and the open board once.
+All of them are workspace-scoped (carry `workspace_id`) and reach workspace
+members per the standard event scoping. `docs/contracts/ws.md` documents
+them all (`event.rs` remains authoritative for the payload shapes).
 
 ---
 

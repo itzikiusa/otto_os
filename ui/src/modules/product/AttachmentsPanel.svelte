@@ -18,6 +18,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { keepSame } from '../../lib/heldRow';
   import type { ProductAttachment } from './types';
 
   // ── Props ─────────────────────────────────────────────────────────────────
@@ -111,6 +112,25 @@
       if (seq === attLoadSeq && owns()) localAttLoading = false;
     }
   }
+
+  /** Attachments added, replaced or removed elsewhere (another window, an
+   *  agent's mockup). An upload from here that lands meanwhile stays. */
+  async function syncAttachments(): Promise<void> {
+    if (localAttLoading) return;
+    const seq = attLoadSeq, before = localAtts;
+    const owns = product.captureSelection();
+    const list = await product.listAttachments();
+    if (seq !== attLoadSeq || !owns() || localAtts !== before) return;
+    for (const old of before) {
+      const now = list.find((a) => a.id === old.id);
+      if (now?.updated_at === old.updated_at) continue;
+      atts.forget(old.id);
+      if (now?.mime.startsWith('image/')) void loadAttThumb(now.id);
+    }
+    localAtts = keepSame(before, list);
+    loadError = null;
+  }
+  $effect(() => product.onSync(syncAttachments));
 
   /** Fetch a bounded thumbnail URL for an attachment card. */
   async function loadAttThumb(id: string): Promise<void> {

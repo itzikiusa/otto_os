@@ -107,7 +107,6 @@ test('11: Product: a story added elsewhere', async ({ browser }) => {
     change: () => draft('Story two'),
     shows: async () => (await list.innerText()).includes('Story two'),
     reads: () => text(list),
-    gap: 'C/4: story writes send no event',
   });
   await a.close();
 });
@@ -122,7 +121,6 @@ test('11: Product: the stage badge', async ({ browser }) => {
     change: () => api.patch(`/product/stories/${id}`, { stage: 'analyzed' }),
     shows: async () => /analy[sz]ed/i.test(await row.innerText()),
     reads: () => text(row),
-    gap: 'C/4, C/5: a stage write sends no event, so the badge keeps the old stage',
   });
   await a.close();
 });
@@ -145,7 +143,6 @@ test('11: Browser: a tab closed in B', async ({ browser }) => {
     },
     shows: async () => (await second.count()) === 0,
     reads: () => text(tabs),
-    gap: 'C/59: closing a tab sends no event',
   });
   await b.close();
   await a.close();
@@ -168,7 +165,6 @@ test('11: Design Hall: a project added elsewhere', async ({ browser }) => {
     change: () => api.post('/design/projects', { workspace_id: ws, name: 'Project two' }),
     shows: async () => (await projects.innerText()).includes('Project two'),
     reads: () => text(projects),
-    gap: 'C/17: project writes send no event',
   });
   await a.close();
 });
@@ -193,7 +189,7 @@ test('11: Settings > Sessions: a session started elsewhere', async ({ browser })
 
 test('11: Skills Eval: the run list', async ({ browser }) => {
   // Starting a run needs a real agent, so the rows are written to the throwaway
-  // database and the daemon's event is handed to the window.
+  // database; the cancel is the daemon's own, and so is its event.
   const seed = (id: string, status: string, at: string) => sql(`INSERT INTO skill_evals (id, workspace_id, source_skill, task, impl_cli, status, created_at) VALUES ('${id}', '${ws}', '${id}', 'A task', 'claude', '${status}', '${at}');`);
   seed(`older-${ws}`, 'running', '2026-09-24T08:00:00Z');
   seed(`newer-${ws}`, 'done', '2026-09-25T08:00:00Z');
@@ -205,13 +201,11 @@ test('11: Skills Eval: the run list', async ({ browser }) => {
   await prove({
     row: 'C/79', what: 'the older run canceled over REST and a new run added', a,
     change: async () => {
-      await api.post(`/skill-evaluations/older-${ws}/cancel`);
       seed(`newest-${ws}`, 'done', '2026-09-26T08:00:00Z');
-      await a.deliver({ type: 'skill_eval_updated', run_id: `older-${ws}`, workspace_id: ws, status: 'cancelled' });
+      await api.post(`/skill-evaluations/older-${ws}/cancel`);
     },
     shows: async () => (await rows.count()) === 3 && (await older.getAttribute('aria-label')) !== dot,
     reads: async () => `${await rows.count()} runs; older run: ${await older.getAttribute('aria-label')}`,
-    gap: 'C/79: only the open run reads skill_eval_updated',
   });
   await a.close();
 });

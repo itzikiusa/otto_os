@@ -138,6 +138,14 @@ impl MediaService {
         &self.store
     }
 
+    /// Tell the workspace's windows that a job or clip the daemon wrote by
+    /// itself changed (a write through the API is its route's own cue).
+    pub(crate) fn announce(&self, kind: &str, workspace_id: &Id, id: &Id) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(Event::resource_updated(kind, workspace_id, id));
+        }
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -748,7 +756,9 @@ impl MediaService {
         };
         let user_id_owned = user_id.to_string();
 
+        let (ws_id, jid) = (saved.workspace_id.clone(), saved.id.clone());
         tokio::spawn(otto_core::auth::carry_request_credential(async move {
+            let done = Arc::clone(&svc);
             svc.execute_3d_job(
                 saved.clone(),
                 provider,
@@ -760,6 +770,7 @@ impl MediaService {
                 cancel_guard,
             )
             .await;
+            done.announce("media_job", &ws_id, &jid);
         }));
 
         Ok(job)

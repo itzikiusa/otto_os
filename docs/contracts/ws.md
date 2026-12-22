@@ -1002,13 +1002,20 @@ AI-run task (analysis, rewrite, test-case generation, plan generation).
   "type": "product_changed",
   "workspace_id": "<Id>",
   "story_id": "<Id>",
-  "section": "analysis|rewrite|testcases|plan|source|tree",
-  "status": "done|error|draft|changed"
+  "section": "analysis|rewrite|testcases|plan|refine|source|tree",
+  "status": "done|partial|error|draft|suggested|changed"
 }
 ```
 
-- `section` — which product tab completed: `analysis`, `rewrite`, `testcases`, or `plan`.
-- `status` — final state of the run.
+- `section` — which product tab completed: `analysis`, `rewrite`, `testcases`, or `plan`;
+  `refine` is a chat turn that suggested a new body.
+- `status` — final state of the run. It is sent once per run, after every write of it
+  (questions, stage, history), so a client that re-reads on it sees all of them.
+- Everything else arrives as `resource_changed` (`product_story`, `product_learning`): what
+  a person or an agent writes through the API, and what the daemon writes by itself — a chat
+  message saved while its answer is awaited, a retried lens that settled, a change the story
+  watcher brought in. `product_changed` can start a workflow (an `event` trigger); a
+  `resource_changed` never does.
 - UI routing: `events.svelte.ts` dispatches to `product.applyEvent()` in the product store,
   which fires per-section subscriber callbacks registered by each product tab (`AnalysisTab`,
   `PlanTab`, `RewriteTab`, `TestCasesTab`). Each tab's callback triggers a single poll to
@@ -1118,20 +1125,21 @@ non-terminal so the view converges even with no WS connection.
 
 ## Skill-eval completion (A11)
 
-Workspace-scoped. Emitted by `crates/otto-server/src/skill_eval.rs` at the end
-of every skill evaluation (done/error/cancelled). Lets the Skill-Eval UI drop
-its 2s×600 polling pattern and refresh on demand.
+Workspace-scoped. Emitted by `crates/otto-server/src/skill_eval.rs` when a
+skill evaluation starts, when a round has its score (both `running`), at its end
+(done/error/cancelled) and when it is deleted. Lets the Skill-Eval UI drop its
+2s×600 polling pattern and refresh on demand.
 
 ```json
 {
   "type": "skill_eval_updated",
   "workspace_id": "<Id>",
   "run_id": "<eval_id>",
-  "status": "done|error|cancelled"
+  "status": "running|done|error|cancelled|deleted"
 }
 ```
 
-- `run_id` — the `skill_evals.id` that reached a terminal state.
+- `run_id` — the `skill_evals.id` that changed; the row is gone on `deleted`.
 - UI routing: `events.svelte.ts` dispatches to `skillEvalBus.apply()`.
 - TypeScript type: added to the `OttoEvent` union in `ui/src/lib/api/types.ts`
   as `{ type: 'skill_eval_updated'; workspace_id: Id; run_id: Id; status:
@@ -1143,7 +1151,7 @@ its 2s×600 polling pattern and refresh on demand.
 ## Skills-review update (A12)
 
 Workspace-scoped. Emitted by `crates/otto-server/src/skill_review.rs` as a skills
-review advances (running/done/error/cancelled). Lets the Skills Lab Review panel
+review advances (running/done/error/cancelled) or is deleted. Lets the Skills Lab Review panel
 refresh on demand; the reviewer/summarizer agent shells stream separately over
 each session's `/ws/term/{session_id}`.
 
@@ -1152,12 +1160,12 @@ each session's `/ws/term/{session_id}`.
   "type": "skill_review_updated",
   "workspace_id": "<Id>",
   "review_id": "<skill_review_id>",
-  "status": "running|done|error|cancelled"
+  "status": "running|done|error|cancelled|deleted"
 }
 ```
 
-- `review_id` — the `skill_reviews.id` that changed.
-- UI routing: `events.svelte.ts` dispatches to `skillReviewBus.apply()`.
+- `review_id` — the `skill_reviews.id` that changed; the row is gone on `deleted`.
+- UI routing: `SkillReviewPanel` follows it with `pageLiveQuery`.
 - TypeScript type: added to the `OttoEvent` union in `ui/src/lib/api/types.ts`
   as `{ type: 'skill_review_updated'; workspace_id: Id; review_id: Id; status:
   string }`.
@@ -1598,10 +1606,13 @@ delete in `crates/otto-product/src/media.rs`).
   `design_source_changed` (per-source trailing debounce, so an agent's
   per-poll writes merge into one sync). What changed in the graph then arrives
   as the usual `design_artifact_updated` (`created`, `content` for a `sync`
-  head, `archived` when the source row is gone) — UI views need not handle
-  this event; it is a refetch cue at most.
+  head, `archived` when the source row is gone), which is what Design Hall
+  views follow.
+- Consumer: the Canvas editor page re-reads its scene list and its open board
+  on `kind: "canvas_scene"` (a board with unsaved strokes keeps them).
 - Scope: `Workspace` (members with viewer+ on `workspace_id`).
-- UI routing: none (listed in `LIVE_ONLY_EVENTS`, `ui/src/lib/events/routes/index.ts`).
+- UI routing: no store route (listed in `LIVE_ONLY_EVENTS`,
+  `ui/src/lib/events/routes/index.ts`); `CanvasPage` reads it with `onLive`.
 - TypeScript type: `{ type: 'design_source_changed'; workspace_id: Id; kind: 'canvas_scene' | 'product_attachment'; id: Id }`.
 
 ### `design_assist_updated` / `design_variants_ready`
@@ -1985,8 +1996,8 @@ Remote live browser (api.md "Browser — remote live view").
   became ready, crashed or closed (`state` ∈ `starting|ready|crashed|closed`).
   Deliberately carries **no URL/title** (the session is private to its owner —
   fetch `GET /browser/tabs/{id}/live`, or attach the live WS, for details).
-  Scope: `Workspace` (viewer+ on `workspace_id`) so every open Browser page can
-  badge the tab.
+  Scope: `Workspace` (viewer+ on `workspace_id`). Settings → Browser re-reads
+  its count of open live sessions on it.
 - `browser_engine_install_updated` — the Chromium download job changed state
   (`state` ∈ `downloading|verifying|extracting|installed|failed`; progress ticks
   at most 4/s while downloading; `error` is set on `failed`). Machine-wide like
@@ -2237,7 +2248,13 @@ computer) shows in every other client without a reload.
   `memory` (remembered material: add, edit, state, forget, merge, import),
   `provider_account`, `share_link` (made, revoked), `email_sender`, `phone`
   (paired devices, serving), `storage` (automatic clean-up settings),
-  `database_storage` (compacted, or a compaction scheduled).
+  `database_storage` (compacted, or a compaction scheduled),
+  `product_story` (a story and everything on its tabs: draft, questions, notes,
+  attachments and their pins, transcripts, chats, versions, test cases,
+  analyses), `product_learning`, `design_project`, `media_provider` (3D and
+  voice), `media_clip`, `media_job` (3D, sound and page-asset runs),
+  `golden_task`, `eval_matrix`, `browser_tab`, `browser_annotation`,
+  `browser_credential`, `browser_settings`.
 - **Sent by the daemon itself**, in the same shape and with no `origin`, when no
   request made the change: `plugin` when a plugin's process exits by itself,
   `settings` after the nightly CLI update records its run, `storage` after a
@@ -2253,6 +2270,10 @@ computer) shows in every other client without a reload.
     past the grace period, it expired, or it was ended from the room window);
   - `room_recap` — to the recap owner only: capture started, paused or stopped,
     or a draft summary finished or failed.
+- `media_job`, `media_clip` and `product_story` are also sent by the daemon
+  itself when it writes one without a request (a job ends or saves its clip, a
+  chat message or a watched change is stored): `op: "updated"`, the object's
+  workspace and id, no `origin` (`Event::resource_updated`).
 - **Consumers** follow it through `syncResource` / `useResourceSync`
   (`ui/src/lib/resourceSync.ts`): one trailing-debounced refetch per burst,
   only for their workspace (or a workspace-less cue), nothing while the window

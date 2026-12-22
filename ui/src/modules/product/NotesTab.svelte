@@ -10,6 +10,8 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
+  import { editedRow } from '../../lib/heldRow.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { focusFirstField, refocusEditTrigger } from '../../lib/inlineEdit';
   import type { ProductNote, NewNoteReq } from './types';
@@ -35,6 +37,7 @@
       void load();
     }
   });
+  $effect(() => product.onSync(() => product.loadNotes(true)));
 
   // ── Add note form ──────────────────────────────────────────────────────────
   let addOpen = $state(false);
@@ -60,6 +63,14 @@
   let editingId = $state<string | null>(null);
   let editBody = $state('');
   let editInitial = $state('');
+  const edited = editedRow({
+    rows: () => product.notes,
+    id: () => editingId,
+    text: (n) => n.body,
+    dirty: () => editBody !== editInitial || savingId === editingId,
+    refill: (n) => { editBody = editInitial = n.body; },
+    close: () => { editingId = null; },
+  });
 
   $effect(() => {
     product.selectedId;
@@ -84,7 +95,8 @@
     closeAdd();
     return true;
   }
-  $effect(() => product.registerDraftLeave(approveNoteLeave));
+  const noteDirty = () => !!(editingId && editBody !== editInitial) || !!(addOpen && (newBody || newSection));
+  $effect(() => product.registerDraftLeave(approveNoteLeave, noteDirty));
   $effect(() => router.guard(approveNoteLeave));
 
   async function startEdit(n: ProductNote): Promise<void> {
@@ -183,12 +195,12 @@
 
     <!-- ── Notes list ───────────────────────────────────────────────────────── -->
     <!-- A failed refresh keeps the notes on screen with a stale bar (LoadState). -->
-    <LoadState what="notes" loading={product.loadingNotes} error={loadError} empty={product.notes.length === 0} onretry={() => void load()}>
+    <LoadState what="notes" loading={product.loadingNotes} error={loadError} empty={edited.rows.length === 0} onretry={() => void load()}>
       {#snippet emptyView()}
         <div class="muted">No notes yet. Use Add note to capture a thought.</div>
       {/snippet}
         <div class="n-list">
-          {#each product.notes as n (n.id)}
+          {#each edited.rows as n (n.id)}
             <div class="n-card">
 
               <!-- Card header: section chip + meta + actions -->
@@ -232,11 +244,12 @@
                     placeholder="e.g. **Decision:** limits are per brand, not per player"
                     disabled={savingId === n.id}
                   ></textarea>
+                  <ChangedElsewhere change={edited.change} noun="note" />
                   <div class="edit-actions">
                     <button
                       class="btn small primary"
                       onclick={() => saveEdit(n.id)}
-                      disabled={savingId === n.id || !editBody.trim()}
+                      disabled={savingId === n.id || !editBody.trim() || edited.change === 'deleted'}
                     >
                       {savingId === n.id ? 'Saving…' : 'Save'}
                     </button>

@@ -222,7 +222,11 @@ impl MediaService {
         if let Some(cmd) = cmd {
             let guard = self.gen3d_cancels.register(&job.id);
             let (svc, run) = (Arc::clone(self), job.clone());
-            tokio::spawn(async move { svc.run_audio_job(run, cmd, guard).await });
+            tokio::spawn(async move {
+                let (done, ws_id, id) = (svc.clone(), run.workspace_id.clone(), run.id.clone());
+                svc.run_audio_job(run, cmd, guard).await;
+                done.announce("media_job", &ws_id, &id);
+            });
         }
         Ok(job)
     }
@@ -353,6 +357,7 @@ impl MediaService {
             let _ = tokio::fs::remove_file(&path).await;
             return Err(e);
         }
+        self.announce("media_clip", &job.workspace_id, &clip_id);
         Ok(clip_id)
     }
 

@@ -142,7 +142,8 @@ test('SkillActivity.load ignores stale workspace results after workspace switch'
 
 test('SkillsEvalPage.loadCompareRun guards workspace switch and onRunDeleted evicts compare state', async () => {
   const getRun = deferred<{ id: string }>();
-  const state = componentFunctions(new URL('../src/modules/skills-eval/SkillsEvalPage.svelte', import.meta.url), ['loadCompareRun', 'onRunDeleted'], {
+  const state = componentFunctions(new URL('../src/modules/skills-eval/SkillsEvalPage.svelte', import.meta.url), ['loadCompareRun', 'onRunDeleted', 'onRunGone'], {
+    deletedRuns: new Set(),
     disposed: false,
     ws: { currentId: 'ws-a' },
     runs: [{ id: 'r1' }, { id: 'r2' }],

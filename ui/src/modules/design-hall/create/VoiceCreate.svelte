@@ -14,6 +14,9 @@
   import { router } from '../../../lib/router.svelte';
   import { radioKey } from '../../../lib/radioKey';
   import { ws } from '../../../lib/stores/workspace.svelte';
+  import { keepSame } from '../../../lib/heldRow';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import AudioLine from './AudioLine.svelte';
   import { pickVoiceProvider, type CreationMeta } from './createStore.svelte';
@@ -24,6 +27,7 @@
   }
   let { who }: Props = $props();
 
+  const isPageActive = usePageActive();
   let provider = $state<TtsProvider | null>(null);
   let voices = $state.raw<TtsVoice[]>([]);
   let characters = $state.raw<DesignArtifact[]>([]);
@@ -79,6 +83,30 @@
     } catch (e) {
       if (!isStale()) error = loadErrorText(e);
     }
+  }
+
+  // Lines said, or a voice server set up, in another window or by an agent.
+  // Who is talking, how they sound and the typed lines stay as they are.
+  useResourceSync({
+    kinds: ['media_clip', 'media_provider'],
+    active: isPageActive,
+    refetch: sync,
+  });
+  async function sync(): Promise<void> {
+    const wsId = ws.currentId, from = speaker, seq = loadSeq;
+    if (!wsId || working) return;
+    const [ps, cs] = await Promise.all([
+      mapi.listTtsProviders().catch(() => null),
+      from ? mapi.listTtsClips({ workspace_id: wsId, artifact_id: from, limit: 30 }).catch(() => null) : null,
+    ]);
+    if (destroyed || working || seq !== loadSeq || ws.currentId !== wsId || speaker !== from) return;
+    if (cs) clips = keepSame(clips, cs);
+    const next = ps && pickVoiceProvider(ps);
+    if (!ps || JSON.stringify(next) === JSON.stringify(provider)) return;
+    const nextVoices = next ? await mapi.listTtsVoices(next.id).catch(() => null) : [];
+    if (destroyed || seq !== loadSeq || !nextVoices) return;
+    provider = next;
+    voices = nextVoices;
   }
 
   async function say(text: string, choice = sound): Promise<TtsClip | null> {

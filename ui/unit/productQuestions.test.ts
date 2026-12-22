@@ -15,13 +15,14 @@ function fixture(api: Record<string, unknown> = {}) {
   const log = (m: string) => { messages.push(m); };
   const state = componentFunctions(new URL('../src/modules/product/QuestionsTab.svelte', import.meta.url), [
     'load','toggleSelectAll','startEdit','startAnswer','saveEdit','saveAnswer','cancelEdit','cancelAnswer','saveQuestion',
-    'postSelected','deleteQ','approveQuestionLeave','openAdd','closeAdd','addQuestion',
+    'postSelected','deleteQ','approveQuestionLeave','questionDirty','fillEdit','openAdd','closeAdd','addQuestion',
   ], {
     product, story: {source_kind: 'jira', title: 'Question', source_key: 'P-1'}, isJira: true, postTarget: 'P-1',
     selectedIds: new Set(), visible: [], postingIds: false, loadError: null, loadErrorText: String,
     editingId: null, answeringId: null, editInitial: '', answerInitial: '', editText: '', answerText: '',
     editCategory: '', editRationale: '', addOwner: null, addOpen: false, addWorking: false,
     newText: '', newRationale: '', newCategory: 'scope', savingId: null, deletingId: null,
+    edited: { rebase() {} }, answered: { rebase() {} },
     publishReview: { ask: async (req: { what: string }) => { reviews.push(req.what); return true; } },
     confirmer: {ask: async () => false}, plural: (n:number, noun:string) => n + ' ' + noun + (n === 1 ? '' : 's'),
     toasts: {success: log, warn: log, info: log}, toastError: log,

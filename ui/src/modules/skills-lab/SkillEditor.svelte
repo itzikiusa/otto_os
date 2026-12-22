@@ -18,6 +18,9 @@
   import { announceShown } from '../../lib/announce.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { formatBytes } from '../../lib/metric-format';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
+  import { changedSpan } from './replaceDoc';
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
@@ -38,6 +41,8 @@
     files: SkillFileEntry[];
     /** SKILL.md text already loaded by the detail pane. */
     skillMd: string;
+    /** The skill was deleted in another window; the draft stays on screen. */
+    gone?: boolean;
     /** File to open first (e.g. clicked in Overview). */
     initialFile?: string;
     onsaved: (files: SkillFileEntry[], skillMd: string | null) => void;
@@ -50,7 +55,7 @@
      *  unmounts the editor and drops the draft. */
     ondirty?: (dirty: boolean) => void;
   }
-  let { name, source, files, skillMd, initialFile = 'SKILL.md', onsaved, oninstall, oncopytolibrary, onevaluate, ondirty }: Props = $props();
+  let { name, source, files, skillMd, gone = false, initialFile = 'SKILL.md', onsaved, oninstall, oncopytolibrary, onevaluate, ondirty }: Props = $props();
 
   const editable = $derived(source === 'library');
 
@@ -107,6 +112,7 @@
     currentFile = path;
     loadError = null;
     conflict = null;
+    fileChanged = false;
     binary = false;
     content = original = '';
     originalHash = null;
@@ -168,11 +174,32 @@
   $effect(() => {
     const md = skillMd;
     if (currentFile === 'SKILL.md' && md !== original && !untrack(() => dirty)) {
-      content = original = md;
-      originalHash = null;
-      docKey++;
+      untrack(() => showNewer(md, null));
     }
   });
+
+  /** A newer saved version of the open, unedited file: change only what
+   *  differs, so the caret and scroll position stay. */
+  function showNewer(text: string, hash: string | null): void {
+    const el = codeEl?.querySelector<HTMLElement>('.cm-content');
+    const view = el && EditorView.findFromDOM(el);
+    content = original = text;
+    originalHash = hash;
+    if (view) view.dispatch({ changes: changedSpan(view.state.doc.toString(), text.replace(/\r\n?/g, '\n')) });
+    else docKey++;
+  }
+  /** The open file, other than SKILL.md, was saved elsewhere. */
+  let fileChanged = $state(false);
+  const change = $derived(gone ? 'deleted' : dirty && !saving && !conflict && (currentFile === 'SKILL.md' ? skillMd !== original : fileChanged) ? 'changed' : null);
+  async function reread(): Promise<void> {
+    const generation = loadGeneration, path = currentFile;
+    if (path === 'SKILL.md' || source === 'bundled' || loading || saving || conflict || binary) return;
+    const r = await (source === 'library' ? skillLabApi.getFile(name, path) : skillLabApi.getProviderFile(source, name, path)).catch(() => null);
+    if (!r || r.binary || generation !== loadGeneration || saving || conflict) return;
+    fileChanged = dirty && r.content !== original;
+    if (!dirty && r.content !== original) showNewer(r.content, r.hash ?? null);
+  }
+  useResourceSync({ kinds: ['skill'], ignoreOwn: true, refetch: reread });
   function revert(): void {
     content = original;
     docKey++;
@@ -195,6 +222,7 @@
       // A save acknowledges only the submitted snapshot, never later typing.
       if (disposed || owner !== `${source}:${name}` || generation !== loadGeneration) return;
       original = submitted;
+      fileChanged = false;
       if (typeof originalHash !== 'undefined') originalHash = sha256Hex(submitted);
       onsaved(r.files, path === 'SKILL.md' ? submitted : null);
       toasts.success('Saved', path);
@@ -441,6 +469,7 @@
           </button>
         {/if}
       </div>
+      <ChangedElsewhere {change} noun={gone ? 'skill' : 'file'} onsave="Saving shows both versions first." />
       {#if dirty && !conflict}
         <details class="conflict-diff" bind:open={previewOpen}>
           <summary>Preview local changes before evaluation</summary>

@@ -25,6 +25,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { keepSame } from '../../lib/heldRow';
   import { confirmer } from '../../lib/confirm.svelte';
   import type { DiscoveryChat, RefinementThread } from './types';
 
@@ -112,6 +113,19 @@
   }
 
   // ── Create / archive ───────────────────────────────────────────────────────
+
+  /** Chats started, answered or archived elsewhere. The open one stays open. */
+  async function syncChats(): Promise<void> {
+    if (loading) return;
+    const seq = loadSeq, before = threads;
+    const current = product.captureSelection();
+    const rows = await product.listRefinementThreads();
+    if (destroyed || seq !== loadSeq || !current() || threads !== before) return;
+    threads = keepSame(before, rows);
+    loadError = null;
+    if (!open && rows.length > 0) open = { kind: 'thread', id: (rows.find((x) => x.status === 'active') ?? rows[0]).id };
+  }
+  $effect(() => product.onSync(syncChats));
 
   async function createChat(title?: string): Promise<void> {
     const current = product.captureSelection();

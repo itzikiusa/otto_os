@@ -21,6 +21,9 @@
   import SimInstallStatusCard from '../../../lib/simulators/SimInstallStatusCard.svelte';
   import SimReadinessCards from '../../../lib/simulators/SimReadinessCards.svelte';
   import { simInstaller } from '../../../lib/simulators/simInstaller.svelte';
+  import { keepSame } from '../../../lib/heldRow';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { simDeviceSubtitle, simStateLabel } from './simGeometry';
 
   interface Props {
@@ -90,6 +93,31 @@
     void simInstaller.load();
     return simInstaller.onComplete(() => void load(true));
   });
+
+  // Booted, shut down or created in Xcode / Android Studio, another window or by
+  // an agent, and installs started there: nothing announces those, so ask the
+  // local tools (the daemon answers from a 3 s cache) while this list is open.
+  // Quiet: no loading state, and a failed read keeps the list.
+  const isPageActive = usePageActive();
+  $effect(() => {
+    const poll = pagePollWhileVisible(sync, { ms: 10_000, immediate: false }, isPageActive);
+    return () => poll.stop();
+  });
+  async function sync(): Promise<boolean> {
+    if (loading || busyId) return true;
+    const seq = loadSeq;
+    const [resp] = await Promise.all([
+      simulatorsApi.devices({ refresh: false }).catch(() => null),
+      simInstaller.running ? null : simInstaller.load(),
+    ]);
+    if (seq !== loadSeq || busyId) return true;
+    if (!resp) return false;
+    devices = keepSame(devices, resp.devices);
+    status = keepSame(status, resp.status);
+    platformErrors = keepSame(platformErrors, { ios: resp.ios_error ?? undefined, android: resp.android_error ?? undefined });
+    error = '';
+    return true;
+  }
 
   function openCreateForm(p: SimPlatform): void {
     createPlatform = p;

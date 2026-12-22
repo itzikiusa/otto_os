@@ -8,7 +8,8 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
 const src = readFileSync(new URL('../src/lib/stores/product.svelte.ts', import.meta.url), 'utf8');
-const file = ts.createSourceFile('p.ts', src, ts.ScriptTarget.Latest, true);
+const helpers = readFileSync(new URL('../src/lib/stores/productHelpers.ts', import.meta.url), 'utf8');
+const file = ts.createSourceFile('p.ts', helpers, ts.ScriptTarget.Latest, true);
 const fn = file.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === 'storyWorkspaceId')!;
 const ctx: Record<string, any> = {};
 runInNewContext(ts.transpileModule(fn.getText(file).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);

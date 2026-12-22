@@ -32,6 +32,7 @@
   $effect(() => {
     untrack(() => void product.loadTranscripts());
   });
+  $effect(() => product.onSync(() => product.syncTranscripts()));
 
   async function doAddTranscript(): Promise<void> {
     if (!newTranscriptBody.trim()) return;

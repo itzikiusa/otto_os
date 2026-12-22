@@ -190,6 +190,16 @@ class CreateStore {
     }
   }
 
+  /** Providers were changed elsewhere: look again without the "Checking" state. */
+  async syncEngine(): Promise<void> {
+    if (this.engine.loading) return;
+    const ps = await mapi.list3dProviders().catch(() => null);
+    if (!ps || this.engine.loading) return;
+    this.engine.provider = pickEngine(ps);
+    this.engine.error = null;
+    this.engine.checked = true;
+  }
+
   /** Pick up the workspace's running jobs (a reload, another window). */
   async resume(workspaceId: string): Promise<void> {
     try {

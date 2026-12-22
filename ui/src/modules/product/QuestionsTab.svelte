@@ -9,21 +9,19 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { publishReview } from './publishReviewStore.svelte';
   import PublishReviewDialog from './PublishReviewDialog.svelte';
+  import QuestionBody from './QuestionBody.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { rel } from '../../lib/stores/now.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
+  import { editedRow } from '../../lib/heldRow.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import {
     CAT_OPTIONS,
     STATUS_OPTIONS,
     buildQuestionRowMenu,
     filterQuestions,
-    questionCatLabel as catLabel,
-    questionStatusLabel as statusLabel,
-    questionStatusTone as statusTone,
     type CatFilter,
     type StatusFilter,
   } from './questionsHelpers';
@@ -44,11 +42,30 @@
   $effect(() => {
     if (product.selectedId) void load();
   });
+  $effect(() => product.onSync(() => product.loadQuestions(true)));
 
   let filterStatus = $state<StatusFilter>('all');
   let filterCat = $state<CatFilter>('all');
 
-  const filtered = $derived(filterQuestions(product.questions, filterStatus, filterCat));
+  /** A question deleted elsewhere stays while its edit or answer form is open. */
+  const edited = editedRow({
+    rows: () => product.questions,
+    id: () => editingId,
+    text: (q) => JSON.stringify([q.text, q.rationale ?? '', q.category ?? '']),
+    dirty: () => editInitial !== JSON.stringify([editText, editRationale, editCategory]) || !!savingId,
+    refill: (q) => fillEdit(q),
+    close: () => { editingId = null; },
+  });
+  const answered = editedRow({
+    rows: () => edited.rows,
+    id: () => answeringId,
+    text: (q) => q.answer ?? '',
+    dirty: () => answerInitial !== answerText || !!savingId,
+    refill: (q) => { answerInitial = answerText = q.answer ?? ''; },
+    close: () => { answeringId = null; },
+  });
+
+  const filtered = $derived(filterQuestions(answered.rows, filterStatus, filterCat));
 
   // ── Multi-select ───────────────────────────────────────────────────────────
   let selectedIds = $state<Set<string>>(new Set());
@@ -96,12 +113,14 @@
   let answerText = $state('');
   let answerInitial = '';
 
+  function questionDirty(): boolean {
+    return !!((editingId && editInitial !== JSON.stringify([editText, editRationale, editCategory])) ||
+      (answeringId && answerInitial !== answerText) || (addOpen && (newText || newRationale || newCategory !== 'scope')));
+  }
   async function approveQuestionLeave(): Promise<boolean> {
     if (savingId || addWorking) return false;
     const owns = product.captureSelection();
-    const dirty = (editingId && editInitial !== JSON.stringify([editText, editRationale, editCategory])) ||
-      (answeringId && answerInitial !== answerText) || (addOpen && (newText || newRationale || newCategory !== 'scope'));
-    if (dirty && !(await confirmer.ask('Discard your unsaved question changes?', {
+    if (questionDirty() && !(await confirmer.ask('Discard your unsaved question changes?', {
       title: 'Discard changes?', confirmLabel: 'Discard', cancelLabel: 'Keep editing', danger: true,
     }))) return false;
     if (!owns()) return false;
@@ -109,12 +128,15 @@
     addOpen = false;
     return true;
   }
-  $effect(() => product.registerDraftLeave(approveQuestionLeave));
+  $effect(() => product.registerDraftLeave(approveQuestionLeave, questionDirty));
   $effect(() => router.guard(approveQuestionLeave));
 
   async function startEdit(q: ProductQuestion): Promise<void> {
     if (!(await approveQuestionLeave())) return;
     editingId = q.id;
+    fillEdit(q);
+  }
+  function fillEdit(q: ProductQuestion): void {
     editText = q.text;
     editRationale = q.rationale ?? '';
     editCategory = q.category ?? '';
@@ -177,6 +199,7 @@
     const req = { text, rationale: editRationale.trim(), category: editCategory.trim() || undefined };
     if (await saveQuestion(id, req, 'Couldn’t save question') && id === editingId) {
       editInitial = snapshot;
+      edited.rebase();
       if (snapshot === JSON.stringify([editText, editRationale, editCategory])) editingId = null;
     }
   }
@@ -186,6 +209,7 @@
     if (!id || !snapshot.trim()) return;
     if (await saveQuestion(id, { answer: snapshot.trim(), status: 'answered' }, 'Couldn’t save answer') && id === answeringId) {
       answerInitial = snapshot;
+      answered.rebase();
       if (snapshot === answerText) answeringId = null;
     }
   }
@@ -283,10 +307,6 @@
       if (current()) postingIds = false;
     }
   }
-
-  function fmtDate(s: string): string {
-    try { return rel(s); } catch { return s; }
-  }
 </script>
 
 {#if !product.selectedId}
@@ -334,7 +354,7 @@
       <button class="btn small" onclick={openAdd}><Icon name="plus" size={12} /> Add question</button>
     </div>
 
-    <LoadState what="questions" loading={product.loadingQuestions} error={loadError} empty={product.questions.length === 0} onretry={() => void load()}>
+    <LoadState what="questions" loading={product.loadingQuestions} error={loadError} empty={answered.rows.length === 0} onretry={() => void load()}>
       {#snippet emptyView()}<div class="muted">No questions yet. Use Add question to create one.</div>{/snippet}
     {#if filtered.length === 0}
       <div class="muted">No questions match the current filters.</div>
@@ -395,11 +415,12 @@
                     <option value="dependency">Dependency</option>
                     <option value="other">Other</option>
                   </select>
+                  <ChangedElsewhere change={edited.change} noun="question" />
                   <div class="edit-actions">
                     <button
                       class="btn small primary"
                       onclick={saveEdit}
-                      disabled={!!savingId || !editText.trim()}
+                      disabled={!!savingId || !editText.trim() || edited.change === 'deleted'}
                     >
                       {savingId === q.id ? 'Saving…' : 'Save'}
                     </button>
@@ -409,29 +430,7 @@
                   </div>
                 </div>
               {:else}
-                <!-- ── Read mode ─────────────────────────────────────────── -->
-                <div class="q-body">
-                  <div class="q-top">
-                    <span class="q-text">{q.text}</span>
-                    <div class="q-chips">
-                      <span class="chip">{catLabel(q.category)}</span>
-                      <StatusBadge tone={statusTone(q.status)} label={statusLabel(q.status)} />
-                    </div>
-                  </div>
-                  {#if q.rationale}
-                    <div class="q-rationale">{q.rationale}</div>
-                  {/if}
-                  {#if q.answer}
-                    <div class="q-answer">
-                      <span class="answer-label">Answer:</span>
-                      {q.answer}
-                    </div>
-                  {/if}
-                  {#if q.posted_ref}
-                    <div class="q-ref">Posted: <span class="mono">{q.posted_ref}</span></div>
-                  {/if}
-                  <div class="q-meta">{fmtDate(q.created_at)}</div>
-                </div>
+                <QuestionBody {q} />
               {/if}
 
               <!-- Per-question action buttons (only in read mode) -->
@@ -466,11 +465,12 @@
                   aria-label="Answer"
                   placeholder="e.g. Yes — limits apply per brand, confirmed with compliance"
                 ></textarea>
+                <ChangedElsewhere change={answered.change} noun="question" />
                 <div class="edit-actions">
                   <button
                     class="btn small primary"
                     onclick={saveAnswer}
-                    disabled={!!savingId || !answerText.trim()}
+                    disabled={!!savingId || !answerText.trim() || answered.change === 'deleted'}
                   >
                     {savingId === q.id ? 'Saving…' : 'Save answer'}
                   </button>
@@ -636,66 +636,6 @@
     accent-color: var(--accent);
     cursor: pointer;
   }
-  .q-body {
-    /* Basis 240px: keep the text at a readable width and let `.q-actions` wrap
-       below once the row can't hold text + all four buttons. */
-    flex: 1 1 240px;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .q-top {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .q-text {
-    /* Basis 220px so the category/status chips drop BELOW the text on a narrow
-       column (e.g. iPhone SE) instead of squeezing it to ~2 words per line. */
-    flex: 1 1 220px;
-    font-size: var(--fs-m);
-    font-weight: 500;
-    color: var(--text);
-    line-height: 1.4;
-    min-width: 0;
-  }
-  .q-chips {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-  .q-rationale {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    line-height: 1.45;
-    font-style: italic;
-  }
-  .q-answer {
-    font-size: var(--fs-s);
-    color: var(--text);
-    line-height: 1.45;
-    padding: 6px 10px;
-    background: var(--accent-faint);
-    border-inline-start: 3px solid var(--accent);
-    border-radius: 0 var(--radius-s) var(--radius-s) 0;
-  }
-  .answer-label {
-    font-weight: 600;
-    color: var(--accent-text);
-    margin-inline-end: 4px;
-  }
-  .q-ref {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-  .q-meta {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-  }
-
   /* ── Per-question action buttons ─────────────────────────────────── */
   .q-actions {
     display: flex;
@@ -713,13 +653,6 @@
     .q-act {
       height: 32px;
       padding: 0 14px;
-      font-size: var(--fs-m);
-    }
-    .q-text {
-      font-size: var(--fs-l);
-    }
-    .q-rationale,
-    .q-answer {
       font-size: var(--fs-m);
     }
   }
@@ -820,10 +753,5 @@
     color: var(--text);
     padding: 4px 8px;
     align-self: flex-start;
-  }
-
-  .mono {
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
   }
 </style>

@@ -13,10 +13,22 @@ import type {
   FactoryItemDetail,
   FactoryItemSummary,
   FactoryKind,
+  FactoryPrRef,
   FactoryStage,
   FactoryState,
   StageStatus,
 } from '../../lib/api/types/factory.ts';
+
+/** A pull request's state as its Git host reports it now. The daemon records
+ *  only what it opened, so the Ship view asks the host. An answer about another
+ *  pull request (the repository was re-pointed) changes nothing. */
+export function prStateOnHost(pr: FactoryPrRef, host: { url: string; state: string; draft?: boolean | null }): FactoryPrRef['state'] {
+  if (host.url !== pr.url) return pr.state;
+  if (host.state === 'merged') return 'merged';
+  if (host.state === 'declined') return 'closed';
+  if (host.draft == null) return pr.state;
+  return host.draft ? 'draft' : 'open';
+}
 
 /** The six stages offered in slice 1 (`deploy` exists in the type only). */
 export const STAGES: readonly FactoryStage[] = ['spec', 'plan', 'build', 'verify', 'review', 'ship'];

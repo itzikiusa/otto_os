@@ -167,7 +167,6 @@ test('Product: a note added elsewhere to the open story', async ({ browser }) =>
     change: () => api.post(`/product/stories/${id}/notes`, { body: 'Noted from elsewhere' }),
     shows: async () => (await notes.innerText()).includes('Noted from elsewhere'),
     reads: () => text(notes),
-    gap: 'C/7: notes load with the story and send no event',
   });
   await a.close();
 });
@@ -181,7 +180,6 @@ test('Skills Eval: a golden task added elsewhere', async ({ browser }) => {
     change: () => api.post(`/workspaces/${ws}/golden-tasks`, { name: 'Golden from elsewhere', prompt: 'Do it' }),
     shows: async () => (await view.innerText()).includes('Golden from elsewhere'),
     reads: async () => `${await view.getByTestId('golden-card').count()} tasks`,
-    gap: 'C/80: golden tasks send no event',
   });
   await a.close();
 });
@@ -309,7 +307,6 @@ test('12: Browser tabs changed while the socket was down', async ({ browser }) =
     change: () => a.whileCut(() => make(2)),
     shows: async () => (await tabs.getByRole('tab', { name: /live-2/ }).count()) > 0,
     reads: () => text(tabs),
-    gap: 'C/61: the tab list has no resync',
   });
   await a.close();
 });

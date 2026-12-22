@@ -195,12 +195,12 @@ export type OttoEvent =
       /** The run's computed overview (≤ 4 KiB); absent from emitters that do not compute it. */
       overview?: RunOverview | null;
     }
-  /** A skill-evaluation run reached a terminal state (done/error/cancelled).
-   *  Lets the Skill-Eval UI replace its 2s×600 fixed poll with event-driven
+  /** A skill-evaluation run started or scored a round (`running`), reached a
+   *  terminal state (done/error/cancelled) or was removed (`deleted`). Lets the Skill-Eval UI replace its 2s×600 fixed poll with event-driven
    *  refresh. A11 — Workflows cluster. */
   | { type: 'skill_eval_updated'; workspace_id: Id; run_id: Id; status: string }
-  /** A Skills Lab review advanced (running|done|error|cancelled). The Review
-   *  panel re-fetches the matching review on the tick. */
+  /** A Skills Lab review advanced (running|done|error|cancelled) or was
+   *  removed (`deleted`). The Review panel re-reads its list and open review. */
   | { type: 'skill_review_updated'; workspace_id: Id; review_id: Id; status: string }
   /** An insights report became available for a cadence period.
    *  `period` is a human label ("daily 2026-06-20", "weekly 2026-W25").
@@ -778,5 +778,17 @@ export const LIVE_RESOURCE_KINDS = [
   'phone',
   'storage',
   'database_storage',
+  'product_story',
+  'product_learning',
+  'design_project',
+  'media_provider',
+  'media_clip',
+  'media_job',
+  'golden_task',
+  'eval_matrix',
+  'browser_tab',
+  'browser_annotation',
+  'browser_credential',
+  'browser_settings',
 ] as const;
 export type LiveResourceKind = (typeof LIVE_RESOURCE_KINDS)[number];

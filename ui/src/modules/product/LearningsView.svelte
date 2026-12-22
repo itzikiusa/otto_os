@@ -16,6 +16,8 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import LearningReferences from './LearningReferences.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
+  import { editedRow } from '../../lib/heldRow.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { focusFirstField, refocusEditTrigger } from '../../lib/inlineEdit';
   import {
@@ -51,6 +53,8 @@
     untrack(() => void loadAll());
   });
 
+  $effect(() => product.onSync(() => (loaded ? product.loadLearnings(undefined, true) : undefined)));
+
   /** A failed load — inline with Retry, never as "No patterns yet". */
   let loadError = $state<string | null>(null);
   async function loadAll(): Promise<void> {
@@ -68,8 +72,19 @@
     }
   }
 
-  const patterns = $derived(product.learnings.filter((l) => l.kind === 'pattern'));
-  const avoids = $derived(product.learnings.filter((l) => l.kind === 'avoid'));
+  /** The edit form as it was last filled: anything else is unsaved text. */
+  let editFilled = $state('');
+  const editText = () => JSON.stringify([draft.editKind, draft.editTitle, draft.editBody, draft.editTags, draft.editRefs]);
+  const edited = editedRow({
+    rows: () => product.learnings,
+    id: () => draft.editingId,
+    text: (l) => JSON.stringify([l.kind, l.title, l.body, l.tags ?? '', l.refs_json ?? '']),
+    dirty: () => draft.editSaving || editText() !== editFilled,
+    refill: (l) => fillEdit(l),
+    close: () => { draft.editingId = null; },
+  });
+  const patterns = $derived(edited.rows.filter((l) => l.kind === 'pattern'));
+  const avoids = $derived(edited.rows.filter((l) => l.kind === 'avoid'));
 
   const showPatterns = $derived(draft.filter === 'all' || draft.filter === 'pattern');
   const showAvoids = $derived(draft.filter === 'all' || draft.filter === 'avoid');
@@ -124,12 +139,16 @@
       title: 'Discard unsaved edits?', danger: true, confirmLabel: 'Discard', cancelLabel: 'Keep editing',
     })) return;
     draft.editingId = l.id;
+    fillEdit(l);
+  }
+  function fillEdit(l: ProductLearning): void {
     draft.editKind = l.kind as 'pattern' | 'avoid';
     draft.editTitle = l.title;
     draft.editBody = l.body;
     draft.editTags = l.tags ?? '';
     const parsed = safeJsonParseResult(l.refs_json || '[]');
     draft.editRefs = parsed.ok ? JSON.stringify(parsed.value, null, 2) : (l.refs_json ?? '');
+    editFilled = editText();
   }
 
   // Cancel and successful saves return keyboard focus to the row's Edit button.
@@ -209,6 +228,114 @@
     }
   }
 </script>
+
+{#snippet learningCard(l: ProductLearning)}
+  {@const refs = parseRefs(l.refs_json)}
+  {@const tags = parseTags(l.tags)}
+  <div class="learning-card" class:avoid-card={l.kind === 'avoid'} class:inactive={!l.active}>
+    {#if !l.active && l.suggestion_state === 'pending'}
+      <div class="suggested-banner">
+        <Icon name="zap" size={12} />
+        AI-suggested · pending acceptance
+      </div>
+    {/if}
+
+    {#if draft.editingId === l.id}
+      <!-- Edit form inline -->
+      <fieldset class="edit-form" disabled={draft.editSaving} use:focusFirstField>
+        <div class="form-row">
+          <label class="field-label" for="ek-{l.id}">Kind</label>
+          <select id="ek-{l.id}" class="mini-select" bind:value={draft.editKind}>
+            <option value="pattern">Pattern to follow</option>
+            <option value="avoid">Case to avoid</option>
+          </select>
+        </div>
+        <div class="form-row col">
+          <label class="field-label" for="et-{l.id}">Title</label>
+          <input dir="auto" id="et-{l.id}" class="field-input" type="text" bind:value={draft.editTitle} />
+        </div>
+        <div class="form-row col">
+          <label class="field-label" for="eb-{l.id}">Body</label>
+          <textarea dir="auto" id="eb-{l.id}" class="field-textarea" bind:value={draft.editBody}></textarea>
+        </div>
+        <div class="form-row col">
+          <label class="field-label" for="etg-{l.id}">Tags</label>
+          <input dir="auto" id="etg-{l.id}" class="field-input" type="text" bind:value={draft.editTags} />
+        </div>
+        <LearningReferences bind:value={draft.editRefs} />
+        <ChangedElsewhere change={edited.change} noun="learning" />
+        <div class="form-actions">
+          <button class="btn primary small" onclick={() => saveEdit(l.id)} disabled={draft.editSaving || !draft.editTitle.trim() || !!checkLearningRefs(draft.editRefs).error || edited.change === 'deleted'}>{draft.editSaving ? 'Saving…' : 'Save'}</button>
+          <button class="btn ghost small" onclick={cancelEdit}>Cancel</button>
+        </div>
+      </fieldset>
+    {:else}
+      <!-- Card view -->
+      <div class="card-header">
+        <span class="card-title">{l.title}</span>
+        <div class="card-actions">
+          {#if !l.active && l.suggestion_state === 'pending'}
+            <button
+              class="btn accept-btn small"
+              onclick={() => accept(l.id)}
+              disabled={acceptingId === l.id}
+              title="Accept this suggested learning"
+            >
+              {acceptingId === l.id ? 'Accepting…' : 'Accept'}
+            </button>
+          {:else}
+          <label class="toggle-wrap" title={l.active ? 'Active — click to deactivate' : 'Inactive — click to activate'}>
+            <input
+              type="checkbox"
+              class="toggle-input"
+              checked={l.active}
+              disabled={togglingId === l.id}
+              onchange={() => toggleActive(l)}
+            />
+            <span class="toggle-label">{l.active ? 'Active' : 'Reactivate'}</span>
+          </label>
+          {/if}
+          <button class="icon-act" disabled={draft.editSaving} onclick={() => void startEdit(l)} title="Edit" aria-label={`Edit ${l.title}`} data-edit-for={`learning-${l.id}`}>
+            <Icon name="edit" size={12} />
+          </button>
+          <button class="icon-act danger" onclick={() => askDelete(l.id)} disabled={deletingId === l.id} title="Delete" aria-label="Delete">
+            <Icon name="trash" size={12} />
+          </button>
+        </div>
+      </div>
+
+      {#if l.body}
+        <div class="card-body md-body">{@html renderMarkdown(l.body)}</div>
+      {/if}
+
+      {#if tags.length > 0}
+        <div class="tags-row">
+          {#each tags as tag}
+            <span class="tag-chip"><Icon name="tag" size={12} />{tag}</span>
+          {/each}
+        </div>
+      {/if}
+
+      {#if refs.length > 0}
+        <div class="refs-row">
+          {#each refs as r}
+            {@const href = refHref(r)}
+            {#if href}
+              <a class="ref-badge {refClass(r.type)}" href={href} target="_blank" rel="noopener noreferrer">
+                <Icon name="link" size={12} />
+                {r.label || r.ref}
+              </a>
+            {:else}
+              <span class="ref-badge {refClass(r.type)}">
+                {r.label || r.ref}
+              </span>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+    {/if}
+  </div>
+{/snippet}
 
 <div class="learnings-view">
   <!-- ── Header ────────────────────────────────────────────────────────────── -->
@@ -297,110 +424,7 @@
         <div class="empty-col">No patterns yet.</div>
       {:else}
         {#each patterns as l (l.id)}
-          {@const refs = parseRefs(l.refs_json)}
-          {@const tags = parseTags(l.tags)}
-          <div class="learning-card" class:inactive={!l.active}>
-            {#if !l.active && l.suggestion_state === 'pending'}
-              <div class="suggested-banner">
-                <Icon name="zap" size={12} />
-                AI-suggested · pending acceptance
-              </div>
-            {/if}
-
-            {#if draft.editingId === l.id}
-              <!-- Edit form inline -->
-              <fieldset class="edit-form" disabled={draft.editSaving} use:focusFirstField>
-                <div class="form-row">
-                  <label class="field-label" for="ek-{l.id}">Kind</label>
-                  <select id="ek-{l.id}" class="mini-select" bind:value={draft.editKind}>
-                    <option value="pattern">Pattern to follow</option>
-                    <option value="avoid">Case to avoid</option>
-                  </select>
-                </div>
-                <div class="form-row col">
-                  <label class="field-label" for="et-{l.id}">Title</label>
-                  <input dir="auto" id="et-{l.id}" class="field-input" type="text" bind:value={draft.editTitle} />
-                </div>
-                <div class="form-row col">
-                  <label class="field-label" for="eb-{l.id}">Body</label>
-                  <textarea dir="auto" id="eb-{l.id}" class="field-textarea" bind:value={draft.editBody}></textarea>
-                </div>
-                <div class="form-row col">
-                  <label class="field-label" for="etg-{l.id}">Tags</label>
-                  <input dir="auto" id="etg-{l.id}" class="field-input" type="text" bind:value={draft.editTags} />
-                </div>
-                <LearningReferences bind:value={draft.editRefs} />
-                <div class="form-actions">
-                  <button class="btn primary small" onclick={() => saveEdit(l.id)} disabled={draft.editSaving || !draft.editTitle.trim() || !!checkLearningRefs(draft.editRefs).error}>{draft.editSaving ? 'Saving…' : 'Save'}</button>
-                  <button class="btn ghost small" onclick={cancelEdit}>Cancel</button>
-                </div>
-              </fieldset>
-            {:else}
-              <!-- Card view -->
-              <div class="card-header">
-                <span class="card-title">{l.title}</span>
-                <div class="card-actions">
-                  {#if !l.active && l.suggestion_state === 'pending'}
-                    <button
-                      class="btn accept-btn small"
-                      onclick={() => accept(l.id)}
-                      disabled={acceptingId === l.id}
-                      title="Accept this suggested learning"
-                    >
-                      {acceptingId === l.id ? 'Accepting…' : 'Accept'}
-                    </button>
-                  {:else}
-                  <label class="toggle-wrap" title={l.active ? 'Active — click to deactivate' : 'Inactive — click to activate'}>
-                    <input
-                      type="checkbox"
-                      class="toggle-input"
-                      checked={l.active}
-                      disabled={togglingId === l.id}
-                      onchange={() => toggleActive(l)}
-                    />
-                    <span class="toggle-label">{l.active ? 'Active' : 'Reactivate'}</span>
-                  </label>
-                  {/if}
-                  <button class="icon-act" disabled={draft.editSaving} onclick={() => void startEdit(l)} title="Edit" aria-label={`Edit ${l.title}`} data-edit-for={`learning-${l.id}`}>
-                    <Icon name="edit" size={12} />
-                  </button>
-                  <button class="icon-act danger" onclick={() => askDelete(l.id)} disabled={deletingId === l.id} title="Delete" aria-label="Delete">
-                    <Icon name="trash" size={12} />
-                  </button>
-                </div>
-              </div>
-
-              {#if l.body}
-                <div class="card-body md-body">{@html renderMarkdown(l.body)}</div>
-              {/if}
-
-              {#if tags.length > 0}
-                <div class="tags-row">
-                  {#each tags as tag}
-                    <span class="tag-chip"><Icon name="tag" size={12} />{tag}</span>
-                  {/each}
-                </div>
-              {/if}
-
-              {#if refs.length > 0}
-                <div class="refs-row">
-                  {#each refs as r}
-                    {@const href = refHref(r)}
-                    {#if href}
-                      <a class="ref-badge {refClass(r.type)}" href={href} target="_blank" rel="noopener noreferrer">
-                        <Icon name="link" size={12} />
-                        {r.label || r.ref}
-                      </a>
-                    {:else}
-                      <span class="ref-badge {refClass(r.type)}">
-                        {r.label || r.ref}
-                      </span>
-                    {/if}
-                  {/each}
-                </div>
-              {/if}
-            {/if}
-          </div>
+          {@render learningCard(l)}
         {/each}
       {/if}
     </div>
@@ -419,110 +443,7 @@
         <div class="empty-col">No cases to avoid yet.</div>
       {:else}
         {#each avoids as l (l.id)}
-          {@const refs = parseRefs(l.refs_json)}
-          {@const tags = parseTags(l.tags)}
-          <div class="learning-card avoid-card" class:inactive={!l.active}>
-            {#if !l.active && l.suggestion_state === 'pending'}
-              <div class="suggested-banner">
-                <Icon name="zap" size={12} />
-                AI-suggested · pending acceptance
-              </div>
-            {/if}
-
-            {#if draft.editingId === l.id}
-              <!-- Edit form inline -->
-              <fieldset class="edit-form" disabled={draft.editSaving} use:focusFirstField>
-                <div class="form-row">
-                  <label class="field-label" for="ek2-{l.id}">Kind</label>
-                  <select id="ek2-{l.id}" class="mini-select" bind:value={draft.editKind}>
-                    <option value="pattern">Pattern to follow</option>
-                    <option value="avoid">Case to avoid</option>
-                  </select>
-                </div>
-                <div class="form-row col">
-                  <label class="field-label" for="et2-{l.id}">Title</label>
-                  <input dir="auto" id="et2-{l.id}" class="field-input" type="text" bind:value={draft.editTitle} />
-                </div>
-                <div class="form-row col">
-                  <label class="field-label" for="eb2-{l.id}">Body</label>
-                  <textarea dir="auto" id="eb2-{l.id}" class="field-textarea" bind:value={draft.editBody}></textarea>
-                </div>
-                <div class="form-row col">
-                  <label class="field-label" for="etg2-{l.id}">Tags</label>
-                  <input dir="auto" id="etg2-{l.id}" class="field-input" type="text" bind:value={draft.editTags} />
-                </div>
-                <LearningReferences bind:value={draft.editRefs} />
-                <div class="form-actions">
-                  <button class="btn primary small" onclick={() => saveEdit(l.id)} disabled={draft.editSaving || !draft.editTitle.trim() || !!checkLearningRefs(draft.editRefs).error}>{draft.editSaving ? 'Saving…' : 'Save'}</button>
-                  <button class="btn ghost small" onclick={cancelEdit}>Cancel</button>
-                </div>
-              </fieldset>
-            {:else}
-              <!-- Card view -->
-              <div class="card-header">
-                <span class="card-title">{l.title}</span>
-                <div class="card-actions">
-                  {#if !l.active && l.suggestion_state === 'pending'}
-                    <button
-                      class="btn accept-btn small"
-                      onclick={() => accept(l.id)}
-                      disabled={acceptingId === l.id}
-                      title="Accept this suggested learning"
-                    >
-                      {acceptingId === l.id ? 'Accepting…' : 'Accept'}
-                    </button>
-                  {:else}
-                  <label class="toggle-wrap" title={l.active ? 'Active — click to deactivate' : 'Inactive — click to activate'}>
-                    <input
-                      type="checkbox"
-                      class="toggle-input"
-                      checked={l.active}
-                      disabled={togglingId === l.id}
-                      onchange={() => toggleActive(l)}
-                    />
-                    <span class="toggle-label">{l.active ? 'Active' : 'Reactivate'}</span>
-                  </label>
-                  {/if}
-                  <button class="icon-act" disabled={draft.editSaving} onclick={() => void startEdit(l)} title="Edit" aria-label={`Edit ${l.title}`} data-edit-for={`learning-${l.id}`}>
-                    <Icon name="edit" size={12} />
-                  </button>
-                  <button class="icon-act danger" onclick={() => askDelete(l.id)} disabled={deletingId === l.id} title="Delete" aria-label="Delete">
-                    <Icon name="trash" size={12} />
-                  </button>
-                </div>
-              </div>
-
-              {#if l.body}
-                <div class="card-body md-body">{@html renderMarkdown(l.body)}</div>
-              {/if}
-
-              {#if tags.length > 0}
-                <div class="tags-row">
-                  {#each tags as tag}
-                    <span class="tag-chip"><Icon name="tag" size={12} />{tag}</span>
-                  {/each}
-                </div>
-              {/if}
-
-              {#if refs.length > 0}
-                <div class="refs-row">
-                  {#each refs as r}
-                    {@const href = refHref(r)}
-                    {#if href}
-                      <a class="ref-badge {refClass(r.type)}" href={href} target="_blank" rel="noopener noreferrer">
-                        <Icon name="link" size={12} />
-                        {r.label || r.ref}
-                      </a>
-                    {:else}
-                      <span class="ref-badge {refClass(r.type)}">
-                        {r.label || r.ref}
-                      </span>
-                    {/if}
-                  {/each}
-                </div>
-              {/if}
-            {/if}
-          </div>
+          {@render learningCard(l)}
         {/each}
       {/if}
     </div>

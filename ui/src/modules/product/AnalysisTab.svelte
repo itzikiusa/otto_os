@@ -1,7 +1,7 @@
 <script lang="ts">
   // Analysis tab — multi-provider per-lens config, summarizer select, live polling.
   const ANALYSIS_COLLATOR = getCollator(); import { rel } from '../../lib/stores/now.svelte';
-  import type { Poller } from '../../lib/poll'; import { getCollator } from '../../lib/intlCache'; import { safeJsonParseObject } from '../../lib/safeJson';
+  import type { Poller } from '../../lib/poll'; import { getCollator } from '../../lib/intlCache'; import { FALLBACK_LENSES, parseFindings } from './analysisFindings';
   import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import { untrack } from 'svelte';
   import { product } from '../../lib/stores/product.svelte';
@@ -29,11 +29,6 @@
   // set of offered checks (and their defaults) is backend-curated and stays in
   // sync with the bundled product skills. If that fetch fails or returns empty
   // we fall back to this hardcoded trio so the tab never breaks.
-  const FALLBACK_LENSES: ProductLens[] = [
-    { skill: 'po-story-overview',           label: 'PO Overview',          description: '', default_on: true },
-    { skill: 'story-architecture-overview', label: 'Architecture',         description: '', default_on: true },
-    { skill: 'story-clarifying-questions',  label: 'Clarifying questions', description: '', default_on: true },
-  ];
 
   let lenses = $state<ProductLens[]>(FALLBACK_LENSES);
 
@@ -301,6 +296,21 @@
     }
   }
 
+  /** A run started, retried or finished elsewhere: the list gets it, and the
+   *  run on screen moves on. The person's pick stays. */
+  async function syncRuns(): Promise<void> {
+    if (!historyLoaded || loadingHistory) return;
+    await product.loadAnalyses();
+    if (!activeId && !running && product.analyses.length > 0) {
+      void selectHistory(product.analyses.reduce((best, cur) => (ANALYSIS_COLLATOR.compare(cur.created_at ?? '', best.created_at ?? '') > 0 ? cur : best)));
+      return;
+    }
+    await pollOnce();
+    // Retried elsewhere: follow it to the end, as a run started here is.
+    if (activeId && activeDetail && !polling && !isTerminal(activeDetail.analysis.status)) startPolling(activeId);
+  }
+  $effect(() => product.onSync(syncRuns));
+
   async function selectHistory(a: ProductAnalysis): Promise<void> {
     await selectRun(a.id);
   }
@@ -396,23 +406,6 @@
   }
 
   // ── Findings parsing ──────────────────────────────────────────────────────────
-
-  interface OpenQuestion { text: string; rationale: string; category: string; }
-  interface SuggestedLearning { kind: string; title: string; body: string; }
-  interface Findings {
-    summary?: string;
-    related_repos?: string[];
-    functionalities?: string[];
-    integration_points?: string[];
-    risks?: string[];
-    open_questions?: OpenQuestion[];
-    suggested_learnings?: SuggestedLearning[];
-  }
-
-  function parseFindings(json: string | null): Findings | null {
-    if (!json) return null;
-    const p = safeJsonParseObject<Record<string, unknown>>(json, {}); return Object.keys(p).length ? (p as unknown as Findings) : null;
-  }
 
   function toggleCollapse(key: string): void {
     collapsed = { ...collapsed, [key]: !collapsed[key] };

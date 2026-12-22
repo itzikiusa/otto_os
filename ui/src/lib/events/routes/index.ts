@@ -46,6 +46,7 @@ export const LIVE_ONLY_EVENTS: readonly EventType[] = [
   'insight_ready',
   'personal_agent_activity',
   'browser_live_session_updated',
+  'skill_review_updated',
   'mcp_approval_changed',
   'resource_access_changed',
   'connections_changed',
