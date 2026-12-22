@@ -31,9 +31,19 @@ function isThreadWorking(s: Session): boolean {
 export async function bulkPinThreads(selected: readonly Session[]): Promise<boolean> {
   if (selected.length === 0) return false;
   const allPinned = selected.every((s) => threads.isPinned(s.id));
-  await Promise.allSettled(selected.map((s) => threadMeta.write(s.id, { thread_pinned: allPinned ? null : true })));
-  toasts.info(allPinned ? `Unpinned ${plural(selected.length, 'thread')}` : `Pinned ${plural(selected.length, 'thread')}`);
-  return true;
+  const results = await Promise.all(selected.map(async (s) => {
+    try {
+      await threadMeta.save(s.id, { thread_pinned: allPinned ? null : true });
+      return null;
+    } catch (e) {
+      return { title: s.title || s.id, cause: loadErrorText(e) };
+    }
+  }));
+  const failures = results.filter((r) => r !== null);
+  const done = selected.length - failures.length;
+  if (done > 0) toasts.info(`${allPinned ? 'Unpinned' : 'Pinned'} ${plural(done, 'thread')}`);
+  if (failures.length > 0) toasts.error(`Couldn’t ${allPinned ? 'unpin' : 'pin'} threads`, bulkFailureText(failures));
+  return failures.length === 0;
 }
 
 /** Move a batch of live threads to History (agents keep running). */
