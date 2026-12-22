@@ -57,6 +57,8 @@ export function isImportedEnvironment(d: ImportedDoc): d is ImportedEnvironment 
 
 const kv = (key: string, value: string): ApiKeyVal => ({ key, value, enabled: true });
 
+const NOT_A_DOCUMENT = 'File is not valid JSON or YAML';
+
 /** A file's text as JSON, else as YAML. The YAML parser loads only for text
  *  that is not JSON; a failed load of it throws its own error. */
 async function parseText(text: string): Promise<unknown> {
@@ -64,15 +66,16 @@ async function parseText(text: string): Promise<unknown> {
   if (json.ok) return json.value;
   const { parse } = await import('yaml');
   try {
-    return parse(text);
-  } catch {
-    return null;
+    // `merge`: shared blocks pulled in with `<<: *common`, off by default in YAML 1.2.
+    return parse(text, { merge: true });
+  } catch (cause) {
+    throw new Error(NOT_A_DOCUMENT, { cause });
   }
 }
 
 export async function detectAndParse(input: string | Record<string, unknown>, filename: string): Promise<ImportedDoc> {
   const doc = typeof input === 'string' ? await parseText(input) : input;
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error('File is not valid JSON or YAML');
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new Error(NOT_A_DOCUMENT);
   const json = doc as Record<string, unknown>;
   if (json.info && Array.isArray(json.item)) return parsePostman(json);
   if (json.openapi || json.swagger) return parseOpenApi(json);
@@ -301,7 +304,9 @@ function pmAuth(auth: unknown): ApiAuth {
 // ── OpenAPI 3 ───────────────────────────────────────────────────────────────
 
 function parseOpenApi(doc: Record<string, unknown>): ImportedCollection {
-  const info = (doc.info ?? {}) as { title?: string };
+  // YAML reads unquoted digits (`title: 2026`, `tags: [2024]`) as numbers;
+  // every name the daemon stores must be text.
+  const info = (doc.info ?? {}) as { title?: unknown };
   const servers = (doc.servers as { url?: string }[]) ?? [];
   const base = servers[0]?.url ?? '';
   const paths = (doc.paths ?? {}) as Record<string, Record<string, unknown> | null>;
@@ -313,9 +318,9 @@ function parseOpenApi(doc: Record<string, unknown>): ImportedCollection {
       if (!op) continue;
       const headers: ApiKeyVal[] = [];
       const query: ApiKeyVal[] = [];
-      for (const param of (op.parameters as { in?: string; name?: string }[]) ?? []) {
-        if (param.in === 'header') headers.push(kv(param.name ?? '', ''));
-        else if (param.in === 'query') query.push(kv(param.name ?? '', ''));
+      for (const param of (op.parameters as { in?: string; name?: unknown }[]) ?? []) {
+        if (param.in === 'header') headers.push(kv(String(param.name ?? ''), ''));
+        else if (param.in === 'query') query.push(kv(String(param.name ?? ''), ''));
       }
       let body_mode: ApiBodyMode = 'none';
       let body = '';
@@ -326,9 +331,9 @@ function parseOpenApi(doc: Record<string, unknown>): ImportedCollection {
         body = ex !== undefined ? JSON.stringify(ex, null, 2) : '{\n  \n}';
         headers.push(kv('Content-Type', 'application/json'));
       }
-      const tags = (op.tags as string[]) ?? [];
+      const tag = (op.tags as unknown[] | undefined)?.[0];
       requests.push({
-        folderPath: tags.length ? [tags[0]] : [],
+        folderPath: tag == null ? [] : [String(tag)],
         name: String(op.summary ?? op.operationId ?? `${m.toUpperCase()} ${path}`),
         method: m.toUpperCase(),
         url: base + path,
@@ -336,7 +341,6 @@ function parseOpenApi(doc: Record<string, unknown>): ImportedCollection {
       });
     }
   }
-  // YAML reads an unquoted `title: 2026` as a number.
   return { name: String(info.title ?? 'OpenAPI Import'), format: 'openapi', requests };
 }
 

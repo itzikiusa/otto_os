@@ -35,6 +35,57 @@ test('YAML that leaves a path empty or a title unquoted still imports', async ()
   assert.deepEqual([...doc.requests].map((r: { name: string }) => r.name), ['Now']);
 });
 
+test('unquoted numeric tags and parameter names import as text', async () => {
+  const { detectAndParse } = setup();
+  const doc = await detectAndParse(`openapi: 3.0.0
+paths:
+  /orders:
+    get:
+      tags: [2024]
+      parameters:
+        - {in: query, name: 1}
+        - {in: header, name: 2}
+    post:
+      tags: [~]
+`, 'orders.yaml');
+  const [get, post] = doc.requests;
+  assert.deepEqual([...get.folderPath], ['2024']);
+  assert.deepEqual([get.query[0].key, get.headers[0].key], ['1', '2']);
+  assert.deepEqual([...post.folderPath], [], 'an empty tag is no folder');
+});
+
+test('an operation keeps the parameters and body it inherits through a merge key', async () => {
+  const { detectAndParse } = setup();
+  const doc = await detectAndParse(`openapi: 3.0.0
+x-common: &common
+  summary: Shared
+  parameters:
+    - {in: query, name: page}
+  requestBody:
+    content:
+      application/json: {example: {id: 7}}
+paths:
+  /orders:
+    post:
+      <<: *common
+      summary: Create
+`, 'orders.yaml');
+  const [req] = doc.requests;
+  assert.equal(req.name, 'Create', 'the operation’s own key wins');
+  assert.deepEqual([...req.query].map((q: { key: string }) => q.key), ['page']);
+  assert.equal(req.body_mode, 'json');
+  assert.deepEqual(JSON.parse(req.body), { id: 7 });
+});
+
+test('a refusal keeps the parser’s own error as its cause', async () => {
+  const { detectAndParse } = setup();
+  await assert.rejects(async () => detectAndParse('a: [', 'x.yaml'), (e: Error) => {
+    assert.equal(e.message, 'File is not valid JSON or YAML');
+    assert.ok(e.cause instanceof yaml.YAMLParseError);
+    return true;
+  });
+});
+
 test('text that is neither JSON nor YAML, or not a document, is refused', async () => {
   const { detectAndParse } = setup();
   const refused = { message: 'File is not valid JSON or YAML' };
