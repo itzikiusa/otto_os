@@ -5,7 +5,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
-  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; import type { Poller } from '../../../lib/poll'; const isPageActive = usePageActive();
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; import { useResourceSync } from '../../../lib/resourceSync.svelte'; import type { Poller } from '../../../lib/poll'; const isPageActive = usePageActive();
   import { announceShown } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
@@ -281,7 +281,7 @@
       if (alive && current === request) loading = false;
     }
   }
-
+  useResourceSync({ kinds: ['ide_security'], ignoreOwn: true, refetch: () => (acting || !overview ? undefined : refresh()) }); // scans, reviews and settings from another window
   onMount(() => {
     void refreshPassive();
     poller = pagePollWhileVisible(async (signal) => {

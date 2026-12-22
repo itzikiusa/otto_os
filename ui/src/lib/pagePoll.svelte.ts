@@ -7,6 +7,7 @@ function wrapPagePoller(poller: Poller, isActive: PageActiveGetter): Poller {
   const stopSync = syncPollerWithPageActive(poller, isActive);
   return {
     now: (opts) => poller.now(opts),
+    reschedule: () => poller.reschedule?.(),
     setPaused: (paused) => poller.setPaused?.(paused),
     stop: () => {
       stopSync();

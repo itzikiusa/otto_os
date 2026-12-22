@@ -633,14 +633,14 @@ class IdeStore {
   }
   replaceInWorkspace(query: string, replacement: string, dryRun: boolean, opts: { caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; fileGlob?: string; scopePath?: string | null; paths?: string[] } = {}): Promise<IdeReplaceResp | null> { const owner = this.target; return loadLspMod().then((m) => owner === this.target ? m.runReplaceInWorkspace(this, this.bufPerf, query, replacement, dryRun, opts) : null); }
 
-  async loadToolchains(opts: { includeCatalog?: boolean } = {}): Promise<void> {
+  async loadToolchains(opts: { includeCatalog?: boolean; quiet?: boolean } = {}): Promise<void> {
     if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchToolchains(this, () => this.ensureJobsPoller(), opts);
   }
   private ensureJobsPoller(): void { void loadDebugEnvMod().then((m) => { this.jobsPoller = m.startJobsPoller(this, this.jobsPoller, () => void this.loadToolchains({ includeCatalog: this.toolchainsOpen })); }); }
   addLocalToolchain(ecosystem: string, sdkPath: string): Promise<IdeInstalledSdk | null> { return loadDebugEnvMod().then((m) => m.registerLocalToolchain(this, ecosystem, sdkPath)); }
   async loadShellEnv(reload = false): Promise<IdeShellEnvResp | null> { return this.collabIsGuest ? null : (await loadDebugEnvMod()).fetchShellEnv(this, reload); }
   reloadShellEnv(): Promise<IdeShellEnvResp | null> { return this.loadShellEnv(true); }
-  async loadEnvironments(opts: { mode?: 'fast' | 'full' } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this, opts); }
+  async loadEnvironments(opts: { mode?: 'fast' | 'full'; quiet?: boolean } = {}): Promise<void> { if (!this.collabIsGuest) await (await loadDebugEnvMod()).fetchEnvironments(this, opts); }
   saveEnvironment(patch: Partial<IdeProjectEnvironment> & { env_vars?: IdeEnvVar[]; confirm_prod_targets?: boolean }): Promise<boolean> { const target = this.target; return loadDebugEnvMod().then((m) => target === this.target && m.persistEnvironment(this, patch)); }
   getRepoGoBuildTags(pathOrRoot?: string | null): string[] {
     const repo = resolveRepoRootForPath(this.target.root, this.projectRoots, pathOrRoot ?? this._activePath);
@@ -723,7 +723,7 @@ class IdeStore {
 
   async debugCommand(action: 'continue' | 'pause' | 'step_over' | 'step_into' | 'step_out' | 'run_to_cursor' | 'select_frame' | 'restart' | 'stop' | 'kill' | 'skip_step', extra: { thread_id?: number; frame_id?: number; path?: string; line?: number } = {}): Promise<void> {
     const id = this.activeDebug?.id, controller = await loadDebugEnvMod();
-    if (id && id === this.activeDebug?.id) await controller.sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
+    if (id && id === this.activeDebug?.id) this.debugHub.adopt(id), await controller.sendDebugAction(this, action, extra, (s) => this.applyDebugSnapshot(s));
   }
   stepOver = () => this.debugCommand('step_over');
   stepInto = () => this.debugCommand('step_into');
@@ -775,7 +775,7 @@ class IdeStore {
   followPeer(peerId: string | null): void { void loadCollabMod().then((m) => m.followCollabPeer(this, peerId)); }
   sendCursorUpdate(path: string, selections: { anchor: number; head: number }[], activeLine: number): Promise<void> { return loadLspMod().then((m) => m.runSendCursorUpdate(this, path, selections, activeLine)); }
   sendCollabEdit(path: string, content: string, save = false): Promise<boolean> { const owner = this.collabPeerId; return loadLspMod().then((m) => owner === this.collabPeerId ? m.runSendCollabEdit(this, this.bufPerf, path, content, save) : false); }
-  async loadPlugins(): Promise<void> { await (await loadCollabMod()).loadIdePlugins(this); }
+  async loadPlugins(quiet = false): Promise<void> { await (await loadCollabMod()).loadIdePlugins(this, quiet); }
   installPlugin(source: string): Promise<boolean> { return loadCollabMod().then((m) => m.installIdePlugin(this, source)); }
   togglePlugin(slug: string, enabled: boolean): Promise<boolean> { return loadLspMod().then((m) => m.runTogglePlugin(this, slug, enabled)); }
   removePlugin(slug: string): Promise<boolean> { return loadLspMod().then((m) => m.runRemovePlugin(this, slug)); }

@@ -2153,7 +2153,9 @@ computer) shows in every other client without a reload.
   kind in `RESOURCE_RULES` — handlers do nothing. A failed write sends
   nothing. A route two lists show emits once per kind
   (`POST /scheduled-tasks/{id}/convert-to-workflow` → `workflow` +
-  `scheduled_task`).
+  `scheduled_task`). One write is announced by its handler as well: a Vault
+  refine turn sends `vault_docs_run` when it starts, because its route answers
+  only when the turn ends.
 - `op`: `deleted` for DELETE; `created` for a POST to a collection route (no
   object id in the path); otherwise `updated`.
 - **Ids only** — never names, contents or secrets. `origin` echoes the
@@ -2163,7 +2165,7 @@ computer) shows in every other client without a reload.
 - **Scope:**
   - a route under `/workspaces/{id}/…` → `workspace_id` (+ `id` when the path
     has one), delivered to that workspace's viewers+ (root receives all);
-  - a per-user kind (`api_token`, `name_theme`) → `user_id` = the actor
+  - a per-user kind (`api_token`, `name_theme`, `ide_debug_session`) → `user_id` = the actor
     (+ `id`), delivered to that user's own windows and devices only;
   - any other route → no `workspace_id`, no `id`: every authenticated client
     gets the bare cue and the list refetch applies visibility (as
@@ -2177,7 +2179,10 @@ computer) shows in every other client without a reload.
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
   `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
-  context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
+  context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
+  vault), `ide_run_config` (environments and run configurations),
+  `ide_toolchain`, `ide_plugin`, `ide_security` (scans and their settings),
+  `ide_debug_session` (per user), `thread_flow_preset`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
 - **Consumers** follow it through `syncResource` / `useResourceSync`

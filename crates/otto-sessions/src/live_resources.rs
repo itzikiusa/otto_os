@@ -206,6 +206,75 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         ],
         scope: Path,
     },
+    // Starts, stops, retries and deletes of docs runs. Progress of a run is
+    // followed by the run view itself. A route without a workspace is id-less.
+    ResourceRule {
+        kind: "vault_docs_run",
+        routes: &[
+            "/workspaces/{}/vault/vaults/{}/docs-agents/run",
+            "/workspaces/{}/vault/vaults/{}/docs-agents/refine",
+            "/vault/docs-agents/runs/{}",
+            "/vault/docs-agents/runs/{}/cancel",
+            "/vault/docs-agents/runs/{}/resume",
+            "/vault/docs-agents/runs/{}/resolve",
+            "/vault/docs-agents/runs/{}/discard-drafts",
+            "/vault/docs-agents/runs/{}/agents/{}/retry",
+            "/vault/docs-agents/runs/{}/summarizer/retry",
+            "/vault/docs-agents/runs/{}/review/rounds/{}/reviewers/{}/retry",
+            "/vault/docs-agents/runs/{}/review/rounds/{}/revision/retry",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_run_config",
+        routes: &[
+            "/ide/environments",
+            "/ide/environments/python-venv",
+            "/ide/run-configs",
+            "/ide/run-configs/{}",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_toolchain",
+        routes: &[
+            "/ide/toolchains/install",
+            "/ide/toolchains/local",
+            "/ide/toolchains/python-venv",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_plugin",
+        routes: &[
+            "/ide/plugins/install",
+            "/ide/plugins/{}",
+            "/ide/plugins/{}/toggle",
+        ],
+        scope: Path,
+    },
+    ResourceRule {
+        kind: "ide_security",
+        routes: &[
+            "/ide/projects/{}/security",
+            "/ide/projects/{}/security/review-policy",
+            "/ide/projects/{}/security/scans",
+            "/ide/projects/{}/security/scans/{}",
+            "/ide/projects/{}/security/scans/{}/review-task",
+            "/ide/projects/{}/security/manage",
+            "/ide/projects/{}/security/dast",
+            "/ide/projects/{}/security/dast/run",
+            "/ide/projects/{}/security/dast/schedule",
+            "/ide/projects/{}/security/edge/{}",
+        ],
+        scope: Path,
+    },
+    // A debug session is its owner's: only their windows list it.
+    ResourceRule {
+        kind: "ide_debug_session",
+        routes: &["/ide/debug/sessions"],
+        scope: Actor,
+    },
     ResourceRule {
         kind: "thread_flow_preset",
         routes: &["/thread-flows/presets", "/thread-flows/presets/{}"],
@@ -473,6 +542,64 @@ mod tests {
     fn per_user_rules_keep_their_id() {
         let c = one(Method::DELETE, "/auth/tokens/{id}", "/auth/tokens/t1");
         assert_eq!((c.scope, c.id.as_deref()), (Actor, Some("t1")));
+    }
+
+    #[test]
+    fn vault_agent_runs_and_ide_objects_send_cues() {
+        // A docs run started in another window, or over MCP.
+        let base = "/workspaces/{ws}/vault/vaults/{id}/docs-agents";
+        for (route, path) in [
+            ("run", "/workspaces/w1/vault/vaults/7/docs-agents/run"),
+            ("refine", "/workspaces/w1/vault/vaults/7/docs-agents/refine"),
+        ] {
+            let c = one(Method::POST, &format!("{base}/{route}"), path);
+            assert_eq!(
+                (c.kind, c.workspace_id.as_deref(), c.id.as_deref()),
+                ("vault_docs_run", Some("w1"), Some("7"))
+            );
+        }
+        for t in ["cancel", "resume", "resolve", "discard-drafts"] {
+            let t = format!("/vault/docs-agents/runs/{{run_id}}/{t}");
+            let c = one(Method::POST, &t, &t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("vault_docs_run", None, None)
+            );
+        }
+        // /ide has no workspace in its path: bare cues, the refetch applies access.
+        for (m, t, kind) in [
+            (Method::PUT, "/ide/environments", "ide_run_config"),
+            (Method::POST, "/ide/run-configs", "ide_run_config"),
+            (Method::DELETE, "/ide/run-configs/{id}", "ide_run_config"),
+            (Method::POST, "/ide/toolchains/local", "ide_toolchain"),
+            (Method::POST, "/ide/toolchains/install", "ide_toolchain"),
+            (Method::POST, "/ide/plugins/{slug}/toggle", "ide_plugin"),
+            (Method::DELETE, "/ide/plugins/{slug}", "ide_plugin"),
+            (
+                Method::POST,
+                "/ide/projects/{id}/security/scans",
+                "ide_security",
+            ),
+            (
+                Method::POST,
+                "/ide/projects/{id}/security/manage",
+                "ide_security",
+            ),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!((c.kind, c.workspace_id, c.id), (kind, None, None), "{t}");
+        }
+        // Debug sessions are the person's own.
+        let c = one(Method::POST, "/ide/debug/sessions", "/ide/debug/sessions");
+        assert_eq!((c.kind, c.scope), ("ide_debug_session", Actor));
+        // Stepping, evaluating and saving files are not list changes.
+        for (m, t) in [
+            (Method::POST, "/ide/debug/sessions/{id}/command"),
+            (Method::PUT, "/ide/fs/file"),
+            (Method::POST, "/ide/environments/bridge-test"),
+        ] {
+            assert!(changes_for(&m, t, t).is_empty(), "{m} {t}");
+        }
     }
 
     #[test]

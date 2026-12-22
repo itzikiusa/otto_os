@@ -289,17 +289,17 @@ export function followCollabPeer(store: CollabHostState, peerId: string | null):
   if (path) void store.openFile(path, { line: line || 1, preview: true });
 }
 
-export async function loadIdePlugins(store: CollabHostState): Promise<void> {
-  store.pluginsLoading = true;
-  store.pluginsError = null;
+export async function loadIdePlugins(store: CollabHostState, quiet = false): Promise<void> {
+  if (!quiet) { store.pluginsLoading = true; store.pluginsError = null; }
   try {
     const resp = await api.get<{ plugins: IdePluginInfo[]; catalog: IdePluginCatalogEntry[] }>('/ide/plugins');
     store.plugins = resp.plugins ?? [];
     store.pluginCatalog = resp.catalog ?? [];
+    store.pluginsError = null;
   } catch (e) {
-    store.pluginsError = loadErrorText(e);
+    if (!quiet) store.pluginsError = loadErrorText(e);
   } finally {
-    store.pluginsLoading = false;
+    if (!quiet) store.pluginsLoading = false;
   }
 }
 

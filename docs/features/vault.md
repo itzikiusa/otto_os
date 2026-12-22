@@ -611,7 +611,9 @@ The run panel is the audit ledger visible to the caller: round N of the cap,
 each reviewer's provider/model/method/focus/status, live terminal, findings and
 source/bundle evidence, then the final-author revision status/session and
 changed paths. `reviewing` and `revising` count as active states for the topbar
-chip and 1.5 s polling. `done` means review was skipped or all reviewers were
+chip and 1.5 s polling. A run started, retried, resolved or deleted in another
+window or over MCP shows at once (`resource_changed`, kind `vault_docs_run`).
+`done` means review was skipped or all reviewers were
 clean; `done_with_findings` means the cap was exhausted.
 
 A malformed/missing reviewer result or failed revision remains visible as an

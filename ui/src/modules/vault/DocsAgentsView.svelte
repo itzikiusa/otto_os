@@ -14,7 +14,7 @@
   // reappear after a tab/module switch or a full app restart. This view owns
   // an event-fed refresh (1.5 s poll while the event socket is down) and stops
   // it once nothing is active.
-  import { onMount } from 'svelte'; import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
+  import { onMount, untrack } from 'svelte'; import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import Icon from '../../lib/components/Icon.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -518,13 +518,13 @@
     void vault.refreshDocsRuns().then(() => {
       if (!alive) return;
       if (!vault.docsRun) { const live = vault.docsRuns.find(isActive); if (live) vault.docsRun = live; }
-      const r = vault.docsRun;
-      if ((r && isActive(r)) || vault.docsRuns.some(isActive)) startPoll();
     });
-    if (vault.docsRun && isActive(vault.docsRun)) startPoll();
     return () => { alive = false; stopPoll(); };
   });
 
+  // The list moved: a shown run that was over follows its row (retried or resolved elsewhere).
+  $effect(() => { const runs = vault.docsRuns; untrack(() => { const r = vault.docsRun, now = r && runs.find((x) => x.id === r.id); if (now && !isActive(r) && now.state !== r.state) vault.docsRun = now; }); });
+  $effect(() => { if (anyActive) untrack(() => { if (!poller) startPoll(); }); });
   /** Run / agent / review state → the shared Badge tone. */
   function stTone(state: string): BadgeTone {
     if (state === 'running' || state === 'summarizing' || state === 'reviewing' || state === 'revising') return 'accent';
