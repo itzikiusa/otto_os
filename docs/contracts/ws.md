@@ -2169,7 +2169,7 @@ computer) shows in every other client without a reload.
   `mcp_profile`, `mcp_policy`, `mcp_auto_approve`, `mcp_token`, `workflow`,
   `workflow_trigger`, `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
-  context), `vault`, `thread_flow_preset`, `plugin`, `user`, `api_token`,
+  context), `vault`, `thread_flow_preset`, `factory_settings`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `network_profile`, `name_theme`.
 - **Consumers** follow it through `syncResource` / `useResourceSync`
@@ -2225,7 +2225,9 @@ Loop event contract.
 workspace who have the Agents View grant (the same rule as
 `thread_flow_updated`). It is sent on every change of an item: changes made
 through the Factory routes, and changes of the item's flow run, coalesced
-over about 0.4 s.
+over about 0.4 s. When the start queue moves, every waiting item gets one (its
+`position` or `queue_reason` changed). A change of the workspace's Factory
+settings is a `resource_changed` of kind `factory_settings`.
 
 ```json
 { "type": "factory_item_updated", "workspace_id": "<id>", "item_id": "<id>", "rev": 12, "deleted": false }

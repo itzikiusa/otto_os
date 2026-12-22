@@ -8534,16 +8534,126 @@ agent's or MCP credential, which could otherwise approve its own work).
 | Method | Path relative to `/api/v1` | Request and response |
 |---|---|---|
 | GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[]}`: active items first, then items finished within the last 7 days, each group newest change first. |
-| POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`. `repo_id` must be a repository of this workspace whose folder is inside the workspace folder (`404`/`403` otherwise). Starts the run unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set. Returns `201` and `FactoryItemDetail`. |
+| POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`: `request`, `repo_id` **or** `path` (see [Where an item works](#where-an-item-works)), and optionally `title`, `kind`, `depth`, `autonomy`, `base_branch`, `source`, `provider`, `model`, `start` and the set-up `flow_id`, `config`, `skills`, `links`, `instructions`, `attachments` (see [Flow and configuration](#an-items-flow-and-configuration)). The item starts, or waits in the [start queue](#the-start-queue), unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set. Body limit 28 MiB. Returns `201` and `FactoryItemDetail`. |
+| POST | `/workspaces/{wid}/factory/preview` | Workspace Editor. A create body; `request` may be empty and the place left out. Returns `FactoryPreview` `{flow, config, steps, team, limits, starts: "now"\|"queued", queue_reason, warnings}` and creates nothing. It resolves the configuration with the function the start uses, so `config` is what would run. `team` lists the roles the enabled steps use, with `source: "item"\|"flow"\|"workspace"\|"default"`; `limits.reasons` says why fewer agents would work at once than `parallel_agents`; `limits.worktrees` is 0 outside Git. |
+| GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning: false, truncated, roots}`; see [the picker](#where-an-item-works). |
+| GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits}`. `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
+| PUT | `/workspaces/{wid}/factory/settings` | Workspace Editor and a signed-in person (`403` for an agent's or MCP credential). A whole `FactorySettings`; a missing field gets its default. `400` for a value out of range, an unknown role or flow, or a folder that cannot be searched. Returns the same as GET, fills free slots, and sends `resource_changed` (kind `factory_settings`). |
+| GET | `/workspaces/{wid}/factory/runs` | Returns `{runs: [{run_id, title, flow_name, status, created_at, finished_at, root_session_id}]}`: the workspace's flow runs that no Factory item stands for, newest first, at most 200. |
 | GET | `/factory/items/{id}` | Returns `FactoryItemDetail`. |
-| PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?}`. Stored only: a started run keeps its settings. Returns `FactoryItemDetail`. |
-| POST | `/factory/items/{id}/control` | `{action: "pause"\|"resume"\|"stop"\|"retry", reason?}`. On a `queued` item, `resume`/`retry` start it and `stop` stops it. Otherwise these map to the run's Pause / Resume / Cancel / Resume. Returns `FactoryItemDetail`; `409` when the run refuses. |
+| PATCH | `/factory/items/{id}` | `{title?, kind?, autonomy?, depth?, flow_id?, config?, skills?, links?, instructions?, attachments?}`; `null` clears a set-up field. The title can always change. `kind` and `autonomy` of a started item are stored only: its run keeps its settings. `depth` and the set-up need an item that has not started (`409` otherwise), and an agent's credential cannot change how a person's item runs (`403`). Returns `FactoryItemDetail`. |
+| POST | `/factory/items/{id}/control` | `{action: "queue"\|"pause"\|"resume"\|"stop"\|"retry", reason?}`. On an item that has not started, `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it in the start queue and `stop` stops it. Otherwise these map to the run's Pause / Resume / Cancel / Resume, and `queue` is a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
 | POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
 | GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], patch?}`. `files` are the files the run's integrations wrote, counted from the run's starting tree to its recorded end tree (or to the working tree while it runs). `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
 | GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
 | POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
 | DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
+
+### Where an item works
+
+A run may work in:
+
+1. the workspace folder;
+2. a repository **registered in this workspace**, wherever it is on disk
+   (not one at `$HOME` or a system folder);
+3. the one folder a signed-in person picked for that run.
+
+Everything else is `403`, and so is any `.git` folder. Paths are resolved
+through symlinks first. The same rule holds for `POST …/thread-flows/start`,
+for resuming a run, and for the folders a security flow's source checks read.
+Rules 2 and 3 are for a signed-in person's own credential: an agent's or MCP
+credential can register repositories itself, so it keeps to the workspace
+folder.
+
+`repo_id` names a repository registered in this workspace (`404` otherwise,
+another workspace's included). `path` (absolute or `~`) is a person's pick
+(`403` for any other credential) and needs what `/fs/browse` needs. A folder
+that is, holds or lies in one with credentials or Otto's own state is `403`;
+so are `$HOME` and system folders as a whole.
+
+- In a Git work tree, the item works in that repository's root. A repository
+  Otto does not know is registered in this workspace, as `POST
+  /workspaces/{id}/repos` does (Git: Edit needed). A checkout is registered in
+  **one** workspace only: when another one has it, it stays there and only
+  this item may work in it from here. `repo_id` is then that registration's
+  id, or null when the caller cannot open that workspace.
+- Outside Git, `repo_id` is null, `folder` is the folder and `repo_name` its
+  name. Agents change the files in place, one at a time: there is no branch,
+  diff or pull request, and the preview warns so. A folder that holds
+  repositories gets a branch in each (at most 20, `400` above that).
+
+The picker (`GET …/factory/repos`) returns `FactoryRepo` `{id, name, path,
+source, workspace_name, last_used_at}`, last used first, then by source and
+name, one entry per folder:
+
+- `workspace`: registered here, with its `id`;
+- `other_workspace`: registered in another workspace the caller can view.
+  `id` is null: create with its `path`;
+- `disk`: Git work trees found on disk, only for a person who may browse
+  folders. The search covers the workspace folder, the parents of the
+  repositories above and `scan_roots`, three levels deep. It never follows
+  symlinks nor opens hidden folders, `node_modules`, `target`, `vendor`,
+  `Library` or a folder with secrets, stops after 2 seconds or 2000
+  repositories (`truncated`), and is kept for 60 seconds. Below `$HOME` it
+  leaves out Desktop, Documents, Downloads and the media folders unless
+  `scan_roots` names them, so macOS does not ask for access to them.
+
+An agent's credential gets the `workspace` entries only.
+
+### An item's flow and configuration
+
+`flow_id` is a [flow](#thread-flows) (preset) id; without it the settings'
+`flow_by_kind` decides, else Otto's flow for the kind. `config` is a partial
+`FlowPresetConfig`, checked by the rules a stored flow is held to (`400` for
+an unknown key or a value out of range). `skills`, `links`, `instructions`
+and `attachments` have the start route's limits and reach the run as that
+route passes them, the source's `url` first among the links.
+
+The configuration of a run is, later wins:
+
+1. the flow's own;
+2. the workspace's roles and budgets (settings);
+3. `depth`;
+4. the workspace's `max_parallel_agents`, which only lowers;
+5. `autonomy`;
+6. `provider` / `model` (the lead);
+7. the item's `config`. What the item sets itself always stands, also over
+   the workspace's limit (the preview warns).
+
+A detail carries `flow` `{id, name, icon, builtin, missing}` (`missing`: the
+flow was deleted), `config` (the run's once started, else what would run now;
+null when that does not resolve), `config_changes` (the keys the item set),
+`skills`, `links`, `instructions`, `folder` and `attachments` `{name, mime,
+bytes}[]`. A summary carries `flow_name`, `position` and `queue_reason`.
+
+### The start queue
+
+At most `max_running_items` items of a workspace run at once. An item created
+without `start: false` starts when a slot is free, otherwise it stays
+`queued` with its `position` (1 is next) and a `queue_reason`, and starts by
+itself, oldest first:
+
+- a slot is held from the start until the item settles, stops or pauses.
+  `needs_you` and `waiting` keep it, also while a finished run waits for its
+  pull request;
+- the queue moves when a slot frees, when the settings change and when the
+  daemon starts, after its recovery. An item whose start a restart cut short
+  goes back to its place;
+- an item is claimed in the database before it starts, so it starts once. If
+  it cannot start it settles as `failed` and the next one goes;
+- the person who asked is checked again at the start: without the Editor role
+  or the Agents grant the item fails;
+- `resume` on a queued item starts it now, over the limit; so may resuming a
+  paused run;
+- items created with `start: false`, and those queued before this version,
+  never start by themselves. `queue` puts one at the end of the queue.
+
+`FactorySettings`: `flow_by_kind` (`feature`, `bug`, `performance`, `chore`;
+null = Otto's), `depth`, `autonomy`, `base_branch`, `roles` (default models
+per role), `max_running_items` (1–20, default 3), `max_parallel_agents`
+(1–32 or null), `run_budget_secs`, `run_budget_tokens`, `auto_start` (default
+true; off holds the whole queue) and `scan_roots` (at most 20).
 
 Every change bumps `rev` and sends `factory_item_updated` (see ws.md):
 changes made through these routes, and changes of the item's run, coalesced
@@ -8613,7 +8723,7 @@ gives every user implicit membership.
 | PUT | `/thread-flows/presets/{id}` | `UpdateFlowPresetReq`. Returns the updated preset. |
 | DELETE | `/thread-flows/presets/{id}` | For a built-in override, optional `workspace_id`. Returns `{deleted: true, reset_builtin: boolean}`. |
 | GET | `/workspaces/{wid}/thread-flows` | Optional `session_id`, `status` and `limit` (default 50, maximum 500). Returns `{runs: ThreadFlowRun[]}`, newest first. |
-| POST | `/workspaces/{wid}/thread-flows/start` | `StartThreadFlowReq` (`branch?`: the run's branch name, suffixed `-2`, `-3`… when taken, `400` when Git would refuse it; `base?`: a commit-ish the branch starts from, resolved at start, `400` when it is not a commit or the flow folder is not inside one repository; both ignored for read-only flows). Returns `201` and `FlowRunSnapshot`. A run that writes works on its **own branch** (default `otto/flow-<last 8 of the run id>`) cut from `base` or the checkout's HEAD commit (a detached HEAD's commit; an empty root commit in a repository without commits), checked out in its own worktree under the daemon's data folder; tasks integrate into it and each integration is a commit on it, so the person's checkout is never written, switched or read again (switching branches, committing or pulling there does not affect the run). With several repositories each gets its own branch and worktree. A branch or worktree that cannot be made fails the run at once. `ThreadFlowRun` then carries `branch`, `base_branch` (null for a detached HEAD or explicit commit), `base_sha`, `worktree_path` (the flow folder in the run's worktree; null once removed), `branches[]` (`FlowBranch` `{repo, branch, base_branch, base_sha, checkout, worktree_path}` per repository) and `branch_notice` (e.g. the checkout had uncommitted changes, which are not on the branch). When the run is completed or cancelled its worktree's leftovers are committed as `wip: Otto flow leftovers` and the worktree is removed; the branch is never deleted. Resume re-attaches the worktree or checks the branch out again. A task whose files conflict with what is already on the branch pauses the run with the files named; Resume rebuilds that task from the branch. Rows from before own branches have these fields null/empty (they worked in the checkout and keep its branch guard). |
+| POST | `/workspaces/{wid}/thread-flows/start` | `StartThreadFlowReq` (`branch?`: the run's branch name, suffixed `-2`, `-3`… when taken, `400` when Git would refuse it; `base?`: a commit-ish the branch starts from, resolved at start, `400` when it is not a commit or the flow folder is not inside one repository; both ignored for read-only flows). `cwd` is held to the rule in [Where an item works](#where-an-item-works): the workspace folder, or for a signed-in person also a repository registered in the workspace (`403` otherwise). Returns `201` and `FlowRunSnapshot`. A run that writes works on its **own branch** (default `otto/flow-<last 8 of the run id>`) cut from `base` or the checkout's HEAD commit (a detached HEAD's commit; an empty root commit in a repository without commits), checked out in its own worktree under the daemon's data folder; tasks integrate into it and each integration is a commit on it, so the person's checkout is never written, switched or read again (switching branches, committing or pulling there does not affect the run). With several repositories each gets its own branch and worktree. A branch or worktree that cannot be made fails the run at once. `ThreadFlowRun` then carries `branch`, `base_branch` (null for a detached HEAD or explicit commit), `base_sha`, `worktree_path` (the flow folder in the run's worktree; null once removed), `branches[]` (`FlowBranch` `{repo, branch, base_branch, base_sha, checkout, worktree_path}` per repository) and `branch_notice` (e.g. the checkout had uncommitted changes, which are not on the branch). When the run is completed or cancelled its worktree's leftovers are committed as `wip: Otto flow leftovers` and the worktree is removed; the branch is never deleted. Resume re-attaches the worktree or checks the branch out again. A task whose files conflict with what is already on the branch pauses the run with the files named; Resume rebuilds that task from the branch. Rows from before own branches have these fields null/empty (they worked in the checkout and keep its branch guard). |
 | GET | `/thread-flows/{run_id}` | Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/control` | `{action, step_key?, reason?, adopt_reply?}`. Returns `FlowRunSnapshot`. |
 | POST | `/thread-flows/{run_id}/directions` | `{message, rethink?: boolean}`. A signed-in workspace editor with Agents Edit can redirect future turns. Returns `FlowRunSnapshot`. |
