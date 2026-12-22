@@ -256,7 +256,8 @@
     return [
       ...working
         .filter(visibleOnThisDevice)
-        .filter((s) => !s.archived && s.status === 'working' && isForeground(s) && !hiddenFromAgents(s))
+        // Its agents may work on while it asks: then it is under Needs you.
+        .filter((s) => !s.archived && s.status === 'working' && !s.waiting && !s.prompt_waiting && isForeground(s) && !hiddenFromAgents(s))
         .map((s) => row(s, 'agents')),
       ...(threads ?? []).filter(runtimeWorks).map((t) => row(t, 'threads')),
     ];
