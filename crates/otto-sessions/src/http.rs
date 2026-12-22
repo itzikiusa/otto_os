@@ -165,7 +165,9 @@ struct SessionOut {
     /// daemon restart (deploy) leaves it running. `false` for every other
     /// row — those die with the daemon (deploy.sh's session-loss prompt).
     held: bool,
-    prompt_waiting: bool,
+    /// What a live agent waits on its owner for. Also served as
+    /// `prompt_waiting`, which is true only for an approval dialog.
+    waiting: Option<crate::attention::Waiting>,
 }
 
 impl serde::Serialize for SessionOut {
@@ -187,7 +189,7 @@ impl serde::Serialize for SessionOut {
             archived,
             meta,
         } = &self.session;
-        let mut s = serializer.serialize_struct("SessionOut", 18)?;
+        let mut s = serializer.serialize_struct("SessionOut", 19)?;
         s.serialize_field("id", id)?;
         s.serialize_field("workspace_id", workspace_id)?;
         s.serialize_field("kind", kind)?;
@@ -205,7 +207,9 @@ impl serde::Serialize for SessionOut {
         s.serialize_field("live", &self.live)?;
         s.serialize_field("viewers", &self.viewers)?;
         s.serialize_field("held", &self.held)?;
-        s.serialize_field("prompt_waiting", &self.prompt_waiting)?;
+        let prompt_waiting = self.waiting.as_ref().is_some_and(|w| w.is_approval());
+        s.serialize_field("prompt_waiting", &prompt_waiting)?;
+        s.serialize_field("waiting", &self.waiting)?;
         s.end()
     }
 }
@@ -434,7 +438,7 @@ async fn visible_out(
         .map(|(session, live, in_holder)| {
             let viewers = mgr.attached_count(&session.id) as u32;
             SessionOut {
-                prompt_waiting: live && mgr.prompt_waiting(&session.id),
+                waiting: mgr.waiting(&session.id).filter(|_| live),
                 session,
                 live,
                 viewers,
@@ -526,7 +530,7 @@ async fn get_session(
     let held = in_holder && mgr.persistence_enabled().await;
     let viewers = mgr.attached_count(&session.id) as u32;
     Ok(Json(SessionOut {
-        prompt_waiting: live && mgr.prompt_waiting(&session.id),
+        waiting: mgr.waiting(&session.id).filter(|_| live),
         session,
         live,
         viewers,

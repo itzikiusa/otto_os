@@ -670,9 +670,13 @@ Otto uses turn signals from hooks and transcripts when available, then falls
 back to changes on the terminal screen. A visible approval or question takes
 precedence over repaint activity. The session list and pane show **Needs you**
 until the dialog closes. The daemon reports these changes through
-`session_attention` and includes `prompt_waiting` on session list and detail
-reads. A normal turn ending can leave an unread dot. It does not count as a
-request for input. **Reconnecting…** means live updates are paused.
+`session_attention` and includes `prompt_waiting` and `waiting` on session list
+and detail reads. A normal turn ending can leave an unread dot. It does not
+count as a request for input, unless the agent's reply ends with a question:
+the session then shows **Needs you** until its next turn, and the status dot's
+tooltip quotes the question ("Asks: …"). Otto reads the question from the
+transcript (Claude, Codex) or the screen (Antigravity, Grok, OpenCode). It sends
+no extra notification, and you can message the session as usual. **Reconnecting…** means live updates are paused.
 
 ### Sessions survive daemon restarts
 

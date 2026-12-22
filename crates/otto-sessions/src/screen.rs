@@ -166,6 +166,92 @@ pub fn awaits_approval(rows: &[String]) -> bool {
     false
 }
 
+/// Rows that are not reply text: the user's own prompt, tool calls, thinking
+/// and answered questions.
+const NOT_REPLY: [&str; 12] = [
+    ">", "❯", "┃", "●", "▸", "◆", "▣", "→", "⎿", "$ ", "+ ", "? ",
+];
+
+/// The question an idle agent's reply ends with, for the CLIs whose replies are
+/// only read from the screen (`agy`, `grok`, `opencode`): the last line of
+/// reply text above the composer, when it asks something. `None` when the
+/// paragraph's first row is off screen, since it may be the user's own prompt.
+pub fn closing_question(family: &str, rows: &[String]) -> Option<String> {
+    let rows: Vec<&str> = rows.iter().map(|r| r.trim()).collect();
+    let composer = composer_top(family, &rows)?;
+    let last = rows[..composer].iter().rposition(|r| {
+        let status = match family {
+            // The turn's duration, and hints above the composer.
+            "grok" => ["Worked for ", "[Click here", "Tip:"]
+                .iter()
+                .any(|s| r.starts_with(s)),
+            // The agent, model and duration of the turn.
+            "opencode" => r.starts_with('▣'),
+            _ => false,
+        };
+        !(r.is_empty() || is_rule(r) || status)
+    })?;
+    let above = rows[..last]
+        .iter()
+        .rposition(|r| r.is_empty() || is_rule(r))?;
+    if rows[above + 1..=last]
+        .iter()
+        .any(|r| NOT_REPLY.iter().any(|mark| r.starts_with(mark)))
+    {
+        return None;
+    }
+    let line = match family {
+        "grok" => strip_clock(rows[last]),
+        _ => rows[last],
+    };
+    otto_transcript::turn::question_line(line)
+}
+
+/// The first row of `family`'s composer in `rows` (trimmed), typed text or not.
+fn composer_top(family: &str, rows: &[&str]) -> Option<usize> {
+    match family {
+        // `>` between two rules of one width (the rule above a prompt in the
+        // conversation is shorter).
+        "agy" => {
+            let bottom = rows.iter().rposition(|r| is_rule(r))?;
+            let top = rows[..bottom].iter().rposition(|r| is_rule(r))?;
+            (rows[top] == rows[bottom] && rows[top + 1].starts_with('>')).then_some(top)
+        }
+        // `│ ❯ … │` in a box.
+        "grok" => {
+            let top = rows.iter().rposition(|r| r.starts_with('╭'))?;
+            let input = rows.get(top + 1)?.trim_start_matches('│').trim_start();
+            input.starts_with('❯').then_some(top)
+        }
+        // Rows behind a `┃` border that ends in `╹▀▀▀`.
+        "opencode" => {
+            let bottom = rows.iter().rposition(|r| r.starts_with('╹'))?;
+            rows[..bottom]
+                .iter()
+                .rposition(|r| !r.starts_with('┃'))
+                .map(|above| above + 1)
+        }
+        _ => None,
+    }
+}
+
+/// A horizontal line across the screen.
+fn is_rule(row: &str) -> bool {
+    row.starts_with("────────") && row.chars().all(|c| c == '─')
+}
+
+/// `row` without the clock Grok prints at its right edge (`…   8:01 AM`).
+fn strip_clock(row: &str) -> &str {
+    let is_clock = |s: &str| {
+        let time = s.trim_end_matches(" AM").trim_end_matches(" PM");
+        time.contains(':') && time.chars().all(|c| c.is_ascii_digit() || c == ':')
+    };
+    match row.rsplit_once("  ") {
+        Some((text, end)) if is_clock(end.trim()) => text.trim_end(),
+        _ => row,
+    }
+}
+
 /// `row` without the left border Grok and OpenCode draw along their dialogs.
 fn strip_border(row: &str) -> &str {
     let row = row.trim();

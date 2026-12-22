@@ -1115,8 +1115,9 @@ pub struct SessionManager {
     last_touch: Arc<DashMap<Id, std::time::Instant>>,
     /// Latest agent-hook turn boundary per session (`manager/status_classify.rs`).
     turn_marks: status_classify::TurnMarks,
-    /// Live agent screens showing an interactive decision. Never persisted.
-    prompts: Arc<dashmap::DashSet<Id>>,
+    /// Live agents that show an approval dialog or ended their turn with a
+    /// question (`manager/status_task.rs`). Never persisted.
+    waiting: Arc<DashMap<Id, crate::attention::Waiting>>,
     repo: SessionsRepo,
     networks: Arc<crate::network::SessionNetworks>,
     events: broadcast::Sender<Event>,
@@ -1261,7 +1262,7 @@ impl SessionManager {
             spawn_watches: Arc::new(DashMap::new()),
             last_touch: Arc::new(DashMap::new()),
             turn_marks: Default::default(),
-            prompts: Default::default(),
+            waiting: Default::default(),
             repo,
             networks,
             events,
@@ -2984,7 +2985,7 @@ impl SessionManager {
         self.suspend_hold.remove(id);
         self.passive_resume.remove(id);
         self.turn_marks.remove(id);
-        self.prompts.remove(id);
+        self.waiting.remove(id);
     }
 
     /// Register an engine turn driver as a watcher of `id` for as long as the

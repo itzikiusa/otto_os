@@ -60,14 +60,19 @@ pub enum Event {
         owner_id: Id,
     },
     /// An agent changed its attention state: `"turn_end"` (confirmed idle),
-    /// `"prompt"` (a permission / question notice), or `"prompt_open"` /
-    /// `"prompt_closed"` (state of a visible PTY dialog). Sent whatever the
-    /// notification settings say: it drives the SPA's "needs you" flag, while
-    /// the `session_events` setting only gates the persisted notice.
+    /// `"prompt"` (a permission / question notice), `"prompt_open"` /
+    /// `"prompt_closed"` (state of a visible PTY dialog), or
+    /// `"question_open"` / `"question_closed"` (the agent ended its turn with
+    /// a question). Sent whatever the notification settings say: it drives the
+    /// SPA's "needs you" flag, while the `session_events` setting only gates
+    /// the persisted notice.
     SessionAttention {
         session_id: Id,
         workspace_id: Id,
         reason: String,
+        /// The question (`"question_open"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Free-form notice surfaced as a toast/notification.
     /// `level` is one of "info" | "warn" | "error".
@@ -793,6 +798,16 @@ pub enum Event {
 }
 
 impl Event {
+    /// A [`Event::SessionAttention`] that carries no question.
+    pub fn attention(session_id: &Id, workspace_id: &Id, reason: &str) -> Self {
+        Event::SessionAttention {
+            session_id: session_id.clone(),
+            workspace_id: workspace_id.clone(),
+            reason: reason.to_string(),
+            text: None,
+        }
+    }
+
     /// High-rate variants only WebSocket clients consume (perf2/03 N6):
     /// producers publish them with `otto_server::ws_fanout::publish_stream`,
     /// which skips the internal bus and its ~13 subscribers.
@@ -981,6 +996,7 @@ mod tests {
                 session_id: "s".into(),
                 workspace_id: "w".into(),
                 reason: "prompt".into(),
+                text: None,
             },
             Event::Notice {
                 level: "info".into(),

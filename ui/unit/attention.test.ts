@@ -200,6 +200,36 @@ test('an interactive prompt stays visible while focused and closes without a Wor
   assert.equal(next.needsYou.s1, undefined, 'a reload does not resurrect a resolved prompt');
 });
 
+test('a closing question flags the session until the next turn, and never blocks it like a prompt', () => {
+  const ws = store(new Map());
+  ws.sessions = [{ id: 's1', workspace_id: 'w', status: 'idle', kind: 'agent', meta: {} }];
+  ws.activeSessionId = 's1';
+  const edge = (reason: string, text?: string) => ws.applyEvent({ type: 'session_attention', session_id: 's1', workspace_id: 'w', reason, text });
+  edge('question_open', 'Red or blue?');
+  assert.deepEqual(ws.sessions[0].waiting, { kind: 'question', text: 'Red or blue?' });
+  assert.equal(ws.sessions[0].prompt_waiting, false);
+  edge('turn_end'); // the monitor confirms the same turn's end later
+  ws.clearNeedsYou('s1');
+  assert.equal(ws.needsYou.s1, true, 'looking at a question does not answer it');
+  edge('question_closed');
+  assert.equal(ws.needsYou.s1, undefined);
+  assert.equal(ws.sessions[0].waiting, null);
+
+  // An approval takes over, and its text is unknown.
+  edge('question_open', 'Red or blue?');
+  edge('question_closed');
+  edge('prompt_open');
+  assert.deepEqual(ws.sessions[0].waiting, { kind: 'approval', text: null });
+  assert.equal(ws.sessions[0].prompt_waiting, true);
+
+  edge('prompt_closed');
+  edge('question_open', 'Red or blue?');
+  ws.applyEvent({ type: 'session_status', session_id: 's1', workspace_id: 'w', status: 'working' });
+  assert.equal(ws.needsYou.s1, undefined, 'a missed close');
+  assert.equal(ws.sessions[0].waiting, null);
+  ws.flushStatus();
+});
+
 test('a process status transition clears a live prompt even if the close event was missed', () => {
   for (const status of ['working', 'running', 'exited', 'reconnectable']) {
     const ws = store(new Map());

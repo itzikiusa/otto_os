@@ -2716,12 +2716,145 @@ async fn status_task_reports_prompt_edges_even_while_idle() {
         .await
         .expect("prompt edge");
         assert_eq!(seen, reason);
-        assert_eq!(mgr.prompt_waiting(&id), expected);
+        assert_eq!(mgr.waiting(&id).is_some_and(|w| w.is_approval()), expected);
         if expected {
             assert_eq!(repo.get(&id).await.unwrap().status, SessionStatus::Idle);
         }
         handle.write(b"\r").unwrap();
     }
+    wait_child_exit_and_settle(&handle).await;
+}
+
+/// A Claude session whose transcript holds one closed turn that ends in
+/// `reply`, as a live PTY running `script`.
+async fn start_after_reply(
+    mgr: &Arc<SessionManager>,
+    repo: &SessionsRepo,
+    row: &Session,
+    dir: &std::path::Path,
+    reply: &str,
+    script: &str,
+) -> Arc<PtyHandle> {
+    let psid = row.provider_session_id.as_deref().unwrap();
+    let path = dir.join(format!("{psid}.jsonl"));
+    let line = |role: &str, text: &str, stop: Option<&str>| {
+        serde_json::json!({"type": role, "message": {"role": role, "stop_reason": stop,
+            "content": [{"type": "text", "text": text}]}})
+    };
+    let (ask, reply) = (
+        line("user", "go", None),
+        line("assistant", reply, Some("end_turn")),
+    );
+    std::fs::write(&path, format!("{ask}\n{reply}\n")).unwrap();
+    repo.set_transcript_path(&row.id, &path.to_string_lossy())
+        .await
+        .unwrap();
+    let spec = CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: Some("/tmp".into()),
+        env: vec![],
+    };
+    let handle = Arc::new(PtyHandle::spawn(&spec).expect("spawn"));
+    mgr.live.insert(row.id.clone(), Arc::clone(&handle));
+    mgr.start_status_task(row, Arc::clone(&handle), false);
+    handle
+}
+
+/// The `(reason, text)` of the next attention event, or `None` when none
+/// comes within `wait`.
+async fn next_attention(
+    events: &mut broadcast::Receiver<Event>,
+    wait: Duration,
+) -> Option<(String, Option<String>)> {
+    tokio::time::timeout(wait, async {
+        loop {
+            if let Event::SessionAttention { reason, text, .. } = events.recv().await.unwrap() {
+                break (reason, text);
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn status_task_reports_a_closing_question_until_the_next_turn() {
+    let (mgr, repo, ws, user) = test_manager().await;
+    let id = seed_session(&repo, &ws, &user, Some("sid-ask")).await;
+    let row = repo.get(&id).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut events = mgr.events.subscribe();
+    let script = "echo ready; read -r _end";
+    let handle = start_after_reply(&mgr, &repo, &row, dir.path(), "Red or blue?", script).await;
+
+    let edge = |reason: &str, text: Option<&str>| Some((reason.into(), text.map(String::from)));
+    let soon = Duration::from_secs(10);
+    assert_eq!(
+        next_attention(&mut events, soon).await,
+        edge("question_open", Some("Red or blue?"))
+    );
+    let waiting = mgr.waiting(&id).expect("a question");
+    assert!(!waiting.is_approval(), "a question is not a prompt");
+    assert_eq!(waiting.text.as_deref(), Some("Red or blue?"));
+    assert_eq!(repo.get(&id).await.unwrap().status, SessionStatus::Idle);
+    // Two more ticks repeat nothing.
+    assert_eq!(
+        next_attention(&mut events, Duration::from_secs(5)).await,
+        None
+    );
+
+    mgr.note_claude_hook(&id, "UserPromptSubmit");
+    assert_eq!(
+        next_attention(&mut events, soon).await,
+        edge("question_closed", None)
+    );
+    assert_eq!(mgr.waiting(&id), None);
+    handle.write(b"\r").unwrap();
+    wait_child_exit_and_settle(&handle).await;
+}
+
+#[tokio::test]
+async fn an_approval_dialog_wins_over_a_closing_question() {
+    let (mgr, repo, ws, user) = test_manager().await;
+    let id = seed_session(&repo, &ws, &user, Some("sid-both")).await;
+    let row = repo.get(&id).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut events = mgr.events.subscribe();
+    let script = r"echo ready; read -r _go; printf 'Press Enter to confirm or Esc to cancel\n'; read -r _reply; printf '\033[2J\033[Hready\n'; read -r _end";
+    let handle = start_after_reply(&mgr, &repo, &row, dir.path(), "Red or blue?", script).await;
+
+    let soon = Duration::from_secs(10);
+    let mut next = async || next_attention(&mut events, soon).await.unwrap().0;
+    assert_eq!(next().await, "question_open");
+    handle.write(b"\r").unwrap();
+    assert_eq!(next().await, "question_closed");
+    assert_eq!(next().await, "prompt_open");
+    assert!(mgr.waiting(&id).is_some_and(|w| w.is_approval()));
+    handle.write(b"\r").unwrap();
+    assert_eq!(next().await, "prompt_closed");
+    assert_eq!(next().await, "question_open");
+    handle.write(b"\r").unwrap();
+    wait_child_exit_and_settle(&handle).await;
+    assert_eq!(mgr.waiting(&id), None, "gone with the process");
+}
+
+#[tokio::test]
+async fn a_background_session_never_reports_a_closing_question() {
+    let (mgr, repo, ws, user) = test_manager().await;
+    let id = seed_session(&repo, &ws, &user, Some("sid-bg")).await;
+    let mut row = repo.get(&id).await.unwrap();
+    row.meta = serde_json::json!({ "source": otto_core::domain::BACKGROUND_SESSION_SOURCES[0] });
+    let dir = tempfile::tempdir().unwrap();
+    let mut events = mgr.events.subscribe();
+    let script = "echo ready; read -r _end";
+    let handle = start_after_reply(&mgr, &repo, &row, dir.path(), "Red or blue?", script).await;
+    assert_eq!(
+        next_attention(&mut events, Duration::from_secs(5)).await,
+        None
+    );
+    assert_eq!(mgr.waiting(&id), None);
+    handle.write(b"\r").unwrap();
     wait_child_exit_and_settle(&handle).await;
 }
 

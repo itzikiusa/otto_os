@@ -1290,6 +1290,7 @@ mod tests {
                 session_id: "s1".into(),
                 workspace_id: "ws1".into(),
                 reason: "turn_end".into(),
+                text: None,
             },
             Event::TrailAppended {
                 session_id: "s1".into(),

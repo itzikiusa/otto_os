@@ -48,6 +48,17 @@ export interface Session {
   /** Transient (list/get only): a live PTY shows an interactive decision.
    *  Updated by session_attention prompt_open / prompt_closed. */
   prompt_waiting?: boolean;
+  /** Transient (list/get only): what a live agent waits on its owner for, or
+   *  null. A `question` ended the agent's turn: the session takes messages as
+   *  usual, so only an `approval` also sets `prompt_waiting`. Updated by
+   *  session_attention prompt_* / question_*. */
+  waiting?: SessionWaiting | null;
+}
+
+/** `text` is the question; null for an approval dialog. */
+export interface SessionWaiting {
+  kind: 'approval' | 'question';
+  text: string | null;
 }
 
 /** Query for `GET /workspaces/{id}/sessions` (#17) and the cross-workspace

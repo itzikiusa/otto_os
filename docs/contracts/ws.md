@@ -773,7 +773,7 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
 {"type":"session_meta_updated","session_id":"…","workspace_id":"…","meta":{…}}
 {"type":"session_renamed","session_id":"…","workspace_id":"…","title":"…"}
 {"type":"session_removed","session_id":"…","workspace_id":"…","owner_id":"…"}
-{"type":"session_attention","session_id":"…","workspace_id":"…","reason":"turn_end"|"prompt"|"prompt_open"|"prompt_closed"}
+{"type":"session_attention","session_id":"…","workspace_id":"…","reason":"turn_end"|"prompt"|"prompt_open"|"prompt_closed"|"question_open"|"question_closed","text":"…"?}
 ```
 
 - `session_status` — a session's live status changed (`SessionStatus` enum).
@@ -802,9 +802,17 @@ Session lifecycle (session-family — owner/admin/root, viewer-gated):
   Settings → Notifications "session events" says (that setting only gates persisted notices).
   For a live PTY, `"prompt_open"` and `"prompt_closed"` report the appearance and
   dismissal of an interactive approval or question, even if the session stays idle.
-  They update the list/get field `prompt_waiting` independently of unread notices.
+  They update the list/get fields `prompt_waiting` and `waiting` (`kind: "approval"`)
+  independently of unread notices.
   Focusing a tab acknowledges its notice while an open prompt still needs an answer.
-  A non-idle status clears the prompt. Background sessions never send these events.
+  `"question_open"` and `"question_closed"` do the same for an agent that ended its turn
+  with a question (`waiting.kind: "question"`); `prompt_waiting` stays false. `text` is the
+  question, on `question_open` only and omitted otherwise. A second `question_open` replaces
+  the first question. An open prompt wins over a question: the question closes first and
+  opens again after `prompt_closed` if it is still unanswered. A question raises no notice of
+  its own; the turn's normal `turn_end` and `:idle` notice still follow.
+  A non-idle status clears the prompt or the question. Background sessions never send these
+  events.
 
 Sessions of the hidden scratch workspace (workspace-less sessions, see api.md
 #16a) carry `workspace_id: "scratch"`; delivery rules are unchanged (owner ∨

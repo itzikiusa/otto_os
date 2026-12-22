@@ -235,6 +235,25 @@ test('a PTY prompt edge wins over an older idle list even if status never change
   assert.equal(ws.needsYou.s, undefined, 'a later reconnect snapshot repairs a missed close');
 });
 
+test('a list read restores a closing question, and a newer edge wins over an older list', async () => {
+  const { deferred } = await import('./sourceHarness.ts');
+  const waiting = { kind: 'question', text: 'Red or blue?' };
+  const asks = [{ ...row('s'), prompt_waiting: false, waiting }];
+  const reads: Promise<unknown>[] = [Promise.resolve(asks)];
+  const { ws } = fixture(async path => path.startsWith('/workspaces/w/sessions') ? reads.shift() ?? [] : []);
+  await ws.refreshSessions();
+  assert.equal(ws.needsYou.s, true);
+  assert.deepEqual(ws.sessions[0].waiting, waiting);
+  const d = deferred<unknown>();
+  reads.push(d.promise);
+  const read = ws.refreshSessions();
+  ws.applyEvent({ type: 'session_attention', session_id: 's', workspace_id: 'w', reason: 'question_closed' });
+  d.resolve(asks);
+  await read;
+  assert.equal(ws.needsYou.s, undefined);
+  assert.equal(ws.sessions[0].waiting, null);
+});
+
 test('an obsolete archive failure cannot replace the new workspace page or interrupt paging', async () => {
   let late!: (error: unknown) => void;
   const { ws } = fixture((path) => path.startsWith('/workspaces/w/sessions?archived=')

@@ -17,7 +17,7 @@ import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
 import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
-import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
+import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, NOT_WAITING, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, waitingChange, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
 import { BUCKET_COLLATOR, bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
@@ -355,8 +355,9 @@ class WorkspaceStore {
       if (unknown?.has(s.id)) continue; // kept only because the by-id fetch failed
       this.pendingStatus.delete(s.id);
       this.statusMap[s.id] = s.status;
-      if (!updates.has(s.id) && !s.prompt_waiting && s.status !== 'idle') this.attention.resolve(s.id);
-      else if (s.prompt_waiting !== undefined) this.attention.setPrompt(s.id, s.prompt_waiting);
+      const waits = s.prompt_waiting || s.waiting != null;
+      if (!updates.has(s.id) && !waits && s.status !== 'idle') this.attention.resolve(s.id);
+      else if (s.prompt_waiting !== undefined) this.attention.setPrompt(s.id, waits);
     }
     return next;
   }
@@ -1983,12 +1984,12 @@ class WorkspaceStore {
       }
       case 'session_attention': {
         const id = ev.session_id;
-        if (ev.reason === 'prompt_open' || ev.reason === 'prompt_closed') {
-          const waiting = ev.reason === 'prompt_open';
-          this.recordListUpdate(id, { prompt_waiting: waiting });
-          if (waiting) this.attention.setPrompt(id, true);
+        const change = waitingChange(ev);
+        if (change) {
+          this.recordListUpdate(id, change);
+          if (change.waiting) this.attention.setPrompt(id, true);
           else this.attention.resolve(id);
-          this.patchSession(id, s => ({ ...s, prompt_waiting: waiting }));
+          this.patchSession(id, s => ({ ...s, ...change }));
         } else if (ev.reason === 'prompt') {
           this.markNeedsYou(id);
         } else if (this.needsYou[id] && !this.attention.isPrompting(id)) {
@@ -2016,12 +2017,12 @@ class WorkspaceStore {
         // Coalesced (R6): one `sessions` write per frame for a burst.
         const at = new Date().toISOString();
         this.recordListUpdate(ev.session_id, {
-          status: ev.status, last_active_at: at, ...(ev.status === 'idle' ? {} : { prompt_waiting: false }),
+          status: ev.status, last_active_at: at, ...(ev.status === 'idle' ? {} : NOT_WAITING),
         });
         this.queueStatus(ev.session_id, { status: ev.status, at });
-        // Resolving, restarting or leaving the process ends any active prompt.
+        // Resolving, restarting or leaving the process ends any active prompt or question.
         if (ev.status !== 'idle') {
-          if (this.attention.isPrompting(ev.session_id)) this.patchSession(ev.session_id, s => ({ ...s, prompt_waiting: false }));
+          if (this.attention.isPrompting(ev.session_id)) this.patchSession(ev.session_id, s => ({ ...s, ...NOT_WAITING }));
           this.attention.resolve(ev.session_id);
         }
         // R11: a finished workflow STEP session (PTY suspended → reconnectable, or

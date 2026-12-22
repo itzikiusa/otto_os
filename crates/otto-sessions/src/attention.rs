@@ -4,6 +4,38 @@
 use otto_core::domain::Session;
 use serde_json::Value;
 
+/// What a live session waits on its owner for: the `waiting` field of the
+/// session list and detail reads. In memory only.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Waiting {
+    pub kind: WaitingKind,
+    /// The question, when it is known. Always `None` for an approval.
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingKind {
+    /// A dialog on the screen: the agent cannot go on without an answer.
+    Approval,
+    /// The agent ended its turn with a question. It takes any message.
+    Question,
+}
+
+impl Waiting {
+    pub fn is_approval(&self) -> bool {
+        self.kind == WaitingKind::Approval
+    }
+
+    /// The `session_attention` reasons that open and close this wait.
+    pub(crate) fn reasons(&self) -> (&'static str, &'static str) {
+        match self.kind {
+            WaitingKind::Approval => ("prompt_open", "prompt_closed"),
+            WaitingKind::Question => ("question_open", "question_closed"),
+        }
+    }
+}
+
 /// Use the same background sources as the session list and the PTY
 /// classifier. A scheduled task must never page the operator on idle.
 pub fn is_background(s: &Session) -> bool {

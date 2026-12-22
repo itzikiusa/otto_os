@@ -4,8 +4,27 @@ import type { Id, Session, WorkspaceWithRole } from '../api/types';
 
 /** Events received after one session read started. A complete row may
  *  create membership. A field update never creates or revives a session. */
-export type SessionChange = Session | Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting' | 'title' | 'meta'> | null;
+export type SessionChange = Session | Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting' | 'waiting' | 'title' | 'meta'> | null;
 export type SessionUpdates = Map<Id, SessionChange>;
+
+type WaitingFields = Required<Pick<Session, 'prompt_waiting' | 'waiting'>>;
+export const NOT_WAITING: WaitingFields = { prompt_waiting: false, waiting: null };
+
+/** The row fields a `session_attention` event sets, or null for the reasons
+ *  that say nothing about what is open on the session now (a notice). */
+export function waitingChange(ev: { reason: string; text?: string }): WaitingFields | null {
+  switch (ev.reason) {
+    case 'prompt_open':
+      return { prompt_waiting: true, waiting: { kind: 'approval', text: null } };
+    case 'question_open':
+      return { prompt_waiting: false, waiting: { kind: 'question', text: ev.text ?? null } };
+    case 'prompt_closed':
+    case 'question_closed':
+      return NOT_WAITING;
+    default:
+      return null;
+  }
+}
 
 export function recordSessionChange(updates: SessionUpdates, id: Id, change: SessionChange): void {
   const prev = updates.get(id);

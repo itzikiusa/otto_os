@@ -63,6 +63,8 @@ export interface SessionLike {
    *  (how the latest turn ended). Read by {@link sessionState}, so every
    *  surface that already derives a thread's state gets them for free. */
   meta?: Record<string, unknown> | null;
+  /** What a live PTY agent waits on its owner for (`Session.waiting`). */
+  waiting?: { kind: 'approval' | 'question'; text: string | null } | null;
 }
 
 /** How the latest turn of a structured thread ended, as a state — null when
@@ -131,6 +133,8 @@ export function exitState(exitCode: number | null | undefined, resumable: boolea
  *   own `status`, then `idle`.
  * - `needsYou` (the sticky operator flag) wins over every LIVE state, but a
  *   session with no process left reads as suspended/ended, not "needs you".
+ * - `session.waiting` says the same for an idle row: a dialog on its screen, or
+ *   the question its last turn ended with (the hint quotes it).
  * - `stale`: while the events socket is down a "working"/"running" claim may
  *   be minutes old — say "Reconnecting…" and stop pulsing (patterns.md §1).
  * - A structured thread's `meta` (see {@link SessionLike}): a pending request
@@ -153,14 +157,15 @@ export function sessionState(
 
   // A pending request on the row itself is "needs you" after a reload too,
   // without the live event that raises the sticky flag.
-  if (needsYou || meta?.runtime_waiting === true) {
+  const waiting = status === 'idle' ? session?.waiting : null;
+  if (needsYou || waiting || meta?.runtime_waiting === true) {
     return {
       ...base,
       key: 'needs-you',
       label: 'Needs you',
       tone: 'warning',
       live: !opts.stale,
-      hint: 'Waiting on you — input or a permission',
+      hint: waiting?.kind === 'question' && waiting.text ? `Asks: ${waiting.text}` : 'Waiting on you — input or a permission',
     };
   }
 

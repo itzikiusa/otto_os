@@ -677,11 +677,9 @@ async fn handle_session_transition(
 /// Broadcast [`Event::SessionAttention`] for `s` — independent of the
 /// `session_events` notification setting (that only gates the notice).
 pub(crate) fn signal_attention(ctx: &ServerCtx, s: &otto_core::domain::Session, reason: &str) {
-    let _ = ctx.events.send(Event::SessionAttention {
-        session_id: s.id.clone(),
-        workspace_id: s.workspace_id.clone(),
-        reason: reason.to_string(),
-    });
+    let _ = ctx
+        .events
+        .send(Event::attention(&s.id, &s.workspace_id, reason));
 }
 
 /// Whether an idle notice for `s` could be emitted at all: not a background

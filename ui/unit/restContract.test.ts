@@ -114,7 +114,7 @@ const DTOS: { rust: string; ts?: string; extraTs?: string[] }[] = [
   { rust: 'User' },
   { rust: 'Workspace' },
   // SessionOut adds transient columns on list/get, checked below.
-  { rust: 'Session', extraTs: ['live', 'viewers', 'held', 'prompt_waiting'] },
+  { rust: 'Session', extraTs: ['live', 'viewers', 'held', 'prompt_waiting', 'waiting'] },
   { rust: 'Notice' },
   { rust: 'Repo', extraTs: ['forge'] },
 ];
@@ -146,7 +146,7 @@ test('REST DTOs: otto-core structs and their types.ts mirrors agree', () => {
 test('SessionOut list/get extras are serialized and optional on bare Session events', () => {
   const src = readFileSync(new URL('crates/otto-sessions/src/http.rs', root), 'utf8');
   const serializer = src.slice(src.indexOf('impl serde::Serialize for SessionOut'), src.indexOf('s.end()', src.indexOf('impl serde::Serialize for SessionOut')));
-  const extras = Array.from(serializer.matchAll(/serialize_field\("([a-z_]+)", &self\.\1\)/g), m => m[1]);
+  const extras = Array.from(serializer.matchAll(/serialize_field\("([a-z_]+)", &(?:self\.)?\1\)/g), m => m[1]);
   assert.deepEqual(extras, DTOS.find(entry => entry.rust === 'Session')?.extraTs);
   const fields = tsInterface('Session');
   for (const key of extras) assert.equal(fields.get(key)?.optional, true, key);

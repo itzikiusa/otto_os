@@ -40,6 +40,18 @@ test('sessionState: needs-you is amber and wins over live states only', () => {
   assert.equal(sessionState(agent, 'reconnectable', true).key, 'suspended');
 });
 
+test('sessionState: a closing question is needs-you and says what is asked', () => {
+  const waiting = { kind: 'question', text: 'Red or blue?' } as const;
+  assert.equal(sessionState({ status: 'idle', waiting }).key, 'needs-you');
+  assert.equal(sessionState({ status: 'idle', waiting }).hint, 'Asks: Red or blue?');
+  assert.equal(sessionState({ status: 'idle', waiting }, 'idle', true).hint, 'Asks: Red or blue?');
+  assert.equal(sessionState({ status: 'idle', waiting: { kind: 'approval', text: null } }).hint, 'Waiting on you — input or a permission');
+  assert.equal(sessionState({ status: 'working', waiting: null }).key, 'working');
+  // The row's question is about its idle screen: newer work and a gone process win.
+  assert.equal(sessionState({ status: 'idle', waiting }, 'working').key, 'working');
+  assert.equal(sessionState({ ...agent, waiting }, 'reconnectable').key, 'suspended');
+});
+
 test('sessionState: resumable exits are suspended, never amber; plain exits end', () => {
   const sus = sessionState(agent, 'exited');
   assert.equal(sus.key, 'suspended');

@@ -125,6 +125,161 @@ pub fn tail_open(provider: &str, text: &str) -> Option<bool> {
     }
 }
 
+/// Longest question [`tail_question`] returns, in characters.
+const QUESTION_MAX_CHARS: usize = 160;
+
+/// The question `provider`'s last turn ended with, over the same window as
+/// [`tail_open`]: the reply's closing line when it asks something, or the title
+/// of a multiple-choice question the user has not answered yet (Codex).
+/// `None` while the turn runs, and for a provider without a rule.
+pub fn tail_question(provider: &str, text: &str) -> Option<String> {
+    match provider {
+        "claude" => {
+            let mut st = ClaudeScanState::default();
+            for line in text.lines() {
+                st.feed_line(line);
+            }
+            if st.tail_open() != Some(false) {
+                return None;
+            }
+            closing_question(st.scan.last_turn_text.as_deref()?)
+        }
+        "codex" => codex_tail_question(text),
+        _ => None,
+    }
+}
+
+/// [`tail_question`] for a rollout. Unlike [`feed_codex_line`], a completion
+/// whose `task_started` lies before the window counts: a long turn outgrows it.
+fn codex_tail_question(text: &str) -> Option<String> {
+    const MARKS: [&str; 6] = [
+        "task_started",
+        "task_complete",
+        "turn_aborted",
+        "user_message",
+        "UserMessage",
+        ASK_CALL,
+    ];
+    /// The multiple-choice tool: it returns at once and the turn then ends.
+    const ASK_CALL: &str = "request_user_input_async";
+    // The turn a completion must name, once the window has shown one.
+    let mut turn: Option<Option<String>> = None;
+    let (mut closed, mut asked, mut reply) = (false, None, None);
+    for line in text.lines() {
+        let has = |m: &&str| memchr::memmem::find(line.as_bytes(), m.as_bytes()).is_some();
+        if !MARKS.iter().any(has) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let p = &v["payload"];
+        let id = p["turn_id"].as_str();
+        let current = turn
+            .as_ref()
+            .is_none_or(|t| id.is_some() && t.as_deref() == id);
+        match (v["type"].as_str(), p["type"].as_str()) {
+            (Some("event_msg"), Some("task_started")) => {
+                turn = Some(id.map(str::to_string));
+                (closed, asked, reply) = (false, None, None);
+            }
+            (Some("event_msg"), Some("turn_aborted")) if current => {
+                turn = Some(None);
+                (closed, asked, reply) = (false, None, None);
+            }
+            (Some("event_msg"), Some("task_complete")) if current => {
+                closed = true;
+                reply = p["last_agent_message"].as_str().and_then(closing_question);
+            }
+            (Some("event_msg"), Some(kind))
+                if kind == "user_message"
+                    || (kind == "item_completed" && p["item"]["type"] == "UserMessage") =>
+            {
+                (asked, reply) = (None, None);
+            }
+            (Some("response_item"), Some("function_call")) if p["name"] == ASK_CALL => {
+                asked = p["arguments"]
+                    .as_str()
+                    .and_then(|a| serde_json::from_str::<serde_json::Value>(a).ok())
+                    .and_then(|a| {
+                        let title = a["questions"][0]["title"].as_str()?.trim();
+                        (!title.is_empty()).then(|| shorten_question(title))
+                    });
+            }
+            _ => {}
+        }
+    }
+    asked.or(reply).filter(|_| closed)
+}
+
+/// The last line of `reply` outside code fences, when it asks something.
+fn closing_question(reply: &str) -> Option<String> {
+    let mut fence: Option<&str> = None;
+    let mut last = "";
+    for line in reply.lines().map(str::trim) {
+        let marker = fence_marker(line);
+        match fence {
+            Some(open) => {
+                if marker.is_some_and(|m| m == line && m.starts_with(open)) {
+                    fence = None;
+                }
+            }
+            None if marker.is_some() => fence = marker,
+            None if !line.is_empty() => last = line,
+            None => {}
+        }
+    }
+    question_line(last)
+}
+
+/// The run of backticks or tildes that makes `line` a code fence.
+fn fence_marker(line: &str) -> Option<&str> {
+    ['`', '~'].into_iter().find_map(|c| {
+        let run = &line[..line.len() - line.trim_start_matches(c).len()];
+        (run.len() >= 3).then_some(run)
+    })
+}
+
+/// `line` as a question of at most 160 characters without its markdown marks,
+/// or `None` when it does not end with a question mark. A closing backtick is
+/// not skipped: `grep foo?` in a code span asks nothing.
+pub fn question_line(line: &str) -> Option<String> {
+    const EMPHASIS: [char; 3] = ['*', '_', '~'];
+    let line = line.trim();
+    let body = line.trim_end_matches(EMPHASIS).trim_end();
+    if !body.ends_with('?') || !body.contains(char::is_alphanumeric) {
+        return None;
+    }
+    let mut text = body.trim_start_matches(['#', '>', ' ']);
+    text = text
+        .strip_prefix("- ")
+        .or_else(|| text.strip_prefix("* "))
+        .unwrap_or(text);
+    if body.len() < line.len() {
+        text = text.trim_start_matches(EMPHASIS);
+    }
+    Some(shorten_question(text.trim()))
+}
+
+/// Cut to [`QUESTION_MAX_CHARS`]: a long line keeps its last sentence, which is
+/// the one that asks.
+fn shorten_question(text: &str) -> String {
+    let fits = |t: &str| t.chars().count() <= QUESTION_MAX_CHARS;
+    if fits(text) {
+        return text.to_string();
+    }
+    let start = [". ", "! ", "? "]
+        .iter()
+        .filter_map(|end| text.rfind(end).map(|i| i + end.len()))
+        .max()
+        .unwrap_or(0);
+    let sentence = &text[start..];
+    if fits(sentence) {
+        return sentence.to_string();
+    }
+    format!("{}…", truncate_chars(sentence, QUESTION_MAX_CHARS - 1))
+}
+
 /// Walk a claude session JSONL once: turn count/text, the tail state, the
 /// pending/notified task sets and the api-error fail-fast. One pass, no I/O.
 pub fn scan_claude(jsonl: &str) -> ClaudeScan {
@@ -1429,5 +1584,157 @@ mod tests {
         let updated = tail.poll().unwrap();
         assert_eq!(updated.latest_turn.as_deref(), Some("t2"));
         assert!(updated.turn_complete);
+    }
+
+    fn claude_line(role: &str, text: &str, stop: Option<&str>) -> String {
+        serde_json::json!({"type": role, "message": {"role": role, "stop_reason": stop,
+            "content": [{"type": "text", "text": text}]}})
+        .to_string()
+    }
+
+    /// One closed turn whose reply is `t`.
+    fn claude_done(t: &str) -> String {
+        let (ask, reply) = (
+            claude_line("user", "go", None),
+            claude_line("assistant", t, Some("end_turn")),
+        );
+        format!("{ask}\n{reply}\n")
+    }
+
+    /// The same reply in a turn that still runs.
+    fn claude_open(t: &str) -> String {
+        claude_line("assistant", t, Some("tool_use"))
+    }
+
+    fn codex_event(payload: serde_json::Value) -> String {
+        serde_json::json!({"type": "event_msg", "payload": payload}).to_string() + "\n"
+    }
+
+    fn codex_started(turn: &str) -> String {
+        codex_event(serde_json::json!({"type": "task_started", "turn_id": turn}))
+    }
+
+    fn codex_complete(turn: &str, t: &str) -> String {
+        codex_event(serde_json::json!({"type": "task_complete", "turn_id": turn,
+            "last_agent_message": t}))
+    }
+
+    /// One closed turn whose reply is `t`.
+    fn codex_done(t: &str) -> String {
+        codex_started("t1") + &codex_complete("t1", t)
+    }
+
+    fn codex_call(title: &str) -> String {
+        let arguments =
+            serde_json::json!({"questions": [{"title": title, "options": ["Red", "Blue"]}]});
+        serde_json::json!({"type": "response_item", "payload": {"type": "function_call",
+            "name": "request_user_input_async", "arguments": arguments.to_string()}})
+        .to_string()
+            + "\n"
+    }
+
+    /// A closed turn that asked with the multiple-choice tool.
+    fn codex_asked(title: &str) -> String {
+        codex_started("t1")
+            + &codex_call(title)
+            + &codex_complete("t1", "I've sent the multiple-choice question.")
+    }
+
+    #[test]
+    fn tail_question_is_the_closing_question_of_a_closed_turn() {
+        assert_eq!(
+            tail_question(
+                "claude",
+                &claude_done("Done.\n\nWant me to open a pull request?")
+            )
+            .as_deref(),
+            Some("Want me to open a pull request?")
+        );
+        assert_eq!(
+            tail_question("codex", &codex_done("Which one: red or blue?")).as_deref(),
+            Some("Which one: red or blue?")
+        );
+        assert_eq!(
+            tail_question(
+                "claude",
+                &claude_done("Why did it fail? The path was wrong. Fixed.")
+            ),
+            None
+        );
+        assert_eq!(
+            tail_question("claude", &claude_done("Run this:\n```\ngrep foo?\n```")),
+            None
+        );
+        assert_eq!(
+            tail_question("claude", &claude_done("Should I run this?\n```\nrm x\n```")).as_deref(),
+            Some("Should I run this?")
+        );
+        assert_eq!(
+            tail_question("claude", &claude_open("Should I continue?")),
+            None
+        );
+        assert_eq!(tail_question("agy", "Should I continue?"), None);
+    }
+
+    #[test]
+    fn a_codex_multiple_choice_question_waits_until_the_user_writes() {
+        let asked = codex_asked("Do you prefer red or blue?");
+        assert_eq!(
+            tail_question("codex", &asked).as_deref(),
+            Some("Do you prefer red or blue?")
+        );
+        // Still running: nothing to answer yet.
+        let running = codex_started("t1") + &codex_call("Red or blue?");
+        assert_eq!(tail_question("codex", &running), None);
+        // Answered, in the layout of older and of current Codex.
+        for answer in [
+            serde_json::json!({"type": "user_message", "message": "Red"}),
+            serde_json::json!({"type": "item_completed", "item": {"type": "UserMessage",
+                "content": [{"type": "text", "text": "Red"}]}}),
+        ] {
+            assert_eq!(
+                tail_question("codex", &(asked.clone() + &codex_event(answer.clone()))),
+                None
+            );
+            // ... also while the asking turn still ran.
+            let steered =
+                running.clone() + &codex_event(answer) + &codex_complete("t1", "Red it is.");
+            assert_eq!(tail_question("codex", &steered), None);
+        }
+        // The next turn, open and then closed without a question.
+        let next = asked + &codex_started("t2");
+        assert_eq!(tail_question("codex", &next), None);
+        assert_eq!(
+            tail_question("codex", &(next + &codex_complete("t2", "Done."))),
+            None
+        );
+    }
+
+    #[test]
+    fn a_codex_turn_that_started_before_the_window_still_asks() {
+        assert_eq!(
+            tail_question("codex", &codex_complete("t1", "Go on?")).as_deref(),
+            Some("Go on?")
+        );
+        // An interrupted turn asks nothing, even if its completion follows.
+        let aborted = codex_event(serde_json::json!({"type": "turn_aborted", "turn_id": "t1"}));
+        for start in [codex_started("t1"), String::new()] {
+            let text = start + &aborted + &codex_complete("t1", "Go on?");
+            assert_eq!(tail_question("codex", &text), None);
+        }
+    }
+
+    #[test]
+    fn question_line_drops_markdown_and_keeps_the_question_of_a_long_line() {
+        let q = |l: &str| question_line(l);
+        assert_eq!(q("**Red or blue?**").as_deref(), Some("Red or blue?"));
+        assert_eq!(q("- Red or blue?").as_deref(), Some("Red or blue?"));
+        assert_eq!(q("**Q:** red?").as_deref(), Some("**Q:** red?"));
+        assert_eq!(q("Run `grep foo?`"), None);
+        assert_eq!(q("???"), None);
+        let long = format!("{}. Shall I push?", "I changed a file".repeat(20));
+        assert_eq!(q(&long).as_deref(), Some("Shall I push?"));
+        let endless = q(&format!("{}?", "é".repeat(400))).unwrap();
+        assert_eq!(endless.chars().count(), 160);
     }
 }

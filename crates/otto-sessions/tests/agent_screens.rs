@@ -2,7 +2,7 @@
 //! `scripts/capture-agent-screens.sh` into `fixtures/screens/<family>/<state>.txt`
 //! (one terminal row per line). A new file there also goes into `CAPTURED`.
 
-use otto_sessions::screen::awaits_approval;
+use otto_sessions::screen::{awaits_approval, closing_question};
 use std::path::Path;
 
 /// Every captured screen, so that a deleted file does not pass unnoticed.
@@ -251,4 +251,105 @@ fn a_dialog_waits_whichever_answer_is_selected() {
         "┃",
         "┃  ↑/↓ navigate   Enter:submit"
     ]));
+}
+
+#[test]
+fn only_a_finished_reply_that_asks_is_a_closing_question() {
+    for (family, state, rows) in fixtures() {
+        let asks = matches!(family.as_str(), "agy" | "grok" | "opencode") && state == "plain";
+        assert_eq!(
+            closing_question(&family, &rows).as_deref(),
+            asks.then_some("Do you prefer red or blue?"),
+            "{family}/{state}"
+        );
+    }
+}
+
+/// `family`'s plain screen with its closing question replaced by `reply`.
+fn plain_with_reply(family: &str, reply: &[&str]) -> Vec<String> {
+    let (_, _, rows) = fixtures()
+        .into_iter()
+        .find(|(f, state, _)| f == family && state == "plain")
+        .unwrap();
+    let at = rows
+        .iter()
+        .rposition(|r| r.trim().starts_with("Do you prefer red or blue?"))
+        .unwrap();
+    let reply = reply.iter().map(|r| r.to_string());
+    let mut out = rows[..at].to_vec();
+    out.extend(reply);
+    out.extend_from_slice(&rows[at + 1..]);
+    out
+}
+
+#[test]
+fn a_closing_question_is_never_the_users_prompt_or_a_tool_row() {
+    // The prompt and its wrapped lines, with no reply below it.
+    for (family, prompt) in [
+        (
+            "agy",
+            ["> Which file did you change, and", "  should I review it?"],
+        ),
+        (
+            "grok",
+            [
+                "     ❯ Which file did you change, and     8:01 AM",
+                "       should I review it?",
+            ],
+        ),
+        (
+            "opencode",
+            [
+                "  ┃  Which file did you change, and",
+                "  ┃  should I review it?",
+            ],
+        ),
+    ] {
+        let rows = plain_with_reply(family, &prompt);
+        assert_eq!(closing_question(family, &rows), None, "{family}");
+    }
+    for (family, row) in [
+        ("agy", "● Ran (grep foo?"),
+        ("agy", "? Which color do you prefer?"),
+        ("grok", "     ◆ Ask Do you prefer red or blue?"),
+        ("opencode", "     + Thought: is it done?"),
+        ("opencode", "     $ grep foo?"),
+    ] {
+        let rows = plain_with_reply(family, &["", row]);
+        assert_eq!(closing_question(family, &rows), None, "{family}: {row}");
+    }
+}
+
+#[test]
+fn a_closing_question_is_the_last_line_of_the_reply() {
+    for family in ["agy", "grok", "opencode"] {
+        let q = |reply: &[&str]| closing_question(family, &plain_with_reply(family, reply));
+        assert_eq!(
+            q(&["", "  All tests pass.", "  Shall I push?        8:02 AM"]).as_deref(),
+            (family == "grok").then_some("Shall I push?"),
+            "{family}: only Grok prints a clock"
+        );
+        assert_eq!(
+            q(&["", "  All tests pass.", "", "  Shall I push?"]).as_deref(),
+            Some("Shall I push?"),
+            "{family}"
+        );
+        assert_eq!(q(&["", "  Why? Because.", "  Done."]), None, "{family}");
+    }
+}
+
+#[test]
+fn text_typed_into_the_composer_is_not_a_closing_question() {
+    let typed = |family: &str, from: &str, to: &str| {
+        let mut rows = plain_with_reply(family, &["", "  Done."]);
+        let at = rows.iter().rposition(|r| r.trim_end() == from).unwrap();
+        rows[at] = to.to_string();
+        closing_question(family, &rows)
+    };
+    assert_eq!(typed("agy", ">", "> is it done?"), None);
+    assert_eq!(typed("opencode", "  ┃", "  ┃  is it done?"), None);
+    let mut grok = plain_with_reply("grok", &["", "  Done."]);
+    let at = grok.iter().rposition(|r| r.contains('❯')).unwrap();
+    grok[at] = "  │ ❯ is it done?   │".to_string();
+    assert_eq!(closing_question("grok", &grok), None);
 }

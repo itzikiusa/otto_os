@@ -75,7 +75,7 @@ export type OttoEvent =
   /** Confirmed turn end, prompt notice or a change in a visible PTY
    *  prompt (independent of notices). Sent whatever the notification
    *  settings say — it drives the session list's "needs you" flag. */
-  | { type: 'session_attention'; session_id: Id; workspace_id: Id; reason: 'turn_end' | 'prompt' | 'prompt_open' | 'prompt_closed' }
+  | { type: 'session_attention'; session_id: Id; workspace_id: Id; reason: 'turn_end' | 'prompt' | 'prompt_open' | 'prompt_closed' | 'question_open' | 'question_closed'; text?: string }
   | { type: 'notice'; level: 'info' | 'warn' | 'error'; title: string; body: string }
   | { type: 'notification'; notice: Notice; user_id?: string | null }
   // Self-improvement engine (otto-improve) — see docs/contracts/ws.md.
