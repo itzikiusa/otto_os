@@ -387,10 +387,10 @@
 
     <details class="ph-more" open={!!headersText || mutating || !!headerError}>
       <summary>Headers{mutating ? ' & body' : ''}</summary>
-      <textarea dir="ltr" class="input mono" rows="2" bind:value={headersText} placeholder="Accept: application/json" aria-label="Headers, one per line" aria-invalid={!!headerError} data-testid="k8s-pod-http-headers"></textarea>
+      <textarea dir="ltr" class="input mono grow" style:--min-rows={3} bind:value={headersText} placeholder={'Accept: application/json\nX-Request-Id: 1'} aria-label="Headers, one per line" aria-invalid={!!headerError} data-testid="k8s-pod-http-headers"></textarea>
       {#if headerError}<div class="err small" data-testid="k8s-pod-http-header-err">{headerError}</div>{/if}
       {#if mutating}
-        <textarea dir="ltr" class="input mono" rows="4" bind:value={body} placeholder={'{"configuredLevel":"DEBUG"}'} aria-label="Request body"></textarea>
+        <textarea dir="ltr" class="input mono grow" style:--min-rows={6} bind:value={body} placeholder={'{"configuredLevel":"DEBUG"}'} aria-label="Request body"></textarea>
       {/if}
     </details>
 
