@@ -34,7 +34,8 @@
   import Modal from '../../lib/components/Modal.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import SaveRequestDialog from './SaveRequestDialog.svelte'; import NewerSavedNotice from './NewerSavedNotice.svelte';
+  import SaveRequestDialog from './SaveRequestDialog.svelte';
+  import NewerSavedNotice from './NewerSavedNotice.svelte';
   import ImportDialog from './LazyImport.svelte';
   import VarChipsBar from './VarChipsBar.svelte';
   import { composeDisplayUrl, syncUrlToParams } from './urlParams';
