@@ -1,19 +1,20 @@
 <script lang="ts">
   // A flow's standing checks: every run starts with them; the plan links
   // them to tasks and may set one aside with a reason. One inline form adds
-  // or edits; an API check may carry its requests instead of a command.
-  import type { FlowCheckKind, FlowCheckMethod, FlowCheckPriority, FlowCheckRequest, FlowPresetCheck } from '../../../lib/api/types';
+  // or edits; an API check may carry its requests instead of a command. The form
+  // belongs to the caller (`form`), so leaving the tab keeps what was typed.
+  import type { FlowCheckKind, FlowCheckPriority, FlowPresetCheck } from '../../../lib/api/types';
   import Icon from '../../../lib/components/Icon.svelte';
-  import { safeJsonParse } from '../../../lib/safeJson';
-  import { METHOD, presetCheckProblem } from '../flows/flowModel';
+  import { METHOD } from '../flows/flowModel';
+  import { checkFormPending, checkFormProblem, draftOf, usesCommand, withCheck, type CheckForm } from './checkDraft';
 
   interface Props {
     checks: readonly FlowPresetCheck[];
-    base: readonly FlowPresetCheck[];
+    form: CheckForm | null;
     disabled?: boolean;
     onchange: (next: FlowPresetCheck[]) => void;
   }
-  let { checks, disabled = false, onchange }: Props = $props();
+  let { checks, form = $bindable(), disabled = false, onchange }: Props = $props();
 
   const MAX = 100;
   const KINDS: Record<FlowCheckKind, { label: string; hint: string }> = {
@@ -25,57 +26,21 @@
     human: { label: 'You decide', hint: 'The run asks you.' },
   };
   const PRIORITY: Record<FlowCheckPriority, string> = { high: 'High', medium: 'Medium', low: 'Low' };
-  const usesCommand = (k: FlowCheckKind): boolean => k === 'command' || k === 'api' || k === 'metric';
   const REQUEST_EXAMPLE = '[{"name": "Health", "method": "GET", "url": "{{base_url}}/health",\n  "assertions": [{"kind": "status", "op": "eq", "value": 200}]}]';
   const id = $props.id();
 
-  interface Draft { title: string; detail: string; kind: FlowCheckKind; priority: FlowCheckPriority; command: string; how: string; expect: string; metricName: string; target: string; unit: string; direction: 'lower' | 'higher'; method: FlowCheckMethod | ''; requests: string }
-  let form = $state<{ at: number | null; d: Draft } | null>(null);
-
-  function start(at: number | null): void {
-    const c = at === null ? null : checks[at];
-    form = {
-      at,
-      d: {
-        title: c?.title ?? '', detail: c?.detail ?? '', kind: c?.kind ?? 'command', priority: c?.priority ?? 'medium', command: c?.command ?? '', how: c?.how ?? '', expect: c?.expect ?? '',
-        metricName: c?.metric?.name ?? '', target: c?.metric ? String(c.metric.target) : '', unit: c?.metric?.unit ?? '', direction: c?.metric?.direction ?? 'lower',
-        method: c?.method ?? '', requests: c?.requests?.length ? JSON.stringify(c.requests, null, 2) : '',
-      },
-    };
-  }
-  const requestsOf = (d: Draft): FlowCheckRequest[] | null => {
-    if (d.kind !== 'api' || !d.requests.trim()) return [];
-    const v = safeJsonParse<unknown>(d.requests, null);
-    return Array.isArray(v) && v.every((r) => r && typeof r === 'object' && typeof (r as FlowCheckRequest).url === 'string' && typeof (r as FlowCheckRequest).name === 'string') ? (v as FlowCheckRequest[]) : null;
-  };
-  const built = (d: Draft, before: FlowPresetCheck | null): FlowPresetCheck => ({
-    ...before,
-    title: d.title.trim(),
-    detail: d.detail.trim(),
-    kind: d.kind,
-    priority: d.priority,
-    command: usesCommand(d.kind) ? d.command.trim() || null : null,
-    how: d.how.trim(),
-    expect: d.expect.trim(),
-    metric: d.kind === 'metric' ? { ...(before?.metric ?? { baseline: null, best: null }), name: d.metricName.trim(), target: d.target.trim() ? Number(d.target) : NaN, unit: d.unit.trim(), direction: d.direction } : null,
-    requests: requestsOf(d) ?? [],
-    method: d.method || null,
-  });
-  const problem = $derived.by(() => {
-    if (!form) return null;
-    if (requestsOf(form.d) === null) return 'The requests must be a JSON list, each with a name and a url.';
-    return presetCheckProblem(built(form.d, null));
-  });
+  const start = (at: number | null): void => { form = { at, d: draftOf(at === null ? null : checks[at]) }; };
+  const problem = $derived(checkFormProblem(form));
+  /** Another check's Edit would replace what is typed here. */
+  const pending = $derived(checkFormPending(form, checks));
   function save(): void {
     if (!form || problem) return;
-    const { at, d } = form;
-    const c = built(d, at === null ? null : checks[at]);
-    onchange(at === null ? [...checks, c] : checks.map((x, i) => (i === at ? c : x)));
+    onchange(withCheck(checks, form));
     form = null;
   }
   function remove(at: number): void {
     onchange(checks.filter((_, i) => i !== at));
-    form = null;
+    if (form && form.at !== null && form.at > at) form = { ...form, at: form.at - 1 };
   }
 </script>
 
@@ -129,9 +94,9 @@
             <div class="ce-row">
               <span class="ce-text">
                 <span class="ellipsis" dir="auto" title={c.title}>{c.title}</span>
-                <span class="ce-meta ellipsis">{KINDS[c.kind]?.label ?? c.kind} · {PRIORITY[c.priority]} priority{#if c.command} · <code dir="ltr">{c.command}</code>{/if}</span>
+                <span class="ce-meta ellipsis">{KINDS[c.kind]?.label ?? c.kind} · {PRIORITY[c.priority]} priority{#if c.command}{' · '}<code dir="ltr">{c.command}</code>{/if}</span>
               </span>
-              <button type="button" class="icon-btn" {disabled} aria-label="Edit “{c.title}”" title="Edit" onclick={() => start(i)}><Icon name="edit" size={14} /></button>
+              <button type="button" class="icon-btn" disabled={disabled || pending} aria-label="Edit “{c.title}”" title={pending ? 'Finish or cancel the open check first' : 'Edit'} onclick={() => start(i)}><Icon name="edit" size={14} /></button>
               <button type="button" class="icon-btn" {disabled} aria-label="Remove “{c.title}”" title="Remove" onclick={() => remove(i)}><Icon name="trash" size={14} /></button>
             </div>
           {/if}

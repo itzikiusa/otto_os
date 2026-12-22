@@ -2,6 +2,9 @@
 // sends (create and preview alike) and the attachment rules of the start
 // route. Import-free apart from types and plain helpers, so node:test covers it.
 import type { CreateFactoryItemReq, FactoryAutonomy, FactoryConfigPatch, FactoryDepth, FactoryKind, FactoryPreviewReq, FactorySettings, FlowPreset, PromptImage } from '../../../lib/api/types';
+import { safeJsonParse } from '../../../lib/safeJson.ts';
+import { plural } from '../../../lib/plural.ts';
+import { getPath, sameValue } from '../flowFields.ts';
 import type { RepoChoice } from './pickerModel.ts';
 
 export interface NewItemForm {
@@ -72,6 +75,63 @@ export function createReq(f: NewItemForm, s: Defaults, start: boolean): CreateFa
 export function configForFlow(patch: FactoryConfigPatch): { config: FactoryConfigPatch; dropped: boolean } {
   const { steps, security, ...rest } = patch;
   return { config: rest, dropped: steps !== undefined || security !== undefined };
+}
+
+/** "Use example" of a performance flow: a wide, measured search. */
+export function wideSearch(readOnly: boolean, replay: boolean): { patch: FactoryConfigPatch; words: string } {
+  return {
+    patch: {
+      discovery_passes: 5, finding_target: 100, ...(replay ? { speedup_target: 10 } : {}), max_parallel_agents: 6, delegate_questions_to_ai: true,
+      ...(readOnly ? {} : { max_worktrees: 6, verify_fix_rounds: 5 }),
+    },
+    words: ['5 search passes', '100 candidates', replay ? '10× speedup' : '', '6 agents', readOnly ? '' : '6 worktrees', readOnly ? '' : '5 verify and fix rounds', 'the lead answers questions'].filter(Boolean).join(', '),
+  };
+}
+/** Every value of `patch` is what `config` already has. */
+export const alreadyIn = (config: object, patch: FactoryConfigPatch): boolean => Object.entries(patch).every(([k, v]) => sameValue(getPath(config, k), v));
+
+// ── The draft kept over a reload ──────────────────────────────────────────
+
+/** The form as text for this browser's storage, or null when there is nothing
+ *  to keep. Never a secret: a security set-up holds sign-ins and an API
+ *  check's requests hold headers, so both stay out; files are too large. */
+export function packForm(f: NewItemForm): string | null {
+  const { attachments, repo, config, ...rest } = f;
+  const { security, checks, ...plain } = config;
+  const kept = { ...rest, config: { ...plain, ...(checks && !checks.some((c) => c.requests?.length) ? { checks } : {}) } };
+  const { attachments: _a, repo: _r, ...empty } = emptyForm();
+  const lost = [
+    attachments.length ? plural(attachments.length, 'file') : '',
+    security ? 'the security set-up' : '',
+    checks?.some((c) => c.requests?.length) ? 'the checks you changed' : '',
+  ].filter(Boolean);
+  if (!lost.length && sameValue(kept, empty)) return null;
+  // A box holding no number yet is worth nothing to keep.
+  return JSON.stringify({ ...kept, repo, lost }, (_k, v: unknown) => (typeof v === 'number' && Number.isNaN(v) ? undefined : v));
+}
+
+/** What `packForm` kept, and what it could not. Anything unreadable is left out. */
+export function unpackForm(raw: string | null): { form: NewItemForm; lost: string[] } | null {
+  const o = safeJsonParse<Record<string, unknown> | null>(raw, null);
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+  const empty = emptyForm();
+  const text = (v: unknown): string => (typeof v === 'string' ? v : '');
+  const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const one = <T extends string>(v: unknown, of: readonly T[]): T | null => of.find((x) => x === v) ?? null;
+  const r = o.repo as Partial<RepoChoice> | null | undefined;
+  return {
+    form: {
+      request: text(o.request), attachments: [], base: text(o.base), instructions: text(o.instructions),
+      repo: r && typeof r.path === 'string' && typeof r.name === 'string' ? { id: typeof r.id === 'string' ? r.id : null, name: r.name, path: r.path, here: r.here === true } : null,
+      kind: one(o.kind, ['feature', 'bug', 'performance', 'chore']) ?? empty.kind,
+      flowId: text(o.flowId) || null,
+      depth: one(o.depth, ['quick', 'standard', 'deep']),
+      autonomy: one(o.autonomy, ['ask_every_gate', 'ask_before_ship', 'hands_off']),
+      skills: list(o.skills), links: list(o.links),
+      config: o.config && typeof o.config === 'object' && !Array.isArray(o.config) ? (o.config as FactoryConfigPatch) : {},
+    },
+    lost: list(o.lost),
+  };
 }
 
 // ── Attachments (the thread-flow start route's limits) ────────────────────

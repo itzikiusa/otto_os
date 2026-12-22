@@ -1,21 +1,42 @@
 // The New work item form's state, one per workspace. It lives outside the
 // page, so looking something up elsewhere (or making a new flow) loses
-// nothing; Create or "Clear the form" empties it.
+// nothing, and a copy in this browser's storage brings it back after a
+// reload. Create or "Clear the form" empties both.
 import { listFactoryRepos } from '../../../lib/api/factory';
 import type { FactoryDraft } from '../../../lib/stores/factoryDraft.svelte';
 import { safeJsonParse } from '../../../lib/safeJson';
-import { lsGet, lsSet } from '../../../lib/storage';
-import { emptyForm, type NewItemForm } from './newItemModel';
+import { lsGet, lsRemove, lsSet } from '../../../lib/storage';
+import { auth } from '../../../lib/stores/auth.svelte';
+import { emptyForm, packForm, unpackForm, type NewItemForm } from './newItemModel';
 import { folderName, type RepoChoice } from './pickerModel';
 
 const forms = new Map<string, NewItemForm>();
 const lastKey = (wid: string): string => `otto.factory.lastRepo.${wid}`;
 
+const draftKey = (wid: string): string => `otto.factory.newItem.${auth.me?.id ?? 'anonymous'}.${wid}`;
+const lost = new Map<string, string[]>();
+
+/** Keep the form of `wid` as it is now. Call from an effect: it reads every field. */
+export function keepForm(wid: string): void {
+  const raw = packForm(formFor(wid));
+  if (raw === null) lsRemove(draftKey(wid));
+  else lsSet(draftKey(wid), raw);
+}
+/** What a draft brought back by a reload could not hold (once). */
+export function takeLost(wid: string): string[] {
+  formFor(wid);
+  const l = lost.get(wid) ?? [];
+  lost.delete(wid);
+  return l;
+}
+
 /** The form of `wid` (made on first use), as deep state. */
 export function formFor(wid: string): NewItemForm {
   let f = forms.get(wid);
   if (!f) {
-    const made = $state(emptyForm());
+    const kept = unpackForm(lsGet(draftKey(wid)));
+    if (kept?.lost.length) lost.set(wid, kept.lost);
+    const made = $state(kept?.form ?? emptyForm());
     forms.set(wid, (f = made));
   }
   return f;
@@ -23,6 +44,7 @@ export function formFor(wid: string): NewItemForm {
 export function clearForm(wid: string): void {
   const f = formFor(wid);
   Object.assign(f, emptyForm(), { repo: f.repo });
+  lsRemove(draftKey(wid));
 }
 
 export function rememberRepo(wid: string, repo: RepoChoice): void {
@@ -35,7 +57,7 @@ function lastRepo(wid: string): RepoChoice | null {
 }
 
 /** A folder as the picker would list it: its repository when there is one. */
-async function choiceFor(wid: string, path: string): Promise<RepoChoice> {
+export async function choiceFor(wid: string, path: string): Promise<RepoChoice> {
   const plain = { id: null, name: folderName(path), path, here: false };
   try {
     const hit = (await listFactoryRepos(wid, { q: path, limit: 20 })).repos.find((r) => r.path === path);

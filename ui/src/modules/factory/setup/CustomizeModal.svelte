@@ -11,6 +11,7 @@
   import { applyPatch, configProblem, diffConfig, patchPaths, sameValue, withPath, type FieldGroup } from '../flowFields';
   import { clonePreset } from '../flows/flowModel';
   import { threadFlows } from '../flows/threadFlowsStore.svelte';
+  import { checkFormPending, checkFormProblem, withCheck, type CheckForm } from './checkDraft';
   import FlowConfigEditor from './FlowConfigEditor.svelte';
 
   interface Props {
@@ -32,9 +33,13 @@
   let config = $state.raw<FlowPresetConfig>(applyPatch(base, patch));
   let tab = $state<FieldGroup>('models');
   let saving = $state(false);
-  const now = $derived(diffConfig(base, config));
+  /** A check still being typed goes in with Done. */
+  let checkForm = $state<CheckForm | null>(null);
+  const pending = $derived(checkFormPending(checkForm, config.checks));
+  const checkProblem = $derived(pending ? checkFormProblem(checkForm) : null);
+  const now = $derived(diffConfig(base, checkForm && pending && !checkProblem ? withPath(config, 'checks', withCheck(config.checks, checkForm)) : config));
   const count = $derived(patchPaths(now).length);
-  const problem = $derived(configProblem(config));
+  const problem = $derived(configProblem(config) ?? (checkProblem && `Unfinished check: ${checkProblem}`));
 
   async function saveAs(): Promise<void> {
     if (!preset || problem) return;
@@ -59,13 +64,13 @@
   }
 </script>
 
-<Modal title="Customize {flowName} for this item" width={860} height={720} dirty={!sameValue(now, patch)} dismissable={!saving} {onclose}>
+<Modal title="Customize {flowName} for this item" width={860} height={720} dirty={!sameValue(now, patch) || pending} dismissable={!saving} {onclose}>
   <div class="cm" data-testid="factory-customize-modal">
-    <FlowConfigEditor {config} {base} {workspaceId} forItem bind:tab disabled={saving} onchange={(path, v) => (config = withPath(config, path, v))} />
+    <FlowConfigEditor {config} {base} {workspaceId} forItem bind:tab bind:checkForm disabled={saving} onchange={(path, v) => (config = withPath(config, path, v))} />
   </div>
   {#snippet footer()}
     <span class="cm-count" role="status">{problem ?? (count ? `${plural(count, 'change')} for this item` : 'Nothing changed: it runs like the flow')}</span>
-    {#if count}<button type="button" class="btn" disabled={saving} data-testid="customize-reset-all" onclick={() => (config = base)}>Reset all</button>{/if}
+    {#if count}<button type="button" class="btn" disabled={saving} data-testid="customize-reset-all" onclick={() => { config = base; checkForm = null; }}>Reset all</button>{/if}
     {#if preset}<button type="button" class="btn" disabled={saving || !count || !!problem} data-testid="customize-save-as" onclick={() => void saveAs()}>Save as a new flow…</button>{/if}
     <button type="button" class="btn primary" disabled={saving || !!problem} data-testid="customize-done" onclick={() => ondone(now)}>Done</button>
   {/snippet}

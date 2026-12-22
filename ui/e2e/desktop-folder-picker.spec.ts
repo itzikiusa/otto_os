@@ -40,10 +40,10 @@ test('shared folder picker navigates ancestors and history while retaining searc
     await expect(picker.locator('.crumb')).toHaveAttribute('data-path', leaf);
     await forward.click();
     await expect(picker.locator('.crumb')).toHaveAttribute('data-path', parent);
-    await picker.getByPlaceholder('Filter…').fill('ANOTHER');
+    await picker.getByLabel('Filter folders').fill('ANOTHER');
     await expect(picker.locator('.row-wrap')).toHaveCount(1);
     await picker.locator('.row').filter({ hasText: 'another repo' }).click();
-    await expect(picker.getByPlaceholder('Filter…')).toHaveValue('');
+    await expect(picker.getByLabel('Filter folders')).toHaveValue('');
     await back.click();
     await picker.locator('.row').filter({ hasText: 'go_deposit' }).click();
     await expect(forward).toBeDisabled();
@@ -142,7 +142,7 @@ test('large folder listing stays bounded and fully keyboard reachable', async ({
     await grid.press('ArrowRight');await grid.press('Enter');
     await expect(dialog.locator('#ns-cwd')).toHaveValue(`${root}/Folder09999`);
     await dialog.getByRole('button',{name:'Browse…'}).first().click();
-    await picker.getByPlaceholder('Filter…').fill('Folder09876');
+    await picker.getByLabel('Filter folders').fill('Folder09876');
     await expect(picker.locator('.row-wrap')).toHaveCount(1);
     await grid.focus();await grid.press('ArrowRight');await grid.press('Enter');
     await expect(dialog.locator('#ns-cwd')).toHaveValue(`${root}/Folder09876`);
@@ -179,7 +179,7 @@ test('narrowing an incomplete folder searches the daemon and keeps navigation hi
     await dialog.locator('#ns-cwd').fill(root);
     await dialog.getByRole('button', { name: 'Browse…' }).first().click();
     const picker = page.getByRole('dialog', { name: 'Choose working folder', exact: true });
-    const input = picker.getByPlaceholder('Filter…');
+    const input = picker.getByLabel('Filter folders');
     await expect(picker.getByText(/search the whole folder/)).toBeVisible();
     await input.fill('late & rare');
     await expect(picker.getByText(/Couldn’t open this folder/)).toBeVisible();

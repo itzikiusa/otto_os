@@ -190,6 +190,7 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
   await page.goto('/#/factory/flows');
   await expect(page.getByTestId('flow-detail')).toBeVisible({ timeout: 20_000 });
   await page.getByTestId('flow-new').click();
+  await page.getByTestId('flow-from-feature-implementation').click();
   await expect(page.getByTestId('flow-edit-name')).toBeFocused();
   await expect(page.getByTestId('flow-edit-name')).toHaveValue('My flow');
   await page.keyboard.type('Careful fixes');
@@ -204,10 +205,10 @@ test('pick any repository, customise, create, edit while queued, own flow, setti
   await expect(page.getByTestId('factory-flow')).toContainText('Careful fixes', { timeout: 15_000 });
   await expect(page.locator('[data-limit="max_parallel_agents"]')).toContainText('2', { timeout: 15_000 });
 
-  // Browse… opens beside the repository picked last and takes any folder.
+  // Browse… opens around the repository picked last, with it selected, and takes any folder.
   await page.getByTestId('factory-repo-browse').click();
   const browse = page.getByRole('dialog').filter({ hasText: 'Use this folder' });
-  await browse.getByRole('button', { name: '.. up' }).click();
+  await expect(browse.getByTestId('folder-target')).toContainText(name(f.lib));
   await browse.getByRole('gridcell').filter({ hasText: name(f.tool) }).locator('button.row').click();
   await expect(browse.getByRole('navigation', { name: 'Folder path' })).toHaveAttribute('data-path', f.tool);
   await browse.getByRole('button', { name: 'Use this folder' }).click();

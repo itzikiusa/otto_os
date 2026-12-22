@@ -49,15 +49,20 @@
     if (repoId) void load(repoId);
   });
 
+  const MOST = 200;
+  const matching = $derived(branches.filter((b) => b.name.toLowerCase().includes(q.trim().toLowerCase())).length);
   const rows = $derived.by((): PickerRow<string>[] => {
     const w = q.trim().toLowerCase();
     const current = branches.find((b) => b.is_current)?.name;
-    const hits = branches.filter((b) => b.name.toLowerCase().includes(w));
+    const all = branches.filter((b) => b.name.toLowerCase().includes(w));
+    // An exact name first, then the current branch; a repository can hold thousands.
+    const rank = (b: BranchInfo): number => (b.name.toLowerCase() === w ? 0 : b.is_current ? 1 : b.name === value ? 2 : 3);
+    const hits = [...all].sort((a, b) => rank(a) - rank(b)).slice(0, MOST);
     const typed = q.trim();
     return [
       ...(w ? [] : [{ id: '', group: 'Default', title: fallback, detail: current ? `Now ${current}` : null, value: '' }]),
       ...hits.map((b) => ({ id: b.name, group: 'Branches', title: b.name, meta: b.is_current ? 'Current' : null, value: b.name })),
-      ...(typed && !branches.some((b) => b.name === typed) ? [{ id: `use:${typed}`, group: 'Other', title: `Use “${typed}”`, detail: 'A branch, tag or commit', value: typed }] : []),
+      ...(typed && !branches.some((b) => b.name === typed) ? [{ id: `use:${typed}`, group: 'Other', title: `Use “${typed}”`, detail: 'A branch, tag or commit. It must exist, or the item fails before it starts', value: typed }] : []),
     ];
   });
 </script>
@@ -76,7 +81,7 @@
       error={rows.length ? null : error}
       onretry={() => repoId && void load(repoId)}
       emptyText="No branches. Type a name to use it."
-      note={error}
+      note={error ?? (matching > MOST ? `Showing ${MOST} of ${matching.toLocaleString('en-US')} branches. Type to narrow the list.` : null)}
       onquery={(v) => (q = v)}
       onpick={(r) => { open = false; onchange(r.value); }}
       onclose={() => (open = false)}

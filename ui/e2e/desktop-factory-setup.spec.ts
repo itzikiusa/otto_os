@@ -48,7 +48,7 @@ async function setup(page: Page): Promise<Mock> {
     if (m.failRepos) return json(r, { error: 'The daemon is restarting' }, 503);
     return json(r, { repos: REPOS.filter((x) => `${x.name} ${x.path}`.toLowerCase().includes(q.toLowerCase())), scanning: false, truncated: false, roots: ['/Users/dev/code'] });
   });
-  await page.route(/\/api\/v1\/repos\/[^/]+\/branches(\?.*)?$/, (r) => json(r, { branches: ['main', 'develop', 'release/1.2'].map((name) => ({ name, is_current: name === 'main', is_remote: false })) }));
+  await page.route(/\/api\/v1\/repos\/[^/]+\/branches(\?.*)?$/, (r) => json(r, ['main', 'develop', 'release/1.2'].map((name) => ({ name, is_current: name === 'main', upstream: null }))));
   await page.route(/\/factory\/preview$/, (r) => {
     const req = r.request().postDataJSON();
     m.previews.push(req);
@@ -187,11 +187,62 @@ test('security and performance flows show their own set-up', async ({ page }) =>
   await openNew(page);
   await page.getByTestId('factory-kind').getByRole('button', { name: 'Performance' }).click();
   await expect(page.getByTestId('factory-performance')).toBeVisible();
+  // One vocabulary: the flow's Behavior tab names them the same.
+  await expect(page.getByTestId('factory-performance')).toContainText(/Search passes[^]*Candidates to look for[^]*Speedup goal[^]*Verify and fix rounds/);
   await shot(page, 'new-performance');
   await page.getByTestId('factory-flow').click();
   await page.getByTestId('pick-security-audit').click();
   await expect(page.getByTestId('factory-security')).toBeVisible();
   await expect(page.getByTestId('factory-performance')).toHaveCount(0);
+});
+
+test('without edit access: the plan is there to read, one reason why not, nothing to retry', async ({ page }) => {
+  const m = await setup(page);
+  await page.route('**/api/v1/auth/me', async (r) => { const res = await r.fetch(); const me = await res.json(); const user = { ...me.user, is_root: false }; await r.fulfill({ response: res, json: { ...me, user, real_user: user } }); });
+  await page.route('**/api/v1/auth/capabilities', (r) => r.fulfill({ json: { capabilities: { agents: 'view' } } }));
+  await page.goto('/#/factory/new');
+  const plan = page.getByTestId('how-it-will-run');
+  await expect(plan.getByTestId('factory-team')).toContainText('Builder', { timeout: 20_000 });
+  await expect(plan.getByTestId('factory-limits')).toContainText('Parallel agents');
+  await expect(page.getByText('that needs edit access to Agents')).toHaveCount(1);
+  await expect(page.getByLabel('What should change?')).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Retry' })).toHaveCount(0);
+  await expect(page.getByTestId('factory-create')).toHaveCount(0);
+  await expect(page.getByTestId('factory-customize')).toHaveCount(0);
+  expect(m.previews).toEqual([]);
+  await shot(page, '08-viewer');
+});
+
+test('skills are offered while typing; a name that is not installed is said; an account is a choice of agent', async ({ page }) => {
+  await setup(page);
+  await page.route('**/api/v1/library/skills', (r) => r.fulfill({ json: Array.from({ length: 60 }, (_, i) => ({ name: `skill-${i}`, description: '', body: '' })) }));
+  await page.route('**/api/v1/library/provider-skills', (r) => r.fulfill({ json: [{ provider: 'claude', name: 'golang-testing', category: '', description: '' }, { provider: 'codex', name: 'golang-testing', category: '', description: '' }, { provider: 'claude', name: 'e2e-golang', category: '', description: '' }] }));
+  await page.route('**/api/v1/meta', async (r) => { const res = await r.fetch(); const meta = await res.json(); await r.fulfill({ response: res, json: { ...meta, providers: ['claude', 'claude-work', 'codex', 'shell'], provider_families: { ...meta.provider_families, 'claude-work': 'claude' }, provider_account_parents: { 'claude-work': 'claude' }, tools: ['claude', 'claude-work', 'codex'].map((name) => ({ name, found: true, version: '9.9.9' })) } }); });
+  await openNew(page);
+  await page.locator('summary', { hasText: 'More: links' }).click();
+  const skills = page.getByTestId('factory-skills');
+  const box = skills.getByRole('textbox', { name: 'Skills' });
+  await expect(box).toHaveAttribute('placeholder', 'Type to find a skill');
+  await expect(skills.getByRole('button')).toHaveCount(0);
+  await box.fill('gol');
+  await expect(skills.getByRole('button')).toHaveText(['golang-testing', 'e2e-golang']);
+  await expect(skills.getByRole('button', { name: 'e2e-golang' })).toBeInViewport({ ratio: 1 });
+  await shot(page, '21-skills');
+  await skills.getByRole('button', { name: 'golang-testing' }).click();
+  await expect(skills.getByRole('listitem')).toHaveText(['golang-testing']);
+  await box.fill('skill-');
+  await expect(skills.locator('.cl-offer').getByRole('button')).toHaveCount(8);
+  await box.fill('no-such-skill');
+  await box.press('Enter');
+  await expect(page.getByTestId('skills-missing')).toContainText('no-such-skill');
+  // Accounts of an agent are choices beside it, named as what they are.
+  await page.getByTestId('factory-customize').click();
+  const agent = page.getByTestId('flow-role-implementer-provider');
+  await expect(agent.locator('option', { hasText: 'Claude Code, account claude-work' })).toHaveCount(1);
+  await agent.selectOption('claude-work');
+  await shot(page, '22-account');
+  await page.getByTestId('customize-done').click();
+  await expect(page.getByTestId('factory-changes')).toContainText('account claude-work');
 });
 
 test('files: a picked image becomes a chip, a wrong type says why', async ({ page }) => {
