@@ -163,13 +163,15 @@ mod tests {
     fn quick_only_lowers_and_deep_only_raises() {
         // (agents, worktrees, review-fix, verify-fix, discovery, lenses)
         let run = |own: &Value, depth| {
-            let mut flow = otto_flows::types::FlowPresetConfig::default();
-            flow.max_parallel_agents = own[0].as_u64().unwrap() as usize;
-            flow.max_worktrees = own[1].as_u64().unwrap() as usize;
-            flow.review_fix_iterations = own[2].as_u64().unwrap() as u32;
-            flow.verify_fix_rounds = own[3].as_u64().unwrap() as u32;
-            flow.discovery_passes = own[4].as_u64().unwrap() as u32;
-            flow.review_lenses = serde_json::from_value(own[5].clone()).unwrap();
+            let flow = otto_flows::types::FlowPresetConfig {
+                max_parallel_agents: own[0].as_u64().unwrap() as usize,
+                max_worktrees: own[1].as_u64().unwrap() as usize,
+                review_fix_iterations: own[2].as_u64().unwrap() as u32,
+                verify_fix_rounds: own[3].as_u64().unwrap() as u32,
+                discovery_passes: own[4].as_u64().unwrap() as u32,
+                review_lenses: serde_json::from_value(own[5].clone()).unwrap(),
+                ..Default::default()
+            };
             let patch = depth_patch(depth).over(&flow).unwrap();
             let at = |key: &str, n: usize| patch.get(key).unwrap_or(&own[n]).clone();
             json!([
