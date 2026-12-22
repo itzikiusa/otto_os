@@ -130,7 +130,6 @@ test('Git: the Remotes dialog while a remote is added on disk', async ({ browser
     change: async () => { execFileSync('git', ['-C', root, 'remote', 'add', 'origin', 'https://example.invalid/live.git']); },
     shows: async () => (await dialog.innerText()).includes('example.invalid'),
     reads: () => text(dialog),
-    gap: 'B/G9: the dialog loads on opening only',
   });
   await a.close();
 });
@@ -146,7 +145,6 @@ test('Git: the repository\'s review settings changed elsewhere', async ({ browse
     change: () => api.put(`/repos/${id}/review-config`, { config }),
     shows: async () => (await chip.count()) > 0,
     reads: () => text(chip),
-    gap: 'B/G19: the write sends no cue',
   });
   await a.close();
 });
