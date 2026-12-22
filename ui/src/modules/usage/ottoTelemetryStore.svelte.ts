@@ -26,6 +26,9 @@ class OttoTelemetryStore {
     return !!this.config && JSON.stringify(this.config) !== this.savedConfig;
   }
 
+  /** Settings saved in another window while `config` has unsaved edits. */
+  newer = $state.raw<TelemetryConfig | null>(null);
+
   status = $state.raw<TelemetryStatus | null>(null);
   // Snapshots are replaced wholesale. Keep thousands of historical points
   // out of deep proxies and retain the settings used to read each snapshot.
@@ -69,6 +72,8 @@ class OttoTelemetryStore {
   operationPage = $state(0);
 
   private loadSeq = 0;
+  /** A change made elsewhere arrived under a save here. */
+  private owed = false;
   private detailSeq = 0;
   private scopeGetter: (() => TelemetryScope) | null = null;
 
@@ -90,8 +95,13 @@ class OttoTelemetryStore {
     if (msg) announce(msg, { assertive: true });
   }
 
+  /** Back to the saved settings: the newest ones, also when another window saved them. */
   discardChanges(): void {
-    if (this.savedConfig) {
+    if (this.newer) {
+      this.config = this.newer;
+      this.savedConfig = JSON.stringify(this.newer);
+      this.newer = null;
+    } else if (this.savedConfig) {
       const restored = safeJsonParseObject<TelemetryConfig | null>(this.savedConfig, null);
       if (restored) this.config = restored;
     }
@@ -99,8 +109,31 @@ class OttoTelemetryStore {
     this.error = '';
   }
 
+  /** What the daemon has now. An untouched form takes it; unsaved edits stay
+   *  and a changed version is offered. Collection has no Save of its own (the
+   *  switch saves itself), so it always follows. */
+  private adopt(cfg: TelemetryConfig): void {
+    const saved = this.dirty ? safeJsonParseObject<TelemetryConfig | null>(this.savedConfig, null) : null;
+    if (!this.config || !saved) {
+      this.config = cfg;
+      this.savedConfig = JSON.stringify(cfg);
+      this.newer = null;
+      return;
+    }
+    if (this.config.enabled !== cfg.enabled) this.config = { ...this.config, enabled: cfg.enabled };
+    this.savedConfig = JSON.stringify({ ...saved, enabled: cfg.enabled });
+    this.newer = JSON.stringify(cfg) === this.savedConfig ? null : cfg;
+  }
+
+  /** Another window saved the settings; under a save here it is read after. */
+  async follow(): Promise<void> {
+    if (this.togglingEnabled || this.savingRetention) this.owed = true;
+    else await this.load(false);
+  }
+
   async load(forceInitial = false): Promise<void> {
     const seq = ++this.loadSeq;
+    this.owed = false;
     const requestedHours = this.currentHours();
     if (forceInitial || !this.loadedOnce) this.loading = true;
     this.loadError = '';
@@ -111,10 +144,7 @@ class OttoTelemetryStore {
       ]);
       if (seq !== this.loadSeq) return;
       // Retry requests the loading state, never permission to discard edits.
-      if (!this.config || !this.dirty) {
-        this.config = cfg;
-        this.savedConfig = JSON.stringify(cfg);
-      }
+      this.adopt(cfg);
       this.status = state;
       if (state.collector_ready || !state.enabled) {
         const [data, items] = await Promise.all([
@@ -165,6 +195,8 @@ class OttoTelemetryStore {
       : this.config;
     this.config = { ...this.config, enabled: nextEnabled };
     this.togglingEnabled = true;
+    this.loadSeq++; // a read begun before would flip the switch back
+    this.loading = false;
     this.setError('');
     this.setMessage('');
     try {
@@ -188,6 +220,7 @@ class OttoTelemetryStore {
       this.setError(loadErrorText(e));
     } finally {
       this.togglingEnabled = false;
+      if (this.owed) void this.load(false);
     }
   }
 
@@ -200,6 +233,7 @@ class OttoTelemetryStore {
       const next = await api.put<TelemetryConfig>('/telemetry/config', { ...this.config });
       this.config = next;
       this.savedConfig = JSON.stringify(next);
+      this.newer = null;
       telemetrySettingsChanged();
       this.setMessage(
         next.enabled
@@ -211,6 +245,7 @@ class OttoTelemetryStore {
       this.setError(loadErrorText(e));
     } finally {
       this.savingRetention = false;
+      if (this.owed) void this.load(false);
     }
   }
 
@@ -303,6 +338,8 @@ class OttoTelemetryStore {
     this.scopeGetter = null;
     this.config = null;
     this.savedConfig = '';
+    this.newer = null;
+    this.owed = false;
     this.status = null;
     this.overview = null;
     this.operationHours = 0;

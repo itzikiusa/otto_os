@@ -113,7 +113,7 @@ export function cannedLimits(now = Date.now()): unknown {
   };
 }
 
-const isLimitsUrl = (url: URL) => url.pathname.endsWith('/api/v1/usage/limits');
+export const isLimitsUrl = (url: URL) => url.pathname.endsWith('/api/v1/usage/limits');
 
 /** Answer GET /usage/limits (including `?refresh=1`) from the page with `body` (or a 500). */
 export async function routeLimits(page: Page, body: unknown | 'error'): Promise<void> {

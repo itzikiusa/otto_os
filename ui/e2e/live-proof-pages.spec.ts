@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { closeWindows, liveApi, openWindow, prove, text, type Api, type Win } from './live-proof';
 import { daemonDataDir } from './insightsSeed';
 import { apiCtx, seedVaultDir, tempDir } from './seed';
+import { routeUsage, USAGE_STATUS } from './usage-page-fixture';
+import { cannedLimits, isLimitsUrl } from './usage-remaining-fixture';
 
 // IDE, MCP, Vault, Product, Browser, Design Hall, Settings, Skills Eval and
 // plugins, watched in a second window.
@@ -210,6 +212,137 @@ test('11: Skills Eval: the run list', async ({ browser }) => {
     },
     shows: async () => (await rows.count()) === 3 && (await older.getAttribute('aria-label')) !== dot,
     reads: async () => `${await rows.count()} runs; older run: ${await older.getAttribute('aria-label')}`,
+  });
+  await a.close();
+});
+
+test('Usage > Diagnostics: retention saved elsewhere, with and without typed text', async ({ browser }) => {
+  const saved = await api.get('/telemetry/config');
+  const put = (over: Record<string, unknown>): Promise<unknown> => api.put('/telemetry/config', { ...saved, ...over });
+  const a = await openWindow(browser, 'usage/otto', ws);
+  const traces = a.page.getByLabel('Trace retention (days)');
+  const open = async (): Promise<void> => {
+    await a.page.getByText('Retention, analysis and profiling', { exact: true }).click({ timeout: 30_000 });
+    await expect(traces).toBeVisible();
+  };
+  await open();
+  await prove({
+    row: 'final, telemetry', what: 'PUT /telemetry/config while collection is off', a,
+    change: () => put({ traces_days: 3 }),
+    shows: async () => (await traces.inputValue()) === '3',
+    reads: () => traces.inputValue(),
+    reopen: open,
+  });
+  await expect(traces, 'the section stays open').toBeVisible();
+  await traces.fill('9');
+  const notice = a.page.getByTestId('saved-elsewhere');
+  await prove({
+    row: 'final, telemetry, typed text', what: 'the log retention changed over REST', a,
+    change: () => put({ traces_days: 3, logs_days: 5 }),
+    shows: async () => (await notice.count()) > 0,
+    reads: async () => `traces: "${await traces.inputValue()}"; notice: ${await text(notice)}`,
+    reopen: open,
+  });
+  await expect(traces).toHaveValue('9');
+  await expect(traces).toBeFocused();
+  await notice.getByRole('button', { name: 'Show saved version' }).click();
+  await expect(a.page.getByLabel('Log retention (days)')).toHaveValue('5');
+  await api.put('/telemetry/config', saved);
+  await a.close();
+});
+
+/** The Usage page with canned numbers (no engine runs here): the budgets are the
+ *  daemon's own, the rest answers what the test set. */
+async function openUsage(browser: Browser): Promise<{ a: Win; saved: { retention_days: number }; limits: { body: any } }> {
+  const saved = { retention_days: 180 };
+  const limits = { body: cannedLimits() as any };
+  const a = await openWindow(browser, 'settings/plugins', ws);
+  await routeUsage(a.page);
+  await a.page.route('**/api/v1/usage/budgets', (r) => r.continue());
+  await a.page.route('**/api/v1/usage/status', (r) => r.fulfill({ json: { ...USAGE_STATUS, ...saved } }));
+  await a.page.route(isLimitsUrl, (r) => r.fulfill({ json: { ...limits.body, generated_at: new Date().toISOString() } }));
+  await a.page.evaluate(() => { location.hash = '#/usage'; });
+  await expect(a.page.getByTestId('usage-details')).toBeVisible({ timeout: 30_000 });
+  return { a, saved, limits };
+}
+
+test('Usage: budgets and storage settings saved elsewhere, with and without typed text', async ({ browser }) => {
+  const original = (await api.get('/usage/budgets')).config;
+  const cap = (usd: number): Promise<unknown> => api.put('/usage/budgets', { ...original, window_days: 30, workspaces: [{ workspace_id: ws, monthly_usd: usd }], providers: [] });
+  try {
+    const { a, saved } = await openUsage(browser);
+    const details = a.page.getByTestId('usage-details');
+    const row = details.locator('.budget').filter({ hasText: 'Live pages' });
+    await expect(details.getByText('Edit budgets')).toBeVisible({ timeout: 30_000 });
+    await prove({
+      row: 'final, budgets', what: 'PUT /usage/budgets', a,
+      change: () => cap(40),
+      shows: async () => (await text(row)).includes('of $40'),
+      reads: () => text(row),
+    });
+    const sheet = a.page.getByRole('dialog', { name: 'Budgets' });
+    const usd = sheet.getByLabel('Cap in US dollars');
+    const open = async (): Promise<void> => {
+      await details.getByText('Edit budgets').click({ timeout: 30_000 });
+      await expect(usd).toBeVisible();
+    };
+    await open();
+    await prove({
+      row: 'final, budgets, the open sheet', what: 'PUT /usage/budgets', a,
+      change: () => cap(55),
+      shows: async () => (await usd.inputValue()) === '55',
+      reads: () => usd.inputValue(),
+      reopen: open,
+    });
+    await usd.fill('99');
+    const notice = a.page.getByTestId('saved-elsewhere');
+    await prove({
+      row: 'final, budgets, typed text', what: 'PUT /usage/budgets', a,
+      change: () => cap(70),
+      shows: async () => (await notice.count()) > 0,
+      reads: async () => `cap: "${await usd.inputValue()}"; notice: ${await text(notice)}`,
+      reopen: open,
+    });
+    await expect(usd).toHaveValue('99');
+    await expect(usd).toBeFocused();
+    await notice.getByRole('button', { name: 'Show saved version' }).click();
+    await expect(usd).toHaveValue('70');
+    await a.page.keyboard.press('Escape');
+    await expect(sheet).toHaveCount(0);
+
+    const days = a.page.getByLabel('Keep history for (days)');
+    const openStorage = async (): Promise<void> => {
+      await a.page.getByTitle('Storage and retention settings').click({ timeout: 30_000 });
+      await expect(days).toBeVisible();
+    };
+    await openStorage();
+    await prove({
+      row: 'final, storage settings', what: 'retention changed (a budget save sends the same cue; the engine stays off)', a,
+      change: async () => { saved.retention_days = 90; await cap(71); },
+      shows: async () => (await days.inputValue()) === '90',
+      reads: () => days.inputValue(),
+      reopen: openStorage,
+    });
+    await a.close();
+  } finally {
+    await api.put('/usage/budgets', original);
+  }
+});
+
+test('Usage: a plan-limit check switched on elsewhere', async ({ browser }) => {
+  const { a, limits } = await openUsage(browser);
+  const row = a.page.getByTestId('limits-row-claude:account:acc-max');
+  await expect(row).toBeVisible({ timeout: 30_000 });
+  await prove({
+    row: 'final, plan limits', what: 'the check switched on (cue delivered: no real login here)', a,
+    change: async () => {
+      const max = limits.body.accounts.find((x: any) => x.key === 'claude:account:acc-max');
+      // Checked a moment ago, so this window has no reason to run one itself.
+      max.check = { enabled: true, checking: false, checked_at: new Date().toISOString(), error: null };
+      await a.deliver({ type: 'resource_changed', kind: 'usage_limits', op: 'updated' });
+    },
+    shows: async () => (await row.getByRole('button', { name: 'Check now' }).count()) > 0,
+    reads: () => text(row),
   });
   await a.close();
 });

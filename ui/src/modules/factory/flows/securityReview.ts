@@ -324,6 +324,23 @@ export function profileUpsert(d: ProfileDraft): UpsertAuthProfile {
   return out;
 }
 
+// ── A form while its object changes elsewhere ─────────────────────────────
+
+/** What an open form says: its target or account was changed or deleted in another window. */
+export type FormNote = 'changed' | 'deleted' | null;
+
+/** An open form after its object was read again (`before` / `after`: the drafts
+ *  of the two saved versions). An untouched form takes the new version; typed
+ *  text stays with a note; a deleted object's form makes it again. */
+export function followDraft<D extends { id: string | null }>(draft: D, note: FormNote, before: D | null, after: D | null): { draft: D; note: FormNote } {
+  if (!draft.id) return { draft, note };
+  if (!after) return { draft: { ...draft, id: null }, note: 'deleted' };
+  const is = (d: D): string => JSON.stringify(d);
+  if (before && is(before) === is(after)) return { draft, note };
+  if (is(draft) === is(after)) return { draft, note: null };
+  return before && is(draft) === is(before) ? { draft: after, note: null } : { draft, note: 'changed' };
+}
+
 // ── Kept set-up ───────────────────────────────────────────────────────────
 
 /** The wizard as the person left it, per workspace: step, set-up and

@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import type { LimitsResp } from '../api/types/usage-limits';
 import { loadErrorText } from '../loadError';
 import { pollWhileVisible, type Poller } from '../poll';
+import { syncResource, type ResourceSync } from '../resourceSync';
 
 const LIMITS_MS = 60_000;
 /** Unfocused (the window behind other apps, the meter still drawn), the
@@ -24,6 +25,9 @@ class LimitsStore {
     return Math.max(this.lastReadAt, nowMinute());
   }
   private poller: Poller | null = null;
+  private sync: ResourceSync | null = null;
+  /** A check was switched or run in another window: the next tick reads, also unfocused. */
+  private changed = false;
   private refs = 0;
   private authEpoch = 0;
   resetAuthContext(): void {
@@ -58,12 +62,14 @@ class LimitsStore {
           const before = this.data;
           const force = this.forceRefresh;
           this.forceRefresh = false;
+          const changed = this.changed;
+          this.changed = false;
           // Skipped only on a tick: an explicit refresh() (loading / force) always reads.
-          if (!force && !this.loading && this.data && this.error === null && !this.data.save_pending && unfocused() && Date.now() - this.lastReadAt < UNFOCUSED_MS) return;
+          if (!force && !changed && !this.loading && this.data && this.error === null && !this.data.save_pending && unfocused() && Date.now() - this.lastReadAt < UNFOCUSED_MS) return;
           try {
             const resp = force
               ? await api.get<LimitsResp>('/usage/limits?refresh=1', signal, { noDedupe: true })
-              : await api.get<LimitsResp>('/usage/limits', signal);
+              : await api.get<LimitsResp>('/usage/limits', signal, { noDedupe: changed });
             if (current()) this.set(resp);
           } catch (e) {
             if (!current() || this.data !== before) return;
@@ -81,12 +87,22 @@ class LimitsStore {
         },
         { ms: LIMITS_MS, immediate: !fresh },
       );
+      this.sync = syncResource({
+        kinds: ['usage_limits'],
+        ignoreOwn: true, // the control applies its own answer
+        refetch: () => {
+          this.changed = true;
+          this.poller?.now({ background: true });
+        },
+      });
       if (typeof window !== 'undefined') window.addEventListener('focus', this.onFocus);
     }
     return () => {
       if (--this.refs === 0) {
         this.poller?.stop();
         this.poller = null;
+        this.sync?.stop();
+        this.sync = null;
         this.loading = this.data === null;
         this.finishRefresh();
         if (typeof window !== 'undefined') {

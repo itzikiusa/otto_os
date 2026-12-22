@@ -36,10 +36,6 @@ const ACTION: &str = "action";
 const LIVE: &str = "live state";
 /// Public, agent-only or ingest endpoint (outside the protected router).
 const PUBLIC: &str = "public/agent";
-/// A listed resource NOT converted yet: other clients stay stale until a
-/// reload/refocus. Every entry here is a known gap — convert it by adding a
-/// rule + a UI `syncResource`, then delete the line.
-const GAP: &str = "UNCONVERTED";
 
 /// Route-prefix classification for writes that do not emit
 /// `resource_changed`. `{}` matches any param; first match wins; a route a
@@ -95,10 +91,7 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/users/{}/grants", OWN),
     ("/users/{}/plugin-grants", OWN),
     ("/mcp/approvals", OWN), // mcp_approval_changed
-    ("/improvement", OWN),   // improvement_*
-    ("/self-improvement", GAP),
-    ("/workspaces/{}/self-improvement/run", OWN),
-    ("/workspaces/{}/self-improvement", GAP),
+    ("/workspaces/{}/self-improvement/run", OWN), // improvement_*
     ("/browser", OWN), // browser_tab_updated / browser_live_session_updated
     ("/workspaces/{}/browser", OWN),
     ("/repos", OWN), // repo_status_changed (git operations on a repo)
@@ -108,7 +101,10 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/workspaces/{}/vault/vaults/{}/docs-agents", OWN),
     ("/workspaces/{}/vault/vaults/{}/search", ACTION),
     ("/workspaces/{}/vault/vaults/{}/okf/validate", ACTION),
-    ("/workspaces/{}/vault/vaults/{}", GAP), // notes/files inside a vault
+    // Notes, files and folders: the open vault asks its index for its
+    // generation every 5 s and re-reads the tree, the open note or file, tags,
+    // links, search and the trash when it moved (a disk edit moves it too).
+    ("/workspaces/{}/vault/vaults/{}", OWN),
     // Actions and remote side effects.
     ("/brokers", ACTION),      // Kafka topics/groups/produce/consume/test
     ("/jenkins", ACTION),      // builds, input, replay, lint, logs, test
@@ -124,7 +120,9 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/plugins", ACTION),
     ("/db-assist", ACTION),
     ("/db", ACTION), // multi-run, widget run
-    ("/database-changes", GAP),
+    // The one page that lists them (Database › Changes) re-reads the list and
+    // the open change every 5 s while it shows: approvals run in the background.
+    ("/database-changes", OWN),
     ("/canvas/assist", ACTION),
     ("/canvas/scenes/{}/assist", OWN), // canvas_updated
     ("/canvas", OWN),                  // design_source_changed
@@ -137,18 +135,13 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/integrations/slack/me/{}/test", ACTION),
     ("/workspaces/{}/context/preview", ACTION),
     ("/workspaces/{}/context/materialize", ACTION),
-    ("/workspaces/{}/projects", GAP),
-    ("/projects", GAP),
-    ("/workspaces/{}/security-targets", GAP),
-    ("/security-targets/{}/confirm", ACTION),
+    // Registry projects are API-only (agents, scripts): no page lists them. The
+    // IDE's, Design Hall's and Jira's projects have routes of their own.
+    ("/workspaces/{}/projects", ACTION),
+    ("/projects", ACTION),
     ("/security-targets/{}/resolve", ACTION),
-    ("/security-targets", GAP),
-    ("/security-profiles/{}/test", ACTION),
-    ("/security-profiles", GAP),
     ("/rooms", ACTION),    // …/invites
     ("/room-recaps", OWN), // the room's own socket
-    ("/room-recap-settings", GAP),
-    ("/room-settings", GAP),
     ("/room-join", PUBLIC),
     ("/room-paste", PUBLIC),
     ("/room-prompt", PUBLIC),
@@ -156,19 +149,14 @@ const NOT_A_LIST_WRITE: &[(&str, &str)] = &[
     ("/phone/pairings", ACTION), // a new phone is announced by its poll
     // Capture, upload, copy: no page lists snips.
     ("/snips", ACTION),
-    ("/repo-rules", GAP),
     ("/scratches", LIVE),
     ("/ide", LIVE), // per-window IDE state (ide_fs_changed, LSP, DAP…)
     ("/workspaces/{}/lsp", ACTION),
     ("/simulators", LIVE), // device state, own streams
     ("/containers", LIVE), // Docker state lives in the engine
     ("/state", ACTION),    // archive / git export / restore
-    ("/telemetry/config", GAP),
     ("/telemetry", ACTION),
-    ("/usage/budgets", GAP),
-    ("/usage/config", GAP),
-    ("/usage/limits", GAP),
-    ("/usage", ACTION),
+    ("/usage", ACTION), // forecast, ccusage check: answers, nothing is kept
     ("/insights", ACTION), // run (its start and end are announced by otto-insights)
     // Named one by one: a new list write under these prefixes must not pass.
     ("/admin/impersonate/{}", ACTION),

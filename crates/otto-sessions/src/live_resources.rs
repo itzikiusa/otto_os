@@ -210,6 +210,57 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         routes: &["/insights/runs/{}/cancel"],
         scope: Path,
     },
+    // Collection on or off, retention and analysis (Usage › Diagnostics).
+    ResourceRule {
+        kind: "telemetry_config",
+        routes: &["/telemetry/config"],
+        scope: Path,
+    },
+    // Budgets, retention, the engine and its binary: root writes them, and
+    // everyone who may see Usage reads what they change.
+    ResourceRule {
+        kind: "usage_settings",
+        routes: &[
+            "/usage/budgets",
+            "/usage/budgets/unattended",
+            "/usage/config",
+            "/usage/install",
+        ],
+        scope: Path,
+    },
+    // A login's plan-limit check, switched or run. The Mac's own logins are
+    // shown to every root, so the cue is bare: a person's list holds only the
+    // logins they may see.
+    ResourceRule {
+        kind: "usage_limits",
+        routes: &[
+            "/usage/limits/claude-check",
+            "/usage/limits/claude-check/run",
+        ],
+        scope: Path,
+    },
+    // Daemon-wide, for root only: the public address, STUN / TURN and the local
+    // recap engines. A cue says no more than "changed"; the TURN secret never
+    // leaves the Keychain.
+    ResourceRule {
+        kind: "room_settings",
+        routes: &["/room-settings", "/room-recap-settings"],
+        scope: Path,
+    },
+    // The settings of one workspace, and an edit decided by a person: the runs
+    // themselves send `improvement_*`, a decision sends nothing else.
+    ResourceRule {
+        kind: "self_improvement",
+        routes: &[
+            "/self-improvement",
+            "/workspaces/{}/self-improvement",
+            "/improvement/edits/reject",
+            "/improvement/edits/{}/approve",
+            "/improvement/edits/{}/reject",
+            "/improvement/edits/{}/rollback",
+        ],
+        scope: Path,
+    },
     // The lobby and the recap archives list the caller's own rooms only. What
     // the daemon changes by itself goes through `RoomsCtx::owner_cue`.
     ResourceRule {
@@ -332,6 +383,20 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/ide/projects/{}/security/dast/run",
             "/ide/projects/{}/security/dast/schedule",
             "/ide/projects/{}/security/edge/{}",
+        ],
+        scope: Path,
+    },
+    // The live targets a Security Review may test, and their accounts (a login
+    // test is kept on the account). Resolving a host changes nothing.
+    ResourceRule {
+        kind: "security_target",
+        routes: &[
+            "/workspaces/{}/security-targets",
+            "/security-targets/{}",
+            "/security-targets/{}/confirm",
+            "/security-targets/{}/profiles",
+            "/security-profiles/{}",
+            "/security-profiles/{}/test",
         ],
         scope: Path,
     },
@@ -468,9 +533,16 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
         ],
         scope: Actor,
     },
+    // A repo rule is written into its workspace's context file. Its routes name
+    // no workspace: a bare cue, and the reader compares what it reads.
     ResourceRule {
         kind: "workspace_context",
-        routes: &["/workspaces/{}/context"],
+        routes: &[
+            "/workspaces/{}/context",
+            "/findings/{}/repo-rule",
+            "/repo-rules/{}",
+            "/repo-rules/{}/toggle",
+        ],
         scope: Path,
     },
     // A memory can be private to the person who saved it.
@@ -941,6 +1013,117 @@ mod tests {
         ] {
             let c = one(m, t, t);
             assert_eq!((c.kind, c.scope), (kind, Actor), "{t}");
+        }
+    }
+
+    #[test]
+    fn self_improvement_settings_and_decisions_send_cues() {
+        let c = one(
+            Method::PUT,
+            "/workspaces/{id}/self-improvement",
+            "/workspaces/w1/self-improvement",
+        );
+        assert_eq!(
+            (c.kind, c.workspace_id.as_deref(), c.id),
+            ("self_improvement", Some("w1"), None)
+        );
+        for (m, t) in [
+            (Method::PUT, "/self-improvement"),
+            (Method::POST, "/improvement/edits/reject"),
+            (Method::POST, "/improvement/edits/{eid}/approve"),
+            (Method::POST, "/improvement/edits/{eid}/reject"),
+            (Method::POST, "/improvement/edits/{eid}/rollback"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("self_improvement", None, None),
+                "{t}"
+            );
+        }
+        // Starting a run is announced by the run.
+        let t = "/workspaces/{id}/self-improvement/run";
+        assert!(changes_for(&Method::POST, t, t).is_empty());
+    }
+
+    #[test]
+    fn security_targets_and_their_accounts_send_cues() {
+        let c = one(
+            Method::POST,
+            "/workspaces/{wid}/security-targets",
+            "/workspaces/w1/security-targets",
+        );
+        assert_eq!(
+            (c.kind, c.op, c.workspace_id.as_deref(), c.id),
+            ("security_target", ResourceOp::Created, Some("w1"), None)
+        );
+        for (m, t) in [
+            (Method::PUT, "/security-targets/{id}"),
+            (Method::DELETE, "/security-targets/{id}"),
+            (Method::POST, "/security-targets/{id}/confirm"),
+            (Method::POST, "/security-targets/{id}/profiles"),
+            (Method::PUT, "/security-profiles/{id}"),
+            (Method::DELETE, "/security-profiles/{id}"),
+            (Method::POST, "/security-profiles/{id}/test"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("security_target", None, None),
+                "{t}"
+            );
+        }
+        let t = "/security-targets/{id}/resolve";
+        assert!(changes_for(&Method::POST, t, t).is_empty());
+    }
+
+    #[test]
+    fn daemon_wide_settings_are_bare_cues() {
+        for (t, kind) in [
+            ("/room-settings", "room_settings"),
+            ("/room-recap-settings", "room_settings"),
+            ("/telemetry/config", "telemetry_config"),
+            ("/usage/budgets", "usage_settings"),
+            ("/usage/budgets/unattended", "usage_settings"),
+            ("/usage/config", "usage_settings"),
+            ("/usage/limits/claude-check", "usage_limits"),
+        ] {
+            let c = one(Method::PUT, t, t);
+            assert_eq!(
+                (c.kind, c.op, c.workspace_id, c.id, c.scope),
+                (kind, ResourceOp::Updated, None, None, Path),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_engine_install_and_a_limit_check_send_cues() {
+        for (t, kind) in [
+            ("/usage/install", "usage_settings"),
+            ("/usage/limits/claude-check/run", "usage_limits"),
+        ] {
+            let c = one(Method::POST, t, t);
+            assert_eq!((c.kind, c.workspace_id, c.id), (kind, None, None), "{t}");
+        }
+        for t in ["/usage/ccusage-check", "/usage/forecast"] {
+            assert!(changes_for(&Method::POST, t, t).is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_repo_rule_changes_the_workspace_context() {
+        for (m, t) in [
+            (Method::POST, "/findings/{id}/repo-rule"),
+            (Method::POST, "/repo-rules/{id}/toggle"),
+            (Method::DELETE, "/repo-rules/{id}"),
+        ] {
+            let c = one(m, t, t);
+            assert_eq!(
+                (c.kind, c.workspace_id, c.id),
+                ("workspace_context", None, None),
+                "{t}"
+            );
         }
     }
 

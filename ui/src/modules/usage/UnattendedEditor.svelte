@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import { api } from '../../lib/api/client';
   import type { UnattendedBudget, UnattendedStatus, UnattendedUpdate } from '../../lib/api/types/usage';
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { guardUnsaved } from '../../lib/leaveGuard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { initialBudget, budgetProblem, budgetTime, readingText, selectedWindow } from './unattendedBudget';
 
   let { onclose }: { onclose: () => void } = $props();
@@ -39,6 +41,30 @@
     draft = { ...(next.config ?? initialBudget()) };
     original = JSON.stringify(draft);
     saveError = '';
+    newer = false;
+  }
+
+  // Saved in another window: the state follows with no loading state, unsaved
+  // edits stay and say so. Under a save or its question here, after it.
+  let newer = $state(false);
+  let owed = $state(false);
+  useResourceSync({ kinds: ['usage_settings'], ignoreOwn: true, refetch: () => follow() });
+  $effect(() => { if (owed && !loading && !saving && !confirming) untrack(() => void follow()); });
+  async function follow(): Promise<void> {
+    owed = loading || saving || confirming;
+    if (owed || !report || destroyed) return;
+    const seq = ++loadSeq;
+    try {
+      const next = await api.get<UnattendedStatus>(path, undefined, { noDedupe: true });
+      if (destroyed || seq !== loadSeq) return;
+      if (saving || confirming) { owed = true; return; }
+      const changed = JSON.stringify(next.config) !== JSON.stringify(report.config);
+      if (changed && !dirty) reset(next);
+      else {
+        report = next;
+        if (changed) newer = true;
+      }
+    } catch { /* what is on screen stays; Refresh reads it */ }
   }
 
   async function refresh() {
@@ -107,6 +133,7 @@
           </div>
           <button class="btn small" disabled={loading || saving || dirty} onclick={refresh}>{loading ? 'Checking…' : 'Refresh'}</button>
         </div>
+        {#if newer}<SavedElsewhere what="The unattended budget" disabled={loading || saving} onshow={() => { if (report) reset(report); }} />{/if}
         <p>{scope}</p>
         {#if rows.length}
           <fieldset disabled={loading || saving}>

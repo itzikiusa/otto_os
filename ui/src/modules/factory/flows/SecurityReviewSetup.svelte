@@ -14,18 +14,21 @@
   import type { LoginTestResult, SecurityResolveResult, SecurityRunConfig, SecurityTarget } from '../../../lib/api/types';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import Modal from '../../../lib/components/Modal.svelte';
+  import Notice from '../../../lib/components/Notice.svelte';
+  import SavedElsewhere from '../../../lib/components/SavedElsewhere.svelte';
   import PathField from '../../../lib/components/PathField.svelte';
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import { confirmer } from '../../../lib/confirm.svelte';
   import { announceShown } from '../../../lib/announce.svelte';
   import { loadErrorText } from '../../../lib/loadError';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import FlowBadge from './FlowBadge.svelte';
   import {
-    CHECKS, LANES, defaultRunConfig, hostOf, isConfirmed, keepSetup, keptSetup, methodsLabel, outwardLines, profileDraft,
+    CHECKS, LANES, defaultRunConfig, followDraft, hostOf, isConfirmed, keepSetup, keptSetup, methodsLabel, outwardLines, profileDraft,
     profileProblem, profileState, profileUpsert, repoFolders, runConfig, startBlock, targetDraft, targetProblem, targetState, targetUpsert,
-    typedHostOk, type ProfileDraft, type TargetDraft,
+    typedHostOk, type FormNote, type ProfileDraft, type TargetDraft,
   } from './securityReview';
 
   interface Props {
@@ -61,6 +64,11 @@
   let confirming = $state<{ target: SecurityTarget; res: SecurityResolveResult; allowPrivate: boolean; typed: string } | null>(null);
   let tests = $state.raw<Record<string, LoginTestResult>>({});
 
+  /** The open form's target or account was changed or deleted in another window. */
+  let formNote = $state<FormNote>(null);
+  /** Picked targets that were deleted in another window, by name. */
+  let gone = $state('');
+
   const picked = $derived(cfg.targets.map((rt) => ({ rt, t: targets.find((t) => t.id === rt.target_id) })).filter((x): x is { rt: typeof x.rt; t: SecurityTarget } => !!x.t));
   const final = $derived(runConfig(cfg, targets, reposFromTargets));
   const block = $derived(loading ? 'Loading targets…' : startBlock(final, targets));
@@ -70,6 +78,7 @@
   let loadReqId = 0;
   async function load(): Promise<void> {
     const reqId = ++loadReqId;
+    followSeq++;
     loading = true;
     error = '';
     try {
@@ -83,15 +92,78 @@
       if (reqId === loadReqId) error = loadErrorText(e);
     } finally {
       if (reqId === loadReqId) loading = false;
+      if (!loading && owed) void follow();
     }
   }
   onMount(() => void load());
+
+  // Another window saved, confirmed, tested or deleted one: read again with no
+  // loading state. Picks, typed text and the step stay; a change under an
+  // action here waits for its end.
+  let followSeq = 0;
+  let owed = false;
+  let actions = 0;
+  useResourceSync({ kinds: ['security_target'], workspaceId: () => workspaceId, ignoreOwn: true, refetch: () => follow() });
+  async function follow(): Promise<void> {
+    owed = busy || loading;
+    if (owed) return;
+    const seq = ++followSeq;
+    const acted = actions;
+    let next: SecurityTarget[];
+    try {
+      next = await listSecurityTargets(workspaceId);
+    } catch {
+      return; // the list stays; the next change or Retry reads it
+    }
+    if (seq !== followSeq) return; // a newer read is on its way
+    if (acted === actions) apply(next);
+    else if (busy) owed = true;
+    else await follow(); // begun before an action here: it would undo its result
+  }
+  function apply(next: SecurityTarget[]): void {
+    const was = targets;
+    targets = next;
+    error = '';
+    const lost = cfg.targets.filter((rt) => !next.some((t) => t.id === rt.target_id));
+    if (lost.length) {
+      gone = lost.map((rt) => was.find((t) => t.id === rt.target_id)?.name ?? 'A target').join(', ');
+      cfg.targets = cfg.targets.filter((rt) => !lost.includes(rt));
+    }
+    if (targetForm?.id) {
+      const id = targetForm.id;
+      const saved = (list: SecurityTarget[]): TargetDraft | null => { const t = list.find((x) => x.id === id); return t ? targetDraft(t) : null; };
+      const f = followDraft(targetForm, formNote, saved(was), saved(next));
+      targetForm = f.draft;
+      formNote = f.note;
+    } else if (profileForm) {
+      const { targetId, draft } = profileForm;
+      const saved = (list: SecurityTarget[]): ProfileDraft | null => { const p = list.find((x) => x.id === targetId)?.profiles.find((x) => x.id === draft.id); return p ? profileDraft(p) : null; };
+      const f = followDraft(draft, formNote, saved(was), saved(next));
+      // Made again, an account needs its secret again.
+      if (f.note === 'deleted') f.draft = { ...f.draft, has_secret: false, username_hint: null };
+      if (!next.some((t) => t.id === targetId)) profileForm = null; // its target is gone, as `gone` says
+      else if (f.draft !== draft) profileForm = { targetId, draft: f.draft };
+      formNote = profileForm ? f.note : null;
+    }
+    // The addresses under review belong to the host as it was.
+    const open = confirming?.target;
+    const now = open && next.find((t) => t.id === open.id);
+    if (open && (!now || isConfirmed(now) || now.base_url !== open.base_url || now.environment !== open.environment || now.unsafe_methods_ok !== open.unsafe_methods_ok)) confirming = null;
+  }
+  function showSaved(): void {
+    const tf = targetForm;
+    const pf = profileForm;
+    if (tf) targetForm = targetDraft(targets.find((t) => t.id === tf.id));
+    else if (pf) profileForm = { targetId: pf.targetId, draft: profileDraft(targets.find((t) => t.id === pf.targetId)?.profiles.find((p) => p.id === pf.draft.id)) };
+    formNote = null;
+  }
 
   const replace = (t: SecurityTarget): void => {
     targets = targets.some((x) => x.id === t.id) ? targets.map((x) => (x.id === t.id ? t : x)) : [...targets, t];
   };
   const isPicked = (id: string): boolean => cfg.targets.some((rt) => rt.target_id === id);
   function togglePick(t: SecurityTarget): void {
+    gone = '';
     if (isPicked(t.id)) cfg.targets = cfg.targets.filter((rt) => rt.target_id !== t.id);
     else {
       const primary = t.profiles.find((p) => p.role === 'primary')?.id ?? null;
@@ -106,6 +178,7 @@
   /** Runs a daemon action; a failure stays on screen at `at` until the next action. */
   async function act(at: string, what: string, fn: () => Promise<void>): Promise<void> {
     busy = true;
+    actions++;
     failure = null;
     try {
       await fn();
@@ -113,14 +186,17 @@
       failure = { at, text: `${what}: ${loadErrorText(e).replace(/^(invalid|conflict|not found):\s*/i, '')}` };
     } finally {
       busy = false;
+      if (owed) void follow();
     }
   }
   function editTarget(t?: SecurityTarget): void {
     failure = null;
+    formNote = null;
     targetForm = targetDraft(t);
   }
   function editProfile(targetId: string, draft: ProfileDraft): void {
     failure = null;
+    formNote = null;
     profileForm = { targetId, draft };
   }
 
@@ -131,6 +207,7 @@
       replace(t);
       if (!d.id) togglePick(t);
       targetForm = null;
+      formNote = null;
     });
 
   async function removeTarget(t: SecurityTarget): Promise<void> {
@@ -166,6 +243,7 @@
       const rt = cfg.targets.find((x) => x.target_id === targetId);
       if (rt && !d.id) rt[p.role] ??= p.id;
       profileForm = null;
+      formNote = null;
     });
 
   async function removeProfile(t: SecurityTarget, id: string, name: string): Promise<void> {
@@ -210,6 +288,10 @@
   {#if failure?.at === at}<p class="srs-err" dir="auto" use:announceShown={{ text: failure.text, assertive: true }} data-testid="srs-error">{failure.text}</p>{/if}
 {/snippet}
 
+{#snippet elsewhere(what: string)}
+  {#if formNote}<SavedElsewhere {what} deleted={formNote === 'deleted'} disabled={busy} onshow={showSaved} />{/if}
+{/snippet}
+
 <Modal title="Set up security review" width={680} height={620} {onclose} dismissable={!busy}>
   <ol class="srs-steps" aria-label="Steps">
     {#each STEPS as s, i (s)}
@@ -218,6 +300,7 @@
   </ol>
 
   <div class="srs" data-testid="security-review-setup">
+    {#if gone}<Notice tone="warn" title="{gone}: deleted elsewhere" testid="srs-gone">No longer part of this review.</Notice>{/if}
     {#if step === 0}
       <fieldset class="srs-group">
         <legend>Checks</legend>
@@ -297,6 +380,7 @@
       {#if targetForm}
         {@const d = targetForm}
         <form class="srs-panel" data-testid="srs-target-form" onsubmit={(e) => { e.preventDefault(); if (!formProblem) void saveTarget(d); }}>
+          {@render elsewhere('This target')}
           <div class="srs-grid">
             <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="svc-gateway" /></label>
             <label class="srs-field"><span>Base URL</span><input class="input" dir="ltr" bind:value={d.base_url} placeholder="https://api.example.com" /></label>
@@ -327,7 +411,7 @@
           {#if formProblem}<p class="srs-dim">{formProblem}</p>{/if}
           {@render fail('target-form')}
           <div class="srs-actions">
-            <button type="button" class="btn small ghost" onclick={() => { targetForm = null; failure = null; }}>Cancel</button>
+            <button type="button" class="btn small ghost" onclick={() => { targetForm = null; formNote = null; failure = null; }}>Cancel</button>
             <button type="submit" class="btn small primary" disabled={busy || !!formProblem} data-testid="srs-target-save">{d.id ? 'Save (needs confirming again)' : 'Add target'}</button>
           </div>
         </form>
@@ -371,6 +455,7 @@
           {#if profileForm?.targetId === t.id}
             {@const d = profileForm.draft}
             <form class="srs-panel" data-testid="srs-profile-form" onsubmit={(e) => { e.preventDefault(); if (!formProblem) void saveProfile(t.id, d); }}>
+              {#if !targetForm}{@render elsewhere('This account')}{/if}
               <div class="srs-grid">
                 <label class="srs-field"><span>Name</span><input class="input" dir="auto" bind:value={d.name} placeholder="alice" /></label>
                 <label class="srs-field"><span>Kind</span>
@@ -421,7 +506,7 @@
               {#if formProblem}<p class="srs-dim">{formProblem}</p>{/if}
               {@render fail(`profile-form:${t.id}`)}
               <div class="srs-actions">
-                <button type="button" class="btn small ghost" onclick={() => { profileForm = null; failure = null; }}>Cancel</button>
+                <button type="button" class="btn small ghost" onclick={() => { profileForm = null; formNote = null; failure = null; }}>Cancel</button>
                 <button type="submit" class="btn small primary" disabled={busy || !!formProblem} data-testid="srs-profile-save">{d.id ? 'Save account' : 'Add account'}</button>
               </div>
             </form>

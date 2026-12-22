@@ -34,7 +34,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { openMemoryReview } from './memoryReview/openMemoryReview';
-  import SavedElsewhere from './SavedElsewhere.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   // ---------------------------------------------------------------------------

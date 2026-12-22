@@ -2239,11 +2239,14 @@ computer) shows in every other client without a reload.
   `mcp_token`, `workflow`,
   `workflow_trigger`, `goal_loop` (the older loops' history: deleted, or
   continued as a goal), `insights_config` (the report schedule and agent),
-  `insight_report`, `room`, `room_recap`, `scheduled_task`, `agent_room` (rooms and their
+  `insight_report`, `self_improvement` (its settings, and a suggested edit
+  approved, rejected or rolled back), `room`, `room_recap`, `room_settings`
+  (connection and local recap engines), `scheduled_task`, `agent_room` (rooms and their
   members), `skill` (the `/library` skills, souls,
   context), `vault`, `vault_docs_run` (docs and refine runs; `id` is the
   vault), `ide_run_config` (environments, attached folders and run configurations),
   `ide_toolchain`, `ide_plugin`, `ide_security` (scans and their settings),
+  `security_target` (a Security Review's targets, their confirmation and accounts),
   `ide_debug_session` (per user), `thread_flow_preset`, `factory_settings`, `plugin`, `user`, `api_token`,
   `settings` (`/settings`, import, PR-review, skill-eval), `db_saved_query`,
   `db_dashboard` (dashboards and widgets), `db_history`, `db_schema`,
@@ -2251,11 +2254,15 @@ computer) shows in every other client without a reload.
   cookie jar was cleared), `snip` (annotated or deleted), `network_profile`,
   `name_theme`,
   `channel` (a workspace's Slack / Telegram / webhook setup), `slack_identity`
-  (your "act as me" tokens and default workspace), `workspace_context`,
+  (your "act as me" tokens and default workspace), `workspace_context` (also a
+  repo rule added, switched or deleted: id-less, its route names no workspace),
   `memory` (remembered material: add, edit, state, forget, merge, import),
   `provider_account`, `share_link` (made, revoked), `email_sender`, `phone`
   (paired devices, serving), `storage` (automatic clean-up settings),
   `database_storage` (compacted, or a compaction scheduled),
+  `telemetry_config` (local diagnostics: collection, retention, analysis),
+  `usage_settings` (budgets, the unattended budget, retention, the engine),
+  `usage_limits` (a login's plan-limit check switched or run),
   `product_story` (a story and everything on its tabs: draft, questions, notes,
   attachments and their pins, transcripts, chats, versions, test cases,
   analyses), `product_learning`, `design_project`, `media_provider` (3D and

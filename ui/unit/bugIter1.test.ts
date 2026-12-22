@@ -878,6 +878,8 @@ test('IdeAttachModal and RoomSettingsModal: overlapping load drops stale earlier
       configured: false,
       relayOnly: false,
       loaded: false,
+      saved: null,
+      newer: null,
       loadErrorText: (e: Error) => e.message,
       api: { get: () => (++rCalls === 1 ? r1d.promise : r2d.promise) },
     },

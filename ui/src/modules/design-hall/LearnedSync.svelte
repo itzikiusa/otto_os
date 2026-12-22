@@ -11,8 +11,9 @@
   $effect(() => {
     const live = pageLiveQuery({
       run: () => reread(),
-      on: ['improvement_approval_pending', 'improvement_updated', 'improvement_run_finished'],
-      match: (ev) => !ev.workspace_id || ev.workspace_id === ws.currentId,
+      // A decision sends the `self_improvement` cue only.
+      on: ['improvement_approval_pending', 'improvement_updated', 'improvement_run_finished', 'resource_changed'],
+      match: (ev) => (ev.type !== 'resource_changed' || ev.kind === 'self_improvement') && (!ev.workspace_id || ev.workspace_id === ws.currentId),
       fallbackMs: 60_000,
       immediate: false,
     }, isPageActive);
