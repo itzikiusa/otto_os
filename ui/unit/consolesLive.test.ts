@@ -358,8 +358,7 @@ test('Jenkins: a background builds read clears the error above the list and repo
   let fail = false;
   const s = componentFunctions(src('modules/ci/jenkins/JenkinsConsole.svelte'), ['loadJobBuilds'], {
     ctrl: { id: 'c' }, selected: 'j', jobSeq: 0, jobView: { builds: [{ number: 1 }] }, jobError: 'timeout', paramsOpen: false, mounted: true, mem: {},
-    buildStore: { number: 1 }, historyStore: { open() {} }, freshJob: () => () => {}, keepJob() {}, isCtrl: () => () => true,
-    loadJob: async () => { s.jobView = { builds: [] }; s.jobError = ''; },
+    buildStore: { number: 1, retryFailed: async () => true }, buildTab: 'log', historyStore: { open() {} }, freshJob: () => () => {}, keepJob() {}, isCtrl: () => () => true, isBuild: () => () => true, onBuildFinished() {},
     jenkinsExtApi: { job: async () => { if (fail) throw new Error('down'); return { builds: [{ number: 2 }] }; } },
   });
   assert.equal(await s.loadJobBuilds(true), true);
@@ -367,11 +366,105 @@ test('Jenkins: a background builds read clears the error above the list and repo
   fail = true;
   assert.equal(await s.loadJobBuilds(true), false);
   assert.equal(s.jobView.builds[0].number, 2);
-  // The first read failed, so there is no job on the page yet: read it again.
-  s.jobView = null;
-  s.jobError = 'timeout';
+});
+
+test('Jenkins: a job opened with a known build recovers by itself after both first reads failed', async () => {
+  let down = true;
+  let builds = 0;
+  class ApiError extends Error { status = 500; }
+  const jenkinsExtApi = {
+    job: async () => { if (down) throw new Error('timeout'); return { builds: [{ number: 7 }] }; },
+    buildHeader: async () => { builds++; if (down) throw new ApiError('timeout'); return { detail: { number: 7, building: false }, stages: { stages: [] } }; },
+  };
+  const { JenkinsBuildStore } = loadSource(src('modules/ci/jenkins/jenkinsBuildStore.svelte.ts'), {
+    '../../../lib/api/client': { ApiError }, '../../../lib/loadError': { loadErrorText: String }, './jenkinsExtApi': { jenkinsExtApi },
+    './jenkinsModel': { landingStage: () => null }, './jenkinsViewState': { setJenkinsViewState() {} },
+  }, {}, { relative: true });
+  const buildStore = new JenkinsBuildStore();
+  const s = componentFunctions(src('modules/ci/jenkins/JenkinsConsole.svelte'), ['loadJobBuilds', 'loadJob'], {
+    ctrl: { id: 'c' }, selected: 'j', jobSeq: 0, jobView: null, jobError: '', paramsOpen: false, mounted: true, mem: { jobs: new Map() }, FRESH_MS: 1000, loadErrorText: String,
+    buildStore, buildTab: 'log', historyStore: { open() {} }, freshJob: () => () => {}, keepJob() {}, isCtrl: () => () => true, isBuild: () => () => true, onBuildFinished() {},
+    openBuild: () => assert.fail('no loading state in the background'), jenkinsExtApi,
+  });
+  // As `selectJob` opens it: the job and its build at the same time.
+  buildStore.prepareOpen('c', 'j', 7, false);
+  await Promise.all([s.loadJob(7, false, true), buildStore.loadBuild('c', 'j', 7, 'log', true, () => true, () => {})]);
+  assert.ok(s.jobError && buildStore.viewError);
+  assert.equal(await s.loadJobBuilds(true), false, 'still down');
+  assert.ok(s.jobError && buildStore.viewError, 'the errors stay on screen meanwhile');
+  down = false;
   assert.equal(await s.loadJobBuilds(true), true);
   assert.ok(s.jobView);
+  assert.equal(s.jobError, '');
+  assert.equal(buildStore.view?.detail.number, 7);
+  assert.equal(buildStore.viewError, '');
+
+  // Only the build refused: tried again and reported; a build that is gone is not asked again.
+  buildStore.view = null;
+  buildStore.viewError = 'timeout';
+  jenkinsExtApi.buildHeader = async () => { builds++; throw new ApiError('denied'); };
+  assert.equal(await s.loadJobBuilds(true), false);
+  buildStore.missing = true;
+  builds = 0;
+  assert.equal(await s.loadJobBuilds(true), true);
+  assert.equal(builds, 0);
+});
+
+test('Jenkins: a background read waits for Jenkins, never for the saved copy, so its failure is reported', async () => {
+  type Opts = { folder?: string; onFresh?: (p: Promise<unknown>) => void };
+  let refused = '';
+  let loud = 0;
+  const reads: string[] = [];
+  const s = jenkinsTree(async (_id, o: Opts) => {
+    reads.push(o.folder ?? '/');
+    if (o.onFresh) loud++; // answered from the saved copy, whatever Jenkins says
+    else if (refused === (o.folder ?? '/')) throw new Error('refused');
+    return o.folder ? { jobs: [job(`${o.folder}/1`)], has_more: false } : { jobs: [folder('a', [folder('a/b')])], has_more: false };
+  });
+  await s.load('c', () => true);
+  await s.expand('c', s.tree[0].children[0], () => true);
+  assert.equal(loud, 2, 'the page paints from the saved copy');
+  refused = '/';
+  assert.equal(await s.refresh('c', () => true, null), false);
+  // One refused folder does not slow the tree, only itself: asked after 1, 2 and 4 refreshes.
+  refused = 'a/b';
+  reads.length = 0;
+  for (let i = 0; i < 7; i++) assert.equal(await s.refresh('c', () => true, null), true);
+  assert.equal(reads.filter((r) => r === '/').length, 7);
+  assert.equal(reads.filter((r) => r === 'a/b').length, 3);
+  assert.equal(s.tree[0].children[0].children.length, 1, 'its last jobs stay');
+  assert.equal(loud, 2);
+
+  let onFresh: unknown = 'not read';
+  const c = componentFunctions(src('modules/ci/jenkins/JenkinsConsole.svelte'), ['loadJobBuilds'], {
+    ctrl: { id: 'c' }, selected: 'j', jobSeq: 0, jobView: { builds: [{ number: 1 }] }, jobError: '', paramsOpen: false, mounted: true, mem: {},
+    buildStore: { number: 1, retryFailed: async () => true }, buildTab: 'log', historyStore: { open() {} }, freshJob: () => () => {}, keepJob() {}, isCtrl: () => () => true, isBuild: () => () => true, onBuildFinished() {},
+    jenkinsExtApi: { job: async (_id: string, _job: string, f: unknown) => { onFresh = f; return { builds: [{ number: 1 }] }; } },
+  });
+  await c.loadJobBuilds(true);
+  assert.equal(onFresh, undefined);
+  await c.loadJobBuilds();
+  assert.equal(typeof onFresh, 'function');
+});
+
+test('Jenkins: a background refresh reads each open folder once, however many finish before the others', async () => {
+  const n = 6;
+  const reads: string[] = [];
+  const gates: Array<() => void> = [];
+  const s = jenkinsTree((_id, o) => {
+    if (!o.folder) return Promise.resolve({ jobs: Array.from({ length: n }, (_, i) => folder('f' + i)), has_more: false });
+    reads.push(o.folder);
+    return new Promise((r) => gates.push(() => r({ jobs: [], has_more: false })));
+  });
+  await s.load('c', () => true);
+  for (let i = 0; i < n; i++) s.open.add('f' + i);
+  await s.refresh('c', () => true, null);
+  while (gates.length) {
+    gates.shift()!();
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.deepEqual(reads.sort(), ['f0', 'f1', 'f2', 'f3', 'f4', 'f5']);
+  assert.equal(s.folderLoading.size, 0);
 });
 
 test('GitHub: failed background reads of workflows and run details are reported', async () => {

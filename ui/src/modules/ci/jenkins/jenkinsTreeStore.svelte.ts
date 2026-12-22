@@ -22,6 +22,9 @@ export class JenkinsTreeStore {
   /** Reads (tree, job) answered from the daemon's saved copy whose Jenkins answer is on its way. */
   refreshing = $state(0);
   private seq = 0;
+  /** Folders a background refresh is reading now, and the refreshes to sit out after failures. */
+  private quietReads = new Set<string>();
+  private refused = new Map<string, { failures: number; skip: number }>();
   /** The whole tree (4 levels) was read for the filter on this controller. */
   deep = false;
 
@@ -37,6 +40,8 @@ export class JenkinsTreeStore {
     this.open.clear();
     this.folderLoading.clear();
     this.folderErrors = {};
+    this.quietReads = new Set();
+    this.refused.clear();
   }
 
   private clearFolderError(full: string): void {
@@ -46,7 +51,8 @@ export class JenkinsTreeStore {
     this.folderErrors = next;
   }
 
-  /** `quiet`: a background re-read — no loading or "refreshing…" mark. */
+  /** `quiet`: a background re-read — no loading or "refreshing…" mark, and
+   *  Jenkins' own answer (never the saved copy), so a failure shows as one. */
   async load(ctrlId: string, isCurrent: () => boolean, depth?: number, quiet = false): Promise<PagedJenkinsJob[] | null> {
     const my = ++this.seq;
     if (!quiet) this.loading = this.tree.length === 0;
@@ -54,7 +60,7 @@ export class JenkinsTreeStore {
     try {
       const page = await jenkinsExtApi.jobsPage(ctrlId, {
         depth: depth || undefined,
-        onFresh: (fresh) => this.follow(fresh, (p) => current() && this.applyRoot(p, ctrlId, isCurrent, quiet), quiet),
+        onFresh: quiet ? undefined : (fresh) => this.follow(fresh, (p) => current() && this.applyRoot(p, ctrlId, isCurrent)),
       });
       if (!current()) return null;
       return this.applyRoot(page, ctrlId, isCurrent, quiet);
@@ -68,14 +74,14 @@ export class JenkinsTreeStore {
 
   /** The saved copy's Jenkins answer, once it lands (a swap in place: open
    *  folders, selection and scroll stay); `refreshing` meanwhile. */
-  follow<T>(fresh: Promise<T>, apply: (v: T) => void, quiet = false): void {
-    if (!quiet) this.refreshing++;
-    fresh.then(apply, () => {}).finally(() => { if (!quiet) this.refreshing--; });
+  follow<T>(fresh: Promise<T>, apply: (v: T) => void): void {
+    this.refreshing++;
+    fresh.then(apply, () => {}).finally(() => this.refreshing--);
   }
 
   /** The console's background re-read: the tree and what the root read does
    *  not reach (it stops two levels down) — open deeper folders and `selected`'s.
-   *  False when the tree could not be read. */
+   *  False when the tree could not be read; a folder that fails slows only itself. */
   async refresh(ctrlId: string, isCurrent: () => boolean, selected: string | null): Promise<boolean> {
     if (this.loading || this.rootLoadingMore || this.folderLoading.size) return true;
     if (!(await this.load(ctrlId, isCurrent, undefined, true))) return !isCurrent() || !this.error;
@@ -131,7 +137,12 @@ export class JenkinsTreeStore {
 
   async loadFolder(ctrlId: string, node: PagedJenkinsJob, isCurrent: () => boolean, quiet = false): Promise<void> {
     if (this.folderLoading.has(node.full_name)) return;
-    if (!quiet) {
+    const quietReads = this.quietReads; // another controller's reads get their own set
+    if (quiet) {
+      const wait = this.refused.get(node.full_name);
+      if (quietReads.has(node.full_name) || (wait && wait.skip-- > 0)) return;
+      quietReads.add(node.full_name);
+    } else {
       this.folderLoading.add(node.full_name);
       this.clearFolderError(node.full_name);
     }
@@ -152,23 +163,29 @@ export class JenkinsTreeStore {
       j.children = merged;
       this.tree = [...this.tree];
       this.clearFolderError(node.full_name);
+      this.refused.delete(node.full_name);
       this.loadOpen(ctrlId, isCurrent, quiet, true);
     };
     try {
       const page = await jenkinsExtApi.jobsPage(ctrlId, {
         folder: node.full_name,
         depth: 2,
-        onFresh: (fresh) => this.follow(fresh, (p) => isCurrent() && apply(p), quiet),
+        onFresh: quiet ? undefined : (fresh) => this.follow(fresh, (p) => isCurrent() && apply(p)),
       });
       if (!isCurrent()) return;
       apply(page);
     } catch (e) {
+      if (isCurrent() && quiet) {
+        const failures = (this.refused.get(node.full_name)?.failures ?? 0) + 1;
+        this.refused.set(node.full_name, { failures, skip: Math.min(2 ** failures, 8) - 1 });
+      }
       // In the background an error already shown stays as it is.
       if (isCurrent() && (!quiet || (!node.children && !this.folderErrors[node.full_name]))) {
         this.folderErrors = { ...this.folderErrors, [node.full_name]: loadErrorText(e) };
       }
     } finally {
-      if (isCurrent() && !quiet) this.folderLoading.delete(node.full_name);
+      if (quiet) quietReads.delete(node.full_name);
+      else if (isCurrent()) this.folderLoading.delete(node.full_name);
     }
   }
 
