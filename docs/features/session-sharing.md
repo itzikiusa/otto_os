@@ -107,7 +107,8 @@ never your login token.
 ## 6. Manage & revoke shares
 
 The Share modal lists the session's active (live, non-revoked) shares — each with
-its `token_prefix`, label, role, and relative expiry:
+its `token_prefix`, label, role, and relative expiry. A link made or revoked in
+another window or on your phone shows while the dialog is open:
 
 - **Revoke one** — removes that link.
 - **Revoke all** — removes every share you own.
