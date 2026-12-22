@@ -1440,7 +1440,7 @@
   .set-toggle { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .set-toggle-text { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
   .set-label { min-width: 150px; }
-  .set-control { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .set-control { display: inline-flex; min-width: 0; max-width: 100%; align-items: center; gap: 8px; flex-wrap: wrap; }
   .set-num { width: 110px; }
   .set-select { min-width: 0; max-width: min(300px, 100%); }
   .set-unit { font-size: var(--fs-xs); color: var(--text-dim); }
