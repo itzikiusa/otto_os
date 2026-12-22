@@ -3,15 +3,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use otto_core::api::BranchInfo;
 use otto_core::domain::{Capability, Feature, Repo, SCRATCH_WORKSPACE_ID, User, WorkspaceRole};
 use otto_core::{Error, Id, Result, paths, secret_paths};
 use otto_flows::factory_hooks::{self as hooks, Reach};
 use otto_state::{GrantsRepo, WorkspacesRepo};
 
+use crate::scan::Search;
 use crate::service::Factory;
 use crate::types::*;
 
+/// The most branches the picker lists of one repository, and its wait.
+const MAX_BRANCHES: usize = 2_000;
+const BRANCHES_WAIT: Duration = Duration::from_secs(10);
+/// How long the known repositories' folders are looked at.
+const CHECK_WAIT: Duration = Duration::from_secs(3);
 /// A folder with more repositories than this is not one piece of work.
 const MAX_NESTED: usize = 20;
 
@@ -301,28 +309,13 @@ impl Factory {
                 }
             }
         }
-        // One entry per folder, the workspace's own first; a folder that is
-        // gone is left out.
-        let mut listed = tokio::task::spawn_blocking(move || {
-            let mut seen = HashSet::new();
-            listed.retain_mut(|r| {
-                let Ok(path) = Path::new(&r.path).canonicalize() else {
-                    return false;
-                };
-                r.path = path.to_string_lossy().into_owned();
-                path.is_dir() && seen.insert(path)
-            });
-            listed
-        })
-        .await
-        .map_err(|e| Error::Internal(format!("listing repositories: {e}")))?;
-        let (mut roots, mut truncated) = (Vec::new(), false);
+        let mut listed = still_there(listed).await;
+        let mut searched = None;
         if browse {
-            roots = self.search_roots(wid, &listed).await?;
-            let found = self.scanner.find(roots.clone()).await;
-            truncated = found.truncated;
+            let search = self.search_of(who, wid, &listed).await?;
+            let answer = self.scanner.find(search).await;
             let known: HashSet<String> = listed.iter().map(|r| r.path.clone()).collect();
-            for path in &found.repos {
+            for path in &answer.found.repos {
                 let path = path.to_string_lossy().into_owned();
                 if !known.contains(&path) {
                     listed.push(FactoryRepo {
@@ -335,64 +328,198 @@ impl Factory {
                     });
                 }
             }
+            searched = Some(answer);
         }
         let used: HashMap<_, _> = self.store.last_used().await?.into_iter().collect();
         for r in &mut listed {
             r.last_used_at = used.get(&r.path).copied();
         }
-        let q = q.trim().to_lowercase();
-        if !q.is_empty() {
-            let has = |text: &str| text.to_lowercase().contains(&q);
-            listed.retain(|r| has(&r.name) || has(&r.path));
-        }
-        listed.sort_by_cached_key(|r| {
+        let words = Words::of(q);
+        let mut ranked: Vec<(u8, FactoryRepo)> = (listed.into_iter())
+            .filter_map(|r| words.rank(&r.name, &r.path).map(|rank| (rank, r)))
+            .collect();
+        ranked.sort_by_cached_key(|(rank, r)| {
             (
+                *rank,
                 std::cmp::Reverse(r.last_used_at),
                 r.source,
                 r.name.to_lowercase(),
                 r.path.clone(),
             )
         });
-        truncated |= listed.len() > limit;
-        listed.truncate(limit);
-        Ok(FactoryRepos {
-            repos: listed,
-            scanning: false,
-            truncated,
-            roots: (roots.iter())
+        let cut = ranked.len() > limit;
+        ranked.truncate(limit);
+        let shown = |paths: &[PathBuf]| -> Vec<String> {
+            (paths.iter())
                 .map(|r| r.to_string_lossy().into_owned())
-                .collect(),
+                .collect()
+        };
+        let found = searched.as_ref().map(|a| a.found.as_ref());
+        Ok(FactoryRepos {
+            repos: ranked.into_iter().map(|(_, r)| r).collect(),
+            scanning: searched.as_ref().is_some_and(|a| a.scanning),
+            truncated: cut || found.is_some_and(|f| f.truncated),
+            roots: found.map(|f| shown(&f.roots)).unwrap_or_default(),
+            not_searched: found.map(|f| shown(&f.guarded)).unwrap_or_default(),
         })
     }
 
-    /// The folders searched on disk: the workspace's own, the ones holding a
-    /// known repository, and the extra ones from the settings.
-    async fn search_roots(&self, wid: &Id, listed: &[FactoryRepo]) -> Result<Vec<PathBuf>> {
-        let root = WorkspacesRepo::new(self.ctx.pool())
-            .get(wid)
-            .await?
-            .root_path;
-        let extra = self.store.settings(wid).await?.scan_roots;
-        let parents: Vec<PathBuf> = (listed.iter())
-            .filter_map(|r| Path::new(&r.path).parent().map(Path::to_path_buf))
-            .collect();
-        let resolve = move || {
-            let home = secret_paths::home_dir().and_then(|h| h.canonicalize().ok());
-            let mut roots: Vec<PathBuf> = std::iter::once(PathBuf::from(root))
-                .chain(parents)
-                .chain(extra.into_iter().map(PathBuf::from))
-                .filter_map(|p| p.canonicalize().ok())
-                // `/tmp`, `/Users`, … are not somewhere people keep projects;
-                // the home folder is.
-                .filter(|p| home.as_ref() == Some(p) || !paths::is_broad_non_project_root(p))
-                .filter(|p| p.is_dir() && !secret_paths::in_protected_dir(p))
-                .collect();
-            roots.sort();
-            roots.dedup();
-            roots
+    /// Where to search the disk: the workspace's folder, the ones holding a
+    /// known repository and the extra ones from the settings. For a person at
+    /// this Mac also the folders of the other workspaces they can open, and
+    /// the home folder.
+    async fn search_of(&self, who: Asker<'_>, wid: &Id, listed: &[FactoryRepo]) -> Result<Search> {
+        let workspaces = WorkspacesRepo::new(self.ctx.pool());
+        let home = match FAKE_HOME.get() {
+            Some(home) => Some(home.clone()),
+            None => secret_paths::home_dir(),
         };
-        tokio::task::spawn_blocking(resolve)
+        let mut roots = vec![PathBuf::from(workspaces.get(wid).await?.root_path)];
+        roots.extend(
+            (listed.iter()).filter_map(|r| Path::new(&r.path).parent().map(Path::to_path_buf)),
+        );
+        if who.person {
+            let seen = workspaces
+                .ids_for_role(who.user, WorkspaceRole::Viewer)
+                .await?;
+            let seen: HashSet<Id> = seen.into_iter().collect();
+            let all = workspaces.list_active(false).await?;
+            roots.extend(
+                (all.into_iter())
+                    .filter(|w| w.id != SCRATCH_WORKSPACE_ID && seen.contains(&w.id))
+                    .map(|w| PathBuf::from(w.root_path)),
+            );
+            roots.extend(home.clone());
+        }
+        roots.sort();
+        roots.dedup();
+        let named = self.store.settings(wid).await?.scan_roots;
+        Ok(Search {
+            roots,
+            named: named.into_iter().map(PathBuf::from).collect(),
+            home,
+            skip: vec![hooks::worktrees_dir(self.flows()).to_path_buf()],
+        })
+    }
+
+    /// The branches of the repository that holds `path`, for a person who has
+    /// not registered it. The folder rules are a create's; nothing is written.
+    pub async fn branches(&self, who: Asker<'_>, wid: &Id, path: &str) -> Result<Vec<BranchInfo>> {
+        let place = self.place(who, wid, None, Some(path)).await?;
+        let place = place.ok_or_else(|| Error::Invalid("`path` names no folder".into()))?;
+        if let Some(folder) = place.folder {
+            return Err(Error::Invalid(format!(
+                "{folder} is not in Git, so it has no branches"
+            )));
+        }
+        let git = otto_git::local::LocalGit::new(&place.cwd);
+        let mut branches = tokio::time::timeout(BRANCHES_WAIT, git.branches())
             .await
-            .map_err(|e| Error::Internal(format!("resolving the searched folders: {e}")))
+            .map_err(|_| Error::Upstream(format!("Git did not answer in {}", place.cwd)))??;
+        if branches.len() > MAX_BRANCHES {
+            branches.sort_by_key(|b| !b.is_current);
+            branches.truncate(MAX_BRANCHES);
+        }
+        Ok(branches)
+    }
+}
+
+/// Another home folder for the tests' searches, which must not walk the real
+/// one of whoever runs them.
+static FAKE_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn search_home_for_tests(home: PathBuf) {
+    let _ = FAKE_HOME.set(home);
+}
+
+/// One entry per folder, the first one's; a folder that is gone is left out.
+/// One on another volume is taken as it is stored: asking a dead mount hangs.
+async fn still_there(listed: Vec<FactoryRepo>) -> Vec<FactoryRepo> {
+    let stored = listed.clone();
+    let check = tokio::task::spawn_blocking(move || {
+        let mut listed = listed;
+        let mut seen = HashSet::new();
+        listed.retain_mut(|r| {
+            let path = PathBuf::from(&r.path);
+            if crate::scan::on_other_volume(&path) {
+                return seen.insert(path);
+            }
+            let Ok(path) = path.canonicalize() else {
+                return false;
+            };
+            r.path = path.to_string_lossy().into_owned();
+            path.is_dir() && seen.insert(path)
+        });
+        listed
+    });
+    match tokio::time::timeout(CHECK_WAIT, check).await {
+        Ok(Ok(listed)) => listed,
+        _ => stored,
+    }
+}
+
+/// The words of a search, in lower case.
+struct Words(Vec<String>);
+
+impl Words {
+    fn of(q: &str) -> Self {
+        Self(q.split_whitespace().map(str::to_lowercase).collect())
+    }
+
+    /// How well a repository matches, best first: its name starts with one of
+    /// the words and has them all, has them all, has some, or only its path
+    /// does. `None` when a word is in neither.
+    fn rank(&self, name: &str, path: &str) -> Option<u8> {
+        let name = name.to_lowercase();
+        let path = path.to_lowercase();
+        // `/Users/me` is in every path: only a word that is a path sees it.
+        let home = secret_paths::home_dir().map(|h| h.to_string_lossy().to_lowercase());
+        let below = (home.as_deref()).and_then(|h| path.strip_prefix(h));
+        let below = below.unwrap_or(&path);
+        let has = |w: &String| {
+            name.contains(w) || below.contains(w) || (w.contains('/') && path.contains(w))
+        };
+        if !self.0.iter().all(has) {
+            return None;
+        }
+        let in_name = self.0.iter().filter(|w| name.contains(*w)).count();
+        let starts = self.0.iter().any(|w| name.starts_with(w));
+        Some(match in_name {
+            n if n == self.0.len() && (starts || n == 0) => 0,
+            n if n == self.0.len() => 1,
+            0 => 3,
+            _ => 2,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_match_in_any_order_and_the_name_counts_more() {
+        let repos = [
+            ("payments", "/w/checkout/gate/payments"),
+            ("my-gate-checkout", "/w/my-gate-checkout"),
+            ("gate", "/w/checkout/gate"),
+            ("checkout-gate", "/w/checkout-gate"),
+            ("checkout", "/w/checkout"),
+        ];
+        let find = |q: &str| {
+            let words = Words::of(q);
+            let mut hits: Vec<(u8, &str)> = (repos.iter())
+                .filter_map(|(name, path)| Some((words.rank(name, path)?, *name)))
+                .collect();
+            hits.sort();
+            hits.into_iter().map(|(_, name)| name).collect::<Vec<_>>()
+        };
+        let both = ["checkout-gate", "my-gate-checkout", "gate", "payments"];
+        assert_eq!(find("checkout gate"), both);
+        assert_eq!(find("  GATE   Checkout "), both);
+        assert_eq!(find("/w/checkout-gate"), ["checkout-gate"]);
+        assert_eq!(find("checkout zebra"), Vec::<&str>::new());
+        assert_eq!(find("").len(), repos.len());
     }
 }

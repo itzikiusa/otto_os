@@ -30,6 +30,8 @@ struct Agent {
     broken: std::sync::atomic::AtomicBool,
     /// Every turn asks the person something.
     asks: std::sync::atomic::AtomicBool,
+    /// Every turn builds something real instead (see [`build`]).
+    builds: Mutex<Option<Second>>,
     /// How long a start takes before its run is stored.
     slow: Mutex<Duration>,
 }
@@ -57,6 +59,20 @@ impl FlowAgentExecutor for Agent {
             .lock()
             .unwrap()
             .push((turn.run.id.clone(), turn.cwd.clone()));
+        let builds = *self.builds.lock().unwrap();
+        if let Some(second) = builds {
+            let reply = build(&turn, second);
+            if reply.is_null() && second == Second::Fails {
+                return Err(Error::Upstream("the second task broke".into()));
+            } else if reply.is_null() {
+                cancel.cancelled().await;
+                return Err(Error::Conflict("cancelled".into()));
+            }
+            return Ok(AgentOutput {
+                reply: reply.to_string(),
+                ..AgentOutput::default()
+            });
+        }
         if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Invalid("the agent broke".into()));
         }
@@ -76,6 +92,70 @@ impl FlowAgentExecutor for Agent {
             ..AgentOutput::default()
         })
     }
+}
+
+/// How the second of a build's two tasks goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Second {
+    Works,
+    Fails,
+    Hangs,
+}
+
+/// A planned change by role: the first task changes, adds, deletes and
+/// renames a file; the second adds one, or (null) never answers.
+fn build(turn: &FlowTurn, second: Second) -> Value {
+    use otto_flows::types::AgentRole;
+    let has = |text: &str| turn.prompt.contains(text);
+    match turn.role {
+        AgentRole::Planner if turn.label.contains("list") || has("owned_files") => json!({
+        "checklist": [{"title": "It works"}],
+        "tasks": [
+            {"title": "First", "description": "do the first job",
+             "owned_files": ["kept.txt", "new.txt", "gone.txt", "old.txt", "moved.txt"]},
+            {"title": "Second", "description": "do the second job", "depends_on": [0],
+             "owned_files": ["second.txt"]},
+        ]}),
+        AgentRole::Planner => json!({"summary": "Change the kept file and move the old one."}),
+        AgentRole::Implementer if has("do the second job") && !has("do the first job") => {
+            if second != Second::Works {
+                return Value::Null;
+            }
+            std::fs::write(turn.cwd.join("second.txt"), "2\n").unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+            std::fs::write(turn.cwd.join("new.txt"), "a\nb\n").unwrap();
+            std::fs::remove_file(turn.cwd.join("gone.txt")).unwrap();
+            std::fs::rename(turn.cwd.join("old.txt"), turn.cwd.join("moved.txt")).unwrap();
+            json!({"summary": "done"})
+        }
+        AgentRole::Skeptic if has("Independently validate") => {
+            let claims = turn.prompt.lines().filter(|l| l.starts_with("[{"));
+            let claims = claims.filter_map(|l| serde_json::from_str::<Vec<Value>>(l).ok());
+            let claims = claims.last().expect("the findings");
+            let verified = |c: &Value| json!({"id": c["id"], "status": "verified", "note": "seen"});
+            json!({"verifications": claims.iter().map(verified).collect::<Vec<_>>()})
+        }
+        AgentRole::LensReviewer => json!({"findings": [{
+            "lens": "correctness", "severity": "minor", "title": "Loud", "file_path": "kept.txt",
+            "line_start": 2, "claim": "It shouts", "evidence": "kept.txt line 2"}]}),
+        _ => json!({"summary": "done"}),
+    }
+}
+
+/// The home folder every search here sees instead of the real one: a
+/// repository straight in it, and one in a folder macOS guards.
+fn home() -> &'static Path {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        git_repo(&home.join("solo"));
+        git_repo(&home.join("Documents/guarded"));
+        otto_factory::search_home_for_tests(home.clone());
+        home
+    })
 }
 
 struct Host {
@@ -140,6 +220,7 @@ impl Host {
     }
 
     async fn in_dir(temp: tempfile::TempDir) -> Self {
+        home();
         let dir = temp.path().canonicalize().unwrap();
         let pool = otto_state::open(&dir.join("f.db")).await.unwrap();
         let agent = Arc::new(Agent {
@@ -148,6 +229,7 @@ impl Host {
             refuse: Mutex::default(),
             broken: Default::default(),
             asks: Default::default(),
+            builds: Mutex::default(),
             slow: Mutex::default(),
         });
         let (base, flows, server) = serve(&pool, &dir, &agent).await;
@@ -977,9 +1059,44 @@ async fn the_picker_lists_this_workspace_the_others_and_the_disk() {
             entry("app", "workspace", true),
             entry("lib", "other_workspace", false),
             entry("app2", "disk", false),
+            entry("solo", "disk", false),
             entry("tool", "disk", false),
         ]
     );
+    let folder = |path: &Path| json!(path);
+    let roots = all["roots"].as_array().unwrap();
+    for root in [
+        &h.dir.join("ws"),
+        &h.dir.join("extra"),
+        &h.dir.join("other"),
+    ] {
+        assert!(roots.contains(&folder(root)), "{roots:?}");
+    }
+    assert!(roots.contains(&folder(home())), "{roots:?}");
+    assert_eq!(
+        all["not_searched"],
+        json!([folder(&home().join("Documents"))])
+    );
+    // A phone gets the folders around what is registered, not the home one.
+    let (_, phone) = h
+        .send(
+            &h.phone().await,
+            Method::GET,
+            &h.in_ws("repos"),
+            Value::Null,
+        )
+        .await;
+    assert!(!listed(&phone).contains(&entry("solo", "disk", false)));
+    assert!(listed(&phone).contains(&entry("app2", "disk", false)));
+    // Words in any order, the name before the path.
+    git_repo(&h.dir.join("extra/gate"));
+    git_repo(&h.dir.join("extra/checkout-gate"));
+    let words = async |q: &str| {
+        let path = h.in_ws(&format!("repos?q={q}"));
+        listed(&h.ok(Method::GET, &path, Value::Null).await)
+    };
+    assert_eq!(words("tool%20deep").await, [entry("tool", "disk", false)]);
+    assert_eq!(words("tool%20nowhere").await, []);
     assert!(all["repos"][0]["last_used_at"].is_string());
     assert_eq!(all["repos"][1]["workspace_name"], "Other");
     assert_eq!(all["scanning"], false);
@@ -1001,6 +1118,77 @@ async fn the_picker_lists_this_workspace_the_others_and_the_disk() {
         assert_eq!(listed(&got), [entry("app", "workspace", true)]);
         assert_eq!(got["roots"], json!([]));
     }
+}
+
+#[tokio::test]
+async fn branches_of_a_picked_folder_are_listed_without_registering_it() {
+    let h = Host::new().await;
+    let lib = h.dir.join("elsewhere/lib");
+    git_repo(&lib);
+    git(&lib, &["branch", "feature/x"]);
+    std::fs::create_dir_all(lib.join("src")).unwrap();
+    // Nothing its own configuration names is run.
+    let ran = h.dir.join("ran");
+    let run = format!("touch {}", ran.display());
+    git(&lib, &["config", "alias.branch", &format!("!{run}")]);
+    for key in [
+        "core.fsmonitor",
+        "core.pager",
+        "pager.branch",
+        "core.sshCommand",
+    ] {
+        git(&lib, &["config", key, &run]);
+    }
+    let ask = async |who: &str, path: &Path| {
+        let path = h.in_ws(&format!("branches?path={}", path.display()));
+        h.send(who, Method::GET, &path, Value::Null).await
+    };
+    let _ = std::fs::remove_file(&ran);
+    for folder in [lib.clone(), lib.join("src")] {
+        let (status, got) = ask(&h.me, &folder).await;
+        assert_eq!(status, 200, "{got}");
+        assert_eq!(
+            got,
+            json!([
+                {"name": "feature/x", "is_current": false, "upstream": null},
+                {"name": "main", "is_current": true, "upstream": null},
+            ])
+        );
+    }
+    assert!(
+        !ran.exists(),
+        "the repository's configuration ran a program"
+    );
+    let repos: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repos")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(repos, 1, "only the harness's own");
+    // The rules of a create.
+    let secret = h.dir.join("elsewhere/.ssh");
+    git_repo(&secret);
+    otto_core::secret_paths::protect_dir_for_tests(&secret);
+    std::fs::create_dir_all(h.dir.join("elsewhere/plain")).unwrap();
+    for (folder, status, says) in [
+        (secret, 403, "holds credentials"),
+        (h.dir.join("elsewhere/gone"), 400, "no folder at"),
+        (h.dir.join("elsewhere/plain"), 400, "is not in Git"),
+        (PathBuf::from("/"), 403, "is not one project"),
+    ] {
+        let (got, said) = ask(&h.me, &folder).await;
+        assert_eq!(got, status, "{said}");
+        assert!(said["message"].as_str().unwrap().contains(says), "{said}");
+    }
+    let viewer = h
+        .user("viewer", Some(WorkspaceRole::Viewer), Capability::Edit)
+        .await;
+    let looker = h
+        .user("looker", Some(WorkspaceRole::Editor), Capability::View)
+        .await;
+    for who in [viewer, looker, h.agent_token().await] {
+        assert_eq!(ask(&who, &lib).await.0, 403);
+    }
+    assert_eq!(ask(&h.phone().await, &lib).await.0, 200, "as in a create");
 }
 
 #[tokio::test]
@@ -1192,7 +1380,8 @@ async fn an_item_whose_run_was_cleaned_up_settles_and_frees_its_slot() {
         let next = h.create("next", json!({})).await;
         let next = next["id"].as_str().unwrap();
         h.agent.permits.add_permits(1);
-        h.until_state(&id, "needs_you").await;
+        // The pump of the item that just ended may be the one to start it.
+        let item = h.until_state(&id, "needs_you").await;
         asks(false);
         assert_eq!(h.item(next).await["position"], 1, "it keeps its slot");
         // What Settings → Storage does; it tells nobody.
@@ -1760,6 +1949,158 @@ async fn a_flow_run_without_an_item_tells_who_started_it() {
     assert_eq!(status, 200, "{said}");
     settle().await;
     assert_eq!(notices().await, [told(true), broke]);
+}
+
+#[tokio::test]
+async fn a_settled_run_still_shows_what_it_changed() {
+    let mut h = Host::new().await;
+    let repo = PathBuf::from(&h.repo.path);
+    for (file, text) in [
+        ("kept.txt", "one\ntwo\nthree\n"),
+        ("gone.txt", "gone\n"),
+        ("old.txt", "moved\naround\n"),
+    ] {
+        std::fs::write(repo.join(file), text).unwrap();
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "files"]);
+    let mut config = writing();
+    config["steps"] = json!([
+        ("plan", "plan"),
+        ("list", "task_list"),
+        ("build", "implement"),
+        ("review", "full_review"),
+        ("summary", "final_summary"),
+    ]
+    .map(
+        |(key, kind)| json!({"key": key, "title": key, "kind": kind, "enabled": true,
+        "skippable": true, "delegate_to_ai": false, "multi_model": false, "budget_secs": 0,
+        "description": ""})
+    ));
+    for (key, value) in [
+        ("max_worktrees", json!(1)),
+        ("max_parallel_agents", json!(1)),
+        ("review_fix_iterations", json!(0)),
+        ("review_lenses", json!(["correctness"])),
+        ("require_build_gate_before_review", json!(false)),
+    ] {
+        config[key] = value;
+    }
+    let first = json!([
+        ["gone.txt", "deleted", 0, 1],
+        ["kept.txt", "modified", 1, 1],
+        ["moved.txt", "added", 2, 0],
+        ["new.txt", "added", 2, 0],
+        ["old.txt", "deleted", 0, 2],
+    ]);
+    let listed = |item: &Value| -> Value {
+        let files = item["changes"]["files"].as_array().unwrap();
+        let row = |f: &Value| json!([f["path"], f["status"], f["additions"], f["deletions"]]);
+        files.iter().map(row).collect()
+    };
+    let settled = async |h: &Host, id: &str| {
+        let own = h.dir.join("otto-runs/thread-flow-worktrees");
+        let item = h.item(id).await;
+        let run = item["flow_run_id"].as_str().unwrap();
+        for _ in 0..200 {
+            if !own.join(run).exists() {
+                return h.item(id).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let left = h.item(id).await;
+        panic!(
+            "its worktree is still there: {} {}",
+            left["now"], left["gates"]
+        );
+    };
+
+    *h.agent.builds.lock().unwrap() = Some(Second::Works);
+    let item = h.create("works", json!({"config": config})).await;
+    let id = item["id"].as_str().unwrap().to_string();
+    let gate = |item: &Value, kind: &str| {
+        let gates = item["gates"].as_array().unwrap();
+        let open = |g: &&Value| g["kind"] == kind && g["status"] == "open";
+        gates
+            .iter()
+            .find(open)
+            .map(|g| g["id"].as_str().unwrap().to_string())
+    };
+    let asks = h
+        .until(&id, "its check", |i| gate(i, "check_decision").is_some())
+        .await;
+    let path = format!(
+        "/factory/items/{id}/gates/{}",
+        gate(&asks, "check_decision").unwrap()
+    );
+    h.ok(Method::POST, &path, json!({"action": "skip"})).await;
+    // What the person has meanwhile in their own checkout is not the run's.
+    std::fs::write(repo.join("kept.txt"), "mine\nmine\nmine\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "mine\n").unwrap();
+    let mut all = first.clone();
+    all.as_array_mut()
+        .unwrap()
+        .push(json!(["second.txt", "added", 1, 0]));
+    for restarted in [false, true] {
+        if restarted {
+            let flows = h.restart().await;
+            flows.spawn_recover_stale_runs();
+        }
+        let item = settled(&h, &id).await;
+        assert_eq!(listed(&item), all, "{item}");
+        assert_eq!(item["changes"]["additions"], 6);
+        assert_eq!(item["changes"]["missing"], Value::Null);
+        let finding = &item["findings"][0];
+        assert_eq!(finding["file"], "kept.txt", "{item}");
+        assert_eq!(
+            finding["excerpt"]["lines"],
+            json!(["one", "TWO", "three"]),
+            "the code the review read"
+        );
+        let approach = item["plan"]["approach"].as_str().unwrap();
+        assert!(approach.starts_with("Change the kept file"), "{approach}");
+        for (file, line) in [
+            ("kept.txt", "+TWO"),
+            ("gone.txt", "-gone"),
+            ("new.txt", "+b"),
+        ] {
+            let path = format!("/factory/items/{id}/diff?path={file}");
+            let got = h.ok(Method::GET, &path, Value::Null).await;
+            assert_eq!(listed(&json!({ "changes": got })), all);
+            let patch = got["patch"].as_str().unwrap();
+            assert!(patch.contains(line) && !patch.contains("mine"), "{patch}");
+        }
+    }
+
+    // A run that failed, and one a person stops: what it finished.
+    for (second, state) in [(Second::Fails, "failed"), (Second::Hangs, "stopped")] {
+        *h.agent.builds.lock().unwrap() = Some(second);
+        let item = h.create(state, json!({"config": config})).await;
+        let id = item["id"].as_str().unwrap().to_string();
+        h.until(&id, "the first task", |i| listed(i) == first).await;
+        if second == Second::Hangs {
+            assert_eq!(h.control(&id, "stop").await.0, 200);
+        }
+        let item = h.until_state(&id, state).await;
+        assert_eq!(listed(&item), first, "{state}: {item}");
+        // A failed run keeps its worktree, to continue in.
+        if second == Second::Fails {
+            continue;
+        }
+        let item = settled(&h, &id).await;
+        assert_eq!(listed(&item), first, "{state}: {item}");
+        // Without the branch there is nothing to read, and it says so.
+        let branch = item["branch"].as_str().unwrap();
+        git(&repo, &["branch", "-q", "-D", branch]);
+        let item = h.item(&id).await;
+        assert_eq!(listed(&item), json!([]));
+        let why = format!("The run's branch {branch} no longer exists");
+        assert_eq!(item["changes"]["missing"], json!(why));
+        let path = format!("/factory/items/{id}/diff?path=kept.txt");
+        let (status, said) = h.send(&h.me, Method::GET, &path, Value::Null).await;
+        assert_eq!(status, 409, "{said}");
+        assert!(said["message"].as_str().unwrap().contains(&why), "{said}");
+    }
 }
 
 /// Under `target/`, since every session may write in the temp folders.

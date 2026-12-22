@@ -395,6 +395,9 @@ pub struct FactoryChanges {
     pub files: Vec<FactoryFileChange>,
     pub additions: u64,
     pub deletions: u64,
+    /// Why `files` is empty although the run may have changed some.
+    #[serde(default)]
+    pub missing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -568,9 +571,14 @@ pub struct FactoryRepo {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FactoryRepos {
     pub repos: Vec<FactoryRepo>,
+    /// A search of the disk still runs: ask again for the rest.
     pub scanning: bool,
+    /// Not everything: more match than `limit`, or the search was cut short.
     pub truncated: bool,
+    /// The folders searched.
     pub roots: Vec<String>,
+    /// Folders macOS guards, searched only when the settings name them.
+    pub not_searched: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -3,7 +3,7 @@
 //! request preview and creation.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::Path;
 
 use chrono::Utc;
 use otto_core::{Error, Result, domain::User};
@@ -174,14 +174,51 @@ impl Factory {
         }
     }
 
-    async fn changes(&self, item: &ItemRow) -> Option<RunChanges> {
-        let run = item.flow_run_id.as_deref()?;
-        match hooks::changes(self.flows(), run).await {
-            Ok(changes) => changes,
-            Err(error) => {
-                tracing::debug!(%run, %error, "Factory item changes");
-                None
-            }
+    /// What the item's run changed; the error says why that is not known.
+    async fn changes(&self, item: &ItemRow) -> std::result::Result<Option<RunChanges>, String> {
+        let Some(run) = item.flow_run_id.as_deref() else {
+            return Ok(None);
+        };
+        hooks::changes(self.flows(), run).await.map_err(|error| {
+            tracing::warn!(%run, %error, "listing what a Factory item changed");
+            otto_flows::plain_reason(&error.public_message())
+        })
+    }
+
+    /// The code at each finding, as the run left it: never what the person
+    /// has checked out when the run worked elsewhere.
+    async fn add_excerpts(
+        &self,
+        findings: &mut [FactoryFinding],
+        run: &ThreadFlowRun,
+        changes: Option<&RunChanges>,
+    ) {
+        let paths: std::collections::BTreeSet<String> = (findings.iter())
+            .filter_map(|f| crate::honest::in_repo(f.file.as_deref()?))
+            .collect();
+        let paths: Vec<String> = paths.into_iter().collect();
+        let texts = match changes {
+            Some(changes) => match hooks::end_texts(changes, &paths).await {
+                Ok(texts) => texts,
+                Err(error) => {
+                    tracing::warn!(run = %run.id, %error, "reading review excerpts");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let folder = changes.map_or(Path::new(&run.cwd), |c| &c.root);
+        for f in findings {
+            let (Some(file), Some(line)) = (&f.file, f.line) else {
+                continue;
+            };
+            f.excerpt = match &texts {
+                Some(texts) => crate::honest::in_repo(file)
+                    .and_then(|path| texts.get(&path))
+                    .and_then(|text| crate::honest::excerpt_of(text, line)),
+                None if run.branch.is_none() => crate::honest::excerpt(folder, file, line).await,
+                None => None,
+            };
         }
     }
 
@@ -190,7 +227,10 @@ impl Factory {
         let gates = self.store.gates(&item.id).await?;
         let marks = self.store.marks(&item.id).await?;
         let log = self.store.logs(&item.id).await?;
-        let changes = self.changes(item).await;
+        let (changes, missing) = match self.changes(item).await {
+            Ok(changes) => (changes, None),
+            Err(reason) => (None, Some(reason)),
+        };
         let files = file_changes(changes.as_ref(), snap.as_ref());
         let view = self.queue_view(&item.workspace_id).await?;
         let (flow, config) = self
@@ -222,6 +262,7 @@ impl Factory {
                 additions: files.iter().map(|f| f.additions).sum(),
                 deletions: files.iter().map(|f| f.deletions).sum(),
                 files,
+                missing,
             },
             checks: Vec::new(),
             attempts: Vec::new(),
@@ -272,30 +313,31 @@ impl Factory {
         out.checks = mapping::checks(&snap);
         out.attempts = mapping::attempts(&snap);
         out.agents = mapping::agents(&snap, Utc::now());
-        let root = changes
-            .as_ref()
-            .map_or_else(|| PathBuf::from(&snap.run.cwd), |c| c.root.clone());
-        let mut findings = mapping::findings(&snap, &marks);
-        for f in &mut findings {
-            if let (Some(file), Some(line)) = (&f.file, f.line) {
-                f.excerpt = crate::honest::excerpt(&root, file, line).await;
-            }
-        }
-        out.findings = findings;
+        out.findings = mapping::findings(&snap, &marks);
+        self.add_excerpts(&mut out.findings, &snap.run, changes.as_ref())
+            .await;
         Ok(out)
     }
 
     /// The changed files; with `path` (one of them) its unified diff too.
     pub async fn diff(&self, item: &ItemRow, path: Option<&str>) -> Result<serde_json::Value> {
         let snap = self.snapshot(item).await?;
-        let changes = self.changes(item).await;
+        let (changes, missing) = match self.changes(item).await {
+            Ok(changes) => (changes, None),
+            Err(reason) => (None, Some(reason)),
+        };
         let files = file_changes(changes.as_ref(), snap.as_ref());
-        let mut out = serde_json::json!({"base": item.base_branch, "files": files});
+        let mut out = serde_json::json!({
+            "base": item.base_branch, "files": files, "missing": missing,
+        });
         if let Some(path) = path {
             // Only a path from the list: never a path the caller made up.
             let patch = match &changes {
                 Some(c) => hooks::file_patch(c, path).await?,
-                None => None,
+                None => match missing {
+                    Some(reason) => return Err(Error::Conflict(reason)),
+                    None => None,
+                },
             };
             out["patch"] =
                 serde_json::json!(patch.ok_or_else(|| Error::NotFound("changed file".into()))?);
@@ -339,7 +381,7 @@ impl Factory {
             Err(e) => return Err(e),
         };
         let changes = self.changes(item).await;
-        let counted = file_changes(changes.as_ref(), Some(&snap));
+        let counted = file_changes(changes.ok().flatten().as_ref(), Some(&snap));
         let files = (p.files.iter())
             .map(|path| {
                 counted

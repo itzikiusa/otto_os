@@ -8555,7 +8555,8 @@ agent's or MCP credential, which could otherwise approve its own work).
 | GET | `/workspaces/{wid}/factory/items` | Optional `state=active\|done\|all` (default `all`) and `limit` (default 200, max 500). Returns `{items: FactoryItemSummary[], running, max_running}` (the items that hold a slot now, which "start now" may take over the limit, and the limit): active items first, then items finished within the last 7 days, each group newest change first. |
 | POST | `/workspaces/{wid}/factory/items` | `CreateFactoryItemReq`: `request`, `repo_id` **or** `path` (see [Where an item works](#where-an-item-works)), and optionally `title`, `kind`, `depth`, `autonomy`, `base_branch`, `source`, `provider`, `model`, `start` and the set-up `flow_id`, `config`, `skills`, `links`, `instructions`, `attachments` (see [Flow and configuration](#an-items-flow-and-configuration)). The item starts, or waits in the [start queue](#the-start-queue), unless `start: false`. If the run cannot start, the item is stored as `failed` with `error` set; it can be changed and tried again. Body limit 28 MiB. Returns `201` and `FactoryItemDetail`. |
 | POST | `/workspaces/{wid}/factory/preview` | Workspace Editor. A create body; `request` may be empty and the place left out. Returns `FactoryPreview` `{flow, config, steps, team, limits, starts: "now"\|"queued", queue_reason, running, max_running, warnings}` and creates nothing. It resolves the configuration with the function the start uses, so `config` is what would run. `team` lists the roles the enabled steps use, with `source: "item"\|"flow"\|"workspace"\|"default"`; `limits.reasons` says why fewer agents would work at once than `parallel_agents`; `limits.worktrees` is 0 outside Git. |
-| GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning: false, truncated, roots}`; see [the picker](#where-an-item-works). |
+| GET | `/workspaces/{wid}/factory/repos` | Optional `q` (name or path, ignoring case) and `limit` (default 200, max 1000). Returns `{repos: FactoryRepo[], scanning, truncated, roots, not_searched}`; see [the picker](#where-an-item-works). |
+| GET | `/workspaces/{wid}/factory/branches` | `path`: a folder on this Mac. Returns `BranchInfo[]` (the rows of `/repos/{id}/branches`, at most 2000) of the repository that holds it, without registering it. For an Editor, with the folder rules of a create and a preview (`403` with the reason for a folder with secrets, `400` for one that is missing or not in Git). Reads only: no fetch, no hooks. |
 | GET | `/workspaces/{wid}/factory/settings` | Returns `{settings, defaults, limits}`. `limits` is what is in force now (`running_items`, `max_running_items`, `queued_items`, `open_agents`, `max_linked_open`, `heavy_slots`, `free_disk_gb`, `min_free_disk_gb`, `ram_percent`), null where unknown. |
 | PUT | `/workspaces/{wid}/factory/settings` | Workspace Editor and a signed-in person (`403` for an agent's or MCP credential). A whole `FactorySettings`; a missing field gets its default. `400` for a value out of range, an unknown role or flow, or a folder that cannot be searched. Returns the same as GET, fills free slots, and sends `resource_changed` (kind `factory_settings`). |
 | GET | `/workspaces/{wid}/factory/runs` | Returns `{runs: [{run_id, title, flow_name, status, created_at, finished_at, root_session_id}]}`: the workspace's flow runs that no Factory item stands for, newest first, at most 200. |
@@ -8564,7 +8565,7 @@ agent's or MCP credential, which could otherwise approve its own work).
 | POST | `/factory/items/{id}/control` | `{action: "queue"\|"run_next"\|"hold"\|"pause"\|"resume"\|"stop"\|"retry", reason?}`. On an item without a run (it waits, or its start failed), `resume`/`retry` start it now (ignoring the workspace's limit), `queue` puts it at the end of the start queue and `run_next` at its front (one that is in the queue already keeps who it starts for); `hold` takes one that waits out of the queue until `queue`, `run_next` or a start, and `stop` stops it. While the daemon is still starting, a start waits up to 20 s for its recovery, then answers `409`. When the item's run was removed by Settings → Storage, `stop` does nothing and the others are `409`. Otherwise these map to the run's Pause / Resume / Cancel / Resume, and `queue`, `run_next` and `hold` are a `409`. Returns `FactoryItemDetail`; `409` when the run refuses. |
 | POST | `/factory/items/{id}/gates/{gate_id}` | `{action, answer?, note?}`. `action` is one of the gate's `actions[].id`; an action with `needs_answer` requires `answer` or `note`. The gate is claimed before the effect runs: of two concurrent resolves one runs the effect and the other gets `409`; an effect that fails reopens the gate (unless a newer open gate of its key exists). Calls the matching Thread Flows operation (see below). Returns `FactoryItemDetail`; `409` when the gate is already closed; `400` for an action the gate does not offer. |
 | POST | `/factory/items/{id}/directions` | `{message, rethink?}`. Proxies the run's directions. Returns `FactoryItemDetail`; `409` before the run starts or after it settles. |
-| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], patch?}`. `files` are the files the run's integrations wrote, counted from the run's starting tree to its recorded end tree (or to the working tree while it runs). `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
+| GET | `/factory/items/{id}/diff` | Optional `path`. Returns `{base, files: FactoryFileChange[], missing, patch?}`. For a run on its own branch `files` is everything on that branch, from the run's starting tree to its recorded end tree, or to the branch itself while the run has none (it works, failed or was stopped); the person's checkout is never read. For a run in the checkout it is what the run's integrations wrote. A renamed file is a deleted and an added one. `missing` (also in `FactoryItemDetail.changes`) says why there is no list, else `null`; asking for a `path` is then a `409`. `patch` is that file's unified diff, only for a `path` in `files` (`404` otherwise; no other path is read). |
 | GET | `/factory/items/{id}/pull-request/preview` | Workspace Editor. Returns `FactoryPrPreview` and sends nothing. `can_open` is false, with `reason` set, when the run has not finished, a PR exists, the repository is not registered or not editable, the base is missing, `blocked_files` is non-empty (files that mix the person's own edits with the run's: commit or revert them, then preview again; always empty for an own-branch run, whose pull request is its branch), or nothing changed. |
 | POST | `/factory/items/{id}/pull-request` | `{title, body, draft, head_guard}`; `head_guard` comes from the preview (`409` if HEAD moved since). Pushes the run's branch and opens the PR in the item's `base_branch` (the Thread Flows pull-request create), resolves the `open_pr` gate and logs it. Returns `FactoryItemDetail`. |
 | DELETE | `/factory/items/{id}` | Only when `state` is `done`, `stopped` or `failed` (`409` otherwise). Archives the item: its `F-<n>` number is never reused, and the run, branch and PR are untouched. Returns `{deleted: true}` and sends `factory_item_updated` with `deleted: true`. |
@@ -8626,13 +8627,30 @@ name, one entry per folder:
 - `other_workspace`: registered in another workspace the caller can view.
   `id` is null: create with its `path`;
 - `disk`: Git work trees found on disk, only for a person who may browse
-  folders. The search covers the workspace folder, the parents of the
-  repositories above and `scan_roots`, three levels deep. It never follows
-  symlinks nor opens hidden folders, `node_modules`, `target`, `vendor`,
-  `Library` or a folder with secrets, stops after 2 seconds or 2000
-  repositories (`truncated`), and is kept for 60 seconds. Below `$HOME` it
-  leaves out Desktop, Documents, Downloads and the media folders unless
-  `scan_roots` names them, so macOS does not ask for access to them.
+  folders.
+
+`q` is words in any order: each one must be in the name or the path. Names
+that start with one come first, then names with all of them, then names with
+some, then paths.
+
+The search of the disk covers the workspace folder, the parents of the
+repositories above and `scan_roots`. For a person at this Mac it also covers
+the folders of the other workspaces they can open and the home folder. It
+goes three levels deep and not into a repository, never follows a symlink,
+and never opens a hidden folder, `node_modules`, `target`, `vendor`,
+`Library` and the like, a folder with secrets or Otto's own worktrees.
+Folders macOS asks about (Desktop, Documents, Downloads, Movies, Music,
+Pictures, Public, iCloud) and other volumes (network, removable) are left out
+unless `scan_roots` names them; `not_searched` lists those it met, `roots`
+the folders it searched.
+
+One search takes at most 8 seconds, 60,000 folders or 2,000 repositories, and
+its answer is kept. A picker gets that answer at once; when it is older than
+60 seconds a new search runs beside it and `scanning` is true: ask again. The
+first picker waits up to 1.2 seconds, then gets what is found so far.
+`scanning` always ends: a search that failed, hit a limit or hangs answers
+`scanning: false` with `truncated: true` (so does a list longer than
+`limit`).
 
 An agent's credential gets the `workspace` entries only.
 

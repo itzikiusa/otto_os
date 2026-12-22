@@ -52,13 +52,11 @@ pub fn task_status(status: TaskStatus) -> &'static str {
 }
 
 pub fn plan(snap: &FlowRunSnapshot) -> FactoryPlan {
-    let approach = (snap.steps.iter())
-        .filter(|s| matches!(step_kind(&snap.run, s), Some(StepKind::TaskList)))
-        .chain(
-            snap.steps
-                .iter()
-                .filter(|s| matches!(step_kind(&snap.run, s), Some(StepKind::Plan))),
-        )
+    // The plan itself; a blueprint step only counts its tasks and checks.
+    let of =
+        |kind: StepKind| (snap.steps.iter()).filter(move |s| step_kind(&snap.run, s) == Some(kind));
+    let approach = of(StepKind::Plan)
+        .chain(of(StepKind::TaskList))
         .find_map(|s| s.output_summary.clone().filter(|o| !o.trim().is_empty()))
         .map(|s| clip(&s, 4_000));
     let tasks = (snap.tasks.iter())

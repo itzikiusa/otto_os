@@ -57,14 +57,17 @@ pub(crate) fn facts(item: &ItemRow) -> ItemFacts {
     }
 }
 
-/// First line of the request, at most 80 characters.
+/// The longest title Otto makes from a request.
+const TITLE_CHARS: usize = 160;
+
+/// First line of the request, cut after a whole word when it is long.
 pub fn default_title(request: &str) -> String {
     let line = request
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("Untitled");
-    crate::honest::clip(line, 80)
+    crate::honest::clip_words(line, TITLE_CHARS)
 }
 
 /// The branch an item's run works on: `factory/F-12`. Flows adds a suffix

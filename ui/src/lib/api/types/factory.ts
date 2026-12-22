@@ -151,7 +151,11 @@ export interface FactoryItemDetail extends FactoryItemSummary {
   criteria: FactoryCriterion[];
   questions: FactoryQuestion[];
   plan: { approach: string | null; risks: string[]; tasks: FactoryTask[] };
-  changes: { base: string | null; files: FactoryFileChange[]; additions: number; deletions: number };
+  changes: {
+    base: string | null; files: FactoryFileChange[]; additions: number; deletions: number;
+    /** Why `files` is empty although the run may have changed some. */
+    missing?: string | null;
+  };
   checks: FactoryCheck[];
   /** verify→build loops, oldest first. */
   attempts: FactoryAttempt[];
@@ -404,10 +408,14 @@ export interface FactoryRepo {
 }
 export interface FactoryReposResp {
   repos: FactoryRepo[];
+  /** A search of this Mac still runs: ask again for the rest. */
   scanning: boolean;
+  /** Not everything: more match than `limit`, or the search was cut short. */
   truncated: boolean;
   /** The folders searched on this Mac. */
   roots: string[];
+  /** Folders macOS guards, searched only when the settings name them. */
+  not_searched: string[];
 }
 
 // ── How it will run ──────────────────────────────────────────────────────
