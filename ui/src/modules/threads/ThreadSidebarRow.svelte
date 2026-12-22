@@ -143,6 +143,7 @@
       workingSince: cls === 'working' ? inboxLive.workingSince(s.id, s.meta as Record<string, unknown> | null) : null,
       now: cls === 'working' ? now() : 0,
       limited: st.label === 'Limited',
+      quiet: st.label === 'Quiet',
     }),
   );
   const tone = $derived(wordTone(word));

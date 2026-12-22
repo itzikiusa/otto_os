@@ -683,7 +683,9 @@ no extra notification, and you can message the session as usual. **Reconnectingâ
 Claude and Codex report when a turn starts or ends, so **Idle** means the turn
 is over. For every other agent Otto only sees that the terminal shows nothing
 new, and says **Quiet** instead: it may have finished, or be busy without
-printing anything. Quiet sessions count and filter as idle. The API field is
+printing anything. Quiet sessions count and filter as idle. One you have not
+looked at since stays **Quiet** in bold, not **Done**, and its notification says
+it "went quiet", not "finished responding". The API field is
 `status_source` (`turns` or `screen`). Shells and connections are not agents and
 stay Idle.
 

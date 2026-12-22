@@ -11,6 +11,7 @@
   import { announceShown } from '../lib/announce.svelte';
   import { events } from '../lib/events.svelte';
   import { sessionState, type SessionStateInfo } from '../lib/status';
+  import { statusWord } from '../lib/statusWords';
   import { ws, DB_PANE_ID } from '../lib/stores/workspace.svelte';
   import { ui, isDesktopApp } from '../lib/stores/ui.svelte';
   import { startWindowDrag } from '../lib/windowDrag';
@@ -551,7 +552,8 @@
             {#if needsYou(id)}
               <span class="tab-word needs" title="Waiting on you">Needs you</span>
             {:else if ws.unread[id] === true && ws.activeSessionId !== id}
-              <span class="tab-word" title="Finished since you last looked">Done</span>
+              {@const quiet = tabState(id).label === 'Quiet'}
+              <span class="tab-word" title={quiet ? 'Went quiet since you last looked' : 'Finished since you last looked'}>{statusWord('done', { quiet })}</span>
             {/if}
           </button>
         {/if}

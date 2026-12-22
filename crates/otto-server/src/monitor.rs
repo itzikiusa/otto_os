@@ -703,11 +703,16 @@ async fn emit_session_notice(
     status: SessionStatus,
     blocked_on_prompt: bool,
 ) {
+    // Only an agent that reports its turns is known to have finished.
+    let (idle_title, idle_verb) = match ctx.manager.status_source(&s) {
+        Some("screen") => ("Session went quiet", "went quiet"),
+        _ => ("Session finished responding", "finished responding"),
+    };
     let (severity, title, suffix) = match status {
         SessionStatus::Idle if blocked_on_prompt => {
             (NoticeSeverity::Warn, "Agent needs attention", "waiting")
         }
-        SessionStatus::Idle => (NoticeSeverity::Info, "Session finished responding", "idle"),
+        SessionStatus::Idle => (NoticeSeverity::Info, idle_title, "idle"),
         _ => (NoticeSeverity::Info, "Session ended", "exited"),
     };
 
@@ -733,8 +738,8 @@ async fn emit_session_notice(
             format!("{label} is waiting on an approval or question prompt.")
         }
         SessionStatus::Idle => match &current_task {
-            Some(task) => format!("{label} finished responding · task: {task}"),
-            None => format!("{label} finished responding."),
+            Some(task) => format!("{label} {idle_verb} · task: {task}"),
+            None => format!("{label} {idle_verb}."),
         },
         _ => match &current_task {
             Some(task) => format!("{label} has ended · last task: {task}"),
@@ -1063,6 +1068,89 @@ mod tests {
             scan_chunk(&mut tail, b"ged in\n", REAUTH_NEEDLES, TAIL_CAP),
             Some("you are not logged in")
         );
+    }
+
+    /// Only an agent that reports its turns "finished"; one Otto merely sees
+    /// go quiet says that. The wording is all that differs: same key, same
+    /// severity, and an approval prompt or an exit reads the same for both.
+    #[tokio::test]
+    async fn the_idle_notice_says_finished_only_when_the_agent_reports_it() {
+        use otto_core::domain::{NoticeSeverity, Session, SessionKind, SessionStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = otto_state::open(&dir.path().join("t.db")).await.unwrap();
+        let ctx = crate::ServerCtx::for_tests(&pool, dir.path()).await;
+        let repo = ctx.notifications().repo().clone();
+        let mut settings = repo.get_settings().await.unwrap();
+        settings.session_events = true;
+        repo.put_settings(&settings).await.unwrap();
+
+        let finished = ("Session finished responding", "finished responding.");
+        let quiet = ("Session went quiet", "went quiet.");
+        for (kind, provider, (title, body)) in [
+            (SessionKind::Agent, "claude", finished),
+            (SessionKind::Agent, "codex", finished),
+            (SessionKind::Agent, "agy", quiet),
+            (SessionKind::Agent, "grok", quiet),
+            (SessionKind::Agent, "shell", finished),
+            (SessionKind::Connection, "ssh", finished),
+        ] {
+            let session = Session {
+                id: format!("s-{provider}"),
+                workspace_id: "ws".into(),
+                kind,
+                provider: provider.into(),
+                title: "Fix".into(),
+                status: SessionStatus::Idle,
+                cwd: "/tmp".into(),
+                provider_session_id: None,
+                connection_id: None,
+                created_by: "u".into(),
+                created_at: chrono::Utc::now(),
+                last_active_at: chrono::Utc::now(),
+                archived: false,
+                meta: serde_json::json!({}),
+            };
+            let id = session.id.clone();
+            for (status, blocked, suffix, title, body, severity) in [
+                (
+                    SessionStatus::Idle,
+                    false,
+                    "idle",
+                    title,
+                    body,
+                    NoticeSeverity::Info,
+                ),
+                (
+                    SessionStatus::Idle,
+                    true,
+                    "waiting",
+                    "Agent needs attention",
+                    "is waiting on an approval or question prompt.",
+                    NoticeSeverity::Warn,
+                ),
+                (
+                    SessionStatus::Exited,
+                    false,
+                    "exited",
+                    "Session ended",
+                    "has ended.",
+                    NoticeSeverity::Info,
+                ),
+            ] {
+                super::emit_session_notice(&ctx, &id, session.clone(), status, blocked).await;
+                let key = format!("session:{id}:{suffix}");
+                let notice = repo
+                    .list(50, &otto_state::NoticeAccess::All)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|n| n.source_key.as_deref() == Some(&key))
+                    .expect("a notice under the usual key");
+                assert_eq!(notice.title, title, "{key}");
+                assert_eq!(notice.body, format!("Fix ({provider}) {body}"), "{key}");
+                assert_eq!(notice.severity, severity, "{key}");
+            }
+        }
     }
 
     /// Perf P2: per-session scanner state is released when the stream ends —

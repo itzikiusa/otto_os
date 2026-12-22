@@ -556,7 +556,7 @@ impl SessionManager {
     /// How `session`'s working / idle is known: `"turns"` when its agent
     /// reports them, `"screen"` when Otto only sees the terminal go quiet.
     /// `None` for a session that is no agent (a shell, a connection).
-    pub(crate) fn status_source(&self, session: &Session) -> Option<&'static str> {
+    pub fn status_source(&self, session: &Session) -> Option<&'static str> {
         let family = self.cli_family(&session.provider);
         if session.kind != SessionKind::Agent || family == "shell" {
             return None;

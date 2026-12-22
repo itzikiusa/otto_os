@@ -72,7 +72,9 @@ page.
   once each time you focus it with the window visible, or when a turn ends
   while it is in front of you) against its `meta.last_turn_ended_at`
   (`threadMeta.svelte.ts`). A thread never marked seen anywhere falls back
-  to this window's own flag (a turn it saw end off screen).
+  to this window's own flag (a turn it saw end off screen). A terminal
+  thread whose agent can't report that it finished says **Quiet** instead
+  ([agent sessions](./agent-sessions.md#what-otto-knows-about-each-agent)).
 - **Subagents** (threads started from a thread) fold under it by default;
   the row says "N subagents" (or "N compared" for compared models) and, when one of them needs you, the
   thread's own word becomes **Needs you** (the tooltip names it). Opened,
