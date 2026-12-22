@@ -7,6 +7,7 @@ import {
 } from '../src/modules/ide/security/securityDastPrompts.ts';
 import { componentFunctions } from './componentFunctions.ts';
 import { loadSource } from './sourceHarness.ts';
+import { formKey, settingsForm, settingsStep } from '../src/modules/ide/security/settingsForm.ts';
 
 const problems = new URL('../src/modules/ide/IdeProblemsPanel.svelte', import.meta.url);
 const security = new URL('../src/modules/ide/security/IdeSecurityPage.svelte', import.meta.url);
@@ -40,7 +41,7 @@ test('reopening settings discards an edited draft and restores the saved schedul
   const overview = project();
   const revealed: string[] = [];
   const state = componentFunctions(security, ['toggleSettings', 'resetSettings'], {
-    overview, showSettings: false, refreshPassive() {}, settings: null,
+    overview, showSettings: false, refreshPassive() {}, settings: null, settingsForm, formKey, savedKey: '', savedElsewhere: false,
     excludes: '', cron: '', timezone: 'UTC', schedulePreview: null,
     page: undefined, revealPanel(_page: unknown, panel: string) { revealed.push(panel); },
   });
@@ -110,7 +111,8 @@ test('idle polling is slower and skips unchanged findings and diagnostics', asyn
   );
   const reportReturn = new ReportReturn('test', () => scan);
   const quickFilters = reportQuickFilters(reportReturn, '');
-  const state = componentFunctions(security, ['scanPollMs', 'refresh', 'resetSettings'], {
+  const state = componentFunctions(security, ['scanPollMs', 'refresh', 'resetSettings', 'followSettings'], {
+    settingsForm, formKey, settingsStep, savedKey: '', savedElsewhere: false, showSettings: false,
     auth: { me: { id: 'owner' } }, ws: { currentId: 'test-workspace' }, projectId: 'test-project',
     active: undefined, alive: true, base: '/security', detail: null, overview: null,
     reportReturn, quickFilters, quick: quickFilters.initial, limit: 100,
@@ -419,7 +421,7 @@ test('the audit URL form writes OTTO_SECURITY_URL into the chosen run configurat
 });
 
 test('a confirmation shows only for the selected configuration and the URL it saves', () => {
-  const state: Record<string, any> = componentFunctions(security, ['confirmationFor'], {});
+  const state: Record<string, any> = componentFunctions(new URL('../src/modules/ide/security/projectSecurityData.ts', import.meta.url), ['confirmationFor'], {});
   const confirmed = { run_config_id: 'cfg-1', url: 'http://localhost:3000/', confirmed_at: '2026-11-28T10:00:00Z' };
   const candidate = (id: string, url: string) => ({ run_config_id: id, run_config_name: id, url, public: false });
   const audit = { confirmed, candidates: [candidate('cfg-1', 'http://localhost:3000/'), candidate('cfg-2', 'http://localhost:4000/')] };
