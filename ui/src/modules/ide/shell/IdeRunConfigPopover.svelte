@@ -97,10 +97,23 @@
     };
   });
 
-  // "Attach to Unity Editor · … · running": one cheap daemon file read per open.
+  // A project opens on the fast read, which has no detected targets: this menu
+  // is where they are looked for, so opening it asks for the full read (once).
+  let askedFull = false;
   $effect(() => {
-    const unity = untrack(() => ide.runConfigs.find((c) => c.runner === UNITY_ATTACH_RUNNER));
-    if (unity) void refreshUnityEditors(untrack(() => ide.targetPayload), unity.cwd);
+    if (askedFull || !ide.target.root || ide.envLoading || ide.envState.envFullLoaded) return;
+    askedFull = true;
+    untrack(() => void ide.loadEnvironments());
+  });
+
+  // "Attach to Unity Editor · … · running": one cheap daemon file read per open.
+  const hasUnity = $derived(ide.runConfigs.some((c) => c.runner === UNITY_ATTACH_RUNNER));
+  $effect(() => {
+    if (!hasUnity) return;
+    untrack(() => {
+      const unity = ide.runConfigs.find((c) => c.runner === UNITY_ATTACH_RUNNER);
+      void refreshUnityEditors(ide.targetPayload, unity?.cwd);
+    });
   });
 
   function selectTarget(id: string): void {

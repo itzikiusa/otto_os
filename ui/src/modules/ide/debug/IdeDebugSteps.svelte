@@ -24,6 +24,8 @@
   async function onjump(index: number): Promise<void> {
     onshowconsole();
     await tick();
+    // A console that just opened goes to its last line in the next frame; jump after it.
+    await new Promise((done) => requestAnimationFrame(done));
     const prefix = stepSeparatorPrefix(index, steps.length);
     const rows = document.querySelectorAll<HTMLElement>('[data-testid="ide-debugger-panel"] [data-testid="ide-console-line"]');
     [...rows].find((r) => r.textContent?.trimStart().startsWith(prefix))?.scrollIntoView({ block: 'start' });
