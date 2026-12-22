@@ -26,6 +26,7 @@
   import { delegatedParentId, isForeground } from '../../lib/stores/sessionBuckets';
   import { auth } from '../../lib/stores/auth.svelte';
   import { git } from '../../lib/stores/git.svelte';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import { sessionOrder, applyOrder, applyTokenOrder, ALL_WORKSPACES_ORDER } from '../../lib/stores/sessionOrder.svelte';
   import { sessionUsage } from '../../lib/stores/sessionUsage.svelte';
   import { pollWhileVisible } from '../../lib/poll'; import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
@@ -44,7 +45,7 @@
   import AgentsInboxScope from './AgentsInboxScope.svelte';
   import AgentsInboxRow from './AgentsInboxRow.svelte';
   import {
-    buildRepoPathMap, byCreated, familyRows, filterInboxGroups, groupAgentSessions, keptOrder, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
+    buildRepoPathMap, byCreated, familyRows, filterInboxGroups, findRepoByPath, groupAgentSessions, keptOrder, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
     sessionWorkspaceName, statusCounts, visibleInboxThreads, SESSION_LIST_STATUS_LABELS, type InboxGroup,
   } from './agentsInbox';
   import { sortLabel, sortMenuItems, type AgentsSort } from './agentsSort';
@@ -169,6 +170,8 @@
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
   const branchOf = (s: Session): string | null =>
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
+  // A checkout in a terminal or by an agent renames the row's branch at once.
+  useRepoStatuses(() => [...ptyRows, ...threadRows].filter((s) => !s.archived).map((s) => findRepoByPath(s.cwd, repoByPath)?.id));
   const matchesText = $derived(sessionMatcher(query, wsName, branchOf));
   const matches = (s: Session): boolean =>
     (!ws.statusFilter || classOf(s) === ws.statusFilter) && matchesText(s);

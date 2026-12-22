@@ -18,6 +18,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { invalidatePr } from './pr-cache';
+  import { useSideLists } from './sideLists.svelte';
 
   interface Props {
     repoId: string;
@@ -62,6 +63,20 @@
       .finally(() => {
         if (!destroyed && seq === loadSeq) loading = false;
       });
+  });
+
+  // `git remote …` in a terminal or another window: only the list changes; what
+  // is typed in the form, its test result and its error stay.
+  useSideLists(() => repoId, async (id) => {
+    if (busy || loading) return;
+    const seq = ++loadSeq;
+    const rows = await api.bg.get<RemoteInfo[]>(`/repos/${encodeURIComponent(id)}/remotes`);
+    if (destroyed || seq !== loadSeq || repoId !== id || busy) return;
+    if (JSON.stringify(rows) !== JSON.stringify(remotes)) remotes = rows;
+    if (loadFailed) {
+      loadFailed = false;
+      error = null;
+    }
   });
 
   /** `label` is the success title; `verb` names the failure ("Couldn’t add the

@@ -349,6 +349,19 @@ a hidden window catches up once when it shows again.
 
 **Forge reads are cached.** PR list, PR detail (comments, reviews,
 discussions), PR commits and CI reads go through a per-account ETag cache: a
+**Every list on the page follows the repository.** Stashes, worktrees,
+submodules, remotes, tags, bisect and the reflog in **Recovery** are read again,
+quietly, when something moves them in a terminal or an agent does — also in an
+open dialog, which keeps your place. The repository list and the open tabs
+follow repositories added or removed in any window and any workspace; a tab
+whose repository was removed closes with a short message. On the landing page
+the rows on screen show their state ("3 files changed") without being opened.
+The branch names on **Agents** and **Threads** rows come from the same source,
+so a `git checkout` renames them at once. One view keeps up to 24 repositories
+live, and the daemon watches 32 at a time (least recently used first out); past
+that a row shows its last known state until it is opened. After a lost
+connection, a daemon restart or a sleep, everything on screen is read again once.
+
 repeat within 15 s makes no request, an older entry revalidates with
 `If-None-Match` (a GitHub 304 costs no rate-limit budget), and every write Otto
 makes to a repository (comment, approve, merge, …) clears that repository's

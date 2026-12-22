@@ -2,8 +2,9 @@
 // sidebar's workspace list and the Git store's repositories. Started once by
 // the events client (lib/events.svelte.ts `start`); page-owned lists register
 // their own `syncResource` / `useResourceSync`.
-import { api, getToken } from './api/client';
+import { api, ApiError, getToken } from './api/client';
 import type { WorkspaceWithRole } from './api/types';
+import { appLive } from './live';
 import { ws } from './stores/workspace.svelte';
 import { git } from './stores/git.svelte';
 import { SCRATCH_WORKSPACE_ID } from './stores/sessionScope';
@@ -36,11 +37,26 @@ export async function refreshRepos(): Promise<void> {
   if (wid) reads.push(git.loadRepos(wid, true, ws.workspaceById.get(wid)?.root_path, { fetchPrimaryStatus: false }));
   if (git.allReposLoaded) reads.push(git.loadAllRepos(true));
   await Promise.all(reads);
-  if (!git.allReposLoaded || git.allReposError || git.allRepos.length === 0) return;
-  const known = new Set(git.allRepos.map((r) => r.id));
-  const gone = git.openRepoIds.filter((id) => !known.has(id));
-  for (const id of gone) git.closeRepoTab(id);
-  if (gone.length) toasts.info('Repository removed', 'A repository you had open was removed from Otto on another device.');
+  // The lists also leave out a repository whose folder is gone, so ask about
+  // each missing one before closing anything.
+  const missing = await Promise.all(git.unlistedRepoIds().map(async (id) => ((await repoRemoved(id)) ? id : null)));
+  let closed = 0;
+  for (const id of missing) {
+    if (!id) continue;
+    if (git.openRepoIds.includes(id)) closed++;
+    git.dropRepo(id);
+  }
+  if (closed) toasts.info('Repository removed', 'A repository you had open was removed from Otto or is no longer shared with you.');
+}
+
+/** Is this repository gone for this person? Any other failure keeps it. */
+async function repoRemoved(id: string): Promise<boolean> {
+  try {
+    await api.bg.get(`/repos/${encodeURIComponent(id)}/status`);
+    return false;
+  } catch (e) {
+    return e instanceof ApiError && (e.status === 404 || e.status === 403);
+  }
 }
 
 let started = false;
@@ -50,5 +66,10 @@ export function startShellResourceSync(): void {
   if (started || typeof window === 'undefined') return;
   started = true;
   syncResource({ kinds: ['workspace'], refetch: () => refreshWorkspaceList().catch(() => {}) });
-  syncResource({ kinds: ['repo'], workspaceId: () => ws.currentId, refetch: () => refreshRepos().catch(() => {}) });
+  // The Git page lists every workspace's repositories, so once that list is
+  // held a cue from any workspace counts.
+  syncResource({ kinds: ['repo'], workspaceId: () => (git.allReposLoaded ? null : ws.currentId), refetch: () => refreshRepos().catch(() => {}) });
+  // Repo changes sent while the socket was down are gone, and a restarted
+  // daemon watches nothing until it is asked again.
+  appLive.onResync(() => git.resyncLive());
 }

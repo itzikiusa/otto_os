@@ -1,8 +1,8 @@
 <script lang="ts">
   // The Git landing (no repository open): one list of repositories as inbox
   // rows (lib InboxRow) — the open ones first, each saying where it stands in
-  // words ("Clean", "3 files changed · ↑2 not pushed") from the status the
-  // page already holds (no request per row), the rest after. A row opens the
+  // words ("Clean", "3 files changed · ↑2 not pushed"), the rest after. Only
+  // the rows on screen ask for their status, and those stay live. A row opens the
   // repository; its ⋯ (and long-press) holds Pull requests, the hosting
   // account, Copy path and Remove (repoMenu.ts, shared with the tabs).
   import type { Repo } from '../../lib/api/types';
@@ -14,6 +14,7 @@
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
   import { openRepoMenu } from './repoMenu';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
 
   interface Props {
     onopen: (repoId: string, sub?: string) => void;
@@ -31,7 +32,32 @@
   const openRows = $derived(shown.filter((r) => openSet.has(r.id)));
   const restRows = $derived(shown.filter((r) => !openSet.has(r.id)));
 
-  /** The row's word, from a status the page already read (else none). */
+  let onScreen = $state.raw<ReadonlySet<string>>(new Set());
+  const seen = new IntersectionObserver((entries) => {
+    const next = new Set(onScreen);
+    for (const e of entries) {
+      const id = (e.target.parentElement as HTMLElement | null)?.dataset.repo;
+      if (id) next[e.isIntersecting ? 'add' : 'delete'](id);
+    }
+    onScreen = next;
+  });
+  /** Watch the row inside this (box-less) wrapper. */
+  function watchRow(node: HTMLElement): { destroy(): void } {
+    const el = node.firstElementChild;
+    if (el) seen.observe(el);
+    return {
+      destroy() {
+        if (el) seen.unobserve(el);
+        const id = node.dataset.repo;
+        if (id && onScreen.has(id)) onScreen = new Set([...onScreen].filter((x) => x !== id));
+      },
+    };
+  }
+  $effect(() => () => seen.disconnect());
+  // Open repositories first: they are what the page is about.
+  useRepoStatuses(() => [...openRows, ...restRows].filter((r) => onScreen.has(r.id)).map((r) => r.id));
+
+  /** The row's word, once its status is known (else none). */
   function wordOf(r: Repo): string | null {
     const s = git.statusById[r.id];
     if (!s) return null;
@@ -50,6 +76,7 @@
 </script>
 
 {#snippet row(r: Repo)}
+  <div class="gl-row" data-repo={r.id} use:watchRow>
   <InboxRow
     title={r.name}
     word={wordOf(r)}
@@ -73,6 +100,7 @@
       </button>
     {/snippet}
   </InboxRow>
+  </div>
 {/snippet}
 
 <div class="gl list-col">
@@ -102,6 +130,9 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+  .gl-row {
+    display: contents;
   }
   .gl-search {
     display: flex;

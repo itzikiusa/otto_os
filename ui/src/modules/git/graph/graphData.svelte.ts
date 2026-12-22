@@ -519,7 +519,7 @@ export function createGraphData(h: GraphDataHost) {
     setRefs,
     noteBackgroundRead,
     reloadGraph: () => self.reloadGraph(),
-    refreshAfter: () => refreshAfter(),
+    refreshAfter: () => refreshAfter(), reloadSideLists,
   });
 
   /** Does moving from `prev` to `next` change what `log --all` returns? Only

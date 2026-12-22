@@ -17,6 +17,7 @@
   import { scrollBehavior } from '../../lib/motion';
   import Icon from '../../lib/components/Icon.svelte';
   import { git } from '../../lib/stores/git.svelte';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import { now, rel } from '../../lib/stores/now.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import type { Session } from '../../lib/api/types';
@@ -164,9 +165,7 @@
   const linked = $derived(worktreeProjects.of(s.cwd));
   const worktreeBranch = $derived(typeof meta?.worktree_branch === 'string' && meta.worktree_branch.trim() ? meta.worktree_branch.trim() : (linked?.branch ?? null));
   const repo = $derived(history || worktreeBranch ? null : threadRepos.forInbox(s.cwd, s.workspace_id));
-  $effect(() => {
-    if (repo) git.ensureStatus(repo.id);
-  });
+  useRepoStatuses(() => [repo?.id]);
   const branch = $derived(
     worktreeBranch ??
       (['git_branch', 'branch'].map((k) => meta?.[k]).find((v): v is string => typeof v === 'string' && v.trim() !== '') ||

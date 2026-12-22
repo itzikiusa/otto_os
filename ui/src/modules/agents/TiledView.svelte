@@ -41,7 +41,8 @@
   import { liveTracks, type Tracks } from './tileTracks';
   import { createTiledMountState } from './paneMountQueue.svelte';
   import { isTermParked } from '../../lib/components/termPark';
-  import { buildRepoPathMap, sessionMatcher, sessionBranch, sessionWorkspaceName } from './agentsInbox';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
+  import { buildRepoPathMap, findRepoByPath, sessionMatcher, sessionBranch, sessionWorkspaceName } from './agentsInbox';
   import { agentsInboxState } from './agentsInboxState.svelte';
   import { startThreadFeeds } from './threadFeeds.svelte';
 
@@ -63,6 +64,8 @@
     void startThreadFeeds().then((modules) => { if (mounted) threadFilters = modules; }, () => {});
     return () => { mounted = false; };
   });
+  // The filter below matches branch names, so keep them true while it is used.
+  useRepoStatuses(() => (agentsInboxState.query.trim() ? ws.mainSessions.map((s) => findRepoByPath(s.cwd, repoByPath)?.id) : []));
   const ordered = $derived.by(() => {
     const q = agentsInboxState.query.trim().toLowerCase();
     const needsOnly = ws.statusFilter === 'needs';

@@ -28,7 +28,8 @@ const WORKTREE_TTL_MS = 15_000;
 class WorktreeProjects {
   /** canonical linked-worktree path → its main checkout and branch. */
   private linked = $state.raw<Record<string, Linked>>(load());
-  private asked = new Set<string>();
+  /** Repo → the store's `sideRev` its worktrees were last read at. */
+  private asked = new Map<string, number>();
   private inFlight = new Map<string, Promise<WorktreeInfo[]>>();
   private cached = new Map<string, { list: WorktreeInfo[]; at: number }>();
 
@@ -68,11 +69,13 @@ class WorktreeProjects {
     return c.startsWith('/private/') ? main : canon(main);
   }
 
-  /** Learn a repo's worktrees (once per repo, or again after `forget`). */
-  ensure(repo: Repo): void {
-    if (this.asked.has(repo.id)) return;
-    this.asked.add(repo.id);
-    void this.fetchLight(repo.id)
+  /** Learn a repo's worktrees: once, and again when `rev` says they may have
+   *  changed (added, removed, or switched to another branch). */
+  ensure(repo: Repo, rev = 0): void {
+    const at = this.asked.get(repo.id);
+    if (at === rev) return;
+    this.asked.set(repo.id, rev);
+    void this.fetchLight(repo.id, { force: at !== undefined })
       .then((list) => {
         const main = list.find((w) => w.is_main);
         if (!main) return;

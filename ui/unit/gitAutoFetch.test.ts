@@ -9,7 +9,7 @@ const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve()
 function fixture() {
   let now = 1_000_000;
   let focused = true;
-  const document = { hidden: false, hasFocus: () => focused };
+  const document = { hidden: false, hasFocus: () => focused, addEventListener() {}, removeEventListener() {} };
   const timers = new Map<number, { at: number; run: () => void }>();
   let timerId = 0;
   const calls: { id: string; result: ReturnType<typeof deferred<typeof status>> }[] = [];
