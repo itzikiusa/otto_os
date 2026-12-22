@@ -88,6 +88,10 @@
   // Rules added, switched or removed from another window or device.
   useResourceSync({ kinds: ['mcp_auto_approve'], refetch: () => load() });
 
+  /** Whoever lent their Slack account takes it back without being an MCP admin. */
+  const isOwn = (rule: McpAutoApproveRule): boolean =>
+    !!rule.args_match?.slack_member_id && !!auth.me && rule.created_by === auth.me.id;
+
   function targetLabel(rule: McpAutoApproveRule): string {
     return rule.target_kind === 'category' ? `${rule.target} writes` : `otto.${rule.target}`;
   }
@@ -194,7 +198,7 @@
               type="checkbox"
               checked={rule.enabled}
               aria-label={`${rule.name} enabled`}
-              disabled={!isMcpAdmin || busy === rule.id}
+              disabled={!(isMcpAdmin || (rule.enabled && isOwn(rule))) || busy === rule.id}
               onchange={(event) => void setEnabled(rule, event.currentTarget.checked, event.currentTarget)}
             />
           </label>
@@ -231,7 +235,7 @@
             class="icon-btn"
             aria-label={`Delete ${rule.name}`}
             title="Delete rule"
-            disabled={!isMcpAdmin || busy === rule.id}
+            disabled={!(isMcpAdmin || isOwn(rule)) || busy === rule.id}
             onclick={() => void remove(rule)}
           >
             <Icon name="trash" size={13} />

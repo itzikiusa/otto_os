@@ -26,13 +26,14 @@ use axum::http::StatusCode;
 use axum::Json;
 use otto_channels::slack_as_me;
 use otto_core::auth::AuthContext;
+use otto_core::domain::{Capability, Feature};
 use otto_core::Error;
 use otto_mcp::auto_approve::{
     self as aa,
     requests::{CreateAutoApproveReq, UpdateAutoApproveReq},
     TARGET_TOOL,
 };
-use otto_state::{McpAutoApproveRepo, McpAutoApproveRule};
+use otto_state::{GrantsRepo, McpAutoApproveRepo, McpAutoApproveRule};
 
 use serde_json::{json, Value};
 
@@ -321,7 +322,25 @@ pub async fn create_rule(
     Ok((StatusCode::CREATED, Json(rule_view(&ctx, &rule).await)))
 }
 
-/// `PATCH /mcp/auto-approve/{id}` (MCP Admin) — rename, enable/disable, or flip
+/// Changing a rule takes MCP Admin; `takes_back` (turning off, deleting) never
+/// does for the rule that lends the person's own Slack account.
+async fn may_change(
+    ctx: &ServerCtx,
+    auth: &AuthContext,
+    cur: &McpAutoApproveRule,
+    takes_back: bool,
+) -> ApiResult<()> {
+    let (me, grants) = (&auth.effective_user, GrantsRepo::new(ctx.pool.clone()));
+    let own = aa::personal::is_personal(cur) && cur.created_by == me.id;
+    if (takes_back && own && auth.real_user.id == me.id)
+        || grants.capability_of(me, Feature::Mcp).await? == Capability::Admin
+    {
+        return Ok(());
+    }
+    Err(Error::Forbidden("changing auto-approve rules needs MCP admin".into()).into())
+}
+
+/// `PATCH /mcp/auto-approve/{id}` ([`may_change`]) — rename, enable/disable, or flip
 /// the irreversible acknowledgement (only meaningful on a per-tool rule of an
 /// irreversible tool; a category rule can never carry it).
 pub async fn update_rule(
@@ -333,6 +352,7 @@ pub async fn update_rule(
 ) -> ApiResult<Json<Value>> {
     require_human(&auth).map_err(ApiError)?;
     let cur = repo(&ctx).get(&id).await.map_err(ApiError)?;
+    may_change(&ctx, &auth, &cur, req.only_turns_off()).await?;
     if req.enabled == Some(true)
         && cur
             .args_match
@@ -352,7 +372,7 @@ pub async fn update_rule(
     Ok(Json(rule_view(&ctx, &rule).await))
 }
 
-/// `DELETE /mcp/auto-approve/{id}` (MCP Admin) — the tool(s) ask again.
+/// `DELETE /mcp/auto-approve/{id}` ([`may_change`]) — the tool(s) ask again.
 pub async fn delete_rule(
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
@@ -361,6 +381,7 @@ pub async fn delete_rule(
 ) -> ApiResult<StatusCode> {
     require_human(&auth).map_err(ApiError)?;
     let cur = repo(&ctx).get(&id).await.map_err(ApiError)?;
+    may_change(&ctx, &auth, &cur, true).await?;
     repo(&ctx).delete(&id).await.map_err(ApiError)?;
     ctx.audit(aa::catalog::change(&user, "delete", &cur)).await;
     Ok(StatusCode::NO_CONTENT)
