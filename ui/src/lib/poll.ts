@@ -48,6 +48,10 @@ export interface PollOptions {
   floorMs?: number;
   /** Maximum backoff multiplier after consecutive failures (default 8). */
   maxBackoff?: number;
+  /** Longest wait the slow-downs above (failures, a window out of focus) may
+   *  stretch the cadence to: for a poll that renews something which expires.
+   *  Re-read per schedule like `ms`; default: no limit. */
+  maxMs?: number;
   /** While the document is hidden: `'pause'` (default) skips ticks and runs one
    *  on return; a number keeps polling at that (slower) cadence instead — only
    *  for pollers whose result is visible outside the webview (a menu-bar
@@ -137,7 +141,8 @@ export function pollWhileVisible(run: PollRun, opts: PollOptions): Poller {
     const hiddenBase = typeof hiddenNow === 'number' && hidden ? Math.max(hiddenNow, floor) : base;
     const focusMult = !hidden && isUnfocusedSlow() ? UNFOCUSED_MULT : 1;
     const backoff = Math.min(2 ** failures, maxBackoff);
-    const d = hiddenBase * focusMult * backoff;
+    const cap = Math.max(untrack(() => opts.maxMs) ?? Infinity, hiddenBase);
+    const d = Math.min(hiddenBase * focusMult * backoff, cap);
     return jitter > 0 ? Math.round(d * (1 - jitter + Math.random() * 2 * jitter)) : d;
   };
 

@@ -701,7 +701,7 @@ function servedFile(text: string) {
   };
   return f;
 }
-async function openServed(f: ReturnType<typeof servedFile>, path = 'page.html') {
+async function openServed(f: ReturnType<typeof servedFile>, path = 'page.json') {
   const v = setup({ authedResponse: f.authedResponse, vaultStatus: f.vaultStatus });
   v.dirty = false;
   await v.refreshStatus();
@@ -722,6 +722,51 @@ test('an open file follows the disk without a loading state', async () => {
   assert.equal(loading, false);
   assert.equal(v.fileText, 'two');
   assert.equal(v.fileSize, 3);
+});
+
+test('an open HTML page or PDF stays as it is when it changes; the new version waits for the reader', async () => {
+  const f = servedFile('one');
+  const v = await openServed(f, 'page.html');
+  const refresh = async () => { await v.refreshStatus(); await v.refreshOpenFile(); };
+  assert.equal(v.fileUpdate, null);
+  f.set('two'); await refresh();
+  assert.equal(v.fileText, 'one', 'new text would reload the frame and lose the place in it');
+  assert.equal(v.fileUpdate.text, 'two');
+  f.bump(); await refresh();
+  assert.equal(v.fileUpdate.text, 'two', 'nothing new: it keeps waiting');
+  f.set('three'); await refresh();
+  v.showFileUpdate();
+  assert.deepEqual([v.fileText, v.fileSize, v.fileUpdate], ['three', 5, null]);
+  f.bump(); await refresh();
+  assert.equal(v.fileUpdate, null, 'the version just shown is not news');
+  f.set('four'); await refresh();
+  f.text = 'three'; f.tag = '"3"'; f.bump(); await refresh();
+  assert.equal(v.fileUpdate, null, 'changed back: nothing to reload');
+  f.set('five'); await refresh();
+  await v.openFile('other.html');
+  assert.equal(v.fileUpdate, null);
+});
+
+test('a waiting PDF is released when a newer one replaces it or the file is closed', async () => {
+  const made: string[] = [], revoked: string[] = [];
+  const real = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  URL.createObjectURL = () => { made.push(`blob:${made.length + 1}`); return made.at(-1)!; };
+  URL.revokeObjectURL = (u: string) => { revoked.push(u); };
+  try {
+    const f = servedFile('one');
+    const v = await openServed(f, 'doc.pdf');
+    const refresh = async () => { await v.refreshStatus(); await v.refreshOpenFile(); };
+    f.set('two'); await refresh();
+    assert.equal(v.fileBlobUrl, 'blob:1');
+    f.set('three'); await refresh();
+    assert.deepEqual(revoked, ['blob:2']);
+    v.showFileUpdate();
+    assert.equal(v.fileBlobUrl, 'blob:3');
+    assert.deepEqual(revoked, ['blob:2', 'blob:1']);
+    f.set('four'); await refresh();
+    await v.openFile('other.json');
+    assert.deepEqual(revoked.slice(2).sort(), ['blob:3', 'blob:4']);
+  } finally { URL.createObjectURL = real.create; URL.revokeObjectURL = real.revoke; }
 });
 
 test('a vault change elsewhere reads the open file once and keeps the same text', async () => {

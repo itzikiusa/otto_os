@@ -312,9 +312,7 @@
 
   $effect(() => ideWorkspacePort.setAgentDockOpen(ideAgent.panelOpen));
 
-  function showPane(next: IdeStackPane): void {
-    ideLayout.pane = next;
-  }
+  const showPane = (next: IdeStackPane): void => { ideLayout.pane = next; };
 
   // A file opened from the Files pane (a tap in the tree) shows the editor; the tabs a
   // project restores on load leave the pane the person already picked.
@@ -411,7 +409,8 @@
     });
   });
 
-  useIdeLive(); const isPageActive = usePageActive();
+  useIdeLive();
+  const isPageActive = usePageActive();
   $effect(() => {
     if (!isPageActive()) { ide.suspendOnPageLeave(); return; }
     let cleanup: (() => void) | null = null;

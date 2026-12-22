@@ -16,7 +16,7 @@ const snap = (id: string, state: string, extra: Partial<Snap> = {}): Snap => ({
 });
 
 function setup(storage = new Map<string, string>()) {
-  const calls = { put: [] as string[], actions: [] as string[], streams: [] as string[], aborted: [] as string[], hold: null as Promise<void> | null, daemon: [] as Snap[] };
+  const calls = { put: [] as string[], sent: [] as unknown[][], online: false, saved: 0, actions: [] as string[], streams: [] as string[], aborted: [] as string[], hold: null as Promise<void> | null, daemon: [] as Snap[] };
   const m = {
     normalizeIncomingDebugSnapshot: (_h: unknown, raw: Snap) => ({ snap: raw }),
     syncSnapshotBreakpointsToStore: () => {},
@@ -37,12 +37,18 @@ function setup(storage = new Map<string, string>()) {
   };
   const { IdeDebugHub } = loadSource(new URL('../src/modules/ide/store/ideDebugHub.ts', import.meta.url), {
     '../../../lib/api/client': { api: {
-      put: async (url: string) => { calls.put.push(url); throw new Error('offline'); },
+      put: async (url: string, body: { breakpoints: unknown[] }) => {
+        calls.put.push(url); calls.sent.push(plain(body.breakpoints).map((b) => `${(b as { path: string }).path}:${(b as { line: number }).line}`));
+        if (!calls.online) throw new Error('offline');
+        const id = url.split('/')[4];
+        return { session: { ...host.debugSessions.find((s) => s.id === id)!, breakpoints: body.breakpoints } };
+      },
       bg: { get: async () => ({ sessions: calls.daemon }) },
     } },
     '../../../lib/idePreferences.svelte': { idePreferences: { current: { autoSave: false } } },
     '../../../lib/storage': { lsGet: (k: string) => storage.get(k) ?? null, lsSet: (k: string, v: string) => storage.set(k, v) },
     './ideLazyModules': { debugEnvLoaded: () => m, loadDebugEnvMod: async () => m },
+    '../shell/ideProjectHelpers': { saveBreakpointsLocal: () => { calls.saved++; } },
     './ideTypes': { ideTargetKey: (t: { kind: string; root: string }) => `${t.kind}:${t.root}` },
   }, {}, { relative: true });
   const host = {
@@ -56,7 +62,9 @@ function setup(storage = new Map<string, string>()) {
     lastDebugLaunch: null as unknown,
     collabIsGuest: false,
     runConfigs: [{ id: 'cfg_gw', name: 'svc-gateway' }],
-    effectiveBreakpoints: [],
+    breakpointsByPath: {} as Record<string, { path: string; line: number }[]>,
+    get effectiveBreakpoints() { return Object.values(this.breakpointsByPath).flat(); },
+    resolvePath: (p: string) => p,
     breakOnExceptions: false,
     opened: [] as string[],
     started: [] as unknown[],
@@ -223,6 +231,60 @@ describe('IdeDebugHub: several sessions in one window', () => {
     hub.adopt('theirs');
     hub.apply(snap('theirs', 'paused', { stop_seq: 2 }));
     assert.deepEqual(plain(host.opened), ['/ws/theirs/main.go:7'], 'once it is driven from here the editor follows');
+  });
+
+  const bp = (line: number, path = '/ws/main.go') => ({ path, line, enabled: true });
+  /** A window with an empty Debugger that follows a session started elsewhere. */
+  async function following(own: ReturnType<typeof bp>[], theirs: ReturnType<typeof bp>[]) {
+    const w = setup();
+    w.calls.online = true;
+    if (own.length) w.host.breakpointsByPath = { '/ws/main.go': own };
+    w.calls.daemon = [snap('theirs', 'paused', { target_root: '/ws', breakpoints: theirs })];
+    await w.hub.followOthers(new AbortController().signal);
+    assert.equal(w.host.activeDebug?.id, 'theirs');
+    assert.deepEqual(plain(w.calls.put), [], 'following alone sends nothing');
+    return w;
+  }
+
+  it('driving a followed session gives it this window\'s breakpoints first, and keeps the ones it had', async () => {
+    const { hub, host, calls } = await following([bp(3)], [bp(9)]);
+    await hub.adopt('theirs');
+    assert.deepEqual(plain(calls.sent), [['/ws/main.go:3', '/ws/main.go:9']], 'sent before the command goes out');
+    assert.deepEqual(plain(host.breakpointsByPath['/ws/main.go'].map((b) => b.line)), [3, 9], 'the ones it stops at are shown here too');
+    assert.equal(calls.saved, 1);
+    await hub.adopt('theirs');
+    assert.equal(calls.put.length, 1, 'once');
+  });
+
+  it('a command right after choosing the session waits for its breakpoints', async () => {
+    const { hub, calls } = await following([bp(3)], []);
+    hub.select('theirs');
+    let ready = false;
+    const command = hub.adopt('theirs').then(() => { ready = true; });
+    assert.equal(ready, false);
+    await command;
+    assert.equal(calls.put.length, 1);
+  });
+
+  it('a breakpoint set or removed while a followed session is shown reaches it', async () => {
+    const a = await following([], [bp(9)]);
+    a.host.breakpointsByPath = { '/ws/main.go': [bp(5)] };
+    await a.hub.syncBreakpoints();
+    assert.deepEqual(plain(a.calls.sent), [['/ws/main.go:5', '/ws/main.go:9']]);
+    const b = await following([bp(5), bp(9)], [bp(5), bp(9)]);
+    b.host.breakpointsByPath = { '/ws/main.go': [bp(9)] };
+    await b.hub.syncBreakpoints();
+    assert.deepEqual(plain(b.calls.sent), [['/ws/main.go:9']], 'the one just removed does not come back');
+  });
+
+  it('a breakpoint edit leaves a followed session that is not shown alone', async () => {
+    const { hub, host, calls } = setup();
+    hub.apply(snap('mine', 'running'), { launched: true });
+    calls.daemon = [snap('theirs', 'running', { target_root: '/ws' })];
+    await hub.followOthers(new AbortController().signal);
+    host.breakpointsByPath = { '/ws/main.go': [bp(5)] };
+    await hub.syncBreakpoints();
+    assert.deepEqual(plain(calls.put), ['/ide/debug/sessions/mine/breakpoints']);
   });
 
   it('after a reload the chips keep start order when the newer session is the one shown', async () => {

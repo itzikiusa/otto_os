@@ -15,6 +15,7 @@ import {
   debugSelectionKey, debugSessionItems, isEndedDebug, mergedBreakpoints, pickShownSession, reattachableSessions,
   routeDebugSnapshot, upsertDebugSession, withoutEndedTwins, type IdeDebugSessionItem,
 } from '../debug/ideDebugSessions';
+import { saveBreakpointsLocal } from '../shell/ideProjectHelpers';
 import type * as DebugEnvMod from './ideDebugAndEnvController';
 import type { DebugAndEnvHost } from './ideDebugAndEnvController';
 import { debugEnvLoaded, loadDebugEnvMod } from './ideLazyModules';
@@ -41,8 +42,12 @@ export class IdeDebugHub {
   /** What each session launched here ran: Restart of an ended session repeats it. */
   private memos = new Map<string, IdeDebugLaunchMemo>();
   /** Sessions another window started: listed and followed, but until they are driven from here
-   *  they don't take the view, open files in this editor, or get this window's breakpoints. */
+   *  (`adopt`) they don't take the view, open files in this editor, or get this window's breakpoints. */
   private foreign = new Set<string>();
+  /** The first breakpoint sync of a session taken over from another window, while it runs. */
+  private adopting = new Map<string, Promise<void>>();
+  /** This window's breakpoints at the last sync: one missing since was removed here. */
+  private synced = new Set<string>();
 
   constructor(private readonly host: IdeDebugHubHost) {}
 
@@ -116,12 +121,39 @@ export class IdeDebugHub {
     if (reveal) void h.refreshWatches();
   }
 
-  /** Session `id` is driven from this window now. */
-  adopt(id: string): void { this.foreign.delete(id); }
+  /** Session `id` is driven from this window now. One followed from another window gets this
+   *  window's breakpoints; await it before a command, or the program runs past them. */
+  adopt(id: string): Promise<void> {
+    if (this.takeOver(id)) {
+      const s = this.find(id);
+      if (s && !isEndedDebug(s)) this.adopting.set(id, this.pushBreakpoints(s).finally(() => this.adopting.delete(id)));
+    }
+    return this.adopting.get(id) ?? Promise.resolve();
+  }
+
+  /** Stop treating `id` as another window's. A sync replaces a session's whole list, so the
+   *  breakpoints it already has join this window's first (not one just removed here). */
+  private takeOver(id: string): boolean {
+    if (!this.foreign.delete(id)) return false;
+    const h = this.host;
+    const had = this.ownKeys();
+    const theirs = (this.find(id)?.breakpoints ?? []).filter((b) => b.path && !had.has(breakpointKey(b)) && !this.synced.has(breakpointKey(b)));
+    if (theirs.length) {
+      const next = { ...h.breakpointsByPath };
+      for (const b of theirs) next[b.path] = [...(next[b.path] ?? []), b].sort((x, y) => x.line - y.line);
+      h.breakpointsByPath = next;
+      saveBreakpointsLocal(h.target, next);
+    }
+    return true;
+  }
+
+  private ownKeys(): Set<string> {
+    return new Set(Object.values(this.host.breakpointsByPath).flat().map(breakpointKey));
+  }
 
   /** Show session `id` (the switcher, the Services list). */
   select(id: string): void {
-    this.adopt(id);
+    void this.adopt(id);
     const s = this.find(id);
     if (!s || s.id === this.host.activeDebug?.id) return;
     const loaded = debugEnvLoaded();
@@ -146,6 +178,7 @@ export class IdeDebugHub {
     const list = await api.bg.get<{ sessions: Snap[] }>('/ide/debug/sessions', signal).catch(() => null);
     if (!list || signal?.aborted || h.target.root !== root) return;
     const found = reattachableSessions((list.sessions ?? []).filter((s) => !this.find(s.id)), root);
+    if (found.length) this.synced = this.ownKeys();
     for (const s of found) this.foreign.add(s.id);
     if (h.activeDebug) for (const s of found) this.apply(s, { background: true });
     else await this.reattach([...found].reverse());
@@ -164,15 +197,21 @@ export class IdeDebugHub {
     this.host.debugState.sessions = [...this.host.debugSessions].sort((a, b) => (orderIdx.get(a.id) ?? -1) - (orderIdx.get(b.id) ?? -1));
   }
 
-  /** Breakpoints are shared: every live session gets the list (the daemon sends each adapter its language's files). */
+  /** Breakpoints are shared: every live session gets the list (the daemon sends each adapter its language's files).
+   *  An edit made while another window's session is shown is meant for it too. */
   async syncBreakpoints(): Promise<void> {
     const h = this.host;
-    await Promise.all(h.debugSessions.filter((s) => !isEndedDebug(s) && !this.foreign.has(s.id)).map(async (s) => {
-      try {
-        const resp = await api.put<{ session: Snap }>(`/ide/debug/sessions/${encodeURIComponent(s.id)}/breakpoints`, { breakpoints: h.effectiveBreakpoints, break_on_exceptions: h.breakOnExceptions });
-        this.apply(resp.session);
-      } catch { /* exited */ }
-    }));
+    if (h.activeDebug) this.takeOver(h.activeDebug.id);
+    this.synced = this.ownKeys();
+    await Promise.all(h.debugSessions.filter((s) => !isEndedDebug(s) && !this.foreign.has(s.id)).map((s) => this.pushBreakpoints(s)));
+  }
+
+  private async pushBreakpoints(s: Snap): Promise<void> {
+    const h = this.host;
+    try {
+      const resp = await api.put<{ session: Snap }>(`/ide/debug/sessions/${encodeURIComponent(s.id)}/breakpoints`, { breakpoints: h.effectiveBreakpoints, break_on_exceptions: h.breakOnExceptions });
+      this.apply(resp.session);
+    } catch { /* exited */ }
   }
 
   /** A live session restarts server-side with its own (unredacted) launch spec; an ended one is launched
@@ -180,7 +219,7 @@ export class IdeDebugHub {
   async restart(id: string): Promise<void> {
     const s = this.find(id);
     if (!s) return;
-    this.adopt(id);
+    await this.adopt(id);
     if (this.host.debugState.stopping.includes(id)) await this.stop(id);
     if (isEndedDebug(s) || this.host.debugState.stopping.includes(id)) { await this.host.startDebug(this.memos.get(id) ?? launchMemoOf(s)); return; }
     if (idePreferences.current.autoSave) await this.host.flushAutoSave();
@@ -238,9 +277,12 @@ export class IdeDebugHub {
     this.host.debugStreamActive = false;
     this.stash.clear();
     this.foreign.clear();
+    this.adopting.clear();
     this.memos.clear();
   }
 }
+
+const breakpointKey = (b: IdeBreakpoint): string => `${b.path}:${b.line}`;
 
 /** Launch again what session `snap` ran: its run configuration, else its program. */
 function launchMemoOf(snap: Snap): IdeDebugLaunchMemo {

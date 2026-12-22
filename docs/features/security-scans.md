@@ -21,6 +21,8 @@ missed occurrence when it wakes after sleep.
 For legacy projects without an owner, scheduled scans run as the person who
 saved the schedule. Re-save any older schedule on an ownerless project to
 activate it under your account.
+Settings saved in another window show here too. If you are editing them, your
+edits stay and a line offers **Load saved version**; saving replaces the other one.
 
 Choose a saved scan in **Report**. The list puts higher priorities first.
 Select a priority or category to narrow the list. **Filters** includes grouping

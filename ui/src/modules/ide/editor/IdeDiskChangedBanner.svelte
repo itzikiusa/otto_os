@@ -44,7 +44,7 @@
     }));
     const onFocus = (): void => poller.now({ background: true });
     const offChanged = appLive.on(['ide_fs_changed'], (ev) => { if (ev.client_id === cleanTabs.clientId) onFocus(); });
-    const offResync = appLive.onResync(onFocus);
+    const offResync = appLive.onResync(() => poller.resync());
     window.addEventListener('focus', onFocus);
     let was = '';
     $effect(() => { const now = cleanTabs.key(ide); if (now !== was) { was = now; onFocus(); } });

@@ -104,9 +104,18 @@ export class IdeCleanTabWatch {
     return results.every(Boolean);
   }
 
-  start(host: IdeCleanTabHost, reload: (path: string) => Promise<unknown>): Poller {
+  /** `resync`: events may be lost and the lease with them (the daemon restarted), so it is posted again now. */
+  start(host: IdeCleanTabHost, reload: (path: string) => Promise<unknown>): Poller & { resync(): void } {
     const cadence = (): number => this.cadence(host);
-    const poller = pollWhileVisible((signal) => this.check(host, reload, signal), { get ms() { return cadence(); } });
-    return { ...poller, stop: () => { poller.stop(); this.release(); } };
+    const poller = pollWhileVisible((signal) => this.check(host, reload, signal), {
+      get ms() { return cadence(); },
+      // The heartbeat keeps its pace out of focus and after failed reads: slower, the lease would run out.
+      get maxMs() { const ms = cadence(); return ms === LEASE_HEARTBEAT_MS ? ms : undefined; },
+    });
+    return {
+      ...poller,
+      resync: () => { this.postedAt = 0; poller.now({ background: true }); },
+      stop: () => { poller.stop(); this.release(); },
+    };
   }
 }

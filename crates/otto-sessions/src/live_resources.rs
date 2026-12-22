@@ -296,6 +296,8 @@ pub static RESOURCE_RULES: &[ResourceRule] = &[
             "/ide/environments/python-venv",
             "/ide/run-configs",
             "/ide/run-configs/{}",
+            "/ide/projects/folders",
+            "/ide/projects/folders/bulk",
         ],
         scope: Path,
     },
@@ -963,6 +965,9 @@ mod tests {
         for (m, t, kind) in [
             (Method::PUT, "/ide/environments", "ide_run_config"),
             (Method::POST, "/ide/run-configs", "ide_run_config"),
+            (Method::POST, "/ide/projects/folders", "ide_run_config"),
+            (Method::DELETE, "/ide/projects/folders", "ide_run_config"),
+            (Method::POST, "/ide/projects/folders/bulk", "ide_run_config"),
             (Method::DELETE, "/ide/run-configs/{id}", "ide_run_config"),
             (Method::POST, "/ide/toolchains/local", "ide_toolchain"),
             (Method::POST, "/ide/toolchains/install", "ide_toolchain"),

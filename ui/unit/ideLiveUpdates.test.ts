@@ -11,7 +11,7 @@ class ApiError extends Error { status: number; constructor(status: number) { sup
 
 // -- I1: an unedited file on screen --------------------------------------------
 type Tab = { path: string; sha256?: string; savedContent: string; loading: boolean; error: string | null; dirty?: boolean; crashRecovery?: unknown };
-function cleanTabs(over: Record<string, unknown> = {}) {
+function cleanTabs(over: Record<string, unknown> = {}, poll: unknown = { pollWhileVisible: () => ({ stop() {}, now() {} }) }, globals: Record<string, unknown> = {}) {
   const asked: string[] = [], reloaded: string[] = [], leases: { roots: string[]; files?: string[] }[] = [];
   let follow: (files: string[]) => string[] = (files) => files;
   let answer: () => Promise<unknown> = async () => ({ notModified: true });
@@ -19,9 +19,9 @@ function cleanTabs(over: Record<string, unknown> = {}) {
     '../../../lib/api/client': { ApiError, api: { getConditional: async (url: string, tag: string) => { asked.push(`${new URLSearchParams(url.split('?')[1]).get('path')} ${tag}`); return answer(); }, bg: { post: async (_url: string, body: { roots: string[]; files?: string[] }) => { leases.push(plain(body)); return { watched: body.roots, files: follow(body.files ?? []) }; } } } },
     '../../../lib/id': { newId: () => 'w1' },
     './ideTreeLive': { LEASE_HEARTBEAT_MS: 60_000 },
-    '../../../lib/poll': { pollWhileVisible: () => ({ stop() {}, now() {} }) },
+    '../../../lib/poll': poll,
     '../shell/ideProjectHelpers': { findContainingRoot: () => null },
-  });
+  }, globals);
   const tab = (path: string, extra: Partial<Tab> = {}): Tab => ({ path, sha256: 'S0', savedContent: 'old', loading: false, error: null, ...extra });
   const tabs = [tab('/p/a.txt'), tab('/p/b.txt'), tab('/p/c.txt')];
   const live = new Map<string, string>();
@@ -98,6 +98,77 @@ test('I1: a deleted file closes after two misses (a save replaces a file in two 
   down.answer(async () => { throw new Error('offline'); });
   assert.equal(await down.check(), false, 'false makes the poller back off');
   assert.deepEqual(down.reloaded, []);
+});
+
+/** The real `lib/poll` on fake timers, in a window that can lose focus. */
+function realPoll() {
+  let now = 1_000_000, seq = 0, focused = true;
+  const pending = new Map<number, { fn: () => void; ms: number }>();
+  const listeners = new Map<string, () => void>();
+  const Date = { now: () => now };
+  const poll = loadSource(new URL('../src/lib/poll.ts', import.meta.url), {
+    svelte: { untrack: <T>(fn: () => T) => fn() },
+    './api/lane': loadSource(new URL('../src/lib/api/lane.ts', import.meta.url), {}),
+  }, {
+    Date, Math: Object.assign(Object.create(Math), { random: () => 0.5 }),
+    setTimeout: (fn: () => void, ms: number) => { pending.set(++seq, { fn, ms }); return seq; },
+    clearTimeout: (id: number) => { pending.delete(id); },
+    window: { addEventListener: (name: string, fn: () => void) => listeners.set(name, fn) },
+    document: { visibilityState: 'visible', hasFocus: () => focused, addEventListener() {}, removeEventListener() {} },
+  });
+  return {
+    poll, Date,
+    blur: () => { focused = false; listeners.get('blur')!(); },
+    advance: (ms: number) => { now += ms; },
+    waits: () => [...pending.values()].map((t) => t.ms),
+    fire: async () => { const due = [...pending.values()]; pending.clear(); for (const t of due) { now += t.ms; t.fn(); } await settle(); },
+  };
+}
+
+test('I1: the lease heartbeat keeps its pace in a window that lost focus, and after failed reads', async () => {
+  const clock = realPoll();
+  const c = cleanTabs({ projectRoots: [{ path: '/p' }] }, clock.poll, { Date: clock.Date });
+  const poller = c.watch.start(c.host, async () => {});
+  await settle();
+  assert.equal(c.leases.length, 1);
+  clock.blur(); clock.advance(30_000);
+  await clock.fire();
+  assert.deepEqual(clock.waits(), [60_000], 'the daemon forgets a lease after 3 minutes');
+  assert.equal(c.leases.length, 2);
+  c.answer(async () => { throw new Error('offline'); });
+  await clock.fire(); await clock.fire();
+  assert.deepEqual(clock.waits(), [60_000]);
+  c.follow(() => []); c.answer(async () => ({ notModified: true }));
+  await clock.fire(); await clock.fire();
+  assert.deepEqual(clock.waits(), [20_000], 'a file that is polled still slows down out of focus');
+  poller.stop();
+});
+
+test('I1: a resync renews the lease at once (the daemon may have restarted and forgotten it)', async () => {
+  const clock = realPoll();
+  const c = cleanTabs({ projectRoots: [{ path: '/p' }] }, clock.poll, { Date: clock.Date });
+  const poller = c.watch.start(c.host, async () => {});
+  await settle();
+  clock.advance(5_000);
+  poller.now({ background: true }); await settle();
+  assert.equal(c.leases.length, 1, 'focus alone does not post it again');
+  poller.resync(); await settle();
+  assert.equal(c.leases.length, 2);
+  assert.deepEqual(c.leases[1].files, ['/p/a.txt']);
+  poller.stop();
+  assert.deepEqual(c.leases[2].roots, [], 'and it is still released at the end');
+});
+
+test('I1: the project tree beats at the same pace out of focus', async () => {
+  const clock = realPoll();
+  const { LEASE_BEAT } = loadSource(ideUrl('store/ideTreeLive.ts'), { '../../../lib/api/client': { api: {} }, '../../../lib/id': { newId: () => 't1' } });
+  let beats = 0;
+  const poller = clock.poll.pollWhileVisible(() => { beats++; }, LEASE_BEAT);
+  clock.blur(); clock.advance(30_000);
+  await clock.fire(); await clock.fire();
+  assert.equal(beats, 2);
+  assert.deepEqual(clock.waits(), [60_000]);
+  poller.stop();
 });
 
 // -- I2: runs started in another window ------------------------------------------
@@ -184,6 +255,49 @@ test('I4: a quiet read of the run configurations shows no loading state and keep
   await m.fetchEnvironments(h, { mode: 'fast', quiet: true });
   assert.equal(h.envError, null);
   assert.deepEqual(plain(h.runConfigs.map((c) => c.id)), ['new']);
+});
+
+test('I4: a fast read keeps what only the full read knows (effective variables, venvs, accelerators)', async () => {
+  let resp: Record<string, unknown> = { env: {}, configs: [], effective_env: { PATH: '/bin' }, python_venvs: [{ path: '/ws/.venv' }], accelerators: [{ id: 'mps' }], dotenv_files: ['.env'] };
+  const m = envController({ get: async () => resp });
+  const h = envHost() as ReturnType<typeof envHost> & Record<string, unknown>;
+  await m.fetchEnvironments(h);
+  resp = { env: { go_root: '/go' }, configs: [], effective_env: {}, python_venvs: [], accelerators: [], dotenv_files: [] };
+  await m.fetchEnvironments(h, { mode: 'fast', quiet: true });
+  assert.deepEqual(plain(h.effectiveEnv), { PATH: '/bin' });
+  assert.deepEqual(plain(h.pythonVenvs), [{ path: '/ws/.venv' }]);
+  assert.deepEqual(plain(h.projectEnv), { go_root: '/go' });
+  await m.fetchEnvironments(h, { quiet: true });
+  assert.deepEqual(plain([h.effectiveEnv, h.pythonVenvs]), [{}, []], 'the full read is the truth');
+});
+
+test('I4: a folder attached or removed in another window follows; one only this window knows stays', async () => {
+  let roots = ['/ws/a', '/ws/b'];
+  const m = envController({ get: async () => ({ env: { additional_roots: roots }, configs: [] }) });
+  const synced: unknown[] = [];
+  const h = { ...envHost(), syncAdditionalRootsFromEnv: (now: string[], gone: string[]) => { synced.push([now, gone]); } };
+  await m.fetchEnvironments(h, { mode: 'fast', quiet: true });
+  roots = ['/ws/b', '/ws/c'];
+  await m.fetchEnvironments(h, { mode: 'fast', quiet: true });
+  roots = [];
+  await m.fetchEnvironments(h, { mode: 'fast', quiet: true });
+  await m.fetchEnvironments(h, { mode: 'fast', quiet: true });
+  assert.deepEqual(plain(synced), [[['/ws/a', '/ws/b'], []], [['/ws/b', '/ws/c'], ['/ws/a']], [[], ['/ws/b', '/ws/c']]]);
+});
+
+test('I4: a change elsewhere re-reads as much as this window has loaded', () => {
+  const reads: unknown[] = [], cues: { kinds: string[]; refetch: () => unknown }[] = [];
+  const ide = { hasTarget: true, environmentsOpen: false, envState: { envFullLoaded: false }, toolchains: [], plugins: [], pluginCatalog: [], loadEnvironments: (o: unknown) => { reads.push(o); } };
+  loadSource(ideUrl('store/ideLiveSync.svelte.ts'), {
+    '../../../lib/pageActive.svelte': { usePageActive: () => () => true },
+    '../../../lib/resourceSync.svelte': { useResourceSync: (o: (typeof cues)[number]) => cues.push(o) },
+    '../ideStore.svelte': { ide },
+  }).useIdeLive();
+  const cue = cues.find((c) => c.kinds.includes('ide_run_config'))!;
+  cue.refetch();
+  ide.envState.envFullLoaded = true; cue.refetch();
+  ide.envState.envFullLoaded = false; ide.environmentsOpen = true; cue.refetch();
+  assert.deepEqual(plain(reads), [{ mode: 'fast', quiet: true }, { quiet: true }, { quiet: true }]);
 });
 
 test('I4: a quiet read of the SDKs does the same', async () => {

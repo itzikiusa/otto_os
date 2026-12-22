@@ -123,7 +123,7 @@ export interface DebugAndEnvHost {
   targetQuery(extra?: Record<string, string | boolean | null | undefined>): string;
   openBottomTab(tab: IdeBottomTab): void;
   openFile(path: string, opts?: { line?: number; col?: number; preview?: boolean }): Promise<void>;
-  syncAdditionalRootsFromEnv?(roots: string[]): void;
+  syncAdditionalRootsFromEnv?(roots: string[], gone?: string[]): void;
 }
 
 export function languageFromRunner(runner: string | undefined, fallback: string): string {
@@ -341,8 +341,12 @@ export async function fetchEnvironments(
     if (stale()) return;
     host.envError = null;
     if (!isFast) host.envState.envFullLoaded = true;
-    host.projectEnv = resp.env; host.effectiveEnv = resp.effective_env ?? {};
-    if (resp.env?.additional_roots?.length) host.syncAdditionalRootsFromEnv?.(resp.env.additional_roots);
+    const roots = resp.env?.additional_roots ?? [];
+    const gone = (host.projectEnv?.additional_roots ?? []).filter((r) => !roots.includes(r)); // removed in another window
+    host.projectEnv = resp.env;
+    // A fast read leaves these out: keep what the full one found.
+    if (!isFast || Object.keys(resp.effective_env ?? {}).length) host.effectiveEnv = resp.effective_env ?? {};
+    if (roots.length || gone.length) host.syncAdditionalRootsFromEnv?.(roots, gone);
     if (!isFast || resp.python_venvs?.length) host.pythonVenvs = resp.python_venvs ?? [];
     if (!isFast || resp.accelerators?.length) host.accelerators = resp.accelerators ?? [];
     if (!isFast || resp.dotenv_files?.length) host.dotenvFiles = resp.dotenv_files ?? [];

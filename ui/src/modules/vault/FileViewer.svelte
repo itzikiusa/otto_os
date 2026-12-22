@@ -10,6 +10,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import Icon from '../../lib/components/Icon.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { formatBytes } from '../../lib/metric-format';
@@ -130,6 +131,11 @@
     if (prettyOf !== null && prettyOf !== text) untrack(formatBigJson);
     prettyOf = text;
   });
+
+  // A new version of a page or PDF on screen waits for a click: its frame would reload and
+  // lose the reader's place. Without the frame (the source, a large file) it is shown at once.
+  const framed = $derived(isPdf ? vault.fileBlobUrl !== null : isHtml && !isLarge && !showRaw && vault.fileText !== null);
+  $effect(() => { if (vault.fileUpdate && !framed) untrack(() => vault.showFileUpdate()); });
 
   // Lazy JSON pretty-print: skip stringifying while an OpenAPI spec is rendered visually.
   const prettyJson = $derived(
@@ -339,6 +345,10 @@
       <Icon name="info" size={13} />
       Interactivity is ON — this HTML file’s scripts run inside a sandboxed iframe (no same-origin access). Only enable for files you trust.
     </div>
+  {/if}
+
+  {#if vault.fileUpdate && framed}
+    <Notice announce="This file changed." action={{ label: 'Reload', onclick: () => vault.showFileUpdate(), testid: 'vault-file-reload' }} testid="vault-file-changed">This file changed.</Notice>
   {/if}
 
   <div class="body">

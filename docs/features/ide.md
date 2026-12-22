@@ -593,8 +593,10 @@ reload and a restart (re-attached when the debugger opens); each session's
 selected thread and frame are the daemon's. One person can have 8 live sessions:
 a ninth start says "8 debug sessions are already running: stop one to start
 another". An agent debugging through the IDE drives its own session even while
-you look at another. A session you started in another window is listed here too; it
-takes this window's view, files or breakpoints only after you select it.
+you look at another. A session you started in another window is listed here too, and
+shown when no other session is; it opens files in this window's editor only once you
+drive it from here: select it, step or continue it, or change a breakpoint while it is
+shown. It then gets this window's breakpoints, and the ones it already had appear here.
 
 **Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
 target, or ⌘K; offered to the root user on a local project only) debugs a

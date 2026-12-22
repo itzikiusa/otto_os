@@ -1,5 +1,5 @@
 import { api } from '../../../lib/api/client';
-import type { ProjectScans, SecurityScanDetail, SecurityScanSummary } from '../../../lib/api/types';
+import type { ProjectScans, SecurityScanDetail, SecurityScanSummary, ProjectPassiveAudit } from '../../../lib/api/types';
 import type { IdeDiagnostic } from '../store/ideTypes';
 import { findingPath } from './projectSecurity.svelte';
 import { rememberSelectedReport, restoreSelectedReport, type SelectedReportScope } from './selectedReportMemory';
@@ -64,4 +64,11 @@ export async function latestSecurityDiagnostics(id: string, signal: AbortSignal)
     return diagnostics(overview.latest_detail);
   }
   return diagnostics(await api.bg.get<SecurityScanDetail>(`${base}/scans/${encodeURIComponent(scan.id)}`, signal));
+}
+
+/** The confirmation of `configId`'s saved URL; a confirmation of another configuration or URL is not shown as this one's. */
+export function confirmationFor(audit: ProjectPassiveAudit | null, configId: string) {
+  const confirmed = audit?.confirmed;
+  return confirmed && confirmed.run_config_id === configId
+    && audit.candidates.some((candidate) => candidate.run_config_id === configId && candidate.url === confirmed.url) ? confirmed : null;
 }

@@ -12,8 +12,13 @@ import { ide } from '../ideStore.svelte';
 export function useIdeLive(): void {
   useResourceSync({
     kinds: ['ide_run_config'],
-    // `fast`: the saved ones; the detected ones stay as they are.
-    refetch: () => (ide.hasTarget ? ide.loadEnvironments({ mode: 'fast', quiet: true }) : undefined),
+    // `fast` reads the saved ones only. Once this window has read everything (or shows the
+    // environment), a new variable or SDK changes the effective environment too: read it all.
+    refetch: () => {
+      if (!ide.hasTarget) return;
+      const full = ide.environmentsOpen || ide.envState.envFullLoaded;
+      return ide.loadEnvironments(full ? { quiet: true } : { mode: 'fast', quiet: true });
+    },
   });
   useResourceSync({
     kinds: ['ide_toolchain'],

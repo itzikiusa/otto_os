@@ -259,6 +259,15 @@ test('adding a single folder or syncing env roots never auto-expands the newly a
   // Env-synced additional roots also default to collapsed.
   slices.syncAdditionalRootsFromEnvState(host, ['/w/svc-env'], () => {});
   assert.equal(host.expandedDirs['/w/svc-env'], false, 'env-synced root defaults to collapsed');
+
+  // A folder removed from the project in another window leaves this tree too.
+  host.childrenByDir = { ...host.childrenByDir, '/w/svc-env': [], '/w/svc-env/a': [], '/w/svc-env2': [] };
+  let changed = 0;
+  slices.syncAdditionalRootsFromEnvState(host, [], () => { changed++; }, ['/w/svc-env']);
+  assert.equal(host.additionalRoots.includes('/w/svc-env'), false);
+  assert.equal(host.expandedDirs['/w/svc-env'], undefined);
+  assert.deepEqual(Object.keys(host.childrenByDir).filter((d) => d.startsWith('/w/svc-env')), ['/w/svc-env2']);
+  assert.equal(changed, 1);
 });
 
 test('autoOpenInitialEntry reads first directory via loadTree without auto-expanding it', async () => {
