@@ -203,6 +203,18 @@ test('real daemon: the stage starts threads only; a draft and an old flow shortc
   await expect(page.getByLabel('What should change?')).toHaveValue('Add single sign-on');
   await expect(page.getByTestId('factory-flow')).toContainText('Feature Implementation');
 
+  // A flow added meanwhile (Factory, another window) answers to its shortcut
+  // without a reload, even for the text already in the box.
+  await page.goto('/#/threads/new');
+  await input.fill('/tidy the docs');
+  await expect(page.getByTestId('new-thread-flow-note')).toHaveCount(0);
+  const flows: FlowPreset[] = (await (await ctx.get(`${base}/api/v1/thread-flows/presets?workspace_id=${workspaceId}`)).json()).presets;
+  const tidy = await ctx.post(`${base}/api/v1/thread-flows/presets`, { data: {
+    workspace_id: workspaceId, name: 'Tidy up', shortcut: '/tidy', category: flows[0].category, config: flows[0].config,
+  } });
+  expect(tidy.ok(), await tidy.text()).toBe(true);
+  await expect(page.getByTestId('new-thread-to-factory')).toHaveText('Send to Factory with Tidy up');
+
   // A plain draft still starts a thread.
   await page.goto('/#/threads/new');
   await input.fill('Explain the index');

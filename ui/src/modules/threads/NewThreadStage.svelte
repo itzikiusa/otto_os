@@ -12,6 +12,7 @@
   import { transcript } from '../../lib/stores/transcript.svelte';
   import { SCRATCH_WORKSPACE_ID, ws } from '../../lib/stores/workspace.svelte';
   import { toastError } from '../../lib/toastError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { ACCESS } from './runtime/accessModes';
   import { accessCaution, canonicalPath, defaultStageFolder, folderLabel, stageAccess, threadsInCheckout } from './newThreadDefaults';
   import { buildFolderMenuItems, buildWorkspaceMenuItems } from './newThreadMenus';
@@ -59,26 +60,30 @@
   let wtProgress = $state<string | null>(null);
   let wtError = $state<string | null>(null);
   let liveDraft = $state('');
-  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void; handoff(): { request: string; attachments: ComposerFile[] } } | null>(null);
+  let composer = $state<{ retry(): Promise<void>; draftText(): string; setDraft(text: string, restoreFrom?: string): void; handoff(): { request: string; attachments: ComposerFile[] } | null } | null>(null);
   /** A send is under way (worktree, folder check, the start). */
   let launching = $state(false);
 
   // Flows run in Factory. A draft that opens with a flow's old shortcut
   // (`/feat …`) says so and offers the way there; sending it asks first.
   let draftFlow = $state.raw<FlowShortcut | null>(null);
+  /** Bumps when a flow is added, changed or deleted: its shortcut is looked up again. */
+  let flowsRev = $state(0);
+  useResourceSync({ kinds: ['thread_flow_preset'], refetch: () => { flowsRev++; } });
   const draftToken = $derived(/^\s*\/[\w-]+(?=\s|$)/.exec(liveDraft)?.[0].trim().toLowerCase() ?? null);
   $effect(() => {
     const token = draftToken;
     const wid = ws.currentId;
+    void flowsRev;
     draftFlow = null;
     if (!token || !wid) return;
     let stale = false;
     void import('./factoryHandoff').then((m) => m.flowOfDraft(token, wid)).then((f) => { if (!stale) draftFlow = f; }).catch(() => {});
     return () => { stale = true; };
   });
-  async function toFactory(draft: { request: string; attachments: ComposerFile[] }): Promise<void> {
+  async function toFactory(draft: { request: string; attachments: ComposerFile[] } | null | undefined): Promise<void> {
     const wid = ws.currentId;
-    if (!wid) return;
+    if (!wid || !draft) return;
     const folder = isHome ? null : cleanCwd;
     const { flowOfDraft, sendToFactory } = await import('./factoryHandoff');
     sendToFactory({ ...draft, folder }, await flowOfDraft(draft.request, wid));
@@ -548,7 +553,7 @@
       {#snippet below(m)}
         {#if draftFlow}
           <p class="nt-note" data-testid="new-thread-flow-note">
-            {draftFlow.token} runs in Factory now. <button type="button" class="nt-link" data-testid="new-thread-to-factory" onclick={() => composer && void toFactory(composer.handoff())}>Send to Factory with {draftFlow.name}</button>
+            {draftFlow.token} runs in Factory now. <button type="button" class="nt-link" data-testid="new-thread-to-factory" disabled={m.attaching} title={m.attaching ? 'Wait for the attachment to finish reading' : undefined} onclick={() => void toFactory(composer?.handoff())}>Send to Factory with {draftFlow.name}</button>
           </p>
         {/if}
         {#if m.accessShown}
@@ -686,6 +691,11 @@
   }
   .nt-link:hover {
     text-decoration: underline;
+  }
+  .nt-link:disabled {
+    color: var(--text-dim);
+    cursor: default;
+    text-decoration: none;
   }
   @media (max-width: 640px), (max-height: 540px) {
     .nt-stage {

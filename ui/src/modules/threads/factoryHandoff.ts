@@ -3,6 +3,7 @@
 // the person creates it. A flow's old slash shortcut (`/feat …`) picks that
 // flow there. Loaded on demand (NewThreadStage).
 import { listFlowPresets } from '../../lib/api/thread-flows';
+import { appLive } from '../../lib/live';
 import { router } from '../../lib/router.svelte';
 import { factoryDraft, type FactoryDraft } from '../../lib/stores/factoryDraft.svelte';
 
@@ -14,6 +15,10 @@ export interface FlowShortcut {
 }
 
 let loaded: { workspaceId: string; flows: Promise<FlowShortcut[]> } | null = null;
+// A flow added, edited or deleted (here, in Factory or on another device), or a
+// gap in the event socket: the next ask reads the list again.
+appLive.on(['resource_changed'], (ev) => { if (ev.kind === 'thread_flow_preset') loaded = null; });
+appLive.onResync(() => { loaded = null; });
 
 /** The workspace's flows with a slash shortcut; a failed load is retried on the next ask. */
 export function flowShortcuts(workspaceId: string): Promise<FlowShortcut[]> {

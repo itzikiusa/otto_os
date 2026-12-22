@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSource } from './sourceHarness.ts';
 
+const { LiveRegistry } = loadSource(new URL('../src/lib/live.ts', import.meta.url), { './poll': {} });
+
 // The two doors between Threads and Factory: a draft handed to Factory's New
 // work item (factoryHandoff.ts), and a run's thread opening its run (lib/factoryLinks.ts).
 
@@ -11,12 +13,14 @@ function handoff(presets: unknown[], fail = { times: 0 }) {
   const went: string[] = [];
   const factoryDraft: { value: unknown } = { value: null };
   let loads = 0;
+  const live = new LiveRegistry();
   const mod = loadSource(new URL('../src/modules/threads/factoryHandoff.ts', import.meta.url), {
     '../../lib/api/thread-flows': { listFlowPresets: async () => { loads++; if (fail.times-- > 0) throw new Error('503'); return { presets }; } },
+    '../../lib/live': { appLive: live },
     '../../lib/router.svelte': { router: { go: (to: string) => went.push(to) } },
     '../../lib/stores/factoryDraft.svelte': { factoryDraft },
   });
-  return { flowOfDraft: mod.flowOfDraft, sendToFactory: mod.sendToFactory, went, factoryDraft, loads: () => loads };
+  return { flowOfDraft: mod.flowOfDraft, sendToFactory: mod.sendToFactory, went, factoryDraft, live, loads: () => loads };
 }
 const FLOWS = [
   { id: 'feature-implementation', name: 'Feature Implementation', shortcut: '/feat', workspace_id: null },
@@ -33,6 +37,22 @@ test('an old flow shortcut names its flow: a whole leading token, the workspaceâ
   assert.equal(await h.flowOfDraft('run /feat now', 'ws1'), null);
   assert.equal(await h.flowOfDraft('plain words', 'ws1'), null);
   assert.equal(h.loads(), 1, 'one list per workspace');
+});
+
+test('a shortcut added, renamed or deleted in Factory is known at once, without a reload', async () => {
+  const flows = [...FLOWS];
+  const h = handoff(flows);
+  assert.equal(await h.flowOfDraft('/tidy the docs', 'ws1'), null);
+  flows.push({ id: 'tidy', name: 'Tidy', shortcut: '/tidy', workspace_id: 'ws1' });
+  h.live.dispatch({ type: 'resource_changed', kind: 'workflow', op: 'created' });
+  assert.equal(await h.flowOfDraft('/tidy the docs', 'ws1'), null, 'another list changed');
+  h.live.dispatch({ type: 'resource_changed', kind: 'thread_flow_preset', op: 'created', id: 'tidy' });
+  assert.equal((await h.flowOfDraft('/tidy the docs', 'ws1'))?.flowId, 'tidy');
+  // The change came while the event socket was down.
+  flows.pop();
+  h.live.resync();
+  assert.equal(await h.flowOfDraft('/tidy the docs', 'ws1'), null);
+  assert.equal(h.loads(), 3);
 });
 
 test('a failed flow list never blocks a send and is asked again', async () => {
