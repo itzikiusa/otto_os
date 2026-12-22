@@ -126,6 +126,13 @@ export function exitState(exitCode: number | null | undefined, resumable: boolea
   return { ...base, key: 'ended', label: 'Ended', tone: 'neutral', hint: 'This session has ended' };
 }
 
+/** The agent ended its turn with a question: it needs you but runs nothing, so
+ *  an action that interrupts a turn must leave it alone. An approval dialog
+ *  holds a turn open. */
+export function asksQuestion(session: SessionLike | null | undefined, liveStatus?: string | null): boolean {
+  return (liveStatus ?? session?.status) === 'idle' && session?.waiting?.kind === 'question';
+}
+
 /**
  * The one session state every surface shows.
  *

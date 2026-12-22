@@ -12,7 +12,7 @@
   import ProviderIcon, { hasProviderIcon } from '../../../lib/components/ProviderIcon.svelte';
   import { ctxMenu, type MenuItem } from '../../../lib/contextmenu.svelte';
   import { harnessLabel, providerReadiness } from '../../../lib/providers';
-  import { sessionState } from '../../../lib/status';
+  import { asksQuestion, sessionState } from '../../../lib/status';
   import { ws } from '../../../lib/stores/workspace.svelte';
   import type { RuntimeProviderOrSlug } from '../../../lib/api/types';
   import { threadsChrome } from '../threadsChrome.svelte';
@@ -70,7 +70,9 @@
       needsYou: (id) => ws.needsYou[id] === true || mcpAsks.waiting(id),
       legacy: (id) => {
         const s = ws.getSession(id);
-        return s ? { title: s.title, provider: s.provider, stateKey: sessionState(s, ws.statusMap[id] ?? s.status, ws.needsYou[id] === true).key } : null;
+        if (!s) return null;
+        const status = ws.statusMap[id] ?? s.status;
+        return { title: s.title, provider: s.provider, stateKey: sessionState(s, status, ws.needsYou[id] === true).key, asks: asksQuestion(s, status) };
       },
       name: seatNamer,
     });

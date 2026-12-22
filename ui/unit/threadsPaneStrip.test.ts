@@ -17,6 +17,7 @@ const hook =
 register('data:text/javascript,' + encodeURIComponent(hook));
 
 const ps = await import('../src/modules/threads/runtime/paneStrip.ts');
+const { asksQuestion, sessionState } = await import('../src/lib/status.ts');
 const { emptyProjection } = await import('../src/modules/threads/runtime/projection.ts');
 
 const at = (m: number): string => `2026-11-16T10:${String(m).padStart(2, '0')}:00Z`;
@@ -106,6 +107,22 @@ test('Synthesize waits for working seats and for a first answer, and says why', 
   assert.deepEqual(ps.synthGate([chip(1, 'failed'), chip(2, 'idle')]), { enabled: false, reason: 'No model has answered yet' });
   assert.deepEqual(ps.synthGate([chip(1, 'failed'), chip(2, 'answered'), { ...chip(0, 'working'), seat: 0 }]), { enabled: false, reason: 'Waiting for the last comparison' }, 'the daemon refuses a second synthesis while a judge is working');
   assert.deepEqual(ps.stoppable([chip(1, 'answered'), chip(2, 'working'), chip(3, 'needs-you')]).map((c) => c.id), ['s2', 's3']);
+});
+
+test('Stop all leaves an agent that only asked a question alone, not one at an approval dialog', () => {
+  const pane = (id: string, waiting: Session['waiting'], status: Session['status'] = 'idle') => ({ id, title: id, provider: 'claude', kind: 'agent', status, waiting }) as Session;
+  const panes: Record<string, Session> = {
+    question: pane('question', { kind: 'question', text: 'Red or blue?' }),
+    approval: pane('approval', { kind: 'approval', text: null }),
+    working: pane('working', { kind: 'question', text: 'Red or blue?' }, 'working'),
+  };
+  const model = ps.stripModel({
+    ...input(Object.keys(panes), []),
+    legacy: (id) => ({ title: id, provider: 'claude', stateKey: sessionState(panes[id], panes[id].status).key, asks: asksQuestion(panes[id], panes[id].status) }),
+  });
+  assert.deepEqual(model.chips.map((c) => c.state), ['needs-you', 'needs-you', 'working']);
+  assert.deepEqual(ps.stoppable(model.chips).map((c) => c.id), ['approval', 'working']);
+  assert.deepEqual(ps.stoppable(model.chips.slice(0, 1)), [], 'nothing runs: no Stop all button');
 });
 
 test('a ten-seat council keeps four panes, every seat and a separate comparison', () => {
