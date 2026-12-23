@@ -1,10 +1,10 @@
-//! A flow's fact collector reaches databases through this bridge only: its query
-//! limits hold on the tool it is really offered, against the daemon's router.
+//! A flow's fact collector reaches databases through this bridge only: what it
+//! may not read is refused on the tool it is really offered, by the daemon's router.
 
 use super::*;
 
 #[tokio::test]
-async fn the_query_tool_keeps_a_fact_collector_within_its_limits() {
+async fn the_query_tool_withholds_other_peoples_queries_from_a_fact_collector() {
     let temp = tempfile::tempdir().unwrap();
     let pool = otto_state::open(&temp.path().join("otto.db"))
         .await
@@ -61,7 +61,7 @@ async fn the_query_tool_keeps_a_fact_collector_within_its_limits() {
         let mut ctx = test_ctx();
         ctx.base = format!("http://{addr}");
         ctx.token = token;
-        for (statement, refused) in [("HGETALL big", collector), ("HGET big one", false)] {
+        for (statement, refused) in [("SLOWLOG GET", collector), ("HGETALL big", false)] {
             let args = json!({"connection_id": conn.id, "statement": statement});
             let said = run_tool(&ctx, "otto_db_query", &args).await.unwrap_err();
             assert_eq!(said.contains("fact collector"), refused, "{said}");

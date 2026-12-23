@@ -1687,3 +1687,107 @@ async fn mysql_type_zoo_matches_server_text() {
     }
     assert!(diffs.is_empty(), "{}", diffs.join("\n"));
 }
+
+/// How many statements naming `mark` run on the server.
+async fn running(mark: &str) -> i64 {
+    let sql = format!(
+        "SELECT COUNT(*) FROM information_schema.processlist \
+         WHERE info LIKE '%{mark}%' AND id <> CONNECTION_ID()"
+    );
+    let result = MysqlDriver::default().run(&cfg(), &query(&sql)).await;
+    result.unwrap().rows[0][0].as_i64().unwrap()
+}
+
+async fn until_running(mark: &str, count: i64) {
+    for _ in 0..100 {
+        if running(mark).await == count {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{mark}: not {count} on the server");
+}
+
+/// Longer than every limit an agent's query once had (5, 15, 20 and 30 s), and
+/// Otto asks the server about it meanwhile.
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn mysql_an_agents_long_query_is_answered() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let driver = MysqlDriver::default();
+    let table = "DROP TABLE IF EXISTS otto_long; CREATE TABLE otto_long(id INT); \
+                 INSERT INTO otto_long VALUES (7)";
+    driver.run(&cfg(), &query(table)).await.unwrap();
+    let held = tokio::spawn(async move {
+        let hold = "LOCK TABLES otto_long WRITE; SELECT SLEEP(70); UNLOCK TABLES";
+        driver.run(&cfg(), &query(hold)).await.unwrap();
+        driver
+    });
+    until_running("SLEEP(70)", 1).await;
+    let (service, conn, user) = crate::mcp_query::mysql_service(cfg().port).await;
+    let started = std::time::Instant::now();
+    let long = query("SELECT id FROM shopdb.otto_long");
+    let answer = service.run_read_only(&conn, &user, &long).await.unwrap();
+    assert_eq!(answer.rows, [[json!(7)]]);
+    assert!(started.elapsed().as_secs() >= 65);
+    let driver = held.await.unwrap();
+    let gone = query("DROP TABLE otto_long");
+    driver.run(&cfg(), &gone).await.unwrap();
+}
+
+/// The agent was stopped: its query ends on the server, and one that was still
+/// connecting never starts.
+#[tokio::test]
+#[ignore = "requires an isolated SQL fixture (OTTO_DBV_E2E)"]
+async fn mysql_a_query_nobody_waits_for_ends_on_the_server() {
+    if std::env::var("OTTO_DBV_E2E").is_err() {
+        return;
+    }
+    let (service, conn, user) = crate::mcp_query::mysql_service(cfg().port).await;
+    let table = "DROP TABLE IF EXISTS otto_rows; CREATE TABLE otto_rows(id INT); \
+                 INSERT INTO otto_rows WITH RECURSIVE n AS (SELECT 1 AS id UNION ALL \
+                 SELECT id + 1 FROM n WHERE id < 1000) SELECT id FROM n";
+    let driver = MysqlDriver::default();
+    driver.run(&cfg(), &query(table)).await.unwrap();
+    // Hours of work.
+    let endless = |mark: &str| {
+        let rows = "shopdb.otto_rows";
+        query(&format!(
+            "SELECT COUNT(*), '{mark}' FROM {rows} a, {rows} b, {rows} c, {rows} d \
+             WHERE a.id + b.id + c.id + d.id <> 5"
+        ))
+    };
+    let left = endless("given_up");
+    let call = tokio::spawn(async move { service.run_read_only(&conn, &user, &left).await });
+    until_running("given_up", 1).await;
+    call.abort();
+    until_running("given_up", 0).await;
+
+    // A server that takes three seconds to answer a connection.
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = slow.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut near, _) = slow.accept().await.unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let far = tokio::net::TcpStream::connect(("127.0.0.1", cfg().port)).await;
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far.unwrap()).await;
+            });
+        }
+    });
+    let (service, conn, user) = crate::mcp_query::mysql_service(port).await;
+    let late = endless("too_late");
+    let call = tokio::spawn(async move { service.run_read_only(&conn, &user, &late).await });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    call.abort();
+    for _ in 0..12 {
+        assert_eq!(running("too_late").await, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    server.abort();
+    let gone = query("DROP TABLE otto_rows");
+    driver.run(&cfg(), &gone).await.unwrap();
+}

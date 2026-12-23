@@ -586,7 +586,7 @@ async fn a_fact_collector_only_reads_and_never_asks_for_more() {
     let conn = conn["id"].as_str().unwrap();
     let plain = d.agent_session(json!({})).await;
     for (who, limited) in [(&token, true), (&plain, false)] {
-        for (statement, refused) in [("HGETALL big", limited), ("HGET big one", false)] {
+        for (statement, refused) in [("SLOWLOG GET", limited), ("HGETALL big", false)] {
             let path = format!("/connections/{conn}/db/mcp-query");
             let body = json!({"statement": statement});
             let (st, said) = d.send("POST", who, &path, Some(body)).await;

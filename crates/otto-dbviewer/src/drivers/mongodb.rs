@@ -2950,7 +2950,7 @@ mod keyset;
 mod processes;
 mod shorthand;
 mod tls_opts;
-pub(crate) use bounded::unbounded;
+pub(crate) use bounded::withheld;
 pub(crate) use catalog::resolve_sql_collection;
 use catalog::{MONGO_METHODS, MONGO_OPERATORS, MONGO_SQL_FUNCTIONS, MONGO_SQL_KEYWORDS};
 #[cfg(test)]

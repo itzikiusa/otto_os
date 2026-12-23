@@ -785,7 +785,9 @@ impl ClickhouseDriver {
         let id = query_id.unwrap_or_else(new_query_id);
         let marked = format!("/* otto-query:{id} */\n{sql}");
         // Writes get no default bound, as on HTTP (C-079).
-        let seconds = timeout_secs.or(returns_rows(sql).then_some(DEFAULT_MAX_EXECUTION_SECS));
+        let seconds = timeout_secs
+            .or(returns_rows(sql).then_some(DEFAULT_MAX_EXECUTION_SECS))
+            .filter(|secs| *secs > 0);
         match tokio::time::timeout(
             seconds.map_or(Duration::MAX, Duration::from_secs),
             self.native_query_scoped(cfg, &marked, row_cap, active_db),
@@ -1257,7 +1259,8 @@ impl Conn {
         let reads = returns_rows(&body);
         let server_secs = self
             .timeout_secs
-            .or(reads.then_some(DEFAULT_MAX_EXECUTION_SECS));
+            .or(reads.then_some(DEFAULT_MAX_EXECUTION_SECS))
+            .filter(|secs| *secs > 0);
         if !bare {
             req = self.with_settings(req, reads, server_secs);
         }
@@ -3166,7 +3169,8 @@ impl Driver for ClickhouseDriver {
         let active_db = scope_db.as_deref();
 
         // Convert ms → seconds (round up) for ClickHouse's `max_execution_time`.
-        let timeout_secs = req.timeout_ms.filter(|&t| t > 0).map(|t| t.div_ceil(1000));
+        // `0`: no limit, where an absent one is Otto's default for a read.
+        let timeout_secs = req.timeout_ms.map(|t| t.div_ceil(1000));
         // HTTP uses query_id; native uses the same id in a query marker.
 
         // A true batch (>1 statement) runs each statement in order, tagging each

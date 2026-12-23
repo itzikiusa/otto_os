@@ -24,10 +24,15 @@ impl SecretStore for NoSecrets {
 
 /// Answers runs at once (a statement naming `slow` takes 1 s); an export to a path takes `EXPORT_MS` and then writes
 /// `id\n1\n`, so a test can act while it is still running. Keeps the timeout of
-/// its last run.
+/// its last run. A tracked statement naming `hang` never answers, one naming
+/// `down` finds no server, and one naming `lost` hangs on a connection that is
+/// gone the first time.
 #[derive(Default)]
 struct Stub {
     timeout: std::sync::Mutex<Option<u64>>,
+    runs: std::sync::atomic::AtomicUsize,
+    probes: std::sync::atomic::AtomicUsize,
+    cancelled: std::sync::Mutex<Vec<String>>,
 }
 const EXPORT_MS: u64 = 1500;
 
@@ -88,6 +93,42 @@ impl Driver for Stub {
             result.stats.row_count = 1;
         }
         Ok(result)
+    }
+    async fn run_tracked(
+        &self,
+        cfg: &ResolvedConfig,
+        req: &QueryRequest,
+        token: &CancelToken,
+    ) -> Result<QueryResult> {
+        let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        token.set(crate::types::QueryHandle::PostgresBackendPid(7));
+        let named = |word: &str| req.statement.contains(word);
+        if named("hang") || (named("lost") && run == 0) {
+            std::future::pending::<()>().await;
+        }
+        if named("down") {
+            return Err(crate::types::upstream(
+                "error communicating with database: Connection refused",
+            ));
+        }
+        self.run(cfg, req).await
+    }
+    async fn cancel(&self, _: &ResolvedConfig, handle: &crate::types::QueryHandle) -> Result<()> {
+        self.cancelled.lock().unwrap().push(format!("{handle:?}"));
+        Ok(())
+    }
+    async fn probe(
+        &self,
+        _: &ResolvedConfig,
+        _: &crate::types::QueryHandle,
+    ) -> Option<crate::driver::Probe> {
+        let asked = self
+            .probes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(crate::driver::Probe {
+            server: "a".into(),
+            running: asked == 0,
+        })
     }
     async fn completion(
         &self,
@@ -350,33 +391,85 @@ async fn query_status_follows_a_run_the_client_left() {
     assert_eq!(unknown["status"], json!("unknown"), "{unknown}");
 }
 
-/// A fact collector's queries are bounded where every path to them ends, and
+/// A fact collector's queries are checked where every path to them ends, and
 /// what they return is not shown to whoever watches the database.
 #[tokio::test]
-async fn a_collectors_query_is_checked_timed_and_not_shown() {
-    let count = json!({"statement": "SELECT count(*) FROM customers"});
-    let few = json!({"statement": "SELECT name FROM customers WHERE id = 1 LIMIT 5"});
+async fn a_collectors_query_is_checked_and_not_shown() {
+    let others = json!({"statement": "SELECT query FROM pg_stat_activity"});
+    let every = json!({"statement": "SELECT name FROM customers"});
     for bounded in [true, false] {
         let (base, ctx, stub) = serve_to(bounded).await;
         let ask = |body: &Value| {
             let request = reqwest::Client::new().post(format!("{base}/mcp-query"));
             request.json(body).send()
         };
-        let answer = ask(&count).await.unwrap();
+        let answer = ask(&others).await.unwrap();
         assert_eq!(answer.status() == 403, bounded);
         let said = answer.text().await.unwrap();
         assert_eq!(said.contains("fact collector"), bounded, "{said}");
 
-        let answer: Value = ask(&few).await.unwrap().json().await.unwrap();
+        let answer: Value = ask(&every).await.unwrap().json().await.unwrap();
         assert_eq!(answer["rows"][0][0], "Dana Example", "{answer}");
-        let limit = match bounded {
-            true => 5_000,
-            false => MCP_QUERY_TIMEOUT_MS,
-        };
-        assert_eq!(*stub.timeout.lock().unwrap(), Some(limit));
+        // No limit, for any agent.
+        assert_eq!(*stub.timeout.lock().unwrap(), Some(0));
         let told = ctx.told.lock().unwrap();
         let end = told.last().unwrap();
         assert_eq!((end.status, end.row_count), ("finished", Some(1)));
         assert_eq!(end.rows_preview.is_empty(), bounded);
     }
+}
+
+fn ask(base: &str, statement: &str) -> reqwest::RequestBuilder {
+    let request = reqwest::Client::new().post(format!("{base}/mcp-query"));
+    request.json(&json!({"statement": statement}))
+}
+
+/// The agent was stopped, or its call was: the query ends on the server too.
+#[tokio::test]
+async fn a_query_nobody_waits_for_is_ended_on_the_server() {
+    let (base, ctx, stub) = serve_to(false).await;
+    let call = tokio::spawn(ask(&base, "SELECT hang").send());
+    while stub.runs.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(stub.cancelled.lock().unwrap().is_empty());
+    call.abort();
+    for _ in 0..300 {
+        if !stub.cancelled.lock().unwrap().is_empty() && ctx.told.lock().unwrap().len() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stub.cancelled.lock().unwrap()[0], "PostgresBackendPid(7)");
+    let told = ctx.told.lock().unwrap();
+    assert!(told
+        .last()
+        .unwrap()
+        .error
+        .as_ref()
+        .unwrap()
+        .contains("stopped"));
+    assert_eq!(stub.runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_lost_connection_is_opened_again() {
+    let (base, _, stub) = serve_to(true).await;
+    // The server knows nothing of the query any more, and no answer came.
+    let answer: Value = (ask(&base, "SELECT lost FROM customers")
+        .send()
+        .await
+        .unwrap())
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(answer["rows"][0][0], "Dana Example", "{answer}");
+    assert_eq!(stub.runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    let (base, _, stub) = serve_to(true).await;
+    let answer = ask(&base, "SELECT down").send().await.unwrap();
+    assert!(!answer.status().is_success());
+    let said = answer.text().await.unwrap();
+    assert!(said.contains("could not connect"), "{said}");
+    assert_eq!(stub.runs.load(std::sync::atomic::Ordering::SeqCst), 4);
 }

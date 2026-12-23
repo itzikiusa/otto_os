@@ -34,7 +34,7 @@ A key that is absent: report "absent in <environment>, code default applies: <va
 # Collector: database facts
 Input: the tables and the exact SQL statements on the path.
 Method: read-only, through Otto. Use information_schema for columns, indexes, partition count, estimated rows and server settings. For each statement use EXPLAIN (never EXPLAIN ANALYZE) with one real key value, and report the index used, the partitions touched and the rows estimated.
-Limits: one query at a time; every read of a real table filters on an indexed column and has LIMIT 100 or less; no COUNT(*), no scans, no locks. If a statement would need more, do not run it: list it under not_found.
+One query at a time. Prefer the small one: filter on an index and limit the rows. Use a heavy one (COUNT, GROUP BY, a join, a scan) when the answer needs it; there is no time limit, so wait for it. Never take locks. If a query answers "could not connect", list the value under not_found and go on.
 Always compare with the test schema in the repository and report each index or partition difference.
 
 # Collector: logs and traces

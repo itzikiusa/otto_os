@@ -19,6 +19,14 @@ use crate::types::{
 /// no such cap because they never buffer the whole result.
 pub const BUFFERED_EXPORT_ROW_CAP: usize = 100_000;
 
+/// What a server says about a running query: [`Driver::probe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    /// The server that answered: behind a balancer it can be another one.
+    pub server: String,
+    pub running: bool,
+}
+
 #[async_trait]
 pub trait Driver: Send + Sync {
     /// The engine this driver serves.
@@ -171,6 +179,12 @@ pub trait Driver: Send + Sync {
     /// already-finished / unknown query must be a no-op success — never an error.
     async fn cancel(&self, _cfg: &ResolvedConfig, _handle: &QueryHandle) -> Result<()> {
         Ok(())
+    }
+
+    /// Does the server still run this query? Asked on a separate connection.
+    /// `None`: it cannot tell, or the driver finds a dead connection itself.
+    async fn probe(&self, _cfg: &ResolvedConfig, _handle: &QueryHandle) -> Option<Probe> {
+        None
     }
 
     /// Tear down and evict any cached connection handle / pool for `cache_key`

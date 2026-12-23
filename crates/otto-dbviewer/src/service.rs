@@ -12,6 +12,7 @@
 //! driver's `cache_key` (host:port-derived) stable, which keeps the driver's
 //! cached connection valid — the two caches compose.
 
+mod agent_read;
 mod changes;
 mod completion;
 pub mod ide_watch;
@@ -160,22 +161,6 @@ fn clip_cells(res: &mut QueryResult, cap: usize) {
             Some((cut, _)) => format!("{}… [{total} chars total]", &text[..cut]),
             None => text,
         });
-    }
-}
-
-/// Server-side time limit of an agent's read-only query (`/db/mcp-query`),
-/// below the MCP bridge's own call budget (≥ 20 s): the engine stops the
-/// statement itself (MySQL `MAX_EXECUTION_TIME`, Postgres `statement_timeout`,
-/// ClickHouse `max_execution_time`, the Redis/Mongo client deadline) instead
-/// of running on after the bridge gave up — the inline MCP path has no cancel.
-pub const MCP_QUERY_TIMEOUT_MS: u64 = 15_000;
-
-/// The timeout an MCP read-only query runs with: the caller's, clamped to
-/// [`MCP_QUERY_TIMEOUT_MS`]; absent or `0` ("no limit") is the cap itself.
-pub fn mcp_query_timeout_ms(requested: Option<u64>) -> u64 {
-    match requested {
-        Some(ms) if ms > 0 => ms.min(MCP_QUERY_TIMEOUT_MS),
-        _ => MCP_QUERY_TIMEOUT_MS,
     }
 }
 
@@ -655,7 +640,7 @@ struct Resolved {
     secret_from_cache: bool,
 }
 
-use meta_cache::{dead_session, is_transport_socket_failure};
+use meta_cache::is_transport_socket_failure;
 
 impl DbViewerService {
     /// Live Database Explorer SSH tunnels a daemon restart closes (queries
@@ -3064,9 +3049,14 @@ impl DbViewerService {
         // Without a `query_id` there is nothing to cancel or re-attach to —
         // request-scoped execution (agents over MCP, widgets) stays inline.
         let Some(qid) = req.query_id.clone().filter(|s| !s.is_empty()) else {
-            return self
+            let stop = read_only.then(|| agent_read::StopWhenDropped::new(&r, &token));
+            let result = self
                 .execute_recorded(r, conn_id, user_id, req, &token, record, pre, operations)
                 .await;
+            if let Some(stop) = stop {
+                stop.answered();
+            }
+            return result;
         };
 
         let governed = r.config.params.get("__access_scope").is_some();
@@ -3170,9 +3160,12 @@ impl DbViewerService {
             tokio::time::Instant::now() + ELIGIBILITY_TICK,
             ELIGIBILITY_TICK,
         );
+        let lost = agent_read::lost(r, req, token);
+        tokio::pin!(lost);
         loop {
             tokio::select! {
                 result = &mut execution => return Ok(result),
+                error = &mut lost => return Ok(Err(error)),
                 _ = interval.tick() => {
                     let eligibility = self.query_eligible(conn_id, user_id, req, r).await;
                     if let Err(error) = eligibility {
@@ -3233,7 +3226,11 @@ impl DbViewerService {
         let mut result = self
             .run_with_eligibility(&r, conn_id, user_id, req, token)
             .await?;
-        if is_read_only && result.as_ref().is_err_and(|e| dead_session(&e.to_string())) {
+        for attempt in 0..agent_read::tries(req) {
+            if !is_read_only || !agent_read::unanswered(req, &result) {
+                break;
+            }
+            tokio::time::sleep(agent_read::PAUSE * attempt).await;
             // First attempt already dropped the dead pool (and evicted the
             // cached tunnel on transport socket failure). If the tunnel died or
             // was evicted, re-resolve so the single retry gets a fresh port.
@@ -3267,6 +3264,7 @@ impl DbViewerService {
                 .retry_query_on_auth_failure(&mut r, conn_id, user_id, req, is_read_only, token)
                 .await?;
         }
+        let result = agent_read::unreachable(req, result);
         otto_telemetry::context::measure_result(
             "db.access.check",
             self.query_eligible_post(&r.snap, conn_id, user_id, req, &r, &operations),
@@ -3470,8 +3468,8 @@ impl DbViewerService {
             statement: req.statement.clone(),
             max_rows,
             node: req.node.clone(),
-            // Always bounded (integrations-4-02): never `None` or `0`.
-            timeout_ms: Some(mcp_query_timeout_ms(req.timeout_ms)),
+            // Only a limit the caller asked for: [`agent_read`].
+            timeout_ms: req.timeout_ms.or(agent_read::NO_LIMIT),
             // Force the safe defaults: never confirm a write, never use the
             // explain/params side-channels, always mask PII for an agent.
             confirm_write: false,

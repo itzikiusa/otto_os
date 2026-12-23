@@ -518,11 +518,14 @@ impl Driver for RedisDriver {
         let db = keyspace_for(cfg, req)?;
         let use_pooled = commands.len() == 1
             && is_poolable_readonly_command(&commands[0].1)
-            && timeout.is_none_or(|d| d <= Duration::from_secs(30));
+            && timeout.is_none_or(|d| d <= Duration::from_secs(30))
+            // An agent's read may take long: nobody waits behind it.
+            && req.timeout_ms != Some(0);
         let mut conn = if use_pooled {
             self.connect(cfg, db).await?
         } else {
-            self.connect_isolated(cfg, db, timeout).await?
+            let limit = req.timeout_ms.map(Duration::from_millis);
+            self.connect_isolated(cfg, db, limit).await?
         };
 
         // Single-command fast path: preserves the exact top-level wire shape
@@ -822,7 +825,8 @@ impl RedisDriver {
     /// Open a fresh, operation-isolated `BoundedConnection` for a `run()` batch,
     /// initially pinned to `db` and configured with a transport response timeout
     /// that accommodates `timeout` (even when > 30s for blocking commands like
-    /// `BLPOP jobs 45` with `timeout_ms: Some(60_000)`). Dropping the returned
+    /// `BLPOP jobs 45` with `timeout_ms: Some(60_000)`); zero is no limit.
+    /// Dropping the returned
     /// connection on batch completion or cancellation immediately aborts its
     /// driver task and closes the underlying TCP/TLS socket.
     async fn connect_isolated(
@@ -835,14 +839,12 @@ impl RedisDriver {
             return Err(types::invalid("redis: database index must be non-negative"));
         }
         let info = redis_connection_info(cfg, db);
-        let response_timeout = Some(
-            timeout
-                .map(|d| {
-                    d.max(Duration::from_secs(30))
-                        .saturating_add(Duration::from_secs(5))
-                })
-                .unwrap_or(Duration::from_secs(30)),
-        );
+        let shortest = Duration::from_secs(30);
+        let response_timeout = match timeout {
+            Some(Duration::ZERO) => None,
+            Some(limit) => Some(limit.max(shortest).saturating_add(Duration::from_secs(5))),
+            None => Some(shortest),
+        };
         BoundedConnection::connect_with_timeout(cfg, &info, response_timeout).await
     }
 }
@@ -1866,8 +1868,9 @@ pub fn statement_is_read_only(statement: &str) -> bool {
     true
 }
 
-/// Why `statement` is not a bounded read (see [`crate::bounded`]).
-pub(crate) fn unbounded(statement: &str) -> Option<&'static str> {
+/// Why `statement` is not for a fact collector (see [`crate::bounded`]); that it
+/// only reads is checked for every agent.
+pub(crate) fn withheld(statement: &str) -> Option<&'static str> {
     let lines: Vec<&str> = (statement.lines().map(str::trim))
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
@@ -1881,22 +1884,15 @@ pub(crate) fn unbounded(statement: &str) -> Option<&'static str> {
         .map(|p| String::from_utf8_lossy(p).to_ascii_uppercase())
         .collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let entries = |from: &str, to: &str| {
-        let (Ok(from), Ok(to)) = (from.parse::<i64>(), to.parse::<i64>()) else {
-            return false;
-        };
-        // From the same end of the list, so that its length does not matter.
-        (from < 0) == (to < 0) && to.saturating_sub(from) < crate::bounded::ROWS as i64
-    };
-    let bounded = match words.as_slice() {
-        ["GET" | "STRLEN" | "TYPE" | "TTL" | "PTTL" | "EXISTS" | "HLEN" | "LLEN" | "SCARD"
-        | "ZCARD" | "XLEN", _]
-        | ["HGET" | "HEXISTS" | "LINDEX" | "SISMEMBER" | "ZSCORE" | "ZRANK", _, _] => true,
-        ["HMGET", _, fields @ ..] => fields.len() as u64 <= crate::bounded::ROWS,
-        ["LRANGE" | "ZRANGE", _, from, to] => entries(from, to),
-        _ => false,
-    };
-    (!bounded).then_some("it is not a small read of one key")
+    match words.as_slice() {
+        ["CLIENT" | "SLOWLOG" | "ACL" | "MONITOR", ..] => {
+            Some("it can show other people's commands")
+        }
+        ["CONFIG", _, names @ ..] if names.iter().any(|n| n.contains(['*', '?', '['])) => {
+            Some("name the setting; a pattern can match a password")
+        }
+        _ => None,
+    }
 }
 
 /// True when any command line in `statement` invokes `KEYS` (even if the command

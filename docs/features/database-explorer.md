@@ -1725,7 +1725,7 @@ execution/cancel/export = `ws editor` (global connections: `Database:Edit`):
 | `POST …/db/query` | run a statement (`RunQueryReq` incl. `max_rows`, `node`, `query_id`, `timeout_ms`, `mask`, `confirm_write`); also the target of the approval-gated MCP writer `otto.query_db` (`mask:true`, ≤ 200 rows, `timeout_ms` 60 s, never `confirm_write`) |
 | `POST …/db/cancel` | engine-native cancel of an in-flight `query_id` (204) |
 | `POST …/db/close` | tear down the connection's server-side state — cancel in-flight queries, close the cached driver pool, drop the SSH tunnel; idempotent (`ws viewer`; fired on tab close) |
-| `POST …/db/mcp-query` | read-only query surface for agents over MCP — writes/DDL refused before any driver call, rows capped at 200, masking forced on, and always a server-side time limit of 15 s (`MCP_QUERY_TIMEOUT_MS`; the engine stops the statement itself, below the MCP bridge's own call budget, so an agent's timed-out query does not keep running on the database) (`ws viewer`) |
+| `POST …/db/mcp-query` | read-only query surface for agents over MCP — writes/DDL refused before any driver call, rows capped at 200, masking forced on, no time limit: a query runs until it answers, and is ended on the server when the agent is stopped or gives the call up (`ws viewer`) |
 | `POST …/db/completion` | context-aware, index-first completion (`{prefix, suffix?, database?, node?}` → `{items:[…]}` with per-item `score`) |
 | `POST …/db/completion/refresh` | drop the cached completion snapshot for the connection (204) — wired to the schema **Refresh** button |
 | `GET …/db/history` | recent query history (per-user for non-root); statements are 16 KiB previews (`statement_len` = full length when clipped) |
@@ -1838,6 +1838,18 @@ parses (and which read fine as plain text in history rows and MCP results):
   degrades to a client-side drop with a daemon-side warning, and full mongosh
   scripts / writes are never tagged). Redis cancel is a client-side drop (the
   `cancel` capability flag labels this in the UI).
+- **Agent queries have no time limit** of Otto's own. What ends one: its answer,
+  a limit on the server or its user, or its agent (Stop, or the call given up),
+  and then Otto ends it on the server too. Not covered:
+  - Otto itself is killed. PostgreSQL 14+ notices within 10 s and ClickHouse
+    over HTTP at once; a MySQL or MongoDB query runs on until it is done.
+  - A MySQL connection through a proxy or balancer that gives the `KILL` to
+    another server.
+  - Redis cannot interrupt a command; Otto only stops waiting for it.
+  - What a fact collector may not read is checked by name. A view over a system
+    table is not seen; use a database user without that right.
+  - Whether a query uses an index is not checked. The agent is told to prefer a
+    small query; a heavy one costs the server what it costs.
 - **Pagination**: MongoDB pages forward by keyset (`_id > last`) only for a
   `find` with no explicit limit, no sort other than `{_id: 1}` and no `_id`
   filter; **Prev** and every other engine/statement page by `OFFSET` / `skip`.

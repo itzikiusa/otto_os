@@ -1394,6 +1394,27 @@ fn fit_agent_budget(res: &mut crate::types::QueryResult) {
     }
 }
 
+/// Tells that a query ended whose caller is gone: its request is dropped, and
+/// the query with it.
+struct GivenUp {
+    ctx: Arc<dyn DbViewerCtx>,
+    auth: Option<otto_core::auth::AuthContext>,
+    conn: Connection,
+    /// `None` once there is an answer.
+    event: Option<McpDbEvent>,
+}
+
+impl Drop for GivenUp {
+    fn drop(&mut self) {
+        let (Some(event), Ok(runtime)) = (self.event.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let (ctx, auth, conn) = (self.ctx.clone(), self.auth.clone(), self.conn.clone());
+        runtime.spawn(async move { ctx.on_mcp_activity(auth.as_ref(), &conn, event).await });
+    }
+}
+
 /// Read-only DB query for an agent over MCP (used by `ottod mcp-tools`). Gated at
 /// `Viewer` (read-only; global connections: root only). Writes/DDL are refused by
 /// [`DbViewerService::run_read_only`] **before** any driver call, independent of
@@ -1409,12 +1430,23 @@ async fn mcp_query(
     let conn = ctx.db().get_connection(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
     let bounded = ctx.bounded_reads(auth_ctx).await?;
-    let engine = crate::types::Engine::from_kind(conn.kind).filter(|_| bounded);
-    if let Some(why) = engine.and_then(|e| crate::bounded::refuses(e, &req.statement)) {
-        return Err(Error::Forbidden(why).into());
+    let qreq = QueryRequest {
+        statement: req.statement,
+        max_rows: req.max_rows,
+        node: req.node,
+        ..Default::default()
+    };
+    if let Some(engine) = crate::types::Engine::from_kind(conn.kind).filter(|_| bounded) {
+        let own = ["db", "database"].map(|key| conn.params[key].as_str().map(str::to_owned));
+        let scope = qreq
+            .scope_database()
+            .or_else(|| own.into_iter().flatten().next());
+        if let Some(why) = crate::bounded::refuses(engine, scope.as_deref(), &qreq.statement) {
+            return Err(Error::Forbidden(why).into());
+        }
     }
-    let sql_preview: Option<String> = Some(req.statement.chars().take(4096).collect());
-    let node_path = req.node.clone();
+    let sql_preview: Option<String> = Some(qreq.statement.chars().take(4096).collect());
+    let node_path = qreq.node.clone();
     let aid = otto_core::new_id();
     let started = std::time::Instant::now();
     tell_activity(
@@ -1435,14 +1467,27 @@ async fn mcp_query(
         },
     )
     .await;
-    let qreq = QueryRequest {
-        statement: req.statement,
-        max_rows: req.max_rows,
-        node: req.node,
-        timeout_ms: bounded.then_some(crate::bounded::TIMEOUT_MS),
-        ..Default::default()
+    let stopped = McpDbEvent {
+        activity_id: aid.clone(),
+        tool: "otto_db_query",
+        sql: sql_preview.clone(),
+        node: node_path.clone(),
+        status: "error",
+        row_count: None,
+        duration_ms: None,
+        columns: Vec::new(),
+        rows_preview: Vec::new(),
+        error: Some("stopped: the agent no longer waits for it".into()),
     };
-    match ctx.db().run_read_only(&id, &user.id, &qreq).await {
+    let mut given_up = GivenUp {
+        ctx: ctx.clone(),
+        auth: auth_ctx.cloned(),
+        conn: conn.clone(),
+        event: Some(stopped),
+    };
+    let result = ctx.db().run_read_only(&id, &user.id, &qreq).await;
+    given_up.event = None;
+    match result {
         Ok(mut res) => {
             fit_agent_budget(&mut res);
             let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);

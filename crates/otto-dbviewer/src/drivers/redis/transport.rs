@@ -165,6 +165,13 @@ impl Connection {
                 .await
                 .map_err(types::upstream)?;
             stream.set_nodelay(true).map_err(types::upstream)?;
+            // How a lost connection shows under a command without a limit.
+            let alive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(30))
+                .with_interval(Duration::from_secs(10));
+            socket2::SockRef::from(&stream)
+                .set_tcp_keepalive(&alive)
+                .map_err(types::upstream)?;
             if cfg.tls.enabled() {
                 let connector = super::tls::connector(&cfg.tls)?;
                 let hostname = cfg
