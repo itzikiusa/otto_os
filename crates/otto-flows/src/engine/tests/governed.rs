@@ -757,3 +757,53 @@ async fn an_out_of_budget_builder_is_cut_keeps_its_work_and_gets_a_follow_up() {
     let notes = exec.notes.lock().unwrap().clone();
     assert!(notes.iter().any(|n| n.contains("80%")));
 }
+
+#[tokio::test]
+async fn an_out_of_budget_fixer_has_its_fix_integrated_before_the_next_review() {
+    let reviews = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = reviews.clone();
+    let exec = Scripted::new(move |turn, _| match turn.role {
+        AgentRole::Planner => Turn::Reply(json!({"checklist":[{"title":"Tests pass"}],"tasks":[
+            {"title":"A","description":"update A","owned_files":["a.txt"]}
+        ]})),
+        AgentRole::Implementer if turn.prompt.contains("ran out of its turn budget") => {
+            Turn::Reply(json!({"summary":"nothing left"}))
+        }
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("a.txt"), "first\n").unwrap();
+            Turn::Reply(json!({"summary":"built"}))
+        }
+        AgentRole::Fixer => {
+            std::fs::write(turn.cwd.join("a.txt"), "first\nfixed\n").unwrap();
+            Turn::UntilStopped
+        }
+        AgentRole::TaskReviewer => {
+            let mut seen = seen.lock().unwrap();
+            seen.push(turn.prompt.clone());
+            Turn::Reply(json!({"approved": seen.len() > 1, "summary": "say more"}))
+        }
+        AgentRole::Skeptic => Turn::Reply(pass_all(turn)),
+        _ => Turn::Reply(json!({"summary":"done"})),
+    });
+    let (svc, _, fs) = setup(exec.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(
+        &repo,
+        vec![
+            step("list", StepKind::TaskList),
+            step("implement", StepKind::Implement),
+            step("review", StepKind::TaskReview),
+        ],
+        json!({"turn_budgets": {"builder": 1}}),
+    );
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let ends = [RunStatus::Completed, RunStatus::Failed, RunStatus::Paused];
+    let done = settled(&svc, &id, &ends).await;
+    let error = &done.run.error_message;
+    assert_eq!(done.run.status, RunStatus::Completed, "{error:?}");
+    assert_eq!(landed(repo.join("a.txt")).unwrap(), "first\nfixed\n");
+    let reviews = reviews.lock().unwrap().clone();
+    let changed = reviews[1].split("(git diff --stat):\n").nth(1).unwrap();
+    assert!(changed.trim_start().starts_with("a.txt"), "{changed}");
+}

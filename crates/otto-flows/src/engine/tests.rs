@@ -1460,18 +1460,28 @@ async fn a_dirty_checkout_is_left_alone_and_the_run_says_so() {
 
 #[tokio::test]
 async fn a_task_conflicting_with_its_branch_pauses_the_run_with_the_files() {
-    let executor = MockFlowExecutor::new(|turn, _| {
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let executor = OutputExecutor::new(move |turn, n| {
         if turn.role == AgentRole::Planner {
-            return json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
+            let plan = json!({"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"Update A","owned_files":["a.txt"]}]});
+            return turn_output(turn, n, plan.to_string());
         }
         if turn.role == AgentRole::PlanReviewer {
-            return json!({"summary":"covered"});
+            return turn_output(turn, n, json!({"summary":"covered"}).to_string());
         }
         std::fs::write(turn.cwd.join("a.txt"), "worker change\n").unwrap();
+        // Stopped once with its edits saved.
+        if !stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return AgentOutput {
+                error: Some("You've hit your weekly limit · resets Dec 28 at 10am".into()),
+                error_class: Some("usage_limit".into()),
+                ..turn_output(turn, n, "")
+            };
+        }
         // Someone edits the same file in the run's own worktree meanwhile.
         let work = turn.cwd.ancestors().nth(1).unwrap().join(INTEGRATION_DIR);
         std::fs::write(work.join("a.txt"), "edited by someone\n").unwrap();
-        json!({"summary":"updated"})
+        turn_output(turn, n, json!({"summary":"updated"}).to_string())
     });
     let (svc, _, fs) = setup(executor).await;
     let repo = fs.path().join("repo");
@@ -1491,8 +1501,17 @@ async fn a_task_conflicting_with_its_branch_pauses_the_run_with_the_files() {
         )
         .await
         .unwrap();
+    let limited = until(&svc, &run.run.id, RunStatus::Paused).await;
+    let step = &limited.steps[1].id;
+    let saved = format!("{step}:task-{}-0-saved", limited.tasks[0].id);
+    let copy = async || svc.store.checkpoint(&run.run.id, &saved).await.unwrap();
+    while copy().await.is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    planner_repos::resume(&svc, &run.run.id).await;
     // A clear gate, not a failure: Resume rebuilds the task from the branch.
     let paused = until(&svc, &run.run.id, RunStatus::Paused).await;
+    assert_eq!(copy().await, Some(Value::Null), "it starts afresh");
     let message = paused.run.error_message.unwrap();
     assert!(
         message.contains("conflicts with work already on branch otto/flow-"),

@@ -361,6 +361,100 @@ async fn a_fixer_asks_for_a_repository_which_is_built_verified_and_reviewed() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_fix_keeps_its_edits_when_the_plan_goes_back_to_build() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (entered, go) = gate();
+    let (seen, wait) = (entered.clone(), go.clone());
+    let found = Mutex::new(false);
+    let checked = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let statuses = checked.clone();
+    let executor = Runs::new(move |turn, _| {
+        if deciding(turn) {
+            return json!({"summary": "one more", "change": {
+                "tasks": [{"title": "Two", "description": "d", "owned_files": ["b.txt"]}],
+            }});
+        }
+        let fixes = turn.prompt.contains("Evidence: e");
+        match turn.role {
+            AgentRole::Planner if turn.label.contains("task-list") => plan(&[("One", "a.txt")]),
+            AgentRole::LensReviewer if !std::mem::replace(&mut *found.lock().unwrap(), true) => {
+                json!({"summary": "r", "findings": [{"title": "Wrong", "file_path": "app/a.txt", "line_start": 1, "severity": "blocker", "claim": "c", "evidence": "e", "lens": "correctness"}]})
+            }
+            AgentRole::LensReviewer => json!({"summary": "r", "findings": []}),
+            AgentRole::Skeptic => {
+                let rows = extract_skeptic_findings(&turn.prompt);
+                statuses
+                    .lock()
+                    .unwrap()
+                    .extend(rows.iter().map(|f| f["status"].clone()));
+                let rows: Vec<_> = (rows.iter())
+                    .map(|f| {
+                        let status = if f["status"] == "fixed" {
+                            "reverified"
+                        } else {
+                            "verified"
+                        };
+                        json!({"id": f["id"], "status": status, "note": "seen in a.txt"})
+                    })
+                    .collect();
+                json!({"summary": "v", "verifications": rows})
+            }
+            // Stopped halfway: the person asks for something else.
+            AgentRole::Fixer => {
+                std::fs::write(turn.cwd.join("app/a.txt"), "half\n").unwrap();
+                std::fs::write(turn.cwd.join("app/new.txt"), "untracked\n").unwrap();
+                seen.store(true, SeqCst);
+                let start = std::time::Instant::now();
+                while !wait.load(SeqCst) && start.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                json!({"summary": "too late"})
+            }
+            AgentRole::Implementer if fixes => {
+                let half = std::fs::read_to_string(turn.cwd.join("app/a.txt")).unwrap();
+                assert_eq!(half, "half\n", "the unfinished fix is still there");
+                assert!(
+                    turn.prompt
+                        .contains("An earlier attempt at this was stopped")
+                );
+                std::fs::write(turn.cwd.join("app/a.txt"), "half\nwhole\n").unwrap();
+                json!({"summary": "fixed"})
+            }
+            AgentRole::Implementer => {
+                write_owned(turn);
+                json!({"summary": "built"})
+            }
+            _ => json!({"summary": "done", "repos": [], "approved": true}),
+        }
+    });
+    let lens = json!({"review_lenses": ["correctness"], "review_fix_iterations": 2});
+    let (svc, fs, id) = one_repo(&executor, reviewed(), lens).await;
+    for _ in 0..6000 {
+        if entered.load(SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let req = DirectFlowReq {
+        message: "Write b too".into(),
+        rethink: true,
+    };
+    svc.direct(&id, &"u".to_string(), req).await.unwrap();
+    go.store(true, SeqCst);
+    resume(&svc, &id).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    let landed = |file: &str| landed(fs.path().join("app").join(file)).unwrap();
+    assert_eq!(landed("a.txt"), "half\nwhole\n");
+    assert_eq!(landed("new.txt"), "untracked\n");
+    assert!(!landed("b.txt").is_empty());
+    // The finding of the old round was looked at again as fixed.
+    let checked = checked.lock().unwrap().clone();
+    assert_eq!(checked, ["unverified", "fixed"]);
+    let wrong = &end.findings[0];
+    assert_eq!(wrong.status, FindingStatus::Reverified, "{wrong:?}");
+}
+
 /// The finding ids a prompt carries inline.
 fn ids_in(prompt: &str) -> Vec<String> {
     prompt

@@ -979,7 +979,8 @@ impl Stage<'_> {
                 matches!(
                     t.status,
                     TaskStatus::ReadyForReview | TaskStatus::InReview | TaskStatus::NeedsFixes
-                ) || (t.status == TaskStatus::Pending && t.assigned_session_id.is_some())
+                ) || under_review(t)
+                    || (t.status == TaskStatus::Pending && t.assigned_session_id.is_some())
             })
             .collect();
         if !self.task_batch(tasks, true, false).await? {
@@ -1613,6 +1614,7 @@ impl Stage<'_> {
         let path = self.service.worktrees.join(&self.run.id).join(key);
         let worker = at(&path, rel);
         let checkpoint_key = format!("{key}-base");
+        self.carry_over(key).await?;
         // Cleared (null) when a conflict sent the attempt back to the branch.
         let prior = self.prior(&checkpoint_key).await?.filter(|v| !v.is_null());
         let baseline = if let Some(value) = prior {
@@ -1648,6 +1650,34 @@ impl Stage<'_> {
             baseline: Some(baseline),
             kept,
         })
+    }
+
+    /// A plan change can send an attempt that another step left open to this
+    /// one: it goes on here with its folder and what is known about it.
+    async fn carry_over(&self, key: &str) -> Result<()> {
+        let ready = format!("{key}-checkout-ready");
+        if self.prior(&ready).await?.is_some() {
+            return Ok(());
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let read = |step: &Id, job: &str| {
+            let key = format!("{step}:{job}");
+            async move { self.service.store.checkpoint(&self.run.id, &key).await }
+        };
+        for step in (snap.steps.iter()).filter(|s| s.id != self.step.id) {
+            if read(&step.id, &ready).await?.is_none_or(|v| v.is_null()) {
+                continue;
+            }
+            // The folder is ready last: a stop on the way carries over again.
+            for job in ["", "-base", "-saved", "-skills", "-outside", "-generation"] {
+                let job = format!("{key}{job}");
+                if let Some(value) = read(&step.id, &job).await? {
+                    self.mark(&job, value).await?;
+                }
+            }
+            return self.mark(&ready, json!(true)).await;
+        }
+        Ok(())
     }
 
     /// Note what attempt `key` has written so far, for a resume that finds
@@ -1717,6 +1747,7 @@ impl Stage<'_> {
             format!("{key}-skills"),
             format!("{key}-base"),
             format!("{key}-checkout-ready"),
+            format!("{key}-saved"),
         ] {
             self.mark(&job, Value::Null).await?;
         }
@@ -1781,7 +1812,8 @@ impl Stage<'_> {
             if matches!(task.status, TaskStatus::Done | TaskStatus::Skipped) {
                 return Ok(true);
             }
-            if task.status == TaskStatus::NeedsFixes {
+            // In progress: a fix whose turn was ended, still to be integrated.
+            if matches!(task.status, TaskStatus::NeedsFixes | TaskStatus::InProgress) {
                 let run = self.service.store.run(&self.run.id).await?;
                 if super::plan_change::waits(&run, id) {
                     return Ok(false);

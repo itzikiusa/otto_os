@@ -1491,6 +1491,15 @@ impl<'a> Board<'a> {
                     q.status = QuestionStatus::Dismissed;
                     q.answered_at = Some(Utc::now());
                 }
+                // What it was to fix stands again.
+                for f in (self.s.findings.iter_mut()).filter(|f| {
+                    f.status == FindingStatus::Assigned
+                        && f.assigned_task_id.as_ref() == Some(&task.id)
+                }) {
+                    f.status = FindingStatus::Verified;
+                    f.assigned_task_id = None;
+                    f.updated_at = Utc::now();
+                }
                 self.done.dropped.push(format!("Task: {}", task.title));
                 continue;
             }

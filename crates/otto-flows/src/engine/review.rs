@@ -447,9 +447,13 @@ impl Stage<'_> {
     }
 
     pub(super) async fn verify(&self, round: u32, key: &str) -> Result<bool> {
-        let snap = self.service.store.snapshot(&self.run.id).await?;
         let hardening_review = self.spec.key == "verify_audit";
         let baseline = self.spec.kind == StepKind::Scan && self.spec.key == "perf_scan";
+        // Fixes of a round that a plan change cut short were built since.
+        if !baseline && !self.record_fixed(round).await? {
+            return Ok(false);
+        }
+        let snap = self.service.store.snapshot(&self.run.id).await?;
         let integrated = !baseline
             && !snap.run.config.read_only
             && round == 1
@@ -709,6 +713,9 @@ impl Stage<'_> {
         // unverified (the loop's own re-review still verifies the result).
         let unverified = self.skipped_before(&prior_steps, StepKind::VerifyFindings);
         if finished == 0 {
+            if !self.record_fixed(round).await? {
+                return Ok(None);
+            }
             // A skipped review or verification step stays skipped here too.
             let has_review = self.skipped_before(&prior_steps, StepKind::FullReview)
                 || self
