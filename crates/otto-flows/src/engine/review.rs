@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::Utc;
 use futures_util::{StreamExt, stream};
 use otto_core::{Error, Id, Result};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     GateCheck, QuestionDraft, Stage, TaskDraft, Verification, agents::Call, at,
@@ -261,6 +261,9 @@ impl Stage<'_> {
             "Review the integrated repository and the user's requested scope.".to_string();
         let mut saved = 0;
         let mut review_tree = None;
+        // The lenses judged these very files in the round before: there is
+        // nothing new to read, only the open findings to verify again.
+        let mut unchanged = false;
         // Delta re-reviews need Git trees; outside a checkout every round is a full review.
         let delta_only =
             self.run.config.delta_only_rereviews && round > 1 && !self.repo.repos.is_empty();
@@ -292,6 +295,7 @@ impl Stage<'_> {
                             "the preceding review has no source checkpoint for delta review".into(),
                         )
                     })?;
+                unchanged = prior == current;
                 let (prior, now) = (split_stamp(prior), split_stamp(&current));
                 let mut scopes = Vec::new();
                 for (rel, repo) in &self.repo.repos {
@@ -376,15 +380,21 @@ impl Stage<'_> {
                 Ok(())
             })
             .await?;
-        let lens_count = self.run.config.review_lenses.len() as u64;
-        let mut receipts = stream::iter(self.run.config.review_lenses.clone().into_iter().map(|lens| {
+        let lenses = if unchanged {
+            Vec::new()
+        } else {
+            self.run.config.review_lenses.clone()
+        };
+        let readers = if delta_only { 0 } else { lenses.len() };
+        let lens_count = lenses.len() as u64;
+        let mut receipts = stream::iter(lenses.into_iter().map(|lens| {
             let scope = &scope;
             async move {
                 let prompt = format!(
                     "Review only the {lens} lens. {scope}\nReturn findings: [{{severity, title, file_path, line_start, symbol, claim, evidence, lens}}].                      Severity is blocker, major, minor or note. Include concrete evidence or return an empty array.                      Also return score (0 to 10, one decimal: your judgement of the change through this lens, 10 = nothing to fix) and score_note (one line).",
                 );
                 let key = format!("lens-{round}-{lens}");
-                self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only)).await
+                self.call(Call::new(AgentRole::LensReviewer, &key, &prompt).lens(&lens).delta(delta_only).one_of(readers)).await
                     .map(|receipt| (lens, receipt))
             }
         })).buffer_unordered(self.linked_parallel_agents().await).collect::<Vec<_>>().await
@@ -581,7 +591,7 @@ impl Stage<'_> {
             } else {
                 ""
             },
-            json!(findings),
+            json!(findings.iter().map(to_judge).collect::<Vec<_>>()),
         );
         // Reuse the receipt only for the same batch and input states.
         use sha2::{Digest, Sha256};
@@ -603,11 +613,15 @@ impl Stage<'_> {
                 base_prompt.clone()
             };
             let Some(receipt) = self
-                .call(Call::new(AgentRole::Skeptic, &job, &prompt).delta(
-                    round > 1
-                        && self.run.config.delta_only_rereviews
-                        && !self.repo.repos.is_empty(),
-                ))
+                .call(
+                    Call::new(AgentRole::Skeptic, &job, &prompt)
+                        .one_of(1)
+                        .delta(
+                            round > 1
+                                && self.run.config.delta_only_rereviews
+                                && !self.repo.repos.is_empty(),
+                        ),
+                )
                 .await?
             else {
                 return Ok(None);
@@ -1907,6 +1921,21 @@ fn parse_simple_command(seg: &str) -> Option<(Vec<String>, Vec<String>)> {
     } else {
         Some((env, argv))
     }
+}
+
+/// What a reviewer needs of a finding to judge it: no bookkeeping, no empty
+/// fields.
+fn to_judge(f: &ThreadFlowFinding) -> Value {
+    let mut row = json!({
+        "id": f.id, "status": f.status, "severity": f.severity, "lens": f.lens, "title": f.title,
+        "file_path": f.file_path, "line_start": f.line_start, "symbol": f.symbol,
+        "claim": f.claim, "evidence": f.evidence, "verifier_note": f.verifier_note,
+        "verdict": f.verdict, "meta": f.meta,
+    });
+    if let Some(row) = row.as_object_mut() {
+        row.retain(|_, v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()));
+    }
+    row
 }
 
 #[cfg(test)]

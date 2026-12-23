@@ -12,10 +12,13 @@ use otto_core::{
     agent_runtime::{
         ApprovalDecision, Attention, AttentionKind, AttentionVia, CreateRuntimeSessionReq,
         FACT_COLLECTOR_META_KEY, OTTO_READS_META_KEY, OpenPeerReq, PROVIDER_SLUG_META_KEY,
-        PromptFile, PromptImage, RuntimeEventBody, RuntimeReplay, RuntimeSessionStatus, TurnItem,
-        TurnItemKind, TurnItemStatus, TurnTokenUsage,
+        PromptFile, PromptImage, RuntimeEventBody, RuntimeProvider, RuntimeReplay, RuntimeSession,
+        RuntimeSessionStatus, TurnItem, TurnItemKind, TurnItemStatus, TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
+    economy::{
+        CACHE_META_KEY, CONTEXT_META_KEY, CacheLifetime, FORK_META_KEY, Prompt, SHARED_META_KEY,
+    },
     event::Event,
     provider::{global_default, workspace_default},
 };
@@ -39,9 +42,15 @@ pub struct FlowTurn {
     pub assignment: FlowRoleAssignment,
     pub cwd: PathBuf,
     pub thread: Option<Id>,
+    /// Start as a copy of this thread, under this turn's own rights.
+    pub copy_of: Option<Id>,
+    /// The context size the agent compacts its conversation at.
+    pub context_limit: u64,
     pub task_id: Option<Id>,
     pub lens: Option<String>,
     pub prompt: String,
+    /// So many bytes at the start of `prompt` every agent of the role gets.
+    pub shared_len: usize,
     pub read_only: bool,
     pub detached: bool,
     pub collect_commands: bool,
@@ -151,6 +160,11 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     /// costs less, when it is known and enabled.
     async fn lighter(&self, _provider: &str) -> Option<String> {
         None
+    }
+
+    /// Whether a thread of `role`'s provider can start as a copy of another.
+    async fn copies(&self, _role: &FlowRoleAssignment) -> bool {
+        false
     }
 
     /// Whether a read-only worker of `provider` has no shell and no web access.
@@ -295,6 +309,14 @@ impl RuntimeFlowExecutor {
         if t.collects {
             meta[FACT_COLLECTOR_META_KEY] = Value::Bool(true);
         }
+        meta[CACHE_META_KEY] = json!(CacheLifetime::of_turn(!t.read_only).word());
+        meta[CONTEXT_META_KEY] = json!(t.context_limit);
+        if t.shared_len > 0 {
+            meta[SHARED_META_KEY] = json!(Prompt::split(&t.prompt, t.shared_len).shared_id());
+        }
+        if let Some(source) = &t.copy_of {
+            meta[FORK_META_KEY] = json!(source);
+        }
         meta
     }
 
@@ -343,6 +365,12 @@ impl RuntimeFlowExecutor {
 
 #[async_trait]
 impl FlowAgentExecutor for RuntimeFlowExecutor {
+    async fn copies(&self, role: &FlowRoleAssignment) -> bool {
+        let slug = role.provider.as_deref().unwrap_or("claude");
+        let provider = self.runtime.resolve_runtime_provider(slug);
+        provider.is_some_and(|p| matches!(p, RuntimeProvider::Claude | RuntimeProvider::Codex))
+    }
+
     async fn linked_capacity(&self) -> usize {
         self.manager.thread_max_linked_open().await
     }
@@ -528,32 +556,47 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         // deleted, moved or differently-confined thread gets a fresh one.
         let reuse = match &t.thread {
             Some(id) => self.runtime.get(id).await.ok().filter(|session| {
-                session.workspace_id == t.run.workspace_id
-                    && session.created_by == t.run.created_by
-                    && session.cwd == t.cwd.to_string_lossy()
+                of_run(session, &t)
                     && session.meta_flag("read_only") == t.read_only
                     && session.meta_flag(OTTO_READS_META_KEY) == t.otto_tools
                     && session.meta_flag(FACT_COLLECTOR_META_KEY) == t.collects
-                    && session
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta["run_id"].as_str())
-                        == Some(t.run.id.as_str())
             }),
             None => None,
-        }
-        .map(|session| session.id);
+        };
+        // Only what was said is copied; the rights are this turn's own.
+        let copied = match &t.copy_of {
+            Some(id) if reuse.is_none() => self.runtime.get(id).await.ok().filter(|session| {
+                of_run(session, &t)
+                    && session.provider_slug() == slug
+                    && session.native_thread_id.is_some()
+            }),
+            _ => None,
+        };
+        let shared = Prompt::split(&t.prompt, t.shared_len);
+        let holds = reuse.as_ref().or(copied.as_ref()).map(|session| {
+            let meta = session.meta.as_ref();
+            meta.and_then(|m| m[SHARED_META_KEY].as_str())
+                .unwrap_or_default()
+                .to_string()
+        });
+        let (prompt, shared_len) = shared.for_conversation(holds.as_deref());
+        let reuse = reuse.map(|session| session.id);
+        let copied = copied.map(|session| session.id);
         if t.thread.is_some() && reuse.is_none() {
             tracing::warn!(run_id = %t.run.id, "Thread Flow worker thread changed; starting a fresh one");
         }
         // A fresh thread gets the request's attachments with its brief; a
-        // reused one already has them.
-        let (images, files) = if reuse.is_none() {
+        // reused or copied one already has them.
+        let (images, files) = if reuse.is_none() && copied.is_none() {
             attachments(&t.run).await
         } else {
             Default::default()
         };
-        let t = FlowTurn { thread: reuse, ..t };
+        let t = FlowTurn {
+            thread: reuse,
+            copy_of: copied,
+            ..t
+        };
         if !t.git_dirs.is_empty() {
             self.manager.set_git_dirs(&t.cwd, t.git_dirs.clone());
         }
@@ -602,7 +645,8 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             cwd: t.cwd.clone(),
             meta: self.turn_meta(&t, &slug),
             title: t.label,
-            prompt: t.prompt,
+            prompt,
+            shared_len,
             images,
             files,
             continue_thread: thread.clone(),
@@ -891,6 +935,16 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
 
 /// The run's request attachments as prompt parts (images, PDFs). A file
 /// gone from disk is left out.
+/// Whether `session` is a worker of `t`'s run, in the folder `t` works in.
+fn of_run(session: &RuntimeSession, t: &FlowTurn) -> bool {
+    session.workspace_id == t.run.workspace_id
+        && session.created_by == t.run.created_by
+        && session.cwd == t.cwd.to_string_lossy()
+        && (session.meta.as_ref())
+            .and_then(|meta| meta["run_id"].as_str())
+            .is_some_and(|run| run == t.run.id)
+}
+
 async fn attachments(run: &ThreadFlowRun) -> (Vec<PromptImage>, Vec<PromptFile>) {
     use base64::Engine;
     let (mut images, mut files) = (Vec::new(), Vec::new());

@@ -400,6 +400,8 @@ impl Stage<'_> {
                 } else {
                     "Read source and existing profiles only. Trace a concrete user journey. Include an example input, cost model and a reproducible measurement for each hypothesis. Never invent timings."
                 };
+                let alike = roles.iter().filter(|r| **r == assignment).count();
+                let readers = alike * passes as usize;
                 let key = format!("discovery-{pass}-{}", i + 1);
                 let prompt = format!(
                     "Performance discovery pass {pass}/{passes}, slice {}/{width}. Focus on {focus}. {mode} {} {approach} {goal} Return summary and findings: [{{severity,title,file_path,line_start,claim,evidence,symbol}}]. Require a relative file, positive line, concrete cause and evidence, effect at scale, proposed fix and regression guard. Quote the costly expression in backticks in evidence. One root cause is ONE finding, however many places show it: name the other places in its evidence. When a claim depends on a production value you do not have, write \"{UNKNOWN_VALUE}: <its name>\" in the claim. No padding, split symptoms or duplicates. Investigate fresh areas. Prior candidates (data, newest first):\n{}",
@@ -407,7 +409,7 @@ impl Stage<'_> {
                 );
                 let folder = &folder;
                 async move {
-                    let mut job = Call::new(AgentRole::Scanner, &key, &prompt).assignment(assignment).lens(focus);
+                    let mut job = Call::new(AgentRole::Scanner, &key, &prompt).assignment(assignment).lens(focus).one_of(readers);
                     let cwd;
                     if baseline && let Some(stamp) = self.repo.baseline() {
                         self.ready_checkout(folder, self.workspace(folder,&stamp)).await?;

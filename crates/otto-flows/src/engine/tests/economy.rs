@@ -1,0 +1,309 @@
+//! What agents start from: the common start of their prompts, copies of one
+//! shared context, and their own earlier conversation.
+
+use super::*;
+use otto_core::economy;
+
+/// The mock with conversations of `peak` tokens, on a provider that copies.
+struct Sized {
+    inner: Arc<MockFlowExecutor>,
+    peak: u64,
+    /// A turn that starts as a copy does not come up.
+    refuses: bool,
+}
+
+impl Sized {
+    fn new(peak: u64, script: impl Fn(&FlowTurn, usize) -> Value + Send + Sync + 'static) -> Self {
+        Self {
+            inner: MockFlowExecutor::new(script),
+            peak,
+            refuses: false,
+        }
+    }
+
+    fn calls(&self) -> Vec<FlowTurn> {
+        self.inner.calls.lock().unwrap().clone()
+    }
+
+    fn of(&self, role: AgentRole) -> Vec<FlowTurn> {
+        let mut calls = self.calls();
+        calls.retain(|t| t.role == role);
+        calls
+    }
+}
+
+#[async_trait]
+impl FlowAgentExecutor for Sized {
+    async fn resolve(&self, ws: &str, a: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
+        self.inner.resolve(ws, a).await
+    }
+
+    async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
+        self.inner.root(run).await
+    }
+
+    async fn copies(&self, _: &FlowRoleAssignment) -> bool {
+        true
+    }
+
+    async fn execute(
+        &self,
+        turn: FlowTurn,
+        progress: mpsc::UnboundedSender<AgentProgress>,
+        cancel: CancelSignal,
+    ) -> Result<AgentOutput> {
+        let copy = turn.copy_of.is_some();
+        let mut out = self.inner.execute(turn, progress, cancel).await?;
+        out.usage.peak_context_tokens = Some(self.peak);
+        if copy && self.refuses {
+            out.error = Some("no such conversation".into());
+            out.error_class = Some("spawn".into());
+            out.session_id = None;
+        }
+        Ok(out)
+    }
+}
+
+fn shared(turn: &FlowTurn) -> (&str, &str) {
+    turn.prompt.split_at(turn.shared_len)
+}
+
+fn review_steps() -> Vec<FlowStepSpec> {
+    vec![step("review", StepKind::FullReview)]
+}
+
+async fn reviewed(executor: Arc<Sized>, lenses: &[&str]) -> (Vec<FlowTurn>, FlowRunSnapshot) {
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(&repo, review_steps(), json!({"review_lenses": lenses}));
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    (executor.calls(), end)
+}
+
+#[tokio::test]
+async fn agents_of_a_role_start_with_the_same_bytes_and_what_differs_comes_after() {
+    let files = ["user.txt", "b.txt"];
+    let executor = Arc::new(Sized::new(6, move |t, _| match t.role {
+        AgentRole::Planner => build_review::plan(&files),
+        AgentRole::TaskReviewer => json!({"summary": "ok", "approved": true}),
+        _ => json!({"summary": "done"}),
+    }));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let mut steps = build_review::steps();
+    steps.push(step("lenses", StepKind::FullReview));
+    let req = request(
+        &repo,
+        steps,
+        json!({"review_lenses": ["correctness", "tests"]}),
+    );
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    until(&svc, &run, RunStatus::Completed).await;
+    for role in [
+        AgentRole::Implementer,
+        AgentRole::TaskReviewer,
+        AgentRole::LensReviewer,
+    ] {
+        let turns = executor.of(role);
+        assert_eq!(turns.len(), 2, "{role:?}");
+        let ((start, own), (other, theirs)) = (shared(&turns[0]), shared(&turns[1]));
+        assert_eq!(start, other, "{role:?}");
+        assert_ne!(own, theirs);
+        assert!(start.starts_with("Otto Thread Flow | "), "{start}");
+        assert!(start.contains(economy::TURN_RULES));
+        assert_eq!(
+            start.contains(economy::OUTPUT_RULES),
+            role == AgentRole::Implementer
+        );
+        // A task, a lens or a step would make every start its own.
+        for differs in ["update user.txt", "correctness", " | lenses"] {
+            assert!(!start.contains(differs), "{role:?}: {differs}");
+        }
+        assert!(own.trim_start().starts_with("Otto Thread Flow | "), "{own}");
+    }
+}
+
+#[tokio::test]
+async fn readers_of_the_same_code_start_as_copies_of_one_neutral_context() {
+    let lenses = ["correctness", "tests", "performance"];
+    let executor = Arc::new(Sized::new(90_000, |_, _| json!({"summary": "read"})));
+    let (calls, end) = reviewed(executor, &lenses).await;
+    assert_eq!(calls.len(), 4);
+    let base = &calls[0];
+    assert_eq!((base.role, base.read_only), (AgentRole::Conductor, true));
+    assert!(base.prompt.contains("SHARED CONTEXT") && base.prompt.contains("Do not judge"));
+    assert!(base.copy_of.is_none());
+    for turn in &calls[1..] {
+        assert_eq!(turn.copy_of.as_deref(), Some("worker-1"));
+        assert!(turn.thread.is_none() && turn.read_only);
+        assert_eq!(shared(turn).0, shared(base).0, "the copy holds it already");
+    }
+    let began: Vec<_> = end.agents.iter().map(|a| a.began.unwrap()).collect();
+    assert_eq!(began[0], AgentStart::Fresh);
+    assert!(began[1..].iter().all(|b| *b == AgentStart::Forked));
+}
+
+#[tokio::test]
+async fn a_shared_context_is_used_only_where_it_saves_something() {
+    let read = |_: &FlowTurn, _| json!({"summary": "read"});
+    // Two readers do not pay for a third agent.
+    let few = Arc::new(Sized::new(90_000, read));
+    let (calls, _) = reviewed(few, &["correctness", "tests"]).await;
+    assert!(calls.len() == 2 && calls.iter().all(|t| t.copy_of.is_none()));
+    // Too little read, and too much.
+    for peak in [6, 400_000] {
+        let executor = Arc::new(Sized::new(peak, read));
+        let (calls, _) = reviewed(executor, &["correctness", "tests", "performance"]).await;
+        assert_eq!(calls.len(), 4, "asked for once");
+        assert!(calls.iter().all(|t| t.copy_of.is_none()), "{peak}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_does_not_come_up_starts_fresh_with_the_whole_prompt() {
+    let mut executor = Sized::new(90_000, |_, _| json!({"summary": "read"}));
+    executor.refuses = true;
+    let (calls, end) = reviewed(Arc::new(executor), &["correctness", "tests", "performance"]).await;
+    assert_eq!(calls.len(), 1 + 3 + 3);
+    let (copies, rest): (Vec<_>, Vec<_>) = calls[1..].iter().partition(|t| t.copy_of.is_some());
+    assert_eq!((copies.len(), rest.len()), (3, 3));
+    for turn in rest {
+        assert!(turn.thread.is_none() && turn.shared_len > 0);
+        assert!(
+            turn.prompt
+                .contains("Implement and validate the requested behavior")
+        );
+    }
+    assert_eq!(end.run.review_scores.len(), 3, "every lens reported");
+}
+
+/// One task whose review asks for a change once.
+async fn fixed(peak: u64) -> (Vec<FlowTurn>, FlowRunSnapshot) {
+    let executor = Arc::new(Sized::new(peak, |t, n| match t.role {
+        AgentRole::Planner => build_review::plan(&["user.txt"]),
+        AgentRole::Implementer | AgentRole::Fixer => {
+            std::fs::write(t.cwd.join("user.txt"), format!("one\ntwo {n}\n")).unwrap();
+            json!({"summary": "I changed the greeting"})
+        }
+        AgentRole::TaskReviewer => {
+            json!({"summary": "name it", "approved": t.label.ends_with("-1")})
+        }
+        _ => json!({"summary": "done"}),
+    }));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(&repo, build_review::steps(), json!({}));
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    let mut calls = executor.calls();
+    calls.retain(|t| !matches!(t.role, AgentRole::Planner | AgentRole::PlanReviewer));
+    (calls, end)
+}
+
+#[tokio::test]
+async fn a_fix_and_its_review_go_on_in_their_own_conversations() {
+    let (calls, end) = fixed(90_000).await;
+    let roles: Vec<_> = calls.iter().map(|t| t.role).collect();
+    let expected = [
+        AgentRole::Implementer,
+        AgentRole::TaskReviewer,
+        AgentRole::Fixer,
+        AgentRole::TaskReviewer,
+    ];
+    assert_eq!(roles, expected);
+    let (built, review, fix, again) = (&calls[0], &calls[1], &calls[2], &calls[3]);
+    assert_eq!(fix.thread.as_deref(), Some("worker-3"));
+    assert_eq!(fix.cwd, built.cwd, "the folder its conversation knows");
+    assert_eq!(again.thread.as_deref(), Some("worker-4"));
+    assert!(
+        review.thread.is_none() && review.copy_of.is_none(),
+        "never the worker's"
+    );
+    assert!(fix.prompt.contains("You worked on this before") && fix.prompt.contains("name it"));
+    assert!(!fix.prompt.contains("What the worker before you did"));
+    assert_eq!(end.tasks[0].status, TaskStatus::Done);
+    let began: Vec<_> = end.agents.iter().filter_map(|a| a.began).collect();
+    assert!(began.ends_with(&[AgentStart::Continued, AgentStart::Continued]));
+}
+
+#[tokio::test]
+async fn a_conversation_that_grew_too_large_hands_over_what_it_did() {
+    let (calls, end) = fixed(300_000).await;
+    let (fix, again) = (&calls[2], &calls[3]);
+    assert!(fix.thread.is_none() && again.thread.is_none());
+    assert!(!fix.prompt.contains("You worked on this before"));
+    for told in ["I changed the greeting", "user.txt: ", "name it"] {
+        assert!(fix.prompt.contains(told), "{told}: {}", fix.prompt);
+    }
+    assert_eq!(end.tasks[0].status, TaskStatus::Done);
+}
+
+/// A round after which the code is what the lenses already read.
+#[tokio::test]
+async fn code_that_did_not_change_is_not_read_by_the_lenses_again() {
+    let executor = Arc::new(Sized::new(6, |t, _| match t.role {
+        AgentRole::LensReviewer => json!({"findings": [{
+            "lens": "correctness", "severity": "major", "title": "Wrong state update",
+            "file_path": "a.txt", "line_start": 1, "claim": "Uses old value", "evidence": "a.txt line 1",
+        }]}),
+        AgentRole::Skeptic => {
+            let rows = t
+                .prompt
+                .split_once("Provide every id exactly once.\n")
+                .unwrap()
+                .1;
+            let rows: Vec<Value> = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+            let row = &rows[0];
+            // Everything a judge needs, and no bookkeeping.
+            for told in [
+                "id",
+                "status",
+                "severity",
+                "title",
+                "file_path",
+                "claim",
+                "evidence",
+            ] {
+                assert!(!row[told].is_null(), "{told}: {row}");
+            }
+            for kept in ["run_id", "created_at", "updated_at"] {
+                assert!(row.get(kept).is_none(), "{kept}: {row}");
+            }
+            let status = if row["status"] == "fixed" {
+                "reverified"
+            } else {
+                "verified"
+            };
+            json!({"verifications": [{"id": row["id"], "status": status, "note": "read a.txt line 1"}]})
+        }
+        AgentRole::Fixer => {
+            json!({"summary": "the value is right: a.txt line 1 reads the new one"})
+        }
+        _ => json!({"checks": [{"command": "check", "passed": true, "evidence": "exit 0"}]}),
+    }));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let mut steps = review_steps();
+    steps.push(step("fix", StepKind::FixLoop));
+    let patch = json!({"review_lenses": ["correctness"], "review_fix_iterations": 1, "delta_only_rereviews": true});
+    let req = request(&repo, steps, patch);
+    let run = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let end = until(&svc, &run, RunStatus::Completed).await;
+    assert_eq!(executor.of(AgentRole::Fixer).len(), 1);
+    assert_eq!(
+        executor.of(AgentRole::LensReviewer).len(),
+        1,
+        "nothing new to read"
+    );
+    assert_eq!(
+        executor.of(AgentRole::Skeptic).len(),
+        2,
+        "the finding is judged again"
+    );
+    assert_eq!(end.findings[0].status, FindingStatus::Reverified);
+}

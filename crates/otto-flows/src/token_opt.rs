@@ -940,6 +940,91 @@ pub(crate) async fn diff_stat(cwd: &Path, from: &str, to: &str) -> Result<String
     Ok(String::from_utf8_lossy(&stat).into_owned())
 }
 
+/// The lines that changed between two trees, a file a line, named from the
+/// flow folder: `src/a.rs: 10-24, 80`.
+pub(crate) async fn changed_lines(cwd: &Path, rel: &str, from: &str, to: &str) -> Result<String> {
+    let args = [
+        "diff",
+        "-U0",
+        "--relative",
+        "--no-ext-diff",
+        "--no-renames",
+        "--no-color",
+        from,
+        to,
+        "--",
+    ];
+    let diff = git_prefix(cwd, &args, 2_000_000).await?;
+    Ok(hunks(rel, &String::from_utf8_lossy(&diff)))
+}
+
+fn hunks(rel: &str, diff: &str) -> String {
+    const FILES: usize = 60;
+    let mut files: Vec<(String, Vec<String>)> = Vec::new();
+    let mut old = "";
+    // Inside a hunk a removed line may itself start with `-- `.
+    let mut body = 0usize;
+    for line in diff.lines() {
+        if body > 0 && !line.starts_with("\\ ") {
+            body -= 1;
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("--- ") {
+            old = name.trim_start_matches("a/");
+        } else if let Some(name) = line.strip_prefix("+++ ") {
+            let gone = name == "/dev/null";
+            let name = if gone {
+                old
+            } else {
+                name.trim_start_matches("b/")
+            };
+            let name = if rel.is_empty() {
+                name.into()
+            } else {
+                format!("{rel}/{name}")
+            };
+            files.push((
+                name,
+                if gone {
+                    vec!["deleted".into()]
+                } else {
+                    Vec::new()
+                },
+            ));
+        } else if let Some(at) = line.strip_prefix("@@ ") {
+            let count = |part: Option<&str>| {
+                let part = part.unwrap_or_default().trim_start_matches(['-', '+']);
+                let (start, n) = part.split_once(',').unwrap_or((part, "1"));
+                (
+                    start.parse::<usize>().unwrap_or(0),
+                    n.parse::<usize>().unwrap_or(0),
+                )
+            };
+            let mut parts = at.split(' ');
+            let (_, removed) = count(parts.next());
+            let (start, added) = count(parts.next());
+            body = removed + added;
+            if let Some((_, lines)) = files
+                .last_mut()
+                .filter(|(_, l)| l.first().is_none_or(|l| l != "deleted"))
+            {
+                lines.push(match added {
+                    0 | 1 => start.to_string(),
+                    n => format!("{start}-{}", start + n - 1),
+                });
+            }
+        }
+    }
+    let more = files.len().saturating_sub(FILES);
+    let mut out: Vec<String> = (files.iter().take(FILES))
+        .map(|(name, lines)| format!("{name}: {}", clip(&lines.join(", "), 200)))
+        .collect();
+    if more > 0 {
+        out.push(format!("and {more} more files (git diff --stat)"));
+    }
+    out.join("\n")
+}
+
 /// A [`diff_stat`] taken inside repository folder `rel`, with each file
 /// named from the flow folder.
 pub(crate) fn stat_in(rel: &str, stat: &str) -> String {
@@ -1238,6 +1323,23 @@ pub(crate) async fn stage_all(cwd: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::types::Severity;
+
+    #[test]
+    fn a_handoff_names_the_changed_lines_of_each_file() {
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+            @@ -3 +3 @@ fn x\n-old\n+new\n@@ -9,0 +10,3 @@\n+a\n+++ b\n+c\n\
+            @@ -20,2 +22,0 @@\n--- a comment\n-gone\n\\ No newline at end of file\n\
+            diff --git a/b.sql b/b.sql\n--- a/b.sql\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n\
+            diff --git a/c d.txt b/c d.txt\n--- /dev/null\n+++ b/c d.txt\n@@ -0,0 +1,2 @@\n+x\n+y\n";
+        assert_eq!(
+            hunks("", diff),
+            "src/a.rs: 3, 10-12, 22\nb.sql: deleted\nc d.txt: 1-2"
+        );
+        assert!(hunks("api", diff).starts_with("api/src/a.rs: 3,"));
+        let one = |i| format!("--- a/{i}\n+++ b/{i}\n@@ -1 +1 @@\n-x\n+y\n");
+        let many: String = (0..70).map(one).collect();
+        assert!(hunks("", &many).ends_with("and 10 more files (git diff --stat)"));
+    }
 
     #[test]
     fn generated_title_keeps_whole_words_and_marks_truncation() {

@@ -194,6 +194,7 @@ mod branch;
 mod build_review;
 mod capacity;
 mod check_runner;
+mod economy;
 mod factory;
 mod facts;
 mod gaps;
@@ -535,7 +536,7 @@ async fn build_gate_precedes_lenses_dedup_fixes_and_a_second_verified_review() {
             "line_start":4,"claim":"Uses old value","evidence":"a.txt line 4",
         }]}),
         AgentRole::Skeptic => {
-            let claims: Vec<ThreadFlowFinding> = serde_json::from_str(
+            let claims: Vec<Value> = serde_json::from_str(
                 t.prompt
                     .split_once("Provide every id exactly once.\n")
                     .unwrap()
@@ -546,12 +547,12 @@ async fn build_gate_precedes_lenses_dedup_fixes_and_a_second_verified_review() {
             )
             .unwrap();
             assert_eq!(claims.len(), 1);
-            let status = if claims[0].status == FindingStatus::Fixed {
+            let status = if claims[0]["status"] == "fixed" {
                 "reverified"
             } else {
                 "verified"
             };
-            json!({"verifications":[{"id":claims[0].id,"status":status,"note":"Checked the updated value against source"}]})
+            json!({"verifications":[{"id":claims[0]["id"],"status":status,"note":"Checked the updated value against source"}]})
         }
         AgentRole::Fixer => {
             std::fs::write(t.cwd.join("a.txt"), "fixed by worker\n").unwrap();
@@ -1743,11 +1744,12 @@ async fn a_failed_fix_cannot_inherit_passing_skill_evidence_from_an_earlier_atte
     let failed = until(&svc, &run.run.id, RunStatus::Failed).await;
     assert_eq!(failed.tasks[0].status, TaskStatus::NeedsFixes);
     assert!(!crate::service::skills_passed(&failed.tasks[0], true));
-    // One skill-check repair turn continues the fixer's thread before failing.
+    // The fix and its one skill-check repair go on where the code was written.
     let calls = executor.calls.lock().unwrap();
     assert_eq!(calls.len(), 6);
     assert_eq!(calls[5].role, AgentRole::Fixer);
-    assert_eq!(calls[5].thread.as_deref(), Some("worker-5"));
+    assert_eq!(calls[4].thread.as_deref(), Some("worker-3"));
+    assert_eq!(calls[5].thread.as_deref(), Some("worker-3"));
     assert!(calls[5].prompt.contains("SKILL CHECK CORRECTION"));
 }
 
@@ -1825,7 +1827,7 @@ async fn interrupted_task_fix_is_retried_before_review() {
             if matches!(
                 events.recv().await.unwrap(),
                 Event::ThreadFlowUpdated { kind, payload, .. }
-                    if kind == "agent" && payload["session_id"] == "worker-5"
+                    if kind == "agent" && payload["role"] == "fixer" && !payload["session_id"].is_null()
             ) {
                 break;
             }

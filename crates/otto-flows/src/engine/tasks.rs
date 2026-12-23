@@ -1201,14 +1201,21 @@ impl Stage<'_> {
         } else {
             AgentRole::Implementer
         };
-        let built = self
-            .call(
-                Call::new(role, &key, &prompt)
-                    .task(id, cwd.as_deref())
-                    .write()
-                    .collect(),
-            )
-            .await;
+        let mut work = Call::new(role, &key, &prompt)
+            .task(id, cwd.as_deref())
+            .write()
+            .collect();
+        let before = task.fix_attempts.saturating_sub(1);
+        let handoff = if fix {
+            self.handed_over(&format!("task-{id}-{before}"), rel)
+                .await?
+        } else {
+            String::new()
+        };
+        if fix {
+            work = work.takes_up(&handoff);
+        }
+        let built = self.call(work).await;
         if !matches!(built, Ok(Some(_)))
             && let (Some(worker), Some(base)) = (worker.as_deref(), baseline.as_deref())
         {
@@ -1657,7 +1664,13 @@ impl Stage<'_> {
         // worktree. On resume the same checkout is retained for the same
         // attempt. A new fix attempt gets fresh source. With several
         // repositories the worktree sits at the repository's folder.
-        let path = self.service.worktrees.join(&self.run.id).join(key);
+        let trees = self.service.worktrees.join(&self.run.id);
+        // A fix works where the task was built, so its worker can go on in the
+        // conversation that wrote it. That folder was removed with the attempt.
+        let mut path = trees.join(key);
+        if task.fix_attempts > 0 && !path.is_dir() {
+            path = trees.join(format!("task-{}-0", task.id));
+        }
         let worker = at(&path, rel);
         let checkpoint_key = format!("{key}-base");
         self.carry_over(key).await?;
@@ -1945,7 +1958,11 @@ impl Stage<'_> {
                     )
                 };
                 let Some(receipt) = self
-                    .call(Call::new(AgentRole::TaskReviewer, &call_key, &prompt).task(id, None))
+                    .call(
+                        Call::new(AgentRole::TaskReviewer, &call_key, &prompt)
+                            .task(id, None)
+                            .takes_up(""),
+                    )
                     .await?
                 else {
                     return Ok(false);

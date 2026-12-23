@@ -29,6 +29,7 @@ mod plan_change;
 mod plan_words;
 mod record;
 pub(crate) mod repos;
+mod reuse;
 pub(crate) mod review;
 mod scheduling;
 mod signs;
@@ -1369,8 +1370,11 @@ impl Stage<'_> {
         // Refill a slot whenever any planner settles, even when the
         // first one is waiting for approval. Restore order on handoff.
         use futures_util::{StreamExt, stream};
-        let mut replies = stream::iter(planners.into_iter().enumerate().map(
-            |(n, assignment)| async move {
+        let alike = |who: &FlowRoleAssignment| planners.iter().filter(|a| *a == who).count();
+        let mut replies = stream::iter(planners.iter().cloned().enumerate().map(
+            |(n, assignment)| {
+                let readers = alike(&assignment);
+                async move {
                 let key = format!("planner-{n}");
                 let shell = needs_shell && (!performance || n == 0);
                 let isolated_cwd = if shell && let Some(stamp) = self.repo.baseline() {
@@ -1387,6 +1391,7 @@ impl Stage<'_> {
                 } else { prompt };
                 let mut call = agents::Call::new(role, &key, prompt)
                     .assignment(assignment)
+                    .one_of(readers)
                     .heavy(performance && shell);
                 // In a Git repo, require an isolated worktree before granting
                 // shell/write access so measurements never mutate the live tree.
@@ -1394,6 +1399,7 @@ impl Stage<'_> {
                     call = call.write().isolated(isolated_cwd.as_deref());
                 }
                 self.call(call).await.map(|reply| (n, reply))
+                }
             },
         ))
         .buffer_unordered(concurrency)

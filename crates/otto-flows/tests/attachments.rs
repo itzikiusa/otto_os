@@ -110,13 +110,15 @@ async fn a_flow_started_with_an_image_hands_it_to_a_fresh_thread_once() {
     .collect();
     let step = |key: &str| {
         json!({"key": key, "title": key, "kind": "plan", "enabled": true, "skippable": true,
-            "delegate_to_ai": false, "multi_model": false, "budget_secs": 20, "description": ""})
+            "delegate_to_ai": false, "multi_model": false, "budget_secs": 20,
+            // The reused thread is not sent the request again, only its step.
+            "description": "\nOTTO_FAKE: reply {\"summary\":\"seen\"}\n"})
     };
     let req = |mime: &str| StartThreadFlowReq {
         preset_id: "/feat".into(),
         root_session_id: None,
         title: Some("Flow images".into()),
-        prompt: "Look at the screenshot\nOTTO_FAKE: reply {\"summary\":\"seen\"}".into(),
+        prompt: "Look at the screenshot".into(),
         cwd: ws.root_path.clone(),
         skills: vec![],
         external_links: vec![],
