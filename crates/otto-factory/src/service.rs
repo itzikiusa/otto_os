@@ -60,6 +60,8 @@ pub(crate) fn facts(item: &ItemRow) -> ItemFacts {
         finished_at: item.finished_at,
         outside_git: item.folder.is_some(),
         no_pr: None,
+        prs_left: 0,
+        repos: 1,
     }
 }
 
@@ -299,7 +301,10 @@ impl Factory {
         let mut facts = facts(&item);
         let snap = self.snapshot(&item).await?;
         if let Some(snap) = &snap {
-            facts.no_pr = self.no_pull_request(&item, snap).await?;
+            let ships = self.shipping(&item, snap).await?;
+            facts.no_pr = ships.no_pr;
+            facts.prs_left = ships.left;
+            facts.repos = ships.repos.len();
         }
         // Before the queue opens Otto may still carry it on by itself; what it
         // cannot is told then ([`Self::carry_on`]).

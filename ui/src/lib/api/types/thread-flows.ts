@@ -7,7 +7,10 @@ import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './
 import type { TurnTokenUsage } from './agent-runtime/events';
 import type { PromptImage } from './agent-runtime/sessions';
 
+import type { AnswerFlowWaitReq, FlowPlanChange, FlowPlanRepo, FlowWait, FlowWaitAnswer, FlowWaitKind, FlowWaitWord } from './thread-flow-waits';
+
 export type { FlowPermission };
+export type { AnswerFlowWaitReq, FlowPlanChange, FlowPlanRepo, FlowWait, FlowWaitAnswer, FlowWaitKind, FlowWaitWord };
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
 export type FlowStepKind =
   | 'plan' | 'plan_review' | 'scan' | 'task_list' | 'implement' | 'task_review' | 'summary'
@@ -94,6 +97,8 @@ export interface FlowPresetConfig {
   security?: SecurityRunConfig | null;
   /** Otto runs command checks itself, sandboxed like a session (default false: opt-in). */
   checks_run_by_daemon?: boolean;
+  /** The plan names the other repositories that must change (default false; a Factory item: true). */
+  planner_picks_repos?: boolean;
   /** quick | standard | deep (default standard). */
   depth?: FlowDepth;
   /** How long a turn of a role is expected to take, in seconds; null or 0 = unknown. It ends nothing. */
@@ -288,6 +293,10 @@ export interface ThreadFlowRun {
   branch_notice?: string | null;
   /** The agents' permission requests, oldest first (absent on older daemons). */
   permissions?: FlowPermission[];
+  /** What the run waits for now, and what was decided about it before (absent on older daemons). */
+  waits?: FlowWait[];
+  /** Every change to the plan while the run was open, oldest first. */
+  plan_changes?: FlowPlanChange[];
 }
 
 /** A repository's branch of an own-branch run. */
@@ -300,6 +309,8 @@ export interface FlowBranch {
   /** The person's checkout (the repository's root). */
   checkout: string;
   worktree_path: string | null;
+  /** Why the plan added it; null for the repository a person picked. */
+  reason?: string | null;
 }
 
 /** `POST /thread-flows/{run_id}/apply`. */
@@ -384,6 +395,8 @@ export interface FlowPullRequest {
   url: string;
   branch: string;
   title: string;
+  /** Opened as a draft; Otto does not follow it afterwards. */
+  draft?: boolean;
   created_at: string;
 }
 
@@ -573,6 +586,9 @@ export interface ThreadFlowCheck {
   evidence: FlowCheckEvidence[];
   triage: FlowCheckTriage | null;
   decision: FlowCheckDecision | null;
+  /** How long its command should take, and why, by the plan. */
+  expected_secs?: number | null;
+  expected_why?: string | null;
   created_at: string;
   updated_at: string;
 }

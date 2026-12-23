@@ -34,30 +34,86 @@ pub(crate) async fn preview(
     Ok(plan(ctx, user, id, req).await?.preview)
 }
 
-/// Why run `id` cannot get a pull request, in plain words; `None` when it
-/// can. Local reads only.
-pub(crate) async fn blocker(ctx: &dyn FlowsCtx, user: &User, id: &str) -> Result<Option<String>> {
-    let repo: RepoCheckpoint = (ctx.flows().store.checkpoint(id, "repo").await?)
+/// A repository a run changed, and whether `user` can open its pull request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoPullRequest {
+    /// Its folder in the flow folder; empty when the flow folder is inside it.
+    pub repo: String,
+    pub name: String,
+    /// It has its pull request.
+    pub opened: bool,
+    /// Why it cannot get one, in plain words.
+    pub reason: Option<String>,
+}
+
+/// Every repository run `id` changed, the picked one first; a run's only
+/// repository always. Local reads only.
+pub(crate) async fn repositories(
+    ctx: &dyn FlowsCtx,
+    user: &User,
+    id: &str,
+) -> Result<Vec<RepoPullRequest>> {
+    let store = &ctx.flows().store;
+    let repo: RepoCheckpoint = (store.checkpoint(id, "repo").await?)
         .map(serde_json::from_value)
         .transpose()?
         .unwrap_or_default();
-    let why = |text: &str| Ok(Some(text.to_string()));
-    if repo.repos.is_empty() {
-        return why(
-            "The folder is not in Git, so there is no repository to open a pull request in",
-        );
+    let run = store.run(id).await?;
+    let mut rels: Vec<String> = repo.branches().into_iter().map(|b| b.repo).collect();
+    let rest = repo.repos.keys().filter(|rel| !rels.contains(rel));
+    rels.extend(rest.cloned().collect::<Vec<_>>());
+    let mut out = Vec::new();
+    for rel in rels {
+        let state = &repo.repos[&rel];
+        let checkout = PathBuf::from(state.checkout.as_ref().unwrap_or(&state.root));
+        let opened = run.pull_requests.iter().any(|pr| pr.repo == rel);
+        let mut reason = None;
+        if repo.only().is_none() && !opened {
+            match (&state.branch, &state.base_sha) {
+                (Some(branch), Some(base)) => {
+                    let tip = format!("refs/heads/{branch}");
+                    match git(&checkout, &["diff", "--name-only", base, &tip, "--"]).await {
+                        Ok(files) if files.is_empty() => continue,
+                        Ok(_) => {}
+                        Err(_) => {
+                            reason = Some(format!("The run's branch {branch} no longer exists"));
+                        }
+                    }
+                }
+                _ => {
+                    let wrote = store.checkpoint(id, &written_blobs(&rel)).await?;
+                    if wrote.is_none_or(|w| w.as_object().is_none_or(|w| w.is_empty())) {
+                        continue;
+                    }
+                }
+            }
+        }
+        if !opened && reason.is_none() {
+            reason = blocker(ctx, user, &checkout).await?;
+        }
+        let name = (checkout.file_name())
+            .map_or_else(|| rel.clone(), |name| name.to_string_lossy().into_owned());
+        out.push(RepoPullRequest {
+            repo: rel,
+            name,
+            opened,
+            reason,
+        });
     }
-    let Some(state) = repo.only().and_then(|rel| repo.repos.get(rel)) else {
-        return why("The run worked in several repositories; open a pull request in each of them");
-    };
-    let checkout = PathBuf::from(state.checkout.as_ref().unwrap_or(&state.root));
-    if git(&checkout, &["remote", "get-url", "origin"])
+    Ok(out)
+}
+
+/// Why the repository at `checkout` cannot get a pull request; `None` when
+/// it can.
+async fn blocker(ctx: &dyn FlowsCtx, user: &User, checkout: &Path) -> Result<Option<String>> {
+    let why = |text: &str| Ok(Some(text.to_string()));
+    if git(checkout, &["remote", "get-url", "origin"])
         .await
         .is_err()
     {
         return why("The repository has no remote named origin to send a pull request to");
     }
-    let (Some(host), Some(found)) = (ctx.git(), ctx.flow_repo(user, &checkout).await?) else {
+    let (Some(host), Some(found)) = (ctx.git(), ctx.flow_repo(user, checkout).await?) else {
         return why("The repository is not registered in Otto, or you cannot edit it");
     };
     let row = host.store().get_repo(&found.id).await?;
@@ -278,6 +334,7 @@ pub(crate) async fn create(
             url,
             branch: p.branch,
             title: p.title,
+            draft: p.draft,
             created_at: Utc::now(),
         };
         ctx.flows()
@@ -353,6 +410,7 @@ pub(crate) async fn create(
                 url,
                 branch: p.branch,
                 title: p.title,
+                draft: p.draft,
                 created_at: Utc::now(),
             };
             ctx.flows()

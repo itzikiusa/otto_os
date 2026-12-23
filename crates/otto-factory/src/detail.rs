@@ -88,7 +88,7 @@ fn flow_name(item: &ItemRow, view: &QueueView) -> Option<String> {
 
 /// A permission gate's text for a reader who may not open the thread.
 const HIDDEN_REQUEST: &str =
-    "What it asks is shown to the person the run works for and to workspace admins.";
+    "What it is about is shown to the person the run works for and to workspace admins.";
 
 impl Factory {
     /// The list row; `view` is its workspace's queue.
@@ -243,12 +243,12 @@ impl Factory {
         if let Some(snap) = snap.as_mut().filter(|_| !opens) {
             snap.run.hide_permissions();
         }
-        let pull_request = self.pull_request_ready(item, snap.as_ref()).await?;
+        let (pull_request, pr_repos) = self.pull_request_ready(item, snap.as_ref()).await?;
         let mut gates = self.store.gates(&item.id).await?;
         for g in gates.iter_mut().filter(|_| !opens) {
-            if g.gate.kind == GateKind::Permission {
+            if matches!(g.gate.kind, GateKind::Permission | GateKind::Wait) {
                 g.gate.body = HIDDEN_REQUEST.into();
-                // What a person wrote to refuse it may name the command.
+                // What a person wrote there may name the command.
                 g.gate.resolution = None;
             }
         }
@@ -283,10 +283,14 @@ impl Factory {
             }),
             estimate: None,
             pull_request,
+            pr_repos,
             stage_info: Vec::new(),
             gates: gates.into_iter().map(|g| g.gate).collect(),
             criteria: Vec::new(),
             questions: Vec::new(),
+            waits: Vec::new(),
+            expected_secs: None,
+            spent: Vec::new(),
             plan: FactoryPlan::default(),
             changes: FactoryChanges {
                 base: item.base_branch.clone(),
@@ -335,7 +339,11 @@ impl Factory {
         let mut names = HashMap::new();
         let answered = snap.questions.iter().filter_map(|q| q.answered_by.clone());
         let decided = (snap.run.permissions.iter()).filter_map(|p| p.decided_by.clone());
-        for id in answered.chain(decided) {
+        let waited: Vec<String> = (snap.run.waits.iter())
+            .flat_map(|w| &w.answers)
+            .map(|a| a.by.clone())
+            .collect();
+        for id in answered.chain(decided).chain(waited) {
             if let std::collections::hash_map::Entry::Vacant(slot) = names.entry(id.clone())
                 && let Some(name) = self.name_of(&id).await
             {
@@ -345,6 +353,10 @@ impl Factory {
         out.stage_info = mapping::stage_info(&snap, &item.cached.derived);
         out.questions = mapping::questions(&snap, &names);
         out.log.extend(mapping::permission_log(&snap, &names));
+        out.log.extend(mapping::wait_log(&snap, &names));
+        out.waits = snap.run.waits.clone();
+        out.expected_secs = snap.run.metrics.expected_secs;
+        out.spent = snap.run.metrics.spent.clone();
         out.log.sort_by_key(|entry| entry.at);
         out.plan = mapping::plan(&snap);
         out.checks = mapping::checks(&snap);
@@ -388,10 +400,13 @@ impl Factory {
         &self,
         item: &ItemRow,
         snap: Option<&FlowRunSnapshot>,
-    ) -> Result<PullRequestReady> {
-        let not = |why: &str| PullRequestReady {
-            can_open: false,
-            reason: Some(why.to_string()),
+    ) -> Result<(PullRequestReady, Vec<FactoryPrRepo>)> {
+        let not = |why: &str| {
+            let ready = PullRequestReady {
+                can_open: false,
+                reason: Some(why.to_string()),
+            };
+            (ready, Vec::new())
         };
         let Some(snap) = snap else {
             return Ok(not("The item has no run yet"));
@@ -401,16 +416,31 @@ impl Factory {
                 "The folder is not in Git, so there is no repository to open a pull request in",
             ));
         }
-        if !snap.run.pull_requests.is_empty() {
-            return Ok(not("A pull request is already open for this item"));
-        }
         if snap.run.config.read_only {
             return Ok(not("The flow only reads: it changed nothing"));
         }
         if snap.run.status != RunStatus::Completed {
             return Ok(not("The run has not finished"));
         }
-        let reason = self.no_pull_request(item, snap).await?;
+        let ships = self.shipping(item, snap).await?;
+        let repos = (ships.repos.into_iter())
+            .map(|r| FactoryPrRepo {
+                pr: (snap.run.pull_requests.iter())
+                    .find(|p| p.repo == r.repo)
+                    .map(|p| {
+                        mapping::one_pr(p, item.pr_draft && snap.run.pull_requests.len() == 1)
+                    }),
+                can_open: !r.opened && r.reason.is_none(),
+                repo: r.repo,
+                name: r.name,
+                reason: r.reason,
+            })
+            .collect();
+        if ships.left == 0 && !snap.run.pull_requests.is_empty() {
+            let (ready, _) = not("A pull request is already open for this item");
+            return Ok((ready, repos));
+        }
+        let reason = ships.no_pr;
         let offered = |g: &crate::store::GateRow| {
             g.gate.kind == GateKind::OpenPr && g.gate.status == GateStatus::Open
         };
@@ -420,27 +450,50 @@ impl Factory {
         if stale {
             self.sync(&item.id).await?;
         }
-        Ok(PullRequestReady {
+        let ready = PullRequestReady {
             can_open: reason.is_none(),
             reason,
-        })
+        };
+        Ok((ready, repos))
     }
 
-    fn pr_req(&self, item: &ItemRow, dry_run: bool) -> FlowPullRequestReq {
+    /// The picked repository goes to the item's base branch; each other one to
+    /// the branch the run started from there.
+    fn pr_req(
+        &self,
+        item: &ItemRow,
+        run: &ThreadFlowRun,
+        repo: &str,
+        dry_run: bool,
+    ) -> FlowPullRequestReq {
+        let other = (run.branches.iter().skip(1)).find(|b| !repo.is_empty() && b.repo == repo);
         FlowPullRequestReq {
             dry_run,
-            target_branch: item.base_branch.clone(),
+            target_branch: match other {
+                Some(branch) => branch.base_branch.clone(),
+                None => item.base_branch.clone(),
+            },
+            repo: Some(repo.to_string()).filter(|r| !r.is_empty()),
             ..FlowPullRequestReq::default()
         }
     }
 
-    pub async fn pr_preview(&self, item: &ItemRow, user: &User) -> Result<FactoryPrPreview> {
+    /// What the pull request of `repo` would send (its folder in a run over
+    /// several repositories, else empty).
+    pub async fn pr_preview(
+        &self,
+        item: &ItemRow,
+        user: &User,
+        repo: &str,
+    ) -> Result<FactoryPrPreview> {
         let run = (item.flow_run_id.as_deref())
             .ok_or_else(|| Error::Conflict("the item has not started".into()))?;
         let snap = self.flows().snapshot(run).await?;
         let marks = mapping::decisions(&snap, self.store.marks(&item.id).await?);
         let body = mapping::pr_body(&item.request, &snap, &marks);
-        if let Some(reason) = self.no_pull_request(item, &snap).await? {
+        let ships = self.shipping(item, &snap).await?;
+        let own = (ships.repos.iter()).find(|r| r.repo == repo || ships.repos.len() == 1);
+        if let Some(reason) = own.and_then(|r| r.reason.clone()).or(ships.no_pr) {
             return Ok(no_pr(item, body, reason));
         }
         if let Some(folder) = &item.folder {
@@ -452,7 +505,7 @@ impl Factory {
                 ),
             ));
         }
-        let mut req = self.pr_req(item, true);
+        let mut req = self.pr_req(item, &snap.run, repo, true);
         req.description = Some(body.clone());
         req.title = Some(item.title.clone());
         let repository = item.repo_name.clone().unwrap_or_default();
@@ -468,10 +521,17 @@ impl Factory {
         let counted = file_changes(changes.ok().flatten().as_ref(), Some(&snap));
         let files = (p.files.iter())
             .map(|path| {
-                counted
-                    .iter()
-                    .find(|f| &f.path == path)
-                    .cloned()
+                // With a folder per repository every path of the run starts
+                // with it.
+                let shown = match p.repo.as_str() {
+                    "" => path.clone(),
+                    rel => format!("{rel}/{path}"),
+                };
+                (counted.iter().find(|f| f.path == shown))
+                    .map(|f| FactoryFileChange {
+                        path: path.clone(),
+                        ..f.clone()
+                    })
                     .unwrap_or(FactoryFileChange {
                         path: path.clone(),
                         additions: 0,
@@ -483,8 +543,8 @@ impl Factory {
             .collect();
         let reason = if snap.run.status != RunStatus::Completed {
             Some("The run has not finished".to_string())
-        } else if !snap.run.pull_requests.is_empty() {
-            Some("A pull request is already open for this item".into())
+        } else if snap.run.pull_requests.iter().any(|pr| pr.repo == p.repo) {
+            Some("Its pull request is already open".into())
         } else if p.repo_id.is_none() {
             Some("The repository is not registered in Otto, or you cannot edit it".into())
         } else if p.target_missing {
@@ -529,7 +589,8 @@ impl Factory {
                 "a title and the preview's head_guard are required".into(),
             ));
         }
-        let mut flow_req = self.pr_req(item, false);
+        let snap = self.flows().snapshot(run).await?;
+        let mut flow_req = self.pr_req(item, &snap.run, &req.repo, false);
         flow_req.title = Some(req.title.clone());
         flow_req.description = Some(req.body.clone());
         flow_req.draft = Some(req.draft);
@@ -538,8 +599,11 @@ impl Factory {
         self.store.set_pr_draft(&item.id, req.draft).await?;
         let name = self.name_of(&user.id).await;
         let text = format!("Opened pull request #{} ({})", pr.number, pr.url);
+        // The gate stays while another repository can still get one.
+        let snap = self.flows().snapshot(run).await?;
+        let done = self.shipping(item, &snap).await?.left == 0;
         for g in self.store.gates(&item.id).await? {
-            if g.gate.kind == GateKind::OpenPr && g.gate.status == GateStatus::Open {
+            if done && g.gate.kind == GateKind::OpenPr && g.gate.status == GateStatus::Open {
                 let by = name.clone().unwrap_or_else(|| user.id.clone());
                 (self.store)
                     .close_gate(&g.gate.id, GateStatus::Resolved, Some(&by), &text)

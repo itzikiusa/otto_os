@@ -20,8 +20,12 @@ use tokio::sync::{mpsc, Semaphore};
 
 #[path = "factory_queue/permission.rs"]
 mod permission;
+#[path = "factory_queue/repositories.rs"]
+mod repositories;
 #[path = "factory_queue/safety.rs"]
 mod safety;
+#[path = "factory_queue/waits.rs"]
+mod waits;
 
 /// A 1×1 PNG.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -42,6 +46,8 @@ struct Agent {
     asks: std::sync::atomic::AtomicBool,
     /// Every turn builds something real instead (see [`build`]).
     builds: Mutex<Option<Second>>,
+    /// The repository every plan adds; each one then gets a new file.
+    spans: Mutex<Option<PathBuf>>,
     /// How long a start takes before its run is stored.
     slow: Mutex<Duration>,
     /// The command every turn asks permission for before anything else.
@@ -100,6 +106,13 @@ impl FlowAgentExecutor for Agent {
         let wants = *self.wants.lock().unwrap();
         if let Some(command) = wants {
             self.ask(command, &progress, &cancel).await?;
+        }
+        let spans = self.spans.lock().unwrap().clone();
+        if let Some(added) = spans {
+            return Ok(AgentOutput {
+                reply: repositories::span(&turn, &added).to_string(),
+                ..AgentOutput::default()
+            });
         }
         let builds = *self.builds.lock().unwrap();
         if let Some(second) = builds {
@@ -322,6 +335,7 @@ impl Host {
             broken: Default::default(),
             asks: Default::default(),
             builds: Mutex::default(),
+            spans: Mutex::default(),
             slow: Mutex::default(),
             wants: Mutex::default(),
             asked: Mutex::default(),

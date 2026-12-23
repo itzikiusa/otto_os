@@ -92,6 +92,45 @@ pub fn permission_log(
         .collect()
 }
 
+/// Each decision about something that ran long: who decided what, after how
+/// long, and why.
+pub fn wait_log(snap: &FlowRunSnapshot, names: &HashMap<String, String>) -> Vec<FactoryLogEntry> {
+    let told = |w: &FlowWait, a: &FlowWaitAnswer| {
+        let (by, by_name) = match a.by.as_str() {
+            BY_AI => ("agent", None),
+            BY_RULE => ("otto", None),
+            id => ("you", names.get(id).cloned()),
+        };
+        let verb = match a.word {
+            WaitWord::Wait => "Kept waiting",
+            WaitWord::Look => "Looked closer",
+            WaitWord::Again => "Stopped and tried again",
+            WaitWord::Without => "Went on without it",
+        };
+        // Blank for a reader who may not open the thread.
+        let mut text = match w.what.as_str() {
+            "" => verb.to_string(),
+            what => format!("{verb}: {what}"),
+        };
+        for (label, value) in [("Why", &a.reason), ("Instead", &a.how)] {
+            if !value.trim().is_empty() {
+                text += &format!("\n{label}: {value}");
+            }
+        }
+        text += &format!("\nIt had run for {} s", a.elapsed_secs);
+        FactoryLogEntry {
+            at: a.at,
+            by: by.into(),
+            by_name,
+            text,
+            stage: crate::machine::wait_stage(snap, w),
+        }
+    };
+    (snap.run.waits.iter())
+        .flat_map(|w| w.answers.iter().map(move |a| told(w, a)))
+        .collect()
+}
+
 pub fn task_status(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Pending => "pending",
@@ -441,13 +480,20 @@ pub fn cost(snap: &FlowRunSnapshot) -> FactoryCost {
 }
 
 pub fn pr_ref(snap: &FlowRunSnapshot, draft: bool) -> Option<FactoryPrRef> {
-    snap.run.pull_requests.first().map(|p| FactoryPrRef {
+    let opened = &snap.run.pull_requests;
+    // The item's own mark is from before each pull request had one.
+    let draft = draft && opened.len() == 1;
+    opened.first().map(|p| one_pr(p, draft))
+}
+
+pub fn one_pr(p: &FlowPullRequest, draft: bool) -> FactoryPrRef {
+    FactoryPrRef {
         number: p.number,
         url: p.url.clone(),
         // Otto does not follow the PR after opening it in slice 1.
-        state: if draft { "draft" } else { "open" }.into(),
+        state: if draft || p.draft { "draft" } else { "open" }.into(),
         title: p.title.clone(),
-    })
+    }
 }
 
 /// The known issues: accepted findings and skipped checks.

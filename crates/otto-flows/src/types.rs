@@ -863,6 +863,9 @@ pub struct FlowWait {
     /// It is not asked about before it has run this long.
     #[serde(default)]
     pub look_again_secs: Option<u64>,
+    /// The run cannot go on without it: "without" runs it again.
+    #[serde(default)]
+    pub needed: bool,
     #[serde(default)]
     pub answers: Vec<FlowWaitAnswer>,
 }
@@ -1115,6 +1118,9 @@ pub struct FlowPullRequest {
     pub url: String,
     pub branch: String,
     pub title: String,
+    /// Opened as a draft; Otto does not follow it afterwards.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1646,6 +1652,20 @@ pub struct ControlFlowReq {
     /// when resuming a failed flow (never done implicitly on plain Resume).
     #[serde(default)]
     pub adopt_reply: bool,
+}
+
+/// A person's decision about something the run waits for.
+#[derive(Debug, Deserialize)]
+pub struct AnswerFlowWaitReq {
+    pub word: WaitWord,
+    #[serde(default)]
+    pub reason: String,
+    /// With `again`: another command, or what the worker does instead.
+    #[serde(default)]
+    pub how: String,
+    /// With `wait`: when to ask again.
+    #[serde(default)]
+    pub look_again_minutes: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]

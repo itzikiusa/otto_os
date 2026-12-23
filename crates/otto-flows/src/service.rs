@@ -1830,6 +1830,40 @@ impl FlowsService {
             .await
     }
 
+    /// Person `by` decides about wait `wid` of run `id`. The caller checks
+    /// that they may act in the thread that waits.
+    pub async fn decide_wait(
+        &self,
+        id: &str,
+        wid: &str,
+        by: &str,
+        req: AnswerFlowWaitReq,
+    ) -> Result<()> {
+        let (reason, how) = (req.reason.trim(), req.how.trim());
+        if reason.len() > 2_000 || how.len() > 2_000 {
+            return Err(Error::Invalid("keep each text under 2000 bytes".into()));
+        }
+        if (req.look_again_minutes).is_some_and(|m| !m.is_finite() || m <= 0.0) {
+            return Err(Error::Invalid(
+                "`look_again_minutes` must be more than 0".into(),
+            ));
+        }
+        let answer = FlowWaitAnswer {
+            word: req.word,
+            reason: match reason {
+                "" => "A person decided it".into(),
+                reason => reason.into(),
+            },
+            how: how.into(),
+            look_again_minutes: req.look_again_minutes,
+            by: by.into(),
+            at: Utc::now(),
+            elapsed_secs: 0,
+            last_line: String::new(),
+        };
+        self.answer_wait(id, wid, answer).await
+    }
+
     /// `by` accepts finding `fid` of run `id`, settled or not, as a known
     /// issue.
     pub async fn accept_finding(&self, id: &str, fid: &str, by: &str) -> Result<()> {

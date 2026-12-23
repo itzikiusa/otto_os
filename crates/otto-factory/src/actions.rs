@@ -84,15 +84,11 @@ impl Factory {
             }
             return Err(error);
         }
-        // A permission's own record says it, with the command; everybody who
-        // sees the item reads this log, so not what the person wrote there.
-        let permission = gate.kind == GateKind::Permission;
-        if !permission || action.id == "stop" {
-            let said = if permission {
-                &action.label
-            } else {
-                &resolution
-            };
+        // Its own record says it, with the command; everybody who sees the
+        // item reads this log, so not what the person wrote there.
+        let private = matches!(gate.kind, GateKind::Permission | GateKind::Wait);
+        if !private || action.id == "stop" {
+            let said = if private { &action.label } else { &resolution };
             let text = format!("{} → {said}", gate.title);
             (self.store)
                 .log(&item.id, "you", name.as_deref(), &text, Some(gate.stage))
@@ -155,6 +151,33 @@ impl Factory {
                 flows
                     .answer_permission(run, &ref_id, &user.id, a == "allow", said)
                     .await?;
+            }
+            (GateKind::Wait, a @ ("wait" | "look" | "again" | "again_how" | "without")) => {
+                let run = run_of(item)?;
+                let waits = flows.snapshot(run).await?.run;
+                if !otto_flows::opens_threads(&**self.ctx.flows_ctx().roles(), user, &waits).await {
+                    return Err(Error::Forbidden(
+                        "only the person the run works for or a workspace admin can decide this"
+                            .into(),
+                    ));
+                }
+                let said = answer.or(note).unwrap_or_default();
+                let (reason, how) = match a {
+                    "again_how" => (String::new(), said),
+                    _ => (said, String::new()),
+                };
+                let decided = AnswerFlowWaitReq {
+                    word: match a {
+                        "wait" => WaitWord::Wait,
+                        "look" => WaitWord::Look,
+                        "without" => WaitWord::Without,
+                        _ => WaitWord::Again,
+                    },
+                    reason,
+                    how,
+                    look_again_minutes: None,
+                };
+                flows.decide_wait(run, &ref_id, &user.id, decided).await?;
             }
             (GateKind::ApprovePlan, "approve" | "change") => {
                 let run = run_of(item)?;
@@ -245,7 +268,8 @@ impl Factory {
                 let run = run_of(item)?;
                 // The reason is on the run for everybody. What a person writes
                 // about a command stays with the gate.
-                let reason = note.clone().filter(|_| gate.kind != GateKind::Permission);
+                let private = matches!(gate.kind, GateKind::Permission | GateKind::Wait);
+                let reason = note.clone().filter(|_| !private);
                 flows
                     .control(run, control_req(ControlAction::Cancel, reason))
                     .await?;
@@ -434,6 +458,40 @@ impl Factory {
         let name = self.name_of(&user.id).await;
         let text = format!("Direction: {}", crate::honest::clip(message.trim(), 400));
         self.store
+            .log(&item.id, "you", name.as_deref(), &text, None)
+            .await?;
+        self.sync(&item.id).await?;
+        Ok(())
+    }
+
+    /// Add a repository to the item's open run. It is picked like the item's
+    /// own: by a person, within their reach.
+    pub async fn add_repository(
+        &self,
+        item: &ItemRow,
+        who: Asker<'_>,
+        req: AddRepositoryReq,
+    ) -> Result<()> {
+        let run = run_of(item)?;
+        if item.state.finished() {
+            return Err(Error::Conflict("the item's run is over".into()));
+        }
+        let wid = &item.workspace_id;
+        let place = (self.place(who, wid, req.repo_id.as_deref(), req.path.as_deref()))
+            .await?
+            .ok_or_else(|| Error::Invalid("give `repo_id` or `path`".into()))?;
+        if place.folder.is_some() {
+            return Err(Error::Invalid(
+                "this folder is not in a Git repository".into(),
+            ));
+        }
+        let place = self.settle_place(who, wid, place).await?;
+        (self.flows())
+            .add_repository(run, &who.user.id, &place.cwd, &req.note)
+            .await?;
+        let name = self.name_of(&who.user.id).await;
+        let text = format!("Added the repository {}", place.name);
+        (self.store)
             .log(&item.id, "you", name.as_deref(), &text, None)
             .await?;
         self.sync(&item.id).await?;

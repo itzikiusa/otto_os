@@ -245,6 +245,75 @@ fn a_waiting_permission_is_a_gate_with_the_whole_command_and_never_running() {
     assert_eq!(wanted[0].actions.len(), 1);
 }
 
+fn wait(kind: &str, needed: bool) -> FlowWait {
+    serde_json::from_value(serde_json::json!({
+        "id": "w", "owner": "a", "key": "k", "kind": kind, "what": "sleep 600",
+        "started_at": Utc::now(), "asks_person": true, "needed": needed,
+        "facts": "Running for 61 min, expected: unknown.",
+    }))
+    .unwrap()
+}
+
+#[test]
+fn what_runs_long_is_a_gate_that_asks_again_after_keep_waiting() {
+    let mut s = snap(RunStatus::Running);
+    at_step(&mut s, "implement");
+    s.run.waits = vec![wait("tool", false)];
+    let gates = |s: &FlowRunSnapshot, settled: &HashSet<String>| {
+        wanted_gates(&ItemFacts::default(), s, &HashMap::new(), settled)
+    };
+    let first = gates(&s, &HashSet::new());
+    assert_eq!(kinds(&first), [GateKind::Wait]);
+    let ids = |g: &WantedGate| g.actions.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(&first[0]),
+        ["wait", "look", "again", "again_how", "without", "stop"]
+    );
+    assert!(first[0].body.contains("sleep 600") && first[0].body.contains("61 min"));
+    assert!(!first[0].title.contains("sleep"), "every reader sees it");
+    let stored = [StoredGate {
+        id: "g".into(),
+        key: first[0].key.clone(),
+        kind: first[0].kind,
+        stage: first[0].stage,
+        title: first[0].title.clone(),
+        status: GateStatus::Open,
+    }];
+    let d = derive(&ItemFacts::default(), &s, &stored);
+    assert_eq!(d.state, FactoryState::NeedsYou);
+    assert!(d.waiting_on.unwrap().contains("runs long"));
+
+    // Decided, it is not raised again until it is asked again.
+    let settled: HashSet<String> = [first[0].key.clone()].into();
+    s.run.waits[0].asks_person = false;
+    s.run.waits[0].answers = vec![FlowWaitAnswer {
+        word: WaitWord::Wait,
+        reason: "It is big".into(),
+        how: String::new(),
+        look_again_minutes: None,
+        by: "u".into(),
+        at: Utc::now(),
+        elapsed_secs: 3_660,
+        last_line: String::new(),
+    }];
+    assert!(gates(&s, &settled).is_empty());
+    s.run.waits[0].asks_person = true;
+    assert_eq!(gates(&s, &settled).len(), 1);
+    let names = HashMap::from([("u".to_string(), "Dana".to_string())]);
+    let log = mapping::wait_log(&s, &names);
+    assert_eq!(log[0].by_name.as_deref(), Some("Dana"));
+    assert!(
+        log[0]
+            .text
+            .starts_with("Kept waiting: sleep 600\nWhy: It is big")
+    );
+
+    // The build gate's own command cannot be left out.
+    s.run.waits = vec![wait("command", true)];
+    let ids = ids(&gates(&s, &HashSet::new())[0]);
+    assert_eq!(ids, ["wait", "look", "again", "stop"]);
+}
+
 #[test]
 fn every_permission_decision_is_in_the_history() {
     let mut s = snap(RunStatus::Running);

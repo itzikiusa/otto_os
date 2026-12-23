@@ -5452,6 +5452,7 @@ async fn checks_and_new_run_and_task_fields_round_trip_through_the_store() {
                 url: "https://example.test/pr/7".into(),
                 branch: "flow/p95".into(),
                 title: "Cache the ledger read".into(),
+                draft: false,
                 created_at: now,
             }];
             let task = ThreadFlowTask {

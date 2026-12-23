@@ -391,6 +391,7 @@ impl Stage<'_> {
             last_line: String::new(),
             asks_person: false,
             look_again_secs: None,
+            needed: !sight.spare,
             answers: Vec::new(),
         };
         let mut held = Held {
