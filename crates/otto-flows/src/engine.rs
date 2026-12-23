@@ -302,6 +302,9 @@ pub(crate) struct Verification {
         deserialize_with = "null_as_default"
     )]
     pub(crate) note: String,
+    /// The earlier finding with the same root cause.
+    #[serde(default)]
+    pub(crate) duplicate_of: Option<Id>,
     /// A Security Review's triage verdict.
     #[serde(default, deserialize_with = "crate::security::lenient_verdict")]
     pub(crate) verdict: Option<crate::security::Verdict>,

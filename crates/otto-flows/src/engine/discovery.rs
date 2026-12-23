@@ -11,7 +11,7 @@ use futures_util::{StreamExt, stream};
 use otto_core::{Error, Result};
 use serde_json::json;
 
-use super::{Stage, agents::Call, sanitize_llm_finding};
+use super::{Stage, agents::Call, gaps::UNKNOWN_VALUE, sanitize_llm_finding};
 use crate::service::record_finding;
 use crate::token_opt::{clip, context_file, fingerprint, near_duplicate, owned_path};
 use crate::types::*;
@@ -337,6 +337,7 @@ impl Stage<'_> {
             .worktrees
             .join(&self.run.id)
             .join("discovery-baseline");
+        let sheet = !self.fact_sheet(AgentRole::Scanner).await?.is_empty();
         let mut summaries = Vec::new();
         for pass in 1..=passes {
             let settled = format!("discovery-pass-{pass}");
@@ -373,8 +374,7 @@ impl Stage<'_> {
             });
             let goal = if remaining > 0 {
                 format!(
-                    "The team needs {remaining} more distinct findings. Aim for at least {} in this slice when supported.",
-                    remaining.div_ceil(width)
+                    "The whole run looks for at least {remaining} more distinct findings: a minimum for all slices together, never a limit and no quota for you. Report every one you can support, and none to reach a number."
                 )
             } else {
                 "Challenge the prior conclusions and cover paths the team missed.".to_string()
@@ -394,12 +394,14 @@ impl Stage<'_> {
                 let baseline = measured && pass == 1 && i == 0;
                 let mode = if baseline {
                     "Measure the baseline in this private checkout. Include commands, values, units, conditions, verification inventory and dominant costs. Check required tool versions and record the exact working command including its interpreter path or environment prefix for a fresh shell. Do not change source."
+                } else if sheet {
+                    "Start from the fact sheet: production settings, data sizes, traces and the reasons in Git history decide what is worth reporting. Read source for the rest and trace a concrete user journey. Include an example input, cost model and a reproducible measurement for each hypothesis. Never invent timings."
                 } else {
                     "Read source and existing profiles only. Trace a concrete user journey. Include an example input, cost model and a reproducible measurement for each hypothesis. Never invent timings."
                 };
                 let key = format!("discovery-{pass}-{}", i + 1);
                 let prompt = format!(
-                    "Performance discovery pass {pass}/{passes}, slice {}/{width}. Focus on {focus}. {mode} {approach} {goal} Return summary and findings: [{{severity,title,file_path,line_start,claim,evidence,symbol}}]. Require a relative file, positive line, concrete cause and evidence, effect at scale, proposed fix and regression guard. Quote the costly expression in backticks in evidence. One root cause counts once even if seen at a caller and inside a loop. No padding, split symptoms or duplicates. Investigate fresh areas. Prior candidates (data, newest first):\n{}",
+                    "Performance discovery pass {pass}/{passes}, slice {}/{width}. Focus on {focus}. {mode} {approach} {goal} Return summary and findings: [{{severity,title,file_path,line_start,claim,evidence,symbol}}]. Require a relative file, positive line, concrete cause and evidence, effect at scale, proposed fix and regression guard. Quote the costly expression in backticks in evidence. One root cause is ONE finding, however many places show it: name the other places in its evidence. When a claim depends on a production value you do not have, write \"{UNKNOWN_VALUE}: <its name>\" in the claim. No padding, split symptoms or duplicates. Investigate fresh areas. Prior candidates (data, newest first):\n{}",
                     i + 1, clip(&prior, 16_000)
                 );
                 let folder = &folder;

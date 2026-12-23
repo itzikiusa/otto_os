@@ -542,11 +542,15 @@ impl Stage<'_> {
             "Independently validate each claim against the implementation. Return verifications: [{{id,status,note}}]. \
              For unverified claims use verified for a real issue or refuted for a false claim. \
              For fixed or previously verified claims use reverified only if the issue is now resolved, or verified if it still stands. \
+             Before you confirm that work is useless, repeated or can go, establish why the code does it: the fact sheet, Git history where you can read it, comments and tests. Name the reason in the note; a claim that a stated reason still justifies is refuted, and when you find no reason write \"no reason found\" and where you looked. \
              {}Include specific code evidence in each note. Provide every id exactly once.{}\n{}",
             if baseline {
-                "Count independent causes only. If a second claim in this batch describes the same operation and the same fix, refute its independence and identify the original id in the note. Different costs in the same function may both be real. "
+                let earlier = self.earlier_leads(&findings).await?;
+                format!(
+                    "Count independent causes only. If a claim has the same root cause and the same fix as an earlier one, in this batch or in the list of earlier ones, return status refuted with duplicate_of: the earlier one's id. Different costs in the same function may both be real. Earlier ones (data): {earlier}\n"
+                )
             } else {
-                ""
+                String::new()
             },
             if self.run.config.security.is_some() {
                 super::pentest::TRIAGE
@@ -602,6 +606,24 @@ impl Stage<'_> {
         unreachable!()
     }
 
+    /// The candidates recorded before `findings` that still count, for the
+    /// reviewer to see one root cause reported twice.
+    async fn earlier_leads(&self, findings: &[ThreadFlowFinding]) -> Result<String> {
+        let snap = self.service.store.snapshot(&self.run.id).await?;
+        let rows: Vec<_> = (snap.findings.iter())
+            .take_while(|f| findings.iter().all(|own| own.id != f.id))
+            .filter(|f| f.duplicate_of.is_none() && f.status != FindingStatus::Refuted)
+            .map(|f| json!({"id": f.id, "title": clip(&f.title, 120), "file": f.file_path, "line": f.line_start}))
+            .collect();
+        // The newest are the likeliest to be told twice.
+        let mut kept = rows.len();
+        let text = |kept: usize| json!(rows[rows.len() - kept..]).to_string();
+        while text(kept).len() > 12_000 {
+            kept = kept * 3 / 4;
+        }
+        Ok(text(kept))
+    }
+
     async fn publish_verifications(
         &self,
         results: Vec<ReviewedBatch>,
@@ -618,6 +640,13 @@ impl Stage<'_> {
                         let Some(v) = verified.remove(&original.id) else {
                             continue;
                         };
+                        if let Some(first) = v.duplicate_of.as_ref()
+                            && original.lens == super::discovery::CANDIDATE
+                            && v.status == FindingStatus::Refuted
+                        {
+                            merge(snap, &original.id, first, v.note);
+                            continue;
+                        }
                         if let Some(f) = snap
                             .findings
                             .iter_mut()
@@ -1146,6 +1175,38 @@ pub(super) fn fix_title(what: &str, area: &str) -> String {
     } else {
         clip(&format!("{what} in {area}"), 200).into()
     }
+}
+
+/// Record that candidate `id` has the root cause of `first`. Only an earlier
+/// finding that still counts takes it, so two never dismiss each other; else
+/// it stays unverified, for the review that ends the pass.
+fn merge(snap: &mut FlowRunSnapshot, id: &Id, first: &Id, note: String) {
+    let at = |id: &Id| snap.findings.iter().position(|f| f.id == *id);
+    let (Some(own), Some(into)) = (at(id), at(first)) else {
+        return;
+    };
+    let kept = &snap.findings[into];
+    if into >= own || kept.duplicate_of.is_some() || kept.status == FindingStatus::Refuted {
+        return;
+    }
+    let (severity, now) = (snap.findings[own].severity, Utc::now());
+    let place = &snap.findings[own];
+    let seen = format!(
+        "\nAlso at {}:{}.",
+        place.file_path,
+        place.line_start.unwrap_or_default()
+    );
+    let f = &mut snap.findings[own];
+    f.status = FindingStatus::Deduped;
+    f.duplicate_of = Some(first.clone());
+    f.verifier_note = Some(note);
+    f.updated_at = now;
+    let kept = &mut snap.findings[into];
+    if (severity as u8) < (kept.severity as u8) {
+        kept.severity = severity;
+    }
+    kept.evidence.push_str(&seen);
+    kept.updated_at = now;
 }
 
 fn validate_verifications(

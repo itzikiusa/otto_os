@@ -196,6 +196,7 @@ mod permission;
 mod plan_change;
 mod planner_repos;
 mod record;
+mod scan;
 mod security;
 mod stuck_tasks;
 
