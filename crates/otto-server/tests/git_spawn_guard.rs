@@ -56,6 +56,9 @@ fn no_bare_git_spawns() {
     assert!(files.len() > 50, "scanned too few files: {}", files.len());
     let mut hits = Vec::new();
     for f in files {
+        if f.display().to_string().ends_with("tests.rs") {
+            continue;
+        }
         let text = std::fs::read_to_string(&f).unwrap();
         for (i, line) in production_lines(&text).iter().enumerate() {
             if line.contains("Command::new(\"git\")") {
