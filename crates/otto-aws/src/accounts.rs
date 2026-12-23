@@ -1143,6 +1143,27 @@ impl AwsService {
         cli::parse_stdout(&out.stdout)
     }
 
+    /// [`Self::run_json_stdin`] with the CLI's own retries off: a call that
+    /// must not happen twice (an SQS send whose answer got lost).
+    pub async fn run_json_stdin_once(
+        &self,
+        account: &AwsAccountRow,
+        region: Option<&str>,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<serde_json::Value> {
+        let bin = self.bin()?;
+        let mut env = self.env_for(account, region).await?;
+        env.retain(|(name, _)| name != "AWS_MAX_ATTEMPTS");
+        env.push(("AWS_MAX_ATTEMPTS".into(), "1".into()));
+        let argv = with_json_output(args);
+        let out = cli::run(&bin, &argv, &env, DEFAULT_TIMEOUT, Some(stdin)).await?;
+        if touch_due(&account.id) {
+            self.repo.touch_used(&account.id).await;
+        }
+        cli::parse_stdout(&out.stdout)
+    }
+
     /// [`Self::run`] + JSON parse.
     pub async fn run_json(
         &self,

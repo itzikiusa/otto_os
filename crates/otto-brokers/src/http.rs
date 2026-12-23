@@ -153,7 +153,7 @@ pub fn api_router(ctx: Arc<dyn BrokersCtx>) -> Router {
 /// global cluster unusable for every other account. Brokers have no dedicated
 /// Feature key — `policy.rs` gates them on `Database` (read=View, mutate=Edit),
 /// so that's the axis here too. A context without a pool fails closed.
-async fn authorize(
+pub(crate) async fn authorize(
     ctx: &dyn BrokersCtx,
     user: &User,
     id: &Id,
@@ -193,7 +193,7 @@ async fn authorize(
 /// credential never gives it (S6-304, the rule the k8s/AWS confirms apply):
 /// only a person's request, or a governed tool call a person approved (it
 /// replays as that person), gets past a guarded cluster.
-fn guard(row: &BrokerClusterRow, confirmed: bool) -> Result<(), Error> {
+pub(crate) fn guard(row: &BrokerClusterRow, confirmed: bool) -> Result<(), Error> {
     let guarded = row.read_only || row.environment == "prod";
     if !guarded {
         return Ok(());
@@ -519,17 +519,7 @@ async fn produce(
     Path((id, topic)): Path<(Id, String)>,
     Json(req): Json<ProduceReq>,
 ) -> ApiResult<Response> {
-    let row = authorize(ctx.as_ref(), &user, &id, WorkspaceRole::Editor).await?;
-    guard(&row, req.confirm)?;
-    let resp = ctx.brokers().produce(&id, &topic, &req).await?;
-    ctx.brokers()
-        .audit_write(
-            &id,
-            &user.id,
-            "produce",
-            serde_json::json!({ "topic": topic }),
-        )
-        .await;
+    let resp = crate::messages::produce(ctx.as_ref(), &user, &id, &topic, &req).await?;
     Ok(Json(resp).into_response())
 }
 

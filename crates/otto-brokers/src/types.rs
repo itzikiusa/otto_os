@@ -573,6 +573,11 @@ pub struct ProduceReq {
     /// Explicit confirm for guarded (prod / read-only) clusters.
     #[serde(default)]
     pub confirm: bool,
+    /// Hand the record to the brokers at most once: librdkafka does not repeat
+    /// a produce request whose answer was lost. For callers that report such a
+    /// send as unknown (the API client's messages); never read from a request.
+    #[serde(skip)]
+    pub single_attempt: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
