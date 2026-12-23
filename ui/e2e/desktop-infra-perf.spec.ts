@@ -173,17 +173,21 @@ async function mockKafka(page: Page, opts: KafkaMockOpts = {}): Promise<void> {
       });
     }
     if (path === 'groups') {
-      return json(route, Array.from({ length: 1000 }, (_, i) => ({
+      const groups = Array.from({ length: 1000 }, (_, i) => ({
         group_id: `group-${String(i).padStart(4, '0')}`, state: 'Stable', protocol_type: 'consumer', members: 1 + (i % 3),
-      })));
+      }));
+      return json(route, { groups, generation: 1, seq: 0, lag_pending: false });
     }
     const g = /^groups\/([^/]+)$/.exec(path);
     if (g) return json(route, groupDetail(decodeURIComponent(g[1]), 12_000));
     if (path === 'schema-registry/subjects') {
-      return json(route, Array.from({ length: 3000 }, (_, i) => ({
+      const q = new URL(req.url()).searchParams;
+      const [offset, limit] = [Number(q.get('offset') ?? 0), Number(q.get('limit') ?? 200)];
+      const items = Array.from({ length: 3000 }, (_, i) => ({
         subject: `com.example.events.Subject${i}-value`, version: 1 + (i % 4), id: i + 1, schema_type: 'AVRO',
         schema: JSON.stringify({ type: 'record', name: `S${i}`, fields: [{ name: 'id', type: 'long' }] }),
-      })));
+      }));
+      return json(route, { items: items.slice(offset, offset + limit), total: items.length, offset, limit });
     }
     return json(route, { error: { code: 'not_found', message: `unmocked ${path}` } }, 404);
   });
@@ -232,7 +236,7 @@ test('Kafka: 1,000 groups and a 12,000-offset group mount ≤ 150 rows each', as
   await scrollToEnd(page, '.offsets-wrap');
   expect(await domCount(page, offsetRows)).toBeLessThanOrEqual(150);
   // Scrolling the group list reaches the last group.
-  await scrollToEnd(page, '.groups .list');
+  await scrollToEnd(page, '.list:has(.grow-row)');
   await expect(page.locator('.grow-row', { hasText: 'group-0999' })).toBeVisible();
   expect(await domCount(page, '.grow-row')).toBeLessThanOrEqual(150);
 });
@@ -242,8 +246,12 @@ test('Kafka: 3,000 schema subjects mount ≤ 150 rows', async ({ page }) => {
   await openCluster(page, 'Schema Registry');
   await expect(page.locator('.srow').first()).toBeVisible({ timeout: 15_000 });
   expect(await domCount(page, '.srow'), 'windowed subject list').toBeLessThanOrEqual(150);
-  await scrollToEnd(page, '.schema .list');
-  await expect(page.locator('.srow', { hasText: 'Subject2999-value' })).toBeVisible();
+  await scrollToEnd(page, '.list:has(.srow)');
+  await expect(page.locator('.srow', { hasText: 'Subject49-value' })).toBeVisible();
+  // The daemon serves the subjects in pages; the next one starts where this ends.
+  await page.getByRole('button', { name: 'Next subjects page' }).click();
+  await expect(page.locator('.srow', { hasText: 'Subject50-value' })).toBeVisible();
+  expect(await domCount(page, '.srow')).toBeLessThanOrEqual(150);
 });
 
 test('Kafka: the overview never has more than one /metrics in flight (slow sweep)', async ({ page }) => {
