@@ -192,22 +192,248 @@ const READERS: &[&str] = &[
     "test",
 ];
 
-/// Git subcommands that only read.
-const GIT_READERS: &[&str] = &[
-    "status",
-    "log",
-    "diff",
-    "show",
-    "rev-parse",
-    "rev-list",
-    "ls-files",
-    "ls-tree",
-    "blame",
-    "describe",
-    "cat-file",
-    "merge-base",
-    "shortlog",
-    "grep",
+/// The options of `git log` and its kin that only choose what is shown. `=`
+/// at the end: with a value; `#`: with a number; `*`: with any text.
+const GIT_SHOWS: &[&str] = &[
+    "--abbrev-commit",
+    "--abbrev=",
+    "--after=",
+    "--all",
+    "--author=",
+    "--before=",
+    "--branches",
+    "--cached",
+    "--check",
+    "--color",
+    "--color=",
+    "--compact-summary",
+    "--date-order",
+    "--date=",
+    "--decorate",
+    "--decorate=",
+    "--diff-filter=",
+    "--exit-code",
+    "--first-parent",
+    "--follow",
+    "--format=",
+    "--full-index",
+    "--function-context",
+    "--graph",
+    "--grep=",
+    "--ignore-all-space",
+    "--ignore-blank-lines",
+    "--ignore-space-change",
+    "--left-right",
+    "--max-count=",
+    "--merge-base",
+    "--merges",
+    "--name-only",
+    "--name-status",
+    "--no-color",
+    "--no-decorate",
+    "--no-ext-diff",
+    "--no-merges",
+    "--no-patch",
+    "--no-renames",
+    "--no-textconv",
+    "--numstat",
+    "--oneline",
+    "--patch",
+    "--pretty=",
+    "--quiet",
+    "--raw",
+    "--reverse",
+    "--shortstat",
+    "--since=",
+    "--skip=",
+    "--staged",
+    "--stat",
+    "--stat=",
+    "--summary",
+    "--tags",
+    "--topo-order",
+    "--unified=",
+    "--until=",
+    "--word-diff",
+    "--word-diff=",
+    "-#",
+    "-C",
+    "-C#",
+    "-G*",
+    "-L*",
+    "-M",
+    "-M#",
+    "-S*",
+    "-U#",
+    "-W",
+    "-b",
+    "-i",
+    "-n",
+    "-n#",
+    "-p",
+    "-q",
+    "-s",
+    "-u",
+    "-w",
+    "-z",
+];
+
+/// Git subcommands that only read, each with the options known to be harmless:
+/// others write a file or start a program, and Git also takes some of them
+/// shortened or bundled. `git grep` is left out: `grep` and `rg` do its work.
+const GIT_READERS: &[(&str, &[&str])] = &[
+    ("log", GIT_SHOWS),
+    ("diff", GIT_SHOWS),
+    ("show", GIT_SHOWS),
+    (
+        "status",
+        &[
+            "--branch",
+            "--ignored",
+            "--long",
+            "--porcelain",
+            "--porcelain=",
+            "--short",
+            "--untracked-files=",
+            "-b",
+            "-s",
+            "-sb",
+            "-u",
+            "-uall",
+            "-uno",
+            "-z",
+        ],
+    ),
+    (
+        "rev-parse",
+        &[
+            "--abbrev-ref",
+            "--absolute-git-dir",
+            "--git-common-dir",
+            "--git-dir",
+            "--is-inside-work-tree",
+            "--quiet",
+            "--short",
+            "--short=",
+            "--show-prefix",
+            "--show-toplevel",
+            "--symbolic-full-name",
+            "--verify",
+            "-q",
+        ],
+    ),
+    (
+        "rev-list",
+        &[
+            "--all",
+            "--count",
+            "--first-parent",
+            "--left-right",
+            "--max-count=",
+            "--merges",
+            "--no-merges",
+            "--objects",
+            "--reverse",
+            "--since=",
+            "--until=",
+            "-#",
+            "-n",
+            "-n#",
+        ],
+    ),
+    (
+        "ls-files",
+        &[
+            "--cached",
+            "--deleted",
+            "--error-unmatch",
+            "--exclude-standard",
+            "--full-name",
+            "--ignored",
+            "--modified",
+            "--others",
+            "--stage",
+            "--unmerged",
+            "-c",
+            "-d",
+            "-i",
+            "-m",
+            "-o",
+            "-s",
+            "-u",
+            "-z",
+        ],
+    ),
+    (
+        "ls-tree",
+        &[
+            "--full-name",
+            "--full-tree",
+            "--long",
+            "--name-only",
+            "--name-status",
+            "-d",
+            "-l",
+            "-r",
+            "-t",
+            "-z",
+        ],
+    ),
+    (
+        "blame",
+        &[
+            "--date=",
+            "--line-porcelain",
+            "--porcelain",
+            "-C",
+            "-L*",
+            "-M",
+            "-e",
+            "-l",
+            "-s",
+            "-t",
+            "-w",
+        ],
+    ),
+    (
+        "describe",
+        &[
+            "--abbrev=",
+            "--all",
+            "--always",
+            "--dirty",
+            "--exact-match",
+            "--long",
+            "--match=",
+            "--tags",
+        ],
+    ),
+    (
+        "cat-file",
+        &["--batch", "--batch-check", "-e", "-p", "-s", "-t"],
+    ),
+    ("merge-base", &["--all", "--fork-point", "--is-ancestor"]),
+    (
+        "shortlog",
+        &[
+            "--all",
+            "--email",
+            "--numbered",
+            "--since=",
+            "--summary",
+            "--until=",
+            "-e",
+            "-n",
+            "-s",
+            "-sn",
+            "-sne",
+        ],
+    ),
+    (
+        "branch",
+        &["--all", "--list", "--show-current", "-a", "-r", "-v", "-vv"],
+    ),
+    ("remote", &["-v"]),
 ];
 
 /// Git subcommands that may be written another way or left out.
@@ -253,8 +479,7 @@ pub(crate) fn repeatable(command: &str) -> bool {
         let program = words
             .first()
             .map_or("", |w| w.rsplit('/').next().unwrap_or(w));
-        PERSONS.contains(&program)
-            || (program == "git" && !words.get(1).is_some_and(|sub| GIT_READERS.contains(sub)))
+        PERSONS.contains(&program) || (program == "git" && git(&piece.words[1..]).is_err())
     };
     persons_word(command).is_none() && !pieces.iter().any(outside)
 }
@@ -469,9 +694,14 @@ fn piece_ok(
                 None => read_all(args, cwd.as_deref(), scope),
             }
         }
-        "uniq" if args.iter().filter(|w| !w.text.starts_with('-')).count() > 1 => {
-            rewrite("Give `uniq` one input file: its second one is written to")
-        }
+        // A second file, however it is written, is overwritten.
+        "uniq" => match (args.iter()).find(|w| {
+            let letters = w.text.strip_prefix('-').unwrap_or_default();
+            letters.is_empty() || !letters.chars().all(|c| "cdiuDfsw0123456789".contains(c))
+        }) {
+            Some(_) => rewrite("Give `uniq` its input through a pipe, with no file names"),
+            None => Ok(()),
+        },
         "date"
             if args
                 .iter()
@@ -484,7 +714,7 @@ fn piece_ok(
         {
             rewrite("Run `rg` without options that start another program")
         }
-        "uniq" | "date" | "rg" => read_all(args, cwd.as_deref(), scope),
+        "date" | "rg" => read_all(args, cwd.as_deref(), scope),
         _ if READERS.contains(&program) => read_all(args, cwd.as_deref(), scope),
         _ => rewrite(format!(
             "Otto does not know what `{program}` would change. Run each part as its own plain command, \
@@ -584,24 +814,25 @@ fn git(args: &[Word]) -> Checked {
         return rewrite(format!("Run `git` without `{verb}`"));
     }
     let args: Vec<&str> = args[1..].iter().map(|w| w.text.as_str()).collect();
-    let runs = |a: &&str| {
-        a.starts_with("--output")
-            || a.starts_with("--open-files")
-            || a.starts_with("-O")
-            || matches!(*a, "--ext-diff" | "--textconv" | "--filters" | "-o")
+    let (known, args): (Option<&[&str]>, &[&str]) = match (verb, args.as_slice()) {
+        ("stash", ["list", rest @ ..]) => (Some(GIT_SHOWS), rest),
+        ("worktree", ["list", rest @ ..]) => (Some(&["--porcelain", "-v", "-z"]), rest),
+        // A name creates a branch or a remote.
+        ("branch" | "remote", args) if args.iter().any(|a| !a.starts_with('-')) => (None, args),
+        (verb, args) => {
+            let row = GIT_READERS.iter().find(|(name, _)| *name == verb);
+            (row.map(|(_, known)| *known), args)
+        }
     };
-    let lists = |allowed: &[&str]| args.iter().all(|a| allowed.contains(a));
-    let reads = match verb {
-        "branch" => lists(&["-a", "-r", "-v", "-vv", "--list", "--all", "--show-current"]),
-        "remote" => lists(&["-v"]),
-        "stash" | "worktree" => args.first() == Some(&"list"),
-        verb => GIT_READERS.contains(&verb),
-    };
-    if reads {
-        return match args.iter().find(|a| runs(a)) {
+    if let Some(known) = known {
+        let strange = |a: &&&str| a.starts_with('-') && **a != "--" && !shows(known, a);
+        return match args.iter().find(strange) {
             Some(a) => rewrite(format!("Run `git {verb}` without `{a}`")),
             None => Ok(()),
         };
+    }
+    if verb == "grep" {
+        return rewrite("Use `grep` or `rg` instead of `git grep`");
     }
     if GIT_PLAIN.contains(&verb) {
         return rewrite(format!(
@@ -611,6 +842,26 @@ fn git(args: &[Word]) -> Checked {
     person(format!(
         "`git {verb}` can change or publish what the worktree shares with your own repository"
     ))
+}
+
+/// Whether `option` is one of `known`, as [`GIT_SHOWS`] writes them.
+fn shows(known: &[&str], option: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    known.iter().any(|k| {
+        let Some((end, start)) = k.as_bytes().split_last() else {
+            return false;
+        };
+        let rest = option
+            .as_bytes()
+            .strip_prefix(start)
+            .map(|_| &option[start.len()..]);
+        match (end, rest) {
+            (b'=', Some(rest)) => rest.starts_with('='),
+            (b'#', Some(rest)) => digits(rest),
+            (b'*', Some(_)) => true,
+            _ => option == *k,
+        }
+    })
 }
 
 fn read_all(args: &[Word], cwd: Option<&Path>, scope: &Scope) -> Checked {

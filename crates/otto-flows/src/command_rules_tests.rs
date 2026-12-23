@@ -104,6 +104,18 @@ fn reading_is_left_to_the_judge() {
         "rg 'secret' src",
         "cat src/secrets.rs .env.example",
         "sort -k2,2n a.txt | uniq -c",
+        "sort a.txt | uniq -ci",
+        "git log -5 -p -L1,5:a.txt --since=2.days --format='%h %s' main..HEAD -- a.txt",
+        "git log -n 3 -S'old name' --stat",
+        "git diff --cached --name-only -U0 HEAD",
+        "git show HEAD:a.txt",
+        "git status --porcelain=v1 -uno",
+        "git rev-parse --short=8 HEAD",
+        "git blame -L 1,5 a.txt",
+        "git ls-files -m --others --exclude-standard",
+        "git stash list",
+        "git worktree list --porcelain",
+        "git shortlog -sn HEAD",
         "/bin/ls {root}/home/repo",
     ] {
         assert_eq!(p.judge(text), [], "{text}");
@@ -253,6 +265,33 @@ fn a_target_that_is_not_certain_is_never_guessed() {
     ] {
         p.rewrite(text);
     }
+}
+
+#[test]
+fn a_reader_that_can_write_or_start_a_program_is_not_reading() {
+    let p = place_();
+    let passed: Vec<&str> = [
+        "uniq - {own}/a.txt",
+        "uniq -- -in {own}/a.txt",
+        "uniq -- - {own}/a.txt",
+        "git diff --output={own}/a.txt",
+        "git log --output {own}/a.txt",
+        "git stash list --output={own}/a.txt",
+        "git worktree list --output={own}/a.txt",
+        "git grep x",
+        "git grep --open='./x' x",
+        "git grep -nO'./x' x",
+        "git grep --no-index x",
+        "git diff --no-index a b",
+        "git log --ext-diff",
+        "git diff -O{own}/order",
+        "git status --anything",
+        "git log -- --output=x",
+    ]
+    .into_iter()
+    .filter(|text| !matches!(p.check(text), Verdict::Rewrite(_)))
+    .collect();
+    assert_eq!(passed, [""; 0]);
 }
 
 #[test]
