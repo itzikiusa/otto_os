@@ -9,7 +9,7 @@ from this file (`packaging/release-manifest.py notes`).
 
 #### 0.8.6-rc.12
 
-- **"Working" means working.** A session stays **Working** while its own turn runs or any agent it started is still at work, in Claude, Codex, Antigravity, Grok and OpenCode. It says **Done** and sends its notice once, when the last of them ends. After Esc it stops saying Working within a few seconds.
+- **"Working" means working.** A session stays **Working** while its own turn runs or any agent it started is still at work, in Claude, Codex, Antigravity, Grok and OpenCode. Its notice comes once, when the last of them ends. After Esc it stops saying Working within a few seconds.
 - **Otto sees when an agent needs you.** Permission dialogs, multiple choice questions and a plain question at the end of a reply now count as **Needs you** for all five, and the tooltip quotes the question. **Stop all** leaves an agent alone that only asked something.
 - **Honest about what it can't know.** Grok, OpenCode and Antigravity don't always say when they finish, so their sessions read **Quiet**, not **Idle**.
 - **Agents stay where they are.** Rows in the Agents list no longer jump when an agent starts, stops or asks. Each row shows its workspace when you view all of them, and the counts above the list filter it.
