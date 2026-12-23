@@ -45,6 +45,7 @@ fn leaders() -> MutexGuard<'static, BTreeMap<i32, u64>> {
 pub(super) struct Limits {
     pub time: Duration,
     /// Processor time of each process, over all its threads.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub cpu_secs: u64,
     /// Of all processes together.
     pub memory: u64,
