@@ -6,7 +6,7 @@
 //! over values, because one run only shows one example of them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,21 +15,19 @@ use serde_json::json;
 
 use super::project::{Module, Project, Target};
 use crate::ast::{self, Nd};
+use crate::langs::script::fuel::{Fuel, SIDE_CUT};
 use crate::langs::script::graph::Router;
-use crate::langs::script::record::Record;
+use crate::langs::script::record::{locals, Known, Record};
 use crate::langs::script::value::{
-    Slot,
-    bind, put, short, Class, Func, Http, Inst, ListVal, MapVal, Scope, SymKind, Ty, Val,
+    bind, put, short, Class, Func, Http, Inst, ListVal, MapVal, Scope, Slot, SymKind, Ty, Val,
     MOST_ITEMS,
 };
 use crate::langs::script::{out_of_stack, CUT, HANDLER_SIZES, LOAD_SIZES, TOO_DEEP, TOO_LONG};
 use crate::model::Components;
 use crate::NeedsLook;
 
-/// Statements and calls followed while the modules load.
-const LOAD_STEPS: u64 = 6_000_000;
-/// And for one handler.
-const HANDLER_STEPS: u64 = 60_000;
+/// Calls after which a function that shows nothing is not followed any more.
+const IDLE: u32 = 100;
 const MAX_DEPTH: u32 = 70;
 /// Types and values inside each other that are gone through.
 const MAX_NESTING: u32 = 60;
@@ -41,6 +39,9 @@ pub(super) enum Flow {
     Continue,
 }
 
+/// The fields of a class: the name, the schema and whether it has to be there.
+type Fields = Vec<(String, serde_json::Value, bool)>;
+
 pub(super) struct Js {
     pub project: Project,
     pub modules: RefCell<Vec<Rc<Module>>>,
@@ -48,11 +49,20 @@ pub(super) struct Js {
     pub routers: RefCell<Vec<Rc<Router>>>,
     pub components: RefCell<Components>,
     pub needs: RefCell<Vec<NeedsLook>>,
+    /// The same, but told even when routes were found on that line.
+    pub doubts: RefCell<Vec<NeedsLook>>,
     /// Lines with a route that was taken away again.
     pub undone: RefCell<Vec<(String, u32)>>,
     pub notes: RefCell<BTreeSet<String>>,
-    steps: Cell<u64>,
-    pub stopped: Cell<bool>,
+    pub fuel: Fuel,
+    /// Calls that handlers made, by what tells them apart.
+    known_calls: RefCell<HashMap<String, Known>>,
+    /// How often in a row a function did nothing that a handler shows.
+    idle: RefCell<HashMap<(usize, u32), u32>>,
+    /// The data of classes, by class and framework.
+    pub fields_of: RefCell<HashMap<(usize, String), Fields>>,
+    /// Statements that ran for longer than they are followed.
+    pub stopped: RefCell<BTreeSet<(String, u32)>>,
     depth: Cell<u32>,
     running: RefCell<Vec<(usize, u32)>>,
     returns: RefCell<Vec<Vec<Val>>>,
@@ -65,8 +75,11 @@ pub(super) struct Js {
     /// Calls that registered something.
     pub reached: RefCell<HashSet<(usize, u32)>>,
     called_back: RefCell<HashSet<(usize, u32)>>,
+    /// What the start of the program set on objects that are not known, by their
+    /// address. The object is kept, so that its address stays its own.
+    set_on: RefCell<HashMap<(usize, String), (Val, Val)>>,
     /// Values that belong to the whole program, such as Adonis' router.
-    pub shared: RefCell<HashMap<String, Val>>,
+    pub shared: RefCell<BTreeMap<String, Val>>,
     /// Defaults taken for settings that come from outside, by the text of the value.
     pub defaults: RefCell<Vec<(String, String)>>,
     /// How many routes and mounts were registered.
@@ -81,6 +94,9 @@ pub(super) struct Js {
     pub stored: super::stored::Stored,
     /// Objects as they were before the handler that is followed changed them.
     undo: RefCell<Vec<Undo>>,
+    /// Whether the steps of one operation are followed, which see what the ones
+    /// before them did.
+    one_op: Cell<bool>,
     /// Lists and tables that are empty at the start, with the type of what the
     /// program puts into them.
     empty: RefCell<Vec<(Val, Ty)>>,
@@ -95,8 +111,8 @@ pub(super) struct Js {
     /// What decorators ask to run for every new instance.
     initial: RefCell<Vec<Val>>,
     /// How deep types and values are being gone through, and how many more may be.
-    nesting: Cell<u32>,
-    sizes: Cell<u64>,
+    pub nesting: Cell<u32>,
+    pub sizes: Cell<u64>,
     /// Files with code that is nested too deep to be followed.
     deep_files: RefCell<BTreeSet<String>>,
     /// Set when the reading is no longer wanted.
@@ -109,8 +125,53 @@ enum Undo {
     Inst(Rc<Inst>, Vec<(String, Val)>),
 }
 
+/// Whether an argument says more than the declared type: the names of the
+/// methods that are allowed, or the functions of a table.
+fn tells_more(val: &Val) -> bool {
+    match val {
+        Val::List(list) => {
+            let list = list.borrow();
+            !list.is_empty()
+                && list.iter().all(|v| {
+                    v.as_str()
+                        .is_some_and(|t| super::routers::verb(&t).is_some())
+                })
+        }
+        Val::Str(text) => super::routers::verb(text).is_some(),
+        Val::Map(map) => map
+            .items
+            .borrow()
+            .iter()
+            .any(|(_, v)| matches!(v, Val::Func(_))),
+        _ => false,
+    }
+}
+
+/// A call whose arguments are not functions: what is thrown inside it reaches
+/// the caller.
+fn plain_call(nd: &Nd) -> bool {
+    let call = if nd.is("await_expression") {
+        nd.kids().into_iter().next()
+    } else {
+        Some(nd.clone())
+    };
+    call.filter(|c| c.is("call_expression")).is_some_and(|c| {
+        c.field("function")
+            .is_some_and(|f| f.is("identifier") || f.is("member_expression"))
+            && c.field("arguments").is_some_and(|a| {
+                !a.kids()
+                    .iter()
+                    .any(|k| k.is("arrow_function") || k.is("function_expression"))
+            })
+    })
+}
+
 /// Set when a handler ended with an error for sure.
 pub(super) const THROWN: &str = "local:%thrown";
+/// The handler gave the request or the response to code that is not followed.
+pub(super) const HANDED: &str = "local:%handed";
+/// The statuses that are only sent after an error.
+pub(super) const CAUGHT: &str = "local:%caught";
 
 /// The function a call names. The grammar reads `await call<T>()` as a call of
 /// `await call`.
@@ -144,10 +205,14 @@ impl Js {
             routers: RefCell::new(Vec::new()),
             components: RefCell::new(Components::default()),
             needs: RefCell::new(Vec::new()),
+            doubts: RefCell::new(Vec::new()),
             undone: RefCell::new(Vec::new()),
             notes: RefCell::new(BTreeSet::new()),
-            steps: Cell::new(LOAD_STEPS),
-            stopped: Cell::new(false),
+            fuel: Fuel::default(),
+            known_calls: RefCell::new(HashMap::new()),
+            idle: RefCell::new(HashMap::new()),
+            fields_of: RefCell::new(HashMap::new()),
+            stopped: RefCell::new(BTreeSet::new()),
             depth: Cell::new(0),
             running: RefCell::new(Vec::new()),
             returns: RefCell::new(Vec::new()),
@@ -156,7 +221,8 @@ impl Js {
             unsure: Cell::new(0),
             reached: RefCell::new(HashSet::new()),
             called_back: RefCell::new(HashSet::new()),
-            shared: RefCell::new(HashMap::new()),
+            set_on: RefCell::new(HashMap::new()),
+            shared: RefCell::new(BTreeMap::new()),
             defaults: RefCell::new(Vec::new()),
             count: Cell::new(0),
             classes: RefCell::new(Vec::new()),
@@ -164,6 +230,7 @@ impl Js {
             conditions: RefCell::new(HashMap::new()),
             stored,
             undo: RefCell::new(Vec::new()),
+            one_op: Cell::new(false),
             empty: RefCell::new(Vec::new()),
             applied: RefCell::new(Vec::new()),
             initial: RefCell::new(Vec::new()),
@@ -196,6 +263,10 @@ impl Js {
             }
         }
         true
+    }
+
+    pub fn is_running(&self, func: &Rc<Func>) -> bool {
+        self.running.borrow().last() == Some(&func.nd.id())
     }
 
     /// Go into a type or a value. One that contains itself has no end.
@@ -254,38 +325,54 @@ impl Js {
         if outermost {
             self.fill();
         }
-        let before = self.steps.replace(HANDLER_STEPS);
         // What is followed inside a handler takes from the same amount.
         let sizes = outermost.then(|| self.sizes.replace(HANDLER_SIZES));
         let unsure = self.unsure.replace(0);
         self.records.borrow_mut().push(Record::default());
         self.returns.borrow_mut().push(Vec::new());
-        work();
+        let ((), cut) = if outermost {
+            self.fuel.handler(work)
+        } else {
+            self.fuel.watched(work)
+        };
         self.returns.borrow_mut().pop();
         let mut record = self.records.borrow_mut().pop().unwrap_or_default();
-        if self.steps.get() == 0 {
-            record.lost = true;
-        }
-        self.steps.set(before);
+        record.lost |= cut;
         if let Some(sizes) = sizes {
             self.sizes.set(sizes);
         }
         self.unsure.set(unsure);
-        if outermost {
-            // One handler does not see what following another one did.
-            let changed = self.undo.take();
-            for one in changed.into_iter().rev() {
-                match one {
-                    Undo::List(list, items) => *list.borrow_mut() = items,
-                    Undo::Map(map, items, open) => {
-                        *map.items.borrow_mut() = items;
-                        map.open.set(open);
-                    }
-                    Undo::Inst(inst, props) => *inst.props.borrow_mut() = props,
-                }
-            }
+        if outermost && !self.one_op.get() {
+            self.undo_all();
         }
         record
+    }
+
+    /// One handler does not see what following another one did.
+    fn undo_all(&self) {
+        let changed = self.undo.take();
+        for one in changed.into_iter().rev() {
+            match one {
+                Undo::List(list, items) => *list.borrow_mut() = items,
+                Undo::Map(map, items, open) => {
+                    *map.items.borrow_mut() = items;
+                    map.open.set(open);
+                }
+                Undo::Inst(inst, props) => *inst.props.borrow_mut() = props,
+            }
+        }
+    }
+
+    /// Follow the middleware and the handler of one operation: what the first
+    /// ones put on the request is there for the next.
+    pub fn as_one<T>(&self, work: impl FnOnce() -> T) -> T {
+        let inner = self.one_op.replace(true);
+        let done = work();
+        self.one_op.set(inner);
+        if !inner && !self.following() {
+            self.undo_all();
+        }
+        done
     }
 
     /// A new list or table has items of this type.
@@ -333,9 +420,20 @@ impl Js {
         }
         match self.eval(&callee, scope).ext_name() {
             Some((pkg, name)) => match pkg {
+                "tiny-invariant" | "invariant" | "ts-invariant" | "assert" | "node:assert"
+                | "node:assert/strict"
+                    if matches!(name.as_str(), "" | "invariant" | "ok" | "assert") =>
+                {
+                    let told = nd
+                        .field("arguments")
+                        .and_then(|a| a.kids().first().cloned());
+                    told.is_some_and(|t| self.eval(&t, scope).as_bool() == Some(false))
+                }
                 _ if name == "assertMethod" => {
                     let wanted = nd.field("arguments").and_then(|a| a.kids().get(1).cloned());
-                    let wanted = wanted.map(|w| self.eval(&w, scope).items()).unwrap_or_default();
+                    let wanted = wanted
+                        .map(|w| self.eval(&w, scope).items())
+                        .unwrap_or_default();
                     self.method_now().is_some_and(|now| {
                         !wanted
                             .iter()
@@ -392,9 +490,7 @@ impl Js {
         }
         let was = match val {
             Val::List(list) => Undo::List(Rc::clone(list), list.borrow().clone()),
-            Val::Map(map) => {
-                Undo::Map(Rc::clone(map), map.items.borrow().clone(), map.open.get())
-            }
+            Val::Map(map) => Undo::Map(Rc::clone(map), map.items.borrow().clone(), map.open.get()),
             Val::Inst(inst) => Undo::Inst(Rc::clone(inst), inst.props.borrow().clone()),
             _ => return,
         };
@@ -402,18 +498,34 @@ impl Js {
     }
 
     fn step(&self) -> bool {
-        let left = self.steps.get();
-        if left % 1024 == 0 && self.cancel.load(Ordering::Relaxed) {
+        if self.fuel.spent().is_multiple_of(1024) && self.cancel.load(Ordering::Relaxed) {
             return false;
         }
-        if left == 0 {
-            if !self.following() {
-                self.stopped.set(true);
-            }
-            return false;
+        self.fuel.take()
+    }
+
+    /// Something was registered here.
+    pub fn mark_reached(&self, id: (usize, u32)) {
+        self.reached.borrow_mut().insert(id);
+        self.follow_longer();
+    }
+
+    /// The code being run leads to routes, so it is followed for longer.
+    pub fn follow_longer(&self) {
+        if !self.following() {
+            self.fuel.found();
         }
-        self.steps.set(left - 1);
-        true
+    }
+
+    /// Run one piece of the program with an amount of its own.
+    pub fn entry<T>(&self, nd: &Nd, work: impl FnOnce() -> T) -> T {
+        let (out, cut) = self.fuel.statement(work);
+        if cut {
+            self.stopped
+                .borrow_mut()
+                .insert((nd.f.rel.clone(), nd.line()));
+        }
+        out
     }
 
     // ----- Modules -----
@@ -455,11 +567,6 @@ impl Js {
         // A module runs apart from whatever led to it.
         let records = self.records.replace(Vec::new());
         let unsure = self.unsure.replace(0);
-        let steps = if records.is_empty() {
-            None
-        } else {
-            Some(self.steps.replace(LOAD_STEPS / 20))
-        };
         self.returns.borrow_mut().push(Vec::new());
         // Imports run first, also those only used for their effects.
         for item in module.root.kids() {
@@ -477,13 +584,16 @@ impl Js {
                 }
             }
         }
-        self.block(&module.root, &module.scope);
+        let items = module.root.kids();
+        for item in &items {
+            self.hoist(item, &module.scope);
+        }
+        for item in &items {
+            self.entry(item, || self.exec(item, &module.scope));
+        }
         self.returns.borrow_mut().pop();
         self.records.replace(records);
         self.unsure.set(unsure);
-        if let Some(steps) = steps {
-            self.steps.set(steps);
-        }
         Some(module)
     }
 
@@ -596,12 +706,12 @@ impl Js {
             "__filename" => Val::str(format!("/{}", module.rel)),
             "globalThis" | "global" | "window" => Val::ext("%global", &[]),
             "console" | "JSON" | "Object" | "Array" | "Promise" | "process" | "Math" | "Date"
-            | "Number" | "String" | "Boolean" | "Symbol" | "Map" | "Set" | "Reflect" | "parseInt"
-            | "parseFloat" | "Response" | "Request" | "Headers" | "URL" | "URLSearchParams"
-            | "FormData" | "Error" | "TypeError" | "RangeError" | "Buffer" | "setTimeout"
-            | "setInterval" | "setImmediate" | "queueMicrotask" | "require" | "Bun" | "Deno"
-            | "structuredClone" | "encodeURIComponent" | "decodeURIComponent" | "Proxy"
-            | "WeakMap" | "BigInt" | "crypto" | "fetch" | "Intl" | "RegExp" => {
+            | "Number" | "String" | "Boolean" | "Symbol" | "Map" | "Set" | "Reflect"
+            | "parseInt" | "parseFloat" | "Response" | "Request" | "Headers" | "URL"
+            | "URLSearchParams" | "FormData" | "Error" | "TypeError" | "RangeError" | "Buffer"
+            | "setTimeout" | "setInterval" | "setImmediate" | "queueMicrotask" | "require"
+            | "Bun" | "Deno" | "structuredClone" | "encodeURIComponent" | "decodeURIComponent"
+            | "Proxy" | "WeakMap" | "BigInt" | "crypto" | "fetch" | "Intl" | "RegExp" => {
                 Val::ext("%global", &[name])
             }
             _ => {
@@ -694,6 +804,18 @@ impl Js {
     }
 
     pub fn exec(&self, nd: &Nd, scope: &Rc<Scope>) -> Flow {
+        if matches!(
+            nd.kind(),
+            "for_statement" | "for_in_statement" | "while_statement" | "do_statement"
+        ) {
+            // After a loop without an end the rest is still read.
+            let (flow, ended) = self.fuel.part(|| self.exec_one(nd, scope));
+            return if ended { Flow::Next } else { flow };
+        }
+        self.exec_one(nd, scope)
+    }
+
+    fn exec_one(&self, nd: &Nd, scope: &Rc<Scope>) -> Flow {
         if !self.step() || self.too_deep(Some(nd)) {
             return Flow::Return;
         }
@@ -701,7 +823,13 @@ impl Js {
             "expression_statement" => {
                 let mut flow = Flow::Next;
                 for kid in nd.kids() {
+                    let going = self.following() && !self.shared.borrow().contains_key(THROWN);
                     self.eval(&kid, scope);
+                    if going && plain_call(&kid) && self.shared.borrow().contains_key(THROWN) {
+                        // allowMethods(req, ['PUT']) of the project has thrown.
+                        flow = Flow::Return;
+                        continue;
+                    }
                     if self.following() && self.never_returns(&kid, scope) {
                         self.ends_thrown();
                         flow = Flow::Return;
@@ -748,7 +876,11 @@ impl Js {
                     None => Val::Nothing,
                 };
                 if self.following() {
-                    let caught = self.trying.borrow_mut().last_mut().map(|t| t.thrown.push(val.clone()));
+                    let caught = self
+                        .trying
+                        .borrow_mut()
+                        .last_mut()
+                        .map(|t| t.thrown.push(val.clone()));
                     if caught.is_none() {
                         self.thrown(&val);
                         self.ends_thrown();
@@ -808,12 +940,14 @@ impl Js {
                         let mut errors = tried.thrown;
                         errors.truncate(6);
                         errors.push(Val::opaque(Some(&handler)));
+                        let before = self.good_replies();
                         for err in errors {
                             self.maybe(|| {
                                 self.catch_clause(&handler, scope, &err);
                                 Flow::Next
                             });
                         }
+                        self.answers_errors(&before);
                     }
                 }
                 if let Some(last) = nd.field("finalizer").and_then(|f| f.field("body")) {
@@ -827,9 +961,16 @@ impl Js {
             },
             "break_statement" => Flow::Break,
             "continue_statement" => Flow::Continue,
-            "import_statement" | "interface_declaration" | "type_alias_declaration"
-            | "ambient_declaration" | "empty_statement" | "comment" | "hash_bang_line"
-            | "debugger_statement" | "function_signature" | "import_alias" => Flow::Next,
+            "import_statement"
+            | "interface_declaration"
+            | "type_alias_declaration"
+            | "ambient_declaration"
+            | "empty_statement"
+            | "comment"
+            | "hash_bang_line"
+            | "debugger_statement"
+            | "function_signature"
+            | "import_alias" => Flow::Next,
             "internal_module" | "module" => {
                 self.namespace(nd, scope);
                 Flow::Next
@@ -859,12 +1000,16 @@ impl Js {
         let sent = self.records.borrow().last().map_or(0, |r| {
             r.replies.iter().filter(|r| r.status == Some(401)).count()
         });
-        let given = self.returns.borrow().last().map_or(0, |all| {
-            all.iter().filter(|v| self.refuses(v)).count()
-        });
-        let thrown = self.trying.borrow().last().map_or(0, |t| {
-            t.thrown.iter().filter(|v| self.refuses(v)).count()
-        });
+        let given = self
+            .returns
+            .borrow()
+            .last()
+            .map_or(0, |all| all.iter().filter(|v| self.refuses(v)).count());
+        let thrown = self
+            .trying
+            .borrow()
+            .last()
+            .map_or(0, |t| t.thrown.iter().filter(|v| self.refuses(v)).count());
         sent + given + thrown + self.sent_away()
     }
 
@@ -876,6 +1021,35 @@ impl Js {
             }
             Val::Sym(_) | Val::Inst(_) | Val::Map(_) => self.error_status(val) == Some(401),
             _ => false,
+        }
+    }
+
+    /// The statuses below 400 that were sent so far.
+    fn good_replies(&self) -> Vec<i64> {
+        let records = self.records.borrow();
+        let all = records.last().map(|r| {
+            r.replies
+                .iter()
+                .filter_map(|x| x.status)
+                .filter(|s| *s < 400)
+                .collect()
+        });
+        all.unwrap_or_default()
+    }
+
+    /// Remember which of them only follow an error: a catch block that sends the
+    /// visitor to a page with the message.
+    fn answers_errors(&self, before: &[i64]) {
+        let more: Vec<Val> = self
+            .good_replies()
+            .into_iter()
+            .filter(|s| !before.contains(s))
+            .map(Val::Int)
+            .collect();
+        if !more.is_empty() {
+            self.shared
+                .borrow_mut()
+                .insert(CAUGHT.to_owned(), Val::list(more));
         }
     }
 
@@ -919,7 +1093,10 @@ impl Js {
 
     /// A value whose type the code declares.
     pub fn with_type(&self, val: Val, ty: &Nd, scope: &Rc<Scope>) -> Val {
-        if matches!(ty.text().trim(), "any" | "unknown" | "void" | "never" | "object") {
+        if matches!(
+            ty.text().trim(),
+            "any" | "unknown" | "void" | "never" | "object"
+        ) {
             return val;
         }
         let written = self.type_here(ty, scope);
@@ -928,7 +1105,10 @@ impl Js {
                 self.declare_part(&val, &written);
                 return val;
             }
-            if matches!(val, Val::Func(_) | Val::Class(_) | Val::Router(_) | Val::Inst(_)) {
+            if matches!(
+                val,
+                Val::Func(_) | Val::Class(_) | Val::Router(_) | Val::Inst(_)
+            ) {
                 return val;
             }
             if self.is_framework_type(ty, scope) {
@@ -945,24 +1125,63 @@ impl Js {
         val
     }
 
+    /// Whether a condition holds, when that is known. One unknown part leaves
+    /// the whole open, unless the other one decides.
+    pub fn condition(&self, test: &Nd, scope: &Rc<Scope>) -> Option<bool> {
+        let inner = test.kids();
+        match (test.kind(), inner.as_slice()) {
+            ("parenthesized_expression", [inner]) => return self.condition(inner, scope),
+            ("binary_expression", [left, right]) if !self.following() => {
+                let decides = match test.field_text("operator").as_str() {
+                    "&&" => false,
+                    "||" => true,
+                    _ => return self.eval(test, scope).truthy(),
+                };
+                let first = self.condition(left, scope);
+                if first == Some(decides) {
+                    return first;
+                }
+                let second = self.condition(right, scope);
+                return if second == Some(decides) {
+                    second
+                } else {
+                    first.and(second)
+                };
+            }
+            _ => {}
+        }
+        self.eval(test, scope).truthy()
+    }
+
     fn if_statement(&self, nd: &Nd, scope: &Rc<Scope>) -> Flow {
         let reads = self.header_reads();
         let known = match nd.field("condition") {
-            Some(condition) => self.eval(&condition, scope).truthy(),
+            Some(condition) => self.condition(&condition, scope),
             None => None,
         };
         let mut now = self.header_reads();
         let reads = now.split_off(reads.len().min(now.len()));
         let then = nd.field("consequence");
-        let other = nd
-            .field("alternative")
-            .and_then(|e| if e.is("else_clause") { e.kids().first().cloned() } else { Some(e) });
+        let other = nd.field("alternative").and_then(|e| {
+            if e.is("else_clause") {
+                e.kids().first().cloned()
+            } else {
+                Some(e)
+            }
+        });
         let run = |part: &Option<Nd>| match part {
             Some(part) => self.exec(part, scope),
             None => Flow::Next,
         };
         match known {
-            Some(true) => run(&then),
+            Some(true) => {
+                let flow = run(&then);
+                // An application that runs did not fail while it started.
+                if !self.following() && then.as_ref().is_some_and(gives_up) {
+                    return Flow::Next;
+                }
+                flow
+            }
             Some(false) => run(&other),
             None => {
                 let before = self.refusals();
@@ -976,7 +1195,9 @@ impl Js {
                 }
                 let ends = matches!(first, Flow::Return)
                     || then.as_ref().is_some_and(|t| {
-                        [".throw(", "error(", "abort("].iter().any(|w| t.text().contains(w))
+                        [".throw(", "error(", "abort("]
+                            .iter()
+                            .any(|w| t.text().contains(w))
                     });
                 if let (true, true, Some(condition)) =
                     (ends, self.following(), nd.field("condition"))
@@ -1042,7 +1263,8 @@ impl Js {
                     None => {
                         // The default applies when no other case does.
                         let any = cases.iter().any(|c| {
-                            c.field("value").is_some_and(|v| same(&self.eval(&v, &inner)))
+                            c.field("value")
+                                .is_some_and(|v| same(&self.eval(&v, &inner)))
                         });
                         if any {
                             continue;
@@ -1094,22 +1316,16 @@ impl Js {
                 r.body_whole = true;
             });
         }
-        let by_key = nd
-            .field("operator")
-            .is_some_and(|o| o.text() == "in");
+        let by_key = nd.field("operator").is_some_and(|o| o.text() == "in");
         let items: Option<Vec<Val>> = match &over {
             Val::List(l) if by_key => {
                 let count = l.borrow().len();
                 Some((0..count).map(|i| Val::str(i.to_string())).collect())
             }
             Val::List(l) => Some(l.borrow().clone()),
-            Val::Map(m) if by_key => Some(
-                m.items
-                    .borrow()
-                    .iter()
-                    .map(|(k, _)| Val::str(k))
-                    .collect(),
-            ),
+            Val::Map(m) if by_key => {
+                Some(m.items.borrow().iter().map(|(k, _)| Val::str(k)).collect())
+            }
             Val::Map(m) => Some(
                 m.items
                     .borrow()
@@ -1283,12 +1499,13 @@ impl Js {
             self.hoist(&decl, &inner);
             self.exec(&decl, &inner);
         }
-        let items = inner
+        let mut items: Vec<(String, Val)> = inner
             .vars
             .borrow()
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
         scope.declare(&name, Val::map(items));
     }
 
@@ -1336,6 +1553,7 @@ impl Js {
             decorators,
             methods: RefCell::new(Vec::new()),
             statics: RefCell::new(Vec::new()),
+            above: std::cell::OnceCell::new(),
         });
         self.classes.borrow_mut().push(Rc::clone(&class));
         let val = Val::Class(Rc::clone(&class));
@@ -1454,7 +1672,11 @@ impl Js {
         }
         let initial = self.initial.take();
         if !initial.is_empty() {
-            put(&mut class.statics.borrow_mut(), "%initial", Val::list(initial));
+            put(
+                &mut class.statics.borrow_mut(),
+                "%initial",
+                Val::list(initial),
+            );
         }
     }
 
@@ -1509,7 +1731,11 @@ impl Js {
         });
         let val = Val::Inst(Rc::clone(&inst));
         self.construct(&inst, class, args, at);
-        for func in class.find_fixed("%initial").map(|i| i.items()).unwrap_or_default() {
+        for func in class
+            .find_fixed("%initial")
+            .map(|i| i.items())
+            .unwrap_or_default()
+        {
             if let Val::Func(func) = &func {
                 self.call_func(func, Vec::new(), Some(val.clone()), at);
             }
@@ -1654,12 +1880,154 @@ impl Js {
         this: Option<Val>,
         at: Option<&Nd>,
     ) -> Val {
+        let Some(key) = self.call_key(func, &args, this.as_ref()) else {
+            return self.fuel.part(|| self.call_func_in(func, args, this, at)).0;
+        };
+        let again = match self.known_calls.borrow().get(&key) {
+            Some(Known::Same(val, record)) => {
+                self.note(|r| r.absorb((**record).clone()));
+                return val.clone();
+            }
+            Some(Known::Once) => true,
+            Some(Known::Never) | None => false,
+        };
+        let idle = self
+            .idle
+            .borrow()
+            .get(&func.nd.id())
+            .is_some_and(|n| *n >= IDLE);
+        if idle {
+            return Val::Nothing;
+        }
+        if again {
+            return self.call_again(key, func, args, this, at);
+        }
+        self.known_calls
+            .borrow_mut()
+            .entry(key)
+            .or_insert(Known::Once);
+        self.records.borrow_mut().push(Record::default());
+        let (val, _) = self.call_aside(func, args, this, at);
+        let record = self.records.borrow_mut().pop().unwrap_or_default();
+        self.count_idle(
+            func,
+            record.is_empty() && matches!(val, Val::Nothing | Val::Null),
+        );
+        self.note(|r| r.go_on(record));
+        val
+    }
+
+    /// A function such as one that writes a log changes nothing a client sees.
+    /// After it has done so many times it is not followed any more.
+    fn count_idle(&self, func: &Rc<Func>, nothing: bool) {
+        let mut idle = self.idle.borrow_mut();
+        let count = idle.entry(func.nd.id()).or_insert(0);
+        *count = if nothing { *count + 1 } else { 0 };
+    }
+
+    /// A call that was made before: follow it once more, by itself, so that
+    /// what it does can be used again.
+    fn call_again(
+        &self,
+        key: String,
+        func: &Rc<Func>,
+        args: Vec<Val>,
+        this: Option<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
+        let state = || {
+            let thrown = self
+                .trying
+                .borrow()
+                .iter()
+                .map(|t| t.thrown.len())
+                .sum::<usize>();
+            (
+                thrown,
+                self.undo.borrow().len(),
+                locals(&self.shared.borrow(), "local:"),
+            )
+        };
+        let before = state();
+        self.records.borrow_mut().push(Record::default());
+        let (val, short) = self.call_aside(func, args.clone(), this.clone(), at);
+        let record = self.records.borrow_mut().pop().unwrap_or_default();
+        let same = !short
+            && record.stands_alone()
+            && state() == before
+            && self.call_key(func, &args, this.as_ref()).as_ref() == Some(&key);
+        let shows_nothing = record.is_empty() && matches!(val, Val::Nothing | Val::Null);
+        self.count_idle(func, shows_nothing);
+        let known = if same {
+            Known::Same(val.clone(), Box::new(record.clone()))
+        } else {
+            Known::Never
+        };
+        self.known_calls.borrow_mut().insert(key, known);
+        self.note(|r| r.go_on(record));
+        val
+    }
+
+    /// Run a call that does not have the request. Tells also whether another
+    /// handler may see more of it.
+    fn call_aside(
+        &self,
+        func: &Rc<Func>,
+        args: Vec<Val>,
+        this: Option<Val>,
+        at: Option<&Nd>,
+    ) -> (Val, bool) {
+        let (val, cut, short) = self.fuel.aside(|| self.call_func_in(func, args, this, at));
+        if cut {
+            self.notes.borrow_mut().insert(SIDE_CUT.to_owned());
+        }
+        (val, short)
+    }
+
+    /// What tells one call of a handler from another; none for a call that has
+    /// the request in its hands.
+    fn call_key(&self, func: &Rc<Func>, args: &[Val], this: Option<&Val>) -> Option<String> {
+        if !self.following()
+            || func.scope.parent.is_some()
+            || self.running.borrow().contains(&func.nd.id())
+        {
+            return None;
+        }
+        let mut key = format!(
+            "{:?} {:?} {} {} {}",
+            func.nd.id(),
+            self.method.borrow(),
+            self.family_now(),
+            self.unsure.get() > 0,
+            self.trying.borrow().is_empty(),
+        );
+        let mut left = 60;
+        let good = this
+            .or(func.this.as_ref())
+            .into_iter()
+            .chain(args)
+            .all(|v| {
+                key.push(' ');
+                v.mark(&mut key, &mut left)
+            });
+        good.then_some(key)
+    }
+
+    fn call_func_in(
+        &self,
+        func: &Rc<Func>,
+        args: Vec<Val>,
+        this: Option<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let id = func.nd.id();
         let again = self.running.borrow().iter().filter(|r| **r == id).count();
         // While the program loads a function may walk through a list by itself.
         let most = if self.following() { 2 } else { 40 };
         if again > most || self.depth.get() > MAX_DEPTH || !self.step() || self.too_deep(at) {
-            return self.declared_result(func).unwrap_or_else(|| Val::opaque(at));
+            return self
+                .declared_result(func)
+                .unwrap_or_else(|| Val::opaque(at));
         }
         self.running.borrow_mut().push(id);
         self.depth.set(self.depth.get() + 1);
@@ -1694,7 +2062,9 @@ impl Js {
                 }
             }
             if let (Some(ty), false) = (&decl.ty, decl.rest) {
-                val = self.with_type(val, ty, &scope);
+                if !self.following() || !tells_more(&val) {
+                    val = self.with_type(val, ty, &scope);
+                }
             }
             if decl.property {
                 if let Some(Val::Inst(inst)) = scope.get("this") {
@@ -1736,6 +2106,11 @@ impl Js {
                 .collect();
             return Val::one_of(some);
         }
+        // A switch that is on or off depending on a setting.
+        let switch = |on: bool| given.iter().any(|v| matches!(v, Val::Bool(b) if *b == on));
+        if switch(true) && switch(false) {
+            return Val::one_of(vec![Val::Bool(true), Val::Bool(false)]);
+        }
         // The last one is the one without a condition.
         given
             .iter()
@@ -1771,7 +2146,8 @@ impl Js {
                 _ => self.library_call(callee, args, at),
             },
             Val::Router(router) => self.router_call(router, "()", args, at),
-            Val::Map(map) => match map.get("default") {
+            Val::Map(map) => match map.get("%called").or_else(|| map.get("default")) {
+                Some(inner) if map.get("%called").is_some() => inner,
                 Some(inner) if !matches!(inner, Val::Map(_)) => self.call_val(&inner, args, at),
                 _ => Val::opaque(at),
             },
@@ -1809,6 +2185,15 @@ impl Js {
                 Val::Sym(sym) => {
                     if let SymKind::Http(what) = &sym.kind {
                         self.whole_part(what);
+                        if matches!(
+                            what,
+                            Http::Response(_) | Http::Request(_) | Http::Context(_)
+                        ) && self.following()
+                        {
+                            self.shared
+                                .borrow_mut()
+                                .insert(HANDED.to_owned(), Val::Bool(true));
+                        }
                     }
                 }
                 Val::Map(map) => {
@@ -1820,11 +2205,27 @@ impl Js {
                         .collect();
                     for part in parts {
                         self.whole_part(&part);
+                        if matches!(
+                            part,
+                            Http::Response(_) | Http::Request(_) | Http::Context(_)
+                        ) && self.following()
+                        {
+                            self.shared
+                                .borrow_mut()
+                                .insert(HANDED.to_owned(), Val::Bool(true));
+                        }
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    /// Whether the call at a place went to code of the repository.
+    pub fn kept_by_own_code(&self, file: &str, line: u32) -> bool {
+        self.shared
+            .borrow()
+            .contains_key(&format!("own:{file}:{line}"))
     }
 
     /// Run a method of an object, a class or anything else.
@@ -1956,6 +2357,14 @@ impl Js {
             let other = self.eval(&default, scope);
             self.field_default(slot, &name, &other);
         }
+        // const { API_BASE = '/api' } = process.env
+        if !self.following() && matches!(val.as_sym().map(|s| &s.kind), Some(SymKind::Env(_))) {
+            let other = self.eval(&default, scope);
+            if !other.is_opaque() {
+                self.default_taken(&val, &other);
+                return other;
+            }
+        }
         val
     }
 
@@ -1984,6 +2393,10 @@ impl Js {
     pub fn index(&self, val: &Val, i: usize) -> Val {
         match val {
             Val::List(l) => l.borrow().get(i).cloned().unwrap_or(Val::Nothing),
+            // What match() of a text gave
+            Val::Map(map) if map.get("index").is_some() && map.get("0").is_some() => {
+                map.get(&i.to_string()).unwrap_or(Val::Nothing)
+            }
             Val::Nothing | Val::Null => Val::Nothing,
             other => match other.as_sym().and_then(|s| s.ty.clone()) {
                 Some(ty) => match self.element_type(&ty, Some(i)) {
@@ -2060,7 +2473,10 @@ impl Js {
             .iter()
             .map(|(k, _)| k.clone())
             .collect();
-        for name in own.into_iter().chain(module.passed_on.keys().chain(module.renamed.keys()).cloned()) {
+        let passed = module.passed_on.keys().chain(module.renamed.keys());
+        let mut passed: Vec<String> = passed.cloned().collect();
+        passed.sort();
+        for name in own.into_iter().chain(passed) {
             push_new(names, name);
         }
         for source in &module.stars {
@@ -2081,6 +2497,12 @@ impl Js {
             .filter_map(Val::as_str)
             .filter_map(|n| self.export_of(id, &n).map(|v| (n, v)))
             .collect()
+    }
+
+    /// What the program put on a value that has no fields of its own.
+    pub fn put_on(&self, owner: &Val, name: &str) -> Option<Val> {
+        let key = (owner.address(), name.to_owned());
+        self.set_on.borrow().get(&key).map(|(_, val)| val.clone())
     }
 
     pub fn get(&self, owner: &Val, name: &str, at: Option<&Nd>) -> Val {
@@ -2204,6 +2626,12 @@ impl Js {
         name: &str,
         at: Option<&Nd>,
     ) -> Val {
+        if !self.set_on.borrow().is_empty() {
+            let key = (owner.address(), name.to_owned());
+            if let Some((_, val)) = self.set_on.borrow().get(&key) {
+                return val.clone();
+            }
+        }
         match &sym.kind {
             SymKind::Http(what) => return self.http_get(what, name, at),
             SymKind::Ext { pkg, path } => {
@@ -2220,6 +2648,9 @@ impl Js {
                         return Val::ext("%global", &[name]);
                     }
                     if path[0] == "process" && path.len() == 2 && path[1] == "env" {
+                        if let Some(val) = self.example_value(name, at) {
+                            return val;
+                        }
                         return Val::Sym(Rc::new(crate::langs::script::value::Sym {
                             kind: SymKind::Env(name.to_owned()),
                             at: at.cloned(),
@@ -2240,6 +2671,9 @@ impl Js {
                 return self.library_value(&made).unwrap_or(made);
             }
             _ => {}
+        }
+        if let Some(val) = self.cradle(owner, name) {
+            return val;
         }
         if let Some(ty) = &sym.ty {
             if self.following() {
@@ -2276,6 +2710,10 @@ impl Js {
                     } else if i == items.len() {
                         items.push(val);
                     }
+                } else if !self.following() {
+                    // POST = [check, add]; POST.apiDoc = { .. }
+                    let key = (owner.address(), name.to_owned());
+                    self.set_on.borrow_mut().insert(key, (owner.clone(), val));
                 }
             }
             Val::OneOf(all) => {
@@ -2295,6 +2733,10 @@ impl Js {
                         self.http_set(what, &format!("{outer}.{name}"), val, at);
                     }
                 }
+                SymKind::Opaque(_) if !self.following() => {
+                    let key = (owner.address(), name.to_owned());
+                    self.set_on.borrow_mut().insert(key, (owner.clone(), val));
+                }
                 _ => {}
             },
             _ => {}
@@ -2307,7 +2749,10 @@ impl Js {
                 let mut val = val;
                 if self.following() && (val.is_opaque() || val.as_http().is_some()) {
                     let kept = scope.get(&format!("%type:{}", target.text()));
-                    let ty = kept.as_ref().and_then(|k| k.as_sym()).and_then(|s| s.ty.clone());
+                    let ty = kept
+                        .as_ref()
+                        .and_then(|k| k.as_sym())
+                        .and_then(|s| s.ty.clone());
                     if let Some(ty) = ty {
                         if val.as_http().is_some() {
                             self.declare_part(&val, &ty);
@@ -2438,12 +2883,10 @@ impl Js {
                     Some(source) => {
                         let target = self.project.resolve(&source, &nd.f.rel);
                         match target {
-                            Target::File(rel) if !rel.ends_with(".json") => {
-                                match self.load(&rel) {
-                                    Some(module) => Val::Module(module.id),
-                                    None => Val::opaque(Some(nd)),
-                                }
-                            }
+                            Target::File(rel) if !rel.ends_with(".json") => match self.load(&rel) {
+                                Some(module) => Val::Module(module.id),
+                                None => Val::opaque(Some(nd)),
+                            },
                             other => self.required(&other),
                         }
                     }
@@ -2478,7 +2921,7 @@ impl Js {
                     None => {
                         let owner = self.eval(&object, scope);
                         if owner.as_router().is_some() {
-                            self.reached.borrow_mut().insert(nd.id());
+                            self.mark_reached(nd.id());
                             self.look(nd, "The HTTP method is chosen at run time.");
                         }
                         self.outside(&args);
@@ -2511,10 +2954,14 @@ impl Js {
             let given = args.clone();
             let val = self.call_method(&owner, &name, args, Some(nd));
             if self.count.get() == before {
+                if self.method_of(&owner, &name).is_some() {
+                    let key = format!("own:{}:{}", nd.f.rel, nd.line());
+                    self.shared.borrow_mut().insert(key, Val::Bool(true));
+                }
                 self.generic_call(&owner, &name, &given, nd);
             } else {
                 // A function of the repository that registered something.
-                self.reached.borrow_mut().insert(nd.id());
+                self.mark_reached(nd.id());
             }
             return val;
         }
@@ -2538,7 +2985,12 @@ impl Js {
             return Val::opaque(at);
         }
         // Promises are not told apart from their values.
-        if matches!(name, "then" | "catch" | "finally") && owner.entry(name).is_none() {
+        let loads = || {
+            owner
+                .origin()
+                .is_some_and(|(pkg, _)| matches!(pkg, "consign" | "express-load"))
+        };
+        if matches!(name, "then" | "catch" | "finally") && owner.entry(name).is_none() && !loads() {
             return self.settle(owner, name, args);
         }
         if matches!(owner, Val::Sym(_) | Val::Inst(_)) {
@@ -2551,7 +3003,9 @@ impl Js {
             Val::Sym(_)
                 if name == "resolve"
                     && owner.as_call().is_some_and(|(of, _, _)| {
-                        of.ext_name().is_some_and(|(p, n)| p == "@nuxt/kit" && n == "createResolver")
+                        of.ext_name().is_some_and(|(p, n)| {
+                            matches!(p, "@nuxt/kit" | "nuxt/kit") && n == "createResolver"
+                        })
                     }) =>
             {
                 let base = owner.as_call().and_then(|(_, a, _)| a.first()?.as_str());
@@ -2705,6 +3159,26 @@ impl Js {
         }
     }
 
+    /// What an example file of the repository says about a setting that is part
+    /// of a path. A default in the code goes before it.
+    pub(super) fn example_value(&self, name: &str, at: Option<&Nd>) -> Option<Val> {
+        let or = |nd: &Nd| {
+            nd.parent().is_some_and(|p| {
+                p.is("binary_expression")
+                    && matches!(p.field_text("operator").as_str(), "||" | "??")
+            })
+        };
+        if self.following() || at.is_some_and(or) {
+            return None;
+        }
+        let near = at.map(|nd| nd.f.rel.clone()).unwrap_or_default();
+        let (value, file) = self.project.sources.example(name, &near)?;
+        self.defaults
+            .borrow_mut()
+            .push((value.clone(), format!("{name} (set in {file})")));
+        Some(Val::str(value))
+    }
+
     /// A default was taken for a value that comes from outside.
     pub fn default_taken(&self, source: &Val, val: &Val) {
         if self.following() {
@@ -2737,6 +3211,16 @@ impl Js {
             binds: Rc::new(Vec::new()),
         }
     }
+}
+
+/// Whether a branch ends with an exception or leaves the program.
+fn gives_up(body: &Nd) -> bool {
+    let last = if body.is("statement_block") {
+        body.kids().last().cloned()
+    } else {
+        Some(body.clone())
+    };
+    last.is_some_and(|l| l.is("throw_statement") || l.text().starts_with("process.exit("))
 }
 
 /// Give an anonymous function the name of its variable.
@@ -2787,7 +3271,12 @@ pub(super) fn names_in(pattern: &Nd) -> Vec<String> {
         .iter()
         .map(|n| n.text().to_owned())
         .collect();
-    out.extend(pattern.all("identifier").iter().map(|n| n.text().to_owned()));
+    out.extend(
+        pattern
+            .all("identifier")
+            .iter()
+            .map(|n| n.text().to_owned()),
+    );
     out
 }
 
@@ -2805,10 +3294,8 @@ pub(super) fn from_json(value: &serde_json::Value) -> Val {
         Value::Number(n) => Val::Num(n.as_f64().unwrap_or(0.0)),
         Value::String(s) => Val::str(s),
         Value::Array(items) => Val::list(items.iter().map(from_json).collect()),
-        Value::Object(map) => Val::map(
-            map.iter()
-                .map(|(k, v)| (k.clone(), from_json(v)))
-                .collect(),
-        ),
+        Value::Object(map) => {
+            Val::map(map.iter().map(|(k, v)| (k.clone(), from_json(v))).collect())
+        }
     }
 }

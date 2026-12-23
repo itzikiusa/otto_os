@@ -52,7 +52,9 @@ fn maybe() -> Value {
 
 /// Whether the methods of an operation send a body.
 fn sends(s: &Scan<'_, '_>) -> bool {
-    s.methods.iter().any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"))
+    s.methods
+        .iter()
+        .any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"))
 }
 
 fn named(x: &X, name: &str) -> bool {
@@ -61,7 +63,10 @@ fn named(x: &X, name: &str) -> bool {
 
 fn codes(s: &Scan<'_, '_>, x: &X) -> Vec<i64> {
     match &x.e {
-        E::Str(name) => status_code(name).or_else(|| plain_code(name)).into_iter().collect(),
+        E::Str(name) => status_code(name)
+            .or_else(|| plain_code(name))
+            .into_iter()
+            .collect(),
         E::Branch(_, arms) => arms
             .iter()
             .filter_map(|a| a.body.last())
@@ -96,14 +101,16 @@ fn raised(name: &str) -> Option<i64> {
 impl RubyBody<'_> {
     /// One value of the request by its name.
     fn param(&self, s: &mut Scan<'_, '_>, name: &str, schema: Value) {
-        if self.names.iter().any(|n| n == name) {
+        let of_path = s.fw == "sinatra" && matches!(name, "splat" | "captures");
+        if of_path || self.names.iter().any(|n| n == name) {
             return;
         }
         if sends(s) {
             s.field(self.kind(), name, schema);
         } else {
             // The text of an address, unless the code makes something else of it.
-            let open = schema.as_object().is_none_or(|m| m.is_empty()) || model::is_unknown_schema(&schema);
+            let open = schema.as_object().is_none_or(|m| m.is_empty())
+                || model::is_unknown_schema(&schema);
             let schema = if open { text() } else { schema };
             s.param_as(Place::Query, name, schema, false);
         }
@@ -111,7 +118,11 @@ impl RubyBody<'_> {
 
     /// The type of the body `params` reads.
     fn kind(&self) -> &'static str {
-        if self.parsed { JSON } else { FORM }
+        if self.parsed {
+            JSON
+        } else {
+            FORM
+        }
     }
 
     /// The keys that lead to a value of the request: `params[:boat][:name]`,
@@ -133,7 +144,10 @@ impl RubyBody<'_> {
         }
         let (on, name, args) = ask(&x)?;
         let keys = |s: &Scan<'_, '_>, args: &[Arg]| -> Vec<Step> {
-            plain(args).filter_map(|x| s.text(x)).map(Step::Key).collect()
+            plain(args)
+                .filter_map(|x| s.text(x))
+                .map(Step::Key)
+                .collect()
         };
         match (on, name) {
             (None, "params") => Some((From::Params, Vec::new())),
@@ -151,7 +165,10 @@ impl RubyBody<'_> {
             // `params.expect(boat: [:name])` gives the boat.
             (Some(on), "expect") => {
                 let (from, mut way) = Self::way(s, on, depth + 1)?;
-                let named = args.iter().find_map(|a| a.label.as_ref()).map(|l| Step::Key(l.to_string()));
+                let named = args
+                    .iter()
+                    .find_map(|a| a.label.as_ref())
+                    .map(|l| Step::Key(l.to_string()));
                 way.push(named.or_else(|| keys(s, args).into_iter().next())?);
                 Some((from, way))
             }
@@ -160,14 +177,26 @@ impl RubyBody<'_> {
                 way.extend(keys(s, args));
                 Some((from, way))
             }
-            (Some(on), "parse" | "parse!" | "load" | "load_json") if x_is(on, "JSON") || x_is(on, "Oj") => {
+            (Some(on), "parse" | "parse!" | "load" | "load_json")
+                if x_is(on, "JSON") || x_is(on, "Oj") =>
+            {
                 let raw = plain(args).next().is_some_and(|x| is_body(&s.origin(x)));
                 raw.then_some((From::Json, Vec::new()))
             }
             (
                 Some(on),
-                "permit" | "to_h" | "to_unsafe_h" | "symbolize_keys" | "deep_symbolize_keys" | "slice" | "except"
-                | "with_indifferent_access" | "compact" | "presence" | "permit!" | "to_unsafe_hash",
+                "permit"
+                | "to_h"
+                | "to_unsafe_h"
+                | "symbolize_keys"
+                | "deep_symbolize_keys"
+                | "slice"
+                | "except"
+                | "with_indifferent_access"
+                | "compact"
+                | "presence"
+                | "permit!"
+                | "to_unsafe_hash",
             ) => Self::way(s, on, depth + 1),
             (None, _) => {
                 let f = s.sink.own_function(&x, &s.l)?;
@@ -179,7 +208,9 @@ impl RubyBody<'_> {
 
     /// Note a value of the request that is read. Gives false when it is all of it.
     fn read(&self, s: &mut Scan<'_, '_>, from: From, way: &[Step], schema: Value) -> bool {
-        let [Step::Key(first), rest @ ..] = way else { return false };
+        let [Step::Key(first), rest @ ..] = way else {
+            return false;
+        };
         if from == From::Json {
             let schema = if schema == text() { json!({}) } else { schema };
             self.only_json.set(true);
@@ -222,9 +253,13 @@ impl RubyBody<'_> {
                     None => return json!({}),
                 }
             }
-            return if model::is_unknown_schema(of) { json!({}) } else { of.clone() };
+            return if model::is_unknown_schema(of) {
+                json!({})
+            } else {
+                of.clone()
+            };
         }
-        if s.fw == "sinatra" && first == "splat" {
+        if s.fw == "sinatra" && matches!(&**first, "splat" | "captures") {
             return json!({"type": "array", "items": text()});
         }
         let file = matches!(rest, [Step::Key(k)] if k == "filename");
@@ -240,7 +275,10 @@ impl RubyBody<'_> {
     /// Whether a value is a part of the request that only has texts.
     fn texts(s: &Scan<'_, '_>, x: &X) -> bool {
         let x = s.origin(x);
-        if ["cookies", "env", "headers", "ENV", "session_id"].iter().any(|n| named(&x, n)) {
+        if ["cookies", "env", "headers", "ENV", "session_id"]
+            .iter()
+            .any(|n| named(&x, n))
+        {
             return true;
         }
         matches!(ask(&x), Some((Some(on), "signed" | "encrypted" | "permanent", _)) if named(on, "cookies"))
@@ -268,7 +306,8 @@ impl RubyBody<'_> {
                         .then(|| s.sink.type_of(&member(model, name), &s.l))
                         .flatten();
                     // Without a column it is any plain value.
-                    let schema = column.map_or_else(|| json!({}), |ty| s.sink.schema(&ty, s.l.file));
+                    let schema =
+                        column.map_or_else(|| json!({}), |ty| s.sink.schema(&ty, s.l.file));
                     out.push((name.to_string(), schema));
                 }
                 E::Map(all) => {
@@ -304,7 +343,11 @@ impl RubyBody<'_> {
                 let inner: Vec<Arg> = all.iter().map(arg).collect();
                 let props = Self::permitted(s, &inner, &model);
                 let one = model::object_schema(props, Vec::new());
-                if many { json!({"type": "array", "items": one}) } else { one }
+                if many {
+                    json!({"type": "array", "items": one})
+                } else {
+                    one
+                }
             }
             E::Map(all) if all.is_empty() => json!({"type": "object"}),
             _ => model::unknown_schema(),
@@ -350,7 +393,11 @@ impl RubyBody<'_> {
                     }
                 }
                 "Integer" | "Float" => {
-                    let kind = if name == "Integer" { "integer" } else { "number" };
+                    let kind = if name == "Integer" {
+                        "integer"
+                    } else {
+                        "number"
+                    };
                     return first.is_some_and(|x| self.number(s, x, kind));
                 }
                 _ => return false,
@@ -359,7 +406,9 @@ impl RubyBody<'_> {
         };
         match name {
             "permit" => {
-                let Some((from, way)) = Self::way(s, on, 0) else { return false };
+                let Some((from, way)) = Self::way(s, on, 0) else {
+                    return false;
+                };
                 let Some(Step::Key(outer)) = way.last() else {
                     let props = Self::permitted(s, args, "");
                     self.take_all(s, props);
@@ -377,11 +426,15 @@ impl RubyBody<'_> {
                 if let Some((from, way)) = Self::way(s, x, 0) {
                     return self.read(s, from, &way, unknown());
                 }
-                let Some(key) = key.filter(|_| name == "fetch") else { return false };
+                let Some(key) = key.filter(|_| name == "fetch") else {
+                    return false;
+                };
                 return self.key(s, on, &key);
             }
             "key?" | "has_key?" | "include?" | "slice" | "values_at" => {
-                let Some((from, way)) = Self::way(s, on, 0) else { return false };
+                let Some((from, way)) = Self::way(s, on, 0) else {
+                    return false;
+                };
                 let all: Vec<String> = plain(args).filter_map(|x| s.text(x)).collect();
                 for key in all {
                     let mut way = way.clone();
@@ -393,14 +446,22 @@ impl RubyBody<'_> {
             "to_f" | "to_d" => return self.number(s, on, "number"),
             // What only an uploaded file has.
             "original_filename" | "tempfile" | "content_type" => {
-                let Some((From::Params, way)) = Self::way(s, on, 0) else { return false };
-                let [Step::Key(name)] = &way[..] else { return false };
+                let Some((From::Params, way)) = Self::way(s, on, 0) else {
+                    return false;
+                };
+                let [Step::Key(name)] = &way[..] else {
+                    return false;
+                };
                 self.upload(s, name);
             }
             "attach" => {
                 let given = first.and_then(|x| Self::way(s, x, 0));
-                let Some((From::Params, way)) = given else { return false };
-                let [Step::Key(name)] = &way[..] else { return false };
+                let Some((From::Params, way)) = given else {
+                    return false;
+                };
+                let [Step::Key(name)] = &way[..] else {
+                    return false;
+                };
                 self.upload(s, name);
             }
             "get_header" => {
@@ -432,7 +493,9 @@ impl RubyBody<'_> {
             E::Other(all) if all.len() == 1 => &all[0],
             _ => x,
         };
-        let Some((From::Params, way)) = Self::way(s, x, 0) else { return false };
+        let Some((From::Params, way)) = Self::way(s, x, 0) else {
+            return false;
+        };
         if let ([Step::Key(name)], false) = (&way[..], sends(s)) {
             self.param(s, name, json!({"type": kind}));
         }
@@ -451,8 +514,10 @@ impl RubyBody<'_> {
             };
             s.param(Place::Header, &header(name), None, false);
         } else if named(&from, "headers") {
-            let on_response = ask(&from).is_some_and(|(on, ..)| on.is_some_and(|x| named(x, "response")));
-            let of_request = ask(&from).is_some_and(|(on, ..)| on.is_some_and(|x| named(x, "request")));
+            let on_response =
+                ask(&from).is_some_and(|(on, ..)| on.is_some_and(|x| named(x, "response")));
+            let of_request =
+                ask(&from).is_some_and(|(on, ..)| on.is_some_and(|x| named(x, "request")));
             if on_response || !(of_request || s.fw == "grape") {
                 return false;
             }
@@ -466,10 +531,18 @@ impl RubyBody<'_> {
     // ----- answers -----
 
     fn rails(&self, s: &mut Scan<'_, '_>, x: &X) {
-        let Some((on, name, args)) = ask(x) else { return };
+        let Some((on, name, args)) = ask(x) else {
+            return;
+        };
         let status = |s: &Scan<'_, '_>, usual: i64| {
-            let all = labelled(args, "status").map(|x| codes(s, x)).unwrap_or_default();
-            if all.is_empty() { vec![usual] } else { all }
+            let all = labelled(args, "status")
+                .map(|x| codes(s, x))
+                .unwrap_or_default();
+            if all.is_empty() {
+                vec![usual]
+            } else {
+                all
+            }
         };
         let first = plain(args).next();
         match (on, name) {
@@ -492,7 +565,9 @@ impl RubyBody<'_> {
                 }
             }
             (None, "send_data" | "send_file") => {
-                let mime = labelled(args, "type").and_then(|x| s.text(x)).map(|t| mime_of(&t));
+                let mime = labelled(args, "type")
+                    .and_then(|x| s.text(x))
+                    .map(|t| mime_of(&t));
                 let named = labelled(args, "filename").and_then(|x| ending(s, x));
                 let mime = mime.or(named).unwrap_or_else(|| BYTES.to_owned());
                 s.answer(200, Some(&mime), Some(binary()));
@@ -515,18 +590,32 @@ impl RubyBody<'_> {
     }
 
     fn rendered(&self, s: &mut Scan<'_, '_>, args: &[Arg]) -> (String, Value) {
-        let said = labelled(args, "content_type").and_then(|x| s.text(x)).map(|t| mime_of(&t));
+        let said = labelled(args, "content_type")
+            .and_then(|x| s.text(x))
+            .map(|t| mime_of(&t));
         let typed = |usual: &str| said.clone().unwrap_or_else(|| usual.to_owned());
         if let Some(x) = labelled(args, "json").cloned() {
             let by = labelled(args, "serializer").or_else(|| labelled(args, "each_serializer"));
             if let Some(by) = by.and_then(|x| x.path()) {
                 let one = s.sink.schema(&self.class(s, &by), s.l.file);
                 let many = labelled(args, "each_serializer").is_some();
-                return (typed(JSON), if many { json!({"type": "array", "items": one}) } else { one });
+                return (
+                    typed(JSON),
+                    if many {
+                        json!({"type": "array", "items": one})
+                    } else {
+                        one
+                    },
+                );
             }
             return (typed(JSON), self.value(s, &x));
         }
-        for (label, mime) in [("plain", TEXT), ("html", HTML), ("xml", "application/xml"), ("body", TEXT)] {
+        for (label, mime) in [
+            ("plain", TEXT),
+            ("html", HTML),
+            ("xml", "application/xml"),
+            ("body", TEXT),
+        ] {
             if labelled(args, label).is_some() {
                 return (typed(mime), text());
             }
@@ -548,7 +637,11 @@ impl RubyBody<'_> {
         let many = of["type"] == "array"
             || s.ty(value).is_some_and(|t| t.is(&["[]"]))
             || model::is_unknown_schema(&of) && value.path().is_some_and(|p| singular(&p) != p);
-        if many { json!({"type": "array", "items": one}) } else { one }
+        if many {
+            json!({"type": "array", "items": one})
+        } else {
+            one
+        }
     }
 
     /// The schema of a value, without what turns it into JSON.
@@ -565,7 +658,11 @@ impl RubyBody<'_> {
             },
             Some((Some(on), "to_json" | "as_json" | "to_h" | "attributes", args)) => {
                 let on = Rc::clone(on);
-                if args.is_empty() { self.value(s, &on) } else { model::unknown_schema() }
+                if args.is_empty() {
+                    self.value(s, &on)
+                } else {
+                    model::unknown_schema()
+                }
             }
             Some((Some(on), "generate" | "dump", args)) if x_is(on, "JSON") => {
                 match given(args, x.line) {
@@ -579,7 +676,9 @@ impl RubyBody<'_> {
 
     /// A call that decides about the answer of a Sinatra or Grape route.
     fn step(&self, s: &mut Scan<'_, '_>, x: &X) {
-        let Some((None, name, args)) = ask(x) else { return };
+        let Some((None, name, args)) = ask(x) else {
+            return;
+        };
         let first = plain(args).next().cloned();
         match name {
             "status" => {
@@ -592,8 +691,14 @@ impl RubyBody<'_> {
                     s.set_mime(&mime);
                 }
             }
-            "halt" | "error" | "not_found" if name == "halt" || (s.fw == "sinatra" && first.is_some()) => {
-                let mut code = if name == "not_found" { vec![404] } else { Vec::new() };
+            "halt" | "error" | "not_found"
+                if name == "halt" || (s.fw == "sinatra" && first.is_some()) =>
+            {
+                let mut code = if name == "not_found" {
+                    vec![404]
+                } else {
+                    Vec::new()
+                };
                 let mut body = None;
                 let mut mime = s.drafts.iter().find_map(|d| d.mime.clone());
                 for x in plain(args) {
@@ -618,14 +723,19 @@ impl RubyBody<'_> {
                 let code = args.get(1).map(|a| codes(s, &a.v)).unwrap_or_default();
                 let schema = match first.as_ref().map(|x| &x.e) {
                     Some(E::Map(_)) => first.map(|x| self.value(s, &x)),
-                    _ => Some(json!({"type": "object", "properties": {"error": {"type": "string"}}})),
+                    _ => {
+                        Some(json!({"type": "object", "properties": {"error": {"type": "string"}}}))
+                    }
                 };
                 for code in if code.is_empty() { vec![500] } else { code } {
                     s.answer(code, Some(JSON), schema.clone());
                 }
             }
             "redirect" => {
-                let kept = matches!(labelled(args, "permanent").map(|x| &x.e), Some(E::Bool(true)));
+                let kept = matches!(
+                    labelled(args, "permanent").map(|x| &x.e),
+                    Some(E::Bool(true))
+                );
                 let code = plain(args).nth(1).map(|x| codes(s, x)).unwrap_or_default();
                 let usual = match (kept, s.fw, s.methods.first().map(String::as_str)) {
                     (true, ..) => 301,
@@ -634,8 +744,13 @@ impl RubyBody<'_> {
                     (_, "grape", Some(_)) => 303,
                     _ => 302,
                 };
-                let set = s.drafts.iter().find_map(|d| d.mime.clone()).filter(|_| s.fw == "sinatra");
-                let mime = set.unwrap_or_else(|| if s.fw == "grape" { TEXT } else { HTML }.to_owned());
+                let set = s
+                    .drafts
+                    .iter()
+                    .find_map(|d| d.mime.clone())
+                    .filter(|_| s.fw == "sinatra");
+                let mime =
+                    set.unwrap_or_else(|| if s.fw == "grape" { TEXT } else { HTML }.to_owned());
                 let code = code.first().copied().unwrap_or(usual);
                 if s.fw == "grape" {
                     // It says what to answer and goes on.
@@ -647,7 +762,9 @@ impl RubyBody<'_> {
                 }
             }
             "send_file" | "stream" | "sendfile" => {
-                let mime = labelled(args, "type").and_then(|x| s.text(x)).map(|t| mime_of(&t));
+                let mime = labelled(args, "type")
+                    .and_then(|x| s.text(x))
+                    .map(|t| mime_of(&t));
                 let mime = mime.or_else(|| first.and_then(|x| ending(s, &x)));
                 s.answer(200, Some(mime.as_deref().unwrap_or(BYTES)), Some(binary()));
             }
@@ -662,7 +779,10 @@ impl RubyBody<'_> {
                     if labelled(args, "with").is_none() {
                         schema = self.value(s, &v);
                     }
-                    schema = model::object_schema(vec![(key.to_string(), schema)], vec![key.to_string()]);
+                    schema = model::object_schema(
+                        vec![(key.to_string(), schema)],
+                        vec![key.to_string()],
+                    );
                 }
                 s.set_schema(schema);
                 s.set_mime(JSON);
@@ -689,7 +809,11 @@ impl RubyBody<'_> {
             _ => 200,
         };
         if s.fw == "grape" {
-            for d in s.drafts.iter_mut().filter(|d| d.status.is_none() && !d.sent) {
+            for d in s
+                .drafts
+                .iter_mut()
+                .filter(|d| d.status.is_none() && !d.sent)
+            {
                 d.status = Some(code);
             }
         }
@@ -699,7 +823,10 @@ impl RubyBody<'_> {
 /// The type of the content in a map of headers.
 fn typed_as(s: &Scan<'_, '_>, x: &X) -> Option<String> {
     let E::Map(all) = &x.e else { return None };
-    let typed = |k: &X| s.text(k).is_some_and(|k| k.eq_ignore_ascii_case("content-type"));
+    let typed = |k: &X| {
+        s.text(k)
+            .is_some_and(|k| k.eq_ignore_ascii_case("content-type"))
+    };
     let (_, v) = all.iter().find(|(k, _)| typed(k))?;
     s.text(v).map(|v| mime_of(&v))
 }
@@ -713,7 +840,9 @@ fn given(args: &[Arg], line: u32) -> Option<X> {
 fn ending(s: &Scan<'_, '_>, x: &X) -> Option<String> {
     let x = s.origin(x);
     let last = match ask(&x) {
-        Some((Some(_), "join" | "new" | "open" | "expand_path", args)) => plain(args).last().cloned()?,
+        Some((Some(_), "join" | "new" | "open" | "expand_path", args)) => {
+            plain(args).last().cloned()?
+        }
         _ => x,
     };
     let name = match &last.e {
@@ -732,9 +861,7 @@ fn arg(x: &X) -> Arg {
 
 /// `Post.new.title`, to ask for the type of a column.
 fn member(model: &str, name: &str) -> X {
-    let mk = |e: E| {
-        Rc::new(crate::langs::tokens::syn::Ex { e, line: 0 })
-    };
+    let mk = |e: E| Rc::new(crate::langs::tokens::syn::Ex { e, line: 0 });
     let class = mk(E::Name(vec![Rc::from(model)], Vec::new()));
     let one = mk(E::Dot(Some(class), Rc::from("new"), Vec::new()));
     mk(E::Dot(Some(one), Rc::from(name), Vec::new()))
@@ -779,9 +906,30 @@ pub(super) fn mime_of(name: &str) -> String {
 
 /// Texts Rails and Rack know about a request.
 const ABOUT: &[&str] = &[
-    "request_method", "method", "path", "fullpath", "url", "original_url", "ip", "remote_ip", "host",
-    "user_agent", "content_type", "media_type", "scheme", "path_info", "query_string", "raw_post",
-    "referer", "referrer", "protocol", "subdomain", "domain", "request_id", "uuid", "base_url",
+    "request_method",
+    "method",
+    "path",
+    "fullpath",
+    "url",
+    "original_url",
+    "ip",
+    "remote_ip",
+    "host",
+    "user_agent",
+    "content_type",
+    "media_type",
+    "scheme",
+    "path_info",
+    "query_string",
+    "raw_post",
+    "referer",
+    "referrer",
+    "protocol",
+    "subdomain",
+    "domain",
+    "request_id",
+    "uuid",
+    "base_url",
 ];
 
 impl Body for RubyBody<'_> {
@@ -804,8 +952,13 @@ impl Body for RubyBody<'_> {
         if let E::Index(base, args) = &x.e {
             if matches!(ask(base), Some((None, "configuration", _))) {
                 let key = args.first().and_then(|a| s.text(&a.v))?;
-                let E::Map(all) = &self.config.as_ref()?.e else { return None };
-                let v = all.iter().find(|(k, _)| s.text(k).as_ref() == Some(&key)).map(|(_, v)| v)?;
+                let E::Map(all) = &self.config.as_ref()?.e else {
+                    return None;
+                };
+                let v = all
+                    .iter()
+                    .find(|(k, _)| s.text(k).as_ref() == Some(&key))
+                    .map(|(_, v)| v)?;
                 return Some(s.schema(v));
             }
             return Self::texts(s, base).then(maybe);
@@ -818,7 +971,9 @@ impl Body for RubyBody<'_> {
                 Self::way(s, on, 0).map(|_| text())
             }
             Some(_) if is_body(x) && name != "body" => Some(text()),
-            None if matches!(name, "action_name" | "controller_name" | "controller_path") => Some(text()),
+            None if matches!(name, "action_name" | "controller_name" | "controller_path") => {
+                Some(text())
+            }
             _ => None,
         }
     }
@@ -836,13 +991,25 @@ impl Body for RubyBody<'_> {
 
     fn give(&self, s: &mut Scan<'_, '_>, x: &X) {
         // `[200, { 'content-type' => 'text/plain' }, ['ok']]`
-        let triple = matches!(&x.e, E::List(all) if all.len() == 3 && matches!(all[1].e, E::Map(_)));
+        let triple =
+            matches!(&x.e, E::List(all) if all.len() == 3 && matches!(all[1].e, E::Map(_)));
         if s.fw == "rails" && !triple {
             return;
         }
         let decided = |name: &str| {
-            matches!(name, "halt" | "error!" | "redirect" | "send_file" | "present" | "stream" | "raise"
-                | "status" | "content_type" | "body")
+            matches!(
+                name,
+                "halt"
+                    | "error!"
+                    | "redirect"
+                    | "send_file"
+                    | "present"
+                    | "stream"
+                    | "raise"
+                    | "status"
+                    | "content_type"
+                    | "body"
+            )
         };
         if let Some((None, name, args)) = ask(x) {
             if decided(name) {
@@ -910,10 +1077,17 @@ impl Body for RubyBody<'_> {
         for t in pat.iter() {
             // `if request.post?`
             let asked = t.s.strip_suffix('?').filter(|_| t.k == K::Id);
-            let said = if on && t.k == K::Str { Some(&*t.s) } else { asked };
+            let said = if on && t.k == K::Str {
+                Some(&*t.s)
+            } else {
+                asked
+            };
             out.extend(said.and_then(method_name));
         }
-        if pat.iter().any(|t| t.is("!") || t.is("unless") || t.is("!=")) {
+        if pat
+            .iter()
+            .any(|t| t.is("!") || t.is("unless") || t.is("!="))
+        {
             out.clear();
         }
         out
@@ -923,7 +1097,10 @@ impl Body for RubyBody<'_> {
 impl RubyBody<'_> {
     /// The type of the content where nothing was said about it.
     fn typed(&self, s: &mut Scan<'_, '_>) {
-        let usual = self.mime.as_deref().unwrap_or(if self.json { JSON } else { HTML });
+        let usual = self
+            .mime
+            .as_deref()
+            .unwrap_or(if self.json { JSON } else { HTML });
         for d in s.drafts.iter_mut().filter(|d| d.mime.is_none() && !d.sent) {
             d.mime = Some(usual.to_owned());
         }

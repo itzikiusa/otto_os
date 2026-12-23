@@ -64,7 +64,11 @@ impl Py {
                     self.look(nd, crate::langs::script::TOO_LONG);
                     return Val::opaque(Some(nd));
                 }
-                let made = Val::list(items);
+                let made = if matches!(nd.kind(), "tuple" | "expression_list") {
+                    Val::tuple(items)
+                } else {
+                    Val::list(items)
+                };
                 if nd.is("tuple") && !self.following() {
                     self.keep_line(&made, nd);
                 }
@@ -86,7 +90,11 @@ impl Py {
                 let keys = nd.fields("subscript");
                 if let [only] = keys.as_slice() {
                     if only.is("slice") {
-                        return owner;
+                        return if self.following() {
+                            owner
+                        } else {
+                            self.part_of(&owner, only, scope)
+                        };
                     }
                     // A tuple in brackets is several keys.
                     if only.is("tuple") && !matches!(owner, Val::Map(_)) {
@@ -171,9 +179,7 @@ impl Py {
                         }
                         return old.clone();
                     }
-                    (_, operator) => {
-                        self.operate(&old, operator.trim_end_matches('='), &more, nd)
-                    }
+                    (_, operator) => self.operate(&old, operator.trim_end_matches('='), &more, nd),
                 };
                 self.assign(&left, val.clone(), scope);
                 val
@@ -248,7 +254,18 @@ impl Py {
                     .kids()
                     .first()
                     .map_or(Val::Nothing, |v| self.eval(v, scope));
-                self.give(val);
+                // yield from more()
+                let whole = nd
+                    .text()
+                    .strip_prefix("yield")
+                    .is_some_and(|t| t.trim_start().starts_with("from "));
+                match self
+                    .known_items(&val)
+                    .filter(|_| whole && !self.following())
+                {
+                    Some(items) => items.into_iter().for_each(|one| self.give(one)),
+                    None => self.give(val),
+                }
                 Val::opaque(Some(nd))
             }
             "list_comprehension" | "set_comprehension" | "generator_expression" => {
@@ -436,7 +453,9 @@ impl Py {
                 return Val::joined_list(all);
             }
             // Only a text can be added to a text.
-            ("+", Val::Str(_), Val::Sym(_)) | ("+", Val::Sym(_), Val::Str(_)) if self.following() => {
+            ("+", Val::Str(_), Val::Sym(_)) | ("+", Val::Sym(_), Val::Str(_))
+                if self.following() =>
+            {
                 return Val::shaped(string_schema());
             }
             // However often it is repeated, the items stay the same.
@@ -480,7 +499,9 @@ impl Py {
                         || v.as_call().is_some()
                 };
                 // Q objects and permissions are joined with | too.
-                let query = left.origin().is_some_and(|(p, _)| p == "django" || p == "rest_framework");
+                let query = left
+                    .origin()
+                    .is_some_and(|(p, _)| p == "django" || p == "rest_framework");
                 if is_type(left) && is_type(right) && !query {
                     return union_of(vec![left.clone(), right.clone()]);
                 }
@@ -501,6 +522,11 @@ impl Py {
             }
             _ => {}
         }
+        if operator == "+" {
+            if let Some(list) = self.with_unread(left, right, nd) {
+                return list;
+            }
+        }
         if let (Val::Router(router), "+") = (left, operator) {
             self.router_grow(router, right, nd);
             return left.clone();
@@ -517,7 +543,9 @@ impl Py {
                 Val::shaped(json!({ "type": a }))
             }
             (Some(a), _, Some(b))
-                if [&a, &b].iter().all(|k| matches!(k.as_str(), "integer" | "number")) =>
+                if [&a, &b]
+                    .iter()
+                    .all(|k| matches!(k.as_str(), "integer" | "number")) =>
             {
                 Val::shaped(json!({"type": "number"}))
             }
@@ -566,7 +594,10 @@ impl Py {
         if !name.eq_ignore_ascii_case("authorization") {
             return;
         }
-        let text = other.as_str().unwrap_or_else(|| code.text().to_owned()).to_ascii_lowercase();
+        let text = other
+            .as_str()
+            .unwrap_or_else(|| code.text().to_owned())
+            .to_ascii_lowercase();
         let scheme = if text.contains("bearer ") {
             Scheme::Bearer
         } else if text.contains("basic ") {
@@ -590,7 +621,10 @@ impl Py {
         let b = self.eval(right, scope);
         let negative = matches!(operator.as_str(), "!=" | "not in" | "is not");
         // A parameter of the path is always there.
-        if matches!((&b, operator.as_str()), (Val::Null, "is" | "is not" | "==" | "!=")) {
+        if matches!(
+            (&b, operator.as_str()),
+            (Val::Null, "is" | "is not" | "==" | "!=")
+        ) {
             let there = self.shared.borrow().get("local:%there").map(|l| l.items());
             if there.is_some_and(|l| l.iter().any(|v| v.address() == a.address())) {
                 return Val::Bool(negative);
@@ -628,10 +662,14 @@ impl Py {
                 _ => boolean(),
             };
         }
-        if let (Some(same), "==" | "!=" | "in" | "not in") = (self.segment_is(&a, &b), operator.as_str()) {
+        if let (Some(same), "==" | "!=" | "in" | "not in") =
+            (self.segment_is(&a, &b), operator.as_str())
+        {
             return Val::Bool(same != negative);
         }
-        if matches!((&a, &b), (Val::Null, Val::Null)) && self.shared.borrow().contains_key("local:%bare") {
+        if matches!((&a, &b), (Val::Null, Val::Null))
+            && self.shared.borrow().contains_key("local:%bare")
+        {
             return Val::Bool(!negative);
         }
         let known = match operator.as_str() {
@@ -644,9 +682,10 @@ impl Py {
                 {
                     Some(same(&a, &b))
                 }
-                (Val::Func(_) | Val::Class(_) | Val::List(_) | Val::Map(_) | Val::Module(_), Val::Null) => {
-                    Some(false)
-                }
+                (
+                    Val::Func(_) | Val::Class(_) | Val::List(_) | Val::Map(_) | Val::Module(_),
+                    Val::Null,
+                ) => Some(false),
                 (Val::Class(x), Val::Class(y)) => Some(Rc::ptr_eq(x, y)),
                 _ => None,
             },
@@ -660,6 +699,12 @@ impl Py {
                         .then(|| items.iter().any(|i| same(i, &a)))
                 }
                 (Val::Str(x), Val::Map(map)) if !map.open.get() => Some(map.get(x).is_some()),
+                // What the environment may set is read as if it was not set.
+                (_, of)
+                    if !self.following() && of.ext_name() == Some(("os", "environ".to_owned())) =>
+                {
+                    Some(false)
+                }
                 // 'name' in data only looks; it is not a value yet.
                 _ => None,
             },
@@ -693,7 +738,10 @@ impl Py {
                 let module = self.module_at(*id);
                 match name {
                     "__name__" => {
-                        let dotted = module.rel.trim_end_matches(".py").trim_end_matches("/__init__");
+                        let dotted = module
+                            .rel
+                            .trim_end_matches(".py")
+                            .trim_end_matches("/__init__");
                         return Val::str(dotted.replace('/', "."));
                     }
                     "__path__" => {
@@ -720,6 +768,11 @@ impl Py {
                 if name == "__class__" {
                     return Val::Class(Rc::clone(&inst.class));
                 }
+                if name == "__dict__" {
+                    let mut own = inst.props.borrow().clone();
+                    own.push(("%self".to_owned(), owner.clone()));
+                    return Val::map(own);
+                }
                 if let Some(func) = inst.class.find_method(name) {
                     let own = super::interp::bound(&func, owner);
                     return if is_property(&func) {
@@ -728,13 +781,27 @@ impl Py {
                         own
                     };
                 }
+                let router = owner.entry("%router").and_then(|r| r.as_router());
+                // class Shop(Flask): config: ShopConfig only says what is in it.
+                if let Some(router) = &router {
+                    if let Some(val) = inst.class.find_fixed(name) {
+                        return val;
+                    }
+                    let own = self.router_get(router, name, at);
+                    if own.as_member().is_none() {
+                        return own;
+                    }
+                }
+                if let Some(val) = self.setting_held(&inst.class, name, at) {
+                    return val;
+                }
                 if let Some(val) = self.object_get(owner, &inst.class, name) {
                     return val;
                 }
                 if let Some(val) = inst.class.find_fixed(name) {
                     return val;
                 }
-                if let Some(router) = owner.entry("%router").and_then(|r| r.as_router()) {
+                if let Some(router) = router {
                     return self.router_get(&router, name, at);
                 }
                 Val::member(owner.clone(), name, at)
@@ -744,9 +811,10 @@ impl Py {
                     return Val::str(&class.name);
                 }
                 if let Some(func) = class.find_method(name) {
-                    let of_class = func.decorators.iter().any(|(d, _)| {
-                        d.ext_name() == Some(("builtins", "classmethod".to_owned()))
-                    });
+                    let of_class = func
+                        .decorators
+                        .iter()
+                        .any(|(d, _)| d.ext_name() == Some(("builtins", "classmethod".to_owned())));
                     return if of_class {
                         super::interp::bound(&func, owner)
                     } else {
@@ -778,9 +846,9 @@ impl Py {
                     .collect();
                 Val::one_of(found)
             }
-            Val::Map(map) if map.get("%row").is_some() => {
-                map.get(name).unwrap_or_else(|| Val::member(owner.clone(), name, at))
-            }
+            Val::Map(map) if map.get("%row").is_some() => map
+                .get(name)
+                .unwrap_or_else(|| Val::member(owner.clone(), name, at)),
             // response.headers["Content-Type"] = ...
             Val::Map(map) if name == "headers" && map.get("%reply").is_some() => {
                 map.get(name).unwrap_or_else(|| {
@@ -790,17 +858,36 @@ impl Py {
                 })
             }
             // app.url_map.converters, app.router_options.converters
-            Val::Map(map) if name == "converters" => {
-                map.get(name).unwrap_or_else(|| Val::member(owner.clone(), name, at))
-            }
+            Val::Map(map) if name == "converters" => map
+                .get(name)
+                .unwrap_or_else(|| Val::member(owner.clone(), name, at)),
             Val::Int(_) | Val::Str(_) if name == "value" => owner.clone(),
+            // pkgutil.ModuleInfo(module_finder, name, ispkg)
+            Val::List(items) if matches!(name, "name" | "ispkg") && items.borrow().len() == 3 => {
+                items
+                    .borrow()
+                    .get(if name == "name" { 1 } else { 2 })
+                    .cloned()
+                    .unwrap_or(Val::Nothing)
+            }
+            Val::Str(text) if self.path_part(text, name).is_some() => {
+                self.path_part(text, name).unwrap_or(Val::Nothing)
+            }
             // The name of a member, or the parts of a file name.
-            Val::Str(_) if matches!(name, "name" | "stem" | "suffix") => Val::shaped(string_schema()),
+            Val::Str(_) if matches!(name, "name" | "stem" | "suffix") => {
+                Val::shaped(string_schema())
+            }
             _ => Val::member(owner.clone(), name, at),
         }
     }
 
     fn get_sym(&self, owner: &Val, sym: &Sym, name: &str, at: Option<&Nd>) -> Val {
+        if !self.set_on.borrow().is_empty() {
+            let key = (owner.address(), name.to_owned());
+            if let Some((_, val)) = self.set_on.borrow().get(&key) {
+                return val.clone();
+            }
+        }
         match &sym.kind {
             SymKind::Http(what) => return self.http_get(what, name, at),
             SymKind::Ext { pkg, path } => {
@@ -814,7 +901,13 @@ impl Py {
                 if pkg == "%late" {
                     return Val::opaque(at);
                 }
-                if matches!(pkg.as_str(), "flask" | "quart") && path.len() == 1 && path[0] == "current_app" {
+                if pkg == "os" && name == "sep" {
+                    return Val::str("/");
+                }
+                if matches!(pkg.as_str(), "flask" | "quart")
+                    && path.len() == 1
+                    && path[0] == "current_app"
+                {
                     if let Some(app) = self.own_app() {
                         return self.get(&app, name, at);
                     }
@@ -853,11 +946,43 @@ impl Py {
         Val::member(owner.clone(), name, at)
     }
 
+    /// TABLE[request.method]: the keys are the methods that are answered.
+    fn by_method(&self, table: &Val) -> Option<Val> {
+        let rows: Vec<(String, Val)> = table
+            .entries()
+            .into_iter()
+            .filter(|(key, _)| super::routers::verb(key).is_some())
+            .map(|(key, val)| (key.to_uppercase(), val))
+            .collect();
+        if rows.is_empty() || !self.following() {
+            return None;
+        }
+        self.note(|r| {
+            for (key, _) in &rows {
+                if !r.methods.contains(key) {
+                    r.methods.push(key.clone());
+                }
+            }
+        });
+        Some(match self.method_now() {
+            Some(now) => rows
+                .into_iter()
+                .find(|(key, _)| *key == now)
+                .map_or(Val::Null, |(_, val)| val),
+            None => Val::one_of(rows.into_iter().map(|(_, val)| val).collect()),
+        })
+    }
+
     /// owner[key]
     pub fn item(&self, owner: &Val, mut keys: Vec<Val>, nd: &Nd) -> Val {
         let first = keys.first().cloned().unwrap_or(Val::Nothing);
         if self.segment_in(owner, &first) {
             return Val::Nothing;
+        }
+        if first.as_http() == Some(&Http::Method) && matches!(owner, Val::Map(_)) {
+            if let Some(found) = self.by_method(owner) {
+                return found;
+            }
         }
         match owner {
             Val::Map(map) => match first.display().or_else(|| {
@@ -880,6 +1005,12 @@ impl Py {
                 None => self.element_of(owner),
             },
             Val::Class(_) => generic(owner, keys, nd),
+            // api.urls of Django Ninja is (patterns, "ninja", name).
+            Val::Router(router)
+                if router.framework == "django-ninja" && first.as_int() == Some(0) =>
+            {
+                owner.clone()
+            }
             Val::Str(_) => Val::shaped(string_schema()),
             Val::Inst(inst) => match (owner.entry("%router"), first.as_str()) {
                 _ if inst.class.find_method("__getitem__").is_some() => {
@@ -889,9 +1020,9 @@ impl Py {
                     let items = owner.entry("%items").unwrap_or(Val::Nothing);
                     self.item(&items, vec![first], nd)
                 }
-                (Some(Val::Router(router)), Some(key)) => router
-                    .prop(&key)
-                    .unwrap_or_else(|| Val::opaque(Some(nd))),
+                (Some(Val::Router(router)), Some(key)) => {
+                    router.prop(&key).unwrap_or_else(|| Val::opaque(Some(nd)))
+                }
                 _ => Val::opaque(Some(nd)),
             },
             Val::Router(router) => match super::around::place_key(&first) {
@@ -918,7 +1049,7 @@ impl Py {
                 if let Some((pkg, path)) = owner.ext_name() {
                     if pkg == "os" && path == "environ" {
                         return match first.as_str() {
-                            Some(name) => env(&name, nd),
+                            Some(name) => self.outside_value(&name, Some(nd)),
                             None => Val::opaque(Some(nd)),
                         };
                     }
@@ -978,7 +1109,9 @@ impl Py {
                 let known = owner.entry("%items");
                 let items = known.clone().unwrap_or_else(|| Val::map(Vec::new()));
                 if known.is_none() {
-                    inst.props.borrow_mut().push(("%items".to_owned(), items.clone()));
+                    inst.props
+                        .borrow_mut()
+                        .push(("%items".to_owned(), items.clone()));
                 }
                 self.set_item(&items, key, val);
             }
@@ -1005,7 +1138,11 @@ impl Py {
 
     pub fn index(&self, val: &Val, i: usize) -> Val {
         match val {
-            Val::List(items) => items.borrow().get(i).cloned().unwrap_or_else(|| Val::opaque(None)),
+            Val::List(items) => items
+                .borrow()
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| Val::opaque(None)),
             Val::OneOf(all) => Val::one_of(
                 all.iter()
                     .filter(|v| matches!(v, Val::List(_)))
@@ -1014,9 +1151,11 @@ impl Py {
             ),
             Val::Sym(_) => self.element_of(val),
             // A row of single columns
-            Val::Map(map) if map.get("%row").is_some() => {
-                map.items.borrow().get(i).map_or_else(|| Val::opaque(None), |(_, v)| v.clone())
-            }
+            Val::Map(map) if map.get("%row").is_some() => map
+                .items
+                .borrow()
+                .get(i)
+                .map_or_else(|| Val::opaque(None), |(_, v)| v.clone()),
             _ => Val::opaque(None),
         }
     }
@@ -1032,6 +1171,15 @@ impl Py {
                     .map(|(k, _)| Val::str(k))
                     .collect(),
             ),
+            Val::Sym(_) if !self.following() => self.bottle_routes(val),
+            // [*routes, *more]: a table is put in as a whole.
+            Val::Router(router) if router.prop("%table").is_some() => Some(vec![val.clone()]),
+            // urlpatterns += router.urls
+            Val::Router(_) | Val::Inst(_)
+                if self.as_router(val).is_some_and(|r| r.framework == "drf") =>
+            {
+                Some(vec![Val::Router(self.as_router(val)?)])
+            }
             Val::Class(class) if self.is_enum(class) => Some(
                 self.enum_values(class)
                     .into_iter()
@@ -1054,7 +1202,10 @@ impl Py {
             Val::Sym(sym) => match &sym.ty {
                 Some(Ty::Schema(schema)) => {
                     let whole = self.settled(schema);
-                    match whole.get("items").or_else(|| whole.get("additionalProperties")) {
+                    match whole
+                        .get("items")
+                        .or_else(|| whole.get("additionalProperties"))
+                    {
                         Some(inner) if inner.is_object() => Val::shaped(inner.clone()),
                         _ => Val::opaque(None),
                     }
@@ -1070,6 +1221,12 @@ impl Py {
                     }
                     SymKind::Http(Http::Field(slot, ref key)) if key == READER => {
                         Val::http(Http::Field(slot, PART.to_owned()))
+                    }
+                    // for route in router.routes
+                    SymKind::Member { ref of, ref name }
+                        if name == "routes" && self.as_router(of).is_some() =>
+                    {
+                        Val::member(val.clone(), super::routers::ONE_ROUTE, None)
                     }
                     _ => Val::opaque(None),
                 },
@@ -1102,6 +1259,56 @@ impl Py {
         }
     }
 
+    /// name[:-3], rule[1:] and the like, where both are known.
+    fn part_of(&self, owner: &Val, slice: &Nd, scope: &Rc<Scope>) -> Val {
+        let text = slice.text();
+        let len = match owner {
+            Val::Str(whole) => whole.chars().count(),
+            Val::List(items) => items.borrow().len(),
+            _ => return owner.clone(),
+        } as i64;
+        let ends: Vec<Option<i64>> = slice
+            .kids()
+            .iter()
+            .map(|k| self.eval(k, scope).as_int())
+            .collect();
+        let (from, to) = match (
+            ends.as_slice(),
+            text.trim_start().starts_with(':'),
+            text.matches(':').count(),
+        ) {
+            ([], _, 1) => (Some(0), Some(len)),
+            ([to], true, 1) => (Some(0), *to),
+            ([from], false, 1) => (*from, Some(len)),
+            ([from, to], false, 1) => (*from, *to),
+            _ => (None, None),
+        };
+        let (Some(from), Some(to)) = (from, to) else {
+            // The order and the number do not matter for most uses.
+            return if matches!(owner, Val::Str(_)) {
+                Val::opaque(Some(slice))
+            } else {
+                owner.clone()
+            };
+        };
+        let place = |i: i64| (if i < 0 { i + len } else { i }).clamp(0, len) as usize;
+        let (from, to) = (place(from), place(to));
+        let count = to.saturating_sub(from);
+        match owner {
+            Val::Str(whole) => Val::str(whole.chars().skip(from).take(count).collect::<String>()),
+            Val::List(items) => Val::list(
+                items
+                    .borrow()
+                    .iter()
+                    .skip(from)
+                    .take(count)
+                    .cloned()
+                    .collect(),
+            ),
+            _ => owner.clone(),
+        }
+    }
+
     // ----- Calls -----
 
     fn call(&self, nd: &Nd, scope: &Rc<Scope>) -> Val {
@@ -1122,9 +1329,11 @@ impl Py {
             .as_ref()
             .map(|l| self.arguments(l, scope))
             .unwrap_or_default();
-        if let (true, Some(list), [a, b]) =
-            (callee.text().ends_with("compare_digest"), &list, given.args.as_slice())
-        {
+        if let (true, Some(list), [a, b]) = (
+            callee.text().ends_with("compare_digest"),
+            &list,
+            given.args.as_slice(),
+        ) {
             self.login_by_hand(a, b, list);
             self.login_by_hand(b, a, list);
         }
@@ -1132,14 +1341,38 @@ impl Py {
             let Some(object) = callee.field("object") else {
                 return Val::opaque(Some(nd));
             };
+            if let Some(val) = self.plugin_hook(&callee, &given) {
+                return val;
+            }
             let owner = self.eval(&object, scope);
             let name = callee.field_text("attribute");
+            // app.url_map.add(Rule('/a', endpoint='a'))
+            if name == "add"
+                && !self.following()
+                && object.is("attribute")
+                && object.field_text("attribute") == "url_map"
+            {
+                let app = object.field("object").map(|o| self.eval(&o, scope));
+                if let Some(app) = app.and_then(|a| self.as_router(&a)) {
+                    self.rule_added(&app, given.args.first(), nd);
+                    return Val::Null;
+                }
+            }
             if self.following() {
                 return self.call_method(&owner, &name, given, Some(nd));
             }
             let before = self.count.get();
             let val = self.call_method(&owner, &name, given.clone(), Some(nd));
             if self.count.get() == before {
+                let class = match &owner {
+                    Val::Inst(inst) => Some(Rc::clone(&inst.class)),
+                    Val::Class(class) => Some(Rc::clone(class)),
+                    _ => None,
+                };
+                if class.is_some_and(|c| c.find_method(&name).is_some()) {
+                    let key = format!("own:{}:{}", nd.f.rel, nd.line());
+                    self.shared.borrow_mut().insert(key, Val::Bool(true));
+                }
                 self.generic_call(&owner, &name, &given, nd);
             }
             return val;
@@ -1159,7 +1392,10 @@ impl Py {
             Val::Inst(inst) => inst.class.line_up(),
             _ => owner.line_up(),
         };
-        let after = line.iter().position(|c| Rc::ptr_eq(c, &owner)).map_or(1, |i| i + 1);
+        let after = line
+            .iter()
+            .position(|c| Rc::ptr_eq(c, &owner))
+            .map_or(1, |i| i + 1);
         for class in line.iter().skip(after) {
             if let Some(func) = class.method(name) {
                 return self.call_func(&func, given, Some(this), at);
@@ -1170,6 +1406,15 @@ impl Py {
                 self.construct_base(inst, &owner, given, at);
             }
             return Val::Nothing;
+        }
+        if name == "__new__" {
+            // The class a metaclass is making
+            if let Some(made) = self.shared.borrow().get("%making").cloned() {
+                return made;
+            }
+        }
+        if let Some(Val::Router(router)) = this.entry("%router").filter(|_| !self.following()) {
+            return self.router_call(&router, name, given, at);
         }
         if let Val::Inst(inst) = &this {
             let class = Rc::clone(&inst.class);
@@ -1185,8 +1430,21 @@ impl Py {
                 if map.get("%super").is_some() {
                     return self.super_call(owner, name, given, at);
                 }
+                if let Some(val) = self.match_call(owner, name, &given) {
+                    return val;
+                }
                 if map.get("%query").is_some() {
                     return self.query_call(owner, name, given, at);
+                }
+                if map.get(super::routers::CONFIG).is_some() {
+                    let rel = at.map(|nd| nd.f.rel.as_str());
+                    if let Some(val) = self.config_call(map, name, &given, rel) {
+                        return val;
+                    }
+                }
+                if let ("load" | "resolve", Some(entry)) = (name, map.get("%entry")) {
+                    let found = entry.as_str().and_then(|e| self.pyramid_name(&e, at));
+                    return found.unwrap_or_else(|| Val::opaque(at));
                 }
                 if map.get("%reply").is_some() {
                     return self.reply_call(owner, name);
@@ -1212,28 +1470,49 @@ impl Py {
                     "setdefault" => {
                         let key = given.args.first().and_then(Val::display);
                         self.touch(owner, key.as_deref(), given.args.get(1));
+                        if let (Some(key), Some(val)) = (key, given.args.get(1)) {
+                            if map.get(&key).is_none() {
+                                map.set(&key, val.clone());
+                            }
+                        }
                     }
                     _ => {}
                 }
                 match name {
                     "get" | "pop" | "setdefault" => {
                         let key = given.args.first();
+                        if key.is_some_and(|k| k.as_http() == Some(&Http::Method)) {
+                            if let Some(found) = self.by_method(owner) {
+                                return found;
+                            }
+                        }
                         let known = key.is_some_and(|k| {
-                            k.display().is_some() || k.origin().is_some() || matches!(k, Val::Class(_) | Val::List(_))
+                            k.display().is_some()
+                                || k.origin().is_some()
+                                || matches!(k, Val::Class(_) | Val::List(_))
                         });
                         if !known && self.following() {
                             // Any of the rows
-                            let rows: Vec<Val> = owner.entries().into_iter().map(|(_, v)| v).collect();
-                            return if rows.is_empty() { Val::opaque(at) } else { Val::one_of(rows) };
-                        }
-                        let found = key.map(key_text).and_then(|k| map.get(&k));
-                        found
-                            .or_else(|| given.get(1, "default"))
-                            .unwrap_or(if map.open.get() {
+                            let rows: Vec<Val> =
+                                owner.entries().into_iter().map(|(_, v)| v).collect();
+                            return if rows.is_empty() {
                                 Val::opaque(at)
                             } else {
-                                Val::Null
-                            })
+                                Val::one_of(rows)
+                            };
+                        }
+                        let found = key.map(key_text).and_then(|k| map.get(&k));
+                        let default = given.get(1, "default").filter(|d| {
+                            // Without the whole table nobody knows that it is off.
+                            !map.open.get()
+                                || self.following()
+                                || !matches!(d, Val::Null | Val::Bool(false))
+                        });
+                        found.or(default).unwrap_or(if map.open.get() {
+                            Val::opaque(at)
+                        } else {
+                            Val::Null
+                        })
                     }
                     "items" => Val::list(
                         owner
@@ -1242,12 +1521,21 @@ impl Py {
                             .map(|(k, v)| Val::list(vec![Val::str(k), v]))
                             .collect(),
                     ),
-                    "keys" => {
-                        Val::list(owner.entries().iter().map(|(k, _)| Val::str(k)).collect())
-                    }
+                    "keys" => Val::list(owner.entries().iter().map(|(k, _)| Val::str(k)).collect()),
                     "values" => Val::list(owner.entries().into_iter().map(|(_, v)| v).collect()),
                     "copy" => Val::map(owner.entries()),
                     "update" => {
+                        // self.__dict__.update(...) sets attributes.
+                        if let Some(object) = map.get("%self") {
+                            let more = given
+                                .args
+                                .iter()
+                                .flat_map(Val::entries)
+                                .chain(given.named.iter().cloned());
+                            for (key, val) in more {
+                                self.set(&object, &key, val);
+                            }
+                        }
                         for arg in &given.args {
                             match arg {
                                 Val::Map(other) => {
@@ -1303,18 +1591,32 @@ impl Py {
                         }
                         Some(more) => list.borrow_mut().extend(more),
                         None => {
-                            let one = self.element_of(more);
+                            let whole = at.and_then(|nd| self.with_unread(owner, more, nd));
+                            let one = match whole.map(|w| w.items()) {
+                                Some(items) => items.last().cloned().unwrap_or(Val::Nothing),
+                                None => self.element_of(more),
+                            };
                             list.borrow_mut().push(one);
                         }
                     },
                     ("copy", _) => return Val::list(list.borrow().clone()),
+                    ("intersection" | "union" | "difference", Some(more)) if !self.following() => {
+                        return match self.known_items(more) {
+                            Some(more) => super::settings::of_sets(name, &list.borrow(), &more)
+                                .unwrap_or_else(|| Val::opaque(at)),
+                            None => Val::opaque(at),
+                        };
+                    }
                     ("pop", _) => return self.element_of(owner),
                     ("index" | "count", _) => return Val::shaped(json!({"type": "integer"})),
                     _ => {}
                 }
                 Val::Null
             }
-            Val::Str(text) => self.text_method(text, name, &given, at),
+            Val::Str(text) => match self.path_method(text, name, &given) {
+                Some(done) => done,
+                None => self.text_method(text, name, &given, at),
+            },
             _ => {
                 self.outside(&given);
                 Val::opaque(at)
@@ -1344,35 +1646,64 @@ impl Py {
                 }
                 _ => Val::opaque(at),
             },
-            "removeprefix" => Val::str(first.as_deref().and_then(|p| text.strip_prefix(p)).unwrap_or(text)),
-            "removesuffix" => Val::str(first.as_deref().and_then(|p| text.strip_suffix(p)).unwrap_or(text)),
+            "removeprefix" => Val::str(
+                first
+                    .as_deref()
+                    .and_then(|p| text.strip_prefix(p))
+                    .unwrap_or(text),
+            ),
+            "removesuffix" => Val::str(
+                first
+                    .as_deref()
+                    .and_then(|p| text.strip_suffix(p))
+                    .unwrap_or(text),
+            ),
             "startswith" | "endswith" => match first {
                 Some(part) if name == "startswith" => Val::Bool(text.starts_with(&part)),
                 Some(part) => Val::Bool(text.ends_with(&part)),
                 None => boolean(),
             },
-            "split" => {
-                let parts: Vec<Val> = match first {
-                    Some(sep) if !sep.is_empty() => text.split(&sep).map(Val::str).collect(),
-                    _ => text.split_whitespace().map(Val::str).collect(),
+            "split" | "rsplit" => {
+                let most = given.get(1, "maxsplit").and_then(|m| m.as_int());
+                let most = most.and_then(|m| usize::try_from(m).ok());
+                let parts: Vec<&str> = match (&first, most) {
+                    (Some(sep), None) if !sep.is_empty() => text.split(sep.as_str()).collect(),
+                    (Some(sep), Some(most)) if !sep.is_empty() && name == "split" => {
+                        text.splitn(most + 1, sep.as_str()).collect()
+                    }
+                    (Some(sep), Some(most)) if !sep.is_empty() => {
+                        let mut parts: Vec<&str> = text.rsplitn(most + 1, sep.as_str()).collect();
+                        parts.reverse();
+                        parts
+                    }
+                    _ => text.split_whitespace().collect(),
                 };
-                Val::list(parts)
+                Val::list(parts.into_iter().map(Val::str).collect())
             }
             "join" => {
                 let items = given.args.first().map(Val::items).unwrap_or_default();
                 let texts: Option<Vec<String>> = items.iter().map(Val::as_str).collect();
                 match texts {
-                    Some(texts) if fits(texts.len(), text.len()) && fits(1, texts.iter().map(String::len).sum()) => {
+                    Some(texts)
+                        if fits(texts.len(), text.len())
+                            && fits(1, texts.iter().map(String::len).sum()) =>
+                    {
                         Val::str(texts.join(text))
                     }
                     _ => Val::shaped(string_schema()),
                 }
             }
-            "format" => match format_text(text, given) {
-                Some(done) => Val::str(done),
-                None if self.following() => Val::shaped(string_schema()),
-                None => Val::opaque(at),
-            },
+            "format" | "format_map" => {
+                let table = Given {
+                    args: Vec::new(),
+                    named: given.args.first().map(Val::entries).unwrap_or_default(),
+                };
+                match format_text(text, if name == "format" { given } else { &table }) {
+                    Some(done) => Val::str(done),
+                    None if self.following() => Val::shaped(string_schema()),
+                    None => Val::opaque(at),
+                }
+            }
             "encode" | "decode" => Val::str(text),
             "isdigit" | "isnumeric" | "isdecimal" => {
                 Val::Bool(!text.is_empty() && text.chars().all(char::is_numeric))
@@ -1395,14 +1726,18 @@ impl Py {
             "model_dump" | "dict" | "copy" | "model_copy" | "deepcopy" | "to_dict" | "_asdict" => {
                 return owner.clone()
             }
-            "json" | "model_dump_json" => return Val::map(vec![("%json".to_owned(), owner.clone())]),
+            "json" | "model_dump_json" => {
+                return Val::map(vec![("%json".to_owned(), owner.clone())])
+            }
             "isoformat" => {
                 let whole = self.settled(&schema);
                 let format = whole.get("format").cloned().unwrap_or(json!("date-time"));
                 return Val::shaped(json!({"type": "string", "format": format}));
             }
             "timestamp" | "total_seconds" => return Val::shaped(json!({"type": "number"})),
-            "isoweekday" | "weekday" | "toordinal" => return Val::shaped(json!({"type": "integer"})),
+            "isoweekday" | "weekday" | "toordinal" => {
+                return Val::shaped(json!({"type": "integer"}))
+            }
             "date" => return Val::shaped(json!({"type": "string", "format": "date"})),
             "most_common" => {
                 let pair = json!({"type": "array", "items": {}});
@@ -1440,7 +1775,9 @@ impl Py {
                 }
             }
             // credentials = await bearer(request)
-            Some((pkg, _)) if pkg == "fastapi" && callee.as_call().is_some() && self.following() => {
+            Some((pkg, _))
+                if pkg == "fastapi" && callee.as_call().is_some() && self.following() =>
+            {
                 if let Some(val) = self.security_by_hand(callee) {
                     return val;
                 }
@@ -1451,6 +1788,15 @@ impl Py {
                 }
             }
             _ => {}
+        }
+        if let Some(val) = self.compiled_call(callee, &given, at) {
+            return val;
+        }
+        if let Some(val) = self
+            .env_call(callee, &given, at)
+            .or_else(|| self.pyramid_outside(callee, &given, at))
+        {
+            return val;
         }
         if let Some((pkg, name)) = callee.ext_name() {
             let pkg = pkg.to_owned();
@@ -1477,6 +1823,9 @@ impl Py {
             return Val::call(callee.clone(), given.args, given.named, at);
         }
         if let Some((of, name)) = callee.as_member() {
+            if let Some(val) = self.extension_call(of, name, &given, at) {
+                return val;
+            }
             // int-like and text methods of values that are not known.
             if let Some(val) = self.member_call(of, name, &given, at) {
                 return val;
@@ -1509,7 +1858,9 @@ impl Py {
                     if !text {
                         return val;
                     }
-                    self.shared.borrow_mut().insert(super::types::text_key(*slot, key), Val::Null);
+                    self.shared
+                        .borrow_mut()
+                        .insert(super::types::text_key(*slot, key), Val::Null);
                     return Val::Sym(Rc::new(Sym {
                         kind: SymKind::Http(Http::Field(*slot, key.clone())),
                         at: None,
@@ -1521,9 +1872,7 @@ impl Py {
                         text.parse().map_or_else(|_| Val::opaque(at), Val::Int)
                     }
                     (Val::Int(_), "int") | (Val::Num(_), "float") => val,
-                    (_, "bool") if val.truthy().is_some() => {
-                        Val::Bool(val.truthy() == Some(true))
-                    }
+                    (_, "bool") if val.truthy().is_some() => Val::Bool(val.truthy() == Some(true)),
                     _ => Val::shaped(json!({ "type": kind })),
                 }
             }
@@ -1532,7 +1881,11 @@ impl Py {
                 None => {
                     if let Some(Http::Field(..)) = val.as_http() {
                         let turned = val.as_sym().is_some_and(|s| s.ty.is_some());
-                        return if turned { Val::shaped(string_schema()) } else { val };
+                        return if turned {
+                            Val::shaped(string_schema())
+                        } else {
+                            val
+                        };
                     }
                     let format = self.schema_of(&val).get("format").cloned();
                     match format {
@@ -1547,6 +1900,7 @@ impl Py {
             ("str", None) => Val::str(""),
             ("len", Some(val)) => match &val {
                 Val::List(items) if !self.following() => Val::Int(items.borrow().len() as i64),
+                Val::Str(text) if !self.following() => Val::Int(text.chars().count() as i64),
                 _ => Val::shaped(json!({"type": "integer"})),
             },
             ("id" | "hash", _) => Val::shaped(json!({"type": "integer"})),
@@ -1579,15 +1933,17 @@ impl Py {
                     self.element_of(&val)
                 }
             }
-            ("list" | "tuple" | "set" | "frozenset" | "sorted" | "reversed" | "iter", Some(val)) => {
-                match self.known_items(&val) {
-                    Some(items) => Val::list(items),
-                    None => {
-                        let one = self.element_of(&val);
-                        Val::shaped(json!({"type": "array", "items": self.schema_of(&one)}))
-                    }
+            (
+                "list" | "tuple" | "set" | "frozenset" | "sorted" | "reversed" | "iter",
+                Some(val),
+            ) => match self.known_items(&val) {
+                Some(items) if name == "tuple" => Val::tuple(items),
+                Some(items) => Val::list(items),
+                None => {
+                    let one = self.element_of(&val);
+                    Val::shaped(json!({"type": "array", "items": self.schema_of(&one)}))
                 }
-            }
+            },
             ("list" | "tuple" | "set", None) => Val::list(Vec::new()),
             ("dict", first) => {
                 let mut items = Vec::new();
@@ -1606,7 +1962,9 @@ impl Py {
                         }
                     }
                     Some(other) => {
-                        if let Some(what @ (Http::Query | Http::Headers | Http::Cookies)) = other.as_http() {
+                        if let Some(what @ (Http::Query | Http::Headers | Http::Cookies)) =
+                            other.as_http()
+                        {
                             self.whole_part(what);
                             return Val::shaped(json!({
                                 "type": "object",
@@ -1653,7 +2011,10 @@ impl Py {
                 let lists: Vec<Vec<Val>> = given
                     .args
                     .iter()
-                    .map(|a| self.known_items(a).unwrap_or_else(|| vec![self.element_of(a)]))
+                    .map(|a| {
+                        self.known_items(a)
+                            .unwrap_or_else(|| vec![self.element_of(a)])
+                    })
                     .collect();
                 let least = lists.iter().map(Vec::len).min().unwrap_or(0);
                 Val::list(
@@ -1696,9 +2057,15 @@ impl Py {
                 }
                 Val::Null
             }
-            ("isinstance", Some(val)) if given.args.get(1).is_some_and(|t| {
-                t.ext_name().is_some_and(|(_, n)| matches!(super::types::last(&n), "UploadFile" | "FileField" | "FileStorage"))
-            }) =>
+            ("isinstance", Some(val))
+                if given.args.get(1).is_some_and(|t| {
+                    t.ext_name().is_some_and(|(_, n)| {
+                        matches!(
+                            super::types::last(&n),
+                            "UploadFile" | "FileField" | "FileStorage"
+                        )
+                    })
+                }) =>
             {
                 if let Some(Http::Field(slot, key)) = val.as_http() {
                     self.file_by_use(*slot, key, "file");
@@ -1718,16 +2085,88 @@ impl Py {
                         }
                     });
                 }
-                given.args.get(1).and_then(|ty| kind_is(&val, ty)).map_or_else(boolean, Val::Bool)
+                given
+                    .args
+                    .get(1)
+                    .and_then(|ty| kind_is(&val, ty))
+                    .map_or_else(boolean, Val::Bool)
             }
-            ("isinstance", Some(val)) => given.args.get(1).and_then(|ty| kind_is(&val, ty)).map_or_else(boolean, Val::Bool),
+            ("isinstance", Some(val)) => given
+                .args
+                .get(1)
+                .and_then(|ty| kind_is(&val, ty))
+                .map_or_else(boolean, Val::Bool),
+            ("callable", Some(Val::Str(_) | Val::Int(_) | Val::List(_) | Val::Bool(_)))
+                if !self.following() =>
+            {
+                Val::Bool(false)
+            }
+            ("callable", Some(Val::Func(_) | Val::Class(_))) if !self.following() => {
+                Val::Bool(true)
+            }
+            ("hasattr", Some(val)) if !self.following() => {
+                let key = given.args.get(1).and_then(Val::as_str);
+                key.and_then(|k| super::settings::has(&val, &k))
+                    .map_or_else(boolean, Val::Bool)
+            }
             ("isinstance" | "hasattr" | "callable" | "issubclass" | "any" | "all", _) => boolean(),
             ("print", _) => Val::Null,
             ("type", Some(Val::Inst(inst))) => Val::Class(Rc::clone(&inst.class)),
-            ("vars", Some(val)) => val,
+            ("dir", Some(val)) => match self.names_of(&val) {
+                Some(names) => Val::list(names.into_iter().map(Val::str).collect()),
+                None => val,
+            },
+            ("vars", Some(Val::Inst(inst))) => {
+                let own = Val::Inst(inst);
+                self.get(&own, "__dict__", at)
+            }
+            ("vars", Some(Val::Class(class))) => {
+                let mut out = class.statics.borrow().clone();
+                out.extend(
+                    class
+                        .methods
+                        .borrow()
+                        .iter()
+                        .map(|(n, f)| (n.clone(), Val::Func(Rc::clone(f)))),
+                );
+                Val::map(out)
+            }
+            ("vars", Some(val)) => self.members_of(&val).map_or(val, Val::map),
+            ("globals", None) => {
+                let id = at.and_then(|nd| self.scope_at(Some(nd))).map(|s| s.module);
+                id.and_then(|id| self.members_of(&Val::Module(id)))
+                    .map_or_else(|| Val::opaque(at), Val::map)
+            }
+            ("__import__", Some(_)) => {
+                let found = given.args.first().and_then(Val::as_str).zip(at);
+                found
+                    .and_then(|(name, nd)| self.by_dotted_name(&name, nd))
+                    .unwrap_or_else(|| Val::opaque(at))
+            }
             _ => {
                 // An exception, or a builtin used as a decorator.
                 Val::call(callee.clone(), given.args, given.named, at)
+            }
+        }
+    }
+
+    /// What pkgutil finds in a folder; walk_packages also goes into packages.
+    fn modules_in(&self, dir: &str, prefix: &str, deeper: u32, out: &mut Vec<Val>) {
+        for name in self.project.sources.names_in(dir) {
+            let inner = format!("{dir}/{name}");
+            let package = self.project.sources.is_dir(&inner);
+            let short = name.trim_end_matches(".py");
+            if short.starts_with("__") || !package && short == name || out.len() > 5_000 {
+                continue;
+            }
+            let named = format!("{prefix}{short}");
+            out.push(Val::list(vec![
+                Val::opaque(None),
+                Val::str(&named),
+                Val::Bool(package),
+            ]));
+            if package && deeper > 0 {
+                self.modules_in(&inner, &format!("{named}."), deeper - 1, out);
             }
         }
     }
@@ -1737,6 +2176,14 @@ impl Py {
         let last = name.rsplit('.').next().unwrap_or(name);
         let first = given.args.first();
         let text = |i: usize| given.args.get(i).and_then(Val::as_str);
+        if let Some(found) = self.finds_files(pkg, last, given, at) {
+            return Some(found);
+        }
+        if matches!(pkg, "re" | "regex") {
+            if let Some(found) = self.pattern_call(last, given, at) {
+                return Some(found);
+            }
+        }
         Some(match (pkg, last) {
             ("os", "getenv") | ("decouple", "config" | "Config") => {
                 self.setting(&given.text(0, "key")?, given.get(1, "default"), at)
@@ -1744,6 +2191,9 @@ impl Py {
             ("os", "get") if name == "environ.get" => {
                 self.setting(&text(0)?, given.get(1, "default"), at)
             }
+            ("pyramid", "asbool") => super::settings::as_bool(first?)?,
+            ("pyramid", "aslist") => super::settings::as_list(first?)?,
+            ("urllib", "urlparse" | "urlsplit") => super::settings::url_parts(&text(0)?),
             ("os", "exists" | "isfile" | "isdir" | "isabs" | "islink") => boolean(),
             ("os", "getsize" | "getpid" | "cpu_count") => Val::shaped(json!({"type": "integer"})),
             ("os", "getmtime" | "getctime") => Val::shaped(json!({"type": "number"})),
@@ -1752,11 +2202,17 @@ impl Py {
                 None => Val::shaped(string_schema()),
             },
             ("os", "splitext" | "split") if name.starts_with("path.") && self.following() => {
-                Val::list(vec![Val::shaped(string_schema()), Val::shaped(string_schema())])
+                Val::list(vec![
+                    Val::shaped(string_schema()),
+                    Val::shaped(string_schema()),
+                ])
             }
             ("os", "getcwd") => Val::shaped(string_schema()),
-            ("platform" | "socket", "node" | "gethostname" | "platform" | "system" | "machine" | "release"
-            | "python_version" | "getfqdn")
+            (
+                "platform" | "socket",
+                "node" | "gethostname" | "platform" | "system" | "machine" | "release"
+                | "python_version" | "getfqdn",
+            )
             | ("werkzeug", "secure_filename")
             | ("time", "strftime" | "ctime")
             | ("html" | "markupsafe", "escape" | "unescape")
@@ -1765,9 +2221,15 @@ impl Py {
             ("re", "findall" | "split") => {
                 Val::shaped(json!({"type": "array", "items": {"type": "string"}}))
             }
-            ("math", "ceil" | "floor" | "trunc" | "gcd" | "lcm" | "factorial" | "comb" | "perm" | "isqrt")
+            (
+                "math",
+                "ceil" | "floor" | "trunc" | "gcd" | "lcm" | "factorial" | "comb" | "perm"
+                | "isqrt",
+            )
             | ("time", "time_ns" | "monotonic_ns" | "perf_counter_ns")
-            | ("bisect", "bisect" | "bisect_left" | "bisect_right") => Val::shaped(json!({"type": "integer"})),
+            | ("bisect", "bisect" | "bisect_left" | "bisect_right") => {
+                Val::shaped(json!({"type": "integer"}))
+            }
             ("math", "isclose" | "isnan" | "isinf" | "isfinite") => boolean(),
             ("math" | "statistics", _) if at.is_some_and(|n| n.is("call")) => {
                 Val::shaped(json!({"type": "number"}))
@@ -1777,10 +2239,17 @@ impl Py {
                 Val::shaped(json!({"type": "array", "items": self.schema_of(&one)}))
             }
             ("itertools", "chain" | "from_iterable") => {
-                let parts = if last == "chain" { given.args.clone() } else { self.known_items(first?)? };
+                let parts = if last == "chain" {
+                    given.args.clone()
+                } else {
+                    self.known_items(first?)?
+                };
                 let mut out = Vec::new();
                 for part in &parts {
-                    out.extend(self.known_items(part).unwrap_or_else(|| vec![self.element_of(part)]));
+                    out.extend(
+                        self.known_items(part)
+                            .unwrap_or_else(|| vec![self.element_of(part)]),
+                    );
                 }
                 Val::list(out)
             }
@@ -1800,24 +2269,23 @@ impl Py {
             }
             ("os", "listdir") => {
                 let dir = clean_path(&text(0)?)?;
-                Val::list(self.project.sources.names_in(&dir).iter().map(Val::str).collect())
+                Val::list(
+                    self.project
+                        .sources
+                        .names_in(&dir)
+                        .iter()
+                        .map(Val::str)
+                        .collect(),
+                )
             }
             ("pkgutil", "iter_modules" | "walk_packages") => {
+                let prefix = given.get(1, "prefix").and_then(|p| p.as_str());
+                let prefix = prefix.unwrap_or_default();
+                let deepest = if last == "walk_packages" { 8 } else { 0 };
                 let mut out = Vec::new();
                 for dir in given.get(0, "path")?.items() {
                     let dir = clean_path(&dir.as_str()?)?;
-                    for name in self.project.sources.names_in(&dir) {
-                        let package = self.project.sources.is_dir(&format!("{dir}/{name}"));
-                        let short = name.trim_end_matches(".py");
-                        if short.starts_with("__") || !package && short == name {
-                            continue;
-                        }
-                        out.push(Val::list(vec![
-                            Val::opaque(None),
-                            Val::str(short),
-                            Val::Bool(package),
-                        ]));
-                    }
+                    self.modules_in(&dir, &prefix, deepest, &mut out);
                 }
                 Val::list(out)
             }
@@ -1825,10 +2293,21 @@ impl Py {
                 let nd = at?;
                 let mut dotted = text(0)?;
                 if let Some(rest) = dotted.strip_prefix("__main__") {
-                    let own = nd.f.rel.trim_end_matches(".py").trim_end_matches("/__init__");
+                    let own =
+                        nd.f.rel
+                            .trim_end_matches(".py")
+                            .trim_end_matches("/__init__");
                     dotted = format!("{}{rest}", own.replace('/', "."));
                 }
-                let level = dotted.len() - dotted.trim_start_matches('.').len();
+                let mut level = dotted.len() - dotted.trim_start_matches('.').len();
+                let package = given.get(1, "package").and_then(|p| p.as_str());
+                if let Some(package) = package.filter(|_| level > 0) {
+                    // import_module('.views', package='shop.plugins')
+                    let mut parts: Vec<&str> = package.split('.').collect();
+                    parts.truncate(parts.len().saturating_sub(level - 1));
+                    dotted = format!("{}.{}", parts.join("."), dotted.trim_start_matches('.'));
+                    level = 0;
+                }
                 let target = self
                     .project
                     .resolve(dotted.trim_start_matches('.'), level, &nd.f.rel);
@@ -1837,34 +2316,77 @@ impl Py {
                     found => self.target_value(&found),
                 }
             }
+            ("pkg_resources", "iter_entry_points")
+            | ("importlib" | "importlib_metadata", "entry_points") => {
+                let group = given.name("group").and_then(|g| g.as_str());
+                let group = group.or_else(|| text(0))?;
+                let named = given.get(1, "name").and_then(|n| n.as_str());
+                self.entry_points(&group, named.as_deref())
+            }
+            // partial(view_config, renderer="json") is called with more later.
+            ("functools", "partial")
+                if first.is_some_and(|f| f.origin().is_some()) && !given.named.is_empty() =>
+            {
+                Val::map(vec![
+                    ("%partial".to_owned(), first?.clone()),
+                    ("%args".to_owned(), Val::list(given.args[1..].to_vec())),
+                    ("%named".to_owned(), Val::map(given.named.clone())),
+                ])
+            }
             ("functools", "partial") => {
+                // route = partial(app.route, methods=['PUT'])
+                let more = given.args.len() > 1 || !given.named.is_empty();
+                if more && !self.following() && matches!(first?, Val::Sym(_)) {
+                    return Some(Val::map(vec![
+                        ("%partial".to_owned(), first?.clone()),
+                        ("%args".to_owned(), Val::list(given.args[1..].to_vec())),
+                        ("%named".to_owned(), Val::map(given.named.clone())),
+                    ]));
+                }
                 first?.clone()
             }
             ("copy", "copy" | "deepcopy") | ("dataclasses", "asdict" | "replace") => first?.clone(),
             ("typing", "cast") => {
+                // What is known about the value says more than the type.
+                if let Some(val) = given
+                    .args
+                    .get(1)
+                    .filter(|v| matches!(v, Val::Map(_) | Val::Inst(_) | Val::Router(_)))
+                {
+                    return Some(val.clone());
+                }
                 let scope = self.scope_at(at)?;
                 self.value_of_type(first?, &scope)
             }
-            ("json" | "orjson" | "ujson" | "simplejson", "loads" | "load") | ("tornado", "json_decode") => {
-                match first?.as_http() {
-                    Some(Http::Url) => Val::opaque(at),
-                    Some(_) => {
-                        self.note(|r| r.body_whole = true);
-                        Val::http(Http::Body)
-                    }
-                    None if first?.entry("%raw").is_some() => {
-                        self.note(|r| r.body_whole = true);
-                        Val::http(Http::Body)
-                    }
-                    None => match first?.entry("%json") {
-                        Some(inner) => inner,
-                        None => Val::opaque(at),
-                    },
+            // Settings are often kept as JSON.
+            ("json" | "ujson" | "simplejson" | "rapidjson", "loads")
+                if !self.following() && text(0).is_some() =>
+            {
+                super::settings::from_json(&text(0)?)
+            }
+            ("json" | "ujson" | "simplejson" | "rapidjson", "dumps")
+                if !self.following() && text(0).is_some() =>
+            {
+                Val::str(serde_json::Value::from(text(0)?).to_string())
+            }
+            ("json" | "orjson" | "ujson" | "simplejson" | "rapidjson", "loads" | "load")
+            | ("tornado", "json_decode") => match first?.as_http() {
+                Some(Http::Url) => Val::opaque(at),
+                Some(_) => {
+                    self.note(|r| r.body_whole = true);
+                    Val::http(Http::Body)
                 }
-            }
-            ("json" | "orjson" | "ujson" | "simplejson", "dumps") | ("tornado", "json_encode") => {
-                Val::map(vec![("%json".to_owned(), first?.clone())])
-            }
+                None if first?.entry("%raw").is_some() => {
+                    self.note(|r| r.body_whole = true);
+                    Val::http(Http::Body)
+                }
+                None => match first?.entry("%json") {
+                    Some(inner) => inner,
+                    None => Val::opaque(at),
+                },
+            },
+            ("json" | "orjson" | "ujson" | "simplejson" | "rapidjson", "dumps")
+            | ("tornado", "json_encode") => Val::map(vec![("%json".to_owned(), first?.clone())]),
             ("uuid", "uuid4" | "uuid1" | "uuid5" | "uuid7" | "UUID") => {
                 if let Some(Http::Field(slot, key)) = first.and_then(|f| f.as_http()) {
                     let schema = json!({"type": "string", "format": "uuid"});
@@ -1873,10 +2395,17 @@ impl Py {
                 }
                 Val::shaped(json!({"type": "string", "format": "uuid"}))
             }
-            ("datetime", "now" | "utcnow" | "today" | "fromtimestamp" | "fromisoformat" | "strptime"
-            | "combine")
+            (
+                "datetime",
+                "now" | "utcnow" | "today" | "fromtimestamp" | "fromisoformat" | "strptime"
+                | "combine",
+            )
             | ("django", "now") => {
-                let format = if name.starts_with("date.") { "date" } else { "date-time" };
+                let format = if name.starts_with("date.") {
+                    "date"
+                } else {
+                    "date-time"
+                };
                 let schema = json!({"type": "string", "format": format});
                 if let Some(Http::Field(slot, key)) = first.and_then(|f| f.as_http()) {
                     self.note(|r| r.refine(*slot, key, schema.clone()));
@@ -1913,9 +2442,12 @@ impl Py {
                 Val::list(first.and_then(|f| self.known_items(f)).unwrap_or_default())
             }
             ("collections", "defaultdict") => open_map(Vec::new()),
-            ("collections" | "typing", "namedtuple" | "NamedTuple" | "TypedDict") => {
-                Val::call(Val::ext(pkg, &[last]), given.args.clone(), given.named.clone(), at)
-            }
+            ("collections" | "typing", "namedtuple" | "NamedTuple" | "TypedDict") => Val::call(
+                Val::ext(pkg, &[last]),
+                given.args.clone(),
+                given.named.clone(),
+                at,
+            ),
             _ => return None,
         })
     }
@@ -1929,12 +2461,86 @@ impl Py {
                 }
                 default
             }
-            _ => Val::Sym(Rc::new(Sym {
-                kind: SymKind::Env(name.to_owned()),
-                at: at.cloned(),
-                ty: None,
-            })),
+            _ => self.outside_value(name, at),
         }
+    }
+
+    /// While an application is put together an object of a data class holds its
+    /// settings: the value is the default of the field, and a switch is open.
+    fn setting_held(&self, class: &Rc<Class>, name: &str, at: Option<&Nd>) -> Option<Val> {
+        use super::types::DataKind;
+        if self.following()
+            || !matches!(
+                self.data_kind(class),
+                Some(DataKind::Pydantic | DataKind::Data)
+            )
+        {
+            return None;
+        }
+        let outside = class
+            .outside_bases()
+            .iter()
+            .any(|(_, base)| base.ends_with("BaseSettings"));
+        let fixed = class.find_fixed(name);
+        let field = fixed.as_ref().and_then(|val| {
+            let (of, args, named) = val.as_call()?;
+            let (_, word) = of.ext_name()?;
+            matches!(
+                word.rsplit('.').next(),
+                Some("Field" | "field" | "ib" | "attrib")
+            )
+            .then(|| {
+                let of = |key: &str| named.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+                of("default").or_else(|| args.first().cloned()).or_else(|| {
+                    Some(self.call_val(
+                        &of("default_factory").or_else(|| of("factory"))?,
+                        Given::default(),
+                        at,
+                    ))
+                })
+            })
+        });
+        match field.unwrap_or(fixed) {
+            Some(Val::Bool(_) | Val::Null | Val::Nothing) => Some(self.outside_value(name, at)),
+            Some(Val::Sym(sym)) if matches!(sym.kind, SymKind::Opaque(_)) => None,
+            Some(val) => {
+                if let (Some(text), true) = (val.as_str(), outside) {
+                    self.defaults.borrow_mut().push((text, name.to_owned()));
+                }
+                Some(val)
+            }
+            None if outside && self.annotated(class).iter().any(|(n, ..)| n == name) => {
+                let row = self.object_get(&Val::Nothing, class, name);
+                Some(
+                    row.filter(|v| matches!(v, Val::Inst(_)))
+                        .unwrap_or_else(|| self.outside_value(name, at)),
+                )
+            }
+            None => None,
+        }
+    }
+
+    /// A setting without a default: what an example file of the repository says
+    /// about a path, or a value that is not known.
+    fn outside_value(&self, name: &str, at: Option<&Nd>) -> Val {
+        let or = |nd: &Nd| {
+            nd.parent()
+                .is_some_and(|p| p.is("boolean_operator") && p.field_text("operator") == "or")
+        };
+        if !self.following() && !at.is_some_and(or) {
+            let near = at.map(|nd| nd.f.rel.clone()).unwrap_or_default();
+            if let Some((value, file)) = self.project.sources.example(name, &near) {
+                self.defaults
+                    .borrow_mut()
+                    .push((value.clone(), format!("{name} (set in {file})")));
+                return Val::str(value);
+            }
+        }
+        Val::Sym(Rc::new(Sym {
+            kind: SymKind::Env(name.to_owned()),
+            at: at.cloned(),
+            ty: None,
+        }))
     }
 
     pub fn scope_at(&self, at: Option<&Nd>) -> Option<Rc<Scope>> {
@@ -2005,7 +2611,12 @@ impl Py {
 
 /// X[a, b] of a type.
 pub(super) fn generic(owner: &Val, keys: Vec<Val>, nd: &Nd) -> Val {
-    Val::call(Val::member(owner.clone(), "[]", Some(nd)), keys, Vec::new(), Some(nd))
+    Val::call(
+        Val::member(owner.clone(), "[]", Some(nd)),
+        keys,
+        Vec::new(),
+        Some(nd),
+    )
 }
 
 /// A | B
@@ -2022,14 +2633,6 @@ pub(super) fn boolean() -> Val {
     Val::shaped(json!({"type": "boolean"}))
 }
 
-fn env(name: &str, nd: &Nd) -> Val {
-    Val::Sym(Rc::new(Sym {
-        kind: SymKind::Env(name.to_owned()),
-        at: Some(nd.clone()),
-        ty: None,
-    }))
-}
-
 fn env_name(sym: &Sym) -> Option<String> {
     match &sym.kind {
         SymKind::Env(name) => Some(name.clone()),
@@ -2037,14 +2640,16 @@ fn env_name(sym: &Sym) -> Option<String> {
     }
 }
 
-fn is_property(func: &Func) -> bool {
+pub(super) fn is_property(func: &Func) -> bool {
     func.decorators.iter().any(|(d, _)| {
         d.ext_name().is_some_and(|(_, n)| {
             matches!(
                 n.rsplit('.').next().unwrap_or(""),
                 "property" | "cached_property" | "hybrid_property" | "computed_field"
             )
-        }) || d.origin().is_some_and(|(_, n)| n.ends_with("computed_field"))
+        }) || d
+            .origin()
+            .is_some_and(|(_, n)| n.ends_with("computed_field"))
     })
 }
 
@@ -2053,7 +2658,11 @@ fn named_tuple(kind: &Val, given: &Given) -> Option<Val> {
     let (_, args, _) = kind.as_call()?;
     let fields = args.get(1)?;
     let names: Vec<String> = match fields.as_str() {
-        Some(text) => text.split([',', ' ']).filter(|w| !w.is_empty()).map(str::to_owned).collect(),
+        Some(text) => text
+            .split([',', ' '])
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect(),
         None => fields.items().iter().filter_map(Val::as_str).collect(),
     };
     let mut items = vec![("%row".to_owned(), Val::Bool(true))];
@@ -2125,6 +2734,10 @@ pub(super) fn written(val: &Val) -> String {
             (SymKind::Env(name), _) => name.clone(),
             (_, Some(nd)) => crate::langs::script::value::short(nd.text()),
             (SymKind::Opaque(text), None) => text.clone(),
+            (SymKind::Ext { .. }, _) if val.ext_name().is_some_and(|(p, _)| p == "%late") => val
+                .ext_name()
+                .map(|(_, n)| super::types::last(&n).to_owned())
+                .unwrap_or_default(),
             _ => val.words(),
         },
         other => other.display().unwrap_or_else(|| other.words()),
@@ -2269,30 +2882,105 @@ pub(super) fn kind_is(val: &Val, ty: &Val) -> Option<bool> {
     if types.is_empty() {
         return None;
     }
+    if let Some(router) = val
+        .as_router()
+        .or_else(|| val.entry("%router")?.as_router())
+    {
+        let of_library = |t: &Val| -> Option<bool> {
+            if let (Val::Class(class), Val::Inst(inst)) = (t, val) {
+                return Some(inst.class.line_up().iter().any(|c| Rc::ptr_eq(c, class)));
+            }
+            let (_, name) = t.ext_name()?;
+            let name = super::types::last(&name).to_owned();
+            let group = [
+                "Blueprint",
+                "APIBlueprint",
+                "APIRouter",
+                "Router",
+                "RouteTableDef",
+                "BlueprintGroup",
+            ];
+            if group.contains(&name.as_str()) {
+                return Some(!router.is_app);
+            }
+            super::APPS
+                .contains(&name.as_str())
+                .then_some(router.is_app)
+        };
+        let all: Option<Vec<bool>> = types.iter().map(of_library).collect();
+        return all.map(|a| a.contains(&true));
+    }
+    // A decorator for functions and for classes: isinstance(view, type)
+    if types
+        .iter()
+        .all(|t| t.ext_name() == Some(("builtins", "type".to_owned())))
+    {
+        match val {
+            Val::Class(_) => return Some(true),
+            Val::Func(_) => return Some(false),
+            _ => {}
+        }
+    }
+    // Functions, classes and modules next to the routers of a module.
+    if matches!(
+        val,
+        Val::Func(_) | Val::Class(_) | Val::Module(_) | Val::Null | Val::Str(_) | Val::Int(_)
+    ) || val.ext_name().is_some() && val.as_call().is_none()
+    {
+        let router = |t: &Val| {
+            t.ext_name().is_some_and(|(_, n)| {
+                let name = super::types::last(&n).to_owned();
+                name.contains("Router")
+                    || name.contains("Blueprint")
+                    || super::APPS.contains(&name.as_str())
+            })
+        };
+        if types.iter().all(router) {
+            return Some(false);
+        }
+    }
     if let Val::Inst(inst) = val {
         let mut sure = true;
         for one in &types {
             match one {
-                Val::Class(class) if inst.class.line_up().iter().any(|c| Rc::ptr_eq(c, class)) => return Some(true),
+                Val::Class(class) if inst.class.line_up().iter().any(|c| Rc::ptr_eq(c, class)) => {
+                    return Some(true)
+                }
                 Val::Class(_) => {}
                 other => sure &= other.ext_name().is_some_and(|(p, _)| p == "builtins"),
             }
         }
         return (sure && inst.class.outside_bases().is_empty()).then_some(false);
     }
-    let names: Vec<String> = types.iter().filter_map(|t| Some(super::types::last(&t.ext_name()?.1).to_owned())).collect();
+    let names: Vec<String> = types
+        .iter()
+        .filter_map(|t| Some(super::types::last(&t.ext_name()?.1).to_owned()))
+        .collect();
     if names.len() != types.len() {
         return None;
     }
     let has = |all: &[&str]| names.iter().any(|n| all.contains(&n.as_str()));
     match val {
-        Val::Map(_) if val.entry("%reply").is_some() => Some(names.iter().any(|n| n.ends_with("Response"))),
+        Val::Map(_) if val.entry("%reply").is_some() => {
+            Some(names.iter().any(|n| n.ends_with("Response")))
+        }
+        // An entry of a table that is no longer a tuple.
+        Val::Map(_)
+            if (val.entry("%rule").is_some() || val.entry("%entry").is_some())
+                && names
+                    .iter()
+                    .all(|n| matches!(n.as_str(), "tuple" | "list" | "str" | "dict" | "set")) =>
+        {
+            Some(false)
+        }
         Val::Map(map) if map.items.borrow().iter().any(|(k, _)| k.starts_with('%')) => None,
         Val::Map(_) => Some(has(&["dict", "Mapping", "MutableMapping"])),
+        Val::List(items) if items.is_tuple() => Some(has(&["tuple", "Sequence", "Iterable"])),
         Val::List(items) => {
             // (body, status) and (body, status, headers)
             let items = items.borrow();
-            let answer = matches!(items.len(), 2 | 3) && super::replies::status_of(&items[1]).is_some();
+            let answer =
+                matches!(items.len(), 2 | 3) && super::replies::status_of(&items[1]).is_some();
             if has(&["Sequence", "Iterable"]) || has(&["list"]) && has(&["tuple"]) {
                 Some(true)
             } else {

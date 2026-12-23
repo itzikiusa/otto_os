@@ -72,7 +72,10 @@ fn swagger_2_bodies_forms_and_bases_are_rewritten() {
         cover["multipart/form-data"]["schema"]["properties"]["cover"]["format"],
         "binary"
     );
-    assert_eq!(spec["components"]["securitySchemes"]["basic"]["scheme"], "basic");
+    assert_eq!(
+        spec["components"]["securitySchemes"]["basic"]["scheme"],
+        "basic"
+    );
 }
 
 #[test]
@@ -99,6 +102,18 @@ fn openapi_3_1_null_types_become_nullable() {
     assert_eq!(schemas["C"]["exclusiveMinimum"], true);
     assert_eq!(schemas["D"]["properties"]["const"]["enum"], json!(["x"]));
     assert!(validate(&spec).is_empty());
+}
+
+#[test]
+fn fields_stay_in_their_order_when_one_is_taken_out() {
+    let spec = parse_spec(
+        "openapi: 3.1.0\ninfo: {title: t, version: '1'}\ncomponents:\n  schemas:\n    Book:\n      $id: book\n      type: object\n      title: Book\n      properties: {title: {type: string}, pages: {type: integer}, author: {type: string}}\n      description: A book.\n",
+    )
+    .expect("spec");
+    let book = &spec["components"]["schemas"]["Book"];
+    let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(keys(book), ["type", "title", "properties", "description"]);
+    assert_eq!(keys(&book["properties"]), ["title", "pages", "author"]);
 }
 
 #[test]

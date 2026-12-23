@@ -5,15 +5,22 @@ use std::rc::Rc;
 
 use super::around::is_start;
 use super::eval::written;
-use super::interp::{Given, Py};
+use super::interp::{with_decorator, Given, Py};
 use super::project::Target;
 use super::types::{called, last};
 use crate::ast::Nd;
-use crate::langs::script::graph::{Entry, Mount, PathText, Route, Router, RouterData, Use};
+use crate::langs::script::graph::{
+    flatten, Entry, Mount, PathText, Route, Router, RouterData, Use,
+};
 use crate::langs::script::record::string_schema;
 use crate::langs::script::value::{Class, Func, Http, Val};
 
 /// Methods that functions and classes are named after.
+/// Marks the configuration of an application.
+pub(super) const CONFIG: &str = "%config";
+/// One of the routes of a router that is walked over.
+pub(super) const ONE_ROUTE: &str = "%route";
+
 pub(super) const VERBS: &[&str] = &[
     "get", "post", "put", "patch", "delete", "head", "options", "trace",
 ];
@@ -27,27 +34,81 @@ pub(super) fn verb(name: &str) -> Option<String> {
 
 /// Decorators that say something about a route without registering it.
 const MARKS: &[&str] = &[
-    "arguments", "response", "alt_response", "paginate", "etag", "doc", "expect", "marshal_with",
-    "marshal_list_with", "param", "header", "produces", "hide", "deprecated", "input", "output",
-    "auth_required", "vendor", "representation", "security",
+    "arguments",
+    "response",
+    "alt_response",
+    "paginate",
+    "etag",
+    "doc",
+    "expect",
+    "marshal_with",
+    "marshal_list_with",
+    "param",
+    "header",
+    "produces",
+    "hide",
+    "deprecated",
+    "input",
+    "output",
+    "auth_required",
+    "vendor",
+    "representation",
+    "security",
 ];
 
 /// Decorators that run a function around every handler.
 const HOOKS: &[&str] = &[
-    "before_request", "before_app_request", "before_websocket", "middleware", "on_request",
-    "errorhandler", "app_errorhandler", "exception_handler", "exception", "error", "hook",
-    "url_value_preprocessor", "app_url_value_preprocessor",
+    "before_request",
+    "before_app_request",
+    "before_websocket",
+    "middleware",
+    "on_request",
+    "errorhandler",
+    "app_errorhandler",
+    "exception_handler",
+    "exception",
+    "error",
+    "hook",
+    "url_value_preprocessor",
+    "app_url_value_preprocessor",
 ];
 
 /// Decorators that have nothing to do with requests.
 const EVENTS: &[&str] = &[
-    "after_request", "teardown_request", "teardown_appcontext", "after_app_request", "on_event",
-    "listener", "on_response", "context_processor", "app_context_processor", "template_filter",
-    "app_template_filter", "template_global", "cli", "before_first_request",
-    "url_defaults", "shell_context_processor", "websocket", "websocket_route", "before_server_start",
-    "after_server_start", "before_server_stop", "after_server_stop", "main_process_start",
-    "main_process_stop", "signal", "teardown_app_request", "before_serving", "after_serving",
-    "record", "record_once", "user_loader", "on", "add_task", "app_template_global",
+    "after_request",
+    "teardown_request",
+    "teardown_appcontext",
+    "after_app_request",
+    "on_event",
+    "listener",
+    "on_response",
+    "context_processor",
+    "app_context_processor",
+    "template_filter",
+    "app_template_filter",
+    "template_global",
+    "cli",
+    "before_first_request",
+    "url_defaults",
+    "shell_context_processor",
+    "websocket",
+    "websocket_route",
+    "before_server_start",
+    "after_server_start",
+    "before_server_stop",
+    "after_server_stop",
+    "main_process_start",
+    "main_process_stop",
+    "signal",
+    "teardown_app_request",
+    "before_serving",
+    "after_serving",
+    "record",
+    "record_once",
+    "user_loader",
+    "on",
+    "add_task",
+    "app_template_global",
 ];
 
 /// A handler that serves files.
@@ -76,6 +137,7 @@ impl Py {
             is_app,
             file: at.map(|n| n.f.rel.clone()).unwrap_or_default(),
             line: at.map_or(0, Nd::line),
+            place: at.map_or(0, |n| n.i),
             data: RefCell::new(RouterData {
                 prefix,
                 entries: Vec::new(),
@@ -86,6 +148,7 @@ impl Py {
             }),
         });
         self.routers.borrow_mut().push(Rc::clone(&router));
+        self.follow_longer();
         router
     }
 
@@ -97,7 +160,7 @@ impl Py {
         }
     }
 
-    fn place(at: Option<&Nd>) -> (String, u32) {
+    pub(super) fn place(at: Option<&Nd>) -> (String, u32) {
         at.map_or_else(|| (String::new(), 0), |n| (n.f.rel.clone(), n.line()))
     }
 
@@ -141,7 +204,15 @@ impl Py {
                 Some(list) => list.clone(),
                 None => self.methods_of(handler, router.framework),
             };
-            self.put_route(router, methods, text, handler.clone(), options.clone(), place.clone(), false);
+            self.put_route(
+                router,
+                methods,
+                text,
+                handler.clone(),
+                options.clone(),
+                place.clone(),
+                false,
+            );
         }
     }
 
@@ -162,7 +233,10 @@ impl Py {
                 return found.into_iter().map(|(m, _)| m).collect();
             }
         }
-        if let (true, Some(class)) = (framework.starts_with("flask") || framework == "apiflask", &class) {
+        if let (true, Some(class)) = (
+            framework.starts_with("flask") || framework == "apiflask",
+            &class,
+        ) {
             // One function for every method of the list.
             if class.find_method("dispatch_request").is_some() {
                 if let Some(list) = class.find_fixed("methods") {
@@ -175,6 +249,9 @@ impl Py {
             if let Some(list) = func.prop("methods") {
                 return method_list(&list);
             }
+        }
+        if let Some(list) = super::extensions::view_methods(handler) {
+            return list;
         }
         if framework == "starlette" && matches!(handler, Val::Class(_) | Val::Inst(_)) {
             return vec!["ANY".to_owned()];
@@ -203,11 +280,26 @@ impl Py {
 
     pub fn add_static(&self, router: &Rc<Router>, path: PathText, place: (String, u32)) {
         let path = path.map(|p| format!("{}/{{path}}", p.trim_end_matches('/')));
-        self.put_route(router, vec!["GET".to_owned()], path, static_files(), None, place, false);
+        self.put_route(
+            router,
+            vec!["GET".to_owned()],
+            path,
+            static_files(),
+            None,
+            place,
+            false,
+        );
     }
 
     /// Put a router, an application or a folder of files below a path.
-    pub fn mount(&self, router: &Rc<Router>, path: PathText, child: &Val, given: Option<Val>, at: Option<&Nd>) {
+    pub fn mount(
+        &self,
+        router: &Rc<Router>,
+        path: PathText,
+        child: &Val,
+        given: Option<Val>,
+        at: Option<&Nd>,
+    ) {
         if is_static(child) {
             self.add_static(router, path, Self::place(at));
             return;
@@ -222,10 +314,38 @@ impl Py {
             _ => None,
         };
         let inner = inner.or_else(|| self.wrapped_app(child)?.as_router());
-        let raw = if inner.is_none() { self.raw_app(child) } else { None };
+        if let (None, Some(methods)) = (&inner, super::extensions::one_address(child)) {
+            let handler = Val::opaque(at);
+            for method in methods {
+                self.put_route(
+                    router,
+                    vec![method],
+                    path.clone(),
+                    handler.clone(),
+                    None,
+                    Self::place(at),
+                    false,
+                );
+            }
+            self.registered(at);
+            return;
+        }
+        let raw = if inner.is_none() {
+            self.raw_app(child)
+        } else {
+            None
+        };
         if let Some(raw) = raw {
             let path = path.map(|p| format!("{}/{{path}}", p.trim_end_matches('/')));
-            self.put_route(router, vec!["ANY".to_owned()], path, raw, given, Self::place(at), false);
+            self.put_route(
+                router,
+                vec!["ANY".to_owned()],
+                path,
+                raw,
+                given,
+                Self::place(at),
+                false,
+            );
             self.registered(at);
             return;
         }
@@ -239,7 +359,8 @@ impl Py {
             );
             return;
         };
-        let copies = matches!(router.framework, "fastapi") && !inner.is_app || inner.prop("%table").is_some();
+        let copies = matches!(router.framework, "fastapi") && !inner.is_app
+            || inner.prop("%table").is_some();
         inner.data.borrow_mut().mounted = true;
         if inner.is_app && router.framework == "fastapi" {
             inner.data.borrow_mut().detached = true;
@@ -262,7 +383,14 @@ impl Py {
     }
 
     /// A decorator that waits for the function it is put on.
-    pub fn pending(&self, router: &Rc<Router>, methods: Option<Vec<String>>, path: Val, given: &Given, at: Option<&Nd>) -> Val {
+    pub fn pending(
+        &self,
+        router: &Rc<Router>,
+        methods: Option<Vec<String>>,
+        path: Val,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Val {
         let (file, line) = Self::place(at);
         let mut items = vec![
             ("%pending".to_owned(), Val::Router(Rc::clone(router))),
@@ -272,7 +400,10 @@ impl Py {
             ("%line".to_owned(), Val::Int(i64::from(line))),
         ];
         if let Some(methods) = methods {
-            items.push(("%methods".to_owned(), Val::list(methods.iter().map(Val::str).collect())));
+            items.push((
+                "%methods".to_owned(),
+                Val::list(methods.iter().map(Val::str).collect()),
+            ));
         }
         Val::map(items)
     }
@@ -282,8 +413,15 @@ impl Py {
             return;
         };
         let place = (
-            waiting.entry("%file").and_then(|f| f.as_str()).unwrap_or_default(),
-            waiting.entry("%line").and_then(|l| l.as_int()).and_then(|l| u32::try_from(l).ok()).unwrap_or(0),
+            waiting
+                .entry("%file")
+                .and_then(|f| f.as_str())
+                .unwrap_or_default(),
+            waiting
+                .entry("%line")
+                .and_then(|l| l.as_int())
+                .and_then(|l| u32::try_from(l).ok())
+                .unwrap_or(0),
         );
         let methods = waiting.entry("%methods").map(|m| method_list(&m));
         let options = waiting.entry("%options");
@@ -292,7 +430,14 @@ impl Py {
             // Bottle makes the path from the name and the arguments.
             if let Val::Func(func) = target {
                 for path in self.bottle_paths(func) {
-                    self.add_handler(&router, methods.clone(), &Val::str(path), target, options.clone(), place.clone());
+                    self.add_handler(
+                        &router,
+                        methods.clone(),
+                        &Val::str(path),
+                        target,
+                        options.clone(),
+                        place.clone(),
+                    );
                 }
                 return;
             }
@@ -328,7 +473,7 @@ impl Py {
 
     /// app.get("/dogs")(show) says the same as the decorator.
     pub fn settle_call(&self, waiting: &Val, target: &Val, at: &Nd) -> Val {
-        self.reached.borrow_mut().insert(at.id());
+        self.mark_reached(at.id());
         self.settle(waiting, target);
         target.clone()
     }
@@ -339,12 +484,12 @@ impl Py {
             return None;
         }
         if dec.entry("%pending").is_some() {
-            self.reached.borrow_mut().insert(mark.id());
+            self.mark_reached(mark.id());
             self.settle(dec, target);
             return Some(target.clone());
         }
         if let Some(kind) = dec.entry("%hook").and_then(|k| k.as_str()) {
-            self.reached.borrow_mut().insert(mark.id());
+            self.mark_reached(mark.id());
             let router = dec.entry("%router").and_then(|r| r.as_router());
             let args = dec.entry("%args").map(|a| a.items()).unwrap_or_default();
             self.hook(router.as_ref(), &kind, &args, target);
@@ -354,15 +499,26 @@ impl Py {
             if let Some(app) = dec.entry("%starts") {
                 self.at_start(target, &app);
             }
-            self.reached.borrow_mut().insert(mark.id());
+            self.mark_reached(mark.id());
             return Some(target.clone());
         }
+        // An object of a class made from view_config
+        let base = dec
+            .entry("%base")
+            .filter(|b| b.origin().is_some_and(|(p, _)| p == "pyramid"));
+        let dec = base.as_ref().unwrap_or(dec);
         let origin = dec.origin().map(|(p, n)| (p.to_owned(), n));
         if let Some((pkg, name)) = &origin {
             match (pkg.as_str(), last(name)) {
-                ("pyramid" | "cornice", "view_config" | "resource" | "exception_view_config"
-                | "notfound_view_config" | "forbidden_view_config") => {
-                    self.reached.borrow_mut().insert(mark.id());
+                (
+                    "pyramid" | "cornice",
+                    "view_config"
+                    | "resource"
+                    | "exception_view_config"
+                    | "notfound_view_config"
+                    | "forbidden_view_config",
+                ) => {
+                    self.mark_reached(mark.id());
                     let entry = Val::list(vec![
                         dec.clone(),
                         target.clone(),
@@ -373,7 +529,7 @@ impl Py {
                     return None;
                 }
                 ("litestar" | "starlite" | "ninja_extra" | "rest_framework", _) => {
-                    self.reached.borrow_mut().insert(mark.id());
+                    self.mark_reached(mark.id());
                     // The line of a route is that of its decorator.
                     return None;
                 }
@@ -430,12 +586,49 @@ impl Py {
         }
         let methods = method
             .map(|m| vec![m])
-            .or_else(|| given.name("methods").or_else(|| given.name("method")).map(|m| method_list(&m)))
+            .or_else(|| {
+                given
+                    .name("methods")
+                    .or_else(|| given.name("method"))
+                    .map(|m| method_list(&m))
+            })
             .unwrap_or_else(|| self.methods_of(target, "generic"));
-        self.reached.borrow_mut().insert(mark.id());
+        self.mark_reached(mark.id());
+        if of
+            .origin()
+            .is_some_and(|(p, _)| matches!(p, "flask_classful" | "flask_classy"))
+        {
+            // Its class puts it on an application.
+            return None;
+        }
+        // A view of a library stands below a path the library gives it.
+        let mut near = mark.parent();
+        while let Some(nd) = near
+            .as_ref()
+            .filter(|n| !n.is("class_definition") && !n.is("function_definition"))
+        {
+            near = nd.parent();
+        }
+        let view =
+            near.is_some_and(|nd| nd.is("class_definition") && nd.field("superclasses").is_some());
+        if view && library {
+            self.look(
+                mark,
+                "The path of the class around this route is not known.",
+            );
+            return Some(target.clone());
+        }
         let place = (mark.f.rel.clone(), mark.line());
         let router = self.generic_router();
-        self.put_route(&router, methods, self.path_text(&path), target.clone(), None, place, true);
+        self.put_route(
+            &router,
+            methods,
+            self.path_text(&path),
+            target.clone(),
+            None,
+            place,
+            true,
+        );
         Some(target.clone())
     }
 
@@ -457,14 +650,29 @@ impl Py {
         }
         if owner.origin().is_some_and(|(p, _)| {
             super::replies::keeps(p, "")
-                || matches!(p, "requests" | "httpx" | "responses" | "urllib3" | "respx" | "locust" | "cherrypy")
+                || matches!(
+                    p,
+                    "requests"
+                        | "httpx"
+                        | "responses"
+                        | "urllib3"
+                        | "respx"
+                        | "locust"
+                        | "cherrypy"
+                )
         }) {
             return;
         }
         let method = verb(name);
         let adds = matches!(
             name,
-            "add_route" | "route" | "add_url_rule" | "register_route" | "add_handler" | "add_endpoint" | "handle"
+            "add_route"
+                | "route"
+                | "add_url_rule"
+                | "register_route"
+                | "add_handler"
+                | "add_endpoint"
+                | "handle"
         );
         if method.is_none() && !adds {
             return;
@@ -486,16 +694,35 @@ impl Py {
         let Some(handler) = handler else { return };
         let methods = method
             .map(|m| vec![m])
-            .or_else(|| given.name("methods").or_else(|| given.name("method")).map(|m| method_list(&m)))
+            .or_else(|| {
+                given
+                    .name("methods")
+                    .or_else(|| given.name("method"))
+                    .map(|m| method_list(&m))
+            })
             .or_else(|| texts.iter().find_map(|(_, t)| verb(t)).map(|m| vec![m]))
             .unwrap_or_else(|| vec!["ANY".to_owned()]);
         let router = self.generic_router();
         let place = (nd.f.rel.clone(), nd.line());
-        self.put_route(&router, methods, Ok(path), handler.clone(), None, place, true);
-        self.reached.borrow_mut().insert(nd.id());
+        self.put_route(
+            &router,
+            methods,
+            Ok(path),
+            handler.clone(),
+            None,
+            place,
+            true,
+        );
+        self.mark_reached(nd.id());
     }
 
-    pub fn function_method(&self, _func: &Rc<Func>, _name: &str, given: Given, at: Option<&Nd>) -> Val {
+    pub fn function_method(
+        &self,
+        _func: &Rc<Func>,
+        _name: &str,
+        given: Given,
+        at: Option<&Nd>,
+    ) -> Val {
         self.outside(&given);
         Val::opaque(at)
     }
@@ -505,7 +732,10 @@ impl Py {
     pub fn keep_failure(&self, router: Option<&Rc<Router>>, what: Val, handler: Val) {
         match router {
             Some(router) => {
-                let mut list = router.prop("%failures").map(|l| l.items()).unwrap_or_default();
+                let mut list = router
+                    .prop("%failures")
+                    .map(|l| l.items())
+                    .unwrap_or_default();
                 list.push(Val::list(vec![what, handler]));
                 router.set_prop("%failures", Val::list(list));
             }
@@ -518,7 +748,11 @@ impl Py {
         match kind {
             "errorhandler" | "app_errorhandler" | "exception_handler" | "exception" | "error" => {
                 for what in args.iter().flat_map(|a| a.items()) {
-                    self.keep_failure(router.filter(|_| kind != "app_errorhandler"), what, target.clone());
+                    self.keep_failure(
+                        router.filter(|_| kind != "app_errorhandler"),
+                        what,
+                        target.clone(),
+                    );
                 }
             }
             "hook" => {
@@ -528,17 +762,34 @@ impl Py {
                     }
                 }
             }
+            "endpoint" => {
+                let name = args.first().and_then(Val::as_str);
+                if let (Some(router), Some(name)) = (router, name) {
+                    let mut views = router
+                        .prop("view_functions")
+                        .map(|v| v.entries())
+                        .unwrap_or_default();
+                    views.push((name, target.clone()));
+                    router.set_prop("view_functions", super::interp::open_map(views));
+                }
+            }
             "before_app_request" => {
                 // Runs for the whole application, not only for the blueprint.
                 if let Some(router) = router {
-                    let mut list = router.prop("%app_hooks").map(|l| l.items()).unwrap_or_default();
+                    let mut list = router
+                        .prop("%app_hooks")
+                        .map(|l| l.items())
+                        .unwrap_or_default();
                     list.push(target.clone());
                     router.set_prop("%app_hooks", Val::list(list));
                 }
             }
             "url_value_preprocessor" | "app_url_value_preprocessor" => {
                 if let Some(router) = router {
-                    self.add_use(router, Val::map(vec![("%values".to_owned(), target.clone())]));
+                    self.add_use(
+                        router,
+                        Val::map(vec![("%values".to_owned(), target.clone())]),
+                    );
                 }
             }
             "middleware" | "on_request"
@@ -559,7 +810,13 @@ impl Py {
     // ----- Making routers -----
 
     /// Functions and classes of the known libraries.
-    pub fn framework_call(&self, pkg: &str, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    pub fn framework_call(
+        &self,
+        pkg: &str,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         if let Some(val) = self.response_call(pkg, name, given) {
             return Some(val);
         }
@@ -572,8 +829,14 @@ impl Py {
             let schema = given.args.first().cloned().unwrap_or(Val::Nothing);
             return Some(self.webargs(&schema, given));
         }
-        if matches!((pkg, word), ("flask_restful" | "flask_restx", "RequestParser")) {
-            return Some(Val::map(vec![("%parser".to_owned(), Val::list(Vec::new()))]));
+        if matches!(
+            (pkg, word),
+            ("flask_restful" | "flask_restx", "RequestParser")
+        ) {
+            return Some(Val::map(vec![(
+                "%parser".to_owned(),
+                Val::list(Vec::new()),
+            )]));
         }
         if self.following() {
             return None;
@@ -581,17 +844,41 @@ impl Py {
         let table = Some(given.table());
         let no_prefix = || Ok(String::new());
         let app = |framework: &'static str| {
-            Val::Router(self.new_router(framework, true, Ok(String::new()), Some(given.table()), at))
+            Val::Router(self.new_router(
+                framework,
+                true,
+                Ok(String::new()),
+                Some(given.table()),
+                at,
+            ))
         };
-        let prefix = |key: &str| given.name(key).map_or_else(|| Ok(String::new()), |p| self.path_text(&p));
+        let prefix = |key: &str| {
+            given
+                .name(key)
+                .map_or_else(|| Ok(String::new()), |p| self.path_text(&p))
+        };
+        if pkg == "fastapi_crudrouter" && word.ends_with("CRUDRouter") {
+            return Some(self.crud_router(given, at));
+        }
+        self.unread_extension(pkg, word, at);
+        // PrometheusMetrics(app)
+        if pkg == "prometheus_flask_exporter" && word.ends_with("PrometheusMetrics") {
+            self.flask_numbers(given, given, at);
+            return None;
+        }
+        if pkg == "strawberry" && name.contains("fastapi") && word == "GraphQLRouter" {
+            return Some(self.graphql_router(given, at));
+        }
         Some(match (pkg, word) {
+            ("fastapi_versioning", "VersionedFastAPI") => return self.with_versions(given),
             ("fastapi", "FastAPI") => {
                 let made = app("fastapi");
                 self.setup(&made, given);
                 made
             }
-            ("fastapi", "APIRouter") => {
-                let made = Val::Router(self.new_router("fastapi", false, prefix("prefix"), table, at));
+            ("fastapi", "APIRouter") | ("fastapi_utils" | "fastapi_restful", "InferringRouter") => {
+                let made =
+                    Val::Router(self.new_router("fastapi", false, prefix("prefix"), table, at));
                 self.setup(&made, given);
                 made
             }
@@ -599,7 +886,10 @@ impl Py {
                 let made = app("starlette");
                 // Starlette(debug, routes, middleware, ..)
                 let mut given = given.clone();
-                for (i, name) in ["routes", "middleware", "exception_handlers"].iter().enumerate() {
+                for (i, name) in ["routes", "middleware", "exception_handlers"]
+                    .iter()
+                    .enumerate()
+                {
                     if let Some(val) = given.args.get(i + 1).cloned() {
                         given.named.push(((*name).to_owned(), val));
                     }
@@ -617,17 +907,28 @@ impl Py {
                 self.setup(&made, &given);
                 made
             }
-            ("starlette" | "fastapi", "Route" | "APIRoute" | "Mount" | "Host" | "WebSocketRoute") => {
-                self.entry_of(word, given, at)
-            }
-            ("flask" | "quart" | "flask_openapi3" | "apiflask", "Flask" | "Quart" | "OpenAPI" | "APIFlask") => {
-                let made = app(if pkg == "apiflask" { "apiflask" } else { "flask" });
+            (
+                "starlette" | "fastapi",
+                "Route" | "APIRoute" | "Mount" | "Host" | "WebSocketRoute",
+            ) => self.entry_of(word, given, at),
+            (
+                "flask" | "quart" | "flask_openapi3" | "apiflask",
+                "Flask" | "Quart" | "OpenAPI" | "APIFlask",
+            ) => {
+                let made = app(if pkg == "apiflask" {
+                    "apiflask"
+                } else {
+                    "flask"
+                });
                 if let Val::Router(router) = &made {
                     self.flask_folder(router, given, at);
                 }
                 made
             }
-            ("flask" | "quart" | "flask_smorest" | "flask_openapi3" | "apiflask", "Blueprint" | "APIBlueprint") => {
+            (
+                "flask" | "quart" | "flask_smorest" | "flask_openapi3" | "apiflask",
+                "Blueprint" | "APIBlueprint",
+            ) => {
                 let framework = match pkg {
                     "flask_smorest" => "flask-smorest",
                     "apiflask" => "apiflask",
@@ -644,7 +945,11 @@ impl Py {
                     // The first one takes what is left; it stays as it is.
                     all.set_prop("%app", Val::Router(app));
                 }
-                for (path, child) in given.get(1, "mounts").map(|m| m.entries()).unwrap_or_default() {
+                for (path, child) in given
+                    .get(1, "mounts")
+                    .map(|m| m.entries())
+                    .unwrap_or_default()
+                {
                     self.mount(&all, Ok(path), &child, None, at);
                 }
                 given.args.first().cloned().unwrap_or(Val::Router(all))
@@ -677,20 +982,42 @@ impl Py {
                 self.setup(&made, given);
                 made
             }
+            // app.router.register_resource(web.StaticResource('/files', folder))
+            ("aiohttp", "StaticResource") => {
+                let path = self.path_text(&given.get(0, "prefix").unwrap_or(Val::Nothing));
+                let made = self.new_router("aiohttp", false, no_prefix(), table, at);
+                self.add_static(&made, path, Self::place(at));
+                Val::Router(made)
+            }
             ("aiohttp", "RouteTableDef") => {
                 let table = self.new_router("aiohttp", false, no_prefix(), table, at);
                 table.set_prop("%table", Val::Bool(true));
                 Val::Router(table)
             }
-            ("aiohttp", "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "route" | "view" | "static")
-                if name.starts_with("web.") =>
-            {
-                self.entry_of(word, given, at)
-            }
+            (
+                "aiohttp",
+                "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "route" | "view"
+                | "static",
+            ) if name.starts_with("web.") => self.entry_of(word, given, at),
             ("tornado", "Application" | "RuleRouter" | "ReversibleRuleRouter") => {
                 let app = self.new_router("tornado", true, no_prefix(), table, at);
                 if let Some(list) = given.get(0, "handlers").or_else(|| given.name("rules")) {
                     self.tornado_rules(&app, &list, at);
+                }
+                // Application(static_path=...) serves that folder by itself.
+                if given.name("static_path").is_some_and(|p| !p.is_nothing()) {
+                    let url = given.name("static_url_prefix").and_then(|u| u.as_str());
+                    let url = url.unwrap_or_else(|| "/static/".to_owned());
+                    let path = Ok(format!("{url}(?P<path>.*)"));
+                    self.put_route(
+                        &app,
+                        vec!["GET".to_owned()],
+                        path,
+                        static_files(),
+                        None,
+                        Self::place(at),
+                        false,
+                    );
                 }
                 Val::Router(app)
             }
@@ -699,19 +1026,30 @@ impl Py {
                 Val::map(vec![
                     ("%rule".to_owned(), list),
                     ("%named".to_owned(), Val::map(given.named.clone())),
-                    ("%line".to_owned(), at.map_or(Val::Nothing, |n| Val::Int(i64::from(n.line())))),
+                    (
+                        "%line".to_owned(),
+                        at.map_or(Val::Nothing, |n| Val::Int(i64::from(n.line()))),
+                    ),
                 ])
             }
             ("sanic", "Sanic") => app("sanic"),
             ("sanic", "Blueprint") => {
-                let path = given.get(1, "url_prefix").filter(|p| !p.is_nothing() && !matches!(p, Val::Null));
+                let path = given
+                    .get(1, "url_prefix")
+                    .filter(|p| !p.is_nothing() && !matches!(p, Val::Null));
                 let path = path.map_or_else(|| Ok(String::new()), |p| self.path_text(&p));
                 Val::Router(self.new_router("sanic", false, path, table, at))
             }
+            ("sanic", "BlueprintGroup") => {
+                let group =
+                    self.new_router("sanic", false, slashed(prefix("url_prefix")), table, at);
+                Val::Router(group)
+            }
             ("sanic", "group") if name.ends_with("Blueprint.group") => {
-                let group = self.new_router("sanic", false, prefix("url_prefix"), table, at);
+                let group =
+                    self.new_router("sanic", false, slashed(prefix("url_prefix")), table, at);
                 for child in given.args.iter().flat_map(|a| a.items()) {
-                    self.mount(&group, Ok(String::new()), &child, None, at);
+                    self.mount(&group, self.group_gap(&child), &child, None, at);
                 }
                 Val::Router(group)
             }
@@ -737,6 +1075,9 @@ impl Py {
                         self.litestar_add(&router, &one, at);
                     }
                 }
+                if is_app {
+                    self.litestar_plugins(&router, given, at);
+                }
                 Val::Router(router)
             }
             ("litestar" | "starlite", "create_static_files_router" | "StaticFilesConfig") => {
@@ -745,7 +1086,10 @@ impl Py {
                 self.add_static(&router, self.path_text(&path), Self::place(at));
                 Val::Router(router)
             }
-            ("ninja" | "ninja_extra", "NinjaAPI" | "NinjaExtraAPI" | "Router" | "RouterPaginated") => {
+            (
+                "ninja" | "ninja_extra",
+                "NinjaAPI" | "NinjaExtraAPI" | "Router" | "RouterPaginated",
+            ) => {
                 let router = self.new_router("django-ninja", false, no_prefix(), table, at);
                 if name.ends_with("RouterPaginated") {
                     router.set_prop("%paged", Val::Bool(true));
@@ -758,12 +1102,16 @@ impl Py {
                 if let Some(prefix) = given.name("route_prefix") {
                     router.set_prop("%prefix", prefix);
                 }
+                self.pyramid_included(&router, at);
                 Val::Router(router)
             }
             ("cornice", "Service") => {
                 let path = given.get(1, "path").unwrap_or(Val::Nothing);
                 let router = self.new_router("pyramid", true, self.path_text(&path), table, at);
                 router.set_prop("%service", Val::Bool(true));
+                if let Some(route) = given.name("pyramid_route") {
+                    router.set_prop("%route", route);
+                }
                 Val::Router(router)
             }
             ("rest_framework" | "rest_framework_nested" | "rest_framework_extensions", _)
@@ -773,14 +1121,18 @@ impl Py {
             }
             // Adds the same paths with an ending such as .json to the list.
             ("rest_framework", "format_suffix_patterns") => given.get(0, "urlpatterns")?,
-            ("django", "path" | "re_path" | "url" | "include" | "static" | "i18n_patterns" | "register_converter") => {
-                self.django_url(word, given, at)?
-            }
+            (
+                "django",
+                "path" | "re_path" | "url" | "patterns" | "include" | "static" | "i18n_patterns"
+                | "register_converter" | "RoutePattern" | "RegexPattern" | "URLPattern"
+                | "URLResolver",
+            ) => self.django_url(word, given, at)?,
             ("starlette", "register_url_convertor") => {
                 let word = given.text(0, "key")?;
                 self.keep_converter("starlette", &word, given.get(1, "convertor")?);
                 Val::Null
             }
+            ("django", "get_app_config") => self.app_config(&given.text(0, "app_label")?)?,
             ("django", "get_user_model") => self.user_model()?,
             ("django", "get_object_or_404") => return None,
             _ => return None,
@@ -798,7 +1150,11 @@ impl Py {
         if let Some(func) = given.name("lifespan") {
             self.at_start(&func, made);
         }
-        for func in given.name("on_startup").map(|f| f.items()).unwrap_or_default() {
+        for func in given
+            .name("on_startup")
+            .map(|f| f.items())
+            .unwrap_or_default()
+        {
             self.at_start(&func, made);
         }
         for key in ["middleware", "middlewares"] {
@@ -851,7 +1207,12 @@ impl Py {
             true
         });
         if !read {
-            self.look_at(&router.file, router.line, router.framework, crate::langs::script::INSIDE_ITSELF);
+            self.look_at(
+                &router.file,
+                router.line,
+                router.framework,
+                crate::langs::script::INSIDE_ITSELF,
+            );
         }
     }
 
@@ -860,26 +1221,64 @@ impl Py {
             self.mount(router, Ok(String::new()), &Val::Router(table), None, None);
             return;
         }
+        // for route in other.routes: app.routes.append(route)
+        let one = entry
+            .as_member()
+            .filter(|(_, name)| *name == ONE_ROUTE)
+            .and_then(|(all, _)| all.as_member());
+        if let Some(other) = one.and_then(|(of, _)| self.as_router(of)) {
+            if !Rc::ptr_eq(&other, router) {
+                self.mount(
+                    router,
+                    Ok(String::new()),
+                    &Val::Router(other),
+                    Some(moved()),
+                    None,
+                );
+            }
+            return;
+        }
         let Some(word) = entry.entry("%entry").and_then(|w| w.as_str()) else {
             if !entry.is_nothing() {
-                self.look_at(&router.file, router.line, &written(entry), "A route in this list could not be read.");
+                self.look_at(
+                    &router.file,
+                    router.line,
+                    &written(entry),
+                    "A route in this list could not be read.",
+                );
             }
             return;
         };
         let given = Given {
             args: entry.entry("%args").map(|a| a.items()).unwrap_or_default(),
-            named: entry.entry("%given").map(|a| a.entries()).unwrap_or_default(),
+            named: entry
+                .entry("%given")
+                .map(|a| a.entries())
+                .unwrap_or_default(),
         };
         let place = (
-            entry.entry("%file").and_then(|f| f.as_str()).unwrap_or_default(),
-            entry.entry("%line").and_then(|l| l.as_int()).and_then(|l| u32::try_from(l).ok()).unwrap_or(0),
+            entry
+                .entry("%file")
+                .and_then(|f| f.as_str())
+                .unwrap_or_default(),
+            entry
+                .entry("%line")
+                .and_then(|l| l.as_int())
+                .and_then(|l| u32::try_from(l).ok())
+                .unwrap_or(0),
         );
-        let path = given.get(0, "path").or_else(|| given.name("prefix")).unwrap_or(Val::Nothing);
+        let path = given
+            .get(0, "path")
+            .or_else(|| given.name("prefix"))
+            .unwrap_or(Val::Nothing);
         let options = Some(given.table());
         match word.as_str() {
             "Route" | "APIRoute" => {
                 let handler = given.get(1, "endpoint").unwrap_or(Val::Nothing);
-                let methods = given.name("methods").filter(|m| !m.is_nothing()).map(|m| method_list(&m));
+                let methods = given
+                    .name("methods")
+                    .filter(|m| !m.is_nothing())
+                    .map(|m| method_list(&m));
                 self.add_handler(router, methods, &path, &handler, options, place);
             }
             "Mount" | "Host" => {
@@ -895,11 +1294,16 @@ impl Py {
                     Some(child) => child,
                     None => {
                         let list = given.name("routes").unwrap_or(Val::Nothing);
-                        let inner = self.new_router("starlette", false, Ok(String::new()), None, None);
+                        let inner =
+                            self.new_router("starlette", false, Ok(String::new()), None, None);
                         for one in list.items() {
                             self.add_entry(&inner, &one);
                         }
-                        for one in given.name("middleware").map(|r| r.items()).unwrap_or_default() {
+                        for one in given
+                            .name("middleware")
+                            .map(|r| r.items())
+                            .unwrap_or_default()
+                        {
                             self.add_use(&inner, one);
                         }
                         Val::Router(inner)
@@ -909,15 +1313,31 @@ impl Py {
                     self.add_static(router, path, place);
                 } else if let Some(inner) = self.wrapped_app(&child) {
                     self.mount(router, path, &inner, None, None);
-                } else if let Some(raw) = self.raw_app(&child).or_else(|| child.entry("%reply").map(|_| child.clone())) {
+                } else if let Some(raw) = self
+                    .raw_app(&child)
+                    .or_else(|| child.entry("%reply").map(|_| child.clone()))
+                {
                     let path = path.map(|p| format!("{}/{{path}}", p.trim_end_matches('/')));
-                    self.put_route(router, vec!["ANY".to_owned()], path, raw, None, place, false);
+                    self.put_route(
+                        router,
+                        vec!["ANY".to_owned()],
+                        path,
+                        raw,
+                        None,
+                        place,
+                        false,
+                    );
                 } else if self.as_router(&child).is_some() || child.as_call().is_some() {
                     let host = (word == "Host").then(|| given.get(0, "host")).flatten();
                     let host = host.map(|h| Val::map(vec![("host".to_owned(), h)]));
                     self.mount(router, path, &child, host, None);
                 } else {
-                    self.look_at(&place.0, place.1, &written(&child), "What is mounted here could not be followed.");
+                    self.look_at(
+                        &place.0,
+                        place.1,
+                        &written(&child),
+                        "What is mounted here could not be followed.",
+                    );
                 }
             }
             "WebSocketRoute" => {}
@@ -930,11 +1350,25 @@ impl Py {
                 let method = given.get(0, "method").unwrap_or(Val::Nothing);
                 let path = given.get(1, "path").unwrap_or(Val::Nothing);
                 let handler = given.get(2, "handler").unwrap_or(Val::Nothing);
-                self.add_handler(router, Some(method_list(&method)), &path, &handler, options, place);
+                self.add_handler(
+                    router,
+                    Some(method_list(&method)),
+                    &path,
+                    &handler,
+                    options,
+                    place,
+                );
             }
             method => {
                 let handler = given.get(1, "handler").unwrap_or(Val::Nothing);
-                self.add_handler(router, Some(vec![method.to_uppercase()]), &path, &handler, options, place);
+                self.add_handler(
+                    router,
+                    Some(vec![method.to_uppercase()]),
+                    &path,
+                    &handler,
+                    options,
+                    place,
+                );
             }
         }
     }
@@ -946,31 +1380,77 @@ impl Py {
         };
         api.set_prop("%app", Val::Router(Rc::clone(&app)));
         if api.framework != "flask-smorest" {
-            self.mount(&app, Ok(String::new()), &Val::Router(Rc::clone(api)), None, at);
+            self.mount(
+                &app,
+                Ok(String::new()),
+                &Val::Router(Rc::clone(api)),
+                None,
+                at,
+            );
         }
         api.data.borrow_mut().mounted = true;
     }
 
     // ----- Methods of routers -----
 
-    pub fn router_call(&self, router: &Rc<Router>, name: &str, given: Given, at: Option<&Nd>) -> Val {
+    /// A word for paths that the router is told by a call.
+    fn told_converter(&self, name: &str, given: &Given) -> Option<Val> {
+        let word = given.args.first().and_then(Val::as_str)?;
+        let (family, val) = if name == "add_filter" {
+            ("bottle", given.args.get(1).cloned()?)
+        } else {
+            let table = vec![
+                (
+                    "cast".to_owned(),
+                    given.get(1, "cast").unwrap_or(Val::Nothing),
+                ),
+                (
+                    "pattern".to_owned(),
+                    given.get(2, "pattern").unwrap_or(Val::Nothing),
+                ),
+            ];
+            ("sanic", Val::map(table))
+        };
+        self.keep_converter(family, &word, val);
+        Some(Val::Null)
+    }
+
+    pub fn router_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: Given,
+        at: Option<&Nd>,
+    ) -> Val {
         if self.following() {
             if matches!(name, "abort") {
-                return self.response_call("flask_restx", "abort", &given).unwrap_or(Val::Nothing);
+                return self
+                    .response_call("flask_restx", "abort", &given)
+                    .unwrap_or(Val::Nothing);
             }
             // The application of Flask has some of its helpers as methods.
             let helper = match name {
                 "response_class" => "Response",
-                "make_response" | "redirect" if matches!(router.framework, "flask" | "apiflask") => name,
+                "make_response" | "redirect"
+                    if matches!(router.framework, "flask" | "apiflask") =>
+                {
+                    name
+                }
                 _ => "",
             };
-            if let Some(made) = self.response_call("flask", helper, &given).filter(|_| !helper.is_empty()) {
+            if let Some(made) = self
+                .response_call("flask", helper, &given)
+                .filter(|_| !helper.is_empty())
+            {
                 return made;
             }
             self.outside(&given);
             return Val::opaque(at);
         }
         let framework = router.framework;
+        if framework == "sanic" && name == "register_pattern" {
+            return self.told_converter(name, &given).unwrap_or(Val::Null);
+        }
         if EVENTS.contains(&name) {
             self.registered(at);
             let app = Val::Router(Rc::clone(router));
@@ -991,7 +1471,10 @@ impl Py {
         if HOOKS.contains(&name) {
             self.registered(at);
             // Called with the function, or as a decorator with arguments.
-            if let ([only], true) = (given.args.as_slice(), name != "error" && name != "exception") {
+            if let ([only], true) = (
+                given.args.as_slice(),
+                name != "error" && name != "exception",
+            ) {
                 if matches!(only, Val::Func(_)) {
                     self.hook(Some(router), name, &[], only);
                     return only.clone();
@@ -1038,26 +1521,49 @@ impl Py {
         })
     }
 
-    fn starlette_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    fn starlette_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let path = || given.get(0, "path").unwrap_or(Val::Nothing);
         if let Some(method) = verb(name) {
             return Some(self.pending(router, Some(vec![method]), path(), given, at));
         }
-        let methods = given.name("methods").filter(|m| !m.is_nothing()).map(|m| method_list(&m));
+        let methods = given
+            .name("methods")
+            .filter(|m| !m.is_nothing())
+            .map(|m| method_list(&m));
         Some(match name {
             "api_route" | "route" => {
                 let methods = methods.or_else(|| Some(vec!["GET".to_owned()]));
                 self.pending(router, methods, path(), given, at)
             }
             "add_api_route" | "add_route" => {
-                let handler = given.get(1, "endpoint").or_else(|| given.name("route")).unwrap_or(Val::Nothing);
-                self.add_handler(router, methods, &path(), &handler, Some(given.table()), Self::place(at));
+                let handler = given
+                    .get(1, "endpoint")
+                    .or_else(|| given.name("route"))
+                    .unwrap_or(Val::Nothing);
+                // app.add_route("/late", late, ["PUT"])
+                let methods = methods.or_else(|| given.args.get(2).map(method_list));
+                self.add_handler(
+                    router,
+                    methods,
+                    &path(),
+                    &handler,
+                    Some(given.table()),
+                    Self::place(at),
+                );
                 self.registered(at);
                 Val::Null
             }
             "include_router" => {
                 let child = given.get(0, "router").unwrap_or(Val::Nothing);
-                let prefix = given.name("prefix").map_or_else(|| Ok(String::new()), |p| self.path_text(&p));
+                let prefix = given
+                    .name("prefix")
+                    .map_or_else(|| Ok(String::new()), |p| self.path_text(&p));
                 self.mount(router, prefix, &child, Some(given.table()), at);
                 Val::Null
             }
@@ -1066,7 +1572,8 @@ impl Py {
                 let prefix = if name == "host" {
                     Ok(String::new())
                 } else {
-                    self.path_text(&path()).map(|p| p.trim_end_matches('/').to_owned())
+                    self.path_text(&path())
+                        .map(|p| p.trim_end_matches('/').to_owned())
                 };
                 let host = (name == "host").then(|| given.get(0, "host")).flatten();
                 let host = host.map(|h| Val::map(vec![("host".to_owned(), h)]));
@@ -1088,8 +1595,12 @@ impl Py {
                 }
                 Val::Null
             }
-            "add_websocket_route" | "add_api_websocket_route" | "add_event_handler" | "url_path_for"
-            | "openapi" | "build_middleware_stack" => {
+            "add_websocket_route"
+            | "add_api_websocket_route"
+            | "add_event_handler"
+            | "url_path_for"
+            | "openapi"
+            | "build_middleware_stack" => {
                 self.registered(at);
                 Val::opaque(at)
             }
@@ -1099,18 +1610,86 @@ impl Py {
 
     /// The files a Flask application or blueprint is told to serve.
     fn flask_folder(&self, router: &Rc<Router>, given: &Given, at: Option<&Nd>) {
-        let folder = given.name("static_folder").and_then(|f| f.as_str());
+        let folder = match given.name("static_folder") {
+            Some(folder) => folder.as_str(),
+            // An application serves the folder "static" beside it without being told,
+            // also when it only appears later (Flask.__init__, has_static_folder).
+            None if router.is_app => Some("static".to_owned()),
+            None => None,
+        };
         let url = given.name("static_url_path").and_then(|u| u.as_str());
         let path = match (url, &folder) {
             (Some(url), _) if folder.is_some() || router.is_app => url,
             (None, Some(folder)) => last_part(folder.trim_end_matches('/')).to_owned(),
             _ => return,
         };
-        self.add_static(router, Ok(format!("/{}", path.trim_matches('/'))), Self::place(at));
+        self.add_static(
+            router,
+            Ok(format!("/{}", path.trim_matches('/'))),
+            Self::place(at),
+        );
     }
 
-    fn flask_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
-        let methods = given.name("methods").filter(|m| !m.is_nothing()).map(|m| method_list(&m));
+    /// app.url_map.add(Rule('/a', endpoint='a')): the function is the one that
+    /// was registered under that name.
+    pub fn rule_added(&self, router: &Rc<Router>, rule: Option<&Val>, at: &Nd) {
+        self.registered(Some(at));
+        let made = rule.and_then(|r| r.as_call()).filter(|(of, ..)| {
+            of.ext_name()
+                .is_some_and(|(_, n)| super::types::last(&n) == "Rule")
+        });
+        let Some((_, args, named)) = made else {
+            self.look(at, "The rule added here could not be followed.");
+            return;
+        };
+        let given = Given {
+            args: args.to_vec(),
+            named: named.to_vec(),
+        };
+        let endpoint = given.name("endpoint").and_then(|e| e.as_str());
+        let known = router.data.borrow().entries.iter().find_map(|entry| {
+            let Entry::Route(route) = entry else {
+                return None;
+            };
+            let handler = route.handlers.last()?;
+            let own = route
+                .options
+                .as_ref()
+                .and_then(|o| o.entry("endpoint"))
+                .and_then(|e| e.as_str());
+            let own = own.or_else(|| match handler {
+                Val::Func(func) => Some(func.name.clone()),
+                _ => None,
+            });
+            (own.is_some() && own == endpoint).then(|| handler.clone())
+        });
+        let path = given.get(0, "string").unwrap_or(Val::Nothing);
+        let methods = given
+            .name("methods")
+            .filter(|m| !m.is_nothing())
+            .map(|m| method_list(&m));
+        let handler = known.unwrap_or_else(|| Val::opaque(Some(at)));
+        self.add_handler(
+            router,
+            methods,
+            &path,
+            &handler,
+            Some(given.table()),
+            Self::place(Some(at)),
+        );
+    }
+
+    fn flask_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
+        let methods = given
+            .name("methods")
+            .filter(|m| !m.is_nothing())
+            .map(|m| method_list(&m));
         let restful = matches!(router.framework, "flask-restful" | "flask-restx");
         if let (Some(method), false) = (verb(name), restful) {
             let path = given.get(0, "rule").unwrap_or(Val::Nothing);
@@ -1128,20 +1707,45 @@ impl Py {
             "add_url_rule" => {
                 let rule = given.get(0, "rule").unwrap_or(Val::Nothing);
                 let handler = match given.name("redirect_to") {
-                    Some(to) if !to.is_nothing() => {
-                        super::replies::reply(Some(308), "text/html", Some(Val::shaped(string_schema())))
-                    }
+                    Some(to) if !to.is_nothing() => super::replies::reply(
+                        Some(308),
+                        "text/html",
+                        Some(Val::shaped(string_schema())),
+                    ),
                     _ => given.get(2, "view_func").unwrap_or(Val::Nothing),
                 };
-                self.add_handler(router, methods, &rule, &handler, Some(given.table()), Self::place(at));
+                self.add_handler(
+                    router,
+                    methods,
+                    &rule,
+                    &handler,
+                    Some(given.table()),
+                    Self::place(at),
+                );
                 self.registered(at);
                 Val::Null
             }
+            // @app.endpoint("name") names the view of a rule that has none.
+            "endpoint" if !restful => Val::map(vec![
+                ("%hook".to_owned(), Val::str(name)),
+                ("%router".to_owned(), Val::Router(Rc::clone(router))),
+                ("%args".to_owned(), Val::list(given.args.clone())),
+            ]),
             "add_resource" => {
                 let handler = given.args.first().cloned().unwrap_or(Val::Nothing);
-                let from = usize::from(router.framework == "flask-restx" && matches!(given.args.get(1), Some(Val::Router(_)))) + 1;
+                let from = usize::from(
+                    router.framework == "flask-restx"
+                        && matches!(given.args.get(1), Some(Val::Router(_))),
+                ) + 1;
                 let paths = Val::list(given.args.iter().skip(from).cloned().collect());
-                self.add_handler(router, None, &paths, &handler, Some(given.table()), Self::place(at));
+                self.add_handler(
+                    router,
+                    None,
+                    &paths,
+                    &handler,
+                    Some(given.table()),
+                    Self::place(at),
+                );
                 self.registered(at);
                 Val::Null
             }
@@ -1151,7 +1755,9 @@ impl Py {
                     Some(Val::Router(app)) => app,
                     _ => Rc::clone(router),
                 };
-                let own = self.as_router(&child).and_then(|c| c.option("url_prefix"));
+                let own = self
+                    .as_router(&child)
+                    .and_then(|c| c.prop("url_prefix").or_else(|| c.option("url_prefix")));
                 let prefix = given.name("url_prefix").filter(|p| !p.is_nothing()).or(own);
                 let prefix = prefix.map_or_else(|| Ok(String::new()), |p| self.path_text(&p));
                 self.mount(&owner, prefix, &child, None, at);
@@ -1189,8 +1795,16 @@ impl Py {
                 made
             }
             "model" => Val::map(vec![
-                ("%name".to_owned(), given.args.first().cloned().unwrap_or(Val::Nothing)),
-                ("%fields".to_owned(), given.get(1, "model").unwrap_or_else(|| Val::map(Vec::new()))),
+                (
+                    "%name".to_owned(),
+                    given.args.first().cloned().unwrap_or(Val::Nothing),
+                ),
+                (
+                    "%fields".to_owned(),
+                    given
+                        .get(1, "model")
+                        .unwrap_or_else(|| Val::map(Vec::new())),
+                ),
             ]),
             "inherit" | "clone" | "extend" => {
                 let mut fields = Vec::new();
@@ -1199,12 +1813,19 @@ impl Py {
                     fields.extend(part.entries());
                 }
                 Val::map(vec![
-                    ("%name".to_owned(), given.args.first().cloned().unwrap_or(Val::Nothing)),
+                    (
+                        "%name".to_owned(),
+                        given.args.first().cloned().unwrap_or(Val::Nothing),
+                    ),
                     ("%fields".to_owned(), Val::map(fields)),
                 ])
             }
             "parser" => Val::map(vec![("%parser".to_owned(), Val::list(Vec::new()))]),
-            "schema_model" => given.args.get(1).and_then(|s| s.to_json()).map_or_else(|| Val::opaque(at), Val::shaped),
+            "schema_model" => given
+                .args
+                .get(1)
+                .and_then(|s| s.to_json())
+                .map_or_else(|| Val::opaque(at), Val::shaped),
             "as_list" => Val::map(vec![("%list".to_owned(), given.args.first().cloned()?)]),
             "wsgi_app" | "run" | "test_client" | "app_context" | "register_middleware" => {
                 self.registered(at);
@@ -1214,11 +1835,20 @@ impl Py {
         })
     }
 
-    fn aiohttp_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    fn aiohttp_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let table = router.prop("%table").is_some();
         let place = Self::place(at);
         let options = Some(given.table());
-        if let (Some(_), true) = (verb(name).or_else(|| (name == "view").then(String::new)), table) {
+        if let (Some(_), true) = (
+            verb(name).or_else(|| (name == "view").then(String::new)),
+            table,
+        ) {
             let path = given.get(0, "path").unwrap_or(Val::Nothing);
             let methods = verb(name).map(|m| vec![m]);
             return Some(self.pending(router, methods, path, given, at));
@@ -1233,7 +1863,13 @@ impl Py {
         Some(match name {
             "route" if table => {
                 let methods = given.get(0, "method").map(|m| method_list(&m));
-                self.pending(router, methods, given.get(1, "path").unwrap_or(Val::Nothing), given, at)
+                self.pending(
+                    router,
+                    methods,
+                    given.get(1, "path").unwrap_or(Val::Nothing),
+                    given,
+                    at,
+                )
             }
             "static" if table => {
                 let path = given.get(0, "prefix").unwrap_or(Val::Nothing);
@@ -1246,12 +1882,25 @@ impl Py {
                 let (path, handler) = if resource {
                     (Val::str(""), given.get(1, "handler"))
                 } else {
-                    (given.get(1, "path").unwrap_or(Val::Nothing), given.get(2, "handler"))
+                    (
+                        given.get(1, "path").unwrap_or(Val::Nothing),
+                        given.get(2, "handler"),
+                    )
                 };
                 let handler = handler.unwrap_or(Val::Nothing);
-                self.add_handler(router, Some(method_list(&method)), &path, &handler, options, place);
+                let mut methods = method_list(&method);
+                if methods == ["ANY"] && self.class_of(&handler).is_some() {
+                    // A view class answers what it has.
+                    methods = self.methods_of(&handler, "aiohttp");
+                }
+                self.add_handler(router, Some(methods), &path, &handler, options, place);
                 self.registered(at);
                 Val::opaque(at)
+            }
+            "register_resource" => {
+                let child = given.get(0, "resource").unwrap_or(Val::Nothing);
+                self.mount(router, Ok(String::new()), &child, None, at);
+                Val::Null
             }
             "add_view" => {
                 let path = given.get(0, "path").unwrap_or(Val::Nothing);
@@ -1270,7 +1919,12 @@ impl Py {
                                 self.add_entry(router, &one);
                             }
                         }
-                        None => self.look_at(&place.0, place.1, &written(&list), "The list of routes could not be read."),
+                        None => self.look_at(
+                            &place.0,
+                            place.1,
+                            &written(&list),
+                            "The list of routes could not be read.",
+                        ),
                     },
                 }
                 self.registered(at);
@@ -1286,7 +1940,13 @@ impl Py {
                 let path = given.get(0, "path").unwrap_or(Val::Nothing);
                 let child = self.new_router("aiohttp", false, Ok(String::new()), None, at);
                 child.set_prop("%resource", Val::Bool(true));
-                self.mount(router, self.path_text(&path), &Val::Router(Rc::clone(&child)), None, at);
+                self.mount(
+                    router,
+                    self.path_text(&path),
+                    &Val::Router(Rc::clone(&child)),
+                    None,
+                    at,
+                );
                 Val::Router(child)
             }
             "add_subapp" | "add_domain" => {
@@ -1296,19 +1956,36 @@ impl Py {
                     self.path_text(&given.get(0, "prefix").unwrap_or(Val::Nothing))
                 };
                 let child = given.get(1, "subapp").unwrap_or(Val::Nothing);
-                self.mount(router, path.map(|p| p.trim_end_matches('/').to_owned()), &child, None, at);
+                self.mount(
+                    router,
+                    path.map(|p| p.trim_end_matches('/').to_owned()),
+                    &child,
+                    None,
+                    at,
+                );
                 Val::Null
             }
             _ => return None,
         })
     }
 
-    fn falcon_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    fn falcon_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let place = Self::place(at);
         Some(match name {
             "add_route" => {
                 let path = given.get(0, "uri_template").unwrap_or(Val::Nothing);
                 let handler = given.get(1, "resource").unwrap_or(Val::Nothing);
+                // A module with functions on_get, on_post is a resource as well.
+                let handler = match handler {
+                    Val::Module(id) => self.module_as_class(id),
+                    other => other,
+                };
                 let suffix = given.name("suffix").and_then(|s| s.as_str());
                 let class = self.class_of(&handler);
                 let end = suffix.as_ref().map(|s| format!("_{s}")).unwrap_or_default();
@@ -1321,9 +1998,18 @@ impl Py {
                     }
                 }
                 self.registered(at);
-                let socket = class.as_ref().is_some_and(|c| c.find_method(&format!("on_websocket{end}")).is_some());
+                let socket = class
+                    .as_ref()
+                    .is_some_and(|c| c.find_method(&format!("on_websocket{end}")).is_some());
                 if methods.is_empty() && socket {
-                    self.collect("%sockets", Val::list(vec![handler, Val::str(&place.0), Val::Int(i64::from(place.1))]));
+                    self.collect(
+                        "%sockets",
+                        Val::list(vec![
+                            handler,
+                            Val::str(&place.0),
+                            Val::Int(i64::from(place.1)),
+                        ]),
+                    );
                     return Some(Val::Null);
                 }
                 if methods.is_empty() {
@@ -1336,7 +2022,14 @@ impl Py {
                     );
                     return Some(Val::Null);
                 }
-                self.add_handler(router, Some(methods), &path, &handler, Some(given.table()), place);
+                self.add_handler(
+                    router,
+                    Some(methods),
+                    &path,
+                    &handler,
+                    Some(given.table()),
+                    place,
+                );
                 Val::Null
             }
             "add_sink" => {
@@ -1346,12 +2039,25 @@ impl Py {
                 let any = vec!["ANY".to_owned()];
                 if let Some(pattern) = self.sink_pattern(&prefix) {
                     let options = Val::map(vec![("%regex".to_owned(), Val::Bool(true))]);
-                    self.put_route(router, any, Ok(pattern), handler, Some(options), place, false);
+                    self.put_route(
+                        router,
+                        any,
+                        Ok(pattern),
+                        handler,
+                        Some(options),
+                        place,
+                        false,
+                    );
                 } else if path.is_ok() {
                     let path = path.map(|p| format!("{}/{{path}}", p.trim_end_matches('/')));
                     self.put_route(router, any, path, handler, None, place, false);
                 } else {
-                    self.look_at(&place.0, place.1, &written(&prefix), "The path is a pattern without an OpenAPI form.");
+                    self.look_at(
+                        &place.0,
+                        place.1,
+                        &written(&prefix),
+                        "The path is a pattern without an OpenAPI form.",
+                    );
                 }
                 self.registered(at);
                 Val::Null
@@ -1389,27 +2095,108 @@ impl Py {
         let Some(Val::Router(router)) = class.fixed("%attach").filter(|_| !self.following()) else {
             return;
         };
-        let keys = ["host", "strict_slashes", "version", "name", "version_prefix"];
+        let keys = [
+            "host",
+            "strict_slashes",
+            "version",
+            "name",
+            "version_prefix",
+        ];
         let options = keys
             .iter()
             .filter_map(|k| Some(((*k).to_owned(), class.fixed(&format!("%{k}"))?)))
             .collect();
         let path = class.fixed("%uri").unwrap_or_else(|| Val::str(""));
         let handler = Val::Class(Rc::clone(class));
-        self.add_handler(&router, None, &path, &handler, Some(Val::map(options)), Self::place(Some(&class.nd)));
+        self.add_handler(
+            &router,
+            None,
+            &path,
+            &handler,
+            Some(Val::map(options)),
+            Self::place(Some(&class.nd)),
+        );
     }
 
-    fn sanic_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    /// The functions of a module as the methods of an object.
+    fn module_as_class(&self, id: usize) -> Val {
+        let module = self.module_at(id);
+        self.load(&module.rel);
+        let plain = (Val::ext("builtins", &["staticmethod"]), 0);
+        let mut methods: Vec<(String, Rc<Func>)> = module
+            .scope
+            .vars
+            .borrow()
+            .iter()
+            .filter_map(|(name, val)| match with_decorator(val, &plain.0, plain.1) {
+                Val::Func(func) => Some((name.clone(), func)),
+                _ => None,
+            })
+            .collect();
+        methods.sort_by(|(a, f), (b, g)| (f.nd.line(), a).cmp(&(g.nd.line(), b)));
+        let file = module
+            .rel
+            .trim_end_matches(".py")
+            .trim_end_matches("/__init__");
+        Val::Class(Rc::new(Class {
+            name: last_part(file).to_owned(),
+            nd: module.root.clone(),
+            scope: Rc::clone(&module.scope),
+            module: module.id,
+            bases: Vec::new(),
+            decorators: Vec::new(),
+            methods: std::cell::RefCell::new(methods),
+            statics: std::cell::RefCell::new(Vec::new()),
+            above: std::cell::OnceCell::new(),
+        }))
+    }
+
+    /// What stands between the prefix of a group and that of a blueprint in it.
+    fn group_gap(&self, child: &Val) -> PathText {
+        let own = self
+            .as_router(child)
+            .map(|c| c.data.borrow().prefix.clone());
+        let bare = matches!(own, Some(Ok(p)) if !p.is_empty() && !p.starts_with('/'));
+        Ok(if bare { "/".to_owned() } else { String::new() })
+    }
+
+    fn sanic_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let place = Self::place(at);
-        let methods = given.name("methods").filter(|m| !m.is_nothing()).map(|m| method_list(&m));
+        let methods = given
+            .name("methods")
+            .filter(|m| !m.is_nothing())
+            .map(|m| method_list(&m));
         if let Some(method) = verb(name) {
             let path = given.get(0, "uri").unwrap_or(Val::Nothing);
             return Some(self.pending(router, Some(vec![method]), path, given, at));
         }
         Some(match name {
+            // Blueprint("all").group(one, two): the name before it plays no part.
+            "group" => return self.framework_call("sanic", "Blueprint.group", given, at),
             "route" => {
                 let methods = methods.or_else(|| given.args.get(1).map(method_list));
-                self.pending(router, methods, given.get(0, "uri").unwrap_or(Val::Nothing), given, at)
+                self.pending(
+                    router,
+                    methods,
+                    given.get(0, "uri").unwrap_or(Val::Nothing),
+                    given,
+                    at,
+                )
+            }
+            // app.router.add(uri, methods, handler)
+            "add" if given.get(2, "handler").is_some() => {
+                let handler = given.get(2, "handler").unwrap_or(Val::Nothing);
+                let path = given.get(0, "uri").unwrap_or(Val::Nothing);
+                let methods = methods.or_else(|| given.args.get(1).map(method_list));
+                self.add_handler(router, methods, &path, &handler, Some(given.table()), place);
+                self.registered(at);
+                Val::Null
             }
             "add_route" => {
                 let handler = given.get(0, "handler").unwrap_or(Val::Nothing);
@@ -1421,17 +2208,29 @@ impl Py {
             }
             "static" => {
                 let path = self.path_text(&given.get(0, "uri").unwrap_or(Val::Nothing));
-                let file = given.get(1, "file_or_directory").and_then(|f| f.as_str()).or_else(|| {
-                    // Path(__file__).parent / "logo.png"
-                    let list = at?.field("arguments")?.kids();
-                    let written = list.get(1)?.text().trim_end_matches([')', '"', '\'']).to_owned();
-                    Some(written.rsplit(['"', '\'']).next().unwrap_or("").to_owned())
-                });
+                let file = given
+                    .get(1, "file_or_directory")
+                    .and_then(|f| f.as_str())
+                    .or_else(|| {
+                        // Path(__file__).parent / "logo.png"
+                        let list = at?.field("arguments")?.kids();
+                        let written = list
+                            .get(1)?
+                            .text()
+                            .trim_end_matches([')', '"', '\''])
+                            .to_owned();
+                        Some(written.rsplit(['"', '\'']).next().unwrap_or("").to_owned())
+                    });
                 let file = file.unwrap_or_default();
                 // One file has a name with an ending.
                 let ending = last_part(&file).rsplit_once('.').map_or("", |(_, e)| e);
-                let named = (1..=8).contains(&ending.len()) && ending.bytes().all(|b| b.is_ascii_alphanumeric());
-                let one = match given.name("resource_type").and_then(|r| r.as_str()).as_deref() {
+                let named = (1..=8).contains(&ending.len())
+                    && ending.bytes().all(|b| b.is_ascii_alphanumeric());
+                let one = match given
+                    .name("resource_type")
+                    .and_then(|r| r.as_str())
+                    .as_deref()
+                {
                     Some("file") => true,
                     Some("dir") => false,
                     _ => named && !self.project.sources.is_dir(&file),
@@ -1446,7 +2245,15 @@ impl Py {
                         serde_json::json!({"type": "string", "format": "binary"})
                     };
                     let made = super::replies::reply(Some(200), &mime, Some(Val::shaped(body)));
-                    self.put_route(router, vec!["GET".to_owned()], path, made, Some(given.table()), place, false);
+                    self.put_route(
+                        router,
+                        vec!["GET".to_owned()],
+                        path,
+                        made,
+                        Some(given.table()),
+                        place,
+                        false,
+                    );
                 } else {
                     self.add_static(router, path, place);
                 }
@@ -1455,7 +2262,11 @@ impl Py {
             }
             "blueprint" => {
                 let prefix = given.name("url_prefix").filter(|p| !p.is_nothing());
-                for child in given.get(0, "blueprint").map(|b| b.items()).unwrap_or_default() {
+                for child in given
+                    .get(0, "blueprint")
+                    .map(|b| b.items())
+                    .unwrap_or_default()
+                {
                     if let (Some(prefix), Some(inner)) = (&prefix, self.as_router(&child)) {
                         // Given here it takes the place of the blueprint's own.
                         inner.data.borrow_mut().prefix = self.path_text(prefix);
@@ -1467,20 +2278,30 @@ impl Py {
             "append" | "insert" | "extend" => {
                 for child in given.args.iter().flat_map(|a| a.items()) {
                     if self.as_router(&child).is_some() {
-                        self.mount(router, Ok(String::new()), &child, None, at);
+                        self.mount(router, self.group_gap(&child), &child, None, at);
                     }
                 }
                 Val::Null
             }
             "register_middleware" => {
-                let on_response = given.get(1, "attach_to").and_then(|a| a.as_str()).as_deref() == Some("response");
+                let on_response = given
+                    .get(1, "attach_to")
+                    .and_then(|a| a.as_str())
+                    .as_deref()
+                    == Some("response");
                 if let (Some(one), false) = (given.args.first(), on_response) {
                     self.add_use(router, one.clone());
                 }
                 Val::Null
             }
             "copy" => {
-                let mut options = router.data.borrow().options.clone().map(|o| o.entries()).unwrap_or_default();
+                let mut options = router
+                    .data
+                    .borrow()
+                    .options
+                    .clone()
+                    .map(|o| o.entries())
+                    .unwrap_or_default();
                 for (key, val) in &given.named {
                     crate::langs::script::value::put(&mut options, key, val.clone());
                 }
@@ -1493,7 +2314,12 @@ impl Py {
                 copy.data.borrow_mut().entries = entries;
                 Val::Router(copy)
             }
-            "add_websocket_route" | "ext" | "extend_app" | "prepare" | "run" | "register_listener" => {
+            "add_websocket_route"
+            | "ext"
+            | "extend_app"
+            | "prepare"
+            | "run"
+            | "register_listener" => {
                 self.registered(at);
                 Val::opaque(at)
             }
@@ -1501,12 +2327,26 @@ impl Py {
         })
     }
 
-    fn bottle_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    fn bottle_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let first = given.get(0, "path");
         // @app.route without brackets
-        if let (Some(target @ Val::Func(_)), true) = (&first, given.args.len() == 1 && given.named.is_empty()) {
+        if let (Some(target @ Val::Func(_)), true) =
+            (&first, given.args.len() == 1 && given.named.is_empty())
+        {
             if verb(name).is_some() || name == "route" {
-                let waiting = self.pending(router, verb(name).map(|m| vec![m]), Val::Nothing, &Given::default(), at);
+                let waiting = self.pending(
+                    router,
+                    verb(name).map(|m| vec![m]),
+                    Val::Nothing,
+                    &Given::default(),
+                    at,
+                );
                 self.settle(&waiting, target);
                 return Some(target.clone());
             }
@@ -1520,7 +2360,14 @@ impl Py {
                 match given.get(2, "callback") {
                     Some(handler) if !handler.is_nothing() => {
                         let methods = methods.or_else(|| Some(vec!["GET".to_owned()]));
-                        self.add_handler(router, methods, &path, &handler, Some(given.table()), Self::place(at));
+                        self.add_handler(
+                            router,
+                            methods,
+                            &path,
+                            &handler,
+                            Some(given.table()),
+                            Self::place(at),
+                        );
                         self.registered(at);
                         handler
                     }
@@ -1545,19 +2392,34 @@ impl Py {
             "add_route" => {
                 let route = given.args.first()?;
                 let (_, args, named) = route.as_call()?;
-                let made = Given { args: args.get(1..)?.to_vec(), named: named.to_vec() };
-                let part = |i: usize, name: &str| made.name(name).or_else(|| made.args.get(i).cloned());
+                let made = Given {
+                    args: args.get(1..)?.to_vec(),
+                    named: named.to_vec(),
+                };
+                let part =
+                    |i: usize, name: &str| made.name(name).or_else(|| made.args.get(i).cloned());
                 let handler = part(2, "callback").unwrap_or(Val::Nothing);
                 let methods = part(1, "method").map(|m| method_list(&m));
                 let path = part(0, "rule").unwrap_or(Val::Nothing);
-                self.add_handler(router, methods, &path, &handler, Some(Val::map(made.named.clone())), Self::place(at));
+                self.add_handler(
+                    router,
+                    methods,
+                    &path,
+                    &handler,
+                    Some(Val::map(made.named.clone())),
+                    Self::place(at),
+                );
                 self.registered(at);
                 Val::Null
             }
             "merge" => {
                 let child = given.args.first().cloned().unwrap_or(Val::Nothing);
                 // The routes of another application
-                let child = child.as_member().filter(|(_, n)| *n == "routes").map(|(of, _)| of.clone()).unwrap_or(child);
+                let child = child
+                    .as_member()
+                    .filter(|(_, n)| *n == "routes")
+                    .map(|(of, _)| of.clone())
+                    .unwrap_or(child);
                 self.mount(router, Ok(String::new()), &child, Some(moved()), at);
                 Val::Null
             }
@@ -1570,7 +2432,10 @@ impl Py {
                 Val::Null
             }
             "install" => {
-                let mut list = router.prop("%plugins").map(|l| l.items()).unwrap_or_default();
+                let mut list = router
+                    .prop("%plugins")
+                    .map(|l| l.items())
+                    .unwrap_or_default();
                 list.extend(given.args.first().map(|p| match p {
                     Val::Class(class) => self.instance(class, Given::default(), at),
                     other => other.clone(),
@@ -1587,17 +2452,57 @@ impl Py {
         })
     }
 
+    /// with app: of Bottle makes the application the default one for a while.
+    /// Gives the one from before.
+    pub(super) fn default_pushed(&self, held: &[Val]) -> Option<Val> {
+        let router = held
+            .iter()
+            .find_map(Val::as_router)
+            .filter(|r| r.framework == "bottle" && r.is_app)?;
+        let before = self
+            .shared
+            .borrow_mut()
+            .insert("bottle:default".to_owned(), Val::Router(router));
+        Some(before.unwrap_or(Val::Nothing))
+    }
+
+    pub(super) fn default_back(&self, before: Val) {
+        let mut shared = self.shared.borrow_mut();
+        if before.as_router().is_some() {
+            shared.insert("bottle:default".to_owned(), before);
+        } else {
+            shared.remove("bottle:default");
+        }
+    }
+
     /// Functions of the bottle module work on its default application.
     fn bottle_function(&self, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
         let known = matches!(
             name,
-            "route" | "get" | "post" | "put" | "patch" | "delete" | "mount" | "error" | "hook" | "install"
-                | "default_app" | "app" | "merge"
+            "route"
+                | "get"
+                | "post"
+                | "put"
+                | "patch"
+                | "delete"
+                | "mount"
+                | "error"
+                | "hook"
+                | "install"
+                | "default_app"
+                | "app"
+                | "merge"
+                | "app.push"
+                | "default_app.push"
         );
         if !known {
             return None;
         }
-        let kept = self.shared.borrow().get("bottle:default").cloned();
+        let kept = match name {
+            // A new default application on top of the others
+            "app.push" | "default_app.push" => given.args.first().cloned(),
+            _ => self.shared.borrow().get("bottle:default").cloned(),
+        };
         let router = match kept {
             Some(Val::Router(router)) => router,
             _ => {
@@ -1608,6 +2513,12 @@ impl Py {
                 router
             }
         };
+        if name.ends_with(".push") {
+            self.shared
+                .borrow_mut()
+                .insert("bottle:default".to_owned(), Val::Router(Rc::clone(&router)));
+            return Some(Val::Router(router));
+        }
         if matches!(name, "default_app" | "app") {
             return Some(Val::Router(router));
         }
@@ -1616,7 +2527,13 @@ impl Py {
 
     // ----- Tornado -----
 
-    fn tornado_app_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    fn tornado_app_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         Some(match name {
             "add_handlers" => {
                 let list = given.get(1, "host_handlers").unwrap_or(Val::Nothing);
@@ -1640,17 +2557,33 @@ impl Py {
     }
 
     /// Rules for one host: a router of their own.
-    fn tornado_hosted(&self, router: &Rc<Router>, host: Option<Val>, at: Option<&Nd>) -> Rc<Router> {
+    fn tornado_hosted(
+        &self,
+        router: &Rc<Router>,
+        host: Option<Val>,
+        at: Option<&Nd>,
+    ) -> Rc<Router> {
         let own = Val::map(vec![("host".to_owned(), host.unwrap_or(Val::Nothing))]);
         let inner = self.new_router("tornado", false, Ok(String::new()), Some(own), at);
-        self.mount(router, Ok(String::new()), &Val::Router(Rc::clone(&inner)), None, at);
+        self.mount(
+            router,
+            Ok(String::new()),
+            &Val::Router(Rc::clone(&inner)),
+            None,
+            at,
+        );
         inner
     }
 
     fn tornado_rules(&self, router: &Rc<Router>, list: &Val, at: Option<&Nd>) {
         let place = Self::place(at);
         let Some(items) = self.known_items(list) else {
-            self.look_at(&place.0, place.1, &written(list), "The list of routes could not be read.");
+            self.look_at(
+                &place.0,
+                place.1,
+                &written(list),
+                "The list of routes could not be read.",
+            );
             return;
         };
         let lines = at.map(tuple_lines).unwrap_or_default();
@@ -1706,23 +2639,57 @@ impl Py {
             let init = parts
                 .get(2)
                 .cloned()
-                .or_else(|| ["kwargs", "target_kwargs"].iter().find_map(|k| named.entry(k)))
+                .or_else(|| {
+                    ["kwargs", "target_kwargs"]
+                        .iter()
+                        .find_map(|k| named.entry(k))
+                })
                 .unwrap_or(Val::Nothing);
-            let library = target.ext_name().map(|(p, n)| (p.to_owned(), last(&n).to_owned()));
+            let library = target
+                .ext_name()
+                .map(|(p, n)| (p.to_owned(), last(&n).to_owned()));
             match library {
                 Some((_, word)) if word == "StaticFileHandler" => {
-                    self.put_route(router, vec!["GET".to_owned()], self.path_text(&pattern), static_files(), None, place, false);
+                    self.put_route(
+                        router,
+                        vec!["GET".to_owned()],
+                        self.path_text(&pattern),
+                        static_files(),
+                        None,
+                        place,
+                        false,
+                    );
                     continue;
                 }
                 Some((_, word)) if word == "ErrorHandler" => {
                     let status = init.entry("status_code").and_then(|s| s.as_int());
-                    let made = super::replies::reply(status, "text/html", Some(Val::shaped(string_schema())));
-                    self.put_route(router, vec!["ANY".to_owned()], self.path_text(&pattern), made, None, place, false);
+                    let made = super::replies::reply(
+                        status,
+                        "text/html",
+                        Some(Val::shaped(string_schema())),
+                    );
+                    self.put_route(
+                        router,
+                        vec!["ANY".to_owned()],
+                        self.path_text(&pattern),
+                        made,
+                        None,
+                        place,
+                        false,
+                    );
                     continue;
                 }
                 Some((_, word)) if word == "FallbackHandler" => {
                     if let Some(raw) = init.entry("fallback").and_then(|f| self.raw_app(&f)) {
-                        self.put_route(router, vec!["ANY".to_owned()], self.path_text(&pattern), raw, None, place, false);
+                        self.put_route(
+                            router,
+                            vec!["ANY".to_owned()],
+                            self.path_text(&pattern),
+                            raw,
+                            None,
+                            place,
+                            false,
+                        );
                         continue;
                     }
                     // FallbackHandler, dict(fallback=WSGIContainer(app))
@@ -1730,25 +2697,75 @@ impl Py {
                         Some((start, _)) => start.trim_end_matches('/').to_owned(),
                         None => p.trim_end_matches(".*").trim_end_matches('/').to_owned(),
                     });
-                    self.mount(router, whole, &init.entry("fallback").unwrap_or(Val::Nothing), None, at);
+                    self.mount(
+                        router,
+                        whole,
+                        &init.entry("fallback").unwrap_or(Val::Nothing),
+                        None,
+                        at,
+                    );
                     continue;
                 }
                 Some((_, word)) if word == "RedirectHandler" => {
                     let lasting = init.entry("permanent").and_then(|p| p.as_bool()) != Some(false);
-                    let made = super::replies::reply(Some(if lasting { 301 } else { 302 }), "", None);
-                    self.put_route(router, vec!["GET".to_owned()], self.path_text(&pattern), made, None, place, false);
+                    let made =
+                        super::replies::reply(Some(if lasting { 301 } else { 302 }), "", None);
+                    self.put_route(
+                        router,
+                        vec!["GET".to_owned()],
+                        self.path_text(&pattern),
+                        made,
+                        None,
+                        place,
+                        false,
+                    );
                     continue;
                 }
                 _ => {}
             }
             // Rule(PathMatches("/old"), WSGIContainer(app))
             if let Some(raw) = self.raw_app(&target) {
-                self.put_route(router, vec!["ANY".to_owned()], self.path_text(&pattern), raw, None, place, false);
+                self.put_route(
+                    router,
+                    vec!["ANY".to_owned()],
+                    self.path_text(&pattern),
+                    raw,
+                    None,
+                    place,
+                    false,
+                );
                 continue;
             }
             let class = self.class_of(&target);
-            if class.as_ref().is_some_and(|c| c.outside_bases().iter().any(|(_, n)| last(n) == "WebSocketHandler")) {
-                self.collect("%sockets", Val::list(vec![target, Val::str(&place.0), Val::Int(i64::from(place.1))]));
+            let below = |name: &str| {
+                class
+                    .as_ref()
+                    .is_some_and(|c| c.outside_bases().iter().any(|(_, n)| last(n) == name))
+            };
+            let own = class
+                .as_ref()
+                .is_some_and(|c| VERBS.iter().any(|v| c.find_method(v).is_some()));
+            if below("StaticFileHandler") && !own {
+                self.put_route(
+                    router,
+                    vec!["GET".to_owned()],
+                    self.path_text(&pattern),
+                    static_files(),
+                    None,
+                    place,
+                    false,
+                );
+                continue;
+            }
+            if below("WebSocketHandler") {
+                self.collect(
+                    "%sockets",
+                    Val::list(vec![
+                        target,
+                        Val::str(&place.0),
+                        Val::Int(i64::from(place.1)),
+                    ]),
+                );
                 continue;
             }
             let methods = class.map(|c| self.verbs_of(&c)).unwrap_or_default();
@@ -1764,7 +2781,15 @@ impl Py {
             }
             let methods = methods.into_iter().map(|(m, _)| m).collect();
             let options = Val::map(vec![("%init".to_owned(), init)]);
-            self.put_route(router, methods, self.path_text(&pattern), target, Some(options), place, false);
+            self.put_route(
+                router,
+                methods,
+                self.path_text(&pattern),
+                target,
+                Some(options),
+                place,
+                false,
+            );
         }
         self.registered(at);
     }
@@ -1816,12 +2841,23 @@ impl Py {
             Val::Func(func) => {
                 if !self.litestar_routes(router, func, None) {
                     let place = (func.nd.f.rel.clone(), func.nd.line());
-                    self.look_at(&place.0, place.1, &func.name, "The route of this handler could not be read.");
+                    self.look_at(
+                        &place.0,
+                        place.1,
+                        &func.name,
+                        "The route of this handler could not be read.",
+                    );
                 }
             }
             Val::Class(class) => {
                 let prefix = class.find_fixed("path").unwrap_or(Val::Nothing);
-                let child = self.new_router("litestar", false, self.path_text(&prefix), None, Some(&class.nd));
+                let child = self.new_router(
+                    "litestar",
+                    false,
+                    self.path_text(&prefix),
+                    None,
+                    Some(&class.nd),
+                );
                 child.set_prop("%class", val.clone());
                 let mut seen: Vec<String> = Vec::new();
                 for near in class.line_up() {
@@ -1839,12 +2875,22 @@ impl Py {
             Val::Router(_) | Val::Inst(_) => self.mount(router, Ok(String::new()), val, None, at),
             _ => {
                 let (file, line) = Self::place(at);
-                self.look_at(&file, line, &written(val), "A route handler in this list could not be followed.");
+                self.look_at(
+                    &file,
+                    line,
+                    &written(val),
+                    "A route handler in this list could not be followed.",
+                );
             }
         }
     }
 
-    fn litestar_routes(&self, router: &Rc<Router>, func: &Rc<Func>, class: Option<&Rc<Class>>) -> bool {
+    fn litestar_routes(
+        &self,
+        router: &Rc<Router>,
+        func: &Rc<Func>,
+        class: Option<&Rc<Class>>,
+    ) -> bool {
         let mut found = false;
         for (dec, line) in &func.decorators {
             let Some((pkg, word)) = called(dec) else {
@@ -1861,7 +2907,10 @@ impl Py {
                 named: named.to_vec(),
             };
             let methods = match word.as_str() {
-                "route" | "HTTPRouteHandler" => given.name("http_method").map(|m| method_list(&m)).unwrap_or_default(),
+                "route" | "HTTPRouteHandler" => given
+                    .name("http_method")
+                    .map(|m| method_list(&m))
+                    .unwrap_or_default(),
                 "websocket" | "websocket_listener" | "websocket_stream" => {
                     found = true;
                     continue;
@@ -1877,13 +2926,18 @@ impl Py {
                 Some(class) => super::interp::bound(func, &self.stand_in(class)),
                 None => Val::Func(Rc::clone(func)),
             };
-            let path = given.get(0, "path").filter(|p| !p.is_nothing()).unwrap_or_else(|| Val::str("/"));
+            let path = given
+                .get(0, "path")
+                .filter(|p| !p.is_nothing())
+                .unwrap_or_else(|| Val::str("/"));
             let place = (func.nd.f.rel.clone(), *line);
             let mut options = given.table().entries();
             crate::langs::script::value::put(&mut options, "path", path.clone());
             let options = Val::map(options);
             if given.flag("is_mount") == Some(true) {
-                let path = self.path_text(&path).map(|p| format!("{}/{{path}}", p.trim_end_matches('/')));
+                let path = self
+                    .path_text(&path)
+                    .map(|p| format!("{}/{{path}}", p.trim_end_matches('/')));
                 self.put_route(router, methods, path, handler, Some(options), place, false);
             } else {
                 self.add_handler(router, Some(methods), &path, &handler, Some(options), place);
@@ -1894,7 +2948,13 @@ impl Py {
 
     // ----- Django Ninja -----
 
-    fn ninja_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    fn ninja_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let mut given = given.clone();
         if router.prop("%paged").is_some() {
             given.named.push(("%paged".to_owned(), Val::Bool(true)));
@@ -1917,12 +2977,20 @@ impl Py {
                     return Some(self.pending(router, Some(methods), path, given, at));
                 }
                 let handler = given.get(2, "view_func").unwrap_or(Val::Nothing);
-                self.add_handler(router, Some(methods), &path, &handler, Some(given.table()), Self::place(at));
+                self.add_handler(
+                    router,
+                    Some(methods),
+                    &path,
+                    &handler,
+                    Some(given.table()),
+                    Self::place(at),
+                );
                 self.registered(at);
                 Val::Null
             }
             "add_router" => {
-                let prefix = self.path_text(&fronted(given.get(0, "prefix").unwrap_or(Val::Nothing)));
+                let prefix =
+                    self.path_text(&fronted(given.get(0, "prefix").unwrap_or(Val::Nothing)));
                 let child = given.get(1, "router").unwrap_or(Val::Nothing);
                 let child = match &child {
                     Val::Str(name) => self.dotted(name).unwrap_or(child),
@@ -1950,7 +3018,12 @@ impl Py {
     fn ninja_controller(&self, router: &Rc<Router>, val: &Val, at: Option<&Nd>) {
         let Val::Class(class) = val else {
             let (file, line) = Self::place(at);
-            self.look_at(&file, line, &written(val), "This controller could not be followed.");
+            self.look_at(
+                &file,
+                line,
+                &written(val),
+                "This controller could not be followed.",
+            );
             return;
         };
         let mut options = None;
@@ -1965,8 +3038,16 @@ impl Py {
             }
         }
         let options = options.unwrap_or_default();
-        let prefix = self.path_text(&fronted(options.get(0, "prefix_or_class").unwrap_or(Val::Nothing)));
-        let child = self.new_router("django-ninja", false, Ok(String::new()), Some(options.table()), Some(&class.nd));
+        let prefix = self.path_text(&fronted(
+            options.get(0, "prefix_or_class").unwrap_or(Val::Nothing),
+        ));
+        let child = self.new_router(
+            "django-ninja",
+            false,
+            Ok(String::new()),
+            Some(options.table()),
+            Some(&class.nd),
+        );
         for near in class.line_up() {
             let methods = near.methods.borrow().clone();
             for (_, func) in methods {
@@ -1982,7 +3063,10 @@ impl Py {
                     let (methods, path) = match verb(word.trim_start_matches("http_")) {
                         Some(method) => (vec![method], given.get(0, "path")),
                         None if matches!(word.as_str(), "http_generic" | "generic") => (
-                            given.name("methods").map(|m| method_list(&m)).unwrap_or_default(),
+                            given
+                                .name("methods")
+                                .map(|m| method_list(&m))
+                                .unwrap_or_default(),
                             given.get(0, "path"),
                         ),
                         None => continue,
@@ -1990,7 +3074,14 @@ impl Py {
                     let handler = super::interp::bound(&func, &self.stand_in(class));
                     let place = (func.nd.f.rel.clone(), *line);
                     let path = fronted(path.unwrap_or_else(|| Val::str("")));
-                    self.add_handler(&child, Some(methods), &path, &handler, Some(given.table()), place);
+                    self.add_handler(
+                        &child,
+                        Some(methods),
+                        &path,
+                        &handler,
+                        Some(given.table()),
+                        place,
+                    );
                 }
             }
         }
@@ -2018,7 +3109,7 @@ impl Py {
             return Val::map(made);
         }
         match (router.framework, name) {
-            ("aiohttp" | "fastapi" | "starlette", "router") => own,
+            ("aiohttp" | "fastapi" | "starlette" | "sanic", "router") => own,
             ("drf" | "django-ninja", "urls") => own,
             ("flask-restx", "payload") => {
                 self.note(|r| r.body_whole = true);
@@ -2031,26 +3122,87 @@ impl Py {
                 list
             }
             ("flask" | "apiflask", "response_class") => Val::ext("flask", &["Response"]),
+            // The folder of the package that made the application.
+            ("flask" | "apiflask", "root_path") => {
+                Val::str(format!("/{}", crate::langs::script::dir_of(&router.file)))
+            }
+            // app.view_functions["name"] = view
+            ("flask" | "apiflask", "view_functions") => {
+                let open = super::interp::open_map(Vec::new());
+                router.set_prop(name, open.clone());
+                open
+            }
             ("flask" | "apiflask", "url_map") | ("falcon", "router_options") => {
                 let own = vec![("converters".to_owned(), super::interp::open_map(Vec::new()))];
                 let open = super::interp::open_map(own);
                 router.set_prop(name, open.clone());
                 open
             }
+            ("pyramid", "registry") => self.pyramid_registry(router),
+            ("pyramid", "route_prefix") => router.prop("%prefix").unwrap_or(Val::Null),
             (_, "config" | "state" | "ctx" | "extensions" | "settings") => {
-                let open = super::interp::open_map(Vec::new());
+                let mark = (name == "config").then(|| (CONFIG.to_owned(), Val::Bool(true)));
+                let open = super::interp::open_map(mark.into_iter().collect());
                 router.set_prop(name, open.clone());
                 open
             }
-            (_, "prefix" | "url_prefix") => {
-                router.data.borrow().prefix.clone().map_or_else(|_| Val::opaque(at), Val::str)
+            ("flask" | "flask-smorest" | "apiflask", "url_prefix") if !router.is_app => {
+                router.option("url_prefix").unwrap_or(Val::Null)
             }
+            (_, "prefix" | "url_prefix") => router
+                .data
+                .borrow()
+                .prefix
+                .clone()
+                .map_or_else(|_| Val::opaque(at), Val::str),
             _ => Val::member(own, name, at),
         }
     }
 
+    /// for route in app.routes of Bottle: what is registered so far.
+    pub(super) fn bottle_routes(&self, val: &Val) -> Option<Vec<Val>> {
+        let (of, _) = val.as_member().filter(|(_, name)| *name == "routes")?;
+        let router = self.as_router(of).filter(|r| r.framework == "bottle")?;
+        let mut out = Vec::new();
+        for flat in flatten(&router, &super::ops::rules_of("bottle")) {
+            let path = flat.path.map_or_else(|_| Val::opaque(None), Val::str);
+            for method in &flat.route.methods {
+                out.push(Val::map(vec![
+                    ("%row".to_owned(), Val::Bool(true)),
+                    ("rule".to_owned(), path.clone()),
+                    ("method".to_owned(), Val::str(method)),
+                    (
+                        "callback".to_owned(),
+                        flat.route.handlers.last().cloned().unwrap_or(Val::Nothing),
+                    ),
+                    ("name".to_owned(), Val::Null),
+                ]));
+            }
+        }
+        Some(out)
+    }
+
+    /// A router of FastAPI puts its prefix into a route when the route is added.
+    /// Those from before keep the old one when the prefix is taken away.
+    fn keep_prefix(&self, router: &Rc<Router>) {
+        let (prefix, entries) = {
+            let mut data = router.data.borrow_mut();
+            (data.prefix.clone(), std::mem::take(&mut data.entries))
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let inner = self.new_router(router.framework, false, prefix, None, None);
+        inner.data.borrow_mut().entries = entries;
+        self.mount(router, Ok(String::new()), &Val::Router(inner), None, None);
+    }
+
     pub fn router_set(&self, router: &Rc<Router>, name: &str, val: Val) {
         match name {
+            "prefix" if router.framework == "fastapi" && val.as_str().as_deref() == Some("") => {
+                self.keep_prefix(router);
+                router.data.borrow_mut().prefix = Ok(String::new());
+            }
             "prefix" | "url_prefix" if router.framework != "flask" => {
                 router.data.borrow_mut().prefix = self.path_text(&val);
             }
@@ -2082,7 +3234,9 @@ impl Py {
             }
             (Some("re"), "sub") => Some(Val::shaped(string_schema())),
             // app.response_class(rows(), mimetype="text/csv") of Flask
-            (Some("flask" | "apiflask"), "response_class") => self.response_call("flask", "Response", given),
+            (Some("flask" | "apiflask"), "response_class") => {
+                self.response_call("flask", "Response", given)
+            }
             (_, "TemplateResponse" | "render_template" | "render_to_response") => {
                 let made = super::replies::reply(
                     given.name("status_code").and_then(|s| s.as_int()),
@@ -2094,20 +3248,11 @@ impl Py {
             // app.router.register_pattern(word, cast, pattern) of Sanic and
             // app.router.add_filter(word, function) of Bottle
             (_, "register_pattern" | "add_filter")
-                if of.as_member().is_some_and(|(o, n)| n == "router" && o.as_router().is_some()) =>
+                if of
+                    .as_member()
+                    .is_some_and(|(o, n)| n == "router" && o.as_router().is_some()) =>
             {
-                let word = given.args.first().and_then(Val::as_str)?;
-                let (family, val) = if name == "add_filter" {
-                    ("bottle", given.args.get(1).cloned()?)
-                } else {
-                    let table = vec![
-                        ("cast".to_owned(), given.get(1, "cast").unwrap_or(Val::Nothing)),
-                        ("pattern".to_owned(), given.get(2, "pattern").unwrap_or(Val::Nothing)),
-                    ];
-                    ("sanic", Val::map(table))
-                };
-                self.keep_converter(family, &word, val);
-                Some(Val::Null)
+                self.told_converter(name, given)
             }
             (Some("webargs"), "parse") => {
                 let schema = given.args.first().cloned().unwrap_or(Val::Nothing);
@@ -2117,10 +3262,20 @@ impl Py {
                 Some(self.paged(&given.args.first().cloned().unwrap_or(Val::Nothing)))
             }
             (Some("rest_framework"), "paginate_queryset") => given.args.first().cloned(),
+            // cors.add(app.router.add_resource('/a')) gives back what it got.
+            (Some("aiohttp_cors"), "add") => given.args.first().cloned(),
             (Some("sanic"), "group") => self.framework_call("sanic", "Blueprint.group", given, at),
             _ => None,
         }
     }
+}
+
+/// The prefix of a group of Sanic, which is joined with others by slashes.
+fn slashed(prefix: PathText) -> PathText {
+    prefix.map(|p| match p.trim_matches('/') {
+        "" => String::new(),
+        inner => format!("/{inner}"),
+    })
 }
 
 /// Django Ninja puts a slash between the parts of a path; doubled ones are

@@ -783,6 +783,48 @@
   },
   {
    "method": "GET",
+   "path": "/isbn/{path}",
+   "raw_path": "/isbn/([\\d]+)",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "pattern": "[\\d]+",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "isbn": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
    "path": "/kinds/easy",
    "raw_path": "/kinds/easy",
    "parameters": [],
@@ -1623,19 +1665,6 @@
    },
    "file": "app.rb",
    "line": 122
-  },
-  {
-   "method": "GET",
-   "path": "\\/isbn\\/([\\d]+)",
-   "raw_path": "\\/isbn\\/([\\d]+)",
-   "kind": "regex",
-   "parameters": [],
-   "other_parameters": "unknown",
-   "request_schema": "unknown",
-   "auth": "unknown",
-   "responses": "unknown",
-   "file": "app.rb",
-   "line": 106
   }
  ],
  "implicit": [
@@ -1656,22 +1685,6 @@
    "responses": {
     "200": "unknown"
    }
-  },
-  {
-   "method": "HEAD",
-   "path": "/\\/isbn\\/([\\d]+)",
-   "raw_path": "/\\/isbn\\/([\\d]+)",
-   "parameters": [],
-   "kind": "implicit",
-   "status_without_login": 400,
-   "status_with_login": 400,
-   "content_type": null,
-   "auth": {
-    "required": false
-   },
-   "other_parameters": "unknown",
-   "request_schema": "unknown",
-   "responses": "unknown"
   },
   {
    "method": "HEAD",
@@ -1886,6 +1899,33 @@
    "path": "/healthz",
    "raw_path": "/healthz",
    "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/isbn/{path}",
+   "raw_path": "/isbn/{:[\\d]+}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "pattern": "[\\d]+",
+     "schema": "unknown"
+    }
+   ],
    "kind": "implicit",
    "status_without_login": 200,
    "status_with_login": 200,

@@ -6,11 +6,14 @@ use crate::langs::oo::common::*;
 use crate::langs::oo::eval::{CallIn, Frame, Val, Vm};
 use crate::langs::oo::handler::{FORM, JSON, MULTIPART, TEXT};
 use crate::langs::oo::ir::{Tongue, Type};
+use crate::langs::oo::room::spent;
 use crate::langs::oo::routes::{join, text, Dialect, Guard, Kept, Origin, Web};
 use crate::model::Place;
 
 /// Also the framework's name, which the settings for its paths go by.
 const APP: &str = "spring";
+/// A builder of springdoc: the last argument of its calls describes the route.
+const DOCS: &str = "spring.docs";
 const PRED: &str = "spring.predicate";
 const REQ: &str = "spring.request";
 /// 1 query parameters, 2 headers, 3 form fields, 4 cookies.
@@ -118,6 +121,9 @@ impl Dialect for SpringFn {
             }
             _ => {}
         }
+        if let Some(Val::Host(DOCS, id)) = c.recv {
+            return described(w, vm, frame, c, *id);
+        }
         if let Some((APP, id)) = target(frame, c) {
             if let Some(v) = builder(w, vm, frame, c, id) {
                 return Some(v);
@@ -125,6 +131,9 @@ impl Dialect for SpringFn {
         }
         if !known(frame) {
             return None;
+        }
+        if is_static(c, &["SpringdocRouteBuilder"]) && c.name == "route" {
+            return Some(Val::Host(DOCS, w.node(APP, Origin::Made)));
         }
         let library = c.recv.is_none() || is_static(c, &["RouterFunctions", "RequestPredicates"]);
         if !library {
@@ -148,7 +157,7 @@ impl Dialect for SpringFn {
                 let k = predicate(w, c.arg(0)?)?;
                 for child in hosts_in(c.arg(1)?, APP) {
                     for prefix in prefixes(w, k) {
-                        w.mount(child, node, Some(prefix), Vec::new());
+                        w.mount(child, node, prefix, Vec::new());
                     }
                 }
                 Some(Val::Host(APP, node))
@@ -163,11 +172,44 @@ impl Dialect for SpringFn {
     }
 }
 
+/// A call on the builder of springdoc, which is the one of Spring with one argument
+/// more: `.GET("/x", this::one, ops -> ops.operationId("one"))`.
+fn described(
+    w: &mut Web<'_>,
+    vm: &Vm<'_>,
+    frame: &Frame,
+    c: &CallIn<'_>,
+    id: usize,
+) -> Option<Val> {
+    let mut args = c.args.clone();
+    let least = match c.name {
+        "add" | "filter" | "before" | "after" | "onError" | "resources" => 1,
+        _ => 2,
+    };
+    if args.len() > least && args.last().is_some_and(|(_, v)| v.is_fn()) {
+        args.pop();
+    }
+    let plain = CallIn {
+        recv: c.recv,
+        name: c.name,
+        types: c.types,
+        args: &args,
+        line: c.line,
+    };
+    let made = builder(w, vm, frame, &plain, id)?;
+    // What it builds is a plain router.
+    Some(match c.name {
+        "build" => made,
+        _ => Val::Host(DOCS, id),
+    })
+}
+
 /// `GET("/x")`, `path("/x")`, `accept(JSON)` and so on.
 fn made_predicate(w: &mut Web<'_>, c: &CallIn<'_>) -> Option<Val> {
     let kept = match c.name {
         "path" | "pathPrefix" => Kept {
-            paths: vec![c.str(0)?.to_owned()],
+            paths: c.str(0).map(str::to_owned).into_iter().collect(),
+            flag: c.str(0).is_none(),
             ..Kept::default()
         },
         "method" | "methods" => Kept {
@@ -239,6 +281,9 @@ fn both(w: &mut Web<'_>, a: usize, b: usize, either: bool) -> Val {
 
 /// What a predicate may be: one thing, or either of several.
 fn choices(w: &Web<'_>, k: usize) -> Vec<Kept> {
+    if spent() {
+        return Vec::new();
+    }
     let kept = &w.kept[k];
     if kept.vals.is_empty() {
         return vec![kept.clone()];
@@ -247,11 +292,13 @@ fn choices(w: &Web<'_>, k: usize) -> Vec<Kept> {
     each.flat_map(|k| choices(w, k)).collect()
 }
 
-/// The paths a predicate puts before those of a nested router.
-fn prefixes(w: &Web<'_>, k: usize) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// The paths a predicate puts before those of a nested router, `None` for one that
+/// is not known.
+fn prefixes(w: &Web<'_>, k: usize) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = Vec::new();
     for kept in choices(w, k) {
-        let path = kept.paths.first().cloned().unwrap_or_default();
+        let path = kept.paths.first().cloned();
+        let path = path.or_else(|| (!kept.flag).then(String::new));
         if !out.contains(&path) {
             out.push(path);
         }
@@ -262,9 +309,9 @@ fn prefixes(w: &Web<'_>, k: usize) -> Vec<String> {
 /// A router nested below a predicate.
 fn nested(w: &mut Web<'_>, id: usize, k: usize) -> usize {
     let mut all = prefixes(w, k).into_iter();
-    let child = w.below(id, Some(all.next().unwrap_or_default()));
+    let child = w.below(id, all.next().flatten());
     for prefix in all {
-        w.mount(child, id, Some(prefix), Vec::new());
+        w.mount(child, id, prefix, Vec::new());
     }
     child
 }
@@ -277,7 +324,7 @@ fn folder(w: &mut Web<'_>, frame: &Frame, c: &CallIn<'_>, node: usize) {
             node,
             line: c.line,
         };
-        files(w, spot, pattern);
+        files_like(w, spot, pattern);
     }
 }
 
@@ -318,7 +365,7 @@ fn builder(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usiz
             let k = predicate(w, c.arg(0)?)?;
             for child in hosts_in(last?, APP) {
                 for prefix in prefixes(w, k) {
-                    w.mount(child, id, Some(prefix), Vec::new());
+                    w.mount(child, id, prefix, Vec::new());
                 }
             }
         }

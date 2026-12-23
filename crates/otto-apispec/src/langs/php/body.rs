@@ -16,7 +16,7 @@ use crate::langs::tokens::out::{
 use crate::langs::tokens::scan::{called, Body, Scan, BODY};
 use crate::langs::tokens::syn::{Arg, Ex, Func, Toks, Ty, E, X};
 use crate::langs::tokens::value::V;
-use crate::model::{self, Request, Place, Reply, Scheme};
+use crate::model::{self, Place, Reply, Request, Scheme};
 
 #[derive(Default)]
 pub(super) struct PhpBody {
@@ -35,7 +35,15 @@ pub(super) struct PhpBody {
 }
 
 /// Parts of a request in Symfony that hold values by name.
-const BAGS: &[&str] = &["query", "request", "headers", "cookies", "attributes", "files", "server"];
+const BAGS: &[&str] = &[
+    "query",
+    "request",
+    "headers",
+    "cookies",
+    "attributes",
+    "files",
+    "server",
+];
 
 /// Text by name.
 fn texts() -> Value {
@@ -93,7 +101,9 @@ fn last_of(x: &X) -> &str {
 
 /// Whether the methods of an operation send a body.
 fn sends(s: &Scan<'_, '_>) -> bool {
-    s.methods.iter().any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"))
+    s.methods
+        .iter()
+        .any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"))
 }
 
 fn is_request(s: &Scan<'_, '_>, x: &X) -> bool {
@@ -169,7 +179,10 @@ impl PhpBody {
     /// Put the bodies of the request in order once the handler is read.
     pub fn gather(&self, fw: &str, request: &mut Request) {
         // Laravel reads a form where it reads JSON, and so does Slim when it is told to.
-        settle(request, matches!(fw, "laravel" | "slim") && !self.only_json.get());
+        settle(
+            request,
+            matches!(fw, "laravel" | "slim") && !self.only_json.get(),
+        );
     }
 
     /// An answer the framework makes for an exception.
@@ -222,7 +235,9 @@ impl PhpBody {
         if let Some(mime) = Self::whole_body(s, &x) {
             return Some((mime, Vec::new()));
         }
-        let E::Index(base, args) = &x.e else { return None };
+        let E::Index(base, args) = &x.e else {
+            return None;
+        };
         if depth > 8 {
             return None;
         }
@@ -234,7 +249,9 @@ impl PhpBody {
     /// The fields the rules of a request class name.
     fn form(s: &mut Scan<'_, '_>, ty: &Ty) -> Option<Vec<Rule>> {
         let p = s.sink.p;
-        let f = p.method(&ty.name, "rules").filter(|_| p.is_a(&ty.name, &["FormRequest"]))?;
+        let f = p
+            .method(&ty.name, "rules")
+            .filter(|_| p.is_a(&ty.name, &["FormRequest"]))?;
         let body = f.body();
         let given = body.iter().find_map(|x| match &x.e {
             E::Return(Some(v)) => Some(Rc::clone(v)),
@@ -264,19 +281,55 @@ impl PhpBody {
         }
         let typed = |name: &str| type_named(name).map(|t| super::schema::Php::default().basic(&t));
         Some(match (name, key) {
-            ("query" | "cookie" | "header" | "post" | "server" | "route", None) if args.is_empty() => texts(),
+            ("query" | "cookie" | "header" | "post" | "server" | "route", None)
+                if args.is_empty() =>
+            {
+                texts()
+            }
             ("getQueryParams" | "getCookieParams" | "getServerParams", _) => texts(),
-            ("query" | "cookie" | "header" | "post" | "route" | "server" | "getQueryParam" | "string"
-            | "str" | "getHeaderLine" | "getCookieParam" | "method" | "getMethod" | "path" | "url"
-            | "fullUrl" | "ip" | "userAgent" | "bearerToken" | "getContent" | "getLocale"
-            | "getPathInfo" | "getRequestUri" | "getClientIp" | "getHost" | "getScheme" | "getUri"
-            | "getRequestFormat" | "getPreferredLanguage" | "host" | "root", _) => text(),
+            (
+                "query"
+                | "cookie"
+                | "header"
+                | "post"
+                | "route"
+                | "server"
+                | "getQueryParam"
+                | "string"
+                | "str"
+                | "getHeaderLine"
+                | "getCookieParam"
+                | "method"
+                | "getMethod"
+                | "path"
+                | "url"
+                | "fullUrl"
+                | "ip"
+                | "userAgent"
+                | "bearerToken"
+                | "getContent"
+                | "getLocale"
+                | "getPathInfo"
+                | "getRequestUri"
+                | "getClientIp"
+                | "getHost"
+                | "getScheme"
+                | "getUri"
+                | "getRequestFormat"
+                | "getPreferredLanguage"
+                | "host"
+                | "root",
+                _,
+            ) => text(),
             ("integer" | "float" | "boolean" | "date", _) => match typed(name)? {
                 Basic::Value(of) => of,
                 _ => return None,
             },
-            ("has" | "filled" | "missing" | "isMethod" | "hasFile" | "is" | "ajax" | "expectsJson"
-            | "wantsJson" | "hasHeader" | "isXmlHttpRequest" | "isJson", _) => json!({"type": "boolean"}),
+            (
+                "has" | "filled" | "missing" | "isMethod" | "hasFile" | "is" | "ajax"
+                | "expectsJson" | "wantsJson" | "hasHeader" | "isXmlHttpRequest" | "isJson",
+                _,
+            ) => json!({"type": "boolean"}),
             ("enum", _) => {
                 let ty = args.get(1).and_then(|a| class_in(&a.v))?;
                 s.sink.schema(&ty, s.l.file)
@@ -303,8 +356,11 @@ impl PhpBody {
                 }
                 self.input(&key)
             }
-            ("input" | "all" | "json" | "toArray" | "getParsedBody" | "only" | "except" | "collect"
-            | "getPayload" | "getAttribute" | "user" | "getSession" | "session", _) => json!({}),
+            (
+                "input" | "all" | "json" | "toArray" | "getParsedBody" | "only" | "except"
+                | "collect" | "getPayload" | "getAttribute" | "user" | "getSession" | "session",
+                _,
+            ) => json!({}),
             _ => return None,
         })
     }
@@ -381,8 +437,11 @@ impl PhpBody {
             ("bearerToken", _) => s.out.logins.push(Login::Needs(vec![Scheme::Bearer])),
             ("post" | "getParsedBodyParam", Some(key)) => s.field(FORM, &key, text()),
             ("getParam" | "params", Some(key)) => Self::named(s, &key, None),
-            ("input" | "get" | "string" | "str" | "integer" | "boolean" | "float" | "date" | "enum"
-            | "has" | "filled" | "json" | "array" | "whenFilled", Some(key)) => {
+            (
+                "input" | "get" | "string" | "str" | "integer" | "boolean" | "float" | "date"
+                | "enum" | "has" | "filled" | "json" | "array" | "whenFilled",
+                Some(key),
+            ) => {
                 let ty = match name {
                     "string" | "str" => Some(Ty::new("string", Vec::new())),
                     "enum" => args.get(1).and_then(|a| class_in(&a.v)),
@@ -510,7 +569,11 @@ impl PhpBody {
             }
             return;
         }
-        let mime = if all.iter().any(|r| r.file) { MULTIPART } else { JSON };
+        let mime = if all.iter().any(|r| r.file) {
+            MULTIPART
+        } else {
+            JSON
+        };
         s.take(mime, nested(all));
     }
 
@@ -532,7 +595,11 @@ impl PhpBody {
                 .or_else(|| args.get(i))
                 .map(|a| s.statuses(&a.v))
                 .unwrap_or_default();
-            if all.is_empty() { vec![usual] } else { all }
+            if all.is_empty() {
+                vec![usual]
+            } else {
+                all
+            }
         };
         let data = |s: &mut Scan<'_, '_>| match &first {
             Some(x) => Self::value(s, x),
@@ -540,13 +607,16 @@ impl PhpBody {
         };
         if let Some(on) = on {
             if matches!(name, "setStatusCode" | "withStatus" | "setStatus") {
-                let mut inner = Self::answer(s, on, depth + 1).unwrap_or_else(|| Answer::empty(200));
+                let mut inner =
+                    Self::answer(s, on, depth + 1).unwrap_or_else(|| Answer::empty(200));
                 inner.statuses = codes(s, 0, 200);
                 return Some(inner);
             }
             if name == "header" && args.len() > 1 {
                 let mut inner = Self::answer(s, on, depth + 1)?;
-                if s.text(&args[0].v).is_some_and(|k| k.eq_ignore_ascii_case("content-type")) {
+                if s.text(&args[0].v)
+                    .is_some_and(|k| k.eq_ignore_ascii_case("content-type"))
+                {
                     let mime = s.text(&args[1].v);
                     inner.mime = mime.map(|m| plain(&m)).or(inner.mime);
                 }
@@ -560,7 +630,9 @@ impl PhpBody {
                 schema: Some(data(s)),
             },
             "noContent" => Answer::empty(codes(s, 0, 204)[0]),
-            "response" | "Response" | "make" if !args.is_empty() && first_part(&x) != "Validator" => {
+            "response" | "Response" | "make"
+                if !args.is_empty() && first_part(&x) != "Validator" =>
+            {
                 if let Some(resource) = Self::resource(s, &x) {
                     return Some(resource);
                 }
@@ -580,7 +652,8 @@ impl PhpBody {
                 let plain = schema.get("type").and_then(Value::as_str) == Some("string")
                     || model::is_unknown_schema(&schema);
                 let mime = stated.unwrap_or_else(|| (if plain { HTML } else { JSON }).to_owned());
-                let nothing = matches!(&first.e, E::Null) || s.text(first).is_some_and(|t| t.is_empty());
+                let nothing =
+                    matches!(&first.e, E::Null) || s.text(first).is_some_and(|t| t.is_empty());
                 Answer {
                     statuses: codes(s, 1, 200),
                     mime: (!nothing).then_some(mime),
@@ -589,9 +662,13 @@ impl PhpBody {
             }
             "Response" => Answer::empty(200),
             "view" | "render" | "renderForm" | "renderView" => Answer::of(200, HTML, text()),
-            "redirect" | "redirectToRoute" | "RedirectResponse" | "withRedirect" | "back" | "to_route"
-            | "away" | "intended" | "route" | "action" | "refresh" => {
-                let at = if matches!(name, "route" | "redirectToRoute" | "to_route" | "action") { 2 } else { 1 };
+            "redirect" | "redirectToRoute" | "RedirectResponse" | "withRedirect" | "back"
+            | "to_route" | "away" | "intended" | "route" | "action" | "refresh" => {
+                let at = if matches!(name, "route" | "redirectToRoute" | "to_route" | "action") {
+                    2
+                } else {
+                    1
+                };
                 let status = codes(s, at, 302)[0];
                 if s.fw == "slim" {
                     Answer::empty(status)
@@ -629,7 +706,11 @@ impl PhpBody {
         let of = args.first().map(|a| s.origin(&a.v));
         let last = of.as_ref().map_or("", |x| last_of(x)).to_owned();
         let one = s.sink.schema(&Ty::new(class, Vec::new()), s.l.file);
-        let inner = if many { json!({"type": "array", "items": one}) } else { one };
+        let inner = if many {
+            json!({"type": "array", "items": one})
+        } else {
+            one
+        };
         // `public static $wrap = null;`
         let own = p.decl(class, s.l.file).and_then(|d| {
             let field = d.fields.iter().find(|f| &*f.name == "wrap")?;
@@ -702,7 +783,8 @@ impl PhpBody {
         let Some((on, name, _, args)) = called(x) else {
             return;
         };
-        let code = |s: &Scan<'_, '_>, i: usize| args.get(i).map(|a| s.statuses(&a.v)).unwrap_or_default();
+        let code =
+            |s: &Scan<'_, '_>, i: usize| args.get(i).map(|a| s.statuses(&a.v)).unwrap_or_default();
         let codes = match (on, name) {
             (None, "abort") | (Some(_), "abort" | "halt") => code(s, 0),
             (None, "abort_if" | "abort_unless") => code(s, 1),
@@ -790,13 +872,17 @@ impl PhpBody {
             let here = |n: &String| n == name || s.fw == "laravel" && *n == snake(name);
             if names.iter().any(here) {
                 let known = matches!(ty.name.as_str(), "int" | "float" | "bool" | "string")
-                    || s.sink.p.decl(&ty.name, f.file).is_some_and(|d| !d.variants.is_empty());
+                    || s.sink
+                        .p
+                        .decl(&ty.name, f.file)
+                        .is_some_and(|d| !d.variants.is_empty());
                 if known {
                     s.param(Place::Path, name, Some(ty), true);
-                } else if s.sink.p.is_a(&ty.name, MODELS) && s.fw == "laravel" {
-                    if !self.bound.iter().any(|b| b == name || *b == snake(name)) {
-                        Self::refuse(s, 404);
-                    }
+                } else if s.sink.p.is_a(&ty.name, MODELS)
+                    && s.fw == "laravel"
+                    && !self.bound.iter().any(|b| b == name || *b == snake(name))
+                {
+                    Self::refuse(s, 404);
                 }
                 continue;
             }
@@ -809,8 +895,16 @@ impl PhpBody {
                 continue;
             }
             // Doctrine finds an entity by what the path says.
-            let entity = s.sink.p.decl(&ty.name, f.file).is_some_and(|d| d.attr(&["Entity"]).is_some());
-            if s.fw == "symfony" && entity && needed && prm.attrs.iter().all(|a| a.last() == "MapEntity") {
+            let entity = s
+                .sink
+                .p
+                .decl(&ty.name, f.file)
+                .is_some_and(|d| d.attr(&["Entity"]).is_some());
+            if s.fw == "symfony"
+                && entity
+                && needed
+                && prm.attrs.iter().all(|a| a.last() == "MapEntity")
+            {
                 Self::refuse(s, 404);
             }
             for a in &prm.attrs {
@@ -833,7 +927,9 @@ impl PhpBody {
                 }
             }
             // A request class of Laravel brings its own rules.
-            if s.sink.p.is_a(&ty.name, &["FormRequest"]) && s.sink.p.method(&ty.name, "rules").is_some() {
+            if s.sink.p.is_a(&ty.name, &["FormRequest"])
+                && s.sink.p.method(&ty.name, "rules").is_some()
+            {
                 match Self::form(s, ty) {
                     Some(all) => Self::ruled(s, all),
                     None if sends(s) => s.take(JSON, json!({})),
@@ -845,7 +941,7 @@ impl PhpBody {
 }
 
 /// `$bookCase` takes the value of `{book_case}`.
-fn snake(name: &str) -> String {
+pub(super) fn snake(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
         if c.is_ascii_uppercase() && !out.is_empty() {
@@ -870,7 +966,9 @@ fn is_response(s: &Scan<'_, '_>, x: &X) -> bool {
     match &x.e {
         E::Name(parts, _) => {
             matches!(&*parts[0], "$response" | "$res")
-                || s.ty(x).is_some_and(|t| t.name.ends_with("Response") || t.name.ends_with("ResponseInterface"))
+                || s.ty(x).is_some_and(|t| {
+                    t.name.ends_with("Response") || t.name.ends_with("ResponseInterface")
+                })
         }
         E::Call(f, _) => match &f.e {
             E::Dot(Some(b), ..) => is_response(s, b),
@@ -883,9 +981,10 @@ fn is_response(s: &Scan<'_, '_>, x: &X) -> bool {
 /// `['Content-Type' => 'text/plain']`
 fn content_type(s: &Scan<'_, '_>, x: &X) -> Option<String> {
     let E::Map(pairs) = &x.e else { return None };
-    let (_, v) = pairs
-        .iter()
-        .find(|(k, _)| s.text(k).is_some_and(|k| k.eq_ignore_ascii_case("content-type")))?;
+    let (_, v) = pairs.iter().find(|(k, _)| {
+        s.text(k)
+            .is_some_and(|k| k.eq_ignore_ascii_case("content-type"))
+    })?;
     Some(plain(&s.text(v)?))
 }
 
@@ -927,7 +1026,10 @@ impl Body for PhpBody {
             // `$request->name`
             E::Dot(Some(on), name, _) if s.fw == "laravel" && is_request(s, on) => {
                 let own = BAGS.contains(&&**name) || matches!(&**name, "session" | "json" | "user");
-                if !own && !matches!(on.e, E::Dot(..)) && !self.methods.borrow().contains(&Rc::as_ptr(x)) {
+                if !own
+                    && !matches!(on.e, E::Dot(..))
+                    && !self.methods.borrow().contains(&Rc::as_ptr(x))
+                {
                     Self::named(s, name, None);
                 }
             }
@@ -953,7 +1055,10 @@ impl Body for PhpBody {
             return;
         }
         let schema = Self::value(s, x);
-        let made = matches!(called(&s.origin(x)), Some((_, "create" | "firstOrCreate", ..)));
+        let made = matches!(
+            called(&s.origin(x)),
+            Some((_, "create" | "firstOrCreate", ..))
+        );
         if schema == text() {
             s.answer(200, Some(HTML), Some(schema));
         } else {
@@ -969,7 +1074,10 @@ impl Body for PhpBody {
         match &x.e {
             E::Name(parts, _) => {
                 let [name] = &parts[..] else { return None };
-                let map = matches!(&**name, "$_GET" | "$_COOKIE" | "$_POST" | "$_SERVER" | "$_ENV");
+                let map = matches!(
+                    &**name,
+                    "$_GET" | "$_COOKIE" | "$_POST" | "$_SERVER" | "$_ENV"
+                );
                 if map || self.args.as_ref() == Some(name) {
                     return Some(texts());
                 }
@@ -984,8 +1092,12 @@ impl Body for PhpBody {
                 let (on, name, _, args) = called(x)?;
                 // What is known about an uploaded file.
                 match name {
-                    "getClientOriginalName" | "getClientFilename" | "getClientMimeType"
-                    | "getClientMediaType" | "getClientOriginalExtension" | "getMimeType"
+                    "getClientOriginalName"
+                    | "getClientFilename"
+                    | "getClientMimeType"
+                    | "getClientMediaType"
+                    | "getClientOriginalExtension"
+                    | "getMimeType"
                     | "hashName" => return Some(text()),
                     _ => {}
                 }
@@ -1002,7 +1114,9 @@ impl Body for PhpBody {
                 let on = Rc::clone(on);
                 // `$request->query->getInt('page')`
                 let bag = match &on.e {
-                    E::Dot(Some(b), bag, _) if BAGS.contains(&&**bag) && is_request(s, b) => Some(&**bag),
+                    E::Dot(Some(b), bag, _) if BAGS.contains(&&**bag) && is_request(s, b) => {
+                        Some(&**bag)
+                    }
                     _ if last_of(&on) == "getPayload" => Some("payload"),
                     _ => None,
                 };
@@ -1030,7 +1144,9 @@ impl Body for PhpBody {
     fn passes(&self, f: &Func) -> bool {
         let about = |t: &Ty| {
             let t = t.inside(&["?"]);
-            t.name.ends_with("Response") || t.name.ends_with("Request") || t.name.ends_with("RequestInterface")
+            t.name.ends_with("Response")
+                || t.name.ends_with("Request")
+                || t.name.ends_with("RequestInterface")
                 || t.name.ends_with("ResponseInterface")
         };
         f.params.iter().any(|p| about(&p.ty)) || f.ret.as_ref().is_some_and(about)
@@ -1039,7 +1155,9 @@ impl Body for PhpBody {
     fn arm_methods(&self, _: &Scan<'_, '_>, head: Option<&X>, pat: &Toks) -> Vec<String> {
         let on = |x: &X| matches!(last_of(x), "getMethod" | "method");
         let asks = pat.iter().any(|t| t.is("isMethod") || t.is("getMethod"));
-        if !(head.is_some_and(on) || asks) || pat.iter().any(|t| t.is("!") || t.is("!==") || t.is("!=")) {
+        if !(head.is_some_and(on) || asks)
+            || pat.iter().any(|t| t.is("!") || t.is("!==") || t.is("!="))
+        {
             return Vec::new();
         }
         let mut out = Vec::new();

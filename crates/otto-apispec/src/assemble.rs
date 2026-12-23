@@ -146,7 +146,7 @@ pub(crate) fn build(repo: &RepoFiles, found: Vec<Found>, docs: Option<&Value>) -
         notes.append(&mut one.notes);
         code.extend(code_entries(one, &mut doc));
     }
-    let code = unique(code, &mut needs_look);
+    let mut code = unique(code, &mut needs_look);
 
     let own = find_own_specs(repo);
     let mut entries: Vec<Entry> = Vec::new();
@@ -192,6 +192,7 @@ pub(crate) fn build(repo: &RepoFiles, found: Vec<Found>, docs: Option<&Value>) -
         }
     }
 
+    add_lost_prefixes(&mut code, &entries);
     let has_spec = origin != SpecOrigin::Code;
     let mut only_in_code = Vec::new();
     let documented: BTreeSet<String> = entries.iter().map(|e| path_shape(&e.path)).collect();
@@ -602,22 +603,89 @@ fn base_path(spec: &Value) -> String {
     path.trim_end_matches('/').to_owned()
 }
 
+/// A prefix that the paths of a spec do not have in the code: the spec may
+/// have none, or one that is filled in when it is served.
+fn missing_prefix(spec: &OwnSpec, shapes: &BTreeSet<String>) -> Option<(String, usize)> {
+    let paths = spec.spec["paths"].as_object()?;
+    let mut votes: BTreeMap<&str, usize> = BTreeMap::new();
+    for path in paths.keys() {
+        let path = path_shape(path).to_ascii_lowercase();
+        // `/` or `/{id}` ends too many of them.
+        if path.split('/').all(|s| s.is_empty() || s.contains('{')) {
+            continue;
+        }
+        for shape in shapes {
+            let prefix = shape.strip_suffix(&path).unwrap_or("");
+            if !prefix.is_empty() && prefix.starts_with('/') && !prefix.contains('{') {
+                *votes.entry(prefix).or_default() += 1;
+            }
+        }
+    }
+    let (prefix, count) = votes.into_iter().max_by_key(|(_, n)| *n)?;
+    (count > 1 && count * 2 > paths.len()).then(|| (prefix.to_owned(), count))
+}
+
+/// A router of a library that is not on this computer can put a prefix before
+/// its routes. Where the spec of the repository has several of them with the same
+/// prefix, and the code has nothing for those paths, they are the same routes.
+fn add_lost_prefixes(code: &mut [Entry], spec: &[Entry]) {
+    let shape = |e: &Entry| (e.method.clone(), path_shape(&e.path).to_ascii_lowercase());
+    let known: BTreeSet<_> = spec.iter().map(shape).collect();
+    let found: BTreeSet<_> = code.iter().map(shape).collect();
+    let open: Vec<_> = spec.iter().filter(|e| !found.contains(&shape(e))).collect();
+    let mut votes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, entry) in code.iter().enumerate() {
+        let (method, path) = shape(entry);
+        let general = path.split('/').all(|s| s.is_empty() || s.contains('{'));
+        if general || known.contains(&(method.clone(), path.clone())) {
+            continue;
+        }
+        let mut prefixes = open.iter().filter_map(|other| {
+            let (theirs, whole) = shape(other);
+            let prefix = whole.strip_suffix(&path).filter(|_| theirs == method)?;
+            let fits = prefix.starts_with('/') && !prefix.contains('{');
+            fits.then(|| other.path.get(..prefix.len()).unwrap_or(prefix).to_owned())
+        });
+        if let (Some(prefix), None) = (prefixes.next(), prefixes.next()) {
+            votes.entry(prefix).or_default().push(i);
+        }
+    }
+    for (prefix, entries) in votes {
+        if entries.len() > 2 {
+            for i in entries {
+                code[i].path.insert_str(0, &prefix);
+            }
+        }
+    }
+}
+
 /// Whether a spec describes this code, and the prefix its paths need.
 fn belongs(spec: &OwnSpec, code: &[Entry]) -> Option<String> {
     if code.is_empty() {
         return Some(String::new());
     }
-    let shapes: BTreeSet<String> = code.iter().map(|e| path_shape(&e.path)).collect();
+    let shape = |path: &str| path_shape(path).to_ascii_lowercase();
+    let shapes: BTreeSet<String> = code.iter().map(|e| shape(&e.path)).collect();
     let base = base_path(&spec.spec);
     let count = |prefix: &str| {
         spec.spec["paths"]
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(p, _)| shapes.contains(&path_shape(&format!("{prefix}{p}"))))
+            .filter(|(p, _)| shapes.contains(&shape(&format!("{prefix}{p}"))))
             .count()
     };
     let (plain, prefixed) = (count(""), count(&base));
+    if let Some((prefix, found)) = missing_prefix(spec, &shapes) {
+        if found > plain.max(prefixed) * 2 {
+            // As the code writes it.
+            let mut paths = code.iter().map(|e| e.path.as_str());
+            let written = paths.find(|p| p.to_ascii_lowercase().starts_with(&prefix));
+            return written
+                .and_then(|p| p.get(..prefix.len()))
+                .map(str::to_owned);
+        }
+    }
     match (plain, prefixed) {
         (0, 0) => None,
         _ if prefixed > plain => Some(base),
@@ -808,6 +876,8 @@ fn position(entries: &[Entry], code: &Entry) -> Option<usize> {
     };
     of(&|e| exact_shape(&e.path) == exact)
         .or_else(|| of(&|e| !e.in_code && path_shape(&e.path) == loose))
+        // Many servers take `/Books` and `/books` for the same.
+        .or_else(|| of(&|e| !e.in_code && path_shape(&e.path).eq_ignore_ascii_case(&loose)))
 }
 
 /// Complete an operation of the spec with what the code says.
@@ -823,7 +893,7 @@ fn join(spec: &mut Entry, code: Entry) {
     // The code's names for path parameters give way to the spec's.
     let mut params = spec
         .op
-        .remove("parameters")
+        .shift_remove("parameters")
         .and_then(|p| p.as_array().cloned())
         .unwrap_or_default();
     let have: BTreeSet<(String, String)> = params.iter().map(param_key).collect();
@@ -842,7 +912,7 @@ fn join(spec: &mut Entry, code: Entry) {
     }
     if !spec.op.contains_key("requestBody") {
         spec.request = code.request;
-        if let Some(body) = from_code.remove("requestBody") {
+        if let Some(body) = from_code.shift_remove("requestBody") {
             spec.op.insert("requestBody".to_owned(), body);
         }
     }
@@ -851,11 +921,11 @@ fn join(spec: &mut Entry, code: Entry) {
         if fill {
             spec.response = FieldOrigin::Code;
         }
-        add_responses(&mut spec.op, from_code.remove("responses"), fill);
+        add_responses(&mut spec.op, from_code.shift_remove("responses"), fill);
     }
     if spec.auth == FieldOrigin::Unknown {
         spec.auth = code.auth;
-        if let Some(security) = from_code.remove("security") {
+        if let Some(security) = from_code.shift_remove("security") {
             spec.op.insert("security".to_owned(), security);
         }
     }
@@ -866,7 +936,7 @@ fn join(spec: &mut Entry, code: Entry) {
         "deprecated",
         "x-otto-notes",
     ] {
-        if let Some(value) = from_code.remove(key) {
+        if let Some(value) = from_code.shift_remove(key) {
             spec.op.entry(key).or_insert(value);
         }
     }
@@ -891,7 +961,7 @@ fn add_responses(op: &mut Map<String, Value>, from: Option<Value>, fill: bool) {
     if fill && responses.len() == 1 && responses.contains_key("default") {
         let blank = responses["default"].get("content").is_none();
         if blank && !from.contains_key("default") {
-            responses.remove("default");
+            responses.shift_remove("default");
         }
     }
     for (status, response) in from {
@@ -955,7 +1025,7 @@ fn fill_from_docs(docs: &Value, entries: &mut [Entry], doc: &mut Value) {
         }
         let mut op = localise(docs, op, doc, &mut names);
         if entry.request == FieldOrigin::Unknown {
-            if let Some(body) = op.remove("requestBody") {
+            if let Some(body) = op.shift_remove("requestBody") {
                 entry.op.insert("requestBody".to_owned(), body);
                 entry.request = FieldOrigin::Docs;
             }
@@ -965,11 +1035,11 @@ fn fill_from_docs(docs: &Value, entries: &mut [Entry], doc: &mut Value) {
             if let Some(Value::Object(responses)) = entry.op.get_mut("responses") {
                 responses.retain(|_, r| !says_nothing(r));
             }
-            add_responses(&mut entry.op, op.remove("responses"), true);
+            add_responses(&mut entry.op, op.shift_remove("responses"), true);
             entry.response = FieldOrigin::Docs;
         }
         if entry.auth == FieldOrigin::Unknown {
-            if let Some(security) = op.remove("security") {
+            if let Some(security) = op.shift_remove("security") {
                 entry.op.insert("security".to_owned(), security);
                 entry.auth = FieldOrigin::Docs;
             }
@@ -1068,7 +1138,7 @@ fn operation_ids(entries: &mut [Entry]) {
     for entry in entries {
         let handler = entry
             .op
-            .remove("x-handler")
+            .shift_remove("x-handler")
             .and_then(|h| h.as_str().map(str::to_owned));
         if let Some(id) = entry.op.get("operationId").and_then(Value::as_str) {
             // The same stated id on several routes cannot be kept twice.
@@ -1416,6 +1486,18 @@ mod tests {
             (old.file.as_deref(), old.line),
             (Some("openapi.yaml"), Some(13))
         );
+    }
+
+    #[test]
+    fn a_spec_may_write_paths_in_small_letters() {
+        let spec = r#"{"openapi":"3.0.3","info":{"title":"a","version":"1"},"paths":{"/api/seeds":{"get":{"responses":{"200":{"description":"ok"}}}}}}"#;
+        let api = assemble(
+            &[("openapi.json", spec)],
+            vec![op("GET", "/api/Seeds", 1)],
+            None,
+        );
+        assert_eq!(keys(&api), ["GET /api/seeds"]);
+        assert_eq!((api.only_in_spec.len(), api.only_in_code.len()), (0, 0));
     }
 
     #[test]

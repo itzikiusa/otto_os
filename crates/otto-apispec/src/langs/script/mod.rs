@@ -6,16 +6,23 @@
 //! what is registered into a graph of routers, and then follow each handler with
 //! a stand-in for the request to see what it reads and answers.
 
+pub(crate) mod aside;
+pub(crate) mod files;
+pub(crate) mod fuel;
 pub(crate) mod graph;
+pub(crate) mod pattern;
 pub(crate) mod record;
+pub(crate) mod settings;
+pub(crate) mod silent;
 pub(crate) mod value;
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde_json::Value;
 
 use super::{Found, RepoFiles};
+use crate::model::Op;
 
 /// Room for deeply nested code; only touched pages are really used.
 const STACK_BYTES: usize = 512 * 1024 * 1024;
@@ -93,7 +100,8 @@ pub(crate) const CUT: &str =
     "A type or a value contains itself, or is nested too deep; its inner parts are not shown.";
 
 /// What is said where a list is added to itself again and again.
-pub(crate) const TOO_LONG: &str = "This list grows too long to be followed; its items are not all read.";
+pub(crate) const TOO_LONG: &str =
+    "This list grows too long to be followed; its items are not all read.";
 
 /// What is said of a router that is mounted again below itself.
 pub(crate) const INSIDE_ITSELF: &str =
@@ -130,8 +138,19 @@ fn cut_deep(schema: &mut Value, left: u32) -> bool {
             *schema = crate::model::unknown_schema();
             true
         }
-        Value::Object(map) => map.iter_mut().fold(false, |cut, (_, v)| cut_deep(v, left - 1) || cut),
-        Value::Array(list) => list.iter_mut().fold(false, |cut, v| cut_deep(v, left - 1) || cut),
+        // Every part is cut, not only the first one that is too deep.
+        Value::Object(map) => {
+            let cuts = map
+                .values_mut()
+                .filter_map(|v| cut_deep(v, left - 1).then_some(()));
+            cuts.count() > 0
+        }
+        Value::Array(list) => {
+            let cuts = list
+                .iter_mut()
+                .filter_map(|v| cut_deep(v, left - 1).then_some(()));
+            cuts.count() > 0
+        }
         _ => false,
     }
 }
@@ -152,11 +171,16 @@ fn cut_found(mut found: Found) -> Found {
             }
         }
         for reply in &mut op.replies {
-            cut |= reply.schema.as_mut().is_some_and(|s| cut_deep(s, SCHEMA_LEVELS));
+            cut |= reply
+                .schema
+                .as_mut()
+                .is_some_and(|s| cut_deep(s, SCHEMA_LEVELS));
         }
     }
     if cut {
-        found.notes.push("A type is nested too deep; its inner parts are left out.".to_owned());
+        found
+            .notes
+            .push("A type is nested too deep; its inner parts are left out.".to_owned());
     }
     found
 }
@@ -180,6 +204,42 @@ pub(crate) fn on_large_stack(work: impl FnOnce() -> Found + Send) -> Found {
         truncated: true,
         ..Found::default()
     })
+}
+
+/// app.all('*', (req, res) => res.sendStatus(404)): nothing is there. Such an
+/// address is left out, which a note says; its place counts as read.
+pub(crate) fn without_dead_ends(
+    ops: Vec<Op>,
+    notes: &mut Vec<String>,
+    settled: &mut Vec<(String, u32)>,
+) -> Vec<Op> {
+    let dead = |op: &Op| {
+        let rest = op.path.trim_start_matches('/');
+        let last = rest.rsplit('/').next().unwrap_or(rest);
+        last.starts_with('{')
+            && last.ends_with('}')
+            && (op.method == "ANY" || last == rest)
+            && !op.replies.is_empty()
+            && op.replies.iter().all(|r| r.status == Some(404))
+    };
+    let (gone, kept): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(dead);
+    if !gone.is_empty() {
+        notes.push(
+            "A handler for every other address that only answers 404 is not listed.".to_owned(),
+        );
+    }
+    settled.extend(gone.into_iter().map(|op| (op.file, op.line)));
+    kept
+}
+
+/// Takes out the places to look at that a route of the same line answers. A path
+/// that is not known stays: its route is missing, whatever stands beside it.
+pub(crate) fn unanswered(needs: &mut Vec<crate::NeedsLook>, ops: &[Op]) {
+    let places: HashSet<(&str, u32)> = ops.iter().map(|o| (o.file.as_str(), o.line)).collect();
+    needs.retain(|n| {
+        n.reason == "The path is only known at run time."
+            || !places.contains(&(n.file.as_str(), n.line))
+    });
 }
 
 /// The folder of a file, without a slash at the end.

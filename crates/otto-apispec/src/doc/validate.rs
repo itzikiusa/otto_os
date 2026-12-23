@@ -63,7 +63,11 @@ impl Checker<'_> {
                 self.problem(path, "a path must start with /");
             }
             // A trailing slash makes another path.
-            let slash = if path.len() > 1 && path.ends_with('/') { "/" } else { "" };
+            let slash = if path.len() > 1 && path.ends_with('/') {
+                "/"
+            } else {
+                ""
+            };
             let shape = format!("{}{slash}", path_shape(path));
             if let Some(other) = shapes.insert(shape, path) {
                 self.problem(path, &format!("is the same path as {other}"));
@@ -168,13 +172,7 @@ impl Checker<'_> {
         true
     }
 
-    fn operation(
-        &mut self,
-        at: &str,
-        path: &str,
-        op: &Map<String, Value>,
-        shared: Option<&Value>,
-    ) {
+    fn operation(&mut self, at: &str, path: &str, op: &Map<String, Value>, shared: Option<&Value>) {
         let mut declared: BTreeMap<(String, String), ()> = BTreeMap::new();
         for (own, list) in [(false, shared), (true, op.get("parameters"))] {
             let Some(list) = list else { continue };
@@ -237,7 +235,10 @@ impl Checker<'_> {
                 return;
             };
             for name in list.iter().filter_map(Value::as_object).flat_map(Map::keys) {
-                if self.spec["components"]["securitySchemes"].get(name).is_none() {
+                if self.spec["components"]["securitySchemes"]
+                    .get(name)
+                    .is_none()
+                {
                     self.problem(at, &format!("security scheme {name} is not defined"));
                 }
             }

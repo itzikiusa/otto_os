@@ -7,6 +7,8 @@
 
 use std::rc::Rc;
 
+use super::room::{cut, MAX_LEVELS};
+
 /// Source language of a declaration, for the few rules that differ. F# counts as
 /// C#: both use each other's types and libraries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +23,7 @@ pub(crate) enum Tongue {
 /// Special names: `[]` is an array of its one argument, `fn` a function type
 /// whose last argument is the result, `fn.` one with a receiver as its first
 /// argument, `*` a wildcard and `{}` an object known by its `fields`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Type {
     pub name: String,
     pub args: Vec<Type>,
@@ -59,9 +61,31 @@ impl Type {
     }
 }
 
-/// The part after the last dot.
+/// The part after the last dot, as the source writes it.
 pub(crate) fn last_part(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
+    let last = name.rsplit('.').next().unwrap_or(name);
+    match last.rsplit_once(ARITY) {
+        Some((name, n)) if n.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => last,
+    }
+}
+
+/// Stands in the identity of a class before the number of its type parameters.
+/// No name holds it.
+pub(crate) const ARITY: char = '~';
+
+/// The identity of a C# or F# class: `Page` and `Page<T>` are two classes there.
+pub(crate) fn identity(name: String, generics: usize) -> String {
+    match generics {
+        0 => name,
+        n => format!("{name}{ARITY}{n}"),
+    }
+}
+
+/// An identity as the source writes it, without numbers of type parameters.
+pub(crate) fn plain_name(identity: &str) -> String {
+    let parts = identity.split('.').map(last_part);
+    parts.collect::<Vec<_>>().join(".")
 }
 
 /// An argument of a call or an annotation.
@@ -132,14 +156,28 @@ pub(crate) enum Piece {
 pub(crate) struct Expr {
     pub line: u32,
     pub ex: Rc<Ex>,
+    /// How many expressions stand inside each other here.
+    deep: u32,
 }
 
 impl Expr {
+    /// One that is nested too deep to be followed is unknown.
     pub fn new(line: u32, ex: Ex) -> Self {
+        let mut deep = 0;
+        in_ex(&ex, &mut |e| deep = deep.max(e.deep + 1));
+        let fits = deep <= MAX_LEVELS;
+        if !fits {
+            cut(line);
+        }
         Self {
             line,
-            ex: Rc::new(ex),
+            ex: Rc::new(if fits { ex } else { Ex::Other(Vec::new()) }),
+            deep: if fits { deep } else { 0 },
         }
+    }
+
+    pub fn unknown(line: u32) -> Self {
+        Self::new(line, Ex::Other(Vec::new()))
     }
 
     /// The text of a string without holes.
@@ -218,6 +256,15 @@ pub(crate) struct New {
     pub body: Option<Rc<Class>>,
 }
 
+/// One way of a `when` or `switch`.
+#[derive(Debug, Clone)]
+pub(crate) struct Branch {
+    /// The values it is for; none at all for what is left over. `None` when it asks
+    /// something else, such as for a type.
+    pub labels: Option<Vec<Expr>>,
+    pub body: Vec<Stmt>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Ex {
     Str(Vec<Piece>),
@@ -241,7 +288,7 @@ pub(crate) enum Ex {
     TypeOf(Type),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     /// `when` and `switch`: the subject and what each branch does.
-    Pick(Option<Expr>, Vec<Vec<Stmt>>),
+    Pick(Option<Expr>, Vec<Branch>),
     /// `a ?: b`: the second one when the first one is null.
     Else(Expr, Expr),
     Try(Vec<Stmt>, Vec<Vec<Stmt>>),
@@ -291,6 +338,15 @@ pub(crate) struct Param {
     pub mods: Vec<String>,
 }
 
+/// The constructor that runs before the body of another.
+#[derive(Debug, Clone)]
+pub(crate) enum Chain {
+    /// `this(...)`: one of the same class.
+    Own(Vec<Arg>),
+    /// `super(...)` or `base(...)`.
+    Parent(Vec<Arg>),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Func {
     pub name: String,
@@ -308,6 +364,8 @@ pub(crate) struct Func {
     /// Identity of the class it belongs to.
     pub owner: Option<String>,
     pub file: Rc<str>,
+    /// Only for constructors that say it.
+    pub chain: Option<Chain>,
 }
 
 impl Func {
@@ -410,109 +468,125 @@ pub(crate) struct Import {
 
 /// Call `f` on every expression below some statements, outer ones first.
 pub(crate) fn visit(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
+    in_stmts(stmts, &mut |e| visit_expr(e, f));
+}
+
+/// An expression and all below it. Its depth is limited where it is made.
+pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+    f(e);
+    in_ex(&e.ex, &mut |e| visit_expr(e, f));
+}
+
+/// Every expression in the members of a class.
+pub(crate) fn visit_class(class: &Class, f: &mut dyn FnMut(&Expr)) {
+    in_class(class, &mut |e| visit_expr(e, f));
+}
+
+/// The outermost expressions of some statements.
+fn in_stmts(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
     for stmt in stmts {
         match stmt {
             Stmt::Let { value, .. } => {
                 if let Some(e) = value {
-                    visit_expr(e, f);
+                    f(e);
                 }
             }
-            Stmt::Unpack(_, e) | Stmt::Expr(e) => visit_expr(e, f),
+            Stmt::Unpack(_, e) | Stmt::Expr(e) => f(e),
             Stmt::For(_, _, e, body) => {
-                visit_expr(e, f);
-                visit(body, f);
+                f(e);
+                in_stmts(body, f);
             }
-            Stmt::Loop(body) => visit(body, f),
-            Stmt::Func(func) => visit(func.body.as_deref().unwrap_or(&[]), f),
+            Stmt::Loop(body) => in_stmts(body, f),
+            Stmt::Func(func) => in_stmts(func.body.as_deref().unwrap_or(&[]), f),
         }
     }
 }
 
-pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
-    f(e);
-    match &*e.ex {
+/// The expressions directly inside another one.
+fn in_ex(ex: &Ex, f: &mut dyn FnMut(&Expr)) {
+    match ex {
         Ex::Str(pieces) => {
             for piece in pieces {
                 if let Piece::Hole(h) = piece {
-                    visit_expr(h, f);
+                    f(h);
                 }
             }
         }
-        Ex::Member(a, _) | Ex::Cast(a, _) | Ex::Throw(a) => visit_expr(a, f),
+        Ex::Member(a, _) | Ex::Cast(a, _) | Ex::Throw(a) => f(a),
         Ex::Call(c) => {
             if let Some(r) = &c.recv {
-                visit_expr(r, f);
+                f(r);
             }
             for a in &c.args {
-                visit_expr(&a.value, f);
+                f(&a.value);
             }
         }
         Ex::Invoke(a, args) => {
-            visit_expr(a, f);
+            f(a);
             for a in args {
-                visit_expr(&a.value, f);
+                f(&a.value);
             }
         }
         Ex::New(new) => {
             for a in &new.args {
-                visit_expr(&a.value, f);
+                f(&a.value);
             }
             for (_, v) in &new.init {
-                visit_expr(v, f);
+                f(v);
             }
             for v in &new.items {
-                visit_expr(v, f);
+                f(v);
             }
             if let Some(class) = &new.body {
-                visit_class(class, f);
+                in_class(class, f);
             }
         }
-        Ex::Lambda(l) => visit(&l.body, f),
+        Ex::Lambda(l) => in_stmts(&l.body, f),
         Ex::Infix(a, _, b) | Ex::Assign(a, _, b) => {
-            visit_expr(a, f);
-            visit_expr(b, f);
+            f(a);
+            f(b);
         }
         Ex::Else(a, b) => {
-            visit_expr(a, f);
-            visit_expr(b, f);
+            f(a);
+            f(b);
         }
         Ex::Index(a, list) => {
-            visit_expr(a, f);
+            f(a);
             for v in list {
-                visit_expr(v, f);
+                f(v);
             }
         }
-        Ex::Ref(Some(a), _) | Ex::Ret(Some(a)) => visit_expr(a, f),
+        Ex::Ref(Some(a), _) | Ex::Ret(Some(a)) => f(a),
         Ex::If(test, then, other) => {
-            visit_expr(test, f);
-            visit(then, f);
-            visit(other, f);
+            f(test);
+            in_stmts(then, f);
+            in_stmts(other, f);
         }
         Ex::Pick(subject, list) => {
             if let Some(s) = subject {
-                visit_expr(s, f);
+                f(s);
             }
             for branch in list {
-                visit(branch, f);
+                in_stmts(&branch.body, f);
             }
         }
         Ex::Try(body, catches) => {
-            visit(body, f);
+            in_stmts(body, f);
             for catch in catches {
-                visit(catch, f);
+                in_stmts(catch, f);
             }
         }
         Ex::List(list) | Ex::Other(list) => {
             for v in list {
-                visit_expr(v, f);
+                f(v);
             }
         }
         Ex::Object(fields) => {
             for (_, v) in fields {
-                visit_expr(v, f);
+                f(v);
             }
         }
-        Ex::Do(body) => visit(body, f),
+        Ex::Do(body) => in_stmts(body, f),
         Ex::Int(_)
         | Ex::Float
         | Ex::Bool(_)
@@ -525,19 +599,19 @@ pub(crate) fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// Every expression in the members of a class.
-pub(crate) fn visit_class(class: &Class, f: &mut dyn FnMut(&Expr)) {
+/// The outermost expressions in the members of a class.
+fn in_class(class: &Class, f: &mut dyn FnMut(&Expr)) {
     for a in &class.super_args {
-        visit_expr(&a.value, f);
+        f(&a.value);
     }
     for field in &class.fields {
         if let Some(e) = &field.init {
-            visit_expr(e, f);
+            f(e);
         }
     }
-    visit(&class.inits, f);
+    in_stmts(&class.inits, f);
     for func in class.methods.iter().chain(&class.ctors) {
-        visit(func.body.as_deref().unwrap_or(&[]), f);
+        in_stmts(func.body.as_deref().unwrap_or(&[]), f);
     }
 }
 

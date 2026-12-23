@@ -64,6 +64,36 @@ fn schemes(op: &Op) -> Vec<Vec<Scheme>> {
 }
 
 #[test]
+fn a_namespace_gives_its_fields_in_a_fixed_order() {
+    let found = read(&[
+        ("package.json", &package("express", "^4.18.0")),
+        (
+            "src/app.ts",
+            r#"
+import express from 'express';
+export namespace Sizes {
+  export const wide = 4;
+  export const tall = 3;
+  export const deep = 2;
+  export const flat = 'no';
+  export const bare = true;
+  export const area = 12;
+}
+const app = express();
+app.get('/sizes', (req, res) => res.json(Sizes));
+"#,
+        ),
+    ]);
+    let sizes = op(&found, "GET", "/sizes").replies[0].schema.clone();
+    let sizes = sizes.expect("a schema");
+    let fields = sizes["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{sizes}"));
+    let fields: Vec<&str> = fields.keys().map(String::as_str).collect();
+    assert_eq!(fields, ["area", "bare", "deep", "flat", "tall", "wide"]);
+}
+
+#[test]
 fn express_routers_across_files() {
     let found = read(&[
         ("package.json", &package("express", "^4.18.0")),
@@ -148,7 +178,7 @@ import express from 'express';
 const app = express();
 app.get(process.env.HOOK_PATH, (req, res) => res.sendStatus(204));
 app.get(process.env.PING_PATH || '/ping', (req, res) => res.sendStatus(204));
-app.get(/^\/bed-(\d+)$/, (req, res) => res.sendStatus(204));
+app.get(/^\/bed-(\d+)/, (req, res) => res.sendStatus(204));
 const loose = express.Router();
 loose.get('/lost', (req, res) => res.sendStatus(204));
 "#,
@@ -582,13 +612,19 @@ server.listen(8080);
     let get = op(&found, "GET", "/kilns/{kilnId}");
     assert_eq!(names(get, Place::Header), ["accept-version"]);
     assert_eq!(names(get, Place::Query), ["unit"]);
-    let version = get.params.iter().find(|p| p.place == Place::Header).unwrap();
+    let version = get
+        .params
+        .iter()
+        .find(|p| p.place == Place::Header)
+        .unwrap();
     assert!(!version.required);
     assert_eq!(
         version.description.as_deref(),
         Some("The version asked for: 1.0.0, 2.0.0, 2.1.0.")
     );
-    assert!(get.notes.contains(&"Handler second: version 2.0.0, 2.1.0.".to_owned()));
+    assert!(get
+        .notes
+        .contains(&"Handler second: version 2.0.0, 2.1.0.".to_owned()));
     assert!(names(op(&found, "GET", "/ovens"), Place::Header).is_empty());
 }
 
@@ -640,7 +676,10 @@ fastify.listen({ port: 1 });
     ]);
     assert_eq!(routes(&found), ["GET /kilns", "POST /kilns::batch"]);
     let get = op(&found, "GET", "/kilns");
-    assert!(get.params.iter().any(|p| p.name == "accept-version" && p.required));
+    assert!(get
+        .params
+        .iter()
+        .any(|p| p.name == "accept-version" && p.required));
     let batch = op(&found, "POST", "/kilns::batch");
     assert!(batch.params.is_empty());
     let (path, names) = crate::text::to_openapi_path(&batch.path);
@@ -678,5 +717,640 @@ start();
     assert_eq!(routes(&found), ["GET /kilns/{id}"]);
     let get = op(&found, "GET", "/kilns/{id}");
     assert_eq!(names(get, Place::Header), ["X-Kiln-Version"]);
-    assert_eq!(get.replies.iter().filter(|r| r.status == Some(200)).count(), 2);
+    assert_eq!(
+        get.replies.iter().filter(|r| r.status == Some(200)).count(),
+        2
+    );
+}
+
+// ----- Code without an end -----
+
+/// The reader as it runs for a repository: running out of stack would end the
+/// whole process, so that none of these tests could fail on its own.
+fn read_large(files: &[(&str, &str)]) -> Found {
+    crate::langs::script::on_large_stack(|| read(files))
+}
+
+fn reasons(found: &Found) -> Vec<&str> {
+    found.needs_look.iter().map(|n| n.reason.as_str()).collect()
+}
+
+#[test]
+fn files_that_import_each_other() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "src/a.js",
+            "import express from 'express';\nimport { name } from './b';\nexport * from './b';\nexport const app = express();\nexport const port = 1;\napp.get('/' + name, (req, res) => res.send('ok'));\n",
+        ),
+        (
+            "src/b.js",
+            "import * as all from './a';\nexport * from './a';\nexport * from './b';\nexport const name = 'tides';\nfor (const one of Object.keys(all)) { console.log(one); }\nObject.values(all).forEach((x) => x);\n",
+        ),
+        ("src/c.js", "import * as all from './b';\nimport { missing } from './b';\nmissing(Object.keys({ ...all }));\n"),
+    ]);
+    assert_eq!(routes(&found), ["GET /tides"]);
+}
+
+#[test]
+fn types_and_values_that_contain_themselves() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "src/app.ts",
+            r#"
+import express from 'express';
+import { z } from 'zod';
+type Loop = Loop;
+type One = Two;
+type Two = One | One[];
+type Json = string | Json[] | { [key: string]: Json };
+interface Branch extends Partial<Branch> { left: Branch; right: Branch | null; all: Branch[] }
+interface Odd extends Even { odd: string }
+interface Even extends Odd { even: string }
+type Wide<T> = Wide<T[]> & { item: T };
+class Knot extends Knot { knot!: Knot }
+const node: any = z.lazy(() => z.object({ size: z.number(), kids: z.array(node), more: node.partial() }));
+const ring: any = { size: 1 };
+ring.self = ring;
+ring.twice = [ring, ring];
+const list: any[] = [];
+list.push(list, list);
+const app = express();
+app.get('/loop', (req, res) => { const x: Loop = make(); res.json(x); });
+app.get('/one', (req, res) => { const x: One = make(); res.json(x); });
+app.get('/json', (req, res) => { const x: Json = make(); res.json(x); });
+app.get('/branch', (req, res) => { const x: Branch = make(); res.json(x); });
+app.get('/odd', (req, res) => { const x: Odd = make(); res.json({ ...x, odd: x.odd }); });
+app.get('/wide', (req, res) => { const x: Wide<string> = make(); res.json(x); });
+app.get('/knot', (req, res) => { res.json(new Knot()); });
+app.post('/node', (req, res) => { const x = node.parse(req.body); res.json(x); });
+app.get('/ring', (req, res) => { res.json(ring); });
+app.get('/list', (req, res) => { res.json(list.flat()); });
+app.get('/used', list, (req, res) => { res.json({ ok: true }); });
+"#,
+        ),
+    ]);
+    assert_eq!(found.ops.len(), 11, "{:?}", routes(&found));
+    let branch = &found.components.schemas["Branch"];
+    assert_eq!(
+        branch["properties"]["left"],
+        json!({"$ref": "#/components/schemas/Branch"})
+    );
+}
+
+#[test]
+fn routers_mounted_into_each_other() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "app.js",
+            r#"
+const express = require('express');
+const app = express();
+const quay = express.Router();
+const crane = express.Router();
+quay.get('/ropes', (req, res) => res.send('ok'));
+crane.get('/hooks', (req, res) => res.send('ok'));
+quay.use('/crane', crane);
+crane.use('/quay', quay);
+app.use('/quay', quay);
+let row = express.Router();
+row.get('/last', (req, res) => res.send('ok'));
+for (let i = 0; i < 5000; i++) { const next = express.Router(); next.use('/n', row); next.use('/m', row); row = next; }
+app.use('/row', row);
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /quay/crane/hooks", "GET /quay/ropes"]);
+    assert!(
+        reasons(&found).contains(&crate::langs::script::INSIDE_ITSELF),
+        "{:?}",
+        reasons(&found)
+    );
+}
+
+#[test]
+fn functions_that_call_each_other() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "app.js",
+            r#"
+const express = require('express');
+const app = express();
+const even = (n) => (n === 0 ? 'even' : odd(n - 1));
+const odd = (n) => (n === 0 ? 'odd' : even(n - 1));
+function again() { return again; }
+function deeper(x) { return deeper({ x, y: x }); }
+class Ship { get next() { return this.next; } toJSON() { return this.toJSON(); } }
+const wrap = (fn) => wrap((req, res) => fn(req, res));
+function both(req, res, next) { either(req, res, next); }
+function either(req, res, next) { both(req, res, next); next(); }
+app.use(both);
+app.get('/even', (req, res) => res.json({ kind: even(Number(req.query.n)) }));
+app.get('/again', again(), (req, res) => res.json(again()()()));
+app.get('/deeper', (req, res) => res.json(deeper(req.query.start)));
+app.get('/ship', (req, res) => res.json({ ship: new Ship().next, whole: new Ship() }));
+app.get('/wrapped', wrap((req, res) => res.send('ok')));
+"#,
+        ),
+    ]);
+    assert_eq!(found.ops.len(), 5, "{:?}", routes(&found));
+    assert_eq!(names(op(&found, "GET", "/even"), Place::Query), ["n"]);
+}
+
+/// A file with one expression, and a route beside it in another one.
+fn beside(code: &str) -> Found {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        ("deep.js", code),
+        (
+            "app.js",
+            "const deep = require('./deep');\nconst app = require('express')();\napp.get('/tides', (req, res) => res.json(deep.value));\n",
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /tides"]);
+    found
+}
+
+/// The same piece again and again, each on a line of its own: a file with one
+/// endless line is the output of a build.
+fn lines(piece: &str, times: usize) -> String {
+    format!("{piece}\n").repeat(times)
+}
+
+#[test]
+fn code_that_is_nested_very_deep() {
+    let n = 40_000;
+    for code in [
+        format!("exports.value = {}1{};", lines("[", n), lines("]", n)),
+        format!("exports.value = {}1{};", lines("{ a: ", n), lines(" }", n)),
+        format!("exports.value = {}1{};", lines("f(", n), lines(")", n)),
+        format!("exports.value = 'a'{};", lines(" + 'a'", n)),
+        format!("exports.value = lib{};", lines(".a()", n)),
+        format!("exports.value = {}1;", lines("!", n)),
+        format!("exports.value = x{};", lines(" && x", n)),
+        format!("exports.value = {}1;", lines("x ? 2 : ", n)),
+        format!(
+            "{}exports.value = 1;{}",
+            lines("if (x) { ", n / 4),
+            lines(" }", n / 4)
+        ),
+        format!(
+            "exports.value = {}1{};",
+            lines("(() => ", n),
+            lines(")()", n)
+        ),
+    ] {
+        beside(&code);
+    }
+    let found = beside(&format!(
+        "exports.value = {}1{};",
+        lines("f(", 150_000),
+        lines(")", 150_000)
+    ));
+    assert!(
+        reasons(&found).contains(&crate::langs::script::TOO_DEEP),
+        "{:?}",
+        reasons(&found)
+    );
+}
+
+#[test]
+fn a_type_that_is_nested_very_deep() {
+    let n = 40_000;
+    for ty in [
+        format!("{}string{}", lines("Array<", n), lines(">", n)),
+        format!("string{}", lines("[]", n)),
+        format!("string{}", lines(" | number", n)),
+        format!("{}string{}", lines("{ a: ", n), lines(" }", n)),
+        format!("{}string{}", lines("(", n), lines(")", n)),
+    ] {
+        let code = format!(
+            "import express from 'express';\nconst app = express();\ntype Deep = {ty};\napp.get('/tides', (req, res) => {{ const x: Deep = make(); res.json(x); }});\n"
+        );
+        let found = read_large(&[
+            ("package.json", &package("express", "4.19.0")),
+            ("app.ts", &code),
+        ]);
+        assert_eq!(routes(&found), ["GET /tides"]);
+        // What is written and let go later on has only a small stack.
+        serde_json::to_string(&found.components.schemas).unwrap();
+    }
+}
+
+#[test]
+fn values_that_grow_without_an_end() {
+    let found = beside(
+        r#"
+let text = 'tide';
+let list = [1, 2];
+let all = [1, 2];
+let inner = null;
+let chain = lib;
+let either = 1;
+for (let i = 0; i < 200; i++) {
+  text = text + text;
+  text = `${text}${text}`;
+  text = text.replaceAll('t', text);
+  text = [text, text].join(text);
+  list = [...list, ...list];
+  list = list.concat(list);
+  all.push(...all);
+  either = x ? either : either || [either];
+}
+for (let i = 0; i < 300000; i++) { inner = { inner }; chain = chain.next(i); }
+exports.value = { text, list, all, inner, chain, either };
+"#,
+    );
+    assert!(found.ops[0].replies.len() < 5);
+}
+
+/// Two routes on one line: the one that was read does not answer for the other.
+#[test]
+fn an_unknown_path_beside_a_known_one() {
+    let found = read(&[
+        ("package.json", &package("express", "^4.18.0")),
+        (
+            "app.js",
+            r#"
+const app = require('express')();
+app.get(process.env.P, (req, res) => res.json({})); app.get('/ok', (req, res) => res.json({}));
+app.listen(3000);
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /ok"]);
+    let reasons: Vec<&str> = found.needs_look.iter().map(|n| n.reason.as_str()).collect();
+    assert_eq!(reasons, ["The path is only known at run time."]);
+}
+
+#[test]
+fn koa_values_put_there_by_a_parameter() {
+    let found = read(&[
+        (
+            "package.json",
+            &json!({"name": "greenhouse", "dependencies": {
+                "koa": "^3.0.0", "@koa/router": "^15.0.0", "@koa/multer": "^4.0.0"
+            }})
+            .to_string(),
+        ),
+        (
+            "app.js",
+            r#"
+import Koa from 'koa';
+import multer from '@koa/multer';
+import Router from '@koa/router';
+const upload = multer();
+const plant = { id: 1, kind: 'fern', tall: 2.5 };
+const plants = new Router();
+plants.param('plantId', (id, ctx, next) => {
+  if (id === '0') return ctx.throw(404, 'no such plant');
+  ctx.state.plant = { ...plant, id: Number(id) };
+  return next();
+});
+plants
+  .get('/:plantId', (ctx) => {
+    ctx.body = ctx.state.plant;
+  })
+  .put('/:plantId/photo', upload.single('photo'), (ctx) => {
+    ctx.body = { file: ctx.file.originalname };
+  });
+plants.get(/^\/beds\/(\d+)$/, (ctx) => {
+  ctx.body = { bed: ctx.params[0] };
+});
+const api = new Router({ prefix: '/api' });
+api.use('/plants', plants.routes(), plants.allowedMethods());
+const app = new Koa();
+app.use(api.routes());
+app.listen(3000);
+"#,
+        ),
+    ]);
+    let good = |method: &str, path: &str| {
+        let reply = op(&found, method, path)
+            .replies
+            .iter()
+            .find(|r| r.status == Some(200))
+            .and_then(|r| r.schema.clone())
+            .unwrap_or_default();
+        reply
+    };
+    let plant = good("GET", "/api/plants/{plantId}");
+    assert_eq!(
+        plant["properties"]["kind"],
+        json!({"type": "string"}),
+        "{plant}"
+    );
+    assert_eq!(plant["properties"]["id"]["type"], "number", "{plant}");
+    let photo = good("PUT", "/api/plants/{plantId}/photo");
+    assert_eq!(
+        photo["properties"]["file"],
+        json!({"type": "string"}),
+        "{photo}"
+    );
+}
+
+fn sends(op: &Op, status: i64) -> serde_json::Value {
+    op.replies
+        .iter()
+        .find(|r| r.status == Some(status))
+        .and_then(|r| r.schema.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn fastify_five_options_of_the_router() {
+    let found = read(&[
+        ("package.json", &package("fastify", "^5.0.0")),
+        (
+            "app.js",
+            r#"
+const app = require('fastify')({
+  routerOptions: {
+    constraints: {
+      soil: {
+        name: 'soil',
+        storage: () => { const m = {}; return { get: (k) => m[k], set: (k, v) => { m[k] = v; } }; },
+        deriveConstraint: (req) => req.headers['x-soil'],
+      },
+    },
+  },
+});
+app.register(require('@fastify/formbody'));
+app.get('/mix', { constraints: { soil: 'clay' } }, async () => ({ ok: true }));
+app.post('/mix', { schema: { body: { type: 'object', properties: { sand: { type: 'number' } } } } }, async (req) => ({ ok: true }));
+app.post('/note', async (req) => ({ text: req.body.text }));
+app.listen({ port: 3000 });
+"#,
+        ),
+    ]);
+    assert_eq!(names(op(&found, "GET", "/mix"), Place::Header), ["x-soil"]);
+    let mimes = |path: &str| match &op(&found, "POST", path).request {
+        Request::Bodies { bodies, .. } => bodies.iter().map(|b| b.mime.clone()).collect(),
+        other => panic!("{other:?}"),
+    };
+    let stated: Vec<String> = mimes("/mix");
+    assert_eq!(stated, ["application/json"]);
+    let open: Vec<String> = mimes("/note");
+    assert_eq!(open.len(), 2, "{open:?}");
+}
+
+#[test]
+fn hapi_rules_of_a_plugin() {
+    let found = read(&[
+        ("package.json", &package("@hapi/hapi", "^21.0.0")),
+        (
+            "server.js",
+            r#"
+const Hapi = require('@hapi/hapi');
+const Joi = require('joi');
+const kites = {
+  name: 'kites',
+  register(server) {
+    server.rules((rules) => ({
+      auth: rules.staff ? 'key' : false,
+      validate: rules.body ? { payload: Joi.object(rules.body) } : {},
+    }));
+    server.route({
+      method: 'POST',
+      path: '/kites',
+      rules: { staff: true, body: { span: Joi.number().required() } },
+      handler: (request) => ({ span: request.payload.span }),
+    });
+    server.route({ method: 'GET', path: '/kites', rules: {}, handler: () => [] });
+  },
+};
+const start = async () => {
+  const server = Hapi.server({ port: 3000 });
+  server.auth.scheme('header-key', () => ({
+    authenticate: (request, h) => {
+      if (!request.headers['x-kite-key']) throw new Error('no');
+      return h.authenticated({ credentials: {} });
+    },
+  }));
+  server.auth.strategy('key', 'header-key');
+  await server.register(kites);
+  await server.start();
+};
+start();
+"#,
+        ),
+    ]);
+    let post = op(&found, "POST", "/kites");
+    assert!(!matches!(post.auth, Auth::None), "{:?}", post.auth);
+    match &post.request {
+        Request::Bodies { bodies, .. } => {
+            assert_eq!(bodies[0].schema["properties"]["span"]["type"], "number");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(op(&found, "GET", "/kites").auth, Auth::None));
+}
+
+#[test]
+fn hapi_optional_parts_that_are_left_out() {
+    let found = read(&[
+        ("package.json", &package("@hapi/hapi", "^21.0.0")),
+        (
+            "server.js",
+            r#"
+const Hapi = require('@hapi/hapi');
+const server = Hapi.server({ port: 3000 });
+server.route({ method: 'GET', path: '/tree/{leaf?}', handler: (request) => request.params });
+server.route({ method: 'GET', path: '/bush{size?}/leaves', handler: (request) => request.params });
+server.start();
+"#,
+        ),
+    ]);
+    let none = sends(op(&found, "GET", "/tree"), 200);
+    assert!(none["properties"].get("leaf").is_none(), "{none}");
+    let empty = sends(op(&found, "GET", "/bush/leaves"), 200);
+    assert_eq!(
+        empty["properties"]["size"],
+        json!({"type": "string"}),
+        "{empty}"
+    );
+}
+
+#[test]
+fn adonis_default_for_a_part_that_is_left_out() {
+    let found = read(&[
+        ("package.json", &package("@adonisjs/core", "6.0.0")),
+        (
+            "start/routes.ts",
+            r#"
+import router from '@adonisjs/core/services/router'
+router.where('id', router.matchers.number())
+router.get('/letters/:id?', async ({ params }) => ({ id: params.id ?? 'all' }))
+router.get('/garden', async ({ subdomains }) => ({ kind: typeof subdomains.plot }))
+"#,
+        ),
+    ]);
+    let all = sends(op(&found, "GET", "/letters"), 200);
+    assert_eq!(all["properties"]["id"]["type"], "string", "{all}");
+    let kind = sends(op(&found, "GET", "/garden"), 200);
+    assert_eq!(
+        kind["properties"]["kind"],
+        json!({"type": "string"}),
+        "{kind}"
+    );
+}
+
+#[test]
+fn nuxt_modules_metadata_and_hooks() {
+    let found = read(&[
+        ("package.json", &package("nuxt", "^4.0.0")),
+        (
+            "nuxt.config.ts",
+            "export default defineNuxtConfig({ modules: ['./extras/radio'] });\n",
+        ),
+        (
+            "extras/radio/index.ts",
+            r#"
+import { addServerHandler, createResolver, defineNuxtModule } from 'nuxt/kit';
+export default defineNuxtModule({
+  setup() {
+    const { resolve } = createResolver(import.meta.url);
+    addServerHandler({ route: '/radio/:wave', method: 'get', handler: resolve('./wave.get') });
+  },
+});
+"#,
+        ),
+        (
+            "extras/radio/wave.get.ts",
+            "import { defineEventHandler, getRouterParam } from 'h3';\nexport default defineEventHandler((event) => ({ wave: getRouterParam(event, 'wave') }));\n",
+        ),
+        (
+            "server/utils/staff.ts",
+            r#"
+export const onlyStaff = (event) => {
+  if (getHeader(event, 'x-staff-key') !== 'k') throw createError({ statusCode: 401 });
+};
+"#,
+        ),
+        (
+            "server/api/songs/[id].delete.ts",
+            r#"
+export default defineEventHandler({
+  onRequest: [onlyStaff],
+  handler: (event) => sendNoContent(event),
+});
+"#,
+        ),
+        (
+            "server/api/wishes.post.ts",
+            r#"
+defineRouteMeta({ openAPI: { requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { song: { type: 'string' } } } } } } } });
+export default defineEventHandler(async (event) => {
+  const body = await readBody(event);
+  return { song: body.song };
+});
+"#,
+        ),
+    ]);
+    op(&found, "GET", "/radio/{wave}");
+    let gone = op(&found, "DELETE", "/api/songs/{id}");
+    assert_eq!(schemes(gone), [[Scheme::Header("x-staff-key".to_owned())]]);
+    match &op(&found, "POST", "/api/wishes").request {
+        Request::Bodies { bodies, .. } => assert_eq!(bodies.len(), 1, "{bodies:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn nest_answers_that_are_only_described() {
+    let found = read(&[
+        (
+            "package.json",
+            r#"{"dependencies": {"@nestjs/common": "11.0.0", "@nestjs/core": "11.0.0", "@nestjs/platform-express": "11.0.0", "@nestjs/swagger": "11.0.0"}}"#,
+        ),
+        (
+            "src/main.ts",
+            r#"
+import { Controller, Get, Module, NotFoundException, Param, Post, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBody, ApiConsumes, ApiNotFoundResponse } from '@nestjs/swagger';
+@Controller('nests')
+class NestsController {
+  @Get(':id')
+  @ApiNotFoundResponse({ description: 'No such nest' })
+  one(@Param('id') id: string) {
+    if (id === '0') throw new NotFoundException();
+    return { id };
+  }
+  @Post('map')
+  @UseInterceptors(FileInterceptor('map'))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { map: { type: 'string', format: 'binary' } } } })
+  draw(@UploadedFile() file: Express.Multer.File) {
+    return { name: file?.originalname };
+  }
+  @Post('photo')
+  @UseInterceptors(FileInterceptor('photo'))
+  photo(@UploadedFile() file: Express.Multer.File) {
+    return { bytes: file.size };
+  }
+}
+@Module({ controllers: [NestsController] })
+class AppModule {}
+async function boot() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+boot();
+"#,
+        ),
+    ]);
+    let missing = sends(op(&found, "GET", "/nests/{id}"), 404);
+    assert!(missing.get("properties").is_some(), "{missing}");
+    let map = op(&found, "POST", "/nests/map");
+    let name = sends(map, 201);
+    assert_eq!(
+        name["properties"]["name"],
+        json!({"type": "string"}),
+        "{name}"
+    );
+    let needed = |path: &str| match &op(&found, "POST", path).request {
+        Request::Bodies { bodies, .. } => bodies[0].schema.get("required").cloned(),
+        other => panic!("{other:?}"),
+    };
+    assert!(needed("/nests/map").is_none_or(|r| r == json!([])));
+    assert_eq!(needed("/nests/photo"), Some(json!(["photo"])));
+}
+
+#[test]
+fn groups_of_a_text_that_is_not_known() {
+    let found = read(&[
+        ("package.json", &package("express", "^5.0.0")),
+        (
+            "app.js",
+            r#"
+const app = require('express')();
+app.get('/look', (req, res) => {
+  const text = req.headers.cookie ?? '';
+  const colour = /colour=(\w+)/.exec(text)?.[1] ?? 'plain';
+  const named = /size=(?<size>\d+)/.exec(text);
+  if (!named) return res.status(404).json({ why: 'no size' });
+  res.json({ colour, size: named.groups.size });
+});
+app.listen(3000);
+"#,
+        ),
+    ]);
+    let look = op(&found, "GET", "/look");
+    let good = sends(look, 200);
+    assert_eq!(
+        good["properties"]["colour"],
+        json!({"type": "string"}),
+        "{good}"
+    );
+    assert_eq!(
+        good["properties"]["size"],
+        json!({"type": "string"}),
+        "{good}"
+    );
+    assert!(statuses(look).contains(&Some(404)));
 }

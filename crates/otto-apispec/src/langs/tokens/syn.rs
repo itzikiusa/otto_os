@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::lex::{Dialect, Tok};
+use super::lex::{first_cut, Dialect, Tok};
 use super::parse;
 
 pub(crate) type X = Rc<Ex>;
@@ -68,7 +68,12 @@ pub(crate) enum E {
     Let(Vec<Rc<str>>, Option<Ty>, Option<X>),
     /// Something that says nothing about routes.
     Other(Vec<X>),
+    /// Left out, because it nests too deep or goes on for too long.
+    Cut,
 }
+
+/// Stands before the name of a variable that means an earlier one.
+pub(crate) const BEFORE: char = '\u{1}';
 
 impl Ex {
     /// `a::b.c` as `a.b.c`.
@@ -77,6 +82,73 @@ impl Ex {
             E::Name(parts, _) => Some(parts.join(".")),
             E::Dot(Some(base), name, _) => Some(format!("{}.{name}", base.path()?)),
             E::Dot(None, name, _) => Some(name.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The same with other names for these variables, which stand for what
+    /// they were before.
+    pub fn before(x: &X, names: &HashSet<Rc<str>>) -> X {
+        let go = |x: &X| Self::before(x, names);
+        let all = |v: &[X]| v.iter().map(go).collect::<Vec<X>>();
+        let block = |v: &Rc<Vec<X>>| Rc::new(all(v));
+        let args = |v: &[Arg]| {
+            v.iter()
+                .map(|a| Arg {
+                    label: a.label.clone(),
+                    v: go(&a.v),
+                })
+                .collect::<Vec<Arg>>()
+        };
+        let mut found = false;
+        walk(x, &mut |x| {
+            found |= x.variable().is_some_and(|n| names.contains(n))
+        });
+        if !found {
+            return Rc::clone(x);
+        }
+        let e = match &x.e {
+            E::Name(parts, gens) => E::Name(
+                vec![Rc::from(format!("{BEFORE}{}", parts[0]))],
+                gens.clone(),
+            ),
+            E::Cat(v) => E::Cat(all(v)),
+            E::List(v) => E::List(all(v)),
+            E::Tuple(v) => E::Tuple(all(v)),
+            E::Dot(b, name, gens) => E::Dot(b.as_ref().map(go), Rc::clone(name), gens.clone()),
+            E::Call(f, a) => E::Call(go(f), args(a)),
+            E::Index(on, a) => E::Index(go(on), args(a)),
+            E::Map(v) => E::Map(v.iter().map(|(k, v)| (go(k), go(v))).collect()),
+            E::Make(ty, v) => {
+                let fields = v.iter().map(|(k, v)| (Rc::clone(k), go(v)));
+                E::Make(ty.clone(), fields.collect())
+            }
+            E::Bin(op, a, b) => E::Bin(Rc::clone(op), go(a), go(b)),
+            E::Assign(a, b) => E::Assign(go(a), go(b)),
+            E::Not(v) => E::Not(go(v)),
+            E::As(v, ty) => E::As(go(v), ty.clone()),
+            E::Block(v) => E::Block(block(v)),
+            E::Branch(head, arms) => {
+                let arms = arms.iter().map(|a| Arm {
+                    pat: Rc::clone(&a.pat),
+                    body: block(&a.body),
+                });
+                E::Branch(head.as_ref().map(go), arms.collect())
+            }
+            E::Loop(own, head, body) => E::Loop(own.clone(), head.as_ref().map(go), block(body)),
+            E::Cascade(on, rest) => E::Cascade(go(on), all(rest)),
+            E::Return(v) => E::Return(v.as_ref().map(go)),
+            E::Let(own, ty, v) => E::Let(own.clone(), ty.clone(), v.as_ref().map(go)),
+            // A closure is not taken apart.
+            _ => E::Other(Vec::new()),
+        };
+        Rc::new(Ex { e, line: x.line })
+    }
+
+    /// The name, where it is a plain one.
+    pub fn variable(&self) -> Option<&Rc<str>> {
+        match &self.e {
+            E::Name(parts, _) if parts.len() == 1 => parts.first(),
             _ => None,
         }
     }
@@ -126,7 +198,7 @@ pub(crate) fn walk(x: &X, seen: &mut dyn FnMut(&X)) {
 }
 
 fn walk_at(x: &X, seen: &mut dyn FnMut(&X), depth: u32) {
-    if depth > 1000 {
+    if depth > 10_000 {
         return;
     }
     seen(x);
@@ -395,20 +467,32 @@ pub(crate) struct SrcFile {
     pub words: HashSet<Rc<str>>,
 }
 
+/// Imported names and what they stand for.
+type Imported = HashMap<Rc<str>, Rc<[Rc<str>]>>;
+
 /// Everything declared in the files of one language.
 #[derive(Default)]
 pub(crate) struct Program {
     pub files: Vec<SrcFile>,
+    /// Other files that a file takes in: from where, with which word, and how
+    /// they are named there.
+    pub links: Vec<(u32, Rc<str>, String)>,
     pub funcs: Vec<Rc<Func>>,
     by_name: HashMap<Rc<str>, Vec<usize>>,
+    /// By the last part of the owner's name, then by their own.
+    by_owner: HashMap<Rc<str>, HashMap<Rc<str>, Vec<usize>>>,
     pub types: HashMap<Rc<str>, Vec<Rc<TypeDecl>>>,
     pub globals: HashMap<Rc<str>, Vec<Rc<Global>>>,
     /// Per file, what an imported name stands for.
-    imports: HashMap<u32, HashMap<Rc<str>, Rc<[Rc<str>]>>>,
+    imports: HashMap<u32, Imported>,
     /// Modules, namespaces and folders of the program.
     modules: HashSet<String>,
+    /// The folders of modules that are not called like them.
+    homes: HashMap<String, String>,
     /// Expressions that run when a file is loaded.
     pub top: Vec<(u32, X)>,
+    /// File and line where source nests too deep to be read.
+    pub cuts: Vec<(u32, u32)>,
 }
 
 impl Program {
@@ -423,11 +507,36 @@ impl Program {
         for part in stem.split('/') {
             self.add_module(part);
         }
-        (self.files.len() - 1) as u32
+        let file = (self.files.len() - 1) as u32;
+        self.cuts.extend(first_cut(toks).map(|line| (file, line)));
+        file
     }
 
     pub fn add_module(&mut self, name: &str) {
         self.modules.insert(name.replace('-', "_"));
+    }
+
+    /// The module `name` has its files in the folder `home`.
+    pub fn add_home(&mut self, name: &str, home: &str) {
+        self.add_module(name);
+        self.homes.insert(name.replace('-', "_"), home.to_owned());
+    }
+
+    /// Whether a file belongs to the module `name`.
+    fn within(&self, file: u32, name: &str) -> bool {
+        let rel = self.rel(file);
+        let home = || {
+            let home = self.homes.get(last_part(name))?;
+            rel.strip_prefix(home.as_str())?.strip_prefix('/')
+        };
+        in_module(rel, name) || home().is_some()
+    }
+
+    /// Whether `name` was imported by itself in this file.
+    pub fn imported(&self, file: u32, name: &str) -> bool {
+        self.imports
+            .get(&file)
+            .is_some_and(|i| i.contains_key(name))
     }
 
     /// `name` in this file means `path`.
@@ -473,6 +582,14 @@ impl Program {
 
     pub fn add_func(&mut self, f: Func) -> Rc<Func> {
         let f = Rc::new(f);
+        if let Some(owner) = &f.owner {
+            self.by_owner
+                .entry(Rc::from(last_part(owner)))
+                .or_default()
+                .entry(Rc::clone(&f.name))
+                .or_default()
+                .push(self.funcs.len());
+        }
         self.by_name
             .entry(Rc::clone(&f.name))
             .or_default()
@@ -535,80 +652,142 @@ impl Program {
         } else {
             real
         };
-        from.iter()
-            .copied()
-            .max_by_key(|t| {
-                let rel = self.rel(t.file);
-                let named = outer.iter().filter(|m| in_module(rel, m)).count();
-                nearness(rel, self.rel(file)) + 100 * named
-            })
+        from.iter().copied().max_by_key(|t| {
+            let rel = self.rel(t.file);
+            let named = outer.iter().filter(|m| self.within(t.file, m)).count();
+            nearness(rel, self.rel(file)) + 100 * named
+        })
+    }
+
+    /// What another name for a type stands for, and where that is written.
+    pub fn behind(&self, name: &str, file: u32) -> Option<(&Ty, u32)> {
+        let mut out: Option<(&Ty, u32)> = None;
+        // Names may stand for each other.
+        for _ in 0..8 {
+            let (name, file) = out.map_or((name, file), |(t, file)| (t.name.as_str(), file));
+            match self.decl(name, file).filter(|d| d.kind == Kind::Alias) {
+                Some(d) => out = Some((d.tuple.first()?, d.file)),
+                None => break,
+            }
+        }
+        out
     }
 
     /// The function `name`, in the best place for a caller in `file`. The
     /// qualifier is a type, a module or a file name, with those around it.
-    pub fn func(&self, qualifier: Option<&str>, name: &str, file: u32) -> Option<&Rc<Func>> {
+    pub fn func<'a>(
+        &'a self,
+        qualifier: Option<&str>,
+        name: &str,
+        file: u32,
+    ) -> Option<&'a Rc<Func>> {
         let score = |f: &Rc<Func>| {
             let mut n = nearness(self.rel(f.file), self.rel(file));
             if let Some(q) = qualifier {
                 let owned = f.owner.as_deref().is_some_and(|o| same_name(o, q));
                 if owned {
                     n += 4000;
-                } else if in_module(self.rel(f.file), q) {
+                } else if self.within(f.file, q) {
                     n += 2000;
                     let direct = q.rsplit('.').next().unwrap_or(q);
                     n += 200 * usize::from(is_module(self.rel(f.file), direct));
+                    // Not the one of a type or an inner module.
+                    n -= 500 * usize::from(f.owner.is_some());
                 } else {
                     return None;
                 }
                 let outer = q.split('.').rev().skip(1);
-                n += 50 * outer.filter(|m| in_module(self.rel(f.file), m)).count();
+                n += 50 * outer.filter(|m| self.within(f.file, m)).count();
             } else if f.owner.is_some() {
                 n = n.saturating_sub(500);
             }
             // A definition says more than its declaration.
             Some(n * 2 + usize::from(!f.src.is_empty()))
         };
-        self.named(name)
-            .filter_map(|f| score(f).map(|n| (n, f)))
-            .max_by_key(|(n, _)| *n)
-            .map(|(_, f)| f)
+        let best = |all: &mut dyn Iterator<Item = &'a Rc<Func>>| {
+            all.filter_map(|f| score(f).map(|n| (n, f)))
+                .max_by_key(|(n, _)| *n)
+                .map(|(_, f)| f)
+        };
+        if let Some(q) = qualifier {
+            // A method of the type goes before everything else.
+            let own = best(&mut self.owned(q, name));
+            if own.is_some() || !self.modules.contains(&last_part(q).replace('-', "_")) {
+                return own;
+            }
+        }
+        best(&mut self.named(name))
+    }
+
+    /// The methods `name` of all types whose last name is that of `owner`.
+    fn owned(&self, owner: &str, name: &str) -> impl Iterator<Item = &Rc<Func>> {
+        self.by_owner
+            .get(last_part(owner))
+            .and_then(|all| all.get(name))
+            .into_iter()
+            .flatten()
+            .filter_map(|i| self.funcs.get(*i))
     }
 
     /// A method, looking through the types the owner extends.
     pub fn method(&self, owner: &str, name: &str) -> Option<&Rc<Func>> {
-        self.method_at(owner, name, 0)
+        if !self.by_name.contains_key(name) {
+            return None;
+        }
+        self.method_at(owner, name, &mut Vec::new())
     }
 
-    fn method_at(&self, owner: &str, name: &str, depth: u8) -> Option<&Rc<Func>> {
+    /// `seen` holds the types that do not have it, also through what they extend.
+    fn method_at(&self, owner: &str, name: &str, seen: &mut Vec<String>) -> Option<&Rc<Func>> {
         let own = self
-            .named(name)
+            .owned(owner, name)
             .filter(|f| f.owner.as_deref() == Some(owner))
             .max_by_key(|f| usize::from(!f.src.is_empty()));
-        if own.is_some() || depth > 8 {
+        if own.is_some() {
             return own;
         }
+        if seen.len() > 200 || seen.iter().any(|s| s == owner) {
+            return None;
+        }
+        seen.push(owner.to_owned());
         self.types
             .get(owner)?
             .iter()
             .flat_map(|t| t.supers.iter())
-            .find_map(|s| self.method_at(&s.name, name, depth + 1))
+            .find_map(|s| self.method_at(&s.name, name, seen))
+    }
+
+    /// Whether a type or one it extends has a field of this name.
+    pub fn has_field(&self, owner: &str, name: &str, file: u32) -> bool {
+        let mut decl = self.decl(owner, file);
+        for _ in 0..12 {
+            let Some(d) = decl else { return false };
+            if d.fields.iter().any(|f| &*f.name == name) {
+                return true;
+            }
+            decl = d.supers.first().and_then(|s| self.decl(&s.name, d.file));
+        }
+        false
     }
 
     /// Whether a type is, or extends, one of these.
     pub fn is_a(&self, name: &str, wanted: &[&str]) -> bool {
-        self.is_a_at(name, wanted, 0)
+        self.is_a_at(name, wanted, &mut Vec::new())
     }
 
-    fn is_a_at(&self, name: &str, wanted: &[&str], depth: u8) -> bool {
+    fn is_a_at(&self, name: &str, wanted: &[&str], seen: &mut Vec<String>) -> bool {
         if wanted.contains(&name) {
             return true;
         }
-        depth < 8
-            && self.types.get(name).is_some_and(|all| {
-                all.iter()
-                    .flat_map(|t| t.supers.iter())
-                    .any(|s| s.name != name && self.is_a_at(&s.name, wanted, depth + 1))
-            })
+        if seen.len() > 200 || seen.iter().any(|s| s == name) {
+            return false;
+        }
+        seen.push(name.to_owned());
+        self.types.get(name).is_some_and(|all| {
+            all.iter()
+                .flat_map(|t| t.supers.iter())
+                .any(|s| self.is_a_at(&s.name, wanted, seen))
+        })
     }
 
     pub fn global(&self, owner: Option<&str>, name: &str, file: u32) -> Option<&Rc<Global>> {
@@ -617,8 +796,7 @@ impl Program {
             .iter()
             .filter(|g| match owner {
                 Some(o) => {
-                    g.owner.as_deref().is_some_and(|g| same_name(g, o))
-                        || in_module(self.rel(g.file), o)
+                    g.owner.as_deref().is_some_and(|g| same_name(g, o)) || self.within(g.file, o)
                 }
                 None => true,
             })
@@ -642,17 +820,20 @@ fn collect_words(toks: &[Tok], out: &mut HashSet<Rc<str>>) {
     }
 }
 
+fn last_part(name: &str) -> &str {
+    name.rsplit(['.', '\\']).next().unwrap_or(name)
+}
+
 fn same_name(a: &str, b: &str) -> bool {
-    a == b || a.rsplit(['.', '\\']).next() == b.rsplit(['.', '\\']).next()
+    last_part(a) == last_part(b)
 }
 
 /// Whether `rel` is the file or folder of a module called `name`.
 fn in_module(rel: &str, name: &str) -> bool {
     let name = name.rsplit(['.', '\\']).next().unwrap_or(name);
     let stem = rel.rsplit_once('.').map_or(rel, |(s, _)| s);
-    stem.split('/').any(|part| {
-        part == name || (part.len() == name.len() && part.replace('-', "_") == name)
-    })
+    stem.split('/')
+        .any(|part| part == name || (part.len() == name.len() && part.replace('-', "_") == name))
 }
 
 /// Whether `rel` is the main file of a module called `name`.

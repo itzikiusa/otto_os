@@ -10,20 +10,38 @@ use super::params::{is_unset, Declared};
 use super::paths::{self, Dialect, Form};
 use super::routers::is_static;
 use super::types::{docstring, last, named};
-use crate::langs::script::graph::{flatten_cut, join_plain, join_slash, join_trim, Flat, Router, Rules};
-use crate::langs::script::record::{merge_replies, string_schema, Record};
-use crate::langs::script::op_path;
-use crate::langs::script::value::{Class, Func, Http, Slot, Val};
-use crate::model::{
-    is_unknown_schema, unknown_schema, Auth, Op, Param, Place, Reply, Request,
+use crate::langs::script::graph::{
+    flatten_cut, join_plain, join_slash, join_trim, Flat, Router, Rules,
 };
+use crate::langs::script::op_path;
+use crate::langs::script::record::{merge_replies, string_schema, Record};
+use crate::langs::script::value::{Class, Func, Http, Slot, Val};
+use crate::model::{is_unknown_schema, unknown_schema, Auth, Op, Param, Place, Reply, Request};
 
 /// Headers every client sends; OpenAPI does not take some of them as parameters.
 const COMMON_HEADERS: &[&str] = &[
-    "accept", "authorization", "content-type", "content-length", "cookie", "host", "user-agent",
-    "origin", "referer", "connection", "accept-encoding", "accept-language", "cache-control",
-    "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded", "te",
-    "upgrade", "if-none-match", "if-modified-since",
+    "accept",
+    "authorization",
+    "content-type",
+    "content-length",
+    "cookie",
+    "host",
+    "user-agent",
+    "origin",
+    "referer",
+    "connection",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "forwarded",
+    "te",
+    "upgrade",
+    "if-none-match",
+    "if-modified-since",
 ];
 
 /// What is stated about an operation besides its request and replies.
@@ -65,7 +83,9 @@ impl Info {
             }
             "summary" => self.summary = val.as_str().or(self.summary.take()),
             "description" => self.description = val.as_str().or(self.description.take()),
-            "operation_id" | "operationId" => self.operation_id = val.as_str().or(self.operation_id.take()),
+            "operation_id" | "operationId" => {
+                self.operation_id = val.as_str().or(self.operation_id.take())
+            }
             "deprecated" => self.deprecated |= val.as_bool() == Some(true),
             _ => {}
         }
@@ -134,13 +154,30 @@ fn join_group(base: &str, path: &str) -> String {
     if base.is_empty() {
         return path.to_owned();
     }
-    format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+/// Sanic: of two slashes that meet one stays.
+fn join_sanic(base: &str, path: &str) -> String {
+    let base = if path.starts_with('/') {
+        base.strip_suffix('/').unwrap_or(base)
+    } else {
+        base
+    };
+    format!("{base}{path}")
 }
 
 pub(super) fn rules_of(framework: &str) -> Rules {
     let join = match framework {
-        "flask" | "flask-restful" | "flask-restx" | "flask-smorest" | "apiflask" | "bottle" => join_group,
+        "flask" | "flask-restful" | "flask-restx" | "flask-smorest" | "apiflask" | "bottle" => {
+            join_group
+        }
         "litestar" => join_trim,
+        "sanic" => join_sanic,
         "generic" | "pyramid" => join_slash,
         _ => join_plain,
     };
@@ -175,12 +212,14 @@ impl Py {
     pub fn routes_of(&self, root: &Rc<Router>) -> Vec<Op> {
         let (flats, cut) = flatten_cut(root, &rules_of(root.framework));
         for router in cut {
-            self.look_at(&router.file, router.line, router.framework, crate::langs::script::INSIDE_ITSELF);
+            self.look_at(
+                &router.file,
+                router.line,
+                router.framework,
+                crate::langs::script::INSIDE_ITSELF,
+            );
         }
-        flats
-            .iter()
-            .flat_map(|f| self.describe(f))
-            .collect()
+        flats.iter().flat_map(|f| self.describe(f)).collect()
     }
 
     /// Forget what the code of the last operation left behind.
@@ -196,14 +235,28 @@ impl Py {
         let mut framework = if route.generic {
             "generic"
         } else {
-            flat.chain.last().map_or(flat.root.framework, |r| r.framework)
+            flat.chain
+                .last()
+                .map_or(flat.root.framework, |r| r.framework)
         };
-        if framework == "django" && route.options.as_ref().and_then(|o| o.entry("%drf")).and_then(|d| d.as_bool()) == Some(true) {
+        if framework == "django"
+            && route
+                .options
+                .as_ref()
+                .and_then(|o| o.entry("%drf"))
+                .and_then(|d| d.as_bool())
+                == Some(true)
+        {
             framework = "drf";
         }
         let look = |reason: &str, path: &str| {
             let methods = route.methods.join(",");
-            self.look_at(&route.file, route.line, &format!("{methods} {path}"), reason);
+            self.look_at(
+                &route.file,
+                route.line,
+                &format!("{methods} {path}"),
+                reason,
+            );
         };
         let path = match &flat.path {
             Ok(path) => path.clone(),
@@ -221,7 +274,11 @@ impl Py {
         };
         let mut out = Vec::new();
         for path in raws {
-            let pattern = route.options.as_ref().and_then(|o| o.entry("%regex")).is_some();
+            let pattern = route
+                .options
+                .as_ref()
+                .and_then(|o| o.entry("%regex"))
+                .is_some();
             let kind = match route.generic {
                 _ if pattern => Dialect::Regex,
                 true => guessed(&path),
@@ -246,7 +303,9 @@ impl Py {
                 .collect();
             for form in &mut forms {
                 for (name, schema) in &types {
-                    if form.path.contains(&format!("{{{name}}}")) && !form.types.iter().any(|(n, _)| n == name) {
+                    if form.path.contains(&format!("{{{name}}}"))
+                        && !form.types.iter().any(|(n, _)| n == name)
+                    {
                         form.types.push((name.clone(), schema.clone()));
                     }
                 }
@@ -290,7 +349,9 @@ impl Py {
                     .and_then(|n| params.iter().find(|p| p.name == n))
                     .and_then(|p| p.ty.as_ref());
                 match (name, ty.map(|t| last(t.text()).to_lowercase())) {
-                    (Some(name), Some(ty)) if matches!(ty.as_str(), "str" | "int" | "float" | "uuid") => {
+                    (Some(name), Some(ty))
+                        if matches!(ty.as_str(), "str" | "int" | "float" | "uuid") =>
+                    {
                         format!("<{name}:{ty}>")
                     }
                     _ => part.to_owned(),
@@ -348,7 +409,12 @@ impl Py {
             ..Way::default()
         };
         self.keep_app(flat);
-        for name in flat.mounts.iter().filter_map(|m| m.options.as_ref()?.entry("%texts")).flat_map(|t| t.items()) {
+        for name in flat
+            .mounts
+            .iter()
+            .filter_map(|m| m.options.as_ref()?.entry("%texts"))
+            .flat_map(|t| t.items())
+        {
             self.collect("local:%texts", name);
         }
         for val in &flat.before {
@@ -360,7 +426,11 @@ impl Py {
         if matches!(flat.root.framework, "flask" | "apiflask") {
             let routers = self.routers.borrow().clone();
             for router in routers {
-                for hook in router.prop("%app_hooks").map(|h| h.items()).unwrap_or_default() {
+                for hook in router
+                    .prop("%app_hooks")
+                    .map(|h| h.items())
+                    .unwrap_or_default()
+                {
                     self.pass_global(&hook, &mut way);
                 }
             }
@@ -376,6 +446,10 @@ impl Py {
             info.reply(None, mime.as_deref(), body);
         }
         let handler = route.handlers.last().cloned().unwrap_or(Val::Nothing);
+        let handler = match self.endpoint_view(flat).filter(|_| handler.is_nothing()) {
+            Some(view) => view,
+            None => handler,
+        };
         let form = forms.last().cloned().unwrap_or(Form {
             path: "/".to_owned(),
             types: Vec::new(),
@@ -394,7 +468,11 @@ impl Py {
             );
             // A file that is not there is asked for once more with a slash.
             if family == "pyramid" && self.shared.borrow().contains_key("pyramid:slash") {
-                record.reply(Some(307), Some("text/plain".to_owned()), Some(string_schema()));
+                record.reply(
+                    Some(307),
+                    Some("text/plain".to_owned()),
+                    Some(string_schema()),
+                );
             }
             record
         } else {
@@ -416,8 +494,15 @@ impl Py {
         }
         if family == "restx" && info.security.is_none() {
             // Api(security=...) is for everything below it.
-            let of_api = flat.chain.iter().filter_map(|r| r.option("security")).next_back();
+            let of_api = flat
+                .chain
+                .iter()
+                .filter_map(|r| r.option("security"))
+                .next_back();
             info.security = of_api.map(|s| self.named_logins(&s));
+        }
+        if family == "falcon" {
+            self.falcon_forms(&mut record);
         }
         let mut ops = self.assemble(method, family, forms, record, &way, info);
         if family == "drf" {
@@ -459,7 +544,13 @@ impl Py {
     }
 
     /// Follow a handler. The work is told whether it could be entered.
-    pub fn enter(&self, way: &mut Way, declared: Record, info: &mut Info, work: impl FnOnce() -> bool) -> Record {
+    pub fn enter(
+        &self,
+        way: &mut Way,
+        declared: Record,
+        info: &mut Info,
+        work: impl FnOnce() -> bool,
+    ) -> Record {
         let (start, early) = Self::start(way, declared);
         let mut found = false;
         let mut record = self.recorded(|| {
@@ -470,7 +561,8 @@ impl Py {
             found = work();
         });
         if !found {
-            info.notes.push("The handler could not be followed.".to_owned());
+            info.notes
+                .push("The handler could not be followed.".to_owned());
         }
         if !record.status_open {
             // Put together in steps, and no step set the status.
@@ -482,9 +574,19 @@ impl Py {
             let mut some = false;
             for reply in &mut record.replies {
                 let good = reply.status.is_none_or(|s| (200..300).contains(&s));
-                if good && (reply.schema.is_some() || reply.mime.is_none()) && reply.status != Some(204) {
-                    let many = reply.schema.as_ref().is_some_and(|s| s.get("type") == Some(&json!("array")));
-                    let model = &if info.per_item && many { each_of(model) } else { model.clone() };
+                if good
+                    && (reply.schema.is_some() || reply.mime.is_none())
+                    && reply.status != Some(204)
+                {
+                    let many = reply
+                        .schema
+                        .as_ref()
+                        .is_some_and(|s| s.get("type") == Some(&json!("array")));
+                    let model = &if info.per_item && many {
+                        each_of(model)
+                    } else {
+                        model.clone()
+                    };
                     reply.schema = Some(model.clone());
                     reply.mime = Some("application/json".to_owned());
                     reply.unknown = is_unknown_schema(model);
@@ -492,7 +594,11 @@ impl Py {
                 }
             }
             if !some {
-                info.reply(Some(info.status), Some("application/json"), Some(model.clone()));
+                info.reply(
+                    Some(info.status),
+                    Some("application/json"),
+                    Some(model.clone()),
+                );
             }
         }
         way.at_handler = true;
@@ -523,10 +629,17 @@ impl Py {
             .last()
             .is_some_and(|r| r.replies.iter().any(|x| x.status.is_none_or(|s| s < 400)));
         if val.is_nothing() {
-            let raised = self.records.borrow().last().is_some_and(|r| !r.replies.is_empty());
+            let raised = self
+                .records
+                .borrow()
+                .last()
+                .is_some_and(|r| !r.replies.is_empty());
             let ended = raised && self.records.borrow().last().is_some_and(|r| r.ended);
             // Only errors were seen: the way out without one is not known.
-            if !sent && !ended && (!raised || matches!(self.family.get(), "tornado" | "falcon" | "bottle")) {
+            if !sent
+                && !ended
+                && (!raised || matches!(self.family.get(), "tornado" | "falcon" | "bottle"))
+            {
                 self.note(|r| {
                     let status = r.status.unwrap_or(status);
                     r.reply(Some(status), None, None);
@@ -551,7 +664,9 @@ impl Py {
                 let turned = form.turned.iter().find(|(n, _)| *n == name);
                 let val = match turned.or_else(|| form.types.iter().find(|(n, _)| *n == name)) {
                     // The pattern only checks the text there.
-                    Some(_) if matches!(self.family.get(), "tornado" | "aiohttp") => Val::shaped(string_schema()),
+                    Some(_) if matches!(self.family.get(), "tornado" | "aiohttp") => {
+                        Val::shaped(string_schema())
+                    }
                     Some((_, schema)) => Val::shaped(schema.clone()),
                     None => self.read_field(Slot::Path, &name, true),
                 };
@@ -580,14 +695,20 @@ impl Py {
     /// The values a rule of Flask gives for what its path does not have.
     fn with_defaults(&self, options: Option<&Val>, form: &Form) -> Vec<(String, Val)> {
         let mut given = self.path_given(form);
-        let own = options.and_then(|o| o.entry("defaults")).map(|d| d.entries()).unwrap_or_default();
+        let own = options
+            .and_then(|o| o.entry("defaults"))
+            .map(|d| d.entries())
+            .unwrap_or_default();
         for (name, val) in own {
             if !given.iter().any(|(n, _)| *n == name) {
                 given.push((name, val));
             }
         }
         // What a pattern of Django took out of the path is text.
-        let mut texts = options.and_then(|o| o.entry("%texts")).map(|t| t.items()).unwrap_or_default();
+        let mut texts = options
+            .and_then(|o| o.entry("%texts"))
+            .map(|t| t.items())
+            .unwrap_or_default();
         texts.extend(self.shared_items("local:%texts"));
         for name in texts.iter().filter_map(Val::as_str) {
             if let Some(slot) = given.iter_mut().find(|(n, _)| *n == name) {
@@ -595,7 +716,11 @@ impl Py {
             }
         }
         // Values Django hands over with the path go before those in it.
-        for (name, val) in options.and_then(|o| o.entry("%kwargs")).map(|k| k.entries()).unwrap_or_default() {
+        for (name, val) in options
+            .and_then(|o| o.entry("%kwargs"))
+            .map(|k| k.entries())
+            .unwrap_or_default()
+        {
             given.retain(|(n, _)| *n != name);
             given.push((name, val));
         }
@@ -641,6 +766,10 @@ impl Py {
                 return self.plain_op(flat, first, method, family, form, way, info);
             }
         }
+        if let Some((func, name)) = self.called_view(handler, family) {
+            info.handler = name.unwrap_or_default();
+            return self.plain_op(flat, &func, method, family, form, way, info);
+        }
         let options = flat.route.options.clone();
         let request = Val::http(Http::Request(self.request_family()));
         match handler {
@@ -665,7 +794,9 @@ impl Py {
                     match family {
                         "flask" | "restful" | "restx" | "smorest" | "apiflask" | "bottle" => {}
                         "generic" => self.name_request(&func, &mut given),
-                        "falcon" => given.args.extend([request, Val::http(Http::Response("falcon"))]),
+                        "falcon" => given
+                            .args
+                            .extend([request, Val::http(Http::Response("falcon"))]),
                         _ => given.args.push(request),
                     }
                     self.extra_given(&func, &mut given);
@@ -701,7 +832,9 @@ impl Py {
                         true
                     });
                 }
-                if let Some((owner, func)) = self.asgi_object(handler).filter(|_| family == "starlette") {
+                if let Some((owner, func)) =
+                    self.asgi_object(handler).filter(|_| family == "starlette")
+                {
                     self.name_handler(&func, info);
                     return self.enter(way, Record::default(), info, || {
                         self.path_given(form);
@@ -714,7 +847,11 @@ impl Py {
             Val::Sym(_) => {
                 // A wrapper of a library around a function
                 let inner = handler.as_call().and_then(|(_, args, _)| {
-                    args.iter().find(|a| a.is_callable() || a.as_call().is_some() || a.entry("%view").is_some()).cloned()
+                    args.iter()
+                        .find(|a| {
+                            a.is_callable() || a.as_call().is_some() || a.entry("%view").is_some()
+                        })
+                        .cloned()
                 });
                 if let Some(inner) = inner {
                     self.pass_library(handler, way);
@@ -748,13 +885,71 @@ impl Py {
         }
     }
 
+    /// req.media takes a form as well as JSON, unless the application has
+    /// media handlers of its own.
+    fn falcon_forms(&self, record: &mut Record) {
+        let texts = &self.project.sources.texts;
+        let read: Vec<_> = record
+            .reads
+            .iter()
+            .filter(|r| r.slot == Slot::Body)
+            .cloned()
+            .collect();
+        if read.is_empty()
+            || !record.body_whole
+            || record.form_whole
+            || texts.values().any(|text| text.contains("media_handlers"))
+        {
+            return;
+        }
+        record.form_whole = true;
+        record.reads.extend(read.into_iter().map(|mut field| {
+            field.slot = Slot::Form;
+            if is_unknown_schema(&field.schema) {
+                field.schema = string_schema();
+            }
+            field
+        }));
+    }
+
+    /// app.add_url_rule("/x", endpoint="x") finds its view by that name.
+    fn endpoint_view(&self, flat: &Flat) -> Option<Val> {
+        let name = flat.route.options.as_ref()?.entry("endpoint")?.as_str()?;
+        flat.chain
+            .iter()
+            .rev()
+            .find_map(|router| router.prop("view_functions")?.entry(&name))
+    }
+
+    /// A view of Flask that is an object: calling it runs its __call__().
+    fn called_view(&self, handler: &Val, family: &str) -> Option<(Val, Option<String>)> {
+        let Val::Inst(inst) = handler else {
+            return None;
+        };
+        if !matches!(family, "flask" | "apiflask" | "bottle")
+            || !self.verbs_of(&inst.class).is_empty()
+        {
+            return None;
+        }
+        let func = bound(&inst.class.find_method("__call__")?, handler);
+        let name = handler.entry("__name__").and_then(|n| n.as_str());
+        Some((func, name))
+    }
+
     /// A view of Flask is made with what as_view() is given after the name.
     #[allow(clippy::type_complexity)]
-    fn flask_view(&self, view: &Val, method: &str) -> Option<(Val, Rc<Class>, String, Option<Rc<Func>>)> {
+    fn flask_view(
+        &self,
+        view: &Val,
+        method: &str,
+    ) -> Option<(Val, Rc<Class>, String, Option<Rc<Func>>)> {
         let (owner, class, action, func) = self.view_part(view, method)?;
         let mut given = Given {
             args: view.entry("%args").map(|a| a.items()).unwrap_or_default(),
-            named: view.entry("%given").map(|g| g.entries()).unwrap_or_default(),
+            named: view
+                .entry("%given")
+                .map(|g| g.entries())
+                .unwrap_or_default(),
         };
         given.named.retain(|(n, _)| n != "name");
         let owner = if given.args.len() > 1 || !given.named.is_empty() {
@@ -765,6 +960,43 @@ impl Py {
         };
         let only = self.verbs_of(&class).is_empty();
         let func = func.or_else(|| class.find_method("dispatch_request").filter(|_| only));
+        Some((owner, class, action, func))
+    }
+
+    /// add_resource(Plate, "/plates", resource_class_kwargs={"store": store})
+    #[allow(clippy::type_complexity)]
+    fn restful_view(
+        &self,
+        options: Option<&Val>,
+        view: &Val,
+        method: &str,
+        family: &str,
+    ) -> Option<(Val, Rc<Class>, String, Option<Rc<Func>>)> {
+        let (owner, class, action, func) = self.view_part(view, method)?;
+        let of = |key: &str| {
+            options
+                .and_then(|o| o.entry(key))
+                .filter(|v| !v.is_nothing())
+        };
+        let args = of("resource_class_args")
+            .map(|a| a.items())
+            .unwrap_or_default();
+        let named = of("resource_class_kwargs")
+            .map(|n| n.entries())
+            .unwrap_or_default();
+        if args.is_empty() && named.is_empty() {
+            return Some((owner, class, action, func));
+        }
+        // Flask-RESTX gives its API before them.
+        let mut given = Given {
+            args: Vec::new(),
+            named,
+        };
+        if family == "restx" {
+            given.args.push(Val::opaque(None));
+        }
+        given.args.extend(args);
+        let owner = self.apart(|| self.instance(&class, given, None));
         Some((owner, class, action, func))
     }
 
@@ -788,17 +1020,28 @@ impl Py {
                     .map(|s| format!("_{s}"))
                     .unwrap_or_default();
                 let low = method.to_lowercase();
-                let name = if family == "falcon" { format!("on_{low}{suffix}") } else { low };
+                let name = if family == "falcon" {
+                    format!("on_{low}{suffix}")
+                } else {
+                    low
+                };
                 let func = class.find_method(&name);
                 (object, class, name, func)
             }),
-            None if family == "falcon" => view.entry("%view").and_then(|c| self.class_of(&c)).map(|class| {
-                let name = format!("on_{}", method.to_lowercase());
-                let func = class.find_method(&name);
-                (self.stand_in(&class), class, name, func)
-            }),
+            None if family == "falcon" => {
+                view.entry("%view")
+                    .and_then(|c| self.class_of(&c))
+                    .map(|class| {
+                        let name = format!("on_{}", method.to_lowercase());
+                        let func = class.find_method(&name);
+                        (self.stand_in(&class), class, name, func)
+                    })
+            }
             None if matches!(family, "flask" | "apiflask" | "smorest") => {
                 self.flask_view(view, method)
+            }
+            None if matches!(family, "restful" | "restx") => {
+                self.restful_view(options, view, method, family)
             }
             None => self.view_part(view, method),
         };
@@ -812,7 +1055,13 @@ impl Py {
         }
         // ANY goes to dispatch, which chooses by itself.
         let func = func.or_else(|| {
-            (method == "ANY").then(|| class.find_method("dispatch").or_else(|| class.find_method("dispatch_request"))).flatten()
+            (method == "ANY")
+                .then(|| {
+                    class
+                        .find_method("dispatch")
+                        .or_else(|| class.find_method("dispatch_request"))
+                })
+                .flatten()
         });
         match &func {
             Some(func) => self.name_handler(func, info),
@@ -841,8 +1090,12 @@ impl Py {
                 self.read_class_marks(&class, &action, info);
             }
         });
-        let known = func.is_some() || self.library_verbs(&class).iter().any(|(m, _)| m == method)
-            || matches!(action.as_str(), "list" | "create" | "retrieve" | "update" | "partial_update" | "destroy");
+        let known = func.is_some()
+            || self.library_verbs(&class).iter().any(|(m, _)| m == method)
+            || matches!(
+                action.as_str(),
+                "list" | "create" | "retrieve" | "update" | "partial_update" | "destroy"
+            );
         let request = Val::http(Http::Request(self.request_family()));
         let status = info.status;
         self.enter(way, declared, info, || {
@@ -867,7 +1120,10 @@ impl Py {
                     if family == "tornado" {
                         // Groups without a name come by position.
                         let params = self.params_of(&func.nd);
-                        if !path.iter().all(|(n, _)| params.iter().any(|p| p.name == *n)) {
+                        if !path
+                            .iter()
+                            .all(|(n, _)| params.iter().any(|p| p.name == *n))
+                        {
                             given.args.extend(path.drain(..).map(|(_, v)| v));
                         }
                     }
@@ -886,12 +1142,21 @@ impl Py {
     }
 
     /// Views that come with Django and its libraries.
-    fn library_op(&self, view: &Val, method: &str, way: &mut Way, info: &mut Info) -> Option<Record> {
+    fn library_op(
+        &self,
+        view: &Val,
+        method: &str,
+        way: &mut Way,
+        info: &mut Info,
+    ) -> Option<Record> {
         let name = self.library_view(view)?;
         info.handler.clone_from(&name);
         let object = |fields: &[&str]| {
             crate::model::object_schema(
-                fields.iter().map(|f| ((*f).to_owned(), string_schema())).collect(),
+                fields
+                    .iter()
+                    .map(|f| ((*f).to_owned(), string_schema()))
+                    .collect(),
                 fields.iter().map(|f| (*f).to_owned()).collect(),
             )
         };
@@ -912,13 +1177,21 @@ impl Py {
                 let page = matches!(method, "GET" | "HEAD");
                 return Some(self.enter(way, record, info, || {
                     if name == "RedirectView" || !page {
-                        let lasting = super::types::named(view, "permanent").and_then(|p| p.as_bool()) == Some(true);
+                        let lasting = super::types::named(view, "permanent")
+                            .and_then(|p| p.as_bool())
+                            == Some(true);
                         self.note(|r| {
                             r.form_whole = !page && name != "RedirectView";
                             r.reply(Some(if lasting { 301 } else { 302 }), None, None);
                         });
                     } else {
-                        self.note(|r| r.reply(Some(200), Some("text/html".to_owned()), Some(string_schema())));
+                        self.note(|r| {
+                            r.reply(
+                                Some(200),
+                                Some("text/html".to_owned()),
+                                Some(string_schema()),
+                            )
+                        });
                     }
                     true
                 }));
@@ -926,7 +1199,13 @@ impl Py {
         };
         record.body("application/json", object(takes));
         Some(self.enter(way, record, info, || {
-            self.note(|r| r.reply(Some(200), Some("application/json".to_owned()), Some(object(gives))));
+            self.note(|r| {
+                r.reply(
+                    Some(200),
+                    Some("application/json".to_owned()),
+                    Some(object(gives)),
+                )
+            });
             true
         }))
     }
@@ -936,7 +1215,11 @@ impl Py {
         let Some(options) = options else { return };
         if family == "bottle" {
             // apply=[auth_basic(check)]
-            for dec in options.entry("apply").map(|a| a.items()).unwrap_or_default() {
+            for dec in options
+                .entry("apply")
+                .map(|a| a.items())
+                .unwrap_or_default()
+            {
                 self.bottle_plugin(&dec, Some(options), way);
             }
         }
@@ -974,16 +1257,27 @@ impl Py {
         out
     }
 
-    fn fastapi_op(&self, flat: &Flat, handler: &Val, form: &Form, way: &mut Way, info: &mut Info) -> Record {
+    fn fastapi_op(
+        &self,
+        flat: &Flat,
+        handler: &Val,
+        form: &Form,
+        way: &mut Way,
+        info: &mut Info,
+    ) -> Record {
         let layers = Self::layers(flat);
         let route = layers.last().cloned().unwrap_or(Val::Nothing);
         let mut declared = Declared::default();
         let mut func = match handler {
             Val::Func(func) => Some(Rc::clone(func)),
-            Val::Inst(inst) => inst.class.find_method("__call__").and_then(|f| match bound(&f, handler) {
-                Val::Func(func) => Some(func),
-                _ => None,
-            }),
+            Val::Inst(inst) => {
+                inst.class
+                    .find_method("__call__")
+                    .and_then(|f| match bound(&f, handler) {
+                        Val::Func(func) => Some(func),
+                        _ => None,
+                    })
+            }
             _ => None,
         };
         if let Some(found) = &func {
@@ -1004,7 +1298,11 @@ impl Py {
         let mut given = Given::default();
         let start = self.recorded(|| {
             for layer in &layers {
-                for dep in layer.entry("dependencies").map(|d| d.items()).unwrap_or_default() {
+                for dep in layer
+                    .entry("dependencies")
+                    .map(|d| d.items())
+                    .unwrap_or_default()
+                {
                     let target = dep
                         .as_call()
                         .and_then(|(_, args, _)| args.first().cloned())
@@ -1026,7 +1324,12 @@ impl Py {
         if declared.checked {
             // An application may answer these in its own way.
             let own = self.sub_record(|| {
-                let what = Val::call(Val::ext("fastapi", &["exceptions", "RequestValidationError"]), Vec::new(), Vec::new(), None);
+                let what = Val::call(
+                    Val::ext("fastapi", &["exceptions", "RequestValidationError"]),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                );
                 if self.handler_for(&what).is_some() {
                     self.raised(&what);
                 }
@@ -1054,7 +1357,13 @@ impl Py {
     }
 
     /// The answers a FastAPI route declares.
-    fn fastapi_answers(&self, layers: &[Val], route: &Val, func: Option<&Rc<Func>>, info: &mut Info) {
+    fn fastapi_answers(
+        &self,
+        layers: &[Val],
+        route: &Val,
+        func: Option<&Rc<Func>>,
+        info: &mut Info,
+    ) {
         if let Some(status) = route.entry("status_code").and_then(|s| s.as_int()) {
             info.status = status;
         }
@@ -1065,16 +1374,24 @@ impl Py {
         let class = layers
             .iter()
             .rev()
-            .find_map(|l| l.entry("response_class").or_else(|| l.entry("default_response_class")))
+            .find_map(|l| {
+                l.entry("response_class")
+                    .or_else(|| l.entry("default_response_class"))
+            })
             .and_then(|c| match &c {
                 Val::Class(class) => {
                     let media = class.find_fixed("media_type").and_then(|m| m.as_str());
                     if let Some(media) = media {
                         return Some((String::new(), Some(media)));
                     }
-                    class.outside_bases().first().map(|(_, n)| (super::types::last(n).to_owned(), None))
+                    class
+                        .outside_bases()
+                        .first()
+                        .map(|(_, n)| (super::types::last(n).to_owned(), None))
                 }
-                other => other.ext_name().map(|(_, n)| (super::types::last(&n).to_owned(), None)),
+                other => other
+                    .ext_name()
+                    .map(|(_, n)| (super::types::last(&n).to_owned(), None)),
             });
         let mime = match class.as_ref().map(|(n, m)| (n.as_str(), m.clone())) {
             Some((_, Some(media))) => Some(media),
@@ -1106,7 +1423,11 @@ impl Py {
         match (&mime, schema) {
             (Some(mime), _) if !mime.is_empty() => {
                 let text = mime.starts_with("text/");
-                let schema = if text { string_schema() } else { unknown_schema() };
+                let schema = if text {
+                    string_schema()
+                } else {
+                    unknown_schema()
+                };
                 info.reply(Some(info.status), Some(mime), Some(schema));
             }
             (Some(_), _) => {}
@@ -1124,7 +1445,10 @@ impl Py {
             };
             for (key, val) in table.entries() {
                 let status = key.parse::<i64>().ok();
-                if status == Some(info.status) && info.replies.iter().any(|r| r.status == status) && val.entry("model").is_none() {
+                if status == Some(info.status)
+                    && info.replies.iter().any(|r| r.status == status)
+                    && val.entry("model").is_none()
+                {
                     continue;
                 }
                 let model = val.entry("model").filter(|m| !m.is_nothing());
@@ -1134,10 +1458,13 @@ impl Py {
                 if let Some(content) = content {
                     if let Some((kind, entry)) = content.entries().first() {
                         mime.clone_from(kind);
-                        schema = entry
-                            .entry("schema")
-                            .and_then(|s| s.to_json())
-                            .or_else(|| Some(if kind.starts_with("text/") { string_schema() } else { unknown_schema() }));
+                        schema = entry.entry("schema").and_then(|s| s.to_json()).or_else(|| {
+                            Some(if kind.starts_with("text/") {
+                                string_schema()
+                            } else {
+                                unknown_schema()
+                            })
+                        });
                     }
                 }
                 info.reply(status, Some(&mime), schema);
@@ -1152,15 +1479,18 @@ impl Py {
 
     fn is_response_in(&self, ty: &Val) -> bool {
         let of = |pkg: &str, name: &str| {
-            matches!(pkg, "fastapi" | "starlette" | "litestar" | "sse_starlette" | "django")
-                && super::types::last(name).ends_with("Response")
+            matches!(
+                pkg,
+                "fastapi" | "starlette" | "litestar" | "sse_starlette" | "django"
+            ) && super::types::last(name).ends_with("Response")
         };
         match ty {
             Val::Class(class) => class.outside_bases().iter().any(|(p, n)| of(p, n)),
             _ => {
                 if let Some((base, args)) = super::types::generic_of(ty) {
                     let word = base.ext_name().map(|(_, n)| n).unwrap_or_default();
-                    return super::types::last(&word) == "Union" && args.iter().any(|a| self.is_response(a));
+                    return super::types::last(&word) == "Union"
+                        && args.iter().any(|a| self.is_response(a));
                 }
                 ty.ext_name().is_some_and(|(p, n)| of(p, &n))
             }
@@ -1169,7 +1499,15 @@ impl Py {
 
     // ----- Putting an operation together -----
 
-    fn assemble(&self, method: &str, family: &str, forms: &[Form], record: Record, way: &Way, info: Info) -> Vec<Op> {
+    fn assemble(
+        &self,
+        method: &str,
+        family: &str,
+        forms: &[Form],
+        record: Record,
+        way: &Way,
+        info: Info,
+    ) -> Vec<Op> {
         let mut auth = way.finish();
         if let Some(stated) = &info.security {
             // The documentation fills in what the code did not show.
@@ -1182,7 +1520,8 @@ impl Py {
         let told = replies.len();
         for reply in &record.replies {
             let stated = replies.iter_mut().take(told).find(|r| {
-                r.status == reply.status || r.status.is_none() && reply.status.is_none_or(|s| s >= 400)
+                r.status == reply.status
+                    || r.status.is_none() && reply.status.is_none_or(|s| s >= 400)
             });
             match stated {
                 Some(known) => {
@@ -1223,10 +1562,15 @@ impl Py {
                 params.push(param);
             }
             for (name, schema) in &form.types {
-                match params.iter_mut().find(|p| p.place == Place::Path && p.name == *name) {
+                match params
+                    .iter_mut()
+                    .find(|p| p.place == Place::Path && p.name == *name)
+                {
                     Some(known) => {
                         // Django Ninja goes by the type the function states.
-                        if known.schema == string_schema() && family != "ninja" || is_unknown_schema(&known.schema) {
+                        if known.schema == string_schema() && family != "ninja"
+                            || is_unknown_schema(&known.schema)
+                        {
                             known.schema = schema.clone();
                         }
                     }
@@ -1234,12 +1578,18 @@ impl Py {
                 }
             }
             for name in names_of(&form.path) {
-                if !params.iter().any(|p| p.place == Place::Path && p.name == name) {
+                if !params
+                    .iter()
+                    .any(|p| p.place == Place::Path && p.name == name)
+                {
                     params.push(path_param(name, string_schema()));
                 }
             }
             for (name, text) in texts {
-                if let Some(known) = params.iter_mut().find(|p| p.place == Place::Path && p.name == name) {
+                if let Some(known) = params
+                    .iter_mut()
+                    .find(|p| p.place == Place::Path && p.name == name)
+                {
                     known.description = text;
                 }
             }
@@ -1278,8 +1628,9 @@ impl Py {
     pub fn table_op(&self, router: &Rc<Router>) -> Vec<Op> {
         let mut ops = self.routes_of(router);
         for op in &mut ops {
-            op.notes
-                .push("Read from a table of routes; a prefix it is used with is not known.".to_owned());
+            op.notes.push(
+                "Read from a table of routes; a prefix it is used with is not known.".to_owned(),
+            );
         }
         ops
     }
@@ -1288,7 +1639,7 @@ impl Py {
 fn path_param(name: String, mut schema: Value) -> Param {
     // It is always there, whatever the function would take without it.
     if let Some(map) = schema.as_object_mut() {
-        map.remove("nullable");
+        map.shift_remove("nullable");
     }
     Param {
         place: Place::Path,
@@ -1307,7 +1658,8 @@ fn body_of(method: &str, record: &Record) -> Request {
     // A body on these is only taken when the code declares one.
     match request {
         Request::Bodies { ref bodies, .. }
-            if bodies.iter().any(|b| !is_unknown_schema(&b.schema)) && !record.bodies.is_empty() =>
+            if bodies.iter().any(|b| !is_unknown_schema(&b.schema))
+                && !record.bodies.is_empty() =>
         {
             request
         }
@@ -1325,10 +1677,23 @@ fn sanic_paths(flat: &Flat, path: &str) -> Vec<String> {
         layers.extend(router.data.borrow().options.clone());
     }
     layers.extend(flat.route.options.clone());
-    let nearest = |key: &str| layers.iter().rev().find_map(|l| l.entry(key).filter(|v| !v.is_nothing()));
+    let nearest = |key: &str| {
+        layers
+            .iter()
+            .rev()
+            .find_map(|l| l.entry(key).filter(|v| !v.is_nothing()))
+    };
     let strict = nearest("strict_slashes").and_then(|s| s.as_bool()) == Some(true);
-    let bare = if strict { path } else { path.trim_end_matches('/') };
-    let whole = if bare.starts_with('/') { bare.to_owned() } else { format!("/{bare}") };
+    let bare = if strict {
+        path
+    } else {
+        path.trim_end_matches('/')
+    };
+    let whole = if bare.starts_with('/') {
+        bare.to_owned()
+    } else {
+        format!("/{bare}")
+    };
     let Some(versions) = nearest("version") else {
         return vec![whole];
     };
@@ -1353,7 +1718,11 @@ pub(super) fn take_doc(doc: &str, info: &mut Info) {
     let mut lines = Vec::new();
     for line in doc.lines() {
         let line = line.trim();
-        if line == "---" || line.starts_with(":param") || line.starts_with(":return") || line.starts_with("Args:") {
+        if line == "---"
+            || line.starts_with(":param")
+            || line.starts_with(":return")
+            || line.starts_with("Args:")
+        {
             break;
         }
         lines.push(line);
@@ -1378,7 +1747,10 @@ pub(super) fn take_doc(doc: &str, info: &mut Info) {
 
 /// The value of an option that was really given.
 pub(super) fn set_option(layers: &[Val], key: &str) -> Option<Val> {
-    layers.iter().rev().find_map(|l| l.entry(key).filter(|v| !is_unset(v) || matches!(v, Val::Null)))
+    layers.iter().rev().find_map(|l| {
+        l.entry(key)
+            .filter(|v| !is_unset(v) || matches!(v, Val::Null))
+    })
 }
 
 /// The answer for a list when the model is that of one item, which may be
@@ -1389,7 +1761,10 @@ pub(super) fn each_of(model: &Value) -> Value {
     }
     let props = model.get("properties").and_then(Value::as_object);
     if let (Some(props), None) = (props.filter(|p| p.len() == 1), model.get("required")) {
-        let inner = props.iter().next().filter(|(_, v)| v.get("properties").is_some() || v.get("$ref").is_some());
+        let inner = props
+            .iter()
+            .next()
+            .filter(|(_, v)| v.get("properties").is_some() || v.get("$ref").is_some());
         if let Some((name, one)) = inner {
             return json!({"type": "object", "properties": {name: {"type": "array", "items": one}}});
         }

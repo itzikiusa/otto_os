@@ -13,6 +13,7 @@ use crate::langs::oo::eval::{CallIn, Frame, Val, Vm};
 use crate::langs::oo::handler::{untold, Reading, FORM, JSON, MULTIPART};
 use crate::langs::oo::ir::*;
 use crate::langs::oo::program::Program;
+use crate::langs::oo::room::Inside;
 use crate::langs::oo::routes::{join, Dialect, Login, Origin, Rule, Web};
 use crate::langs::oo::schema::{is_file, unwrap};
 use crate::langs::oo::status::status_of;
@@ -471,6 +472,9 @@ fn multipart(reading: &mut Reading) {
 fn request_bean(w: &mut Web<'_>, vm: &Vm<'_>, reading: &mut Reading, ty: &Type, at: &At<'_>) {
     for (class, of) in vm.prog.lineage(ty) {
         let Some(scope) = vm.prog.scope_of(&class) else {
+            continue;
+        };
+        let Some(_inside) = Inside::enter(&class) else {
             continue;
         };
         let bound = Program::bind(&class, &of);

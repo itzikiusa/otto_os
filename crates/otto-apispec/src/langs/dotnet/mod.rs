@@ -15,18 +15,45 @@ mod http;
 mod minimal;
 mod naming;
 mod nancy;
+mod own_attributes;
 mod razor;
 mod saturn;
 mod servicestack;
+#[cfg(test)]
+mod shapes;
 mod suave;
 
 use std::rc::Rc;
 
 use crate::langs::oo::eval::Vm;
-use crate::langs::oo::program::{texts, with_room, Input, Program};
+use crate::langs::oo::program::{texts, Input, Program};
+use crate::langs::oo::room::with_room;
 use crate::langs::oo::routes::{run_setup, Dialect, Web};
 use crate::langs::oo::values::Values;
+use crate::langs::silent::{self, mark, Mark};
 use crate::langs::{Found, LanguageReader, RepoFiles};
+
+/// What only stands in a program that serves something.
+const MARKS: &[Mark] = &[
+    mark("ASP.NET Core", "WebApplication.Create", &[]),
+    mark("ASP.NET Core", "ConfigureWebHostDefaults", &[]),
+    mark("ASP.NET Core", "WebHost.CreateDefaultBuilder", &[]),
+    mark("ASP.NET Core", "new WebHostBuilder", &[]),
+    mark("ASP.NET Web API", "MapHttpAttributeRoutes(", &[]),
+    mark("Carter", "MapCarter(", &["carter", "aspnetcore"]),
+    mark("Nancy", ": NancyModule", &["nancy"]),
+    mark("FastEndpoints", "UseFastEndpoints(", &["fastendpoints"]),
+    mark("ServiceStack", ": AppHostBase", &["servicestack"]),
+    mark(
+        "ServiceStack",
+        ": AppHostHttpListenerBase",
+        &["servicestack"],
+    ),
+    mark("Giraffe", "UseGiraffe(", &["giraffe"]),
+    mark("Giraffe", "UseGiraffe ", &["giraffe"]),
+    mark("Falco", "UseFalco(", &["falco"]),
+    mark("Suave", "startWebServer", &["suave"]),
+];
 
 const EXTENSIONS: &[&str] = &["cs", "fs"];
 
@@ -43,18 +70,30 @@ impl LanguageReader for DotnetReader {
 
     fn read(&self, repo: &RepoFiles) -> Found {
         let mut input = Input::gather(repo, EXTENSIONS);
+        input.sources.retain(|(rel, _)| !in_test_project(rel));
         let pages = texts(repo, &["cshtml"]);
         input.sources.extend(razor::inline_code(&pages));
-        with_room(|| read(input, &pages)).unwrap_or_else(|| Found {
-            truncated: true,
-            notes: vec!["The code could not be followed to its end.".to_owned()],
-            ..Found::default()
-        })
+        let sources = input.sources.iter().map(|(f, t)| (f.as_str(), t.as_str()));
+        let uses = silent::uses(sources, MARKS);
+        let mut found = with_room(|| read(input, &pages));
+        silent::tell(&mut found, uses);
+        found
     }
 }
 
+/// Whether a file belongs to a project of tests: `Shop.Api.Tests/OrderFixture.cs`.
+fn in_test_project(rel: &str) -> bool {
+    rel.split('/').rev().skip(1).any(|folder| {
+        let last = folder.rsplit('.').next().filter(|l| *l != folder);
+        last.is_some_and(|l| {
+            let l = l.to_ascii_lowercase();
+            matches!(l.as_str(), "test" | "specs") || l.ends_with("tests")
+        })
+    })
+}
+
 fn read(input: Input, pages: &[(String, String)]) -> Found {
-    let prog = Program::load(input.sources, input.config);
+    let prog = own_attributes::spell_out(Program::load(input.sources, input.config));
     let services = Rc::new(http::services(&prog));
     let vm = Vm::new(&prog);
     // The F# frameworks come before the plain endpoints they build on.
@@ -82,9 +121,6 @@ fn read(input: Input, pages: &[(String, String)]) -> Found {
     servicestack::read(w, &vm);
     fsharp::leftovers(w);
     generic::read(w, &vm);
-    if vm.exhausted() {
-        w.found.truncated = true;
-    }
     web.finish()
 }
 

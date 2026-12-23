@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 use super::eval::{Guard, Hit, Interp};
 use super::lex::{split, Dialect, Tok, K};
 use super::parse;
-use super::syn::{walk_all, Arg, Ex, Func, Global, Kind, Program, Ty, TypeDecl, E, X};
+use super::syn::{walk, walk_all, Arg, Ex, Func, Global, Kind, Program, Ty, TypeDecl, E, X};
 use super::value::{Env, V};
 use crate::langs::Found;
 use crate::model::{self, Auth, Body, Op, Param, Place, Reply, Request, Scheme};
@@ -174,7 +174,9 @@ impl Locals {
         let php = f.d == Dialect::Php;
         walk_all(&f.body(), &mut |x| match &x.e {
             E::Let(names, ty, v) if names.len() > 1 => out.apart(names, ty.as_ref(), v.as_ref()),
-            E::Assign(to, v) if php && matches!(to.e, E::Map(_) | E::List(_)) => out.unpacked(to, v),
+            E::Assign(to, v) if php && matches!(to.e, E::Map(_) | E::List(_)) => {
+                out.unpacked(to, v)
+            }
             E::Call(f, _) => {
                 if let E::Dot(Some(on), ..) = &f.e {
                     // `$response->headers->set(..)`
@@ -248,7 +250,61 @@ impl Locals {
             }
             _ => {}
         });
+        out.settle();
         out
+    }
+
+    /// In `let user = user.name;` the second `user` is an earlier one. Without
+    /// this, following the variables would have no end.
+    fn settle(&mut self) {
+        let mut names: Vec<(u32, Rc<str>)> = self
+            .vars
+            .iter()
+            .filter_map(|(name, (_, v))| Some((v.as_ref()?.line, Rc::clone(name))))
+            .collect();
+        names.sort_unstable();
+        let mut done = HashSet::new();
+        let mut earlier = Vec::new();
+        for (_, name) in &names {
+            self.circle(name, &mut Vec::new(), &mut done, &mut earlier);
+        }
+        for (name, all) in earlier {
+            if let Some((_, Some(v))) = self.vars.get_mut(&name) {
+                *v = Ex::before(v, &all);
+            }
+        }
+    }
+
+    /// Finds the variables that lead back to one of the open ones.
+    fn circle(
+        &self,
+        name: &Rc<str>,
+        open: &mut Vec<Rc<str>>,
+        done: &mut HashSet<Rc<str>>,
+        earlier: &mut Vec<(Rc<str>, HashSet<Rc<str>>)>,
+    ) {
+        let Some((_, Some(v))) = self.vars.get(name) else {
+            return;
+        };
+        // A function that calls itself is noticed where it is called.
+        if matches!(v.e, E::Fun(_)) || !done.insert(Rc::clone(name)) {
+            return;
+        }
+        let mut used: Vec<Rc<str>> = Vec::new();
+        walk(v, &mut |x| {
+            if let Some(n) = x.variable().filter(|n| !used.contains(n)) {
+                used.push(Rc::clone(n));
+            }
+        });
+        open.push(Rc::clone(name));
+        let (back, on): (Vec<_>, Vec<_>) = used.into_iter().partition(|n| open.contains(n));
+        for n in &on {
+            self.circle(n, open, done, earlier);
+        }
+        open.pop();
+        if !back.is_empty() {
+            earlier.push((Rc::clone(name), back.into_iter().collect()));
+        }
     }
 
     /// Variables a tuple is taken apart into.
@@ -285,7 +341,13 @@ impl Locals {
                 .enumerate()
                 .map(|(i, name)| {
                     let at = E::Num(i as i64);
-                    (Rc::new(Ex { e: at, line: v.line }), Rc::clone(name))
+                    (
+                        Rc::new(Ex {
+                            e: at,
+                            line: v.line,
+                        }),
+                        Rc::clone(name),
+                    )
                 })
                 .collect(),
             _ => return,
@@ -301,7 +363,9 @@ impl Locals {
                 let e = E::Index(Rc::clone(v), vec![Arg { label: None, v: at }]);
                 Rc::new(Ex { e, line: v.line })
             });
-            self.vars.entry(Rc::clone(name)).or_insert((None, Some(part)));
+            self.vars
+                .entry(Rc::clone(name))
+                .or_insert((None, Some(part)));
         }
     }
 
@@ -322,9 +386,20 @@ impl Locals {
                 let ([one], E::Name(parts, _)) = (&args[..], &f.e) else {
                     return None;
                 };
-                let holds = ["U", "_T", "_XPLATSTR", "String", "string", "string_view", "s"];
+                let holds = [
+                    "U",
+                    "_T",
+                    "_XPLATSTR",
+                    "String",
+                    "string",
+                    "string_view",
+                    "s",
+                ];
                 let last = parts.last()?;
-                holds.contains(&&**last).then(|| self.text(&one.v)).flatten()
+                holds
+                    .contains(&&**last)
+                    .then(|| self.text(&one.v))
+                    .flatten()
             }
             _ => None,
         }
@@ -336,21 +411,36 @@ pub(crate) struct Sink<'p> {
     pub lang: &'p dyn Lang,
     pub found: Found,
     known: HashSet<(String, String, String, u32)>,
+    /// Types whose fields are being read now, by file and line.
+    open: Vec<(u32, u32)>,
     /// The variables around the handler that is read now.
     pub around: Option<Env>,
 }
 
 const MAX_DEPTH: u32 = 24;
 
+/// Why a program that was not followed to its end needs a look.
+pub(crate) const TOO_LONG: &str =
+    "The program is too large to be followed to its end, so routes may be missing.";
+
+/// Why something that nests without end needs a look.
+pub(crate) const TOO_DEEP: &str =
+    "The code here nests too deep to be followed, so something may be missing.";
+
 impl<'p> Sink<'p> {
     pub fn new(p: &'p Program, lang: &'p dyn Lang) -> Self {
-        Self {
+        let mut out = Self {
             p,
             lang,
             found: Found::default(),
             known: HashSet::new(),
+            open: Vec::new(),
             around: None,
+        };
+        for (file, line) in &p.cuts {
+            out.look(*file, *line, "..", TOO_DEEP);
         }
+        out
     }
 
     pub fn look(&mut self, file: u32, line: u32, text: &str, reason: &str) {
@@ -372,6 +462,23 @@ impl<'p> Sink<'p> {
             self.look(look.file, look.line, &look.text, &look.reason);
         }
         self.found.truncated |= it.cut;
+    }
+
+    /// Says that a framework is used although nothing of it could be read. The
+    /// names are words of the source with the framework they stand for.
+    pub fn nothing(&mut self, names: &[(&str, &str)]) {
+        if !(self.found.ops.is_empty() && self.found.needs_look.is_empty()) {
+            return;
+        }
+        let p = self.p;
+        for (word, framework) in names {
+            let mut files = 0..u32::try_from(p.files.len()).unwrap_or(0);
+            if let Some(file) = files.find(|f| p.uses(*f, &[word])) {
+                let why = "This framework is used, but none of its routes could be read.";
+                self.look(file, 1, framework, why);
+                return;
+            }
+        }
     }
 
     /// The path of a hit, or a remark when it is not known.
@@ -407,7 +514,11 @@ impl<'p> Sink<'p> {
     /// Add one operation per method, each only once.
     pub fn add(&mut self, op: &Op, methods: &[String]) {
         let any = ["ANY".to_owned()];
-        let methods = if methods.is_empty() { &any[..] } else { methods };
+        let methods = if methods.is_empty() {
+            &any[..]
+        } else {
+            methods
+        };
         for method in methods {
             let host = op.host.as_deref().unwrap_or("");
             let place = format!("{host}{}{:?}", op.path, op.patterns);
@@ -512,21 +623,41 @@ impl<'p> Sink<'p> {
             .and_then(|n| n.split('.').next())
             .unwrap_or("");
         let shape = self.lang.shape(p, d);
-        if let Shape::Same(to) = &shape {
-            return self.schema_at(&bind(to, &binds), d.file, depth + 1);
-        }
-        if matches!(shape, Shape::Unknown) {
+        if matches!(shape, Shape::Unknown) || self.endless(d) {
             return model::unknown_schema();
+        }
+        let place = (d.file, d.line);
+        if let Shape::Same(to) = &shape {
+            self.open.push(place);
+            let schema = self.schema_at(&bind(to, &binds), d.file, depth + 1);
+            self.open.pop();
+            return schema;
         }
         let (name, new) = self.found.components.claim(&identity, &shown, owner);
         if new {
+            self.open.push(place);
             let mut schema = self.shape(shape, &binds, d.file, depth + 1);
+            self.open.pop();
             if let (Some(doc), Some(map)) = (&d.doc, schema.as_object_mut()) {
                 map.entry("description").or_insert_with(|| json!(&**doc));
             }
             self.found.components.fill(&name, schema);
         }
         model::reference(&name)
+    }
+
+    /// `struct List<T> { next: List<Vec<T>> }` is another type every time.
+    fn endless(&mut self, d: &TypeDecl) -> bool {
+        let endless = self.open.iter().filter(|p| **p == (d.file, d.line)).count() > 3;
+        if endless {
+            self.look(
+                d.file,
+                d.line,
+                &d.name,
+                "This type contains itself with other types each time.",
+            );
+        }
+        endless
     }
 
     fn shape(&mut self, shape: Shape, binds: &[(Rc<str>, Ty)], file: u32, depth: u32) -> Value {
@@ -578,8 +709,16 @@ impl<'p> Sink<'p> {
             if prop.flat && depth < MAX_DEPTH {
                 if let Of::Ty(ty) = &prop.of {
                     let ty = self.unwrapped(&bind(ty, binds), file);
+                    let d = self.p.decl(&ty.name, file);
+                    if d.is_some_and(|d| self.endless(d)) {
+                        continue;
+                    }
                     if let Some((inner, file)) = self.props_of(&ty, file) {
+                        self.open.extend(d.map(|d| (d.file, d.line)));
                         let (more, needed) = self.props(inner, &[], file, depth + 1);
+                        if d.is_some() {
+                            self.open.pop();
+                        }
                         out.extend(more);
                         required.extend(needed);
                         continue;
@@ -659,7 +798,7 @@ impl<'p> Sink<'p> {
                 .map(|(name, mut schema)| {
                     // A parameter is there or not; it cannot be null.
                     if let Some(map) = schema.as_object_mut() {
-                        map.remove("nullable");
+                        map.shift_remove("nullable");
                     }
                     (name, schema)
                 })
@@ -668,7 +807,7 @@ impl<'p> Sink<'p> {
                     required: place == Place::Path || required.contains(&name),
                     description: schema
                         .as_object_mut()
-                        .and_then(|m| m.remove("description"))
+                        .and_then(|m| m.shift_remove("description"))
                         .filter(|_| !model::is_unknown_schema(&schema))
                         .and_then(|d| d.as_str().map(str::to_owned)),
                     name,
@@ -702,7 +841,8 @@ impl<'p> Sink<'p> {
             let before = f.params.len().saturating_sub(args.len());
             let asked = f.params.iter().skip(before).zip(args);
             let types = asked.filter(|(p, _)| p.ty.is(&["type"]));
-            let types = types.filter_map(|(p, a)| Some((Rc::clone(p.names.last()?), self.lang.type_in(&a.v)?)));
+            let types = types
+                .filter_map(|(p, a)| Some((Rc::clone(p.names.last()?), self.lang.type_in(&a.v)?)));
             Some(bind(given, &types.collect::<Vec<_>>()))
         };
         match &x.e {
@@ -743,17 +883,33 @@ impl<'p> Sink<'p> {
                 }
                 E::Dot(Some(base), name, _) => {
                     const SAME: &[&str] = &[
-                        "clone", "into", "unwrap", "expect", "to_owned", "unwrap_or_default",
-                        "ok_or", "ok_or_else", "map_err", "context", "toJson", "toJSON", "to_json",
-                        "cloned", "get", "value", "unwrap_or_else", "unwrap_or", "as_ref", "into_inner",
+                        "clone",
+                        "into",
+                        "unwrap",
+                        "expect",
+                        "to_owned",
+                        "unwrap_or_default",
+                        "ok_or",
+                        "ok_or_else",
+                        "map_err",
+                        "context",
+                        "toJson",
+                        "toJSON",
+                        "to_json",
+                        "cloned",
+                        "get",
+                        "value",
+                        "unwrap_or_else",
+                        "unwrap_or",
+                        "as_ref",
+                        "into_inner",
                         "value_or",
                     ];
-                    if SAME.contains(&&**name) {
-                        if let Some(ty) = self.type_at(base, l, depth + 1) {
-                            return Some(ty);
-                        }
+                    let on = self.type_at(base, l, depth + 1);
+                    if on.is_some() && SAME.contains(&&**name) {
+                        return on;
                     }
-                    let owner = self.type_at(base, l, depth + 1).or_else(|| {
+                    let owner = on.or_else(|| {
                         // `Type.method()` where types are written like values.
                         let path = base.path()?;
                         self.p.decl(&path, l.file)?;
@@ -865,7 +1021,9 @@ impl<'p> Sink<'p> {
         inner.given.clone_from(&l.given);
         if let Some(shown) = shown {
             let name = f.params.first().and_then(|p| p.names.first().cloned());
-            inner.given.insert(name.unwrap_or_else(|| Rc::from("$0")), shown);
+            inner
+                .given
+                .insert(name.unwrap_or_else(|| Rc::from("$0")), shown);
         }
         for (name, known) in &l.vars {
             inner
@@ -889,7 +1047,10 @@ impl<'p> Sink<'p> {
         for (k, v) in pairs {
             let (key, sure) = match &k.e {
                 E::Branch(_, arms) => (arms.first().and_then(|a| a.body.last()), false),
-                _ => (Some(k), !matches!(self.lang.built(v), Some(Built::Maybe(_)))),
+                _ => (
+                    Some(k),
+                    !matches!(self.lang.built(v), Some(Built::Maybe(_))),
+                ),
             };
             let name = key.and_then(|k| match &k.e {
                 E::Str(s) => Some(s.to_string()),
@@ -923,7 +1084,9 @@ impl<'p> Sink<'p> {
                         Some(self.resolved(&of))
                     }),
             };
-            let fields = inner.as_ref().and_then(|s| s.get("properties")?.as_object());
+            let fields = inner
+                .as_ref()
+                .and_then(|s| s.get("properties")?.as_object());
             match fields {
                 Some(fields) => {
                     let must = inner.as_ref().and_then(|s| s.get("required")?.as_array());
@@ -1095,8 +1258,10 @@ impl<'p> Sink<'p> {
                             self.value_at(b, l, depth + 1)
                         } else {
                             // What stands behind takes the place of nothing.
-                            if let (Some(map), false) = (first.as_object_mut(), matches!(b.e, E::Null)) {
-                                map.remove("nullable");
+                            if let (Some(map), false) =
+                                (first.as_object_mut(), matches!(b.e, E::Null))
+                            {
+                                map.shift_remove("nullable");
                             }
                             first
                         }
@@ -1118,20 +1283,41 @@ impl<'p> Sink<'p> {
             {
                 json!({"type": "boolean"})
             }
+            E::Bin(op, a, _) if &**op == "+" && matches!(a.e, E::Bin(..)) && adds_text(x) => {
+                json!({"type": "string"})
+            }
             E::Bin(op, a, b) if matches!(&**op, "+" | "-" | "*" | "/" | "%") => {
-                let sides = [self.value_at(a, l, depth + 1), self.value_at(b, l, depth + 1)];
+                let sides = [
+                    self.value_at(a, l, depth + 1),
+                    self.value_at(b, l, depth + 1),
+                ];
                 // Two arrays of PHP: the keys of the first one stay.
-                if &**op == "+" && sides.iter().all(|s| self.resolved(s).get("properties").is_some()) {
+                if &**op == "+"
+                    && sides
+                        .iter()
+                        .all(|s| self.resolved(s).get("properties").is_some())
+                {
                     let [a, b] = sides;
                     return self.joined(vec![b, a]);
                 }
                 // `[one] * 3` and `some + more`
-                let lists: Vec<Value> = sides.iter().filter(|s| s["type"] == "array").cloned().collect();
+                let lists: Vec<Value> = sides
+                    .iter()
+                    .filter(|s| s["type"] == "array")
+                    .cloned()
+                    .collect();
                 if !lists.is_empty() && matches!(&**op, "+" | "-" | "*") {
-                    return if &**op == "+" { self.joined(lists) } else { lists[0].clone() };
+                    return if &**op == "+" {
+                        self.joined(lists)
+                    } else {
+                        lists[0].clone()
+                    };
                 }
                 let one = |kind: &str| sides.iter().find(|s| s["type"] == kind).cloned();
-                one("string").or_else(|| one("number")).or_else(|| one("integer")).unwrap_or_else(model::unknown_schema)
+                one("string")
+                    .or_else(|| one("number"))
+                    .or_else(|| one("integer"))
+                    .unwrap_or_else(model::unknown_schema)
             }
             _ => match self.type_of(x, l) {
                 Some(ty) => self.schema(&ty, l.file),
@@ -1142,7 +1328,10 @@ impl<'p> Sink<'p> {
 
     /// What a reference stands for.
     fn resolved(&self, of: &Value) -> Value {
-        let name = of.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next());
+        let name = of
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| r.rsplit('/').next());
         let known = name.and_then(|n| self.found.components.schemas.get(n));
         known.unwrap_or(of).clone()
     }
@@ -1170,7 +1359,9 @@ impl<'p> Sink<'p> {
     fn or_null(&self, of: Value, base: &X, name: &str, l: &Locals) -> Value {
         let on = self.type_of(base, l).map(|t| self.unwrapped(&t, l.file));
         let owner = on.and_then(|t| self.p.decl(&t.name, l.file));
-        if !owner.is_some_and(|d| self.lang.nullable(self.p, d, name)) || model::is_unknown_schema(&of) {
+        if !owner.is_some_and(|d| self.lang.nullable(self.p, d, name))
+            || model::is_unknown_schema(&of)
+        {
             return of;
         }
         let more = Map::from_iter([("nullable".to_owned(), json!(true))]);
@@ -1184,7 +1375,10 @@ impl<'p> Sink<'p> {
         }
         if let Some(ty) = self.type_of(base, l) {
             let ty = self.unwrapped(&ty, l.file);
-            let case = self.p.decl(&ty.name, l.file).is_some_and(|d| d.kind == Kind::Enum);
+            let case = self
+                .p
+                .decl(&ty.name, l.file)
+                .is_some_and(|d| d.kind == Kind::Enum);
             if case && matches!(name, "value" | "rawValue") {
                 return self.schema(&ty, l.file);
             }
@@ -1232,9 +1426,14 @@ impl<'p> Sink<'p> {
         };
         let known = match (&owner, parts.len()) {
             // A variable of an instance is that of its class or of a parent.
-            (None, 1) if name.starts_with('@') => self.of_instance(l.owner.as_deref(), name, l.file),
+            (None, 1) if name.starts_with('@') => {
+                self.of_instance(l.owner.as_deref(), name, l.file)
+            }
             (None, 1) => {
-                let own = l.owner.as_deref().and_then(|o| self.p.global(Some(o), name, l.file));
+                let own = l
+                    .owner
+                    .as_deref()
+                    .and_then(|o| self.p.global(Some(o), name, l.file));
                 own.or_else(|| self.p.global(None, name, l.file))
             }
             (owner, _) => self.p.global(owner.as_deref(), name, l.file),
@@ -1242,7 +1441,10 @@ impl<'p> Sink<'p> {
         let Some(g) = known.cloned() else {
             return model::unknown_schema();
         };
-        if let Some(ty) = g.ty.as_ref().filter(|t| !t.name.is_empty() && !self.vague(t, g.file)) {
+        if let Some(ty) =
+            g.ty.as_ref()
+                .filter(|t| !t.name.is_empty() && !self.vague(t, g.file))
+        {
             return self.schema(ty, g.file);
         }
         let around = Locals {
@@ -1272,7 +1474,12 @@ impl<'p> Sink<'p> {
                         return None;
                     }
                     let method = l.owner.as_deref().and_then(|o| own(o, name));
-                    let free = || self.p.func(None, name, l.file).filter(|f| f.owner.is_none()).cloned();
+                    let free = || {
+                        self.p
+                            .func(None, name, l.file)
+                            .filter(|f| f.owner.is_none())
+                            .cloned()
+                    };
                     method.or_else(free)
                 }
                 [.., owner, name] if called => match (mine(owner), l.owner.as_deref()) {
@@ -1328,14 +1535,19 @@ impl<'p> Sink<'p> {
         // Ruby hands over what is left in one hash: `tour(id: 2)`.
         let left = |a: &&Arg| a.label.as_deref().is_some_and(|l| !used.contains(&l));
         let left: Vec<&Arg> = args.iter().filter(left).collect();
-        if let (Some(last), false) = (f.params.last().and_then(|p| p.names.last()), left.is_empty()) {
+        if let (Some(last), false) = (
+            f.params.last().and_then(|p| p.names.last()),
+            left.is_empty(),
+        ) {
             let mut props = Vec::new();
             for a in left {
                 let of = self.value_at(&a.v, l, depth + 1);
                 props.push((a.label.as_deref().unwrap_or("").to_owned(), of));
             }
             let names = props.iter().map(|(n, _)| n.clone()).collect();
-            inner.given.insert(Rc::clone(last), model::object_schema(props, names));
+            inner
+                .given
+                .insert(Rc::clone(last), model::object_schema(props, names));
         }
         Some(self.value_at(&given, &inner, depth + 1))
     }
@@ -1366,7 +1578,10 @@ impl<'p> Sink<'p> {
                     all.retain(|name, _| names.contains(name) == these);
                 }
                 if let Some(must) = of.get_mut("required").and_then(Value::as_array_mut) {
-                    must.retain(|n| n.as_str().is_some_and(|n| names.iter().any(|k| k == n) == these));
+                    must.retain(|n| {
+                        n.as_str()
+                            .is_some_and(|n| names.iter().any(|k| k == n) == these)
+                    });
                 }
                 of
             }
@@ -1392,7 +1607,11 @@ impl<'p> Sink<'p> {
             };
             open |= one.get("additionalProperties").is_some();
             props.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
-            let must = one.get("required").and_then(Value::as_array).into_iter().flatten();
+            let must = one
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
             for name in must.filter_map(Value::as_str) {
                 if !required.iter().any(|r| r == name) {
                     required.push(name.to_owned());
@@ -1447,7 +1666,11 @@ impl<'p> Sink<'p> {
         all.sort();
         all.dedup();
         // The header alone says less than how it is used.
-        if all.len() > 1 && all.iter().any(|s| matches!(s, Scheme::Bearer | Scheme::Basic)) {
+        if all.len() > 1
+            && all
+                .iter()
+                .any(|s| matches!(s, Scheme::Bearer | Scheme::Basic))
+        {
             all.retain(|s| *s != Scheme::Header("Authorization".to_owned()));
         }
         let lower = name.to_ascii_lowercase();
@@ -1518,12 +1741,17 @@ pub(crate) fn handed_back(body: &[X]) -> Option<X> {
 /// that come with an upload are in the same body; `either` when the framework
 /// reads a form where it reads JSON.
 pub(crate) fn settle(request: &mut Request, either: bool) {
-    let Request::Bodies { bodies, .. } = request else { return };
+    let Request::Bodies { bodies, .. } = request else {
+        return;
+    };
     if let Some(at) = bodies.iter().position(|b| b.mime == MULTIPART) {
         let mut whole = bodies.swap_remove(at);
         for other in bodies.iter() {
             let from = other.schema.get("properties").and_then(Value::as_object);
-            let into = whole.schema.get_mut("properties").and_then(Value::as_object_mut);
+            let into = whole
+                .schema
+                .get_mut("properties")
+                .and_then(Value::as_object_mut);
             if let (Some(from), Some(into)) = (from, into) {
                 for (name, of) in from {
                     into.entry(name.clone()).or_insert_with(|| of.clone());
@@ -1566,6 +1794,22 @@ fn bind(ty: &Ty, binds: &[(Rc<str>, Ty)]) -> Ty {
 }
 
 /// A schema with more keywords; a reference is wrapped, as it allows none.
+/// Whether a text is among the parts of a sum, however many there are.
+fn adds_text(x: &X) -> bool {
+    let is = |x: &X| matches!(x.e, E::Str(_) | E::Cat(_));
+    let mut at = x;
+    while let E::Bin(op, a, b) = &at.e {
+        if &**op != "+" {
+            return false;
+        }
+        if is(b) {
+            return true;
+        }
+        at = a;
+    }
+    is(at)
+}
+
 fn extended(schema: Value, mut more: Map<String, Value>, doc: Option<String>) -> Value {
     if let Some(doc) = doc.filter(|d| !d.is_empty()) {
         more.insert("description".to_owned(), json!(doc));
@@ -1677,9 +1921,24 @@ pub(crate) fn combine(all: Vec<Login>) -> Auth {
 /// Whether a lower-case name is about logging in.
 pub(crate) fn authy(lower: &str) -> bool {
     let words = [
-        "jwt", "login", "logged", "token", "bearer", "protect", "permission", "credential",
-        "apikey", "api_key", "require_user", "requireuser", "currentuser", "current_user",
-        "require_role", "requirerole", "claims", "secured",
+        "jwt",
+        "login",
+        "logged",
+        "token",
+        "bearer",
+        "protect",
+        "permission",
+        "credential",
+        "apikey",
+        "api_key",
+        "require_user",
+        "requireuser",
+        "currentuser",
+        "current_user",
+        "require_role",
+        "requirerole",
+        "claims",
+        "secured",
     ];
     if lower.contains("csrf") {
         return false;
@@ -1730,7 +1989,9 @@ fn scheme_word(word: &str) -> Option<Scheme> {
 pub(crate) fn status_code(name: &str) -> Option<i64> {
     let name = name.rsplit(['.', ':']).next().unwrap_or(name);
     // `kNoContent`
-    let short = name.strip_prefix('k').filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase()));
+    let short = name
+        .strip_prefix('k')
+        .filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase()));
     let name = short.unwrap_or(name);
     let digits: String = name.chars().filter(char::is_ascii_digit).collect();
     if digits.len() == 3 {
@@ -1822,21 +2083,22 @@ pub(crate) fn template(path: &str, style: Style) -> (String, Vec<Hint>) {
     let mut i = 0;
     // What follows a name tells whether it may be left out; a star in front of it
     // or `path` behind it that it takes the rest of the path.
-    let push = |out: &mut String, hints: &mut Vec<Hint>, name: &str, hint: &str, mark: (bool, bool)| {
-        let (rest, optional) = mark;
-        let mut name = name.to_owned();
-        if name.is_empty() || name == "_" {
-            name = format!("param{}", hints.len() + 1);
-        }
-        if hints.iter().any(|(n, _)| *n == name) {
-            name = format!("{name}{}", hints.len() + 1);
-        }
-        let whole = out.ends_with('/');
-        out.push_str(if rest { "{*" } else { "{" });
-        out.push_str(&name);
-        out.push_str(if optional && whole { "?}" } else { "}" });
-        hints.push((name, hint.to_owned()));
-    };
+    let push =
+        |out: &mut String, hints: &mut Vec<Hint>, name: &str, hint: &str, mark: (bool, bool)| {
+            let (rest, optional) = mark;
+            let mut name = name.to_owned();
+            if name.is_empty() || name == "_" {
+                name = format!("param{}", hints.len() + 1);
+            }
+            if hints.iter().any(|(n, _)| *n == name) {
+                name = format!("{name}{}", hints.len() + 1);
+            }
+            let whole = out.ends_with('/');
+            out.push_str(if rest { "{*" } else { "{" });
+            out.push_str(&name);
+            out.push_str(if optional && whole { "?}" } else { "}" });
+            hints.push((name, hint.to_owned()));
+        };
     let word = |from: usize| {
         chars[from..]
             .iter()
@@ -1865,7 +2127,9 @@ pub(crate) fn template(path: &str, style: Style) -> (String, Vec<Hint>) {
                 }
                 end += 1;
             }
-            let inner: String = chars[i + 1..end.min(chars.len()).max(i + 1)].iter().collect();
+            let inner: String = chars[i + 1..end.min(chars.len()).max(i + 1)]
+                .iter()
+                .collect();
             let inner = inner.trim_matches(|x| x == '{' || x == '}').trim();
             let plain = inner.trim_start_matches(['*', '+', '?', '.']);
             let cut = plain.find([':', '|', '.']).unwrap_or(plain.len());
@@ -1883,7 +2147,13 @@ pub(crate) fn template(path: &str, style: Style) -> (String, Vec<Hint>) {
             let name = name.trim_end_matches('?').trim();
             let regex = name.contains(['\\', '[', '(', '+', '^', '$']);
             if style.types && c == '<' {
-                push(&mut out, &mut hints, "", name, (open || name == "path", false));
+                push(
+                    &mut out,
+                    &mut hints,
+                    "",
+                    name,
+                    (open || name == "path", false),
+                );
             } else if regex {
                 push(&mut out, &mut hints, "", name, mark);
             } else {
@@ -1930,7 +2200,13 @@ pub(crate) fn template(path: &str, style: Style) -> (String, Vec<Hint>) {
             let hint = hint.trim_matches(['(', ')', '<', '>']);
             let star = chars.get(i) == Some(&'*');
             i += usize::from(star);
-            push(&mut out, &mut hints, &name, hint, (star || hint == ".*", optional));
+            push(
+                &mut out,
+                &mut hints,
+                &name,
+                hint,
+                (star || hint == ".*", optional),
+            );
         } else if c == '*' {
             while chars.get(i) == Some(&'*') {
                 i += 1;
@@ -1987,7 +2263,9 @@ pub(crate) fn add_hints(op: &mut Op, hints: &[Hint]) {
 /// The hints that say which values a route is for. A mark for the rest of the
 /// path is none.
 pub(crate) fn demands(hints: &[Hint]) -> BTreeMap<String, String> {
-    let all = hints.iter().filter(|(_, hint)| !matches!(hint.as_str(), "" | ".*" | ".+" | "path" | "*"));
+    let all = hints
+        .iter()
+        .filter(|(_, hint)| !matches!(hint.as_str(), "" | ".*" | ".+" | "path" | "*"));
     all.cloned().collect()
 }
 
@@ -1997,7 +2275,10 @@ pub(crate) fn placeholders(path: &str) -> Vec<String> {
     template
         .split('{')
         .skip(1)
-        .filter_map(|part| part.split_once('}').map(|(name, _)| name.trim_end_matches('?').to_owned()))
+        .filter_map(|part| {
+            part.split_once('}')
+                .map(|(name, _)| name.trim_end_matches('?').to_owned())
+        })
         .collect()
 }
 
@@ -2087,7 +2368,15 @@ pub(crate) fn mime_of_file(name: &str) -> Option<&'static str> {
 /// The answer of a route that hands out one file, or any file of a folder.
 pub(crate) fn file_reply(name: Option<&str>) -> Reply {
     let mime = name.and_then(mime_of_file).unwrap_or("*/*");
-    reply(200, mime, if mime.starts_with("text/") { text() } else { binary() })
+    reply(
+        200,
+        mime,
+        if mime.starts_with("text/") {
+            text()
+        } else {
+            binary()
+        },
+    )
 }
 
 pub(crate) fn text() -> Value {
@@ -2182,7 +2471,8 @@ fn open(schema: &Value) -> bool {
 /// Two reads of the same body: the fields of both.
 fn merge_fields(old: &mut Value, new: Value) {
     let both = |key: &str| old.get(key).is_some() && new.get(key).is_some();
-    let keyed = |v: &Value| v.get("properties").is_some() || v.get("additionalProperties").is_some();
+    let keyed =
+        |v: &Value| v.get("properties").is_some() || v.get("additionalProperties").is_some();
     if both("properties") || both("items") || (keyed(old) && keyed(&new)) {
         merge(old, new);
         return;
@@ -2201,7 +2491,8 @@ pub(crate) fn merge(old: &mut Value, new: Value) {
         return;
     }
     if let (Some(rest), Some(map)) = (new.get("additionalProperties"), old.as_object_mut()) {
-        map.entry("additionalProperties").or_insert_with(|| rest.clone());
+        map.entry("additionalProperties")
+            .or_insert_with(|| rest.clone());
         if let (None, Some(props)) = (map.get("properties"), new.get("properties")) {
             map.insert("properties".to_owned(), props.clone());
         }

@@ -11,10 +11,24 @@ use crate::langs::tokens::out::{
     add_reply, binary, empty, reply, status_code, text, text_of, unread, Locals, BYTES, FORM, HTML,
     JSON, TEXT,
 };
-use crate::langs::tokens::syn::{
-    walk, walk_all, Arg, Attr, Ex, Func, Kind, Ty, TypeDecl, E, X,
-};
+use crate::langs::tokens::syn::{walk, walk_all, Arg, Attr, Ex, Func, Kind, Ty, TypeDecl, E, X};
 use crate::model::{self, Reply};
+
+/// What Salvo writes for an error when the client asks for JSON.
+pub(super) fn salvo_error() -> Value {
+    let error = json!({
+        "type": "object",
+        "properties": {
+            "code": {"type": "integer", "format": "uint16", "minimum": 0},
+            "name": text(),
+            "brief": text(),
+            "detail": text(),
+            "cause": text(),
+        },
+        "required": ["code", "name", "brief"],
+    });
+    model::object_schema(vec![("error".to_owned(), error)], vec!["error".to_owned()])
+}
 
 /// What a result type says by itself.
 #[derive(Default)]
@@ -75,10 +89,11 @@ impl Handler<'_, '_> {
             let mut seen = Vec::new();
             self.results(&f.body(), &mut seen, 0);
             self.set_on_response(f, &mut seen);
-            let body = typed
-                .ok
-                .iter()
-                .find(|r| r.schema.as_ref().is_some_and(|s| !model::is_unknown_schema(s)));
+            let body = typed.ok.iter().find(|r| {
+                r.schema
+                    .as_ref()
+                    .is_some_and(|s| !model::is_unknown_schema(s))
+            });
             let fine: Vec<Reply> = seen
                 .iter()
                 .filter(|r| r.status.is_none_or(|s| s < 400))
@@ -88,7 +103,10 @@ impl Handler<'_, '_> {
                 let mut r = r.clone();
                 // `Json<Value>` says less than the value that is put into it.
                 let open = body.is_some_and(|b| anything(b.schema.as_ref()));
-                let seen = !r.unknown && r.schema.as_ref().is_some_and(|s| !model::is_unknown_schema(s));
+                let seen = !r.unknown
+                    && r.schema
+                        .as_ref()
+                        .is_some_and(|s| !model::is_unknown_schema(s));
                 let body = body.filter(|_| r.schema.is_some() || r.unknown);
                 if let Some(body) = body.filter(|_| !(open && seen)) {
                     r.mime.clone_from(&body.mime);
@@ -102,7 +120,10 @@ impl Handler<'_, '_> {
                     add_reply(&mut out, defaulted(r));
                 }
             }
-            for r in seen.into_iter().filter(|r| r.status.is_some_and(|s| s >= 400)) {
+            for r in seen
+                .into_iter()
+                .filter(|r| r.status.is_some_and(|s| s >= 400))
+            {
                 add_reply(&mut out, r);
             }
         }
@@ -118,9 +139,7 @@ impl Handler<'_, '_> {
             out.push(unread(None));
         }
         self.refused(f, &mut out);
-        for r in &mut out {
-            self.caught(r);
-        }
+        let mut out: Vec<Reply> = out.into_iter().flat_map(|r| self.caught(r)).collect();
         out.sort_by_key(|r| r.status.unwrap_or(i64::MAX));
         if self.fw == "dropshot" {
             out.extend(self.ranges(typed.err.as_ref()));
@@ -159,19 +178,23 @@ impl Handler<'_, '_> {
 
     /// Rocket and Salvo put a page of their own, or of the program, into an
     /// error without a body.
-    pub(super) fn caught(&mut self, r: &mut Reply) {
+    pub(super) fn caught(&mut self, r: Reply) -> Vec<Reply> {
         let Some(status) = r.status.filter(|s| *s >= 400 && r.schema.is_none()) else {
-            return;
+            return vec![r];
         };
-        let page = match self.fw {
-            "salvo" => Some(self.plain(HTML, text())),
-            "rocket" if !r.unknown => self.catcher(status),
-            _ => return,
+        let pages = match self.fw {
+            // The one the client asks for in `Accept`.
+            "salvo" => {
+                vec![self.plain(HTML, text()), self.plain(JSON, salvo_error())]
+            }
+            "rocket" if !r.unknown => vec![self.catcher(status).unwrap_or(unread(None))],
+            _ => return vec![r],
         };
-        *r = Reply {
+        let known = |page| Reply {
             status: Some(status),
-            ..page.unwrap_or(unread(None))
+            ..page
         };
+        pages.into_iter().map(known).collect()
     }
 
     /// What the function with `#[catch(404)]` or `#[catch(default)]` gives.
@@ -192,7 +215,11 @@ impl Handler<'_, '_> {
         let mut seen = Vec::new();
         self.results(&f.body(), &mut seen, 1);
         self.l = outer;
-        let known = |r: &Reply| r.schema.as_ref().is_some_and(|s| !model::is_unknown_schema(s));
+        let known = |r: &Reply| {
+            r.schema
+                .as_ref()
+                .is_some_and(|s| !model::is_unknown_schema(s))
+        };
         let written = seen.into_iter().find(|r| known(r));
         typed.filter(known).or(written)
     }
@@ -255,9 +282,20 @@ impl Handler<'_, '_> {
             });
         };
         match ty.name.as_str() {
-            "Result" | "Future" | "Pin" | "Box" | "HttpResponseHeaders" | "Flash" | "BoxFuture"
-            | "ApiResult" | "Compress" => {
-                let own = self.sink.p.decl(&ty.name, file).filter(|d| d.kind == Kind::Alias);
+            "Result"
+            | "Future"
+            | "Pin"
+            | "Box"
+            | "HttpResponseHeaders"
+            | "Flash"
+            | "BoxFuture"
+            | "ApiResult"
+            | "Compress" => {
+                let own = self
+                    .sink
+                    .p
+                    .decl(&ty.name, file)
+                    .filter(|d| d.kind == Kind::Alias);
                 if let Some(of) = own.and_then(|d| alias(d, ty)) {
                     if of.path != ty.path || of.args != ty.args {
                         return self.typed_reply(&of, depth + 1);
@@ -405,13 +443,19 @@ impl Handler<'_, '_> {
     /// one variant or for all of them.
     pub(super) fn statuses_of(&mut self, ty: &Ty, variant: Option<&str>) -> Vec<Reply> {
         let p = self.sink.p;
-        if let Some(d) = p.decl(&ty.name, self.l.file).cloned() {
-            if d.kind == Kind::Alias {
-                return match alias(&d, ty).filter(|t| t.name != ty.name) {
-                    Some(of) => self.statuses_of(&of, variant),
-                    None => Vec::new(),
-                };
+        let mut ty = ty.clone();
+        // Aliases may stand for each other.
+        for _ in 0..8 {
+            let d = p.decl(&ty.name, self.l.file);
+            match d
+                .filter(|d| d.kind == Kind::Alias)
+                .and_then(|d| alias(d, &ty))
+            {
+                Some(of) => ty = of,
+                None => break,
             }
+        }
+        if let Some(d) = p.decl(&ty.name, self.l.file).cloned() {
             if derives(&d, "ApiResponse") || derives(&d, "Responder") {
                 let all = self.declared(&d, 1);
                 return match variant {
@@ -427,8 +471,16 @@ impl Handler<'_, '_> {
             }
         }
         let names = [
-            "status_code", "into_response", "respond_to", "error_response", "as_response",
-            "status", "write", "render", "into", "from",
+            "status_code",
+            "into_response",
+            "respond_to",
+            "error_response",
+            "as_response",
+            "status",
+            "write",
+            "render",
+            "into",
+            "from",
         ];
         let methods: Vec<Rc<Func>> = names
             .iter()
@@ -451,7 +503,9 @@ impl Handler<'_, '_> {
                 if let E::Branch(_, arms) = &x.e {
                     for arm in arms {
                         let meant = variant.is_none_or(|v| {
-                            show(&arm.pat).split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == v)
+                            show(&arm.pat)
+                                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .any(|w| w == v)
                         });
                         if meant {
                             for b in arm.body.iter() {
@@ -595,14 +649,18 @@ impl Handler<'_, '_> {
                     E::Call(f, _) => !matches!(f.e, E::Dot(Some(_), ..)),
                     _ => false,
                 };
-                let changed = parts.first().is_some_and(|n| self.l.changes.iter().any(|(on, _)| on == n));
+                let changed = parts
+                    .first()
+                    .is_some_and(|n| self.l.changes.iter().any(|(on, _)| on == n));
                 match set.filter(|v| several(v) && !changed) {
                     Some(v) => self.result(&v, out, depth + 1),
                     None => self.push_one(x, out, depth),
                 }
             }
             E::Call(f, args) => {
-                let last = f.path().map(|p| p.rsplit('.').next().unwrap_or("").to_owned());
+                let last = f
+                    .path()
+                    .map(|p| p.rsplit('.').next().unwrap_or("").to_owned());
                 let holds = matches!(last.as_deref(), Some("Ok" | "Some" | "ready" | "ok"));
                 if let ([one], true) = (&args[..], holds) {
                     let before = out.len();
@@ -633,9 +691,9 @@ impl Handler<'_, '_> {
             return false;
         };
         !first.is_empty()
-            && first
-                .iter()
-                .all(|i| self.status(i).is_none() && self.mime_in(i).is_none() && i.path().is_some())
+            && first.iter().all(|i| {
+                self.status(i).is_none() && self.mime_in(i).is_none() && i.path().is_some()
+            })
     }
 
     /// Every answer of a function of the program that is called here.
@@ -655,7 +713,11 @@ impl Handler<'_, '_> {
         let mut all = Vec::new();
         self.results(&f.body(), &mut all, depth + 2);
         self.l = outer;
-        let told = |r: &Reply| r.schema.as_ref().is_some_and(|s| !model::is_unknown_schema(s));
+        let told = |r: &Reply| {
+            r.schema
+                .as_ref()
+                .is_some_and(|s| !model::is_unknown_schema(s))
+        };
         let known = typed.ok.into_iter().find(told);
         if all.is_empty() {
             return known.map(|k| vec![k]);
@@ -687,7 +749,9 @@ impl Handler<'_, '_> {
                 continue;
             }
             let open = f.generics.iter().any(|g| **g == *prm.ty.name)
-                || prm.ty.is(&["Value", "impl", "dyn", "Serialize", "ToSchema", ""]);
+                || prm
+                    .ty
+                    .is(&["Value", "impl", "dyn", "Serialize", "ToSchema", ""]);
             if !open {
                 continue;
             }
@@ -812,7 +876,11 @@ impl Handler<'_, '_> {
             let E::Call(f, args) = &x.e else { continue };
             let E::Dot(_, what, _) = &f.e else { continue };
             let sets = [
-                "set_body", "set_status", "set_content_type", "insert_header", "append_header",
+                "set_body",
+                "set_status",
+                "set_content_type",
+                "insert_header",
+                "append_header",
                 "set_header",
             ];
             if sets.contains(&&**what) {
@@ -989,7 +1057,9 @@ impl Handler<'_, '_> {
                 return Some(r);
             }
             ("Text", "Json") => return Some(self.plain(JSON, model::unknown_schema())),
-            (_, "Json") | ("reply" | "format" | "Json" | "JsonPretty", "json") | ("Body", "from_json") => {
+            (_, "Json")
+            | ("reply" | "format" | "Json" | "JsonPretty", "json")
+            | ("Body", "from_json") => {
                 return Some(self.with_body(JSON, arg.as_ref()?));
             }
             ("format", "empty_json") => return Some(self.plain(JSON, json!({"type": "object"}))),
@@ -1158,8 +1228,14 @@ impl Handler<'_, '_> {
                     })
                     .unwrap_or_default();
                 let errs = [
-                    "Err", "ok_or", "ok_or_else", "map_err", "or_status", "or_not_found",
-                    "status", "or_error",
+                    "Err",
+                    "ok_or",
+                    "ok_or_else",
+                    "map_err",
+                    "or_status",
+                    "or_not_found",
+                    "status",
+                    "or_error",
                 ];
                 if errs.contains(&last.as_str()) {
                     raised.extend(args.iter().map(|a| Rc::clone(&a.v)));
@@ -1226,7 +1302,10 @@ impl Handler<'_, '_> {
                 .or_else(|| last.strip_prefix("for_"))
                 .unwrap_or(last);
             let library = last != helper
-                || matches!(owner, "StatusError" | "reject" | "Error" | "HttpError" | "errors")
+                || matches!(
+                    owner,
+                    "StatusError" | "reject" | "Error" | "HttpError" | "errors"
+                )
                 || (owner.is_empty() && self.fw == "loco");
             if let Some(status) = status_code(helper).filter(|_| library) {
                 // Actix writes the error itself as text.

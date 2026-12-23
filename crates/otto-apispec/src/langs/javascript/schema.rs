@@ -32,8 +32,12 @@ pub(super) fn family_of(pkg: &str) -> Option<Family> {
         p if p == "zod" || p.starts_with("zod/") => Family::Zod,
         "joi" | "@hapi/joi" | "celebrate" | "joi-browser" => Family::Joi,
         "yup" => Family::Yup,
-        "@sinclair/typebox" | "typebox" | "@fastify/type-provider-typebox" | "elysia"
-        | "@feathersjs/typebox" | "@elysiajs/swagger" => Family::TypeBox,
+        "@sinclair/typebox"
+        | "typebox"
+        | "@fastify/type-provider-typebox"
+        | "elysia"
+        | "@feathersjs/typebox"
+        | "@elysiajs/swagger" => Family::TypeBox,
         "valibot" | "superstruct" => Family::Valibot,
         p if p.starts_with("remix/data-schema") || p.starts_with("@remix-run/data-schema") => {
             Family::Valibot
@@ -67,7 +71,10 @@ impl Built {
     }
 
     fn kind(&self) -> &str {
-        self.schema.get("type").and_then(Value::as_str).unwrap_or("")
+        self.schema
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
     }
 
     /// Mark or unmark the properties of an object as required.
@@ -106,7 +113,7 @@ impl Built {
     fn write_required(&mut self, required: Vec<String>) {
         if let Some(map) = self.schema.as_object_mut() {
             if required.is_empty() {
-                map.remove("required");
+                map.shift_remove("required");
             } else {
                 map.insert("required".to_owned(), json!(required));
             }
@@ -157,7 +164,7 @@ impl Built {
         {
             let gone: Vec<String> = props.keys().filter(|k| !keep(k)).cloned().collect();
             for key in gone {
-                props.remove(&key);
+                props.shift_remove(&key);
             }
         }
         self.write_required(required);
@@ -205,6 +212,10 @@ impl Js {
         if depth > MAX_DEPTH {
             return None;
         }
+        self.deeper(None, || self.build_in(val, family, depth))
+    }
+
+    fn build_in(&self, val: &Val, family: Option<Family>, depth: u32) -> Option<Built> {
         match val {
             Val::Map(map) => {
                 if is_json_schema(val) && !matches!(family, Some(Family::Joi | Family::Yup)) {
@@ -341,7 +352,10 @@ impl Js {
         let inner = self.call_func(func, vec![this], None, None);
         let identity = format!("js:lazy:{}:{}", self.module_at(func.module).rel, label);
         let owner = owner_of(&self.module_at(func.module).rel);
-        let (name, new) = self.components.borrow_mut().claim(&identity, &label, &owner);
+        let (name, new) = self
+            .components
+            .borrow_mut()
+            .claim(&identity, &label, &owner);
         if new {
             let schema = self
                 .build(&inner, Some(family), 1)
@@ -387,9 +401,7 @@ impl Js {
             "coerceboolean" | "checkbox" => Built::new(json!({"type": "boolean"})),
             "coercedate" => Built::new(json!({"type": "string", "format": "date-time"})),
             "coercebigint" => Built::new(json!({"type": "integer", "format": "int64"})),
-            "string" | "str" | "trimmed" | "nonempty" => {
-                Built::new(json!({"type": "string"}))
-            }
+            "string" | "str" | "trimmed" | "nonempty" => Built::new(json!({"type": "string"})),
             "number" | "float32" | "float64" | "float" | "numeric" => {
                 Built::new(json!({"type": "number"}))
             }
@@ -470,16 +482,14 @@ impl Js {
                 Built::new(schema)
             }
             "object" | "strictobject" | "looseobject" | "interface" | "form" | "cookie"
-            | "objectstring" | "create" | "type" | "group" | "compile" | "schema" => {
-                match first {
-                    Some(Val::Map(map)) => {
-                        let items = map.items.borrow().clone();
-                        self.table(&items, Some(family), depth + 1)
-                    }
-                    Some(other) => inner(Some(other))?,
-                    None => Built::new(json!({"type": "object"})),
+            | "objectstring" | "create" | "type" | "group" | "compile" | "schema" => match first {
+                Some(Val::Map(map)) => {
+                    let items = map.items.borrow().clone();
+                    self.table(&items, Some(family), depth + 1)
                 }
-            }
+                Some(other) => inner(Some(other))?,
+                None => Built::new(json!({"type": "object"})),
+            },
             "record" | "map" | "partialrecord" | "looserecord" => {
                 let value = args.get(1).or(first);
                 Built::new(json!({
@@ -591,14 +601,7 @@ impl Js {
     }
 
     /// Later calls of a chain.
-    fn refine(
-        &self,
-        family: Family,
-        mut b: Built,
-        name: &str,
-        args: &[Val],
-        depth: u32,
-    ) -> Built {
+    fn refine(&self, family: Family, mut b: Built, name: &str, args: &[Val], depth: u32) -> Built {
         let first = args.first();
         let number = || first.and_then(Val::to_json).filter(Value::is_number);
         let low = name.to_ascii_lowercase();
@@ -666,7 +669,11 @@ impl Js {
                 }
             }
             "allow" | "nulltoundefined" => {
-                if args.iter().flat_map(Val::items).any(|v| matches!(v, Val::Null)) {
+                if args
+                    .iter()
+                    .flat_map(Val::items)
+                    .any(|v| matches!(v, Val::Null))
+                {
                     b.schema = nullable(b.schema);
                 }
             }
@@ -945,11 +952,7 @@ impl Js {
             Some((id, inner)) => (id, Some(inner.to_owned())),
             None => (id, None),
         };
-        let known = self
-            .shared
-            .borrow()
-            .get(&format!("schema:{id}"))
-            .cloned()?;
+        let known = self.shared.borrow().get(&format!("schema:{id}")).cloned()?;
         if let Some(inner) = inner {
             let whole = self.json_schema(&known, 1);
             let mut at = &whole;
@@ -1057,10 +1060,8 @@ impl Js {
                         out.insert("type".to_owned(), json!(kind.to_lowercase()));
                     }
                     other => {
-                        if let Some(schema) = self.type_of_val(other) {
-                            if let Value::Object(more) = schema {
-                                out.extend(more);
-                            }
+                        if let Some(Value::Object(more)) = self.type_of_val(other) {
+                            out.extend(more);
                         }
                     }
                 },
@@ -1110,11 +1111,9 @@ impl Js {
             }
         }
         if out.contains_key("enum") && !out.contains_key("type") {
-            if let Some(kind) = enum_schema(
-                out["enum"].as_array().cloned().unwrap_or_default(),
-            )
-            .get("type")
-            .cloned()
+            if let Some(kind) = enum_schema(out["enum"].as_array().cloned().unwrap_or_default())
+                .get("type")
+                .cloned()
             {
                 out.insert("type".to_owned(), kind);
             }
@@ -1241,17 +1240,29 @@ impl Js {
 
     /// The data a class holds: name, schema, required.
     pub fn class_fields(&self, class: &Rc<Class>) -> Vec<(String, Value, bool)> {
-        self.deeper(Vec::new(), || self.class_fields_in(class))
+        // Once handlers are followed all classes are there.
+        let key = self
+            .following()
+            .then(|| (Rc::as_ptr(class) as usize, self.family_now()));
+        if let Some(known) = key
+            .as_ref()
+            .and_then(|k| self.fields_of.borrow().get(k).cloned())
+        {
+            return known;
+        }
+        let shallow = self.nesting.get() < 20;
+        let out = self.deeper(Vec::new(), || self.class_fields_in(class));
+        if let Some(key) = key.filter(|_| shallow && self.sizes.get() > 0) {
+            self.fields_of.borrow_mut().insert(key, out.clone());
+        }
+        out
     }
 
     fn class_fields_in(&self, class: &Rc<Class>) -> Vec<(String, Value, bool)> {
         let mut out: Vec<(String, Value, bool)> = Vec::new();
         let mut line_up = vec![Rc::clone(class)];
         // Bases first, so that a field of the class itself wins.
-        while let Some(Val::Class(base)) = line_up
-            .last()
-            .and_then(|c| c.bases.first().cloned())
-        {
+        while let Some(Val::Class(base)) = line_up.last().and_then(|c| c.bases.first().cloned()) {
             if line_up.len() > 20 || line_up.iter().any(|c| Rc::ptr_eq(c, &base)) {
                 break;
             }
@@ -1302,7 +1313,10 @@ impl Js {
         match name.rsplit('.').next().unwrap_or(&name) {
             "PartialType" => fields.into_iter().map(|(n, s, _)| (n, s, false)).collect(),
             "RequiredType" => fields.into_iter().map(|(n, s, _)| (n, s, true)).collect(),
-            "PickType" => fields.into_iter().filter(|f| names.contains(&f.0)).collect(),
+            "PickType" => fields
+                .into_iter()
+                .filter(|f| names.contains(&f.0))
+                .collect(),
             "OmitType" => fields
                 .into_iter()
                 .filter(|f| !names.contains(&f.0))
@@ -1355,9 +1369,7 @@ impl Js {
                 if let Some(field) = self.one_field(class, &item, name, &marks) {
                     out.push(field);
                 }
-            } else if item.is("method_definition")
-                && item.field_text("name") == "constructor"
-            {
+            } else if item.is("method_definition") && item.field_text("name") == "constructor" {
                 for param in self.params_of(&item) {
                     let public = param.pattern.parent().is_some_and(|p| {
                         p.kid("accessibility_modifier")
@@ -1445,7 +1457,11 @@ impl Js {
             .any(|a| matches!(a.entry("each"), Some(Val::Bool(true))));
         // With each: true the rule is about the items.
         if each {
-            let items = b.schema.get("items").cloned().unwrap_or_else(unknown_schema);
+            let items = b
+                .schema
+                .get("items")
+                .cloned()
+                .unwrap_or_else(unknown_schema);
             let mut inner = Built::new(items);
             let plain: Vec<Val> = args
                 .iter()
@@ -1457,8 +1473,12 @@ impl Js {
             return None;
         }
         match word {
-            "ApiProperty" | "ApiPropertyOptional" | "ApiResponseProperty" | "Property"
-            | "property" | "Field" => {
+            "ApiProperty"
+            | "ApiPropertyOptional"
+            | "ApiResponseProperty"
+            | "Property"
+            | "property"
+            | "Field" => {
                 if word == "ApiPropertyOptional" {
                     b.required = false;
                 }
@@ -1558,9 +1578,7 @@ impl Js {
             // The class behind an interface or a plain array.
             "Type" | "CollectionOf" | "ArrayOf" => {
                 let schema = self.type_of_val(first?)?;
-                if schema.get("$ref").is_none() {
-                    return None;
-                }
+                schema.get("$ref")?;
                 if b.kind() == "array" {
                     let bare = b.schema.get("items").is_none_or(is_unknown_schema);
                     if bare {
@@ -1622,9 +1640,8 @@ impl Js {
         if matches!(options.entry("isArray"), Some(Val::Bool(true))) && b.kind() != "array" {
             b.schema = json!({"type": "array", "items": b.schema});
         }
-        match options.entry("required") {
-            Some(Val::Bool(needed)) => b.required = needed,
-            _ => {}
+        if let Some(Val::Bool(needed)) = options.entry("required") {
+            b.required = needed;
         }
         if matches!(options.entry("nullable"), Some(Val::Bool(true))) {
             b.schema = nullable(b.schema.clone());
@@ -1684,6 +1701,10 @@ impl Js {
         if let Some(schema) = scalar_schema(val) {
             return schema;
         }
+        self.deeper(unknown_schema(), || self.value_schema_in(val, depth))
+    }
+
+    fn value_schema_in(&self, val: &Val, depth: u32) -> Value {
         match val {
             Val::List(items) => {
                 let parts: Vec<Value> = items
@@ -1782,7 +1803,7 @@ impl Js {
                         match known {
                             Some(mut schema) if !is_unknown_schema(&schema) => {
                                 if let Some(map) = schema.as_object_mut() {
-                                    map.remove("default");
+                                    map.shift_remove("default");
                                 }
                                 schema
                             }
@@ -1810,7 +1831,12 @@ impl Js {
                         let names = self.path_names();
                         let props = names
                             .iter()
-                            .map(|n| (n.clone(), self.value_schema(&self.field(Slot::Path, n), depth + 1)))
+                            .map(|n| {
+                                (
+                                    n.clone(),
+                                    self.value_schema(&self.field(Slot::Path, n), depth + 1),
+                                )
+                            })
                             .collect();
                         // One that the address does not have is not in there.
                         let sure = names
@@ -1938,7 +1964,10 @@ fn ark_text(text: &str) -> Built {
         (">", true, true),
         ("<", false, true),
     ] {
-        if let Some(n) = rest.strip_prefix(sign).and_then(|n| n.trim().parse::<i64>().ok()) {
+        if let Some(n) = rest
+            .strip_prefix(sign)
+            .and_then(|n| n.trim().parse::<i64>().ok())
+        {
             let is_text = b.kind() == "string";
             // More than two characters are at least three.
             let n = match (is_text && open, low) {

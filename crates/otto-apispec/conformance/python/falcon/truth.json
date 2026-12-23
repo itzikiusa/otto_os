@@ -963,7 +963,8 @@
        "type": "object",
        "properties": {
         "litres": {
-         "type": "string"
+         "type": "string",
+         "echo": true
         }
        }
       }

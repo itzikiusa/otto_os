@@ -10,10 +10,14 @@
 //! and because stdin stays open until then, it also ends by itself when the
 //! daemon is gone.
 //!
+//! The security scan has the Go files of a project read the same way
+//! ([`go_routes`]).
+//!
 //! What comes back is JSON nested at most as deep as `serde_json` allows, so
 //! the daemon can walk it without the same danger.
 
 use std::fmt;
+use std::future::Future;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,7 +26,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use otto_apiclient::scripts::{spawn_memory_watchdog, CHILD_EXIT_OOM};
+use otto_apispec::routes::{find_go_routes, may_hold_routes, GoRoutes, GoSource};
 use otto_apispec::{ProgressFn, ReadControl, ReadProgress};
+use otto_core::cancel_signal::CancelSignal;
 use otto_core::{Error, Result};
 use otto_sessions::admission::lower_priority;
 use serde::{Deserialize, Serialize};
@@ -60,9 +66,17 @@ const SPEC: Limits = Limits {
     time: Duration::from_secs(60),
     answer: 64 * 1024 * 1024,
 };
+/// Only the routes are looked for, in one repository of a project.
+const GO_ROUTES: Limits = Limits {
+    time: Duration::from_secs(2 * 60),
+    answer: 64 * 1024 * 1024,
+};
 
 /// Imported files parsed at the same time.
 static SPECS: Semaphore = Semaphore::const_new(2);
+
+/// Repositories whose Go routes are looked for at the same time.
+static GO_READERS: Semaphore = Semaphore::const_new(2);
 
 static HOST: OnceLock<PathBuf> = OnceLock::new();
 
@@ -80,6 +94,8 @@ enum Task {
     },
     /// An OpenAPI file somebody imports.
     Spec(String),
+    /// Go files by their paths in the repository.
+    GoRoutes { root: PathBuf, files: Vec<String> },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -88,6 +104,7 @@ enum Message {
     Progress(ReadProgress),
     Repo(Box<Found>),
     Spec(Value),
+    GoRoutes(GoRoutes),
     /// The reader itself says why there is no result.
     Failed(String),
 }
@@ -101,6 +118,7 @@ enum Fault {
     Slow,
     TooLarge,
     Unreadable,
+    Cancelled,
 }
 
 impl fmt::Display for Fault {
@@ -112,6 +130,7 @@ impl fmt::Display for Fault {
             Fault::Slow => "it took too long",
             Fault::TooLarge => "the result is too large",
             Fault::Unreadable => "the reader gave no usable answer",
+            Fault::Cancelled => "it was cancelled",
         })
     }
 }
@@ -152,6 +171,56 @@ pub(crate) async fn spec(text: String) -> Result<Value> {
     Err(Error::internal_public(format!(
         "Couldn't read this file: {fault}"
     )))
+}
+
+/// Find the routes that `files`, Go files of the repository in `root`,
+/// register. Blocks its thread, so it belongs on one that may block. The error
+/// is the reason in words.
+pub fn go_routes(
+    root: &Path,
+    files: Vec<String>,
+    stop: &CancelSignal,
+) -> std::result::Result<GoRoutes, String> {
+    let task = Task::GoRoutes {
+        root: root.to_path_buf(),
+        files,
+    };
+    let reading = async {
+        let _turn = GO_READERS.acquire().await.map_err(|_| Fault::Start)?;
+        run(task, &GO_ROUTES, Arc::new(|_| {})).await
+    };
+    let fault = match wait_for(reading, stop) {
+        Ok(Message::GoRoutes(found)) => return Ok(found),
+        Ok(Message::Failed(why)) => return Err(why),
+        Ok(_) => Fault::Unreadable,
+        Err(fault) => fault,
+    };
+    Err(fault.to_string())
+}
+
+/// Run a reading from a thread without a runtime. `stop` drops it, which
+/// kills its child.
+fn wait_for(
+    reading: impl Future<Output = std::result::Result<Message, Fault>>,
+    stop: &CancelSignal,
+) -> std::result::Result<Message, Fault> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            tracing::error!(%error, "repository reader: no runtime to wait on");
+            Fault::Start
+        })?;
+    let result = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(Fault::Cancelled),
+            result = reading => result,
+        }
+    });
+    // Without a child the work may still be on a thread of its own.
+    runtime.shutdown_background();
+    result
 }
 
 async fn run(
@@ -215,7 +284,7 @@ async fn in_child(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|error| {
-        tracing::error!(%error, "api from a repository: the reader did not start");
+        tracing::error!(%error, "repository reader: it did not start");
         Fault::Start
     })?;
     if let Some(pid) = child.id() {
@@ -226,7 +295,7 @@ async fn in_child(
         .await
         .unwrap_or(Err(Fault::Slow));
     if let Err(fault) = &result {
-        tracing::warn!(?fault, "api from a repository: the reader gave no result");
+        tracing::warn!(?fault, "repository reader: no result");
     }
     // The answer is here or will not come.
     let _ = child.kill().await;
@@ -258,7 +327,7 @@ async fn converse(
         if read.is_err() || line.last() != Some(&b'\n') {
             drop(stdin);
             let status = child.wait().await.map_err(|_| Fault::Stopped)?;
-            tracing::warn!(%status, "api from a repository: the reader ended early");
+            tracing::warn!(%status, "repository reader: it ended early");
             return Err(match status.code() {
                 Some(CHILD_EXIT_OOM) => Fault::Memory,
                 _ => Fault::Stopped,
@@ -291,6 +360,17 @@ fn work(task: Task, control: &ReadControl) -> Message {
             hide_secrets(&mut spec);
             Message::Spec(spec)
         }),
+        Task::GoRoutes { root, files } => {
+            let sources = files.into_iter().map(|rel| {
+                // The text is kept where routes may be, the rest is read on demand.
+                let text = std::fs::read_to_string(root.join(&rel))
+                    .ok()
+                    .filter(|text| may_hold_routes(text));
+                GoSource { rel, text }
+            });
+            let found = find_go_routes(&root, sources.collect());
+            Ok(Message::GoRoutes(found))
+        }
     };
     result.unwrap_or_else(|e| Message::Failed(e.to_string()))
 }
@@ -366,6 +446,32 @@ mod tests {
         in_child(sh(script), task(), limits, &quiet())
             .await
             .unwrap_err()
+    }
+
+    /// The process id a child wrote to `file`.
+    async fn started(file: &Path) -> String {
+        for _ in 0..200 {
+            let pid = std::fs::read_to_string(file).unwrap_or_default();
+            if pid.ends_with('\n') {
+                return pid.trim().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the reader did not start");
+    }
+
+    async fn assert_ends(pid: &str) {
+        for _ in 0..200 {
+            let alive = Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status();
+            if !alive.await.unwrap().success() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the reader outlived its reading");
     }
 
     #[tokio::test]
@@ -446,28 +552,67 @@ mod tests {
         let script = format!("echo $$ > '{}'; exec /bin/sleep 60", file.display());
         let reading =
             tokio::spawn(async move { in_child(sh(&script), task(), &SHORT, &quiet()).await });
-        let mut pid = String::new();
-        for _ in 0..200 {
-            pid = std::fs::read_to_string(&file).unwrap_or_default();
-            if pid.ends_with('\n') {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(pid.ends_with('\n'), "the reader did not start");
+        let pid = started(&file).await;
         reading.abort();
         assert!(reading.await.unwrap_err().is_cancelled());
-        for _ in 0..200 {
-            let alive = Command::new("/bin/kill")
-                .args(["-0", pid.trim()])
-                .stderr(Stdio::null())
-                .status();
-            if !alive.await.unwrap().success() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("the reader outlived its reading");
+        assert_ends(&pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_scan_kills_its_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec /bin/sleep 60", file.display());
+        let stop = CancelSignal::new();
+        let waiting = {
+            let stop = stop.clone();
+            blocking(move || {
+                let progress = quiet();
+                wait_for(in_child(sh(&script), task(), &SHORT, &progress), &stop)
+            })
+        };
+        let cancel = async {
+            let pid = started(&file).await;
+            stop.cancel();
+            pid
+        };
+        let (result, pid) = tokio::join!(waiting, cancel);
+        assert_eq!(result.unwrap().unwrap_err(), Fault::Cancelled);
+        assert_ends(&pid).await;
+    }
+
+    #[test]
+    fn the_go_routes_of_a_scan_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.com/shop\n").unwrap();
+        let main = r#"package main
+
+import "net/http"
+
+func main() {
+	http.HandleFunc(itemsPath, items)
+}
+
+func items(w http.ResponseWriter, r *http.Request) {}
+"#;
+        std::fs::write(dir.path().join("main.go"), main).unwrap();
+        let paths = "package main\n\nconst itemsPath = \"/items\"\n";
+        std::fs::write(dir.path().join("paths.go"), paths).unwrap();
+        let files = vec!["main.go".to_owned(), "paths.go".to_owned()];
+        let found = go_routes(dir.path(), files, &CancelSignal::new()).unwrap();
+        let routes: Vec<_> = found.routes.iter().map(|r| (&*r.path, &*r.file)).collect();
+        assert_eq!(routes, [("/items", "main.go")]);
+        // They cross the pipe unchanged.
+        let sent = line(&Message::GoRoutes(found.clone())).unwrap();
+        let Ok(Message::GoRoutes(back)) = serde_json::from_slice(&sent) else {
+            panic!("not a result");
+        };
+        assert_eq!(back.routes, found.routes);
+
+        let stop = CancelSignal::new();
+        stop.cancel();
+        let refused = go_routes(dir.path(), Vec::new(), &stop).unwrap_err();
+        assert_eq!(refused, "it was cancelled");
     }
 
     #[tokio::test]

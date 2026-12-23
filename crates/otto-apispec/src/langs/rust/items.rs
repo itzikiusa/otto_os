@@ -4,9 +4,7 @@ use std::rc::Rc;
 
 use crate::langs::tokens::lex::{angle_len, lex, show, split, Dialect, Tok, K};
 use crate::langs::tokens::parse::{attributes, expr, from_crate, params_of};
-use crate::langs::tokens::syn::{
-    Attr, Field, Func, Global, Kind, Program, Ty, TypeDecl, Variant,
-};
+use crate::langs::tokens::syn::{Attr, Field, Func, Global, Kind, Program, Ty, TypeDecl, Variant};
 use crate::langs::tokens::types::{ty, ty_len};
 
 const D: Dialect = Dialect::Rust;
@@ -15,12 +13,29 @@ const D: Dialect = Dialect::Rust;
 pub(crate) fn add_file(p: &mut Program, rel: &str, text: &str) {
     let toks = lex(D, text).toks;
     let file = p.add_file(rel, &toks);
-    let mut items = Items { p, file };
+    let mut items = Items {
+        p,
+        file,
+        globs: Vec::new(),
+    };
     items.list(&toks, &Around::default(), 0);
+    let globs = std::mem::take(&mut items.globs);
+    for module in &globs {
+        for name in known_names(module) {
+            // What the file declares or names itself goes first.
+            let own = p.named(name).any(|f| f.file == file);
+            if !own && !p.imported(file, name) {
+                let mut path = module.clone();
+                path.push(Rc::from(*name));
+                p.import(file, name, path);
+            }
+        }
+    }
 }
 
 /// Take the names a `Cargo.toml` gives its crate for names of the program.
-pub(crate) fn add_crate(p: &mut Program, manifest: &str) {
+pub(crate) fn add_crate(p: &mut Program, rel: &str, manifest: &str) {
+    let folder = rel.trim_end_matches("Cargo.toml");
     let mut part = "";
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -28,7 +43,7 @@ pub(crate) fn add_crate(p: &mut Program, manifest: &str) {
         } else if let ("[package]" | "[lib]", Some((key, value))) = (part, line.split_once('=')) {
             let value = value.trim().trim_matches(['"', '\'']);
             if key.trim() == "name" && !value.is_empty() {
-                p.add_module(value);
+                p.add_home(value, &format!("{folder}src"));
             }
         }
     }
@@ -45,6 +60,23 @@ struct Around {
 struct Items<'p> {
     p: &'p mut Program,
     file: u32,
+    /// Modules of which every name is taken in.
+    globs: Vec<Vec<Rc<str>>>,
+}
+
+/// The names that count in the modules of the frameworks that are usually taken
+/// in as a whole.
+fn known_names(module: &[Rc<str>]) -> &'static [&'static str] {
+    let path: Vec<&str> = module.iter().map(|m| &**m).collect();
+    match path[..] {
+        ["actix_web" | "ntex", "web"] => &[
+            "scope", "resource", "route", "method", "to", "redirect", "get", "post", "put",
+            "patch", "delete", "head", "trace",
+        ],
+        ["actix_web" | "ntex"] => &["web", "guard", "App", "HttpServer", "Scope", "Resource"],
+        ["axum"] => &["routing", "Router"],
+        _ => &[],
+    }
 }
 
 /// The parts of an item before its name.
@@ -132,9 +164,10 @@ fn modifiers(toks: &[Tok], mut i: usize, head: &mut Head) -> usize {
                 1
             }
             Some("unsafe" | "default") => 1,
-            Some("const") if next.is_some_and(|n| {
-                ["fn", "async", "unsafe", "extern"].iter().any(|w| n.is(w))
-            }) =>
+            Some("const")
+                if next.is_some_and(|n| {
+                    ["fn", "async", "unsafe", "extern"].iter().any(|w| n.is(w))
+                }) =>
             {
                 1
             }
@@ -471,10 +504,7 @@ impl Items<'_> {
         let Some(name) = toks.get(at).and_then(Tok::id) else {
             return;
         };
-        let equals = toks
-            .iter()
-            .position(|t| t.is("="))
-            .unwrap_or(toks.len());
+        let equals = toks.iter().position(|t| t.is("=")).unwrap_or(toks.len());
         let typed = toks.get(at + 1).is_some_and(|t| t.is(":"));
         self.p.add_global(Global {
             name: Rc::from(name),
@@ -504,7 +534,10 @@ impl Items<'_> {
             match t.id() {
                 Some("self") if !path.is_empty() => {}
                 Some(_) => path.push(Rc::clone(&t.s)),
-                None if t.is("*") => return,
+                None if t.is("*") => {
+                    self.globs.push(path);
+                    return;
+                }
                 None => {}
             }
         }
@@ -541,7 +574,10 @@ mod tests {
         let sell = p.method("Shop", "sell").expect("sell");
         assert!(sell.has("self") && sell.has("async"));
         assert_eq!(sell.params.len(), 1);
-        assert_eq!(sell.ret.as_ref().map(Ty::show).as_deref(), Some("Result<(),E>"));
+        assert_eq!(
+            sell.ret.as_ref().map(Ty::show).as_deref(),
+            Some("Result<(),E>")
+        );
         let reply = p.method("Error", "into_response").expect("into_response");
         assert!(reply.has("of:IntoResponse"));
         assert!(p.is_a("Error", &["IntoResponse"]));

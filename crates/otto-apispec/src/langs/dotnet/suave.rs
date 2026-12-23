@@ -5,6 +5,7 @@ use crate::langs::oo::common::verb;
 use crate::langs::oo::eval::{CallIn, Frame, Val, Vm};
 use crate::langs::oo::handler::{empty, mime_named, untold, with_body, HTML, TEXT};
 use crate::langs::oo::ir::Type;
+use crate::langs::oo::room::spent;
 use crate::langs::oo::routes::{text, Dialect, Origin, Web};
 use crate::model::{unknown_schema, Place, Scheme};
 
@@ -182,6 +183,9 @@ struct Walk<'a, 'v> {
 impl Walk<'_, '_> {
     /// Follow a chain; its next part is the last of `todo`.
     fn go(&self, w: &mut Web<'_>, mut todo: Vec<Val>, mut st: State) {
+        if spent() {
+            return;
+        }
         while let Some(val) = todo.pop() {
             if let Val::Any(list) = &val {
                 for one in list {
@@ -284,6 +288,9 @@ impl Walk<'_, '_> {
 
     /// Run one part for the request that is being read.
     fn run(&self, w: &mut Web<'_>, val: &Val, mime: Option<&str>) {
+        if spent() {
+            return;
+        }
         if let Val::Any(list) = val {
             ways(w, list, |w, one| self.run(w, one, mime));
             return;

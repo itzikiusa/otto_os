@@ -17,15 +17,25 @@ use self::host::{imported, ZigHost};
 use self::schema::Zig;
 use super::tokens::eval::{Guard, Hit, Interp};
 use super::tokens::generic;
+use super::tokens::lex::Tok;
 use super::tokens::out::{
     add_body, add_hints, add_param, add_reply, binary, combine, describe, empty, param,
-    placeholders, reply, settle, template, text, unread, Login, Sink, Style, BYTES, HTML, JSON, TEXT,
+    placeholders, reply, settle, template, text, unread, Login, Sink, Style, BYTES, HTML, JSON,
+    TEXT,
 };
 use super::tokens::scan::{fill, Scan};
 use super::tokens::syn::{Func, Program, Ty};
 use super::tokens::value::{Rec, V};
 use super::{Found, LanguageReader, RepoFiles};
 use crate::model::{Op, Place, Request};
+
+/// Words of a source that show which framework it uses.
+const USED: &[(&str, &str)] = &[
+    ("httpz", "http.zig"),
+    ("zap", "Zap"),
+    ("jetzig", "Jetzig"),
+    ("tokamak", "Tokamak"),
+];
 
 pub(crate) struct ZigReader;
 
@@ -56,7 +66,12 @@ impl LanguageReader for ZigReader {
 fn own(rel: &str) -> bool {
     let mut dirs = rel.split('/').rev();
     dirs.next() != Some("build.zig")
-        && !dirs.any(|d| matches!(d, "zig-cache" | ".zig-cache" | "zig-out" | "zig-pkg" | "deps"))
+        && !dirs.any(|d| {
+            matches!(
+                d,
+                "zig-cache" | ".zig-cache" | "zig-out" | "zig-pkg" | "deps"
+            )
+        })
 }
 
 pub(crate) fn read_program(p: &Program, pages: &[&str]) -> Found {
@@ -77,7 +92,11 @@ pub(crate) fn read_program(p: &Program, pages: &[&str]) -> Found {
             page: views::page(p, &view.f, pages),
             ..read_as(&view.f, view.formats)
         };
-        let logins = view.before.iter().map(|f| sink.login_in(&f.name, &[&f.src])).collect();
+        let logins = view
+            .before
+            .iter()
+            .map(|f| sink.login_in(&f.name, &[&f.src]))
+            .collect();
         details(&mut sink, &mut op, &view.f, &methods, logins, &how);
         for first in &view.before {
             let how = ZigBody {
@@ -109,6 +128,7 @@ pub(crate) fn read_program(p: &Program, pages: &[&str]) -> Found {
         }
         sink.add(&op, &raw.methods);
     }
+    sink.nothing(USED);
     sink.found
 }
 
@@ -176,9 +196,100 @@ fn details(
 }
 
 fn operation(sink: &mut Sink<'_>, hit: &Hit, pages: &[&str]) {
-    let Some(mut whole) = sink.path_of(hit) else {
+    let Some(whole) = sink.path_of(hit) else {
         return;
     };
+    let ends = hit.fw == "zap" && hit.route.extra.rec("endpoint").is_some();
+    let f = hit.route.handler.fun().filter(|_| ends);
+    let Some(one) = f.and_then(|f| one_below(sink.p, f)) else {
+        operation_at(sink, hit, pages, whole, None);
+        return;
+    };
+    // An endpoint of Zap gets everything below its path.
+    let below = format!("{}/{{{}}}", whole.trim_end_matches('/'), one.name);
+    if !one.only {
+        operation_at(sink, hit, pages, whole, None);
+    }
+    operation_at(sink, hit, pages, below, Some(&one));
+}
+
+/// The value a handler cuts from the end of the path.
+struct One {
+    name: String,
+    ty: Option<Ty>,
+    file: u32,
+    /// Without it the handler does nothing.
+    only: bool,
+}
+
+fn one_below(p: &Program, f: &Func) -> Option<One> {
+    // `path[self.path.len + 1 ..]`
+    fn cuts(toks: &[Tok]) -> bool {
+        toks.iter().any(|t| {
+            let kids = t.kids();
+            let len = kids.iter().position(|k| k.is("len"));
+            let after = len.and_then(|i| kids.get(i + 1..)).unwrap_or(&[]);
+            let one = t.group("[") && after.len() == 3 && after[0].is("+") && after[2].is("..");
+            one && &*after[1].s == "1" || cuts(kids)
+        })
+    }
+    fn words<'t>(toks: &'t [Tok], out: &mut Vec<&'t str>) {
+        for t in toks {
+            out.extend(t.id());
+            words(t.kids(), out);
+        }
+    }
+    /// The name a value gets: `if (self.numberOf(path)) |number|`.
+    fn kept(toks: &[Tok], by: &str) -> Option<String> {
+        toks.iter().enumerate().find_map(|(i, t)| {
+            let mut inner = Vec::new();
+            words(t.kids(), &mut inner);
+            if !inner.contains(&by) {
+                return None;
+            }
+            let bar = |i: usize| toks.get(i).is_some_and(|t| t.is("|"));
+            let name = toks.get(i + 2).and_then(Tok::id);
+            let here = name.filter(|_| t.group("(") && bar(i + 1) && bar(i + 3));
+            here.map(str::to_owned).or_else(|| kept(t.kids(), by))
+        })
+    }
+    /// Whether the path is also compared as a whole.
+    fn compares(toks: &[Tok]) -> bool {
+        toks.iter().enumerate().any(|(i, t)| {
+            t.is("eql") || t.is("==") && i > 0 && toks[i - 1].is("len") || compares(t.kids())
+        })
+    }
+    let only = !compares(&f.src);
+    if cuts(&f.src) {
+        return Some(One {
+            name: "id".to_owned(),
+            ty: None,
+            file: f.file,
+            only,
+        });
+    }
+    let mut all = Vec::new();
+    words(&f.src, &mut all);
+    all.iter().find_map(|word| {
+        let by = p
+            .named(word)
+            .find(|g| g.file == f.file && g.owner == f.owner && cuts(&g.src))?;
+        Some(One {
+            name: kept(&f.src, word).unwrap_or_else(|| "id".to_owned()),
+            ty: by.ret.as_ref().map(|t| t.inside(&["!", "?"]).clone()),
+            file: by.file,
+            only,
+        })
+    })
+}
+
+fn operation_at(
+    sink: &mut Sink<'_>,
+    hit: &Hit,
+    pages: &[&str],
+    mut whole: String,
+    one: Option<&One>,
+) {
     let route = &hit.route;
     // Tokamak reads the query into a value when the path ends like this.
     let asks = hit.fw == "tokamak" && whole.ends_with('?');
@@ -233,7 +344,14 @@ fn operation(sink: &mut Sink<'_>, hit: &Hit, pages: &[&str]) {
             unknown(&mut op);
         }
     }
-    if hit.fw == "zap" && route.extra.rec("endpoint").is_some() {
+    if let Some(one) = one {
+        let schema = match &one.ty {
+            Some(ty) => sink.schema(ty, one.file),
+            None => text(),
+        };
+        op.params.retain(|p| p.name != one.name);
+        add_param(&mut op.params, param(Place::Path, &one.name, schema, true));
+    } else if hit.fw == "zap" && route.extra.rec("endpoint").is_some() {
         op.notes
             .push("Every path that starts with this one reaches the same function.".to_owned());
     }

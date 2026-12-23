@@ -8,14 +8,27 @@
 //! every handler is followed once per route.
 
 mod around;
+#[cfg(test)]
+mod cases;
 mod colander;
 mod columns;
+mod config;
 mod converters;
+mod directives;
 mod django;
+#[cfg(test)]
+mod django_cases;
+#[cfg(test)]
+mod django_shapes;
 mod drf;
 mod dto;
 mod eval;
+mod extensions;
+mod files;
 mod forms;
+#[cfg(test)]
+mod found_cases;
+mod hooks;
 mod hosts;
 mod interp;
 pub(super) mod lines;
@@ -27,34 +40,37 @@ mod ninja;
 mod ops;
 mod params;
 mod paths;
+mod patterns;
 mod project;
 mod pyramid;
+#[cfg(test)]
+mod pyramid_shapes;
 mod replies;
 mod request;
 mod routers;
+mod settings;
 mod stores;
-mod traversal;
-#[cfg(test)]
-mod django_cases;
 #[cfg(test)]
 mod tests;
+mod traversal;
 mod types;
 mod versions;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::script::graph::{flatten, Entry};
+use super::script::graph::{flatten, roots, told_again, Entry};
+use super::script::silent::{silent, PYTHON};
 use super::script::value::{Func, Val};
-use super::script::{on_large_stack, Sources};
+use super::script::{on_large_stack, unanswered, without_dead_ends, Sources};
 use super::{Found, LanguageReader, RepoFiles};
 use crate::ast::Nd;
 use crate::model::Op;
 use interp::{Given, Py};
-use project::{Module, Project};
+use project::{Module, Project, Target};
 use routers::{method_list, verb};
 
 pub(crate) struct PythonReader;
@@ -62,23 +78,87 @@ pub(crate) struct PythonReader;
 /// Words in files that may register routes. Everything they import is loaded
 /// with them.
 const HINTS: &[&str] = &[
-    "flask", "quart", "fastapi", "starlette", "django", "rest_framework", "aiohttp", "tornado",
-    "sanic", "falcon", "bottle", "litestar", "starlite", "ninja", "pyramid", "cornice",
-    "apiflask", "urlpatterns", ".route(", ".add_route(", ".add_url_rule(", ".include_router(",
-    "@get(", "@post(", "@route(", "robyn", "blacksheep", "responder", "microdot", "emmett",
+    "flask",
+    "quart",
+    "fastapi",
+    "starlette",
+    "django",
+    "rest_framework",
+    "aiohttp",
+    "tornado",
+    "sanic",
+    "falcon",
+    "bottle",
+    "litestar",
+    "starlite",
+    "ninja",
+    "pyramid",
+    "cornice",
+    "apiflask",
+    "urlpatterns",
+    ".route(",
+    ".add_route(",
+    ".add_url_rule(",
+    ".include_router(",
+    "@get(",
+    "@post(",
+    "@route(",
+    "robyn",
+    "blacksheep",
+    "responder",
+    "microdot",
+    "emmett",
 ];
 
 /// Names of what an application is made with.
 const APPS: &[&str] = &[
-    "Application", "FastAPI", "Flask", "Quart", "APIFlask", "OpenAPI", "Starlette", "Sanic",
-    "Litestar", "Starlite", "Bottle", "Configurator", "NinjaAPI", "RouterApplication",
+    "Application",
+    "FastAPI",
+    "Flask",
+    "Quart",
+    "APIFlask",
+    "OpenAPI",
+    "Starlette",
+    "Sanic",
+    "Litestar",
+    "Starlite",
+    "Bottle",
+    "Configurator",
+    "NinjaAPI",
+    "RouterApplication",
 ];
 
 /// Things whose methods are named like those of HTTP and that make requests.
 const CLIENTS: &[&str] = &[
-    "requests", "client", "session", "httpx", "http", "_client", "_session", "test_client", "cache",
-    "redis", "db", "s", "response", "resp", "params", "headers", "data", "config", "environ",
-    "kwargs", "args", "query", "cookies", "form", "json", "conn", "queue", "self", "api_client",
+    "requests",
+    "client",
+    "session",
+    "httpx",
+    "http",
+    "_client",
+    "_session",
+    "test_client",
+    "cache",
+    "redis",
+    "db",
+    "s",
+    "response",
+    "resp",
+    "params",
+    "headers",
+    "data",
+    "config",
+    "environ",
+    "kwargs",
+    "args",
+    "query",
+    "cookies",
+    "form",
+    "json",
+    "conn",
+    "queue",
+    "self",
+    "api_client",
 ];
 
 impl LanguageReader for PythonReader {
@@ -95,9 +175,45 @@ impl LanguageReader for PythonReader {
         wanted.extend(repo.paths().filter(|rel| {
             let name = rel.rsplit('/').next().unwrap_or(rel);
             let more = rel.contains("requirements") && rel.ends_with(".txt");
-            versions::NAMING.contains(&name) && !name.ends_with(".py") || more
+            versions::NAMING.contains(&name) && !name.ends_with(".py")
+                || more
+                || super::script::settings::is_env_file(rel)
+                || settings::is_ini(rel)
         }));
-        let sources = Sources::load(repo, &wanted);
+        let mut sources = Sources::load(repo, &wanted);
+        super::script::aside::bring_in(
+            repo,
+            &mut sources,
+            &["py"],
+            "/__init__",
+            super::script::aside::named_py,
+        );
+        // A scan of the package takes every module of it, whatever its name.
+        if sources
+            .texts
+            .values()
+            .any(|t| t.contains(".scan(") && t.contains("onfig"))
+        {
+            let inside = |rel: &str| {
+                let mut dir = crate::langs::script::dir_of(rel);
+                let mut packages = 0;
+                while repo.contains(&format!("{dir}/__init__.py")) {
+                    packages += 1;
+                    dir = crate::langs::script::dir_of(dir);
+                }
+                packages > 1
+                    && !rel
+                        .split('/')
+                        .any(|p| p.contains("test") || p == "node_modules")
+            };
+            let more: Vec<&str> = repo
+                .paths()
+                .filter(|rel| {
+                    rel.ends_with(".py") && !sources.texts.contains_key(*rel) && inside(rel)
+                })
+                .collect();
+            sources.texts.extend(Sources::load(repo, &more).texts);
+        }
         let cancel = repo.cancel_flag();
         on_large_stack(move || read_sources(sources, cancel))
     }
@@ -108,7 +224,9 @@ pub(crate) fn read_sources(mut sources: Sources, cancel: Arc<AtomicBool>) -> Fou
     let py = Py::new(Project::new(sources), cancel);
     py.django_start();
     let loaded = load_all(&py);
+    py.pyramid_mains(&loaded);
     run_rest(&py, &loaded);
+    py.complete.set(true);
     django_rest(&py, &loaded);
     py.pyramid_finish();
     let routers = py.routers.borrow().clone();
@@ -121,11 +239,11 @@ pub(crate) fn read_sources(mut sources: Sources, cancel: Arc<AtomicBool>) -> Fou
     let known = handlers_of(&py);
     unmounted(&py);
     ops.extend(tables(&py, &loaded, &known));
-    unread(&py, &loaded);
-    finish(py, ops)
+    let kept = unread(&py, &loaded, &known);
+    finish(py, ops, kept)
 }
 
-fn finish(py: Py, mut ops: Vec<Op>) -> Found {
+fn finish(py: Py, mut ops: Vec<Op>, kept: Vec<(String, u32)>) -> Found {
     py.join_sides(&mut ops);
     let mut seen = HashSet::new();
     let ops: Vec<Op> = ops
@@ -141,16 +259,22 @@ fn finish(py: Py, mut ops: Vec<Op>) -> Found {
             ))
         })
         .collect();
-    let places: HashSet<(&str, u32)> = ops.iter().map(|o| (o.file.as_str(), o.line)).collect();
     let mut needs = py.needs.take();
     let mut settled = py.known_places();
+    settled.extend(kept);
     settled.extend(py.sockets().into_iter().map(|(_, place)| place));
-    needs.retain(|n| !places.contains(&(n.file.as_str(), n.line)));
+    unanswered(&mut needs, &ops);
     let mut notes: Vec<String> = py.notes.take().into_iter().collect();
-    let truncated = py.stopped.get();
-    if truncated {
-        notes.push("The code runs longer than the reader follows it.".to_owned());
-    }
+    let truncated = cut_short(&py, &needs, &mut notes);
+    let told: Vec<&str> = ops
+        .iter()
+        .map(|o| o.file.as_str())
+        .chain(needs.iter().map(|n| n.file.as_str()))
+        .chain(settled.iter().map(|(rel, _)| rel.as_str()))
+        .collect();
+    let quiet = silent(&py.project.sources, PYTHON, true, &told);
+    needs.extend(quiet);
+    let ops = without_dead_ends(ops, &mut notes, &mut settled);
     Found {
         ops,
         components: py.components.take(),
@@ -161,9 +285,132 @@ fn finish(py: Py, mut ops: Vec<Op>) -> Found {
     }
 }
 
+/// Whether code that may hold routes ran for longer than it is followed. Every
+/// place where that happened is said.
+fn cut_short(py: &Py, needs: &[crate::NeedsLook], notes: &mut Vec<String>) -> bool {
+    let places = py.stopped.take();
+    if places.is_empty() {
+        return false;
+    }
+    notes.push(crate::langs::script::fuel::told(&places));
+    let reached = py.reached.borrow();
+    let modules = py.modules.borrow();
+    places.iter().any(|(rel, _)| {
+        needs.iter().any(|n| n.file == *rel)
+            || reached
+                .iter()
+                .any(|(id, _)| modules.get(*id).is_some_and(|m| m.rel == *rel))
+    })
+}
+
 /// Load every module that may have to do with routes.
+/// Files that import one of these: Service().run() may stand in a file that
+/// names no library at all.
+fn starters(py: &Py, wanted: &[String]) -> Vec<String> {
+    let mut servers: HashSet<String> = wanted.iter().cloned().collect();
+    let rest: Vec<(&String, Vec<(usize, String)>)> = py
+        .project
+        .sources
+        .texts
+        .iter()
+        .filter(|(rel, _)| {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            rel.ends_with(".py")
+                && !rel.starts_with('%')
+                && !rel.contains("/migrations/")
+                && !matches!(
+                    name,
+                    "setup.py" | "conftest.py" | "manage.py" | "noxfile.py" | "fabfile.py"
+                )
+                && !servers.contains(*rel)
+        })
+        .map(|(rel, text)| (rel, sources_named(text)))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    // Each round goes one import further out.
+    for _ in 0..4 {
+        let found: Vec<String> = rest
+            .iter()
+            .filter(|(rel, _)| !servers.contains(*rel))
+            .filter(|(rel, named)| {
+                named.iter().any(|(level, dotted)| {
+                    matches!(py.project.resolve(dotted, *level, rel), Target::File(f) if servers.contains(&f))
+                })
+            })
+            .map(|(rel, _)| (*rel).clone())
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        servers.extend(found.iter().cloned());
+        out.extend(found);
+    }
+    out
+}
+
+/// What a text imports: the dots in front and the dotted name, for the module
+/// and for each name taken from it.
+fn sources_named(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let mut add = |name: &str| {
+            let plain = name.trim_start_matches('.');
+            out.push((name.len() - plain.len(), plain.to_owned()));
+        };
+        if let Some(rest) = line.strip_prefix("from ") {
+            let Some((module, names)) = rest.split_once(" import ") else {
+                continue;
+            };
+            let module = module.trim();
+            add(module);
+            for name in names.trim_matches(['(', ')', ' ']).split(',') {
+                let name = name.split_whitespace().next().unwrap_or("");
+                if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    add(&format!(
+                        "{module}{}{name}",
+                        if module.ends_with('.') { "" } else { "." }
+                    ));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("import ") {
+            for name in rest.split(',') {
+                add(name.split_whitespace().next().unwrap_or(""));
+            }
+        }
+    }
+    out
+}
+
+/// The application and its route modules may import each other, and then it
+/// matters where the program starts: at the file that runs the application, or
+/// else at the one that makes it.
+fn start_rank(text: &str) -> u8 {
+    const RUNS: &[&str] = &["app.run(", "uvicorn.run(", "run_app(", "hypercorn"];
+    const MAKES: &[&str] = &[
+        "FastAPI(",
+        "Flask(",
+        "Quart(",
+        "Sanic(",
+        "Starlette(",
+        "Litestar(",
+        "Bottle(",
+        "falcon.App(",
+        "falcon.asgi.App(",
+        "falcon.API(",
+        "web.Application(",
+    ];
+    if RUNS.iter().any(|w| text.contains(w)) {
+        0
+    } else if MAKES.iter().any(|w| text.contains(w)) {
+        1
+    } else {
+        2
+    }
+}
+
 fn load_all(py: &Py) -> Vec<Rc<Module>> {
-    let wanted: Vec<String> = py
+    let mut wanted: Vec<String> = py
         .project
         .sources
         .texts
@@ -174,11 +421,20 @@ fn load_all(py: &Py) -> Vec<Rc<Module>> {
                 return false;
             }
             let aside = rel.contains("/migrations/")
-                || matches!(name, "setup.py" | "conftest.py" | "manage.py" | "noxfile.py" | "fabfile.py");
-            !aside && HINTS.iter().any(|h| text.contains(h))
+                || matches!(
+                    name,
+                    "setup.py" | "conftest.py" | "manage.py" | "noxfile.py" | "fabfile.py"
+                );
+            !aside && py.project.carried(rel).is_none() && HINTS.iter().any(|h| text.contains(h))
         })
         .map(|(rel, _)| rel.clone())
         .collect();
+    let more = starters(py, &wanted);
+    wanted.extend(more);
+    wanted.sort_by_cached_key(|rel| {
+        let text = py.project.sources.texts.get(rel);
+        (text.map_or(2, |t| start_rank(t)), rel.clone())
+    });
     for rel in &wanted {
         py.load(rel);
     }
@@ -194,8 +450,13 @@ fn django_rest(py: &Py, modules: &[Rc<Module>]) {
         let Some(list) = module.scope.get("urlpatterns") else {
             continue;
         };
-        let used = py.shared.borrow().contains_key(&format!("django:used:{}", module.id));
-        if used || list.items().is_empty() {
+        let used = py
+            .shared
+            .borrow()
+            .contains_key(&format!("django:used:{}", module.id));
+        // A table of Tornado may have the same name: every line is a tuple.
+        let table = list.items().iter().all(|i| matches!(i, Val::List(_)));
+        if used || table {
             continue;
         }
         if settings {
@@ -219,7 +480,8 @@ fn callee(call: &Nd) -> Option<(String, String)> {
     if of.is("attribute") {
         return Some((of.field_text("object"), of.field_text("attribute")));
     }
-    of.is("identifier").then(|| (String::new(), of.text().to_owned()))
+    of.is("identifier")
+        .then(|| (String::new(), of.text().to_owned()))
 }
 
 /// Whether a call has the form of a route, by its text alone.
@@ -228,22 +490,30 @@ fn route_shape(call: &Nd) -> bool {
         return false;
     };
     let last = object.rsplit('.').next().unwrap_or(&object);
-    let args = call.field("arguments").map(|a| a.kids()).unwrap_or_default();
+    let args = call
+        .field("arguments")
+        .map(|a| a.kids())
+        .unwrap_or_default();
     let path = args.first().is_some_and(|a| {
         a.is("string") && {
-            let text = a.text().trim_start_matches(['r', 'f', 'b', 'u']).trim_matches(['"', '\'']);
+            let text = a
+                .text()
+                .trim_start_matches(['r', 'f', 'b', 'u'])
+                .trim_matches(['"', '\'']);
             text.starts_with('/') || text.is_empty()
         }
     });
     // @app.get("/x"), app.get("/x")(show)
     let on_top = call.parent().is_some_and(|p| {
-        p.is("decorator") || p.is("call") && p.field("function").is_some_and(|f| f.id() == call.id())
+        p.is("decorator")
+            || p.is("call") && p.field("function").is_some_and(|f| f.id() == call.id())
     });
     if object.is_empty() {
         return on_top && path && (verb(&name).is_some() || name == "route");
     }
     if verb(&name).is_some() {
-        return path && (on_top || args.len() > 1 && !CLIENTS.contains(&last) && holds_handler(&args));
+        return path
+            && (on_top || args.len() > 1 && !CLIENTS.contains(&last) && holds_handler(&args));
     }
     match name.as_str() {
         "route" | "api_route" => path && (on_top || args.len() > 1),
@@ -261,8 +531,102 @@ fn holds_handler(args: &[Nd]) -> bool {
         .any(|a| matches!(a.kind(), "identifier" | "attribute" | "lambda"))
 }
 
-fn makes_app(call: &Nd) -> bool {
-    callee(call).is_some_and(|(_, name)| APPS.contains(&name.as_str()))
+fn makes_app(call: &Nd, own: &HashSet<String>) -> bool {
+    callee(call).is_some_and(|(_, name)| APPS.contains(&name.as_str()) || own.contains(&name))
+}
+
+/// Classes of the repository that are an application of a framework.
+fn own_apps(modules: &[Rc<Module>]) -> HashSet<String> {
+    const FRAMEWORKS: &[&str] = &[
+        "tornado",
+        "aiohttp",
+        "flask",
+        "quart",
+        "fastapi",
+        "starlette",
+        "sanic",
+        "litestar",
+        "bottle",
+        "ninja",
+    ];
+    let mut out: HashSet<String> = HashSet::new();
+    for _ in 0..3 {
+        let before = out.len();
+        for module in modules {
+            let text = module.root.text();
+            for class in module.root.all("class_definition") {
+                let above = class
+                    .field("superclasses")
+                    .map(|s| s.kids())
+                    .unwrap_or_default();
+                let is_app = above.iter().any(|base| {
+                    let name = base.text().rsplit('.').next().unwrap_or("").to_owned();
+                    // Other libraries have an Application as well.
+                    out.contains(&name)
+                        || APPS.contains(&name.as_str())
+                            && FRAMEWORKS.iter().any(|f| text.contains(f))
+                });
+                if is_app {
+                    out.insert(class.field_text("name"));
+                }
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
+/// Functions of the repository that add a route for whoever calls them, such as
+/// register_view(blueprint, ["/logout"], view).
+fn helpers(modules: &[Rc<Module>]) -> HashSet<String> {
+    let mut names: HashSet<String> = HashSet::new();
+    // A helper may be used by another one.
+    for _ in 0..3 {
+        let before = names.len();
+        for module in modules {
+            for call in module.root.all("call") {
+                let Some((_, name)) = callee(&call) else {
+                    continue;
+                };
+                let adds = matches!(
+                    name.as_str(),
+                    "add_url_rule" | "add_api_route" | "add_route" | "add_resource" | "add_view"
+                ) || names.contains(&name);
+                let mut at = call.parent();
+                while let Some(nd) = at.filter(|_| adds) {
+                    if nd.is("function_definition") {
+                        // The path comes from outside.
+                        let own = nd.field_text("name");
+                        let given = nd.field("parameters").map(|p| p.kids().len()).unwrap_or(0) > 1;
+                        if given && !own.starts_with("__") {
+                            names.insert(own);
+                        }
+                        break;
+                    }
+                    at = nd.parent();
+                }
+            }
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+    names
+}
+
+/// Whether a call hands a path to one of these helpers.
+fn helped(call: &Nd, helpers: &HashSet<String>) -> bool {
+    callee(call).is_some_and(|(_, name)| helpers.contains(&name))
+        && call.field("arguments").is_some_and(|list| {
+            list.all("string").iter().any(|s| {
+                s.text()
+                    .trim_start_matches(['r', 'f', 'b', 'u'])
+                    .trim_matches(['"', '\''])
+                    .starts_with('/')
+            })
+        })
 }
 
 fn is_reached(py: &Py, call: &Nd) -> bool {
@@ -275,11 +639,24 @@ fn is_reached(py: &Py, call: &Nd) -> bool {
 
 /// Run functions that hold routes and that nothing called.
 fn run_rest(py: &Py, modules: &[Rc<Module>]) {
+    let helpers = helpers(modules);
+    let own = own_apps(modules);
     // What makes the application goes first: it calls the others.
     for apps in [true, false] {
+        if !apps {
+            for (module, outer) in starts(py, modules) {
+                if !py.ran.borrow().contains(&outer.id()) {
+                    run(py, &module, &outer);
+                }
+            }
+        }
         for module in modules {
             for call in module.root.all("call") {
-                let wanted = if apps { makes_app(&call) } else { route_shape(&call) };
+                let wanted = if apps {
+                    makes_app(&call, &own)
+                } else {
+                    route_shape(&call) || helped(&call, &helpers)
+                };
                 if !wanted || !apps && is_reached(py, &call) {
                     continue;
                 }
@@ -301,19 +678,107 @@ fn run_rest(py: &Py, modules: &[Rc<Module>]) {
     }
 }
 
+/// The function around a place, and the one outside of all.
+fn around(at: &Nd) -> Option<(Nd, Nd)> {
+    let mut found: Option<(Nd, Nd)> = None;
+    let mut up = at.parent();
+    while let Some(nd) = up {
+        if nd.is("function_definition") {
+            found = Some((found.map_or_else(|| nd.clone(), |f| f.0), nd.clone()));
+        }
+        up = nd.parent();
+    }
+    found
+}
+
+/// Where the code begins that leads to routes nobody registered so far: from
+/// the function with the route to those that call it, up to the ones that
+/// nothing in the repository calls.
+fn starts(py: &Py, modules: &[Rc<Module>]) -> Vec<(Rc<Module>, Nd)> {
+    let mut wanted: HashSet<String> = HashSet::new();
+    let mut callers: HashMap<String, Vec<(Rc<Module>, Nd, String)>> = HashMap::new();
+    // A class is called by its own name.
+    let name_of = |func: &Nd| {
+        let name = func.field_text("name");
+        let class = || {
+            let mut up = func.parent();
+            while let Some(nd) = up {
+                if nd.is("class_definition") {
+                    return Some(nd.field_text("name"));
+                }
+                up = nd.parent();
+            }
+            None
+        };
+        if name == "__init__" {
+            class().unwrap_or(name)
+        } else {
+            name
+        }
+    };
+    for module in modules {
+        for call in module.root.all("call") {
+            let Some((inner, outer)) = around(&call) else {
+                continue;
+            };
+            if route_shape(&call) && !is_reached(py, &call) {
+                wanted.insert(name_of(&inner));
+            }
+            if let Some((_, name)) = callee(&call) {
+                let from = name_of(&inner);
+                callers
+                    .entry(name)
+                    .or_default()
+                    .push((Rc::clone(module), outer, from));
+            }
+        }
+    }
+    let mut out: Vec<(Rc<Module>, Nd)> = Vec::new();
+    let mut seen: HashSet<String> = wanted.clone();
+    let mut next: Vec<String> = wanted.into_iter().collect();
+    next.sort();
+    for _ in 0..8 {
+        let mut above = Vec::new();
+        for name in &next {
+            for (module, outer, from) in callers.get(name).into_iter().flatten() {
+                let first = seen.insert(from.clone());
+                if first {
+                    above.push(from.clone());
+                }
+                let top = !callers.contains_key(from) && !from.starts_with("test");
+                if first && top && out.len() < 40 {
+                    out.push((Rc::clone(module), outer.clone()));
+                }
+            }
+        }
+        if above.is_empty() {
+            break;
+        }
+        next = above;
+    }
+    out
+}
+
 fn run(py: &Py, module: &Rc<Module>, outer: &Nd) {
     let name = outer.field_text("name");
     let class = {
         let classes = py.classes.borrow();
         classes
             .iter()
-            .find(|c| c.methods.borrow().iter().any(|(_, f)| f.nd.id() == outer.id()))
+            .find(|c| {
+                c.methods
+                    .borrow()
+                    .iter()
+                    .any(|(_, f)| f.nd.id() == outer.id())
+            })
             .cloned()
     };
     if let Some(class) = class {
         let owner = py.stand_in(&class);
         if name != "__init__" {
-            py.call_method(&owner, &name, Given::default(), None);
+            py.entry(outer, || {
+                py.call_method(&owner, &name, Given::default(), None)
+            });
         }
         return;
     }
@@ -330,7 +795,7 @@ fn run(py: &Py, module: &Rc<Module>, outer: &Nd) {
             props: RefCell::new(Vec::new()),
         }),
     };
-    py.call_func(&func, Given::default(), None, None);
+    py.entry(outer, || py.call_func(&func, Given::default(), None, None));
 }
 
 // ----- What was registered -----
@@ -338,15 +803,29 @@ fn run(py: &Py, module: &Rc<Module>, outer: &Nd) {
 fn applications(py: &Py) -> Vec<Op> {
     py.start_apps();
     let routers = py.routers.borrow().clone();
-    let roots: Vec<_> = routers
-        .into_iter()
-        .filter(|r| r.is_app && !r.data.borrow().mounted)
-        .collect();
-    py.learn_stores(&roots);
+    let roots = roots(&routers);
+    let all = match py.learn_stores(&roots) {
+        Some(all) => all,
+        None => roots.iter().map(|r| py.routes_of(r)).collect(),
+    };
     let mut out = Vec::new();
-    for router in &roots {
-        out.extend(py.routes_of(router));
+    let mut loose = Vec::new();
+    for (router, found) in roots.iter().zip(all) {
+        let found = py.by_versions(router, found);
+        if router.framework == "generic" {
+            loose.extend(found);
+        } else {
+            out.extend(found);
+        }
     }
+    // self.add_route('/x', f) of a class that only keeps it for later
+    let kept = |op: &Op| {
+        py.shared
+            .borrow()
+            .contains_key(&format!("own:{}:{}", op.file, op.line))
+    };
+    loose.retain(|op| !kept(op) || !told_again(op, &out));
+    out.extend(loose);
     out
 }
 
@@ -383,8 +862,29 @@ fn unmounted(py: &Py) {
 }
 
 /// Calls that look like routes and never ran, and libraries that find their
-/// handlers in a way that is not followed.
-fn unread(py: &Py, modules: &[Rc<Module>]) {
+/// handlers in a way that is not followed. Gives the places that need no look
+/// because the routes were read elsewhere.
+fn unread(py: &Py, modules: &[Rc<Module>], known: &HashSet<(usize, u32)>) -> Vec<(String, u32)> {
+    let mut places = Vec::new();
+    // @route('/a') of the project itself, which kept the handler in a list that
+    // was given to the application later.
+    let kept = |call: &Nd| {
+        let whole = call
+            .parent()
+            .filter(|p| p.is("decorator"))
+            .and_then(|d| d.parent());
+        whole.is_some_and(|whole| {
+            let marks = whole
+                .kids()
+                .iter()
+                .filter(|k| k.is("decorator") && k.kids().first().is_some_and(route_shape))
+                .count();
+            marks == 1
+                && whole
+                    .field("definition")
+                    .is_some_and(|d| known.contains(&d.id()))
+        })
+    };
     for module in modules {
         for call in module.root.all("call") {
             let Some((object, name)) = callee(&call) else {
@@ -394,7 +894,15 @@ fn unread(py: &Py, modules: &[Rc<Module>]) {
                 py.look(&call, "The routes are in the OpenAPI file named here.");
                 continue;
             }
-            if is_reached(py, &call) || !route_shape(&call) {
+            if !route_shape(&call) {
+                continue;
+            }
+            if is_reached(py, &call) {
+                places.push((module.rel.clone(), call.line()));
+                continue;
+            }
+            if kept(&call) {
+                places.push((module.rel.clone(), call.line()));
                 continue;
             }
             // What a handler calls is no registration.
@@ -405,10 +913,14 @@ fn unread(py: &Py, modules: &[Rc<Module>]) {
         }
         for dec in module.root.all("decorator") {
             if dec.text().contains("cherrypy.expose") {
-                py.look(&dec, "CherryPy makes the path from the place of the object, which is not read.");
+                py.look(
+                    &dec,
+                    "CherryPy makes the path from the place of the object, which is not read.",
+                );
             }
         }
     }
+    places
 }
 
 // ----- Tables of routes -----
@@ -494,13 +1006,24 @@ fn table_entry(py: &Py, module: &Rc<Module>, item: &Val, known: &HashSet<(usize,
             let first = |keys: &[&str]| keys.iter().find_map(|k| item.entry(k));
             (
                 first(&["path", "url", "route", "rule", "pattern"]).and_then(|p| p.as_str()),
-                first(&["handler", "view", "view_func", "controller", "endpoint", "callback", "func"]),
+                first(&[
+                    "handler",
+                    "view",
+                    "view_func",
+                    "controller",
+                    "endpoint",
+                    "callback",
+                    "func",
+                ]),
                 first(&["method", "methods", "verb"]).map(|m| method_list(&m)),
             )
         }
         Val::List(parts) => {
             let parts = parts.borrow();
-            let path = parts.iter().filter_map(Val::as_str).find(|t| t.starts_with('/'));
+            let path = parts
+                .iter()
+                .filter_map(Val::as_str)
+                .find(|t| t.starts_with('/'));
             let methods: Vec<String> = parts
                 .iter()
                 .filter(|p| p.as_str().is_none_or(|t| !t.starts_with('/')))

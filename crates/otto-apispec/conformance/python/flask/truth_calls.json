@@ -134,7 +134,8 @@
    ]
   },
   "untyped": [
-   "text"
+   "text",
+   "tags.0"
   ]
  },
  "GET /depth/{metres}": {

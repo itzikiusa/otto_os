@@ -9,6 +9,7 @@ use crate::langs::oo::common::{method_of, verb};
 use crate::langs::oo::eval::{CallIn, Frame, Val, Vm};
 use crate::langs::oo::handler::{empty, mime_named, untold, BINARY, FORM, JSON, TEXT};
 use crate::langs::oo::ir::*;
+use crate::langs::oo::room::spent;
 use crate::langs::oo::routes::{text, Dialect, Origin, Web};
 use crate::langs::oo::status::status_of;
 use crate::model::Place;
@@ -229,6 +230,9 @@ fn mount(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, app: usize, given: &Val) {
 }
 
 fn endpoints(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, node: usize, given: &Val) {
+    if spent() {
+        return;
+    }
     if let Val::List(list) | Val::Any(list) = given {
         for item in list {
             endpoints(w, vm, frame, node, item);
@@ -428,6 +432,9 @@ fn form(w: &mut Web<'_>) -> Val {
 
 /// Run a handler for the request that is being read.
 fn run(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, h: &Val) {
+    if spent() {
+        return;
+    }
     if let Val::Any(list) = h {
         ways(w, list, |w, one| run(w, vm, frame, one));
         return;

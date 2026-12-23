@@ -3,10 +3,11 @@
 use std::rc::Rc;
 
 use super::ctx::tuple;
-use super::eval::{component, Env, Interp, LIBRARY_STEPS, MAX_ITEMS, OWN_STEPS};
+use super::eval::{component, Env, Interp, LIBRARY_STEPS, MAX_ITEMS, OWN_STEPS, SHORT_STEPS};
 use super::stdlib;
 use super::types::{named, Ty};
 use super::value::{FnVal, Fw, Src, Val, K};
+use super::GoRepo;
 use crate::ast::Nd;
 
 /// The next handler, as middleware of the `func(next) handler` kind gets it.
@@ -17,6 +18,18 @@ pub(crate) fn next_handler() -> Val {
         Ty::Unknown,
         K::Extern(Rc::new((NEXT.to_owned(), String::new()))),
     )
+}
+
+/// How often a function may tell nothing before it is not followed any more.
+const IDLE_CALLS: u8 = 8;
+
+/// Whether a value says no more than its type.
+fn tells_nothing(val: &Val) -> bool {
+    match &val.k {
+        K::None | K::Nil | K::Extern(_) => true,
+        K::Tuple(items) | K::OneOf(items) => items.iter().all(tells_nothing),
+        _ => false,
+    }
 }
 
 fn is_next(val: &Val) -> bool {
@@ -48,6 +61,9 @@ impl Interp<'_> {
             if let Some(val) = self.generic_getter(&pkg, &name, &types, &args) {
                 return val;
             }
+            if stdlib::is_framework(&pkg) {
+                return self.package_call(env, &pkg, &name, args, &nodes, n);
+            }
         }
         let (callee, targs) = match f.kind() {
             "type_instantiation_expression" => (f.field("type").unwrap_or(f.clone()), true),
@@ -61,18 +77,24 @@ impl Interp<'_> {
             let name = field.text().to_owned();
             if let Some(pkg) = self.package_or_unknown(env, &operand) {
                 let args = self.args(env, &nodes);
+                self.followed = false;
+                self.own_callee = false;
                 let val = self.package_call(env, &pkg, &name, args, &nodes, n);
                 self.forget_pointers(env, &nodes);
                 return val;
             }
             let base = self.eval(env, &operand);
             let args = self.args(env, &nodes);
+            self.followed = false;
+            self.own_callee = false;
             let val = self.method_call(env, &operand, &base, &name, args, &nodes, n);
             self.forget_pointers(env, &nodes);
             return val;
         }
         let target = self.eval(env, &f);
         let args = self.args(env, &nodes);
+        self.followed = false;
+        self.own_callee = false;
         let val = self.apply(env, &target, args, n);
         self.forget_pointers(env, &nodes);
         val
@@ -223,7 +245,7 @@ impl Interp<'_> {
                     return Some(router);
                 }
                 let zero = self.zero(&ty);
-                zero.typed(Ty::Ptr(Rc::new(ty)))
+                self.shared(zero.typed(Ty::Ptr(Rc::new(ty))))
             }
             "append" => self.append(env, nodes),
             "min" | "max" => self.eval(env, nodes.first()?).typed(Ty::Basic("int")),
@@ -243,6 +265,10 @@ impl Interp<'_> {
         let mut vals = vals.into_iter();
         let Some(base) = vals.next() else {
             return Val::unknown();
+        };
+        let base = match nodes.first() {
+            Some(node) if self.starts_empty(env, node, &base) => Val { k: K::Nil, ..base },
+            _ => base,
         };
         let mut added: Vec<Val> = Vec::new();
         let mut known = true;
@@ -289,6 +315,30 @@ impl Interp<'_> {
         Val::one_of(out)
     }
 
+    /// Whether a list is a package variable that nothing was added to yet:
+    /// `var parts []Part`.
+    fn starts_empty(&mut self, env: &Env, node: &Nd, val: &Val) -> bool {
+        if self.rec.is_some() || !matches!(val.k, K::None) {
+            return false;
+        }
+        let (pkg, name) = match node.kind() {
+            "identifier" if env.get(node.text()).is_none() => {
+                (env.file.pkg.clone(), node.text().to_owned())
+            }
+            "selector_expression" => {
+                let owner = node.field("operand");
+                let Some(pkg) = owner.and_then(|o| self.package_name(env, &o)) else {
+                    return false;
+                };
+                (pkg, node.field_text("field"))
+            }
+            _ => return false,
+        };
+        let known = self.repo.pkg(&pkg);
+        let decl = known.as_ref().and_then(|p| p.values.get(&name));
+        decl.is_some_and(|d| !d.is_const && d.value.is_none())
+    }
+
     /// A value whose address was passed on may have changed.
     fn forget_pointers(&mut self, env: &mut Env, nodes: &[Nd]) {
         for node in nodes {
@@ -305,14 +355,24 @@ impl Interp<'_> {
                 continue;
             };
             // `in := &Order{}` is a pointer already.
-            if !address && !matches!((&val.ty, &val.k), (Ty::Ptr(_), K::Struct { .. })) {
+            let pointer = matches!(
+                (&val.ty, &val.k),
+                (_, K::Shared(_)) | (Ty::Ptr(_), K::Struct { .. })
+            );
+            if !address && !pointer {
+                continue;
+            }
+            if let K::Shared(cell) = &val.k {
+                // One that was followed has told what it changes.
+                let inside = cell.borrow().clone();
+                let library = address || !self.own_callee;
+                if matches!(inside.k, K::Struct { .. }) && !self.followed && library {
+                    self.write(cell, opened(&inside));
+                }
                 continue;
             }
             let k = match &val.k {
-                K::Struct { fields, .. } => K::Struct {
-                    fields: Rc::clone(fields),
-                    complete: false,
-                },
+                K::Struct { .. } => opened(&val).k,
                 K::Str(_) | K::Int(_) | K::Bool(_) | K::Nil | K::List(_) | K::Map(_) => K::None,
                 _ => continue,
             };
@@ -329,10 +389,11 @@ impl Interp<'_> {
         nodes: &[Nd],
         n: &Nd,
     ) -> Val {
-        if let Some(val) = self.known_call(pkg, name, &args) {
+        let plain: Vec<Val> = args.iter().map(Val::real).collect();
+        if let Some(val) = self.known_call(pkg, name, &plain) {
             return val;
         }
-        if let Some(val) = self.framework_call(env, pkg, name, &args, nodes, n) {
+        if let Some(val) = self.framework_call(env, pkg, name, &plain, nodes, n) {
             return val;
         }
         if !stdlib::is_framework(pkg) {
@@ -340,7 +401,7 @@ impl Interp<'_> {
                 return self.apply(env, &target, args, n);
             }
         }
-        self.unread_call(env, pkg, name, &args, n)
+        self.unread_call(env, pkg, name, &plain, n)
     }
 
     /// A function whose source is not available.
@@ -411,6 +472,12 @@ impl Interp<'_> {
         if is_next(base) && matches!(name, "ServeHTTP" | "Serve" | "Next" | "ProcessFilter") {
             return self.next();
         }
+        let shared = self.shared_receiver(env, operand, base, name);
+        let whole = shared.as_ref().unwrap_or(base);
+        let seen = whole.real();
+        let base = &seen;
+        let given = args;
+        let args: Vec<Val> = given.iter().map(Val::real).collect();
         if let K::Router(_) = &base.k {
             if name == "ServeHTTP" && args.iter().any(Val::is_ctx) {
                 return self.next();
@@ -457,7 +524,7 @@ impl Interp<'_> {
         }
         // A handler value: `h.ServeHTTP(w, r)`.
         if name == "ServeHTTP" && matches!(base.k, K::Func(_)) {
-            return self.apply(env, base, args, n);
+            return self.apply(env, base, given, n);
         }
         if let K::Extern(owner) = &base.k {
             let (pkg, first) = (owner.0.clone(), owner.1.clone());
@@ -479,7 +546,7 @@ impl Interp<'_> {
             return base.clone();
         }
         // A function kept in a field, before a method of the same name.
-        let stored = self.field(base, name);
+        let stored = self.field(whole, name);
         if stored.func().is_none() && !matches!(stored.k, K::OneOf(_)) {
             let known = stdlib::method_result(&base.ty, name);
             if !known.is_unknown() {
@@ -495,7 +562,14 @@ impl Interp<'_> {
                 self.note_unread(env, &what, name, &args, n);
             }
         }
-        let val = self.apply(env, &stored, args, n);
+        // A method of the service is no route of a library.
+        if stored
+            .func()
+            .is_some_and(|f| !f.node.f.external && f.node.field("body").is_some())
+        {
+            self.log.seen.insert(n.id());
+        }
+        let val = self.apply(env, &stored, given, n);
         // The method may have changed the value it was called on.
         if let Some(after) = self.last_recv.take() {
             let settled = matches!(after.k, K::Struct { .. });
@@ -509,6 +583,36 @@ impl Interp<'_> {
         val
     }
 
+    /// The receiver of a method of this repository that takes a pointer, as a
+    /// struct all names for it share.
+    fn shared_receiver(
+        &mut self,
+        env: &mut Env,
+        operand: &Nd,
+        base: &Val,
+        name: &str,
+    ) -> Option<Val> {
+        if self.rec.is_some() || !matches!(base.k, K::Struct { .. } | K::None) {
+            return None;
+        }
+        if !matches!(operand.kind(), "identifier" | "selector_expression") {
+            return None;
+        }
+        let Some(super::types::Method::Decl(decl, _)) = self.repo.method(&base.ty, name) else {
+            return None;
+        };
+        let param = decl.nd.field("receiver")?.kids().into_iter().next()?;
+        if stdlib::is_framework(&decl.nd.f.pkg) || !param.field("type")?.is("pointer_type") {
+            return None;
+        }
+        let shared = self.shared(base.clone());
+        if !matches!(shared.k, K::Shared(_)) {
+            return None;
+        }
+        self.store(env, operand, shared.clone());
+        Some(shared)
+    }
+
     /// `new(restful.WebService)`, `&http.ServeMux{}` and the like.
     pub fn made_router(&mut self, ty: &Ty) -> Option<Val> {
         if self.rec.is_some() || matches!(ty, Ty::Ptr(_)) {
@@ -520,7 +624,7 @@ impl Interp<'_> {
     }
 
     /// Whether a type has a method of this name outside the frameworks.
-    fn own_method(&self, ty: &Ty, name: &str) -> bool {
+    pub(super) fn own_method(&self, ty: &Ty, name: &str) -> bool {
         matches!(
             self.repo.method(ty, name),
             Some(super::types::Method::Decl(decl, _)) if !stdlib::is_framework(&decl.nd.f.pkg)
@@ -543,11 +647,17 @@ impl Interp<'_> {
                 Val::one_of(vals)
             }
             K::Func(f) => {
+                self.own_callee = !f.node.f.external && f.node.field("body").is_some();
                 let types: Vec<Ty> = args.iter().map(|a| a.ty.clone()).collect();
                 let mut binds = f.binds.as_ref().clone();
                 binds.extend(self.repo.infer(&f.node, &types, &f.targs).iter().cloned());
                 let result = self.repo.result_type(&f.node, &Rc::new(binds));
-                if self.follows(f, &args, &result) {
+                // A closure that adds routes, or what describes a route.
+                let closure = f.node.is("func_literal") && self.registers(&f.node.clone());
+                let described = result.base().named().map(|t| &t.pkg);
+                let described = described.is_some_and(|pkg| stdlib::is_framework(pkg));
+                let adds = self.rec.is_none() && (closure || described);
+                if adds || self.follows(f, &args, &result) {
                     let share = if f.node.f.external {
                         Some(LIBRARY_STEPS)
                     } else {
@@ -555,13 +665,27 @@ impl Interp<'_> {
                         let finding = self.rec.is_none();
                         (finding && !self.log.leads.contains(&f.node.id())).then_some(OWN_STEPS)
                     };
-                    let share = share.filter(|_| !self.concerns_http(f, &args, &result));
+                    let share = share.filter(|_| !adds && !self.concerns_http(f, &args, &result));
                     if let Some(share) = share {
                         return self.call_aside(f, args, n, result, share);
                     }
-                    return self.call_fn(f, args, Some(n));
+                    let id = f.node.id();
+                    let own = !f.node.f.external && self.rec.is_none();
+                    if !own || adds || self.log.leads.contains(&id) {
+                        return self.call_fn(f, args, Some(n));
+                    }
+                    if self.is_idle(id) {
+                        return Val::of(result);
+                    }
+                    let before = (self.log.regs.len(), self.writes);
+                    let val = self.call_fn(f, args, Some(n));
+                    self.note_idle(&f.node, before, &val);
+                    return val;
                 }
                 if f.node.field("body").is_none() {
+                    if self.every_implementation(f, &args, n) {
+                        return Val::of(result);
+                    }
                     let name = f.name.clone();
                     let owner = f.node.f.pkg.clone();
                     self.note_unread(env, &owner, &name, &args, n);
@@ -572,6 +696,13 @@ impl Interp<'_> {
                     return if many { whole } else { component(&whole, 0) };
                 }
                 Val::of(result)
+            }
+            K::Bound(method) => {
+                let plain: Vec<Val> = args.iter().map(Val::real).collect();
+                let nodes = n.field("arguments").map(|a| a.kids()).unwrap_or_default();
+                let (router, name) = (&method.0, &method.1);
+                let val = self.route_call(env, n, router, name, &plain, &nodes, n);
+                val.unwrap_or_else(Val::unknown)
             }
             K::Extern(e) => {
                 let (pkg, name) = (e.0.clone(), e.1.clone());
@@ -591,10 +722,45 @@ impl Interp<'_> {
         }
     }
 
+    /// A router given to an interface goes to every type that can be behind it,
+    /// as when modules are put together by a library.
+    fn every_implementation(&mut self, sig: &Rc<FnVal>, args: &[Val], n: &Nd) -> bool {
+        if self.rec.is_some() || !args.iter().any(super::exec::holds_router) {
+            return false;
+        }
+        let all = self.repo.implementations(&sig.node);
+        for decl in &all {
+            // One that has got its router elsewhere is not added again.
+            let Some((_, ty)) = &decl.recv else { continue };
+            if self.log.visited.contains(&decl.nd.id()) {
+                continue;
+            }
+            let recv = Val::of(Ty::Ptr(Rc::new(named(&decl.nd.f.pkg, ty))));
+            let recv = self.shared(recv);
+            let f = FnVal {
+                node: decl.nd.clone(),
+                name: decl.name.clone(),
+                recv: Some(recv),
+                targs: Vec::new(),
+                binds: super::types::no_binds(),
+                captured: Rc::new(std::collections::HashMap::new()),
+            };
+            self.call_fn(&Rc::new(f), args.to_vec(), Some(n));
+        }
+        !all.is_empty()
+    }
+
     /// Whether a call is worth reading instead of trusting its declared result.
-    fn follows(&self, f: &Rc<FnVal>, args: &[Val], result: &Ty) -> bool {
+    fn follows(&mut self, f: &Rc<FnVal>, args: &[Val], result: &Ty) -> bool {
         if f.node.field("body").is_none() {
             return false;
+        }
+        if self.rec.is_none() && !f.node.f.external {
+            let shared = |v: &Val| matches!(v.k, K::Shared(_));
+            let given = args.iter().chain(f.recv.as_ref()).any(shared);
+            if self.starting || (given && self.changes_given(&f.node)) {
+                return true;
+            }
         }
         let telling = |v: &Val| {
             v.src.is_some()
@@ -602,6 +768,7 @@ impl Interp<'_> {
                     v.k,
                     K::Ctx(_)
                         | K::Router(_)
+                        | K::Bound(_)
                         | K::Part(..)
                         | K::Encoded(..)
                         | K::Func(_)
@@ -619,17 +786,55 @@ impl Interp<'_> {
             return true;
         }
         if let Some(recv) = &f.recv {
-            if matches!(recv.k, K::Struct { .. }) && f.node.field("result").is_none() {
+            if matches!(recv.k, K::Struct { .. } | K::Shared(_)) && f.node.field("result").is_none()
+            {
                 return true;
             }
             if self.rec.is_some() && stdlib::ctx_type(&recv.ty).is_some() {
                 return true;
             }
         }
-        if self.rec.is_none() && self.log.interesting.contains(&f.name) {
+        if self.rec.is_none() && self.log.leads.contains(&f.node.id()) {
             return true;
         }
         f.node.field("result").is_some() && self.is_loose(result, 0)
+    }
+
+    /// Whether a function changes its receiver or what a parameter points to.
+    fn changes_given(&mut self, node: &Nd) -> bool {
+        if let Some(known) = self.changing.get(&node.id()) {
+            return *known;
+        }
+        let mut names: Vec<String> = GoRepo::params(node)
+            .into_iter()
+            .filter(|(_, ty, _)| ty.as_ref().is_some_and(|t| t.is("pointer_type")))
+            .map(|(name, ..)| name)
+            .collect();
+        if let Some(param) = node
+            .field("receiver")
+            .and_then(|r| r.kids().into_iter().next())
+        {
+            if param.field("type").is_some_and(|t| t.is("pointer_type")) {
+                names.push(param.field_text("name"));
+            }
+        }
+        let changes = |target: Nd| {
+            let mut at = target;
+            while let Some(inner) = at.field("operand") {
+                at = inner;
+                if at.is("identifier") {
+                    return names.iter().any(|n| n == at.text());
+                }
+            }
+            false
+        };
+        let found = !names.is_empty()
+            && node.all("assignment_statement").iter().any(|a| {
+                let left = a.field("left").map(|l| l.kids()).unwrap_or_default();
+                left.into_iter().any(changes)
+            });
+        self.changing.insert(node.id(), found);
+        found
     }
 
     /// Whether a function can have to do with routes or answers: it gets or
@@ -648,6 +853,7 @@ impl Interp<'_> {
             ) || matches!(&v.k, K::Extern(e) if e.0 == NEXT)
                 || is_web(&v.ty)
         };
+        let real: Vec<Val> = args.iter().chain(f.recv.as_ref()).map(Val::real).collect();
         for one in args.iter().flat_map(Val::options) {
             if let Some(given) = one.func() {
                 if !given.node.f.external && self.registers(&given.node.clone()) {
@@ -655,7 +861,7 @@ impl Interp<'_> {
                 }
             }
         }
-        let given = args.iter().chain(f.recv.as_ref()).any(|v| match &v.k {
+        let given = real.iter().any(|v| match &v.k {
             K::Tuple(items) | K::OneOf(items) | K::List(items) => items.iter().any(holds),
             K::Struct { fields, .. } => is_web(&v.ty) || fields.iter().any(|(_, v)| holds(v)),
             _ => holds(v),
@@ -687,11 +893,10 @@ impl Interp<'_> {
                 let mut types = fields.iter().map(|(f, _)| &f.ty);
                 types.any(|t| self.holds_functions(t, depth + 1))
             }
+            _ if stdlib::is_handler_type(ty) || stdlib::router_type(ty).is_some() => true,
             Ty::Named(n) if n.pkg != "time" && n.pkg != "context" => {
                 match self.repo.underlying(ty) {
-                    Ty::Named(_) => {
-                        stdlib::is_handler_type(ty) || stdlib::router_type(ty).is_some()
-                    }
+                    Ty::Named(_) => false,
                     under => self.holds_functions(&under, depth + 1),
                 }
             }
@@ -717,17 +922,44 @@ impl Interp<'_> {
         found
     }
 
+    /// Whether a function has told nothing several times in a row, as one for
+    /// the log or for tracing does however often it is called.
+    fn is_idle(&self, id: (usize, u32)) -> bool {
+        self.rec.is_none() && self.idle.get(&id).is_some_and(|told| *told >= IDLE_CALLS)
+    }
+
+    /// Note whether a call told something. `before` is what was found and
+    /// changed until then.
+    fn note_idle(&mut self, node: &Nd, before: (usize, u64), val: &Val) {
+        if self.rec.is_some() {
+            return;
+        }
+        let same = before == (self.log.regs.len(), self.writes);
+        let idle = same && tells_nothing(val) && !self.changes_given(node);
+        let told = self.idle.entry(node.id()).or_default();
+        *told = if idle { *told + 1 } else { 0 };
+    }
+
     /// Follow a function that only matters for the value it returns. It gets a
     /// share of the steps: readers of settings, caches and loggers go through
     /// far more code than their result is worth.
-    fn call_aside(&mut self, f: &Rc<FnVal>, args: Vec<Val>, n: &Nd, result: Ty, share: u32) -> Val {
+    pub(super) fn call_aside(
+        &mut self,
+        f: &Rc<FnVal>,
+        args: Vec<Val>,
+        n: &Nd,
+        result: Ty,
+        share: u32,
+    ) -> Val {
         let id = f.node.id();
-        if self.purse == 0 || self.costly.contains(&id) {
+        if self.costly.contains(&id) || self.is_idle(id) {
             return Val::of(result);
         }
+        let writes = self.writes;
         // Inside such a function another one gets part of what is left.
         let purse = self.purse;
-        let share = share.min(purse);
+        // Short ones, as those that put a path together, are always read.
+        let share = share.min(purse.max(SHORT_STEPS));
         let given = self.steps.min(share);
         let rest = self.steps - given;
         let cut = self.cut.take();
@@ -736,11 +968,12 @@ impl Interp<'_> {
         self.steps = given;
         let val = self.call_fn(f, args, Some(n));
         let ended = self.steps == 0 && given == share;
-        self.purse = purse - (given - self.steps);
+        self.purse = purse.saturating_sub(given.saturating_sub(self.steps));
         self.steps += rest;
         let entered = std::mem::replace(&mut self.entered, before);
         // Routes that were found on the way mean that there may be more.
         if !ended || self.log.regs.len() > regs {
+            self.note_idle(&f.node, (regs, writes), &val);
             self.cut = cut.or(self.cut.take());
             self.entered.extend(entered);
             return val;
@@ -863,6 +1096,11 @@ impl Interp<'_> {
                     at: None,
                     src: first.src.clone(),
                 });
+            }
+            ("maps" | "slices" | "sort", _) => {
+                if let Some(val) = collection_call(pkg, name, first) {
+                    return Some(val);
+                }
             }
             ("strings", _) => {
                 if let Some(val) = strings_call(name, args) {
@@ -1029,6 +1267,25 @@ fn sprintf(args: &[Val]) -> Val {
     }
 }
 
+/// Lists and maps turned into each other, as sorted keys are.
+fn collection_call(pkg: &str, name: &str, first: &Val) -> Option<Val> {
+    let sequence = || named("iter", "Seq");
+    let items: Vec<Val> = match (&first.k, pkg, name) {
+        (K::Map(entries), "maps", "Keys") => entries.iter().map(|(k, _)| k.clone()).collect(),
+        (K::Map(entries), "maps", "Values") => entries.iter().map(|(_, v)| v.clone()).collect(),
+        (K::List(items), "slices", "Values" | "Sorted" | "Collect" | "Clone") => {
+            items.as_ref().clone()
+        }
+        _ => return None,
+    };
+    let ty = match (name, items.first()) {
+        ("Keys" | "Values", _) => sequence(),
+        ("Clone", _) => first.ty.clone(),
+        (_, item) => Ty::Slice(Rc::new(item.map_or(Ty::Unknown, |i| i.ty.clone()))),
+    };
+    Some(Val::with(ty, K::List(Rc::new(items))))
+}
+
 fn strings_call(name: &str, args: &[Val]) -> Option<Val> {
     let first = args.first()?;
     if name == "Join" {
@@ -1048,6 +1305,21 @@ fn strings_call(name: &str, args: &[Val]) -> Option<Val> {
         "ToLower" => text.to_lowercase(),
         "ToUpper" => text.to_uppercase(),
         "TrimSpace" => text.trim().to_owned(),
+        "Repeat" => text.repeat(usize::try_from(args.get(1)?.as_int()?.min(20)).ok()?),
+        "Replace" if args.get(3).and_then(Val::as_int) == Some(-1) => {
+            text.replace(second?, args.get(2)?.as_str()?)
+        }
+        "Title" => {
+            let mut out = String::new();
+            for c in text.chars() {
+                let starts = out.chars().last().is_none_or(char::is_whitespace);
+                match starts {
+                    true => out.extend(c.to_uppercase()),
+                    false => out.push(c),
+                }
+            }
+            out
+        }
         "TrimSuffix" => text.strip_suffix(second?).unwrap_or(text).to_owned(),
         "TrimPrefix" => text.strip_prefix(second?).unwrap_or(text).to_owned(),
         "TrimRight" => text
@@ -1060,18 +1332,23 @@ fn strings_call(name: &str, args: &[Val]) -> Option<Val> {
             .trim_matches(|c| second.unwrap_or("").contains(c))
             .to_owned(),
         "ReplaceAll" => text.replace(second?, args.get(2)?.as_str()?),
-        "Split" => {
-            let items = text
-                .split(second?)
-                .map(|p| Val {
-                    at: first.at.clone(),
-                    ..Val::str(p)
-                })
-                .collect();
-            return Some(Val::with(
-                Ty::Slice(Rc::new(Ty::Basic("string"))),
-                K::List(Rc::new(items)),
-            ));
+        "Split" | "Fields" | "SplitSeq" | "FieldsSeq" => {
+            let parts: Vec<&str> = if name.starts_with("Fields") {
+                text.split_whitespace().collect()
+            } else {
+                text.split(second?).collect()
+            };
+            let item = |p: &str| Val {
+                at: first.at.clone(),
+                ..Val::str(p)
+            };
+            let items = parts.into_iter().map(item).collect();
+            let ty = if name.ends_with("Seq") {
+                named("iter", "Seq")
+            } else {
+                Ty::Slice(Rc::new(Ty::Basic("string")))
+            };
+            return Some(Val::with(ty, K::List(Rc::new(items))));
         }
         "HasPrefix" => return Some(Val::bool(text.starts_with(second?))),
         "HasSuffix" => return Some(Val::bool(text.ends_with(second?))),
@@ -1082,4 +1359,23 @@ fn strings_call(name: &str, args: &[Val]) -> Option<Val> {
         at: first.at.clone(),
         ..Val::str(out)
     })
+}
+
+/// A struct that a decoder or a library may have filled: what is not known is
+/// open, and a switch may be on or off. Texts and numbers stay as defaults.
+fn opened(val: &Val) -> Val {
+    let k = match &val.k {
+        K::Struct { fields, .. } => {
+            let fields = fields.iter().map(|(name, val)| (name.clone(), opened(val)));
+            K::Struct {
+                fields: Rc::new(fields.collect()),
+                complete: false,
+            }
+        }
+        K::Bool(_) | K::Nil => K::None,
+        K::List(items) if items.is_empty() => K::None,
+        K::Map(items) if items.is_empty() => K::None,
+        known => known.clone(),
+    };
+    Val { k, ..val.clone() }
 }

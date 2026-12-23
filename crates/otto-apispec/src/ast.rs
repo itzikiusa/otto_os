@@ -114,8 +114,20 @@ pub(crate) fn parse(
     parser.set_language(&language).ok()?;
     let tree = parser.parse(&src, None)?;
 
-    let mut kinds: HashMap<u16, &'static str> = HashMap::new();
-    let mut fields: HashMap<u16, &'static str> = HashMap::new();
+    // By their numbers in the grammar, which are small.
+    let mut kinds: Vec<Option<&'static str>> = Vec::new();
+    let mut fields: Vec<Option<&'static str>> = Vec::new();
+    fn known(
+        names: &mut Vec<Option<&'static str>>,
+        id: u16,
+        name: impl FnOnce() -> &'static str,
+    ) -> &'static str {
+        let id = usize::from(id);
+        if names.len() <= id {
+            names.resize(id + 1, None);
+        }
+        names[id].get_or_insert_with(name)
+    }
     let mut nodes: Vec<Rec> = Vec::with_capacity(src.len() / 4 + 8);
     // Open ancestors, each with its most recent child.
     let mut open: Vec<(u32, u32)> = Vec::new();
@@ -123,13 +135,11 @@ pub(crate) fn parse(
     'walk: loop {
         let node = cursor.node();
         let idx = nodes.len() as u32;
-        let kind = *kinds
-            .entry(node.kind_id())
-            .or_insert_with(|| intern(node.kind()));
+        let kind = known(&mut kinds, node.kind_id(), || intern(node.kind()));
         let field = cursor.field_id().map(|id| {
-            *fields
-                .entry(id.get())
-                .or_insert_with(|| intern(cursor.field_name().unwrap_or("")))
+            known(&mut fields, id.get(), || {
+                intern(cursor.field_name().unwrap_or(""))
+            })
         });
         let parent = open.last().map_or(0, |(p, _)| *p);
         nodes.push(Rec {

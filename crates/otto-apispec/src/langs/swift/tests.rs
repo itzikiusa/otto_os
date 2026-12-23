@@ -592,3 +592,15 @@ func routes(_ app: Application) throws {
     let north = op(&found, "GET", "/walls/north");
     assert_eq!(north.replies[0].mime.as_deref(), Some("text/plain"));
 }
+
+#[test]
+fn a_framework_without_a_route_is_not_silent() {
+    let text = "import Vapor\nlet app = try await Application.make(.detect())\n";
+    let found = read(&[("Sources/App/main.swift", text)]);
+    assert!(found.ops.is_empty());
+    let looks: Vec<&str> = found.needs_look.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(looks, ["Vapor"]);
+
+    let plain = read(&[("Sources/Tool/main.swift", "import Foundation\nprint(1)\n")]);
+    assert!(plain.needs_look.is_empty());
+}

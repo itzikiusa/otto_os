@@ -38,7 +38,7 @@ impl Interp<'_> {
         let mut not_in_form = Vec::new();
         // go-zero reads the form from the query when the body is JSON.
         let json = style == Style::GoZero && self.body_kinds(&ty, &[]).contains(&JSON);
-        for (field, embedded) in self.repo.struct_fields(&body, &binds) {
+        for (field, embedded) in self.repo.struct_fields(&body, &binds).iter().cloned() {
             let place = tags
                 .iter()
                 .find(|(tag, _)| tag_value(&field.tag, tag).is_some_and(|v| v != "-"));

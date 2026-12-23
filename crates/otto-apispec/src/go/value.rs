@@ -1,6 +1,7 @@
 //! Values the Go evaluator computes: what is known of an expression without
 //! running it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -78,6 +79,8 @@ pub(crate) struct RouterVal {
     pub wraps: Vec<(Val, String)>,
     /// An Iris controller, whose methods are given by name.
     pub controller: Option<Rc<Val>>,
+    /// The only methods its routes answer, when they name none themselves.
+    pub methods: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -96,6 +99,9 @@ pub(crate) enum K {
         fields: Rc<Vec<(String, Val)>>,
         complete: bool,
     },
+    /// A struct behind a pointer: what is changed through one name is seen
+    /// through every other. Made only while routes are looked for.
+    Shared(Rc<RefCell<Val>>),
     Func(Rc<FnVal>),
     Router(Rc<RouterVal>),
     /// A request context.
@@ -107,6 +113,8 @@ pub(crate) enum K {
     OneOf(Rc<Vec<Val>>),
     /// Result `index` of a call that has not been followed.
     Ret(Rc<FnVal>, usize),
+    /// A method taken from a router by name: `add := r.POST`.
+    Bound(Rc<(Val, String)>),
     /// A registered route, for frameworks that name the method afterwards.
     Reg(usize),
     /// What a call that sent the response returns.
@@ -180,6 +188,20 @@ impl Val {
     pub fn at(mut self, node: &Nd) -> Self {
         self.at = Some(node.clone());
         self
+    }
+
+    /// The value itself, for one behind a pointer as it is now.
+    pub fn real(&self) -> Val {
+        let K::Shared(cell) = &self.k else {
+            return self.clone();
+        };
+        let inside = cell.borrow();
+        Val {
+            ty: self.ty.clone(),
+            k: inside.k.clone(),
+            at: self.at.clone().or_else(|| inside.at.clone()),
+            src: self.src.clone().or_else(|| inside.src.clone()),
+        }
     }
 
     pub fn typed(mut self, ty: Ty) -> Self {
@@ -299,6 +321,11 @@ impl Val {
                                 .zip(b.iter())
                                 .all(|(x, y)| x.0 == y.0 && x.1.same_within(&y.1, left)))
                 }
+                (K::Shared(a), K::Shared(b)) => {
+                    // They can hold each other, so this ends soon.
+                    *left = left.saturating_sub(SAME_BUDGET / 20);
+                    Rc::ptr_eq(a, b) || a.borrow().same_within(&b.borrow(), left)
+                }
                 (K::Func(a), K::Func(b)) => Rc::ptr_eq(a, b) || a.node == b.node,
                 (K::Router(a), K::Router(b)) => {
                     a.app == b.app
@@ -348,6 +375,38 @@ impl Val {
             },
             at: self.at.clone(),
             src: self.src.clone(),
+        }
+    }
+
+    /// Two states of a struct that different paths leave behind, field by field.
+    pub fn joined(&self, other: &Val) -> Val {
+        let (
+            K::Struct {
+                fields: a,
+                complete: x,
+            },
+            K::Struct {
+                fields: b,
+                complete: y,
+            },
+        ) = (&self.k, &other.k)
+        else {
+            return Val::one_of(vec![self.clone(), other.clone()]);
+        };
+        let mut fields = a.as_ref().clone();
+        for (name, val) in b.iter() {
+            match fields.iter_mut().find(|(n, _)| n == name) {
+                Some(slot) if slot.1.same(val) => {}
+                Some(slot) => slot.1 = Val::one_of(vec![slot.1.clone(), val.clone()]),
+                None => fields.push((name.clone(), val.clone())),
+            }
+        }
+        Val {
+            k: K::Struct {
+                fields: Rc::new(fields),
+                complete: *x && *y,
+            },
+            ..self.clone()
         }
     }
 

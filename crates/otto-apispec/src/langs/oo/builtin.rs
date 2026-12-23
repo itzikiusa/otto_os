@@ -1,6 +1,7 @@
 //! What the standard libraries' collections, optionals and scope functions do
 //! with values, and nothing more.
 
+use super::collect;
 use super::eval::{Args, CallIn, Frame, Host, Sym, Val, Vm};
 use super::ir::Type;
 use super::schema::{is_list, is_map, is_wrapper, unwrap};
@@ -86,8 +87,24 @@ fn pairs(args: &Args) -> Val {
 pub(crate) fn call(vm: &Vm<'_>, host: &mut dyn Host, frame: &Frame, c: &CallIn<'_>) -> Option<Val> {
     let values = || -> Vec<Val> { c.args.iter().map(|(_, v)| v.clone()).collect() };
     let Some(recv) = c.recv else {
+        if let ("getClass" | "GetType", Some(Val::Obj(o))) = (c.name, frame.this.last()) {
+            return Some(Val::Type(o.ty.clone()));
+        }
         return free(vm, host, frame, c, values());
     };
+    if frame.scope.unit.tongue == super::ir::Tongue::CSharp {
+        if let Some(v) = super::reflect::call(vm, host, c) {
+            return Some(v);
+        }
+    }
+    if let Some(v) = collect::beans(vm, host, c) {
+        return Some(v);
+    }
+    if !matches!(recv, Val::Map(_)) {
+        if let Some(v) = super::reflect::annotated(vm, host, c) {
+            return Some(v);
+        }
+    }
     let action = c.last().filter(|v| v.is_fn());
     // Kotlin's scope functions work on anything.
     if frame.scope.unit.tongue == super::ir::Tongue::Kotlin {
@@ -128,8 +145,32 @@ pub(crate) fn call(vm: &Vm<'_>, host: &mut dyn Host, frame: &Frame, c: &CallIn<'
                 return Some(v);
             }
         }
-        Val::Str(text) => return text_call(text, c),
-        Val::List(list) => return list_call(vm, host, list, c),
+        Val::Str(text) => {
+            let at = c.str(0).filter(|_| matches!(c.name, "split" | "Split"));
+            return match at.filter(|_| !vm.shallow.get()) {
+                // Java's takes a pattern: only one that is plain text is known.
+                Some(at) if !at.is_empty() && !at.contains(['\\', '|', '.', '[', '*', '+']) => {
+                    Some(Val::List(text.split(at).map(Val::str).collect()))
+                }
+                _ => text_call(text, c),
+            };
+        }
+        Val::Map(map) if !vm.shallow.get() => {
+            if let Some(v) = collect::map_call(vm, host, map, c) {
+                return Some(v);
+            }
+            if let Some(v) = super::reflect::annotated(vm, host, c) {
+                return Some(v);
+            }
+            return list_call(vm, host, &collect::pairs_of(map), c);
+        }
+        Val::List(list) => {
+            let entry = matches!(c.name, "getKey" | "getValue") && c.args.is_empty();
+            if entry && !vm.shallow.get() {
+                return collect::property(recv, c.name);
+            }
+            return list_call(vm, host, list, c);
+        }
         _ => {}
     }
     let ty = vm.type_of(recv);
@@ -245,6 +286,12 @@ fn library(owner: &str, c: &CallIn<'_>, values: Vec<Val>) -> Option<Val> {
             Val::Map(out)
         }
         ("Map", "entry") => Val::List(values),
+        ("StringUtils" | "Strings", "hasText" | "hasLength" | "isNotBlank" | "isNotEmpty") => {
+            match c.arg(0) {
+                Some(Val::Str(s)) => Val::Bool(!s.trim().is_empty()),
+                _ => typed("boolean"),
+            }
+        }
         ("Map", "ofEntries") => pairs(c.args),
         ("Collections", "emptyList" | "emptySet") | ("Array" | "Enumerable", "Empty") => {
             Val::Typed(Type::array(c.types.first().cloned().unwrap_or_default()))
@@ -304,11 +351,34 @@ fn format(pattern: &str, args: &[(Option<String>, Val)]) -> Val {
     Val::Str(out)
 }
 
+/// `text.Trim('/')` with the characters to take away; blanks when none are given.
+fn trimmed(text: &str, name: &str, args: &Args) -> Option<Val> {
+    let mut chars = Vec::new();
+    for (_, val) in args {
+        for v in val.items() {
+            chars.extend(v.as_str()?.chars());
+        }
+    }
+    let goes = |ch: char| match chars.is_empty() {
+        true => ch.is_whitespace(),
+        false => chars.contains(&ch),
+    };
+    let lower = name.to_ascii_lowercase();
+    Some(Val::str(match lower.as_str() {
+        "trimend" => text.trim_end_matches(goes),
+        "trimstart" => text.trim_start_matches(goes),
+        _ => text.trim_matches(goes),
+    }))
+}
+
 fn text_call(text: &str, c: &CallIn<'_>) -> Option<Val> {
     Some(match c.name {
         "concat" | "plus" => Val::Str(format!("{text}{}", c.str(0)?)),
         "formatted" | "format" => format(text, c.args),
-        "trim" | "trimIndent" | "Trim" | "strip" => Val::str(text.trim()),
+        "trimIndent" | "strip" => Val::str(text.trim()),
+        "trim" | "Trim" | "trimEnd" | "TrimEnd" | "trimStart" | "TrimStart" => {
+            trimmed(text, c.name, c.args)?
+        }
         "trimMargin" => Val::str(
             &text
                 .lines()
@@ -326,21 +396,17 @@ fn text_call(text: &str, c: &CallIn<'_>) -> Option<Val> {
         "replace" | "Replace" => Val::Str(text.replace(c.str(0)?, c.str(1)?)),
         "removePrefix" => Val::str(text.strip_prefix(c.str(0)?).unwrap_or(text)),
         "removeSuffix" => Val::str(text.strip_suffix(c.str(0)?).unwrap_or(text)),
-        "TrimEnd" | "TrimStart" => Val::str(match c.str(0).and_then(|s| s.chars().next()) {
-            Some(ch) if c.name == "TrimEnd" => text.trim_end_matches(ch),
-            Some(ch) => text.trim_start_matches(ch),
-            None => text.trim(),
-        }),
         "length" | "indexOf" | "toInt" | "hashCode" => typed("int"),
         "toLong" => typed("long"),
         "startsWith" | "endsWith" | "equals" | "contains" | "StartsWith" | "EndsWith"
+        | "Equals" | "Contains"
             if c.args.len() == 1 && c.str(0).is_some() =>
         {
             let part = c.str(0)?;
             Val::Bool(match c.name {
                 "startsWith" | "StartsWith" => text.starts_with(part),
                 "endsWith" | "EndsWith" => text.ends_with(part),
-                "equals" => text == part,
+                "equals" | "Equals" => text == part,
                 _ => text.contains(part),
             })
         }
@@ -390,6 +456,11 @@ const SAME: &[&str] = &[
     "Include",
     "ThenInclude",
     "AsReadOnly",
+    "Cast",
+    "OfType",
+    "ToHashSet",
+    "ToImmutableArray",
+    "ToImmutableList",
     "iterator",
     "onEach",
     "peek",
@@ -444,7 +515,81 @@ const ONE: &[&str] = &[
     "Min",
 ];
 
+/// What a condition says about each item. Only asked while routes are set up: the
+/// lists of a handler are examples.
+fn tested(vm: &Vm<'_>, host: &mut dyn Host, list: &[Val], c: &CallIn<'_>) -> Option<Val> {
+    const TESTS: &[&str] = &[
+        "Where",
+        "FindAll",
+        "filter",
+        "filterNot",
+        "Any",
+        "any",
+        "anyMatch",
+        "All",
+        "all",
+        "allMatch",
+        "none",
+        "First",
+        "FirstOrDefault",
+        "Single",
+        "SingleOrDefault",
+        "Find",
+        "first",
+        "firstOrNull",
+        "find",
+        "single",
+        "singleOrNull",
+    ];
+    if vm.shallow.get() || !TESTS.contains(&c.name) || c.args.len() != 1 {
+        return None;
+    }
+    let test = c.last().filter(|v| v.is_fn())?;
+    let mut said = Vec::new();
+    for item in list {
+        said.push(match vm.invoke(host, test, vec![(None, item.clone())]) {
+            Val::Bool(b) => Some(b),
+            _ => None,
+        });
+    }
+    let sure = |all: bool| said.iter().all(|s| *s == Some(all));
+    let kept = |out: bool| {
+        let rest = list.iter().zip(&said).filter(|(_, s)| **s != Some(out));
+        rest.map(|(v, _)| v.clone()).collect::<Vec<Val>>()
+    };
+    Some(match c.name {
+        "Where" | "FindAll" | "filter" => Val::List(kept(false)),
+        "filterNot" => Val::List(kept(true)),
+        "Any" | "any" | "anyMatch" if said.contains(&Some(true)) => Val::Bool(true),
+        "Any" | "any" | "anyMatch" if sure(false) => Val::Bool(false),
+        "All" | "all" | "allMatch" if said.contains(&Some(false)) => Val::Bool(false),
+        "All" | "all" | "allMatch" if sure(true) => Val::Bool(true),
+        "none" if said.contains(&Some(true)) => Val::Bool(false),
+        "none" if sure(false) => Val::Bool(true),
+        "Any" | "any" | "anyMatch" | "All" | "all" | "allMatch" | "none" => typed("boolean"),
+        _ => match said.iter().position(|s| *s != Some(false)) {
+            Some(at) if said[at] == Some(true) => list[at].clone(),
+            Some(_) => Val::any(kept(false)),
+            None => Val::Null,
+        },
+    })
+}
+
+/// Whether a list of types has one.
+fn has_type(list: &[Val], wanted: Option<&Val>) -> Option<bool> {
+    let name = |v: &Val| match v {
+        Val::Type(t) => Some(t.name.clone()),
+        _ => None,
+    };
+    let wanted = name(wanted?)?;
+    let all: Option<Vec<String>> = list.iter().map(name).collect();
+    Some(all?.contains(&wanted))
+}
+
 fn list_call(vm: &Vm<'_>, host: &mut dyn Host, list: &[Val], c: &CallIn<'_>) -> Option<Val> {
+    if let Some(v) = tested(vm, host, list, c) {
+        return Some(v);
+    }
     let action = c.last().filter(|v| v.is_fn() || matches!(v, Val::Sym(_)));
     Some(match c.name {
         "forEach" | "ForEach" | "onEach" | "forEachOrdered" => {
@@ -498,7 +643,13 @@ fn list_call(vm: &Vm<'_>, host: &mut dyn Host, list: &[Val], c: &CallIn<'_>) -> 
             Val::Int(n) => list.get(usize::try_from(*n).ok()?)?.clone(),
             _ => return None,
         },
+        "size" | "Count" if c.args.is_empty() && !vm.shallow.get() => {
+            Val::Int(i64::try_from(list.len()).ok()?)
+        }
         "size" | "count" | "Count" => typed("int"),
+        "Contains" | "contains" if has_type(list, c.arg(0)).is_some() => {
+            Val::Bool(has_type(list, c.arg(0))?)
+        }
         "isEmpty" | "contains" | "Contains" | "any" | "Any" | "all" => typed("boolean"),
         "joinToString" => typed("String"),
         n if SAME.contains(&n) => Val::List(list.to_vec()),

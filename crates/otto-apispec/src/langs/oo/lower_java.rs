@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use super::ir::*;
+use super::room::{cut, Level, MAX_WRAPS};
 use super::text::unescape;
 use crate::ast::{self, Lang, Nd};
 
@@ -80,6 +81,9 @@ pub(crate) fn lower(src: String, rel: &str) -> Option<Unit> {
 /// The declarations or statements in a node. Those between `#if` and `#endif`
 /// count, and so do the ones the grammar found in text it could not place.
 pub(super) fn parts(node: &Nd) -> Vec<Nd> {
+    let Some(_level) = Level::enter(node.line()) else {
+        return Vec::new();
+    };
     let test = node
         .field("condition")
         .filter(|_| node.kind().starts_with("preproc_"));
@@ -118,6 +122,9 @@ impl Low {
             "record_declaration" => Kind::Record,
             "annotation_type_declaration" => Kind::Annotation,
             _ => return,
+        };
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
         };
         let name = node.field_text("name");
         let fq = match outer {
@@ -184,6 +191,9 @@ impl Low {
     }
 
     fn members(&mut self, node: &Nd, fq: &str, kind: Kind, out: &mut Body) {
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
+        };
         for member in parts(node) {
             match member.kind() {
                 "field_declaration" | "constant_declaration" => {
@@ -211,20 +221,23 @@ impl Low {
                     out.methods.push(Rc::new(self.method(&member, fq)));
                 }
                 "constructor_declaration" | "compact_constructor_declaration" => {
-                    let func = self.method(&member, fq);
+                    let mut func = self.method(&member, fq);
                     if let Some(block) = member.field("body") {
                         for call in block
                             .kids()
                             .into_iter()
                             .filter(|k| k.is("explicit_constructor_invocation"))
                         {
-                            if call
-                                .field("constructor")
-                                .is_some_and(|c| c.text() == "super")
-                            {
-                                if let Some(args) = call.field("arguments") {
-                                    out.super_args = self.args(&args);
-                                }
+                            let Some(args) = call.field("arguments") else {
+                                continue;
+                            };
+                            let args = self.args(&args);
+                            let up = call.field("constructor");
+                            if up.is_some_and(|c| c.text() == "super") {
+                                out.super_args.clone_from(&args);
+                                func.chain = Some(Chain::Parent(args));
+                            } else {
+                                func.chain = Some(Chain::Own(args));
                             }
                         }
                     }
@@ -264,13 +277,21 @@ impl Low {
             ret: node.field("type").map(|t| dims(node, ty(&t))),
             receiver: None,
             generics: generics(node),
-            body: node.field("body").map(|b| self.block(&b)),
+            // An annotation's `String group() default "";` answers with its default.
+            body: match node.field("value") {
+                Some(v) if node.is("annotation_type_element_declaration") => {
+                    let value = Some(self.expr(&v));
+                    Some(vec![Stmt::Expr(Expr::new(node.line(), Ex::Ret(value)))])
+                }
+                _ => node.field("body").map(|b| self.block(&b)),
+            },
             annos,
             mods,
             line: node.line(),
             doc: node.doc(),
             owner: Some(fq.to_owned()),
             file: Rc::clone(&self.file),
+            chain: None,
         }
     }
 
@@ -387,6 +408,9 @@ impl Low {
     }
 
     fn stmt(&mut self, node: &Nd, out: &mut Vec<Stmt>) {
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
+        };
         match node.kind() {
             "local_variable_declaration" => {
                 let base = node
@@ -546,6 +570,9 @@ impl Low {
 
     fn expr(&mut self, node: &Nd) -> Expr {
         let mut line = node.line();
+        let Some(_level) = Level::enter(line) else {
+            return Expr::unknown(line);
+        };
         let ex = match node.kind() {
             "string_literal" => Ex::Str(vec![Piece::Text(string(node))]),
             "character_literal" => {
@@ -688,13 +715,26 @@ impl Low {
                 let mut branches = Vec::new();
                 for part in node.field("body").map(|b| b.kids()).unwrap_or_default() {
                     let mut branch = Vec::new();
+                    // Only after an arrow does a branch end where the next one starts.
+                    let mut labels = part.is("switch_rule").then(Vec::new);
                     for kid in part.kids() {
                         if !kid.is("switch_label") {
                             self.stmt(&kid, &mut branch);
+                            continue;
+                        }
+                        for label in kid.kids() {
+                            if label.is("guard") || label.is("pattern") {
+                                labels = None;
+                            } else if let Some(labels) = &mut labels {
+                                labels.push(self.expr(&label));
+                            }
                         }
                     }
                     if !branch.is_empty() {
-                        branches.push(branch);
+                        branches.push(Branch {
+                            labels,
+                            body: branch,
+                        });
                     }
                 }
                 Ex::Pick(subject, branches)
@@ -812,6 +852,9 @@ fn is_type(kind: &str) -> bool {
 }
 
 fn ty(node: &Nd) -> Type {
+    let Some(_level) = Level::enter(node.line()) else {
+        return Type::default();
+    };
     match node.kind() {
         "generic_type" => {
             let mut out = Type::default();
@@ -857,7 +900,12 @@ fn ty(node: &Nd) -> Type {
 /// Array brackets written after the type or the name.
 fn dims(node: &Nd, mut of: Type) -> Type {
     if let Some(d) = node.field("dimensions") {
-        for _ in 0..d.text().matches('[').count() {
+        let count = d.text().matches('[').count();
+        if count > MAX_WRAPS {
+            cut(node.line());
+            return Type::default();
+        }
+        for _ in 0..count {
             of = Type::array(of);
         }
     }

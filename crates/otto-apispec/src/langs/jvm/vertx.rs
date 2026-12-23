@@ -5,7 +5,7 @@ use serde_json::json;
 use crate::langs::oo::answers::body_schema;
 use crate::langs::oo::common::*;
 use crate::langs::oo::eval::{CallIn, Frame, Val, Vm};
-use crate::langs::oo::handler::{mime_named, Reading, BINARY, JSON, TEXT};
+use crate::langs::oo::handler::{mime_named, untold, Reading, BINARY, JSON, TEXT};
 use crate::langs::oo::ir::Type;
 use crate::langs::oo::routes::{text, Dialect, Guard, Kept, Login, Origin, Web};
 use crate::langs::oo::status::status_of;
@@ -159,8 +159,15 @@ fn router(w: &mut Web<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -> Option<V
     let mut at = 0;
     if base == "route" {
         if let Some(m) = c.arg(0).filter(|v| !matches!(v, Val::Str(_))) {
-            kept.methods.push(method_of(m)?);
-            at = 1;
+            match method_of(m) {
+                Some(method) => {
+                    kept.methods.push(method);
+                    at = 1;
+                }
+                // `route(path)` with a path worked out at run time.
+                None if c.args.len() == 1 => {}
+                None => return None,
+            }
         }
     } else {
         let method = verb(base).or((base == "connect").then_some("CONNECT"))?;
@@ -297,6 +304,29 @@ fn is_static_handler(val: &Val) -> bool {
     false
 }
 
+/// A handler of the library that answers every request it gets.
+fn answers_alone(val: &Val) -> bool {
+    const NAMES: &[&str] = &[
+        "SockJSHandler",
+        "GraphQLHandler",
+        "GraphiQLHandler",
+        "GraphiQLRouter",
+        "HealthCheckHandler",
+        "PrometheusScrapingHandler",
+    ];
+    let mut at = val.clone();
+    while let Val::Sym(s) = at {
+        if NAMES.contains(&s.name.as_str()) {
+            return true;
+        }
+        match &s.recv {
+            Some(v) => at = v.clone(),
+            None => return false,
+        }
+    }
+    false
+}
+
 /// A handler joins a route: it is a filter, or it answers.
 fn handle(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, k: usize, handler: &Val) {
     let kept = w.kept[k].clone();
@@ -316,6 +346,12 @@ fn handle(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, k: usize,
     }
     let whole = kept.paths.is_empty() && !kept.flag;
     let login = library_guard(handler);
+    if !whole && answers_alone(handler) {
+        let mut reading = Reading::new();
+        reading.replies.push(untold(None));
+        add(w, frame, k, handler, reading, None);
+        return;
+    }
     let library = matches!(handler, Val::Sym(_));
     let reading = if library {
         Reading::new()

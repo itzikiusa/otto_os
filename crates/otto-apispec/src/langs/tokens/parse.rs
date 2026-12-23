@@ -58,9 +58,28 @@ pub(crate) struct Ps<'a> {
     arms: u32,
 }
 
+/// Stands behind the names of a loop that all come out of the item.
+pub(crate) const PARTS: &str = "[]";
+
 const WRAPPERS: &[&str] = &[
-    "await", "try", "co_await", "new", "comptime", "async", "unsafe", "throw", "co_yield", "inline",
-    "nosuspend", "clone", "consume", "discard", "typename", "template", "move", "box",
+    "await",
+    "try",
+    "co_await",
+    "new",
+    "comptime",
+    "async",
+    "unsafe",
+    "throw",
+    "co_yield",
+    "inline",
+    "nosuspend",
+    "clone",
+    "consume",
+    "discard",
+    "typename",
+    "template",
+    "move",
+    "box",
 ];
 
 /// Expressions inside expressions that are followed.
@@ -68,6 +87,22 @@ const MAX_DEPTH: u32 = 250;
 /// Steps of one chain: `a.b().c()`, `a + b + c` and `else if`. Each is one
 /// level of the tree.
 const MAX_CHAIN: u32 = 3_000;
+
+/// Types of the C++ library that are made of a list of values.
+pub(super) const CONTAINERS: &[&str] = &[
+    "vector",
+    "array",
+    "list",
+    "deque",
+    "set",
+    "unordered_set",
+    "map",
+    "unordered_map",
+    "multimap",
+    "initializer_list",
+    "pair",
+    "tuple",
+];
 
 impl<'a> Ps<'a> {
     fn new(d: Dialect, file: u32, t: &'a [Tok]) -> Self {
@@ -116,13 +151,18 @@ impl<'a> Ps<'a> {
     }
 
     fn line(&self) -> u32 {
-        self.peek()
-            .or_else(|| self.t.last())
-            .map_or(0, |t| t.line)
+        self.peek().or_else(|| self.t.last()).map_or(0, |t| t.line)
     }
 
     fn body(&self, toks: &[Tok]) -> Rc<Vec<X>> {
         Rc::new(block(self.d, self.file, toks))
+    }
+
+    /// Leave the rest out.
+    fn cut(&mut self) -> X {
+        let line = self.line();
+        self.i = self.t.len();
+        mk(line, E::Cut)
     }
 
     // ----- statements -----
@@ -130,9 +170,7 @@ impl<'a> Ps<'a> {
     fn stmt(&mut self) -> X {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            let line = self.line();
-            self.i = self.t.len();
-            return mk(line, E::Other(Vec::new()));
+            return self.cut();
         }
         let x = self.statement();
         self.depth -= 1;
@@ -182,9 +220,9 @@ impl<'a> Ps<'a> {
         match word {
             "return" | "co_return" => {
                 self.i += 1;
-                let end = self.peek().is_none_or(|t| {
-                    t.is(";") || t.is(",") || (self.d == Dialect::Swift && t.nl)
-                });
+                let end = self
+                    .peek()
+                    .is_none_or(|t| t.is(";") || t.is(",") || (self.d == Dialect::Swift && t.nl));
                 let v = (!end).then(|| self.expr());
                 Some(mk(line, E::Return(v)))
             }
@@ -265,9 +303,18 @@ impl<'a> Ps<'a> {
 
     fn let_stmt(&mut self, line: u32) -> Option<X> {
         let from = self.i;
-        while ["static", "const", "final", "late", "lazy", "threadlocal", "constexpr", "inline"]
-            .iter()
-            .any(|w| self.is(w))
+        while [
+            "static",
+            "const",
+            "final",
+            "late",
+            "lazy",
+            "threadlocal",
+            "constexpr",
+            "inline",
+        ]
+        .iter()
+        .any(|w| self.is(w))
         {
             self.i += 1;
         }
@@ -354,7 +401,9 @@ impl<'a> Ps<'a> {
         if len == 0 || len >= rest.len() {
             return None;
         }
-        let words = ["operator", "in", "is", "as", "and", "or", "not", "async", "else"];
+        let words = [
+            "operator", "in", "is", "as", "and", "or", "not", "async", "else",
+        ];
         let at = &rest[len];
         let mut names = Vec::new();
         let mut used = len + 1;
@@ -366,9 +415,22 @@ impl<'a> Ps<'a> {
             names.push(Rc::from(name));
         }
         let first = rest[0].id().unwrap_or("");
-        if ["return", "throw", "delete", "new", "goto", "case", "await", "yield", "if", "else", "co_await",
-            "co_return", "co_yield"]
-            .contains(&first)
+        if [
+            "return",
+            "throw",
+            "delete",
+            "new",
+            "goto",
+            "case",
+            "await",
+            "yield",
+            "if",
+            "else",
+            "co_await",
+            "co_return",
+            "co_yield",
+        ]
+        .contains(&first)
         {
             return None;
         }
@@ -388,6 +450,13 @@ impl<'a> Ps<'a> {
             Some(t) if t.group("(") || t.group("{") => {
                 self.i += used + 1;
                 let args = self.sub(t.kids()).args();
+                let filled = t.group("{") && !args.is_empty();
+                if filled && self.d == Dialect::Cpp && declared.is(CONTAINERS) {
+                    let one = |(i, a): (usize, Arg)| (Rc::from(i.to_string().as_str()), a.v);
+                    let fields = args.into_iter().enumerate().map(one).collect();
+                    let value = mk(line, E::Make(Some(declared.clone()), fields));
+                    return Some(mk(line, E::Let(names, Some(declared), Some(value))));
+                }
                 let name = declared.path.split('.').map(Rc::from).collect();
                 let callee = mk(line, E::Name(name, declared.args.clone()));
                 Some(mk(line, E::Call(callee, args)))
@@ -423,7 +492,10 @@ impl<'a> Ps<'a> {
             self.i = start;
             return None;
         }
-        Some(mk(line, E::Let(names, None, Some(mk(line, E::Fun(Rc::new(f)))))))
+        Some(mk(
+            line,
+            E::Let(names, None, Some(mk(line, E::Fun(Rc::new(f))))),
+        ))
     }
 
     /// A function inside a function.
@@ -445,7 +517,10 @@ impl<'a> Ps<'a> {
             f.src = copy(t.kids());
         }
         let f = mk(line, E::Fun(Rc::new(f)));
-        Some(mk(line, E::Let(vec![Rc::from(name.as_str())], None, Some(f))))
+        Some(mk(
+            line,
+            E::Let(vec![Rc::from(name.as_str())], None, Some(f)),
+        ))
     }
 
     /// The part between the parameters and the body.
@@ -459,7 +534,10 @@ impl<'a> Ps<'a> {
             self.i += 1;
         }
         let part = &self.t[start..self.i];
-        while self.peek().is_some_and(|t| !t.group("{") && !t.is(";") && !t.is("=>")) {
+        while self
+            .peek()
+            .is_some_and(|t| !t.group("{") && !t.is(";") && !t.is("=>"))
+        {
             self.i += 1;
         }
         let arrow = part.iter().position(|t| t.is("->") || t.is(":"));
@@ -551,8 +629,7 @@ impl<'a> Ps<'a> {
         let guard = self.is("guard");
         self.arms += 1;
         if self.arms > MAX_CHAIN {
-            self.i = self.t.len();
-            return mk(line, E::Other(Vec::new()));
+            return self.cut();
         }
         self.i += 1;
         let cond = self.condition();
@@ -722,12 +799,17 @@ impl<'a> Ps<'a> {
             let ranged = last.iter().any(|t| t.is(":")) && !last.iter().any(|t| t.is("?"));
             cond = if ranged { last } else { steps[1] };
         }
-        let keyed = |t: &Tok| t.is("in") || t.is("as") || t.is(":");
+        let php = self.d == Dialect::Php;
+        let keyed = |t: &Tok| t.is("as") || (!php && (t.is("in") || t.is(":")));
         if let Some(at) = cond.iter().position(keyed) {
             let (left, right) = (&cond[..at], &cond[at + 1..]);
             if self.d == Dialect::Php {
                 over = Some(self.head_expr(left));
                 names = pattern_names(right);
+                // `as [$a, $b]` without a key in front of it.
+                if names.len() > 1 && !right.iter().any(|t| t.is("=>")) {
+                    names.push(Rc::from(PARTS));
+                }
             } else {
                 over = Some(self.head_expr(right));
                 names = pattern_names(left);
@@ -760,8 +842,7 @@ impl<'a> Ps<'a> {
         let line = self.line();
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            self.i = self.t.len();
-            return mk(line, E::Other(Vec::new()));
+            return self.cut();
         }
         let mut chain = 0;
         let mut left = self.unary();
@@ -825,7 +906,7 @@ impl<'a> Ps<'a> {
                 Op::Bin(name, len) => {
                     chain += 1;
                     if chain > MAX_CHAIN {
-                        self.i = self.t.len();
+                        left = mk(line, E::Cascade(left, vec![self.cut()]));
                         break;
                     }
                     self.i += len;
@@ -895,9 +976,7 @@ impl<'a> Ps<'a> {
     fn unary(&mut self) -> X {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            let line = self.line();
-            self.i = self.t.len();
-            return mk(line, E::Other(Vec::new()));
+            return self.cut();
         }
         let x = self.operand();
         self.depth -= 1;
@@ -949,8 +1028,8 @@ impl<'a> Ps<'a> {
                     return x;
                 }
             }
-            let rust_closure = self.d == Dialect::Rust
-                && (word == "move" || word == "async" || word == "static");
+            let rust_closure =
+                self.d == Dialect::Rust && (word == "move" || word == "async" || word == "static");
             if rust_closure {
                 self.i += 1;
                 self.eat("move");
@@ -967,7 +1046,12 @@ impl<'a> Ps<'a> {
                 if self.d == Dialect::Swift && word == "try" && !self.eat("?") {
                     self.eat("!");
                 }
-                return self.unary();
+                let x = self.unary();
+                // `new Shop` without arguments.
+                if word == "new" && self.d == Dialect::Php && matches!(x.e, E::Name(..)) {
+                    return mk(line, E::Call(x, Vec::new()));
+                }
+                return x;
             }
             if word == "const" && self.d == Dialect::Dart {
                 self.i += 1;
@@ -1021,18 +1105,19 @@ impl<'a> Ps<'a> {
                 self.i += 1;
                 let mut parts = vec![self.string(t)];
                 // Neighbouring literals are one string.
-                while matches!(self.d, Dialect::Cpp | Dialect::Dart) {
-                    let Some(more) = self.peek().filter(|n| n.k == K::Str) else {
-                        break;
-                    };
-                    parts.push(self.string(more));
-                    self.i += 1;
-                }
+                self.neighbours(&mut parts);
                 if parts.len() == 1 {
                     parts.remove(0)
                 } else {
                     mk(line, E::Cat(parts))
                 }
+            }
+            // `API_ROOT "/pens"`
+            K::Id if self.is_macro(t) && self.look(1).is_some_and(|n| n.k == K::Str) => {
+                self.i += 1;
+                let mut parts = vec![mk(line, E::Name(vec![Rc::clone(&t.s)], Vec::new()))];
+                self.neighbours(&mut parts);
+                mk(line, E::Cat(parts))
             }
             K::Num => {
                 self.i += 1;
@@ -1048,6 +1133,27 @@ impl<'a> Ps<'a> {
                     _ => self.brace(t),
                 }
             }
+        }
+    }
+
+    /// Whether this is written like the name of a macro.
+    fn is_macro(&self, t: &Tok) -> bool {
+        let shape = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_';
+        self.d == Dialect::Cpp && t.k == K::Id && t.s.len() > 1 && t.s.bytes().all(shape)
+    }
+
+    /// The literals that follow, which are one string with the first.
+    fn neighbours(&mut self, parts: &mut Vec<X>) {
+        while matches!(self.d, Dialect::Cpp | Dialect::Dart) {
+            let Some(more) = self.peek() else { break };
+            if more.k == K::Str {
+                parts.push(self.string(more));
+            } else if self.is_macro(more) && !self.look(1).is_some_and(|n| n.group("(")) {
+                parts.push(mk(more.line, E::Name(vec![Rc::clone(&more.s)], Vec::new())));
+            } else {
+                break;
+            }
+            self.i += 1;
         }
     }
 
@@ -1144,10 +1250,7 @@ impl<'a> Ps<'a> {
             _ => {}
         }
         // A labelled block: `blk: { .. }`.
-        if self.d == Dialect::Zig
-            && self.is(":")
-            && self.look(1).is_some_and(|n| n.group("{"))
-        {
+        if self.d == Dialect::Zig && self.is(":") && self.look(1).is_some_and(|n| n.group("{")) {
             self.i += 1;
             let body = self.stmt_body();
             return mk(line, E::Block(body));
@@ -1159,7 +1262,10 @@ impl<'a> Ps<'a> {
         }
         // A PHP name carries its namespace.
         let mut parts: Vec<Rc<str>> = if self.d == Dialect::Php && word.contains('\\') {
-            word.split('\\').filter(|p| !p.is_empty()).map(Rc::from).collect()
+            word.split('\\')
+                .filter(|p| !p.is_empty())
+                .map(Rc::from)
+                .collect()
         } else {
             vec![Rc::clone(&t.s)]
         };
@@ -1212,12 +1318,7 @@ impl<'a> Ps<'a> {
         };
         let after = self.look(len);
         let fits = after.is_some_and(|n| {
-            (n.k == K::G && !n.nl)
-                || n.is("::")
-                || n.is(".")
-                || n.is(",")
-                || n.is(";")
-                || n.is(">")
+            (n.k == K::G && !n.nl) || n.is("::") || n.is(".") || n.is(",") || n.is(";") || n.is(">")
         }) || after.is_none();
         if !fits {
             return Vec::new();
@@ -1468,7 +1569,14 @@ impl<'a> Ps<'a> {
             true
         };
         if !named {
-            let items = self.sub(kids).args().into_iter().map(|a| a.v).collect();
+            let mut items: Vec<X> = self.sub(kids).args().into_iter().map(|a| a.v).collect();
+            let of_std = |names: &[&str]| {
+                self.d == Dialect::Cpp && of.as_ref().is_some_and(|ty| ty.is(names))
+            };
+            // `std::string base{"/v1"}`
+            if items.len() == 1 && of_std(&["string", "string_view", "auto", "char"]) {
+                return items.remove(0);
+            }
             if of.is_none() {
                 return mk(t.line, E::List(items));
             }
@@ -1556,9 +1664,14 @@ impl<'a> Ps<'a> {
                 mk(line, E::Dot(Some(base), Rc::clone(&t.s), Vec::new()))
             }
             Some(t) if t.group("{") => {
-                // `x->{$name}`
+                // `x->{$name}`, `x->{'name'}`
                 self.i += 1;
-                base
+                match t.kids() {
+                    [one] if one.k == K::Id || one.text().is_some() => {
+                        mk(line, E::Dot(Some(base), Rc::clone(&one.s), Vec::new()))
+                    }
+                    _ => base,
+                }
             }
             Some(t) if t.is("*") || t.is("?") => {
                 self.i += 1;
@@ -1573,7 +1686,7 @@ impl<'a> Ps<'a> {
         while let Some(t) = self.peek() {
             chain += 1;
             if chain > MAX_CHAIN {
-                self.i = self.t.len();
+                x = mk(t.line, E::Cascade(x, vec![self.cut()]));
                 break;
             }
             let line = t.line;
@@ -1747,14 +1860,18 @@ fn binds(op: &str, d: Dialect) -> u8 {
 fn close(open: &mut Vec<(X, Rc<str>, u8)>, right: X, tight: u8, d: Dialect) -> X {
     let mut right = right;
     while open.last().is_some_and(|(.., t)| *t >= tight) {
-        let Some((left, name, _)) = open.pop() else { break };
+        let Some((left, name, _)) = open.pop() else {
+            break;
+        };
         right = join(left.line, name, left, right, d);
     }
     right
 }
 
 fn join(line: u32, name: Rc<str>, left: X, right: X, d: Dialect) -> X {
-    let texts = [&left, &right].iter().any(|x| matches!(x.e, E::Str(_) | E::Cat(_)));
+    let texts = [&left, &right]
+        .iter()
+        .any(|x| matches!(x.e, E::Str(_) | E::Cat(_)));
     let one = match &*name {
         "." => d == Dialect::Php,
         "+" => texts && d != Dialect::Php,
@@ -1797,7 +1914,9 @@ fn names_in(toks: &[Tok], out: &mut Vec<Rc<str>>) {
             continue;
         }
         let Some(word) = t.id() else { continue };
-        let skip = ["mut", "ref", "let", "var", "const", "auto", "final", "_", "case"];
+        let skip = [
+            "mut", "ref", "let", "var", "const", "auto", "final", "_", "case",
+        ];
         // The name of a variant or a path is not a variable.
         let called = toks
             .get(i + 1)
@@ -2044,8 +2163,12 @@ mod tests {
         );
         let body = block(Dialect::Cpp, 0, &toks);
         assert_eq!(body.len(), 3, "{body:?}");
-        assert!(matches!(&body[0].e, E::Let(n, Some(t), Some(_)) if &*n[0] == "bp" && t.is(&["Blueprint"])));
-        let E::Let(_, _, Some(v)) = &body[1].e else { panic!() };
+        assert!(
+            matches!(&body[0].e, E::Let(n, Some(t), Some(_)) if &*n[0] == "bp" && t.is(&["Blueprint"]))
+        );
+        let E::Let(_, _, Some(v)) = &body[1].e else {
+            panic!()
+        };
         let E::Call(f, _) = &v.e else { panic!("{v:?}") };
         assert!(matches!(&f.e, E::Name(_, g) if g[0].is(&["router_t"])));
         let (_, args) = call(&body[2]);
@@ -2058,8 +2181,12 @@ mod tests {
             Dialect::Zig,
             "const r = &.{ .get(\"/\", a), .group(\"/b\", &.{ .{ .path = \"/c\" } }) };",
         );
-        let E::Let(_, _, Some(v)) = &x.e else { panic!() };
-        let E::List(items) = &v.e else { panic!("{v:?}") };
+        let E::Let(_, _, Some(v)) = &x.e else {
+            panic!()
+        };
+        let E::List(items) = &v.e else {
+            panic!("{v:?}")
+        };
         assert_eq!(items.len(), 2);
         assert_eq!(call(&items[1]).0, "group");
     }

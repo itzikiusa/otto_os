@@ -11,7 +11,13 @@ use crate::langs::tokens::value::{callee, Call, V};
 
 /// `configure(X().configureServer)`, `configure(routes)` and
 /// `mountController<X>()`.
-pub(super) fn configure(host: &DartHost, it: &mut Interp<'_>, node: usize, name: &str, c: &Call<'_>) {
+pub(super) fn configure(
+    host: &DartHost,
+    it: &mut Interp<'_>,
+    node: usize,
+    name: &str,
+    c: &Call<'_>,
+) {
     if name == "mountController" {
         let Some(ty) = c.gens.first() else { return };
         let v = it.instance(&Rc::from(ty.name.as_str()), c.file());
@@ -92,7 +98,10 @@ fn by_name(f: &Func) -> (String, String) {
         .iter()
         .find(|v| words == **v || words.starts_with(&format!("{v}_")));
     let (method, rest) = match verb {
-        Some(v) => (v.to_uppercase(), words[v.len()..].trim_matches('_').to_owned()),
+        Some(v) => (
+            v.to_uppercase(),
+            words[v.len()..].trim_matches('_').to_owned(),
+        ),
         None => ("GET".to_owned(), words),
     };
     let mut parts = Vec::new();
@@ -125,7 +134,9 @@ fn controller(host: &DartHost, it: &mut Interp<'_>, node: usize, v: &V, c: &Call
     let class = match d.attr(&["Expose"]) {
         Some(a) => exposed(it, a, c),
         None => {
-            let name = snake(&d.name).replace("_controller", "").replace("_ctrl", "");
+            let name = snake(&d.name)
+                .replace("_controller", "")
+                .replace("_ctrl", "");
             Exposed {
                 path: Some(name),
                 method: None,
@@ -155,8 +166,13 @@ fn controller(host: &DartHost, it: &mut Interp<'_>, node: usize, v: &V, c: &Call
             || !f.has("self")
             || f.has("get")
             || f.has("ctor")
-            || matches!(&*f.name, "configureRoutes" | "configureServer" | "toString" | "call")
-            || f.attrs.iter().any(|a| a.last().eq_ignore_ascii_case("noExpose"));
+            || matches!(
+                &*f.name,
+                "configureRoutes" | "configureServer" | "toString" | "call"
+            )
+            || f.attrs
+                .iter()
+                .any(|a| a.last().eq_ignore_ascii_case("noExpose"));
         if skipped {
             continue;
         }

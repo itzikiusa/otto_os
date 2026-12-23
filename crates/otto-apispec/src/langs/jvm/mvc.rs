@@ -10,7 +10,7 @@ use crate::langs::oo::handler::{Reading, TEXT};
 use crate::langs::oo::ir::*;
 use crate::langs::oo::program::Scope;
 use crate::langs::oo::routes::{join, Web};
-use crate::langs::oo::schema::unwrap;
+use crate::langs::oo::schema::{is_simple, unwrap};
 use crate::model::Place;
 
 const VERBS: &[&str] = &[
@@ -28,6 +28,12 @@ fn paths(vm: &Vm<'_>, a: Option<&Anno>, scope: &Scope) -> Result<Vec<String>, u3
         out.push(String::new());
     }
     Ok(out)
+}
+
+/// Whether a class has methods that stand for routes.
+pub(crate) fn has_routes(class: &Class) -> bool {
+    let methods = &class.methods;
+    anno(&class.annos, "Path").is_some() || methods.iter().any(|m| verb_of(&m.annos).is_some())
 }
 
 /// Add the routes of a class to a router.
@@ -54,8 +60,16 @@ pub(crate) fn add_class(w: &mut Web<'_>, vm: &Vm<'_>, class: &Rc<Class>, node: u
             continue;
         };
         let mut reading = Reading::new();
+        let named: Vec<String> = [&top, &below, &last]
+            .into_iter()
+            .flatten()
+            .flat_map(|p| crate::text::to_openapi_path(p).1)
+            .collect();
+        let first = action.scope.unit.imports_from("org.jooby");
         for g in action.params(vm) {
-            parameter(w, vm, &mut reading, &g);
+            if !(first && by_name(w, vm, &mut reading, &g, &named)) {
+                parameter(w, vm, &mut reading, &g);
+            }
         }
         let void = matches!(
             unwrap(&action.returns(vm)).simple(),
@@ -85,6 +99,32 @@ pub(crate) fn add_class(w: &mut Web<'_>, vm: &Vm<'_>, class: &Rc<Class>, node: u
             }
         }
     }
+}
+
+/// Jooby 1 finds a parameter by its name: in the path, then in the query or the
+/// form. Only one with `@Body` is the body.
+fn by_name(
+    w: &mut Web<'_>,
+    vm: &Vm<'_>,
+    reading: &mut Reading,
+    g: &Given,
+    named: &[String],
+) -> bool {
+    let known = ["Body", "Header", "Local", "Flash"];
+    if has_anno(&g.annos, &known) {
+        return false;
+    }
+    let name = anno(&g.annos, "Named").and_then(|a| a.value()?.as_str());
+    let name = name.unwrap_or_else(|| g.name.clone());
+    if named.contains(&name) {
+        add_param(w, reading, Place::Path, &name, g, true);
+        return true;
+    }
+    if !is_simple(vm.prog, &unwrap(&g.ty)) {
+        return false;
+    }
+    add_param(w, reading, Place::Query, &name, g, !g.is_optional());
+    true
 }
 
 fn parameter(w: &mut Web<'_>, vm: &Vm<'_>, reading: &mut Reading, g: &Given) {
@@ -125,6 +165,10 @@ fn parameter(w: &mut Web<'_>, vm: &Vm<'_>, reading: &mut Reading, g: &Given) {
         "Formdata",
         "Body",
         "Map",
+        // Those of the first version.
+        "Request",
+        "Response",
+        "RequestLogger",
     ];
     if skipped.contains(&g.ty.simple()) || g.ty.name.is_empty() {
         return;

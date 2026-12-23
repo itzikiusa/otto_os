@@ -7,18 +7,18 @@ use super::login::{alternatives, any, Way};
 use super::ops::{names_of, Info};
 use super::paths::Form;
 use super::project::Target;
-use super::routers::{method_list, static_files, verb};
+use super::routers::{method_list, verb};
 use super::traversal::LooseView;
 use super::types::{called, last, named};
 use crate::ast::Nd;
-use crate::langs::script::graph::{join_slash, Flat, Router};
+use crate::langs::script::graph::{join_slash, Flat, PathText, Router};
+use crate::langs::script::record::merge_replies;
 use crate::langs::script::record::{string_schema, Record};
 use crate::langs::script::value::{put, Class, Func, Http, Slot, Val};
-use crate::langs::script::record::merge_replies;
 use crate::model::{any_of, object_schema, unknown_schema, Auth, Op, Request, Scheme};
 
 pub(super) const ROUTES: &str = "pyramid:routes";
-const VIEWS: &str = "pyramid:views";
+pub(super) const VIEWS: &str = "pyramid:views";
 /// Places in the code that were read without giving an operation.
 const KNOWN: &str = "found:known";
 const POLICIES: &str = "pyramid:policies";
@@ -34,11 +34,18 @@ const SETTINGS: &[(&str, &str)] = &[
 
 impl Py {
     pub fn shared_items(&self, key: &str) -> Vec<Val> {
-        self.shared.borrow().get(key).map(Val::items).unwrap_or_default()
+        self.shared
+            .borrow()
+            .get(key)
+            .map(Val::items)
+            .unwrap_or_default()
     }
 
     /// Take over what a Configurator is made with.
     pub fn pyramid_setup(&self, given: &Given) {
+        if let Some(settings) = given.name("settings") {
+            self.pyramid_settings_add(&Given::of(vec![settings]));
+        }
         for (name, key) in [
             ("default_permission", "pyramid:permission"),
             ("root_factory", "pyramid:root"),
@@ -74,7 +81,13 @@ impl Py {
         }
     }
 
-    pub fn pyramid_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    pub fn pyramid_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         if router.prop("%service").is_some() {
             return self.service_call(router, name, given, at);
         }
@@ -91,7 +104,9 @@ impl Py {
                     (Ok(base), Ok(path)) if base.is_empty() => Ok(path),
                     // The front alone, without a slash behind it
                     (Ok(base), Ok(path))
-                        if path.is_empty() && given.name("inherit_slash").and_then(|i| i.as_bool()) == Some(true) =>
+                        if path.is_empty()
+                            && given.name("inherit_slash").and_then(|i| i.as_bool())
+                                == Some(true) =>
                     {
                         Ok(base)
                     }
@@ -103,7 +118,10 @@ impl Py {
                     (Err(code), _) | (_, Err(code)) => Err(code),
                 };
                 let mut items = vec![
-                    ("name".to_owned(), given.get(0, "name").unwrap_or(Val::Nothing)),
+                    (
+                        "name".to_owned(),
+                        given.get(0, "name").unwrap_or(Val::Nothing),
+                    ),
                     ("options".to_owned(), given.table()),
                     ("file".to_owned(), Val::str(file)),
                     ("line".to_owned(), Val::Int(i64::from(line))),
@@ -116,7 +134,12 @@ impl Py {
                 self.collect(ROUTES, Val::map(items));
             }
             "add_view" => {
-                let dec = Val::call(Val::ext("pyramid", &["view", "view_config"]), Vec::new(), given.named.clone(), at);
+                let dec = Val::call(
+                    Val::ext("pyramid", &["view", "view_config"]),
+                    Vec::new(),
+                    given.named.clone(),
+                    at,
+                );
                 let mut view = given.get(0, "view").unwrap_or(Val::Nothing);
                 if let Some(text) = view.as_str() {
                     view = self.pyramid_name(&text, at).unwrap_or(view);
@@ -132,7 +155,11 @@ impl Py {
             }
             "add_notfound_view" | "add_forbidden_view" => {
                 if let Some(view) = given.get(0, "view") {
-                    self.failure_view(name == "add_notfound_view", view, given.name("append_slash"));
+                    self.failure_view(
+                        name == "add_notfound_view",
+                        view,
+                        given.name("append_slash"),
+                    );
                 }
             }
             "add_directive" => {
@@ -142,7 +169,9 @@ impl Py {
                     Some(text) => self.pyramid_name(&text, at).unwrap_or(func),
                     None => func,
                 };
-                self.shared.borrow_mut().insert(format!("pyramid:directive:{name}"), func);
+                self.shared
+                    .borrow_mut()
+                    .insert(format!("pyramid:directive:{name}"), func);
             }
             "add_static_view" => {
                 // A name with a host only makes links.
@@ -151,10 +180,10 @@ impl Py {
                 if !text.as_ref().is_ok_and(|t| t.contains("//")) {
                     let base = self.path_text(&router.prop("%prefix").unwrap_or(Val::Nothing));
                     let whole = match (base, text) {
-                        (Ok(base), Ok(path)) => Ok(format!("{}/{{path}}", join_slash(&base, &path).trim_end_matches('/'))),
+                        (Ok(base), Ok(path)) => Ok(super::directives::static_path(&base, &path)),
                         (Err(code), _) | (_, Err(code)) => Err(code),
                     };
-                    self.put_route(router, vec!["GET".to_owned()], whole, static_files(), None, (file, line), false);
+                    self.pyramid_static(whole, (file, line));
                 }
             }
             "include" => {
@@ -164,7 +193,12 @@ impl Py {
                         Some(found) => found,
                         None => {
                             if text.starts_with('.') {
-                                self.look_at(&file, line, &text, "What is included here could not be found.");
+                                self.look_at(
+                                    &file,
+                                    line,
+                                    &text,
+                                    "What is included here could not be found.",
+                                );
                             }
                             self.registered(at);
                             return Some(Val::Null);
@@ -178,25 +212,56 @@ impl Py {
                 };
                 if target.is_callable() {
                     let child = self.new_router("pyramid", false, Ok(String::new()), None, at);
-                    child.set_prop("%prefix", self.prefix_below(router, given.get(1, "route_prefix")));
+                    child.set_prop(
+                        "%prefix",
+                        self.prefix_below(router, given.get(1, "route_prefix")),
+                    );
                     self.call_val(&target, Given::of(vec![Val::Router(child)]), at);
                 }
             }
             "route_prefix_context" => {
                 let before = router.prop("%prefix").unwrap_or(Val::Nothing);
-                router.set_prop("%prefix", self.prefix_below(router, given.get(0, "route_prefix")));
+                router.set_prop(
+                    "%prefix",
+                    self.prefix_below(router, given.get(0, "route_prefix")),
+                );
                 return Some(Val::map(vec![
                     ("%config".to_owned(), own),
                     ("%before".to_owned(), before),
                 ]));
             }
             "scan" => {
-                if let Some(text) = given.text(0, "package") {
-                    self.pyramid_name(&text, at);
+                let ignore = given.get(2, "ignore").or_else(|| given.name("ignore"));
+                let package = given.get(0, "package");
+                let name = match &package {
+                    // config.scan(views), with the module itself
+                    Some(Val::Module(id)) => {
+                        let rel = self.modules.borrow().get(*id).map(|m| m.rel.clone());
+                        rel.map(|rel| {
+                            let name = rel.trim_end_matches(".py").trim_end_matches("/__init__");
+                            name.replace('/', ".")
+                        })
+                    }
+                    Some(other) => other.as_str(),
+                    None => None,
+                };
+                if name.is_none() && package.is_some_and(|p| !p.is_nothing()) {
+                    self.look_at(
+                        &file,
+                        line,
+                        "scan(...)",
+                        "Which package is scanned is not known.",
+                    );
+                } else {
+                    self.pyramid_scan(name.as_deref(), ignore.as_ref(), at);
                 }
             }
             "set_security_policy" | "set_authentication_policy" => {
-                if let Some(val) = given.args.first().or_else(|| given.named.first().map(|(_, v)| v)) {
+                if let Some(val) = given
+                    .args
+                    .first()
+                    .or_else(|| given.named.first().map(|(_, v)| v))
+                {
                     self.collect(POLICIES, val.clone());
                 }
             }
@@ -206,16 +271,38 @@ impl Py {
                 } else {
                     "JWTAuthenticationPolicy"
                 };
-                let made = Val::call(Val::ext("pyramid_jwt", &[word]), Vec::new(), given.named.clone(), at);
+                let made = Val::call(
+                    Val::ext("pyramid_jwt", &[word]),
+                    Vec::new(),
+                    given.named.clone(),
+                    at,
+                );
                 self.collect(POLICIES, made);
             }
-            "add_cornice_service" | "add_cornice_resource" | "commit" | "make_wsgi_app" | "add_renderer"
-            | "add_settings" | "add_request_method" | "add_tween" | "add_subscriber"
-            | "set_authorization_policy" | "override_asset" | "set_request_factory" | "add_response_adapter"
-            | "set_default_csrf_options" | "add_translation_dirs" | "action" | "begin" | "end" => {}
+            "add_settings" => self.pyramid_settings_add(given),
+            "add_cornice_service"
+            | "add_cornice_resource"
+            | "commit"
+            | "make_wsgi_app"
+            | "add_renderer"
+            | "add_request_method"
+            | "add_tween"
+            | "add_subscriber"
+            | "set_authorization_policy"
+            | "override_asset"
+            | "set_request_factory"
+            | "add_response_adapter"
+            | "set_default_csrf_options"
+            | "add_translation_dirs"
+            | "begin"
+            | "end" => {}
             _ => {
                 // A word of its own, made with add_directive
-                let own_word = self.shared.borrow().get(&format!("pyramid:directive:{name}")).cloned();
+                let own_word = self
+                    .shared
+                    .borrow()
+                    .get(&format!("pyramid:directive:{name}"))
+                    .cloned();
                 if let Some(func) = own_word {
                     let mut args = vec![own];
                     args.extend(given.args.iter().cloned());
@@ -224,9 +311,19 @@ impl Py {
                     self.registered(at);
                     return Some(done);
                 }
+                if let Some(val) = self.pyramid_addon(router, name, given, at) {
+                    self.registered(at);
+                    return Some(val);
+                }
                 let (_, key) = SETTINGS.iter().find(|(n, _)| *n == name)?;
-                if let Some(val) = given.args.first().or_else(|| given.named.first().map(|(_, v)| v)) {
-                    self.shared.borrow_mut().insert((*key).to_owned(), val.clone());
+                if let Some(val) = given
+                    .args
+                    .first()
+                    .or_else(|| given.named.first().map(|(_, v)| v))
+                {
+                    self.shared
+                        .borrow_mut()
+                        .insert((*key).to_owned(), val.clone());
                 }
             }
         }
@@ -240,12 +337,16 @@ impl Py {
         self.failures.borrow_mut().push((Val::Int(status), view));
         let slash = slash.is_some_and(|s| s.truthy() != Some(false) && !s.is_nothing());
         if missing && slash {
-            self.shared.borrow_mut().insert("pyramid:slash".to_owned(), Val::Bool(true));
+            self.shared
+                .borrow_mut()
+                .insert("pyramid:slash".to_owned(), Val::Bool(true));
         }
     }
 
     /// Something by its dotted name, which may begin at the package.
-    fn pyramid_name(&self, text: &str, at: Option<&Nd>) -> Option<Val> {
+    pub fn pyramid_name(&self, text: &str, at: Option<&Nd>) -> Option<Val> {
+        // "pkg.module:name" is the same as "pkg.module.name".
+        let text = &text.replace(':', ".");
         let level = text.len() - text.trim_start_matches('.').len();
         if level == 0 {
             return self.dotted(text);
@@ -264,15 +365,34 @@ impl Py {
 
     // ----- Cornice -----
 
-    fn service_call(&self, router: &Rc<Router>, name: &str, given: &Given, at: Option<&Nd>) -> Option<Val> {
+    fn service_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        given: &Given,
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         if let Some(method) = verb(name) {
             return Some(self.pending(router, Some(vec![method]), Val::Nothing, given, at));
         }
         if name == "add_view" {
             let methods = given.get(0, "method").map(|m| method_list(&m));
-            let view = given.get(1, "view").unwrap_or(Val::Nothing);
+            let mut view = given.get(1, "view").unwrap_or(Val::Nothing);
+            // The name of a method of klass
+            if let (Some(text), Some(Val::Class(class))) = (view.as_str(), given.name("klass")) {
+                if let Some(func) = class.find_method(&text) {
+                    view = view_of(&Val::Func(func), Some(&class));
+                }
+            }
             let place = at.map_or_else(|| (String::new(), 0), |n| (n.f.rel.clone(), n.line()));
-            self.add_handler(router, methods, &Val::str(""), &view, Some(given.table()), place);
+            self.add_handler(
+                router,
+                methods,
+                &Val::str(""),
+                &view,
+                Some(given.table()),
+                place,
+            );
             self.registered(at);
             return Some(Val::Null);
         }
@@ -280,13 +400,21 @@ impl Py {
     }
 
     /// @resource(collection_path='/users', path='/users/{id}') on a class
-    fn cornice_resource(&self, router: &Rc<Router>, dec: &Val, class: &Rc<Class>, place: &(String, u32)) {
+    fn cornice_resource(
+        &self,
+        router: &Rc<Router>,
+        dec: &Val,
+        class: &Rc<Class>,
+        place: &(String, u32),
+    ) {
         let shared = match dec.as_call() {
             Some((_, _, named)) => named.to_vec(),
             None => Vec::new(),
         };
         for (key, front) in [("path", ""), ("collection_path", "collection_")] {
-            let Some(path) = named(dec, key) else { continue };
+            let Some(path) = named(dec, key) else {
+                continue;
+            };
             for word in super::routers::VERBS {
                 let Some(func) = class.find_method(&format!("{front}{word}")) else {
                     continue;
@@ -303,10 +431,12 @@ impl Py {
                     }
                 }
                 put(&mut options, "%service", Val::Bool(true));
-                let whole = self.path_text(&path).map(|p| match self.front_of_all() {
-                    Some(prefix) => join_slash(&prefix, &p),
-                    None => p,
-                });
+                let whole = self
+                    .path_text(&path)
+                    .and_then(|p| match self.front_of_all() {
+                        Some(front) => front.map(|front| join_slash(&front, &p)),
+                        None => Ok(p),
+                    });
                 let own = (func.nd.f.rel.clone(), func.nd.line());
                 let place = if own.1 == 0 { place.clone() } else { own };
                 self.put_route(
@@ -326,23 +456,34 @@ impl Py {
 
     /// Match the views with the routes they are for.
     pub fn pyramid_finish(&self) {
+        self.pyramid_scanned();
         let views = self.shared_items(VIEWS);
         let routes = self.shared_items(ROUTES);
         self.service_prefix();
-        if views.is_empty() && routes.is_empty() {
+        if views.is_empty() && routes.is_empty() && !self.has_statics() {
             return;
         }
         let router = self.new_router("pyramid", true, Ok(String::new()), None, None);
-        let mut used = vec![false; routes.len()];
+        self.pyramid_statics(&router);
+        let taken = self.service_routes(&routes);
+        let name_of = |r: &Val| r.entry("name").and_then(|n| n.as_str()).unwrap_or_default();
+        let mut used: Vec<bool> = routes.iter().map(|r| taken.contains(&name_of(r))).collect();
         let mut loose = Vec::new();
         for view in &views {
             self.pyramid_view(&router, view, &routes, &mut used, &mut loose);
         }
         // Some belong to a route that goes on in a tree, the others to the tree
         // of the application.
-        let (on_route, free): (Vec<_>, Vec<_>) =
-            loose.into_iter().partition(|v: &LooseView| v.options.entry("route_name").is_some_and(|n| !n.is_nothing()));
-        for (at, route) in routes.iter().enumerate().filter(|(_, r)| Self::traverse_front(r).is_some()) {
+        let (on_route, free): (Vec<_>, Vec<_>) = loose.into_iter().partition(|v: &LooseView| {
+            v.options
+                .entry("route_name")
+                .is_some_and(|n| !n.is_nothing())
+        });
+        for (at, route) in routes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| Self::traverse_front(r).is_some())
+        {
             let name = route.entry("name").and_then(|n| n.as_str());
             let own: Vec<LooseView> = on_route
                 .iter()
@@ -362,22 +503,43 @@ impl Py {
                 continue;
             }
             if let Some(view) = options.entry("view") {
-                self.put_view(&router, route, view_of(&view, None), &options, place_of(route));
+                let class = match &view {
+                    Val::Func(func) => self.class_with(func),
+                    _ => None,
+                };
+                self.put_view(
+                    &router,
+                    route,
+                    view_of(&view, class.as_ref()),
+                    &options,
+                    place_of(route),
+                );
                 continue;
             }
             let (file, line) = place_of(route);
-            let text = route.entry("path").or_else(|| route.entry("code")).and_then(|p| p.as_str());
-            self.look_at(&file, line, &text.unwrap_or_default(), "No view for this route was found.");
+            let text = route
+                .entry("path")
+                .or_else(|| route.entry("code"))
+                .and_then(|p| p.as_str());
+            self.look_at(
+                &file,
+                line,
+                &text.unwrap_or_default(),
+                "No view for this route was found.",
+            );
         }
     }
 
-    fn front_of_all(&self) -> Option<String> {
+    /// `Err` when it is worked out at run time.
+    fn front_of_all(&self) -> Option<PathText> {
         self.routers
             .borrow()
             .iter()
             .filter(|r| r.framework == "pyramid" && r.is_app && r.prop("%service").is_none())
-            .find_map(|r| r.prop("%prefix").and_then(|p| p.as_str()))
-            .filter(|p| !p.is_empty())
+            .filter_map(|r| r.prop("%prefix"))
+            .find(|p| !p.is_nothing() && !matches!(p, Val::Null))
+            .map(|p| self.path_text(&p))
+            .filter(|p| p.as_ref().map_or(true, |p| !p.is_empty()))
     }
 
     /// A prefix of the application is in front of its services too.
@@ -388,7 +550,10 @@ impl Py {
         let routers = self.routers.borrow().clone();
         for router in routers.iter().filter(|r| r.prop("%service").is_some()) {
             let own = router.data.borrow().prefix.clone();
-            router.data.borrow_mut().prefix = own.map(|p| join_slash(&prefix, &p));
+            router.data.borrow_mut().prefix = match &prefix {
+                Ok(prefix) => own.map(|p| join_slash(prefix, &p)),
+                Err(code) => Err(code.clone()),
+            };
         }
     }
 
@@ -406,8 +571,15 @@ impl Py {
         };
         let place = (
             file.as_str().unwrap_or_default(),
-            line.as_int().and_then(|l| u32::try_from(l).ok()).unwrap_or(0),
+            line.as_int()
+                .and_then(|l| u32::try_from(l).ok())
+                .unwrap_or(0),
         );
+        let ignored = format!("pyramid:ignored:{}", place.0);
+        if self.shared.borrow().contains_key(&ignored) {
+            self.known_place(&place);
+            return;
+        }
         let word = called(dec).map(|(_, w)| w).unwrap_or_default();
         if word == "resource" {
             if let Val::Class(class) = target {
@@ -442,14 +614,23 @@ impl Py {
         }
         let options = Val::map(options);
         let mut target = target.clone();
-        if let (Val::Class(class), Some(attr)) = (&target, options.entry("attr").and_then(|a| a.as_str())) {
+        if let (Val::Class(class), Some(attr)) =
+            (&target, options.entry("attr").and_then(|a| a.as_str()))
+        {
             if let Some(func) = class.find_method(&attr) {
                 target = Val::Func(func);
             }
         }
         let handler = view_of(&target, class.as_ref());
-        if matches!(word.as_str(), "notfound_view_config" | "forbidden_view_config") {
-            self.failure_view(word == "notfound_view_config", target, options.entry("append_slash"));
+        if matches!(
+            word.as_str(),
+            "notfound_view_config" | "forbidden_view_config"
+        ) {
+            self.failure_view(
+                word == "notfound_view_config",
+                target,
+                options.entry("append_slash"),
+            );
             return;
         }
         if word == "exception_view_config" {
@@ -465,25 +646,41 @@ impl Py {
             if let Some(what) = options.entry("context") {
                 let exception = match &what {
                     Val::Class(class) => class.outside_bases().iter().any(|(p, n)| {
-                        n.ends_with("Exception") || n.ends_with("Error") || p == "pyramid" && last(n).starts_with("HTTP")
+                        n.ends_with("Exception")
+                            || n.ends_with("Error")
+                            || p == "pyramid" && last(n).starts_with("HTTP")
                     }),
-                    other => other.ext_name().is_some_and(|(_, n)| last(&n).starts_with("HTTP") || n.ends_with("Exception")),
+                    other => other.ext_name().is_some_and(|(_, n)| {
+                        last(&n).starts_with("HTTP") || n.ends_with("Exception")
+                    }),
                 };
                 if exception {
                     self.failures.borrow_mut().push((what, target));
                     return;
                 }
             }
-            loose.push(LooseView { options, handler, place });
+            loose.push(LooseView {
+                options,
+                handler,
+                place,
+            });
             return;
         };
         if !self.traversing(Some(&name)).is_empty() {
-            loose.push(LooseView { options, handler, place });
+            loose.push(LooseView {
+                options,
+                handler,
+                place,
+            });
             return;
         }
         let mut found = false;
         for (route, used) in routes.iter().zip(used.iter_mut()) {
-            let same = route.entry("name").is_some_and(|n| n.as_str().is_some() && n.as_str() == name.as_str());
+            // A name that is worked out is the same when it is the same value.
+            let same = route.entry("name").is_some_and(|n| match (&n, &name) {
+                (Val::Sym(a), Val::Sym(b)) => Rc::ptr_eq(a, b),
+                _ => n.as_str().is_some() && n.as_str() == name.as_str(),
+            });
             if same {
                 found = true;
                 *used = true;
@@ -492,11 +689,23 @@ impl Py {
         }
         if !found {
             let text = name.as_str().unwrap_or_else(|| name.words());
-            self.look_at(&place.0, place.1, &text, "The route this view belongs to was not found.");
+            self.look_at(
+                &place.0,
+                place.1,
+                &text,
+                "The route this view belongs to was not found.",
+            );
         }
     }
 
-    fn put_view(&self, router: &Rc<Router>, route: &Val, handler: Val, options: &Val, place: (String, u32)) {
+    fn put_view(
+        &self,
+        router: &Rc<Router>,
+        route: &Val,
+        handler: Val,
+        options: &Val,
+        place: (String, u32),
+    ) {
         let about = route.entry("options").unwrap_or(Val::Nothing);
         let methods = options
             .entry("request_method")
@@ -507,7 +716,10 @@ impl Py {
             .unwrap_or_else(|| vec!["ANY".to_owned()]);
         let path = match route.entry("path").and_then(|p| p.as_str()) {
             Some(path) => Ok(path),
-            None => Err(route.entry("code").and_then(|c| c.as_str()).unwrap_or_default()),
+            None => Err(route
+                .entry("code")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()),
         };
         let mut merged = options.entries();
         if let Some(factory) = about.entry("factory") {
@@ -527,7 +739,15 @@ impl Py {
         }
         let unsure = route.entry("unsure").and_then(|u| u.as_bool()) == Some(true);
         let before = self.unsure.replace(u32::from(unsure));
-        self.put_route(router, methods, path, handler, Some(Val::map(merged)), place, false);
+        self.put_route(
+            router,
+            methods,
+            path,
+            handler,
+            Some(Val::map(merged)),
+            place,
+            false,
+        );
         self.unsure.set(before);
     }
 
@@ -539,15 +759,28 @@ impl Py {
         self.classes
             .borrow()
             .iter()
-            .find(|c| c.methods.borrow().iter().any(|(_, f)| f.nd.id() == func.nd.id()))
+            .find(|c| {
+                c.methods
+                    .borrow()
+                    .iter()
+                    .any(|(_, f)| f.nd.id() == func.nd.id())
+            })
             .cloned()
     }
 
     // ----- Following a view -----
 
-    pub fn pyramid_op(&self, flat: &Flat, handler: &Val, form: &Form, way: &mut Way, info: &mut Info) -> Record {
+    pub fn pyramid_op(
+        &self,
+        flat: &Flat,
+        handler: &Val,
+        form: &Form,
+        way: &mut Way,
+        info: &mut Info,
+    ) -> Record {
         let options = flat.route.options.clone().unwrap_or(Val::Nothing);
-        let service = flat.chain.iter().any(|r| r.prop("%service").is_some()) || options.entry("%service").is_some();
+        let service = flat.chain.iter().any(|r| r.prop("%service").is_some())
+            || options.entry("%service").is_some();
         let (target, class) = match handler {
             Val::Map(_) => (
                 handler.entry("%target").unwrap_or(Val::Nothing),
@@ -580,7 +813,10 @@ impl Py {
         }
         way.session = self.pyramid_session();
         let policies = self.shared_items(POLICIES);
-        let known = policies.iter().map(|p| self.pyramid_policy(p)).collect::<Vec<_>>();
+        let known = policies
+            .iter()
+            .map(|p| self.pyramid_policy(p))
+            .collect::<Vec<_>>();
         self.pyramid_permission(&options, &known, way);
         // A view may ask for the user by itself.
         if way.auth.is_none() {
@@ -591,7 +827,11 @@ impl Py {
                 }
             }
         }
-        for dec in options.entry("decorator").map(|d| d.items()).unwrap_or_default() {
+        for dec in options
+            .entry("decorator")
+            .map(|d| d.items())
+            .unwrap_or_default()
+        {
             self.pass(&dec, true, way);
         }
         self.pass_decorators(&func, None, way);
@@ -604,13 +844,20 @@ impl Py {
             self.predicates(&options);
             self.cornice_checks(&options);
         });
-        for check in options.entry("validators").map(|v| v.items()).unwrap_or_default() {
+        for check in options
+            .entry("validators")
+            .map(|v| v.items())
+            .unwrap_or_default()
+        {
             if matches!(check, Val::Func(_)) {
                 self.pass(&check, true, way);
             }
         }
         self.matchdict(flat, form);
-        let line = options.entry("%line").map(|l| l.items()).unwrap_or_default();
+        let line = options
+            .entry("%line")
+            .map(|l| l.items())
+            .unwrap_or_default();
         let mut context = line.first().cloned().unwrap_or_else(|| Val::opaque(None));
         let factory = options
             .entry("%factory")
@@ -626,7 +873,11 @@ impl Py {
         let mut record = self.enter(way, declared, info, || {
             let args = |nd: &Nd, own: usize| {
                 let params = self.params_of(nd);
-                let plain: Vec<_> = params.iter().skip(own).filter(|p| p.kind == Kind::Plain).collect();
+                let plain: Vec<_> = params
+                    .iter()
+                    .skip(own)
+                    .filter(|p| p.kind == Kind::Plain)
+                    .collect();
                 if plain.first().is_some_and(|p| p.name == "request") {
                     vec![request.clone(), context.clone()]
                 } else if plain.iter().filter(|p| p.default.is_none()).count() > 1 {
@@ -673,13 +924,18 @@ impl Py {
                 (name, val)
             })
             .collect();
-        self.shared.borrow_mut().insert("local:%params".to_owned(), Val::map(table));
+        self.shared
+            .borrow_mut()
+            .insert("local:%params".to_owned(), Val::map(table));
     }
 
     /// What a view asks of the request before it is taken: request_param='q'
     /// or header='X-Key:abc'.
     fn predicates(&self, options: &Val) {
-        for (key, slot, end) in [("request_param", Slot::Query, '='), ("header", Slot::Header, ':')] {
+        for (key, slot, end) in [
+            ("request_param", Slot::Query, '='),
+            ("header", Slot::Header, ':'),
+        ] {
             for one in options.entry(key).map(|v| v.items()).unwrap_or_default() {
                 if let Some(text) = one.as_str() {
                     let name = text.split(end).next().unwrap_or("").trim().to_owned();
@@ -717,7 +973,11 @@ impl Py {
                 return;
             }
             None | Some("json" | "simplejson" | "jsonp") => {
-                let schema = if done.is_nothing() { unknown_schema() } else { self.schema_of(done) };
+                let schema = if done.is_nothing() {
+                    unknown_schema()
+                } else {
+                    self.schema_of(done)
+                };
                 ("application/json", schema)
             }
             Some("string") => ("text/plain", string_schema()),
@@ -725,7 +985,11 @@ impl Py {
             Some(text) if text.contains('.') => ("text/html", string_schema()),
             Some(_) => ("application/json", self.schema_of(done)),
         };
-        let raised = self.records.borrow().last().is_some_and(|r| !r.replies.is_empty());
+        let raised = self
+            .records
+            .borrow()
+            .last()
+            .is_some_and(|r| !r.replies.is_empty());
         if done.is_nothing() && raised {
             return;
         }
@@ -792,9 +1056,9 @@ impl Py {
     /// was added to it.
     pub fn cornice_list(&self) -> Val {
         let mut shared = self.shared.borrow_mut();
-        let list = shared
-            .entry(ERRORS.to_owned())
-            .or_insert_with(|| super::interp::open_map(vec![("%errors".to_owned(), Val::Bool(false))]));
+        let list = shared.entry(ERRORS.to_owned()).or_insert_with(|| {
+            super::interp::open_map(vec![("%errors".to_owned(), Val::Bool(false))])
+        });
         list.clone()
     }
 
@@ -815,7 +1079,10 @@ impl Py {
         let body = object_schema(
             vec![
                 ("status".to_owned(), string_schema()),
-                ("errors".to_owned(), serde_json::json!({"type": "array", "items": one})),
+                (
+                    "errors".to_owned(),
+                    serde_json::json!({"type": "array", "items": one}),
+                ),
             ],
             vec!["status".to_owned(), "errors".to_owned()],
         );
@@ -823,11 +1090,15 @@ impl Py {
         for reply in &mut record.replies {
             if reply.status == Some(200) {
                 if let Some(map) = reply.schema.as_mut().and_then(|s| s.as_object_mut()) {
-                    map.remove("nullable");
+                    map.shift_remove("nullable");
                 }
             }
         }
-        record.reply(Some(status), Some("application/json".to_owned()), Some(body));
+        record.reply(
+            Some(status),
+            Some("application/json".to_owned()),
+            Some(body),
+        );
     }
 
     // ----- Logins -----
@@ -845,7 +1116,9 @@ impl Py {
             .filter(|p| !matches!(p, Val::Nothing | Val::Null))
             .or_else(|| self.shared.borrow().get("pyramid:permission").cloned());
         let Some(permission) = stated else { return };
-        let free = permission.ext_name().is_some_and(|(_, n)| last(&n) == "NO_PERMISSION_REQUIRED")
+        let free = permission
+            .ext_name()
+            .is_some_and(|(_, n)| last(&n) == "NO_PERMISSION_REQUIRED")
             || permission.as_str().as_deref() == Some("__no_permission_required__");
         if free || self.everyone_may(options, &permission) {
             return;
@@ -880,24 +1153,39 @@ impl Py {
                 let mut made = Val::Nothing;
                 if class.find_method("__acl__").is_some() {
                     self.recorded(|| {
-                        made = self.call_method(&self.stand_in(class), "__acl__", Given::default(), None);
+                        made = self.call_method(
+                            &self.stand_in(class),
+                            "__acl__",
+                            Given::default(),
+                            None,
+                        );
                     });
                 }
                 made
             }
         };
-        let word = |val: &Val| val.ext_name().map(|(_, n)| last(&n).to_owned()).unwrap_or_default();
+        let word = |val: &Val| {
+            val.ext_name()
+                .map(|(_, n)| last(&n).to_owned())
+                .unwrap_or_default()
+        };
         for entry in list.items() {
             let parts = entry.items();
             let [action, who, what] = parts.as_slice() else {
                 continue;
             };
-            let everyone = word(who) == "Everyone" || who.as_str().as_deref() == Some("system.Everyone");
+            let everyone =
+                word(who) == "Everyone" || who.as_str().as_deref() == Some("system.Everyone");
             let covers = word(what) == "ALL_PERMISSIONS"
-                || what.items().iter().any(|w| w.as_str().is_some() && w.as_str() == permission.as_str());
+                || what
+                    .items()
+                    .iter()
+                    .any(|w| w.as_str().is_some() && w.as_str() == permission.as_str());
             if everyone && covers {
                 // The first entry that fits decides.
-                return Some(word(action) == "Allow" || action.as_str().as_deref() == Some("Allow"));
+                return Some(
+                    word(action) == "Allow" || action.as_str().as_deref() == Some("Allow"),
+                );
             }
         }
         None
@@ -908,21 +1196,34 @@ impl Py {
         if let Some((_, word)) = called(policy) {
             let cookie = |default: &str| {
                 let name = named(policy, "cookie_name").and_then(|n| n.as_str());
-                any(&[Scheme::Cookie(name.unwrap_or_else(|| default.to_owned()))], false)
+                any(
+                    &[Scheme::Cookie(name.unwrap_or_else(|| default.to_owned()))],
+                    false,
+                )
             };
             return match word.as_str() {
                 "AuthTktAuthenticationPolicy" | "AuthTktCookieHelper" => cookie("auth_tkt"),
-                "SessionAuthenticationPolicy" | "SessionAuthenticationHelper" => {
-                    any(&[Scheme::Cookie(self.pyramid_session().unwrap_or_else(|| "session".to_owned()))], false)
-                }
+                "SessionAuthenticationPolicy" | "SessionAuthenticationHelper" => any(
+                    &[Scheme::Cookie(
+                        self.pyramid_session()
+                            .unwrap_or_else(|| "session".to_owned()),
+                    )],
+                    false,
+                ),
                 "BasicAuthAuthenticationPolicy" => any(&[Scheme::Basic], false),
-                "JWTAuthenticationPolicy" => match named(policy, "http_header").and_then(|h| h.as_str()) {
-                    Some(name) if !name.eq_ignore_ascii_case("authorization") => any(&[Scheme::Header(name)], false),
-                    _ => any(&[Scheme::Bearer], false),
-                },
+                "JWTAuthenticationPolicy" => {
+                    match named(policy, "http_header").and_then(|h| h.as_str()) {
+                        Some(name) if !name.eq_ignore_ascii_case("authorization") => {
+                            any(&[Scheme::Header(name)], false)
+                        }
+                        _ => any(&[Scheme::Bearer], false),
+                    }
+                }
                 "JWTCookieAuthenticationPolicy" => cookie("Authorization"),
                 "MultiAuthenticationPolicy" => {
-                    let list = policy.as_call().and_then(|(_, args, _)| args.first().cloned());
+                    let list = policy
+                        .as_call()
+                        .and_then(|(_, args, _)| args.first().cloned());
                     let list = list.map(|l| l.items()).unwrap_or_default();
                     alternatives(list.iter().map(|p| self.pyramid_policy(p)).collect())
                 }
@@ -945,7 +1246,13 @@ impl Py {
                 }
             }
         }
-        for name in ["identity", "authenticated_userid", "unauthenticated_userid", "effective_principals", "callback"] {
+        for name in [
+            "identity",
+            "authenticated_userid",
+            "unauthenticated_userid",
+            "effective_principals",
+            "callback",
+        ] {
             if class.find_method(name).is_none() {
                 continue;
             }
@@ -965,7 +1272,12 @@ impl Py {
         }
         for (pkg, name) in class.outside_bases() {
             if name.contains("AuthenticationPolicy") {
-                let made = Val::call(Val::ext(&pkg, &[name.as_str()]), Vec::new(), Vec::new(), None);
+                let made = Val::call(
+                    Val::ext(&pkg, &[name.as_str()]),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                );
                 return self.pyramid_policy(&made);
             }
         }
@@ -1014,11 +1326,18 @@ impl Py {
 
 fn merge_op(known: &mut Op, more: Op) {
     for param in &mut known.params {
-        let there = more.params.iter().any(|p| p.place == param.place && p.name == param.name && p.required);
+        let there = more
+            .params
+            .iter()
+            .any(|p| p.place == param.place && p.name == param.name && p.required);
         param.required &= there;
     }
     for mut param in more.params {
-        if !known.params.iter().any(|p| p.place == param.place && p.name == param.name) {
+        if !known
+            .params
+            .iter()
+            .any(|p| p.place == param.place && p.name == param.name)
+        {
             param.required = false;
             known.params.push(param);
         }
@@ -1027,17 +1346,31 @@ fn merge_op(known: &mut Op, more: Op) {
     known.request = match (std::mem::take(&mut known.request), more.request) {
         (Request::None, Request::None) => Request::None,
         (Request::Unknown, _) | (_, Request::Unknown) => Request::Unknown,
-        (Request::None, Request::Bodies { bodies, .. }) | (Request::Bodies { bodies, .. }, Request::None) => {
-            Request::Bodies { bodies, required: false }
-        }
-        (Request::Bodies { mut bodies, required }, Request::Bodies { bodies: others, required: too }) => {
+        (Request::None, Request::Bodies { bodies, .. })
+        | (Request::Bodies { bodies, .. }, Request::None) => Request::Bodies {
+            bodies,
+            required: false,
+        },
+        (
+            Request::Bodies {
+                mut bodies,
+                required,
+            },
+            Request::Bodies {
+                bodies: others,
+                required: too,
+            },
+        ) => {
             for body in others {
                 match bodies.iter_mut().find(|b| b.mime == body.mime) {
                     Some(b) => b.schema = any_of(vec![b.schema.take(), body.schema]),
                     None => bodies.push(body),
                 }
             }
-            Request::Bodies { bodies, required: required && too }
+            Request::Bodies {
+                bodies,
+                required: required && too,
+            }
         }
     };
     let mut replies = std::mem::take(&mut known.replies);
@@ -1064,18 +1397,28 @@ fn view_of(target: &Val, class: Option<&Rc<Class>>) -> Val {
             .map(|(_, f)| Val::Func(Rc::clone(f))),
         _ => None,
     };
-    let mut items = vec![("%target".to_owned(), method.unwrap_or_else(|| target.clone()))];
+    let mut items = vec![(
+        "%target".to_owned(),
+        method.unwrap_or_else(|| target.clone()),
+    )];
     if let Some(class) = class {
         items.push(("%class".to_owned(), Val::Class(Rc::clone(class))));
     }
     Val::map(items)
 }
 
-fn place_of(route: &Val) -> (String, u32) {
+pub(super) fn place_of(route: &Val) -> (String, u32) {
+    place_at(route, "file", "line")
+}
+
+pub(super) fn place_at(route: &Val, file: &str, line: &str) -> (String, u32) {
     (
-        route.entry("file").and_then(|f| f.as_str()).unwrap_or_default(),
         route
-            .entry("line")
+            .entry(file)
+            .and_then(|f| f.as_str())
+            .unwrap_or_default(),
+        route
+            .entry(line)
             .and_then(|l| l.as_int())
             .and_then(|l| u32::try_from(l).ok())
             .unwrap_or(0),

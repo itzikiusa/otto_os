@@ -50,7 +50,10 @@ pub(super) fn views(p: &Program) -> Vec<View> {
         let Some((_, method, tail)) = ACTIONS.iter().find(|(name, ..)| *name == &*f.name) else {
             continue;
         };
-        let asked = f.params.iter().any(|p| p.ty.is(&["Request", "StaticRequest"]));
+        let asked = f
+            .params
+            .iter()
+            .any(|p| p.ty.is(&["Request", "StaticRequest"]));
         if !asked {
             continue;
         }
@@ -78,7 +81,11 @@ pub(super) fn views(p: &Program) -> Vec<View> {
 /// Whether there is a template for a view: `views/items/index.zmpl`.
 pub(super) fn page(p: &Program, f: &Func, pages: &[&str]) -> bool {
     let rel = p.rel(f.file);
-    let wanted = format!("{}/{}.zmpl", rel.strip_suffix(".zig").unwrap_or(rel), f.name);
+    let wanted = format!(
+        "{}/{}.zmpl",
+        rel.strip_suffix(".zig").unwrap_or(rel),
+        f.name
+    );
     pages.contains(&wanted.as_str())
 }
 
@@ -111,7 +118,9 @@ fn module(p: &Program, x: &X, file: u32) -> Option<String> {
     if f.path()? != "@import" {
         return None;
     }
-    let E::Str(target) = &args.first()?.v.e else { return None };
+    let E::Str(target) = &args.first()?.v.e else {
+        return None;
+    };
     let mut dirs: Vec<&str> = p.rel(file).split('/').collect();
     dirs.pop();
     for part in target.strip_suffix(".zig")?.split('/') {
@@ -131,10 +140,18 @@ fn before(p: &Program, f: &Func) -> Vec<Rc<Func>> {
     let all = top(p, "actions", f.file).and_then(|x| field(x, "before"));
     let mut out = Vec::new();
     for x in all.map(parts).unwrap_or_default() {
-        let Some(name) = module(p, x, f.file) else { continue };
+        let Some(name) = module(p, x, f.file) else {
+            continue;
+        };
         let stem = |g: &Func| p.rel(g.file).trim_end_matches(".zig").replace('/', ".");
-        let render = p.funcs.iter().find(|g| &*g.name == "beforeRender" && stem(g) == name);
-        let own = || p.method(&name, "beforeRender").or_else(|| p.func(None, name.rsplit('.').next()?, f.file));
+        let render = p
+            .funcs
+            .iter()
+            .find(|g| &*g.name == "beforeRender" && stem(g) == name);
+        let own = || {
+            p.method(&name, "beforeRender")
+                .or_else(|| p.func(None, name.rsplit('.').next()?, f.file))
+        };
         out.extend(render.or_else(own).cloned());
     }
     out
@@ -151,7 +168,10 @@ pub(super) fn ready(p: &Program) -> Vec<Ready> {
     let mut out = Vec::new();
     for g in p.globals.get("routes").into_iter().flatten() {
         let stem = p.rel(g.file).trim_end_matches(".zig").replace('/', ".");
-        let owned = g.owner.as_ref().is_some_and(|o| used.iter().any(|u| u.ends_with(&**o)));
+        let owned = g
+            .owner
+            .as_ref()
+            .is_some_and(|o| used.iter().any(|u| u.ends_with(&**o)));
         if !used.contains(&stem) && !owned {
             continue;
         }
@@ -190,7 +210,10 @@ fn formats(p: &Program, f: &Func) -> Vec<String> {
     let Some(E::Make(_, fields)) = all.and_then(|g| g.value.as_ref()).map(|x| &x.e) else {
         return Vec::new();
     };
-    let mine = fields.iter().find(|(name, _)| *name == f.name).map(|(_, x)| &x.e);
+    let mine = fields
+        .iter()
+        .find(|(name, _)| *name == f.name)
+        .map(|(_, x)| &x.e);
     let Some(E::List(items)) = mine else {
         return Vec::new();
     };

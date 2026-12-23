@@ -4,25 +4,82 @@ use std::rc::Rc;
 
 use super::interp::Js;
 use super::schema::family_of;
+use super::served::{served, Served};
 use crate::ast::Nd;
 use crate::langs::script::graph::{Entry, Mount, PathText, Route, Router, RouterData, Use};
-use crate::langs::script::value::{Http, SymKind, Ty, Val, MOST_ITEMS};
+use crate::langs::script::value::{Func, Http, SymKind, Ty, Val, MOST_ITEMS};
 
 /// Methods Express and the routers built like it have.
 const VERBS: &[&str] = &[
-    "get", "post", "put", "patch", "delete", "del", "head", "options", "opts", "all", "any",
-    "trace", "query", "search", "copy", "move", "propfind", "proppatch", "mkcol", "mkcalendar",
-    "lock", "unlock", "purge", "link", "unlink", "report", "notify", "subscribe", "unsubscribe",
-    "connect", "m-search", "merge", "checkout", "mkactivity", "source", "bind", "rebind",
-    "unbind", "acl",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "del",
+    "head",
+    "options",
+    "opts",
+    "all",
+    "any",
+    "trace",
+    "query",
+    "search",
+    "copy",
+    "move",
+    "propfind",
+    "proppatch",
+    "mkcol",
+    "mkcalendar",
+    "lock",
+    "unlock",
+    "purge",
+    "link",
+    "unlink",
+    "report",
+    "notify",
+    "subscribe",
+    "unsubscribe",
+    "connect",
+    "m-search",
+    "merge",
+    "checkout",
+    "mkactivity",
+    "source",
+    "bind",
+    "rebind",
+    "unbind",
+    "acl",
 ];
 
 /// Libraries whose get and post call a server instead of being one.
 const CLIENTS: &[&str] = &[
-    "axios", "supertest", "nock", "msw", "got", "ky", "superagent", "chai-http", "request",
-    "needle", "undici", "node-fetch", "jquery", "cypress", "@playwright/test", "playwright",
-    "axios-mock-adapter", "fetch-mock", "@nestjs/axios", "@nestjs/testing", "wretch", "miragejs",
-    "pretender", "openapi-fetch", "ofetch", "@angular/common/http",
+    "axios",
+    "supertest",
+    "nock",
+    "msw",
+    "got",
+    "ky",
+    "superagent",
+    "chai-http",
+    "request",
+    "needle",
+    "undici",
+    "node-fetch",
+    "jquery",
+    "cypress",
+    "@playwright/test",
+    "playwright",
+    "axios-mock-adapter",
+    "fetch-mock",
+    "@nestjs/axios",
+    "@nestjs/testing",
+    "wretch",
+    "miragejs",
+    "pretender",
+    "openapi-fetch",
+    "ofetch",
+    "@angular/common/http",
 ];
 
 pub(super) fn verb(name: &str) -> Option<String> {
@@ -72,6 +129,7 @@ impl Js {
             is_app,
             file: at.map(|n| n.f.rel.clone()).unwrap_or_default(),
             line: at.map_or(0, Nd::line),
+            place: at.map_or(0, |n| n.i),
             data: std::cell::RefCell::new(RouterData {
                 prefix,
                 entries: Vec::new(),
@@ -82,12 +140,16 @@ impl Js {
             }),
         });
         self.routers.borrow_mut().push(Rc::clone(&router));
+        self.follow_longer();
         router
     }
 
     /// A path, or the code of one that is only known at run time.
     pub fn path_text(&self, val: &Val) -> PathText {
         match val {
+            Val::Regex(text) if self.flags_of(text).is_empty() => {
+                super::paths::plain_regex(text).ok_or_else(|| format!("/{text}/"))
+            }
             Val::Regex(text) => Err(format!("/{text}/")),
             other => match other.as_str() {
                 Some(text) => Ok(text),
@@ -122,7 +184,7 @@ impl Js {
     pub fn registered(&self, at: Option<&Nd>) {
         self.count.set(self.count.get() + 1);
         if let Some(nd) = at {
-            self.reached.borrow_mut().insert(nd.id());
+            self.mark_reached(nd.id());
         }
     }
 
@@ -226,10 +288,7 @@ impl Js {
         if handlers.is_empty() {
             return;
         }
-        router.push(Entry::Use(Rc::new(Use {
-            path,
-            handlers,
-        })));
+        router.push(Entry::Use(Rc::new(Use { path, handlers })));
     }
 
     /// The router behind a value: itself, an instance built on one, a module
@@ -314,7 +373,9 @@ impl Js {
         let child = calls.iter().find_map(|c| {
             let callee = super::interp::callee_of(c)?;
             let name = callee.field_text("property");
-            if !callee.is("member_expression") || !matches!(name.as_str(), "fetch" | "handle" | "handler") {
+            if !callee.is("member_expression")
+                || !matches!(name.as_str(), "fetch" | "handle" | "handler")
+            {
                 return None;
             }
             let object = callee.field("object")?;
@@ -336,7 +397,14 @@ impl Js {
             self.mount(router, Ok(base), child, Vec::new(), None, at);
         } else {
             let below = Val::map(vec![("%below".to_owned(), Val::str(base))]);
-            self.mount(router, Ok(String::new()), child, Vec::new(), Some(below), at);
+            self.mount(
+                router,
+                Ok(String::new()),
+                child,
+                Vec::new(),
+                Some(below),
+                at,
+            );
         }
         true
     }
@@ -383,6 +451,9 @@ impl Js {
     /// Call something that is not code of the repository.
     pub fn library_call(&self, callee: &Val, args: Vec<Val>, at: Option<&Nd>) -> Val {
         if let Some((pkg, name)) = callee.ext_name() {
+            if !self.following() {
+                self.server_call(pkg, &name, &args, at);
+            }
             if let Some(val) = self.global_call(pkg, &name, &args, at) {
                 return val;
             }
@@ -395,6 +466,16 @@ impl Js {
             if is_schema_call(pkg, &name) {
                 return Val::call(callee.clone(), args, Vec::new(), at);
             }
+            if let Some(val) = self.nest_config_call(pkg, &name, &args, at) {
+                return val;
+            }
+            // Container.get(Shop) of typedi
+            if let Some((of, last)) = name.rsplit_once('.') {
+                let of = Val::ext(pkg, &of.split('.').collect::<Vec<_>>());
+                if let Some(val) = self.container_call(&of, last, &args) {
+                    return val;
+                }
+            }
             if let Some(val) = self.fetch_routes(pkg, &name, &args, at) {
                 return val;
             }
@@ -404,6 +485,9 @@ impl Js {
             if let Some(val) = self.glue_call(pkg, &name, &args, at) {
                 return val;
             }
+            if let Some(val) = self.openapi_call(pkg, &name, &args, at) {
+                return val;
+            }
             if let Some(val) = self.adonis_static(pkg, &name, &args, at) {
                 return val;
             }
@@ -411,6 +495,16 @@ impl Js {
                 return val;
             }
             if let Some(val) = self.request_call(pkg, &name, &args, at) {
+                return val;
+            }
+            let loaded = self
+                .folder_call(pkg, &args, at)
+                .or_else(|| self.lodash_call(pkg, &name, &args, at))
+                .or_else(|| self.config_call(pkg, &name, &args, at));
+            if let Some(val) = loaded {
+                return val;
+            }
+            if let Some(val) = self.passed_through(&name, &args, at) {
                 return val;
             }
             if harmless_call(pkg, &name) {
@@ -427,7 +521,42 @@ impl Js {
             if let Some(val) = self.cookie_call(of, name) {
                 return val;
             }
+            // server.applyMiddleware({ app, path }) of Apollo Server 2 and 3
+            if let ("applyMiddleware", Some(options)) = (name, args.first()) {
+                if let Some(app) = options.entry("app").and_then(|app| self.as_router(&app)) {
+                    let path = options
+                        .entry("path")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or_else(|| "/graphql".to_owned());
+                    let both = vec!["GET".to_owned(), "POST".to_owned()];
+                    self.add_route(
+                        &app,
+                        both,
+                        vec![Ok(path)],
+                        vec![Val::call(callee.clone(), Vec::new(), Vec::new(), at)],
+                        None,
+                        at,
+                    );
+                    return Val::Nothing;
+                }
+            }
             if let Some(val) = self.store_call(of, name, &args) {
+                return val;
+            }
+            // new ConfigService().get('PREFIX')
+            if of
+                .as_call()
+                .is_some_and(|(made, _, _)| super::nest_config::is_service_class(made))
+                && name.starts_with("get")
+            {
+                if let Some(val) = self.setting(&args, at) {
+                    return val;
+                }
+            }
+            if let Some(val) = self.container_call(of, name, &args) {
+                return val;
+            }
+            if let Some(val) = self.loader_call(of, name, &args, at) {
                 return val;
             }
             if let Some((router, words)) = router_below(callee) {
@@ -459,7 +588,10 @@ impl Js {
                 }
                 _ => {}
             }
-            if matches!(name, "unless" | "single" | "fields" | "none" | "any" | "array") {
+            if matches!(
+                name,
+                "unless" | "single" | "fields" | "none" | "any" | "array"
+            ) {
                 return Val::call(callee.clone(), args, Vec::new(), at);
             }
             if origin == "express-validator" {
@@ -473,7 +605,8 @@ impl Js {
             });
             named
                 || of.as_member().is_some_and(|(maker, name)| {
-                    name == "defineHandler" && maker.origin().is_some_and(|(p, _)| p == "hono/factory")
+                    name == "defineHandler"
+                        && maker.origin().is_some_and(|(p, _)| p == "hono/factory")
                 })
         });
         if let Some((_, options, _)) = made {
@@ -484,6 +617,9 @@ impl Js {
             return val;
         }
         if let Some((of, name)) = callee.as_member() {
+            if let Some(val) = self.passed_through(name, &args, at) {
+                return val;
+            }
             if of.ext_name().is_none() {
                 if let Some(val) = self.sure_method(of, name, &args, at) {
                     return val;
@@ -492,6 +628,23 @@ impl Js {
         }
         self.outside(&args);
         Val::call(callee.clone(), args, Vec::new(), at)
+    }
+
+    /// Calls of a library that hand on what they are given: a reply that gets
+    /// more headers, a function that runs with something around it.
+    fn passed_through(&self, name: &str, args: &[Val], at: Option<&Nd>) -> Option<Val> {
+        if !self.following() {
+            return None;
+        }
+        let word = name.rsplit('.').next().unwrap_or(name);
+        // AsyncLocalStorage.run(store, fn), tracer.startActiveSpan('name', fn)
+        if matches!(word, "run" | "startActiveSpan") && args.len() > 1 {
+            let run = args.last().filter(|a| matches!(a, Val::Func(_)))?;
+            return Some(self.call_val(run, Vec::new(), at));
+        }
+        let mut replies = args.iter().filter(|a| a.entry("%reply").is_some());
+        let one = replies.next().filter(|_| replies.next().is_none())?;
+        Some(one.clone())
     }
 
     fn other_global(&self, callee: &Val, name: &str, args: Vec<Val>, at: Option<&Nd>) -> Val {
@@ -519,6 +672,88 @@ impl Js {
         Val::call(callee.clone(), args, Vec::new(), at)
     }
 
+    /// Servers that are given one function for every request.
+    fn server_call(&self, pkg: &str, name: &str, args: &[Val], at: Option<&Nd>) {
+        let last = name.rsplit('.').next().unwrap_or(name);
+        match (pkg, name) {
+            ("%global" | "bun", "Bun.serve" | "serve") => {
+                let Some(options) = args.first() else { return };
+                self.bun_routes(options, at);
+                if let Some(run) = options.entry("fetch") {
+                    self.plain_server("fetch", run, at);
+                }
+            }
+            ("%global", "Deno.serve") | ("std/http" | "@std/http", "serve") => {
+                let run = args.iter().find(|a| matches!(a, Val::Func(_))).cloned();
+                if let Some(run) = run.or_else(|| args.first()?.entry("handler")) {
+                    self.plain_server("fetch", run, at);
+                }
+            }
+            ("http" | "https" | "http2", _)
+                if matches!(last, "createServer" | "createSecureServer") =>
+            {
+                if let Some(run) = args.last() {
+                    self.plain_server("node", run.clone(), at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The function compares the path and the method by itself.
+    pub(super) fn plain_server(&self, kind: &str, run: Val, at: Option<&Nd>) {
+        if !matches!(run, Val::Func(_)) || self.as_router(&run).is_some() {
+            return;
+        }
+        let router = self.new_router("generic", true, None, at);
+        router.set_prop("%plain", Val::str(kind));
+        self.add_use(&router, None, vec![run]);
+    }
+
+    /// Bun.serve({ routes: { '/ships/:id': handler, '/ships': { GET, POST } } })
+    pub(super) fn bun_routes(&self, options: &Val, at: Option<&Nd>) {
+        let table = options.entry("routes").or_else(|| options.entry("static"));
+        let entries = table.map(|t| t.entries()).unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
+        let router = self.new_router("generic", true, None, at);
+        for (path, answer) in entries {
+            if answer.is_callable() {
+                self.add_route(
+                    &router,
+                    vec!["ANY".to_owned()],
+                    vec![Ok(path)],
+                    vec![answer],
+                    None,
+                    at,
+                );
+            } else if answer.entry("%reply").is_some() {
+                self.add_route(
+                    &router,
+                    vec!["GET".to_owned()],
+                    vec![Ok(path)],
+                    vec![answer],
+                    None,
+                    at,
+                );
+            } else {
+                for (method, handler) in answer.entries() {
+                    if let Some(method) = verb(&method) {
+                        self.add_route(
+                            &router,
+                            vec![method],
+                            vec![Ok(path.clone())],
+                            vec![handler],
+                            None,
+                            at,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Applications and routers of the frameworks.
     fn make_app(&self, pkg: &str, name: &str, args: &[Val], at: Option<&Nd>) -> Option<Val> {
         let last = name.rsplit('.').next().unwrap_or(name);
@@ -542,28 +777,60 @@ impl Js {
                     ("%router".to_owned(), router),
                 ]))
             }
+            ("@feathersjs/express" | "@feathersjs/koa", "" | "koa") if first.is_some() => {
+                let made = app(
+                    if pkg.ends_with("koa") {
+                        "koa"
+                    } else {
+                        "express"
+                    },
+                    None,
+                );
+                if let Some(Val::Router(router)) = &made {
+                    router.set_prop("%feathers", Val::Bool(true));
+                }
+                made
+            }
             ("koa", "") => app("koa", None),
             ("@koa/router" | "koa-router" | "koa-better-router", "" | "Router") => {
                 part("koa", first)
             }
+            ("oak" | "@oak/oak", "Application") => app("koa", None),
+            ("oak" | "@oak/oak", "Router") => part("koa", first),
             ("koa-mount", "") => {
                 let inner = args.last()?.clone();
-                let path = if args.len() > 1 {
-                    first?
-                } else {
-                    Val::str("")
-                };
+                let path = if args.len() > 1 { first? } else { Val::str("") };
                 Some(Val::map(vec![
                     ("%mount".to_owned(), path),
                     ("%inner".to_owned(), inner),
                 ]))
             }
             ("koa-compose", "") => Some(Val::list(first?.items())),
+            // combineRouters(a, b) gives a function that gives the middleware.
+            ("koa-combine-routers", "") => Some(Val::map(vec![(
+                "%called".to_owned(),
+                Val::list(flat(args)),
+            )])),
+            // route.get('/a/:id', handler) is middleware with one route.
+            ("koa-route", _) => {
+                let method = verb(last)?;
+                let made = self.new_router("koa", false, None, at);
+                let paths = self.paths(&first?);
+                self.add_route(&made, vec![method], paths, flat(&args[1..]), None, at);
+                Some(Val::Router(made))
+            }
+            ("koa-joi-router", "") => part("koa", None),
             ("fastify", "" | "fastify" | "Fastify") => {
                 let made = app("fastify", None);
-                if let (Some(Val::Router(router)), Some(own)) =
-                    (&made, first.and_then(|o| o.entry("constraints")))
-                {
+                if let (Some(Val::Router(router)), Some(own)) = (
+                    &made,
+                    first.and_then(|o| {
+                        let own = o
+                            .entry("routerOptions")
+                            .and_then(|r| r.entry("constraints"));
+                        own.or_else(|| o.entry("constraints"))
+                    }),
+                ) {
                     router.set_prop("%strategies", Val::list(vec![own]));
                 }
                 made
@@ -608,7 +875,11 @@ impl Js {
                         .borrow_mut()
                         .insert("prefix:routing-controllers".to_owned(), prefix);
                 }
-                Some(first.filter(|f| f.as_router().is_some()).unwrap_or(Val::opaque(at)))
+                Some(
+                    first
+                        .filter(|f| f.as_router().is_some())
+                        .unwrap_or(Val::opaque(at)),
+                )
             }
             ("inversify-express-utils", "InversifyExpressServer") => {
                 if let Some(prefix) = args.iter().find_map(|o| o.entry("rootPath")) {
@@ -616,7 +887,12 @@ impl Js {
                         .borrow_mut()
                         .insert("prefix:inversify-express-utils".to_owned(), prefix);
                 }
-                Some(Val::call(Val::ext(pkg, &[last]), args.to_vec(), Vec::new(), at))
+                Some(Val::call(
+                    Val::ext(pkg, &[last]),
+                    args.to_vec(),
+                    Vec::new(),
+                    at,
+                ))
             }
             ("next-connect", "" | "nc" | "createRouter" | "createEdgeRouter") => {
                 // The path comes from the file; a handler stands alone.
@@ -630,9 +906,18 @@ impl Js {
                 Some(Val::Router(self.new_router("nitro", is_app, None, at)))
             }
             (
-                "polka" | "itty-router" | "@tinyhttp/app" | "restana" | "hyper-express"
-                | "find-my-way" | "uWebSockets.js" | "worktop" | "0http" | "router"
-                | "light-router" | "tiny-request-router",
+                "polka"
+                | "itty-router"
+                | "@tinyhttp/app"
+                | "restana"
+                | "hyper-express"
+                | "find-my-way"
+                | "uWebSockets.js"
+                | "worktop"
+                | "0http"
+                | "router"
+                | "light-router"
+                | "tiny-request-router",
                 "" | "Router" | "App" | "Server" | "AutoRouter" | "IttyRouter" | "SSLApp"
                 | "createRouter",
             ) => {
@@ -669,6 +954,17 @@ impl Js {
                 .insert(ANSWERED_BY.to_owned(), Val::Router(Rc::clone(router)));
             return Val::Router(Rc::clone(router));
         }
+        if router.prop("%feathers").is_some() {
+            if let ("configure", Some(run @ Val::Func(_))) = (name, args.first()) {
+                self.call_val(run, vec![Val::Router(Rc::clone(router))], at);
+                return Val::Router(Rc::clone(router));
+            }
+            if let ("use", [path @ Val::Str(_), service, ..]) = (name, args.as_slice()) {
+                if self.feathers_service(router, &self.path_text(path), service, args.get(2), at) {
+                    return Val::Router(Rc::clone(router));
+                }
+            }
+        }
         match router.framework {
             "express" | "generic" => self.express_call(router, name, args, at),
             "koa" => self.koa_call(router, name, args, at),
@@ -685,9 +981,27 @@ impl Js {
     }
 
     /// server.auth.strategy(...), app.log.info(...)
-    fn router_part(&self, router: &Rc<Router>, words: &str, args: Vec<Val>, at: Option<&Nd>) -> Val {
+    fn router_part(
+        &self,
+        router: &Rc<Router>,
+        words: &str,
+        args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         if self.following() {
             return Val::opaque(at);
+        }
+        // app[method].call(app, '/path', handler)
+        if let Some((method, how)) = words
+            .split_once('.')
+            .filter(|(_, how)| matches!(*how, "call" | "apply"))
+        {
+            let rest: Vec<Val> = if how == "call" {
+                args.into_iter().skip(1).collect()
+            } else {
+                args.get(1).map(|list| list.items()).unwrap_or_default()
+            };
+            return self.router_call(router, method, rest, at);
         }
         let name = |i: usize| args.get(i).and_then(Val::as_str);
         if router.framework == "hapi" {
@@ -756,7 +1070,13 @@ impl Js {
         }
     }
 
-    fn express_call(&self, router: &Rc<Router>, name: &str, mut args: Vec<Val>, at: Option<&Nd>) -> Val {
+    fn express_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        mut args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         if let Some(method) = verb(name) {
             if router.prop("%route").is_some() {
@@ -765,7 +1085,14 @@ impl Js {
                     self.registered(at);
                     self.add_use(router, None, handlers);
                 } else {
-                    self.add_route(router, vec![method], vec![Ok(String::new())], handlers, None, at);
+                    self.add_route(
+                        router,
+                        vec![method],
+                        vec![Ok(String::new())],
+                        handlers,
+                        None,
+                        at,
+                    );
                 }
                 return me;
             }
@@ -774,18 +1101,20 @@ impl Js {
                 self.registered(at);
                 return Val::opaque(at);
             }
-            let paths = if Self::path_first(&args) {
-                let first = args.remove(0);
-                self.paths(&first)
-            } else if args.len() > 1 && !args[0].is_callable() {
+            let paths = if Self::path_first(&args) || args.len() > 1 && !args[0].is_callable() {
                 let first = args.remove(0);
                 self.paths(&first)
             } else {
                 vec![Ok("/".to_owned())]
             };
             let handlers = flat(&args);
-            // Middleware for every method of some paths.
-            if passes_on(&handlers) {
+            // Middleware bound to a path like a handler.
+            let between = if method == "ANY" {
+                passes_on(&handlers)
+            } else {
+                only_passes(&handlers)
+            };
+            if between {
                 self.pass_through(router, &[method], paths, handlers, at);
                 return me;
             }
@@ -858,9 +1187,9 @@ impl Js {
                 } else if is_static(handler) {
                     // A folder at the root has no path of its own.
                     if !whole {
-                        let below = path.as_ref().map(|p| {
-                            format!("{}/*", p.trim_end_matches(['*', '/']))
-                        });
+                        let below = path
+                            .as_ref()
+                            .map(|p| format!("{}/*", p.trim_end_matches(['*', '/'])));
                         let mut all = before.clone();
                         all.push(handler.clone());
                         self.add_route(
@@ -874,7 +1203,9 @@ impl Js {
                     }
                 } else if router.framework == "express" && self.on_error(handler) {
                     self.own_errors("errors", "express", router, Some(handler));
-                } else if !swagger_like(handler) {
+                } else if !swagger_like(handler)
+                    && !self.answered_there(router, path, handler, &before, at)
+                {
                     before.push(handler.clone());
                 }
             }
@@ -889,7 +1220,101 @@ impl Js {
         }
     }
 
-    fn koa_call(&self, router: &Rc<Router>, name: &str, mut args: Vec<Val>, at: Option<&Nd>) -> Val {
+    /// app.use('/ships', new ShipService(), { methods }) of Feathers: the
+    /// methods of a service are routes.
+    fn feathers_service(
+        &self,
+        router: &Rc<Router>,
+        path: &PathText,
+        service: &Val,
+        options: Option<&Val>,
+        at: Option<&Nd>,
+    ) -> bool {
+        const METHODS: &[(&str, &str, bool)] = &[
+            ("find", "GET", false),
+            ("get", "GET", true),
+            ("create", "POST", false),
+            ("update", "PUT", true),
+            ("patch", "PATCH", true),
+            ("remove", "DELETE", true),
+        ];
+        if router.prop("%feathers").is_none()
+            || !matches!(service, Val::Inst(_) | Val::Map(_) | Val::Sym(_))
+        {
+            return false;
+        }
+        let listed = options.and_then(|o| o.entry("methods")).map(|m| m.items());
+        let listed = listed.map(|l| l.iter().filter_map(Val::as_str).collect::<Vec<_>>());
+        let own: Vec<_> = METHODS
+            .iter()
+            .filter(|(name, _, _)| match (&listed, service) {
+                (Some(list), _) => list.iter().any(|l| l == name),
+                (None, Val::Sym(_)) => false,
+                (None, _) => self.get(service, name, None).is_callable(),
+            })
+            .collect();
+        for (_, method, with_id) in &own {
+            let full = path.clone().map(|p| {
+                format!(
+                    "/{}{}",
+                    p.trim_matches('/'),
+                    if *with_id { "/:id" } else { "" }
+                )
+            });
+            self.add_route(
+                router,
+                vec![(*method).to_owned()],
+                vec![full],
+                vec![Val::opaque(at)],
+                None,
+                at,
+            );
+        }
+        !own.is_empty()
+    }
+
+    /// A library that answers by itself was put in with use().
+    fn answered_there(
+        &self,
+        router: &Rc<Router>,
+        path: &PathText,
+        handler: &Val,
+        before: &[Val],
+        at: Option<&Nd>,
+    ) -> bool {
+        let below = path.as_deref().unwrap_or("").trim_end_matches('/');
+        match served(handler, below.is_empty()) {
+            Some(Served::Routes(methods, own)) => {
+                let methods = methods.iter().map(|m| (*m).to_owned()).collect();
+                let mut all = before.to_vec();
+                all.push(handler.clone());
+                self.add_route(
+                    router,
+                    methods,
+                    vec![Ok(format!("{below}{own}"))],
+                    all,
+                    None,
+                    at,
+                );
+                true
+            }
+            Some(Served::Below(text)) => {
+                if let Some(nd) = at {
+                    self.look(nd, text);
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn koa_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        mut args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         if let Some(method) = verb(name) {
             // router.get('name', '/path', handler)
@@ -921,13 +1346,35 @@ impl Js {
             return me;
         }
         match name {
+            // koa-joi-router: route({ method, path, handler })
+            "route"
+                if args
+                    .first()
+                    .is_some_and(|a| a.entry("path").is_some() || matches!(a, Val::List(_))) =>
+            {
+                for spec in args[0].items() {
+                    let methods = spec.entry("method").map(|m| m.items()).unwrap_or_default();
+                    let methods = methods
+                        .iter()
+                        .filter_map(Val::as_str)
+                        .map(|m| method_name(&m))
+                        .collect();
+                    let paths = self.paths(&spec.entry("path").unwrap_or(Val::Nothing));
+                    let handlers = flat(&[spec.entry("handler").unwrap_or(Val::Nothing)]);
+                    self.add_route(router, methods, paths, handlers, Some(spec), at);
+                }
+                me
+            }
             "routes" | "middleware" => me,
             "allowedMethods" => Val::Nothing,
             "prefix" => {
                 if let Some(prefix) = args.first() {
                     let more = self.path_text(prefix);
                     let mut data = router.data.borrow_mut();
+                    // Routes that are there get it in front of what they have;
+                    // for later ones it takes the place of the old one.
                     data.prefix = match (more, &data.prefix) {
+                        (more, _) if data.entries.is_empty() => more,
                         (Ok(a), Ok(b)) => Ok(format!("{a}{b}")),
                         (Err(a), _) => Err(a),
                         (_, Err(b)) => Err(b.clone()),
@@ -1005,7 +1452,13 @@ impl Js {
 
     // ----- Fastify -----
 
-    fn fastify_call(&self, router: &Rc<Router>, name: &str, mut args: Vec<Val>, at: Option<&Nd>) -> Val {
+    fn fastify_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        mut args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         if let Some(method) = verb(name) {
             if args.is_empty() {
@@ -1022,7 +1475,14 @@ impl Js {
                     handlers.push(handler);
                 }
             }
-            self.add_route(router, vec![method], self.paths(&path), handlers, options, at);
+            self.add_route(
+                router,
+                vec![method],
+                self.paths(&path),
+                handlers,
+                options,
+                at,
+            );
             return me;
         }
         match name {
@@ -1094,12 +1554,7 @@ impl Js {
                 self.use_all(router, &paths, &flat(&args), at);
                 me
             }
-            "auth" => Val::call(
-                Val::ext("@fastify/auth", &["auth"]),
-                args,
-                Vec::new(),
-                at,
-            ),
+            "auth" => Val::call(Val::ext("@fastify/auth", &["auth"]), args, Vec::new(), at),
             "after" | "ready" | "listen" => {
                 self.registered(at);
                 self.outside(&args);
@@ -1114,31 +1569,42 @@ impl Js {
                 me
             }
             "addConstraintStrategy" => {
-                let mut own = router.prop("%strategies").map(|s| s.items()).unwrap_or_default();
+                let mut own = router
+                    .prop("%strategies")
+                    .map(|s| s.items())
+                    .unwrap_or_default();
                 own.extend(args.first().cloned());
                 router.set_prop("%strategies", Val::list(own));
                 me
             }
             "addContentTypeParser" => {
                 let kinds = args.first().map(Val::items).unwrap_or_default();
-                if kinds.iter().any(|k| {
-                    k.as_str().as_deref() == Some("application/x-www-form-urlencoded")
-                }) {
+                if kinds
+                    .iter()
+                    .any(|k| k.as_str().as_deref() == Some("application/x-www-form-urlencoded"))
+                {
                     router.set_prop("%forms", Val::Bool(true));
                 }
                 me
             }
             "decorateRequest" | "decorateReply" => {
                 if let (Some(key), Some(val)) = (args.first().and_then(Val::as_str), args.get(1)) {
-                    let side = if name == "decorateReply" { "reply" } else { "request" };
+                    let side = if name == "decorateReply" {
+                        "reply"
+                    } else {
+                        "request"
+                    };
                     self.shared
                         .borrow_mut()
                         .insert(format!("own:{side}:{key}"), val.clone());
                 }
                 me
             }
-            "withTypeProvider" | "setValidatorCompiler" | "setSerializerCompiler"
-            | "setSchemaController" | "setReplySerializer"
+            "withTypeProvider"
+            | "setValidatorCompiler"
+            | "setSerializerCompiler"
+            | "setSchemaController"
+            | "setReplySerializer"
             | "setSchemaErrorFormatter" => me,
             _ => {
                 self.outside(&args);
@@ -1211,7 +1677,14 @@ impl Js {
     }
 
     /// Plugins of the Fastify project that add routes or a login.
-    fn fastify_plugin(&self, router: &Rc<Router>, pkg: &str, name: &str, options: &Val, at: Option<&Nd>) {
+    fn fastify_plugin(
+        &self,
+        router: &Rc<Router>,
+        pkg: &str,
+        name: &str,
+        options: &Val,
+        at: Option<&Nd>,
+    ) {
         match pkg {
             "@fastify/autoload" | "fastify-autoload" => self.autoload(router, options, at),
             "@fastify/formbody" | "fastify-formbody" => {
@@ -1223,12 +1696,8 @@ impl Js {
                 if let (Some(prefix), true) = (prefix, serves) {
                     if prefix != "/" && !prefix.is_empty() {
                         let path = format!("{}/*", prefix.trim_end_matches('/'));
-                        let files = Val::call(
-                            Val::ext("serve-static", &[]),
-                            Vec::new(),
-                            Vec::new(),
-                            at,
-                        );
+                        let files =
+                            Val::call(Val::ext("serve-static", &[]), Vec::new(), Vec::new(), at);
                         self.add_route(
                             router,
                             vec!["GET".to_owned()],
@@ -1241,10 +1710,7 @@ impl Js {
                 }
             }
             "@fastify/jwt" | "fastify-jwt" => {
-                if let Some(cookie) = options
-                    .entry("cookie")
-                    .and_then(|c| c.entry("cookieName"))
-                {
+                if let Some(cookie) = options.entry("cookie").and_then(|c| c.entry("cookieName")) {
                     self.shared
                         .borrow_mut()
                         .insert("fastify:jwt:cookie".to_owned(), cookie);
@@ -1274,6 +1740,18 @@ impl Js {
                         at,
                     ),
                 );
+            }
+            "@fastify/oauth2"
+            | "fastify-oauth2"
+            | "@fastify/under-pressure"
+            | "under-pressure"
+            | "fastify-metrics"
+            | "mercurius" => {
+                for (methods, path) in plugin_routes(pkg, options) {
+                    let answer = Val::call(Val::ext(pkg, &["%route"]), Vec::new(), Vec::new(), at);
+                    let methods = methods.iter().map(|m| (*m).to_owned()).collect();
+                    self.add_route(router, methods, vec![Ok(path)], vec![answer], None, at);
+                }
             }
             "@fastify/http-proxy" => {
                 if let Some(nd) = at {
@@ -1322,7 +1800,13 @@ impl Js {
         }
     }
 
-    fn hono_call(&self, router: &Rc<Router>, name: &str, mut args: Vec<Val>, at: Option<&Nd>) -> Val {
+    fn hono_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        mut args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         let last_path = || {
             router
@@ -1396,7 +1880,9 @@ impl Js {
                 }
                 // serveStatic below a path
                 if let (Some(path), true) = (&path, handlers.iter().any(is_static)) {
-                    let root = path.as_ref().is_ok_and(|p| p == "*" || p == "/*" || p == "/");
+                    let root = path
+                        .as_ref()
+                        .is_ok_and(|p| p == "*" || p == "/*" || p == "/");
                     if !root {
                         self.add_route(
                             router,
@@ -1449,7 +1935,9 @@ impl Js {
                 me
             }
             "mount" => {
-                let path = args.first().map_or(Ok(String::new()), |p| self.path_text(p));
+                let path = args
+                    .first()
+                    .map_or(Ok(String::new()), |p| self.path_text(p));
                 let app = args.get(1).cloned().unwrap_or(Val::Nothing);
                 self.hono_mount(router, path, &app, args.get(2), Vec::new(), at);
                 me
@@ -1508,8 +1996,17 @@ impl Js {
         let app = handlers[place].entry("%mounted").unwrap_or(Val::Nothing);
         let how = handlers[place].entry("%how");
         for path in paths {
-            let base = path.clone().map(|p| p.trim_end_matches('*').trim_end_matches('/').to_owned());
-            self.hono_mount(router, base, &app, how.as_ref(), handlers[..place].to_vec(), at);
+            let base = path
+                .clone()
+                .map(|p| p.trim_end_matches('*').trim_end_matches('/').to_owned());
+            self.hono_mount(
+                router,
+                base,
+                &app,
+                how.as_ref(),
+                handlers[..place].to_vec(),
+                at,
+            );
         }
         true
     }
@@ -1582,6 +2079,14 @@ impl Js {
                 }
                 me
             }
+            // server.rules((rules, info) => ({ auth: rules.staff ? 'jwt' : false }))
+            "rules" => {
+                self.registered(at);
+                if let Some(run) = args.first() {
+                    router.set_prop("%rules", run.clone());
+                }
+                me
+            }
             // server.decorate('toolkit', 'created', function (data) { .. })
             "decorate" => {
                 let side = args.first().and_then(Val::as_str).unwrap_or_default();
@@ -1646,6 +2151,24 @@ impl Js {
         if let Val::Func(func) = &options {
             options = self.call_func(func, vec![Val::Router(Rc::clone(router))], None, at);
         }
+        let rules = route.entry("rules").or_else(|| options.entry("rules"));
+        let info = Val::map(
+            ["method", "path", "vhost"]
+                .iter()
+                .filter_map(|key| Some(((*key).to_owned(), route.entry(key)?)))
+                .collect(),
+        );
+        // What the plugin makes of them, then the one that registered it; the
+        // options of the route and of the inner plugin count more.
+        let mut near = Some(Rc::clone(router));
+        while let Some(realm) = near {
+            if let Some(run) = realm.prop("%rules") {
+                let given = rules.clone().unwrap_or(Val::Nothing);
+                let made = self.call_val(&run, vec![given, info.clone()], at);
+                options = laid_over(&made, &options);
+            }
+            near = realm.prop("%parent").and_then(|p| p.as_router());
+        }
         let handler: Vec<Val> = route
             .entry("handler")
             .or_else(|| options.entry("handler"))
@@ -1655,7 +2178,15 @@ impl Js {
         let hosts = route.entry("vhost").map(|v| v.items()).unwrap_or_default();
         let hosts: Vec<Val> = hosts.into_iter().filter(|h| h.as_str().is_some()).collect();
         if hosts.is_empty() {
-            self.add_route_at(router, methods, vec![path], handler, Some(options), at, place);
+            self.add_route_at(
+                router,
+                methods,
+                vec![path],
+                handler,
+                Some(options),
+                at,
+                place,
+            );
             return;
         }
         for host in hosts {
@@ -1677,7 +2208,9 @@ impl Js {
                 plugin = inner;
             }
         }
-        let options = item.entry("options").unwrap_or_else(|| Val::map(Vec::new()));
+        let options = item
+            .entry("options")
+            .unwrap_or_else(|| Val::map(Vec::new()));
         let prefix = hapi_prefix(item).or_else(|| outer.cloned());
         for _ in 0..3 {
             match plugin.entry("plugin").or_else(|| plugin.entry("default")) {
@@ -1711,6 +2244,7 @@ impl Js {
             return;
         };
         let child = self.new_router("hapi", false, None, at);
+        child.set_prop("%parent", Val::Router(Rc::clone(router)));
         let path = prefix.map_or(Ok(String::new()), |p| self.path_text(&p));
         self.mount(router, path, Rc::clone(&child), Vec::new(), None, at);
         self.call_val(&run, vec![Val::Router(child), options], at);
@@ -1718,7 +2252,13 @@ impl Js {
 
     // ----- Restify -----
 
-    fn restify_call(&self, router: &Rc<Router>, name: &str, mut args: Vec<Val>, at: Option<&Nd>) -> Val {
+    fn restify_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        mut args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         if let Some(method) = verb(name) {
             if args.is_empty() {
@@ -1726,23 +2266,41 @@ impl Js {
             }
             let first = args.remove(0);
             let options = matches!(first, Val::Map(_)).then(|| first.clone());
-            let path = first.entry("path").or_else(|| first.entry("url")).unwrap_or(first);
+            let path = first
+                .entry("path")
+                .or_else(|| first.entry("url"))
+                .unwrap_or(first);
             let handlers = flat(&args);
-            let choice = handlers
-                .iter()
-                .position(|h| !conditional(h).is_empty());
+            let choice = handlers.iter().position(|h| !conditional(h).is_empty());
             let Some(choice) = choice else {
                 let name = route_name(options.as_ref(), &method, &path);
-                self.add_route(router, vec![method], self.paths(&path), handlers, options, at);
+                self.add_route(
+                    router,
+                    vec![method],
+                    self.paths(&path),
+                    handlers,
+                    options,
+                    at,
+                );
                 return Val::str(name);
             };
             // Every candidate is a route of its own until they are put together.
             for candidate in conditional(&handlers[choice]) {
                 let mut all = handlers[..choice].to_vec();
-                all.extend(flat(&candidate.entry("handler").map(|h| h.items()).unwrap_or_default()));
+                all.extend(flat(
+                    &candidate
+                        .entry("handler")
+                        .map(|h| h.items())
+                        .unwrap_or_default(),
+                ));
                 all.extend_from_slice(&handlers[choice + 1..]);
                 let mut stated = options.as_ref().map(Val::entries).unwrap_or_default();
-                stated.extend(candidate.entries().into_iter().filter(|(k, _)| k != "handler"));
+                stated.extend(
+                    candidate
+                        .entries()
+                        .into_iter()
+                        .filter(|(k, _)| k != "handler"),
+                );
                 stated.push((super::versions::CANDIDATE.to_owned(), Val::Bool(true)));
                 self.add_route(
                     router,
@@ -1780,7 +2338,9 @@ impl Js {
                         let method = route.methods.first().cloned().unwrap_or_default();
                         let stays = route_name(route.options.as_ref(), &method, &path) != *name;
                         if !stays {
-                            self.undone.borrow_mut().push((route.file.clone(), route.line));
+                            self.undone
+                                .borrow_mut()
+                                .push((route.file.clone(), route.line));
                         }
                         stays
                     }
@@ -1831,7 +2391,13 @@ impl Js {
 
     // ----- Elysia -----
 
-    fn elysia_call(&self, router: &Rc<Router>, name: &str, mut args: Vec<Val>, at: Option<&Nd>) -> Val {
+    fn elysia_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        mut args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         if let Some(method) = verb(name) {
             if args.is_empty() {
@@ -1840,7 +2406,14 @@ impl Js {
             let path = args.remove(0);
             let options = args.get(1).cloned();
             let handler = args.first().cloned().into_iter().collect();
-            self.add_route(router, vec![method], self.paths(&path), handler, options, at);
+            self.add_route(
+                router,
+                vec![method],
+                self.paths(&path),
+                handler,
+                options,
+                at,
+            );
             return me;
         }
         match name {
@@ -1893,9 +2466,7 @@ impl Js {
                 self.registered(at);
                 for plugin in flat(&args) {
                     let plugin = match &plugin {
-                        Val::Module(id) => {
-                            self.export_of(*id, "default").unwrap_or(plugin.clone())
-                        }
+                        Val::Module(id) => self.export_of(*id, "default").unwrap_or(plugin.clone()),
                         other => other.clone(),
                     };
                     if let Some(child) = self.as_router(&plugin) {
@@ -1925,8 +2496,8 @@ impl Js {
                             };
                             // At the root it has no path of its own.
                             if !matches!(prefix.as_deref(), Ok("" | "/")) {
-                                let below = prefix
-                                    .map(|p| format!("{}/*", p.trim_end_matches('/')));
+                                let below =
+                                    prefix.map(|p| format!("{}/*", p.trim_end_matches('/')));
                                 self.add_route(
                                     router,
                                     vec!["GET".to_owned()],
@@ -2061,7 +2632,14 @@ impl Js {
                 return me;
             }
             let path = args.remove(0);
-            self.add_route(router, vec![method], self.paths(&path), flat(&args), None, at);
+            self.add_route(
+                router,
+                vec![method],
+                self.paths(&path),
+                flat(&args),
+                None,
+                at,
+            );
             return me;
         }
         match name {
@@ -2076,7 +2654,13 @@ impl Js {
                     .items()
                     .iter()
                     .filter_map(Val::as_str)
-                    .map(|m| if m.is_empty() { "ANY".to_owned() } else { method_name(&m) })
+                    .map(|m| {
+                        if m.is_empty() {
+                            "ANY".to_owned()
+                        } else {
+                            method_name(&m)
+                        }
+                    })
                     .collect();
                 self.add_route(router, methods, self.paths(&path), vec![handler], None, at);
                 me
@@ -2093,10 +2677,7 @@ impl Js {
                     // useBase('/api', router.handler)
                     let based = handler.as_call().and_then(|(of, args, _)| {
                         of.ext_name().filter(|(_, n)| n.ends_with("useBase"))?;
-                        Some((
-                            self.path_text(args.first()?),
-                            self.as_router(args.get(1)?)?,
-                        ))
+                        Some((self.path_text(args.first()?), self.as_router(args.get(1)?)?))
                     });
                     let child = match based {
                         // The base is the path the handler is used on already.
@@ -2142,8 +2723,13 @@ impl Js {
         if owner.as_router().is_some() || owner.as_http().is_some() {
             return;
         }
-        let origin = owner.origin().map(|(p, _)| p.to_owned()).unwrap_or_default();
-        let client = CLIENTS.iter().any(|c| origin == *c || origin.starts_with(&format!("{c}/")));
+        let origin = owner
+            .origin()
+            .map(|(p, _)| p.to_owned())
+            .unwrap_or_default();
+        let client = CLIENTS
+            .iter()
+            .any(|c| origin == *c || origin.starts_with(&format!("{c}/")));
         if client || origin.starts_with('%') {
             return;
         }
@@ -2157,7 +2743,11 @@ impl Js {
                 }
                 _ => None,
             },
-            None if matches!(name, "route" | "on" | "add" | "addRoute" | "register" | "handle") => {
+            None if matches!(
+                name,
+                "route" | "on" | "add" | "addRoute" | "register" | "handle"
+            ) =>
+            {
                 method_path_handler(args)
             }
             _ => None,
@@ -2170,18 +2760,34 @@ impl Js {
                 js.shared
                     .borrow_mut()
                     .insert(key.clone(), Val::Router(Rc::clone(&made)));
+                // As long as it is there no other value gets its address.
+                js.shared
+                    .borrow_mut()
+                    .insert(format!("kept:{key}"), owner.clone());
                 made
             })
         };
         if let Some((methods, path, handlers)) = route {
             // Without any idea what the receiver is, its prefix is not known.
-            if owner.address() == 0 || owner.is_opaque() || owner.as_sym().is_some_and(|s| s.ty.is_some())
+            if owner.address() == 0
+                || owner.is_opaque()
+                || owner.as_sym().is_some_and(|s| s.ty.is_some())
             {
                 self.registered(Some(nd));
-                self.look(nd, "The router these routes are added to could not be followed.");
+                self.look(
+                    nd,
+                    "The router these routes are added to could not be followed.",
+                );
                 return;
             }
-            self.add_route(&router(self), methods, vec![Ok(path)], handlers, None, Some(nd));
+            self.add_route(
+                &router(self),
+                methods,
+                vec![Ok(path)],
+                handlers,
+                None,
+                Some(nd),
+            );
             return;
         }
         if matches!(name, "use" | "mount" | "route" | "group") {
@@ -2195,7 +2801,14 @@ impl Js {
                 .and_then(Val::as_router);
             if let Some(child) = known {
                 let parent = router(self);
-                self.mount(&parent, Ok(path.to_string()), child, Vec::new(), None, Some(nd));
+                self.mount(
+                    &parent,
+                    Ok(path.to_string()),
+                    child,
+                    Vec::new(),
+                    None,
+                    Some(nd),
+                );
             }
         }
     }
@@ -2319,8 +2932,10 @@ pub(super) fn is_static(val: &Val) -> bool {
     match of.ext_name() {
         Some((pkg, name)) => {
             let last = name.rsplit('.').next().unwrap_or(&name);
-            matches!(pkg, "serve-static" | "koa-static" | "koa-send" | "sirv" | "express-static-gzip")
-                || pkg == "express" && last == "static"
+            matches!(
+                pkg,
+                "serve-static" | "koa-static" | "koa-send" | "sirv" | "express-static-gzip"
+            ) || pkg == "express" && last == "static"
                 || pkg == "@elysiajs/static"
                 || last == "serveStatic"
         }
@@ -2378,6 +2993,98 @@ pub(super) fn passes_on(handlers: &[Val]) -> bool {
     }
 }
 
+/// Whether the last of some handlers of one method never is the end of the
+/// way: it hands the request on, and gives no answer unless it refuses.
+fn only_passes(handlers: &[Val]) -> bool {
+    match handlers.last() {
+        Some(Val::Func(func)) => hands_on(func, 0),
+        Some(_) => passes_on(handlers),
+        None => false,
+    }
+}
+
+fn hands_on(func: &Func, depth: u32) -> bool {
+    let kids = func
+        .nd
+        .field("parameters")
+        .map(|p| p.kids())
+        .unwrap_or_default();
+    let name = |nd: &Nd| {
+        nd.field("pattern")
+            .map_or_else(|| nd.text().to_owned(), |p| p.text().to_owned())
+    };
+    let (Some(next), Some(body)) = (
+        kids.last().filter(|_| kids.len() > 1),
+        func.nd.field("body"),
+    ) else {
+        return false;
+    };
+    let (next, reply) = (name(next), name(&kids[kids.len() - 2]));
+    if depth > 4 || kids.len() == 2 && next != "next" {
+        return false;
+    }
+    let mut calls = body.all("call_expression");
+    if body.is("call_expression") {
+        calls.push(body.clone());
+    }
+    let goes = |call: &Nd| {
+        let args = call
+            .field("arguments")
+            .map(|a| a.kids())
+            .unwrap_or_default();
+        let callee = call.field_text("function");
+        if callee == next {
+            return args.is_empty();
+        }
+        // The handler this one is wrapped around decides.
+        args.iter().any(|a| a.is("identifier") && a.text() == next)
+            && match func.scope.get(&callee) {
+                Some(Val::Func(inner)) => hands_on(&inner, depth + 1),
+                Some(other) => passes_on(&[other]),
+                None => false,
+            }
+    };
+    let answers = |call: &Nd| {
+        let callee = call.field_text("function");
+        let ends = [
+            "json",
+            "jsonp",
+            "send",
+            "end",
+            "render",
+            "redirect",
+            "sendFile",
+            "sendfile",
+            "download",
+            "sendStatus",
+            "write",
+            "pipe",
+        ];
+        let own = callee
+            .strip_prefix(reply.as_str())
+            .is_some_and(|rest| rest.starts_with(['.', '?', '\n', ' ']));
+        own && callee
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| ends.contains(&last.trim()))
+    };
+    if !calls.iter().any(goes) {
+        return false;
+    }
+    // if (!allowed) return res.sendStatus(403); next();
+    let last_calls = match body.kids().last() {
+        Some(last) if body.is("statement_block") => {
+            let mut found = last.all("call_expression");
+            if last.is("call_expression") {
+                found.push(last.clone());
+            }
+            found
+        }
+        _ => calls.clone(),
+    };
+    !calls.iter().any(answers) || last_calls.iter().any(goes) && !last_calls.iter().any(answers)
+}
+
 /// Whether an h3 handler gives an answer in some case.
 fn answers(val: &Val) -> bool {
     let func = match val {
@@ -2428,7 +3135,10 @@ fn is_schema_call(pkg: &str, name: &str) -> bool {
         "elysia" => name.starts_with("t.") || name.starts_with("Type."),
         "@hono/zod-openapi" => name.starts_with("z."),
         "celebrate" => name.starts_with("Joi."),
-        _ => !matches!(last, "Check" | "Parse" | "Decode" | "Errors" | "Cast" | "Convert"),
+        _ => !matches!(
+            last,
+            "Check" | "Parse" | "Decode" | "Errors" | "Cast" | "Convert"
+        ),
     }
 }
 
@@ -2458,7 +3168,10 @@ fn hono_helper(pkg: &str, name: &str, args: &[Val]) -> Option<Val> {
         ("@hono/zod-openapi", "createRoute") => args.first().cloned(),
         ("hono/mount", "mount") => Some(Val::map(vec![
             ("%mounted".to_owned(), args.first()?.clone()),
-            ("%how".to_owned(), args.get(1).cloned().unwrap_or(Val::Nothing)),
+            (
+                "%how".to_owned(),
+                args.get(1).cloned().unwrap_or(Val::Nothing),
+            ),
         ])),
         ("hono/combine", "every") => Some(all(args)),
         ("hono/combine", "some") => Some(Val::map(vec![("%some".to_owned(), all(args))])),
@@ -2478,7 +3191,11 @@ fn responding(handlers: &[Val], options: Option<&Val>) -> Val {
         return Val::Nothing;
     };
     let mut targets = Vec::new();
-    let part = |name: &str| options.and_then(|o| o.entry(name)).filter(|v| !v.is_nothing());
+    let part = |name: &str| {
+        options
+            .and_then(|o| o.entry(name))
+            .filter(|v| !v.is_nothing())
+    };
     for target in ["param", "query", "header", "cookie", "form", "json", "body"] {
         let Some(check) = part(target) else { continue };
         targets.push(Val::str(target));
@@ -2491,7 +3208,10 @@ fn responding(handlers: &[Val], options: Option<&Val>) -> Val {
         handlers.push(check);
     }
     handlers.push(Val::map(vec![
-        ("%responds".to_owned(), part("response").unwrap_or(Val::Nothing)),
+        (
+            "%responds".to_owned(),
+            part("response").unwrap_or(Val::Nothing),
+        ),
         ("%targets".to_owned(), Val::list(targets)),
         ("handler".to_owned(), last),
     ]));
@@ -2499,6 +3219,25 @@ fn responding(handlers: &[Val], options: Option<&Val>) -> Val {
 }
 
 /// router.param('id', fn) or router.param(['id', 'slug'], fn)
+/// Settings with others laid over them.
+fn laid_over(below: &Val, above: &Val) -> Val {
+    let (Val::Map(_), Val::Map(_)) = (below, above) else {
+        return if above.is_nothing() {
+            below.clone()
+        } else {
+            above.clone()
+        };
+    };
+    let mut out = below.entries();
+    for (key, val) in above.entries() {
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, known)) => *known = laid_over(known, &val),
+            None => out.push((key, val)),
+        }
+    }
+    Val::map(out)
+}
+
 fn keep_param(router: &Rc<Router>, args: &[Val]) {
     let (Some(names), Some(hook)) = (args.first(), args.get(1)) else {
         return;
@@ -2525,8 +3264,13 @@ fn gives_back(val: &Val) -> bool {
         None => p.text().to_owned(),
     });
     let given = func.nd.field("body").map(|b| {
-        let text = b.text().trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace());
-        text.trim_start_matches("return ").trim_end_matches(';').trim().to_owned()
+        let text = b
+            .text()
+            .trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace());
+        text.trim_start_matches("return ")
+            .trim_end_matches(';')
+            .trim()
+            .to_owned()
     });
     match (name, given) {
         (Some(name), Some(given)) => name == given,
@@ -2543,7 +3287,9 @@ fn path_front(how: &Val) -> Option<String> {
     let text = func.nd.text();
     let mut header = None;
     for (at, _) in text.match_indices(".get(") {
-        let name = text[at + 5..].trim_start().trim_start_matches(['\'', '"', '`']);
+        let name = text[at + 5..]
+            .trim_start()
+            .trim_start_matches(['\'', '"', '`']);
         let end = name.find(['\'', '"', '`']).unwrap_or(0);
         let name = &name[..end];
         if name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("x-forwarded-host") {
@@ -2561,7 +3307,8 @@ fn path_front(how: &Val) -> Option<String> {
     if let Some(at) = text.find(scheme) {
         let rest = &text[at + scheme.len()..];
         let skipped = rest.split('(').next().unwrap_or("");
-        let host = skipped.contains("[^/]") || skipped.contains("[^\\/]") || skipped.contains(".*?\\/");
+        let host =
+            skipped.contains("[^/]") || skipped.contains("[^\\/]") || skipped.contains(".*?\\/");
         if rest.contains('(') && !host {
             return Some("host".to_owned());
         }
@@ -2569,18 +3316,84 @@ fn path_front(how: &Val) -> Option<String> {
     header
 }
 
+/// The routes plugins of Fastify add by themselves.
+fn plugin_routes(pkg: &str, options: &Val) -> Vec<(Vec<&'static str>, String)> {
+    let get = |path: String| vec![(vec!["GET"], path)];
+    let named = |key: &str| {
+        options
+            .entry(key)
+            .filter(|v| !v.is_nothing() && v.truthy() != Some(false))
+    };
+    let url = |given: &Val| {
+        given
+            .as_str()
+            .or_else(|| given.entry("url").and_then(|u| u.as_str()))
+    };
+    match pkg {
+        "@fastify/oauth2" | "fastify-oauth2" => named("startRedirectPath")
+            .and_then(|p| p.as_str())
+            .map(get)
+            .unwrap_or_default(),
+        "@fastify/under-pressure" | "under-pressure" => match named("exposeStatusRoute") {
+            Some(given) => get(url(&given).unwrap_or_else(|| "/status".to_owned())),
+            None => Vec::new(),
+        },
+        "fastify-metrics" => match options.entry("endpoint") {
+            Some(Val::Null | Val::Bool(false)) => Vec::new(),
+            Some(given) => get(url(&given).unwrap_or_else(|| "/metrics".to_owned())),
+            None => get("/metrics".to_owned()),
+        },
+        "mercurius" if !matches!(options.entry("routes"), Some(Val::Bool(false))) => {
+            let path = named("path")
+                .and_then(|p| p.as_str())
+                .unwrap_or_else(|| "/graphql".to_owned());
+            vec![(vec!["GET", "POST"], path)]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Calls that take the request without using it up, or build middleware.
 fn harmless_call(pkg: &str, name: &str) -> bool {
     // What these hold is run where the project is put together.
-    matches!(name, "defineNitroPlugin" | "defineNuxtModule" | "definePlugin") || matches!(
+    matches!(
+        name,
+        "defineNitroPlugin" | "defineNuxtModule" | "definePlugin"
+    ) || matches!(
         pkg,
-        "express-validator" | "url" | "querystring" | "qs" | "request-ip" | "cors" | "helmet"
-            | "morgan" | "pino-http" | "cookie-parser" | "body-parser" | "compression"
-            | "express-session" | "passport" | "koa-passport" | "multer" | "celebrate"
-            | "@hono/zod-validator" | "@hono/standard-validator" | "hono/validator"
-            | "hono-openapi" | "hono-openapi/zod" | "@hono/typebox-validator"
-            | "@hono/valibot-validator" | "@hono/arktype-validator" | "routing-controllers"
-            | "on-finished" | "vary" | "etag" | "accepts" | "type-is" | "raw-body" | "ip"
+        "express-validator"
+            | "url"
+            | "querystring"
+            | "qs"
+            | "request-ip"
+            | "cors"
+            | "helmet"
+            | "morgan"
+            | "pino-http"
+            | "cookie-parser"
+            | "body-parser"
+            | "compression"
+            | "express-session"
+            | "passport"
+            | "koa-passport"
+            | "multer"
+            | "celebrate"
+            | "@hono/zod-validator"
+            | "@hono/standard-validator"
+            | "hono/validator"
+            | "hono-openapi"
+            | "hono-openapi/zod"
+            | "@hono/typebox-validator"
+            | "@hono/valibot-validator"
+            | "@hono/arktype-validator"
+            | "routing-controllers"
+            | "on-finished"
+            | "vary"
+            | "etag"
+            | "accepts"
+            | "type-is"
+            | "raw-body"
+            | "ip"
     ) || pkg.starts_with("hono/")
         || pkg.starts_with("@nestjs/")
         || pkg == "express" && !name.is_empty()

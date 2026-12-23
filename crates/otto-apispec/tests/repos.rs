@@ -126,7 +126,9 @@ fn percent(api: &RepoApi, origin: impl Fn(&otto_apispec::OperationReport) -> Fie
         .iter()
         .filter(|o| origin(o) != FieldOrigin::Unknown)
         .count();
-    (known * 100).checked_div(api.operations.len()).unwrap_or(100)
+    (known * 100)
+        .checked_div(api.operations.len())
+        .unwrap_or(100)
 }
 
 #[test]
@@ -139,8 +141,18 @@ fn read_real_repositories() {
     let mut invalid = Vec::new();
     println!(
         "{:<36}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}{:>10}{:>10}{:>8}{:>6}{:>8}",
-        "repository", "routes", "look", "req%", "resp%", "login%", "valid", "only docs", "only code",
-        "fields", "cut", "ms"
+        "repository",
+        "routes",
+        "look",
+        "req%",
+        "resp%",
+        "login%",
+        "valid",
+        "only docs",
+        "only code",
+        "fields",
+        "cut",
+        "ms"
     );
     let mut total = 0;
     for line in list.lines().map(str::trim) {

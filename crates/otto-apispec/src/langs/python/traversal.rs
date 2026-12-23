@@ -61,7 +61,9 @@ impl Py {
     pub fn segment_is(&self, a: &Val, b: &Val) -> Option<bool> {
         let fixed = |v: &Val| match v {
             Val::Str(_) => true,
-            Val::List(items) => !items.borrow().is_empty() && items.borrow().iter().all(|i| i.as_str().is_some()),
+            Val::List(items) => {
+                !items.borrow().is_empty() && items.borrow().iter().all(|i| i.as_str().is_some())
+            }
             Val::Map(map) => !map.open.get() && !map.items.borrow().is_empty(),
             _ => false,
         };
@@ -75,14 +77,18 @@ impl Py {
         };
         let known = !map.open.get() && !map.items.borrow().is_empty() && self.is_segment(key);
         if known {
-            self.shared.borrow_mut().insert(CLOSED.to_owned(), Val::Bool(true));
+            self.shared
+                .borrow_mut()
+                .insert(CLOSED.to_owned(), Val::Bool(true));
         }
         known
     }
 
     /// The object a factory makes for a request.
     fn tree_root(&self, factory: Option<&Val>) -> Val {
-        let factory = factory.cloned().or_else(|| self.shared.borrow().get("pyramid:root").cloned());
+        let factory = factory
+            .cloned()
+            .or_else(|| self.shared.borrow().get("pyramid:root").cloned());
         let factory = match &factory {
             Some(Val::Str(text)) => self.dotted(text),
             _ => factory,
@@ -92,7 +98,11 @@ impl Py {
         };
         let mut root = Val::Nothing;
         self.recorded(|| {
-            root = self.call_val(&factory, Given::of(vec![Val::http(Http::Request("pyramid"))]), None);
+            root = self.call_val(
+                &factory,
+                Given::of(vec![Val::http(Http::Request("pyramid"))]),
+                None,
+            );
         });
         root
     }
@@ -106,12 +116,21 @@ impl Py {
             }
         };
         let Some(func) = class.find_method("__getitem__") else {
-            for (name, _) in owner.entry("%items").map(|i| i.entries()).unwrap_or_default() {
+            for (name, _) in owner
+                .entry("%items")
+                .map(|i| i.entries())
+                .unwrap_or_default()
+            {
                 add(name);
             }
             return out;
         };
-        for test in func.nd.all("comparison_operator").into_iter().chain(func.nd.all("case_pattern")) {
+        for test in func
+            .nd
+            .all("comparison_operator")
+            .into_iter()
+            .chain(func.nd.all("case_pattern"))
+        {
             for text in test.all("string") {
                 if let Some(name) = self.apart(|| self.eval(&text, &func.scope)).as_str() {
                     add(name);
@@ -120,7 +139,8 @@ impl Py {
         }
         for pair in func.nd.all("pair") {
             let key = pair.field("key").filter(|k| k.is("string"));
-            if let Some(name) = key.and_then(|k| self.apart(|| self.eval(&k, &func.scope)).as_str()) {
+            if let Some(name) = key.and_then(|k| self.apart(|| self.eval(&k, &func.scope)).as_str())
+            {
                 add(name);
             }
         }
@@ -154,7 +174,9 @@ impl Py {
             let mut found = Val::Nothing;
             self.recorded(|| {
                 found = match class.find_method("__getitem__") {
-                    Some(_) => self.call_method(owner, "__getitem__", Given::of(vec![key.clone()]), None),
+                    Some(_) => {
+                        self.call_method(owner, "__getitem__", Given::of(vec![key.clone()]), None)
+                    }
                     None => key
                         .as_str()
                         .and_then(|k| owner.entry("%items")?.entry(&k))
@@ -170,7 +192,10 @@ impl Py {
         let mut unknown = false;
         // Any other name.
         if let Some(func) = class.find_method("__getitem__") {
-            let own = self.params_of(&func.nd).get(1).map_or_else(|| "name".to_owned(), |p| p.name.clone());
+            let own = self
+                .params_of(&func.nd)
+                .get(1)
+                .map_or_else(|| "name".to_owned(), |p| p.name.clone());
             let own = wanted.map_or(own, str::to_owned);
             let mut name = own.clone();
             let mut count = 2;
@@ -178,7 +203,9 @@ impl Py {
                 name = format!("{own}{count}");
                 count += 1;
             }
-            self.shared.borrow_mut().insert(SEGMENT.to_owned(), Val::str(&name));
+            self.shared
+                .borrow_mut()
+                .insert(SEGMENT.to_owned(), Val::str(&name));
             self.shared.borrow_mut().remove(CLOSED);
             for val in look(Val::http(Http::Field(Slot::Path, name.clone()))) {
                 if self.class_of(&val).is_some() {
@@ -219,11 +246,24 @@ impl Py {
             let place = out[at].clone();
             at += 1;
             let here = place.line.first().and_then(|v| self.class_of(v));
-            let above: Vec<usize> = place.line.iter().skip(1).filter_map(|v| self.class_id(v)).collect();
-            let again = here.as_ref().is_some_and(|c| above.contains(&(Rc::as_ptr(c) as usize)));
-            let (found, unknown) = if again { (Vec::new(), true) } else { self.below(&place, None) };
+            let above: Vec<usize> = place
+                .line
+                .iter()
+                .skip(1)
+                .filter_map(|v| self.class_id(v))
+                .collect();
+            let again = here
+                .as_ref()
+                .is_some_and(|c| above.contains(&(Rc::as_ptr(c) as usize)));
+            let (found, unknown) = if again {
+                (Vec::new(), true)
+            } else {
+                self.below(&place, None)
+            };
             if let (Some(class), true) = (&here, unknown) {
-                let nd = class.find_method("__getitem__").map_or_else(|| class.nd.clone(), |f| f.nd.clone());
+                let nd = class
+                    .find_method("__getitem__")
+                    .map_or_else(|| class.nd.clone(), |f| f.nd.clone());
                 self.look_at(
                     &nd.f.rel,
                     nd.line(),
@@ -270,13 +310,27 @@ impl Py {
 
     /// Put views where the tree leads to them. The answer says for each one
     /// whether it has a place.
-    fn seat_views(&self, router: &Rc<Router>, views: &[LooseView], tree: &[Place], unsure: bool) -> Vec<bool> {
+    fn seat_views(
+        &self,
+        router: &Rc<Router>,
+        views: &[LooseView],
+        tree: &[Place],
+        unsure: bool,
+    ) -> Vec<bool> {
         let mut seats: Vec<Seat> = Vec::new();
         let mut hidden_ones = Vec::new();
         for (view, one) in views.iter().enumerate() {
-            let text = |key: &str| one.options.entry(key).and_then(|n| n.as_str()).unwrap_or_default();
+            let text = |key: &str| {
+                one.options
+                    .entry(key)
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_default()
+            };
             let name = text("name");
-            let wanted = one.options.entry("context").filter(|c| !c.is_nothing() && !matches!(c, Val::Null));
+            let wanted = one
+                .options
+                .entry("context")
+                .filter(|c| !c.is_nothing() && !matches!(c, Val::Null));
             let wanted = match &wanted {
                 Some(Val::Str(path)) => self.dotted(path).or(wanted),
                 _ => wanted,
@@ -291,8 +345,16 @@ impl Py {
             let plain = !one.options.entries().iter().any(|(k, _)| {
                 matches!(
                     k.as_str(),
-                    "request_param" | "match_param" | "header" | "accept" | "xhr" | "path_info" | "containment"
-                        | "custom_predicates" | "effective_principals" | "physical_path"
+                    "request_param"
+                        | "match_param"
+                        | "header"
+                        | "accept"
+                        | "xhr"
+                        | "path_info"
+                        | "containment"
+                        | "custom_predicates"
+                        | "effective_principals"
+                        | "physical_path"
                 )
             });
             for place in tree {
@@ -300,7 +362,11 @@ impl Py {
                     continue;
                 };
                 // The tree is asked first: an object of this name hides the view.
-                let hidden = !name.is_empty() && place.line.first().is_some_and(|owner| self.has_child(owner, &name));
+                let hidden = !name.is_empty()
+                    && place
+                        .line
+                        .first()
+                        .is_some_and(|owner| self.has_child(owner, &name));
                 if hidden {
                     hidden_ones.push(view);
                     self.known_place(&one.place);
@@ -334,7 +400,9 @@ impl Py {
                 .iter()
                 .filter(|m| {
                     !seats.iter().any(|o| {
-                        o.path == seat.path && o.plain && o.rank < seat.rank
+                        o.path == seat.path
+                            && o.plain
+                            && o.rank < seat.rank
                             && o.methods.iter().any(|x| x == *m || x == "ANY")
                     })
                 })
@@ -368,7 +436,8 @@ impl Py {
         let mut found = Val::Nothing;
         if inst.class.find_method("__getitem__").is_some() {
             self.recorded(|| {
-                found = self.call_method(owner, "__getitem__", Given::of(vec![Val::str(name)]), None);
+                found =
+                    self.call_method(owner, "__getitem__", Given::of(vec![Val::str(name)]), None);
             });
         } else if let Some(items) = owner.entry("%items") {
             found = items.entry(name).unwrap_or(Val::Nothing);
@@ -388,7 +457,11 @@ impl Py {
 
     fn unseated(&self, views: &[LooseView], found: &[bool]) {
         for (view, _) in views.iter().zip(found).filter(|(_, found)| !**found) {
-            let label = view.options.entry("name").and_then(|n| n.as_str()).unwrap_or_default();
+            let label = view
+                .options
+                .entry("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or_default();
             self.look_at(
                 &view.place.0,
                 view.place.1,
@@ -405,7 +478,11 @@ impl Py {
             let at = path.rfind("{traverse:")?;
             path.ends_with('}').then(|| &path[..at])
         })?;
-        Some(if front.starts_with('/') { front.to_owned() } else { format!("/{front}") })
+        Some(if front.starts_with('/') {
+            front.to_owned()
+        } else {
+            format!("/{front}")
+        })
     }
 
     /// The views of a route that goes on in a tree.
@@ -450,11 +527,18 @@ impl Py {
         let Some(name) = name.and_then(Val::as_str) else {
             return Vec::new();
         };
-        let routes = self.shared.borrow().get(ROUTES).map(Val::items).unwrap_or_default();
+        let routes = self
+            .shared
+            .borrow()
+            .get(ROUTES)
+            .map(Val::items)
+            .unwrap_or_default();
         routes
             .into_iter()
             .enumerate()
-            .filter(|(_, r)| r.entry("name").and_then(|n| n.as_str()).as_deref() == Some(name.as_str()))
+            .filter(|(_, r)| {
+                r.entry("name").and_then(|n| n.as_str()).as_deref() == Some(name.as_str())
+            })
             .filter(|(_, r)| Self::traverse_front(r).is_some())
             .collect()
     }
@@ -462,7 +546,15 @@ impl Py {
     /// Classes that keep their children like a dictionary.
     pub fn keeps_items(&self, class: &Rc<Class>) -> bool {
         class.outside_bases().iter().any(|(_, n)| {
-            matches!(last(n), "dict" | "OrderedDict" | "UserDict" | "PersistentMapping" | "Folder" | "defaultdict")
+            matches!(
+                last(n),
+                "dict"
+                    | "OrderedDict"
+                    | "UserDict"
+                    | "PersistentMapping"
+                    | "Folder"
+                    | "defaultdict"
+            )
         })
     }
 }

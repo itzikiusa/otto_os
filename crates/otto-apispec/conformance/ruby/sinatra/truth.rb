@@ -32,7 +32,14 @@ def show(klass, prefix)
     list.each do |pattern, conditions, _|
       kind = verb == 'HEAD' && gets.include?(pattern.to_s) ? 'implicit' : ''
       if pattern.is_a?(Mustermann::Regular)
-        puts [verb, prefix + pattern.to_s, kind == '' ? 'regex' : kind, ''].join("\t")
+        # Plain text and groups inside one segment are an ordinary path; Sinatra matches the whole path.
+        plain = pattern.to_s.gsub('\/', '/')
+        if plain.match?(%r{\A(?:[\w/~-]|\((?:\\[dw]|\[[^\]\[/]+\])\+\)(?!\())+\z})
+          plain = plain.gsub(/\(([^()]+)\)/, '{:\1}') if kind == 'implicit'
+          puts [verb, prefix + plain, kind == '' ? 'groups' : kind, ''].join("\t")
+        else
+          puts [verb, prefix + pattern.to_s, kind == '' ? 'regex' : kind, ''].join("\t")
+        end
         next
       end
       host = pattern.to_s == '/rates' ? 'partners.example' : ''

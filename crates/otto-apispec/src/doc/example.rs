@@ -73,9 +73,7 @@ fn build(spec: &Value, schema: &Value, open: &mut Vec<String>, depth: usize) -> 
     }
     for key in ["oneOf", "anyOf"] {
         if let Some(options) = map.get(key).and_then(Value::as_array) {
-            let found = options
-                .iter()
-                .find_map(|o| build(spec, o, open, depth + 1));
+            let found = options.iter().find_map(|o| build(spec, o, open, depth + 1));
             if found.is_some() {
                 return found;
             }

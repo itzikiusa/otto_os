@@ -331,7 +331,7 @@ pub(crate) fn param_schema(w: &Web<'_>, given: &Given) -> Value {
     let annos: Vec<&Anno> = given.annos.iter().collect();
     let mut schema = constrained(w.schemas.of(&ty), &annos, None);
     if let Some(map) = schema.as_object_mut() {
-        map.remove("nullable");
+        map.shift_remove("nullable");
         let default = given.annos.iter().find_map(|a| match a.name.as_str() {
             "DefaultValue" => a.value().and_then(Expr::as_str),
             "RequestParam" | "RequestHeader" | "CookieValue" | "QueryValue" | "Header"

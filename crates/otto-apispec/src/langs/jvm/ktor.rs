@@ -7,6 +7,7 @@ use crate::langs::oo::common::*;
 use crate::langs::oo::eval::{CallIn, Frame, Target, Val, Vm};
 use crate::langs::oo::handler::{mime_named, Reading, BINARY, FORM, HTML, JSON, MULTIPART, TEXT};
 use crate::langs::oo::ir::{anno, Class, Expr, Type};
+use crate::langs::oo::room::Inside;
 use crate::langs::oo::routes::{join, text, Dialect, Guard, Login, Origin, Web};
 use crate::langs::oo::schema::is_simple;
 use crate::langs::oo::status::status_of;
@@ -315,7 +316,10 @@ fn app(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -
         "install" => install(w, vm, c, id),
         "resource" => {
             let ty = c.types.first()?.clone();
-            let (path, _) = resource(vm, &ty)?;
+            let Some((path, _)) = resource(vm, &ty) else {
+                w.need(&frame.scope.unit.file, c.line, ty.simple(), NO_RESOURCE);
+                return me;
+            };
             let child = w.below(id, Some(path));
             vm.invoke_on(w, &block?, Val::Host(APP, child), Vec::new());
         }
@@ -381,9 +385,7 @@ fn app(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -
             if let (Some(ty), true) = (c.types.first(), c.args.len() == 1) {
                 // Only these take a type that is not the path but the body.
                 if by_type || !matches!(method, "POST" | "PUT" | "PATCH") {
-                    let reason =
-                        "The path is on a class whose `@Resource` was not found as plain text.";
-                    w.need(&unit.file, c.line, ty.simple(), reason);
+                    w.need(&unit.file, c.line, ty.simple(), NO_RESOURCE);
                     return me;
                 }
             }
@@ -469,17 +471,16 @@ fn typed_endpoint(
     register(w, spot, (at.1, at.2), handler, reading, None);
 }
 
+const NO_RESOURCE: &str = "The path is on a class whose `@Resource` was not found as plain text.";
+
 /// Path and parameters of a class with `@Resource`, the ones around it included.
 fn resource(vm: &Vm<'_>, ty: &Type) -> Option<(String, Fields)> {
     let class = vm.prog.class(&ty.name)?.clone();
-    resource_class(vm, &class, 0)
+    resource_class(vm, &class)
 }
 
-fn resource_class(
-    vm: &Vm<'_>,
-    class: &std::rc::Rc<Class>,
-    depth: usize,
-) -> Option<(String, Fields)> {
+fn resource_class(vm: &Vm<'_>, class: &std::rc::Rc<Class>) -> Option<(String, Fields)> {
+    let _inside = Inside::enter(class)?;
     let scope = vm.prog.scope_of(class)?;
     let own = anno(&class.annos, "Resource").or_else(|| anno(&class.annos, "Location"))?;
     let path = own
@@ -493,11 +494,10 @@ fn resource_class(
         let Some(ty) = &field.ty else { continue };
         let ty = vm.prog.resolve(ty, &scope, &[]);
         let parent = vm.prog.class(&ty.name).cloned();
-        if let Some(parent) = parent.filter(|p| depth < 8 && anno(&p.annos, "Resource").is_some()) {
-            if let Some((p, f)) = resource_class(vm, &parent, depth + 1) {
-                prefix = p;
-                fields.extend(f);
-            }
+        if let Some(parent) = parent.filter(|p| anno(&p.annos, "Resource").is_some()) {
+            let (p, f) = resource_class(vm, &parent)?;
+            prefix = p;
+            fields.extend(f);
             continue;
         }
         if !is_simple(vm.prog, &ty) {

@@ -94,19 +94,28 @@ pub(super) fn forms(dialect: Dialect, raw: &str, names: &[String]) -> Result<Vec
             let (inner, next) = enclosed(&chars, at, open, close).ok_or(NO_FORM)?;
             at = next;
             // <photo:(?P<photo>\d+)\.jpg>: only the group is the parameter.
-            if let Some((name, label)) = inner.split_once(':').filter(|_| dialect == Dialect::Sanic) {
+            if let Some((name, label)) = inner.split_once(':').filter(|_| dialect == Dialect::Sanic)
+            {
                 if let Some(whole) = one_group(name, label) {
                     let whole = regex_forms(&whole, &[])?.pop().ok_or(NO_FORM)?;
                     path.push_str(&whole.path);
                     // The handler gets the text.
-                    turned.extend(whole.types.iter().map(|(n, _)| (n.clone(), json!({"type": "string"}))));
+                    turned.extend(
+                        whole
+                            .types
+                            .iter()
+                            .map(|(n, _)| (n.clone(), json!({"type": "string"}))),
+                    );
                     types.extend(whole.types);
                     patterns.extend(whole.patterns);
                     continue;
                 }
             }
             if let Some((name, kind, endings)) = with_ending(dialect, &inner) {
-                types.extend(kind.and_then(converter).map(|schema| (name.to_owned(), schema)));
+                types.extend(
+                    kind.and_then(converter)
+                        .map(|schema| (name.to_owned(), schema)),
+                );
                 let text = json!({"type": "string"});
                 match endings.as_slice() {
                     [one] => {
@@ -140,12 +149,17 @@ pub(super) fn forms(dialect: Dialect, raw: &str, names: &[String]) -> Result<Vec
         let old_name = c == ':'
             && matches!(dialect, Dialect::Bottle | Dialect::BracesRegex)
             && (start || dialect == Dialect::Bottle)
-            && chars.get(at + 1).is_some_and(|n| n.is_alphabetic() || *n == '_');
+            && chars
+                .get(at + 1)
+                .is_some_and(|n| n.is_alphabetic() || *n == '_');
         let rest = c == '*' && start && dialect == Dialect::BracesRegex && at + 1 < chars.len();
         if old_name || rest {
             let from = at + 1;
             at = from;
-            while chars.get(at).is_some_and(|n| n.is_alphanumeric() || *n == '_') {
+            while chars
+                .get(at)
+                .is_some_and(|n| n.is_alphanumeric() || *n == '_')
+            {
                 at += 1;
             }
             let name: String = chars[from..at].iter().collect();
@@ -211,16 +225,36 @@ pub(super) struct OwnType {
 /// Parameters with a type the repository has to define by itself.
 pub(super) fn own_types(dialect: Dialect, raw: &str) -> Vec<OwnType> {
     let known: &[&str] = match dialect {
-        Dialect::Angle | Dialect::Ninja => {
-            &["string", "str", "int", "float", "path", "any", "uuid", "slug", "default"]
-        }
+        Dialect::Angle | Dialect::Ninja => &[
+            "string", "str", "int", "float", "path", "any", "uuid", "slug", "default",
+        ],
         Dialect::Braces => &[
-            "str", "int", "float", "path", "uuid", "dt", "date", "datetime", "decimal", "time",
-            "timedelta", "number",
+            "str",
+            "int",
+            "float",
+            "path",
+            "uuid",
+            "dt",
+            "date",
+            "datetime",
+            "decimal",
+            "time",
+            "timedelta",
+            "number",
         ],
         Dialect::Sanic => &[
-            "str", "string", "strorempty", "int", "number", "float", "alpha", "slug", "path",
-            "ymd", "uuid", "ext",
+            "str",
+            "string",
+            "strorempty",
+            "int",
+            "number",
+            "float",
+            "alpha",
+            "slug",
+            "path",
+            "ymd",
+            "uuid",
+            "ext",
         ],
         Dialect::Bottle => &["int", "float", "path", "re"],
         Dialect::BracesRegex | Dialect::Regex => return Vec::new(),
@@ -258,7 +292,10 @@ pub(super) fn own_types(dialect: Dialect, raw: &str) -> Vec<OwnType> {
             }),
         };
         let word = word.trim();
-        let plain = !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+        let plain = !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_-.".contains(c));
         if plain && !known.contains(&word) {
             out.push(OwnType {
                 param: param.trim().to_owned(),
@@ -273,13 +310,19 @@ pub(super) fn own_types(dialect: Dialect, raw: &str) -> Vec<OwnType> {
 /// The least and the most a number may be, as Flask and Falcon write them:
 /// int(min=1, max=9) or int(2, 1, 9), with the count of digits in front.
 fn limited(mut schema: Value, setting: &str) -> Value {
-    if !matches!(schema.get("type").and_then(Value::as_str), Some("integer" | "number")) {
+    if !matches!(
+        schema.get("type").and_then(Value::as_str),
+        Some("integer" | "number")
+    ) {
         return schema;
     }
     for (i, part) in setting.split(',').enumerate() {
         let (key, val) = match part.split_once('=') {
             Some((key, val)) => (key.trim(), val.trim()),
-            None => (["", "min", "max"].get(i).copied().unwrap_or(""), part.trim()),
+            None => (
+                ["", "min", "max"].get(i).copied().unwrap_or(""),
+                part.trim(),
+            ),
         };
         let key = match key {
             "min" => "minimum",
@@ -388,13 +431,31 @@ fn field(dialect: Dialect, inner: &str) -> (String, Option<Value>) {
             };
             let word = rule.split('(').next().unwrap_or(rule).trim();
             let known = [
-                "int", "float", "number", "uuid", "ymd", "date", "datetime", "dt", "slug", "alpha",
-                "str", "string", "path", "strorempty", "ext", "decimal", "time", "timedelta",
+                "int",
+                "float",
+                "number",
+                "uuid",
+                "ymd",
+                "date",
+                "datetime",
+                "dt",
+                "slug",
+                "alpha",
+                "str",
+                "string",
+                "path",
+                "strorempty",
+                "ext",
+                "decimal",
+                "time",
+                "timedelta",
             ];
             let schema = match dialect {
                 Dialect::BracesRegex => regex_schema(rule),
                 _ if known.contains(&word) => {
-                    let setting = rule.split_once('(').map_or("", |(_, rest)| rest.trim_end().trim_end_matches(')'));
+                    let setting = rule
+                        .split_once('(')
+                        .map_or("", |(_, rest)| rest.trim_end().trim_end_matches(')'));
                     converter(word).map(|schema| limited(schema, setting))
                 }
                 _ => regex_schema(rule),
@@ -419,7 +480,10 @@ fn demanded(dialect: Dialect, inner: &str) -> Option<String> {
         Dialect::Bottle => rule.strip_prefix("re:").unwrap_or(rule),
         _ => rule,
     };
-    let any = matches!(rule, "" | "str" | "string" | "default" | "[^/]+" | "[^{}/]+");
+    let any = matches!(
+        rule,
+        "" | "str" | "string" | "default" | "[^/]+" | "[^{}/]+"
+    );
     (!any).then(|| rule.to_owned())
 }
 
@@ -431,6 +495,7 @@ struct Rx<'a> {
     at: usize,
     names: &'a [String],
     unnamed: usize,
+    pieces: usize,
     types: Vec<(String, Value)>,
     demands: Vec<(String, String)>,
 }
@@ -450,6 +515,7 @@ fn regex_forms(raw: &str, names: &[String]) -> Result<Vec<Form>, String> {
         at: 0,
         names,
         unnamed: 0,
+        pieces: 0,
         types: Vec::new(),
         demands: Vec::new(),
     };
@@ -502,6 +568,12 @@ impl Rx<'_> {
                 '\\' => {
                     self.at += 1;
                     let next = self.chars.get(self.at).copied().ok_or(NO_FORM)?;
+                    if matches!(next, 'd' | 'w' | 'D' | 'W' | 'S') {
+                        self.at -= 1;
+                        let text = self.piece().ok_or(NO_FORM)?;
+                        out.push(self.loose(&text));
+                        continue;
+                    }
                     if next.is_alphanumeric() {
                         return Err(NO_FORM.to_owned());
                     }
@@ -509,8 +581,7 @@ impl Rx<'_> {
                     self.quantified(&mut out, next)?;
                 }
                 '(' => {
-                    let (inner, next) =
-                        enclosed(&self.chars, self.at, '(', ')').ok_or(NO_FORM)?;
+                    let (inner, next) = enclosed(&self.chars, self.at, '(', ')').ok_or(NO_FORM)?;
                     self.at = next;
                     let mut choices = self.group(&inner)?;
                     match self.chars.get(self.at) {
@@ -525,7 +596,9 @@ impl Rx<'_> {
                 }
                 // Everything below, without a name for it
                 '.' if matches!(self.chars.get(self.at + 1), Some('*' | '+'))
-                    && self.chars[self.at + 2..].iter().all(|c| matches!(c, '$' | '?')) =>
+                    && self.chars[self.at + 2..]
+                        .iter()
+                        .all(|c| matches!(c, '$' | '?')) =>
                 {
                     self.at = self.chars.len();
                     out.push(vec!["{path}".to_owned()]);
@@ -535,7 +608,12 @@ impl Rx<'_> {
                     self.at += 1;
                     out.push(vec![".".to_owned()]);
                 }
-                '[' | '.' | '*' | '+' | '|' | '{' | '?' => return Err(NO_FORM.to_owned()),
+                // Any text of some kind, which the handler is not given
+                '[' | '.' => {
+                    let text = self.piece().ok_or(NO_FORM)?;
+                    out.push(self.loose(&text));
+                }
+                '*' | '+' | '|' | '{' | '?' => return Err(NO_FORM.to_owned()),
                 '^' | '$' => self.at += 1,
                 _ => {
                     self.at += 1;
@@ -544,6 +622,48 @@ impl Rx<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// [a-f0-9]{8}, \d+ or .+ without brackets around it.
+    fn piece(&mut self) -> Option<String> {
+        let start = self.at;
+        match self.chars.get(self.at)? {
+            '[' => {
+                self.at += 2;
+                while *self.chars.get(self.at)? != ']' {
+                    self.at += if self.chars[self.at] == '\\' { 2 } else { 1 };
+                }
+                self.at += 1;
+            }
+            '\\' => self.at += 2,
+            _ => self.at += 1,
+        }
+        match self.chars.get(self.at) {
+            Some('*' | '+') => self.at += 1,
+            Some('{') => {
+                while *self.chars.get(self.at)? != '}' {
+                    self.at += 1;
+                }
+                self.at += 1;
+            }
+            _ => {}
+        }
+        // As few as possible is still any number of them.
+        if self.chars.get(self.at) == Some(&'?') {
+            self.at += 1;
+        }
+        Some(self.chars.get(start..self.at)?.iter().collect())
+    }
+
+    /// A part of the path that varies and that the handler is not given.
+    fn loose(&mut self, text: &str) -> Choices {
+        self.pieces += 1;
+        let name = format!("part{}", self.pieces);
+        self.demands.push((name.clone(), text.to_owned()));
+        if let Some(schema) = regex_schema(text) {
+            self.types.push((name.clone(), schema));
+        }
+        vec![format!("{{{name}}}")]
     }
 
     /// One plain character, maybe with a question mark.
@@ -556,6 +676,13 @@ impl Rx<'_> {
                     return Ok(());
                 }
                 out.push(vec![String::new(), c.to_string()]);
+            }
+            // Any number of slashes is written as one, or as none at the end.
+            Some('*' | '+') if c == '/' => {
+                self.at += 1;
+                if self.at < self.chars.len() {
+                    out.push(vec![c.to_string()]);
+                }
             }
             Some('*' | '+') => return Err(NO_FORM.to_owned()),
             _ => out.push(vec![c.to_string()]),
@@ -580,6 +707,7 @@ impl Rx<'_> {
                     at: 0,
                     names: self.names,
                     unnamed: self.unnamed,
+                    pieces: self.pieces,
                     types: Vec::new(),
                     demands: Vec::new(),
                 };
@@ -591,6 +719,7 @@ impl Rx<'_> {
                         .collect();
                 }
                 self.unnamed = read.unnamed;
+                self.pieces = read.pieces;
                 self.types.append(&mut read.types);
                 self.demands.append(&mut read.demands);
                 out.extend(texts);
@@ -653,7 +782,8 @@ fn one_group(name: &str, label: &str) -> Option<String> {
     let [at] = groups.as_slice() else {
         return None;
     };
-    (!label[at + 1..].starts_with('?')).then(|| format!("{}{named}{}", &label[..*at], &label[at + 1..]))
+    (!label[at + 1..].starts_with('?'))
+        .then(|| format!("{}{named}{}", &label[..*at], &label[at + 1..]))
 }
 
 #[cfg(test)]
@@ -670,12 +800,21 @@ mod tests {
 
     #[test]
     fn typed_parameters() {
-        assert_eq!(paths(Dialect::Braces, "/a/{b:int}/{c:path}"), ["/a/{b}/{c}"]);
+        assert_eq!(
+            paths(Dialect::Braces, "/a/{b:int}/{c:path}"),
+            ["/a/{b}/{c}"]
+        );
         assert_eq!(paths(Dialect::Angle, "/a/<int:b>/<c>"), ["/a/{b}/{c}"]);
         assert_eq!(paths(Dialect::Sanic, "/a/<b:int>"), ["/a/{b}"]);
         assert_eq!(paths(Dialect::Ninja, "/a/{int:b}"), ["/a/{b}"]);
-        assert_eq!(paths(Dialect::Bottle, "/a/:b/<c:re:[a-z]+>"), ["/a/{b}/{c}"]);
-        assert_eq!(paths(Dialect::BracesRegex, r"/a/{b:\d{4}}/*rest"), ["/a/{b}/{rest}"]);
+        assert_eq!(
+            paths(Dialect::Bottle, "/a/:b/<c:re:[a-z]+>"),
+            ["/a/{b}/{c}"]
+        );
+        assert_eq!(
+            paths(Dialect::BracesRegex, r"/a/{b:\d{4}}/*rest"),
+            ["/a/{b}/{rest}"]
+        );
         let typed = forms(Dialect::Angle, "/<any(red, blue):hue>", &[]).unwrap();
         assert_eq!(typed[0].types[0].1["enum"], json!(["red", "blue"]));
     }
@@ -687,9 +826,19 @@ mod tests {
             ["kilns/{kiln}/"]
         );
         assert_eq!(paths(Dialect::Regex, r"/glaze/([^/]+)"), ["/glaze/{first}"]);
-        assert_eq!(paths(Dialect::Regex, r"/clay(?:/(\d+))?"), ["/clay", "/clay/{first}"]);
+        assert_eq!(
+            paths(Dialect::Regex, r"/clay(?:/(\d+))?"),
+            ["/clay", "/clay/{first}"]
+        );
         assert_eq!(paths(Dialect::Regex, r"/clay/?"), ["/clay"]);
         assert_eq!(paths(Dialect::Regex, r"/v1\.json"), ["/v1.json"]);
-        assert!(forms(Dialect::Regex, r"/clay/.*", &[]).is_err());
+        assert_eq!(paths(Dialect::Regex, r"/clay/.*"), ["/clay/{path}"]);
+        assert_eq!(paths(Dialect::Regex, r"/clay/*"), ["/clay"]);
+        assert_eq!(
+            paths(Dialect::Regex, r"/clay/[a-f]{4}-\d+/x"),
+            ["/clay/{part1}-{part2}/x"]
+        );
+        assert!(forms(Dialect::Regex, r"/clay(?!x)", &[]).is_err());
+        assert!(forms(Dialect::Regex, r"/clay/[a-f", &[]).is_err());
     }
 }

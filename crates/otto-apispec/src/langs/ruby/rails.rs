@@ -1,17 +1,20 @@
 //! Rails: `config/routes.rb` with its resources, scopes and concerns, and the
 //! controllers behind it.
 
+mod devise;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::parse::{ask, block_of, dotted, labelled, plain, Class, Ruby};
 use super::routes::{
-    code, each, labels, optional, pattern, patterns, text, texts, under, verb, Mount, Route, Routes, RUN_TIME,
+    code, each, labels, optional, pattern, patterns, text, texts, under, verb, Mount, Route,
+    Routes, RUN_TIME,
 };
 use super::schema::{camel, snake};
-use crate::langs::tokens::out::{reply, Locals, Login, Sink, HTML};
 use crate::langs::tokens::out::text as words;
-use crate::langs::tokens::syn::{walk_all, Arg, Func, E, X};
+use crate::langs::tokens::out::{reply, Locals, Login, Sink, HTML, TOO_DEEP};
+use crate::langs::tokens::syn::{walk_all, Arg, Ex, Func, E, X};
 use crate::model::Scheme;
 
 /// The resource around a place in the routes.
@@ -34,6 +37,9 @@ struct Ctx {
     hints: Vec<(String, String)>,
     shallow: bool,
     around: Option<Around>,
+    /// Directly in `member`, `collection` or a single resource, where the usual
+    /// actions add nothing to the path.
+    direct: bool,
     logins: Vec<Login>,
     host: Option<String>,
     /// Other words for `new` and `edit`.
@@ -61,7 +67,42 @@ pub(super) struct Rails<'r> {
     /// Applications mounted below a path.
     pub mounts: Vec<Mount>,
     depth: u32,
+    /// Modules whose methods the routes may call.
+    helpers: Vec<String>,
+    /// Files and concerns that are being read now.
+    open: Vec<String>,
 }
+
+/// Controller, action, methods and path.
+const DOORKEEPER: &[(&str, &str, &str, &str)] = &[
+    ("authorizations", "native", "GET", "authorize/native"),
+    ("authorizations", "new", "GET", "authorize"),
+    ("authorizations", "create", "POST", "authorize"),
+    ("authorizations", "destroy", "DELETE", "authorize"),
+    ("tokens", "create", "POST", "token"),
+    ("tokens", "revoke", "POST", "revoke"),
+    ("tokens", "introspect", "POST", "introspect"),
+    ("applications", "index", "GET", "applications"),
+    ("applications", "create", "POST", "applications"),
+    ("applications", "new", "GET", "applications/new"),
+    ("applications", "edit", "GET", "applications/:id/edit"),
+    ("applications", "show", "GET", "applications/:id"),
+    ("applications", "update", "PATCH|PUT", "applications/:id"),
+    ("applications", "destroy", "DELETE", "applications/:id"),
+    (
+        "authorized_applications",
+        "index",
+        "GET",
+        "authorized_applications",
+    ),
+    (
+        "authorized_applications",
+        "destroy",
+        "DELETE",
+        "authorized_applications/:id",
+    ),
+    ("token_info", "show", "GET", "token/info"),
+];
 
 const SKIP: &str = "The routes of this library are not in the repository.";
 
@@ -83,6 +124,8 @@ impl<'r> Rails<'r> {
             out: Routes::default(),
             mounts: Vec::new(),
             depth: 0,
+            helpers: Vec::new(),
+            open: Vec::new(),
         }
     }
 
@@ -91,13 +134,19 @@ impl<'r> Rails<'r> {
         let r = self.r;
         let mut engines: Vec<(String, std::ops::Range<usize>)> = Vec::new();
         for (file, x) in &r.p.top {
-            let Some((Some(on), "draw", args)) = ask(x) else { continue };
-            let (Some(path), Some(f)) = (on.path(), block_of(args)) else { continue };
+            let Some((Some(on), "draw", args)) = ask(x) else {
+                continue;
+            };
+            let (Some(path), Some(f)) = (on.path(), block_of(args)) else {
+                continue;
+            };
             if !path.ends_with("routes") {
                 continue;
             }
             // The routes of an engine are mounted where its class is.
-            let engine = path.strip_suffix(".routes").filter(|p| p.ends_with("Engine"));
+            let engine = path
+                .strip_suffix(".routes")
+                .filter(|p| p.ends_with("Engine"));
             let ctx = Ctx {
                 module: engine.and_then(|e| self.isolated(e)).unwrap_or_default(),
                 l: Locals {
@@ -113,7 +162,11 @@ impl<'r> Rails<'r> {
             }
         }
         for (engine, own) in engines {
-            let at = self.mounts.iter().find(|m| m.class == engine).map(|m| m.at.clone());
+            let at = self
+                .mounts
+                .iter()
+                .find(|m| m.class == engine)
+                .map(|m| m.at.clone());
             for route in &mut self.out.all[own] {
                 route.path = under(at.as_deref().unwrap_or(""), &route.path);
             }
@@ -135,7 +188,9 @@ impl<'r> Rails<'r> {
     /// `subdomain: 'shop'` and `host: 'shop.example'`.
     fn host_in<'a>(&self, all: impl Iterator<Item = (&'a str, &'a X)>, ctx: &mut Ctx) {
         for (name, x) in all {
-            let Some(given) = text(self.r, x, &ctx.l).filter(|t| !t.is_empty()) else { continue };
+            let Some(given) = text(self.r, x, &ctx.l).filter(|t| !t.is_empty()) else {
+                continue;
+            };
             match name {
                 "subdomain" => ctx.host = Some(format!("{given}.{{domain}}")),
                 "host" | "domain" => ctx.host = Some(given),
@@ -168,6 +223,9 @@ impl<'r> Rails<'r> {
 
     fn block(&mut self, body: &[X], ctx: &Ctx) {
         if self.depth > 30 {
+            if let Some(x) = body.first() {
+                self.out.look(ctx.l.file, x, TOO_DEEP);
+            }
             return;
         }
         self.depth += 1;
@@ -207,7 +265,11 @@ impl<'r> Rails<'r> {
         if looped {
             return;
         }
-        let Some((_, name, args)) = ask(x) else { return };
+        let Some((on, name, args)) = ask(x) else {
+            return;
+        };
+        let spread = self.spread(args, ctx);
+        let args = spread.as_deref().unwrap_or(args);
         let inside = |s: &mut Self, ctx: &Ctx| {
             if let Some(f) = block_of(args) {
                 s.block(&f.body(), ctx);
@@ -232,6 +294,7 @@ impl<'r> Rails<'r> {
             }
             "member" | "collection" | "new" => {
                 let mut inner = ctx.clone();
+                inner.direct = ctx.around.is_some();
                 if let Some(a) = &ctx.around {
                     inner.path = match name {
                         "member" => a.member.clone(),
@@ -275,22 +338,69 @@ impl<'r> Rails<'r> {
                 }
             }
             "concerns" => {
-                let names = plain(args).flat_map(|x| texts(r, x, &ctx.l)).collect::<Vec<_>>();
-                self.concerned(&names, ctx);
+                let names = plain(args)
+                    .flat_map(|x| texts(r, x, &ctx.l))
+                    .collect::<Vec<_>>();
+                self.concerned(&names, args, ctx);
             }
             "draw" => self.other_file(x, args, ctx),
             "mount" => self.mount(x, args, ctx),
-            "direct" | "resolve" | "devise_scope" | "defaults" | "with_options" | "unauthenticated"
-            | "as" | "nested" => inside(self, ctx),
-            _ if name.starts_with("devise_for") || name.starts_with("use_") => {
+            "with_options" => {
+                if let Some(inner) = self.scope(x, false, args, ctx) {
+                    inside(self, &inner);
+                }
+            }
+            // A module with routes: `def self.extended(router)`.
+            "extend" => {
+                for m in plain(args).filter_map(|x| x.path()) {
+                    let Some(class) = r.class(&m, "").map(|c| c.name.clone()) else {
+                        continue;
+                    };
+                    self.helpers.push(class.clone());
+                    if let Some(f) = r.method(&class, "extended").cloned() {
+                        let mut inner = ctx.clone();
+                        inner.l.file = f.file;
+                        self.once(format!("module {class}"), &f.body(), &inner);
+                    }
+                }
+            }
+            "use_doorkeeper" => self.doorkeeper(x, args, ctx),
+            "direct" | "resolve" | "devise_scope" | "defaults" | "unauthenticated" | "as"
+            | "nested" => inside(self, ctx),
+            "devise_for" => self.devise(x, args, ctx),
+            // `use_doorkeeper`, `mount_devise_token_auth_for 'User'`
+            _ if r.p.named(name).next().is_none()
+                && (name.ends_with("_routes")
+                    || ["use_", "mount_", "devise_"]
+                        .iter()
+                        .any(|s| name.starts_with(s))) =>
+            {
                 self.out.look(ctx.l.file, x, SKIP);
+                inside(self, ctx);
             }
             _ => {
                 // A function of the file itself, or one of a gem with a block.
-                let own = r.p.named(name).find(|f| f.file == ctx.l.file).cloned();
+                let near = |f: &&Rc<Func>| {
+                    let owner = f.owner.as_deref().unwrap_or("");
+                    f.file == ctx.l.file
+                        || owner.ends_with("Mapper")
+                        || self.helpers.iter().any(|h| h == owner)
+                };
+                let own = r.p.named(name).find(near).cloned();
                 match own {
+                    None if on.is_none()
+                        && block_of(args).is_none()
+                        && (!args.is_empty() || name.ends_with("_routes")) =>
+                    {
+                        let plain = ["require", "require_relative", "raise", "puts", "include"];
+                        if !plain.contains(&name) && !name.ends_with('?') {
+                            let why = "What this helper adds to the routes is not known.";
+                            self.out.look(ctx.l.file, x, why);
+                        }
+                    }
                     Some(f) => {
                         let mut inner = ctx.clone();
+                        inner.l.file = f.file;
                         for (prm, v) in f.params.iter().zip(plain(args)) {
                             let v = (None, Some(Rc::clone(v)));
                             inner.l.vars.insert(Rc::from(prm.name()), v);
@@ -303,10 +413,89 @@ impl<'r> Rails<'r> {
         }
     }
 
-    fn concerned(&mut self, names: &[String], ctx: &Ctx) {
+    fn concerned(&mut self, names: &[String], args: &[Arg], ctx: &Ctx) {
         for name in names {
             if let Some(f) = self.concerns.get(name).cloned() {
-                self.block(&f.body(), ctx);
+                let mut inner = ctx.clone();
+                // `concern :noted do |options|` gets what stands behind its name.
+                if let Some(prm) = f.params.first() {
+                    let line = f.line;
+                    let own = labels(args).filter(|(k, _)| *k != "do");
+                    let own = own.map(|(k, v)| {
+                        let k = Rc::new(Ex {
+                            e: E::Str(Rc::from(k)),
+                            line,
+                        });
+                        (k, Rc::clone(v))
+                    });
+                    let all = Rc::new(Ex {
+                        e: E::Map(own.collect()),
+                        line,
+                    });
+                    let name = Rc::from(prm.name());
+                    inner.l.vars.insert(name, (None, Some(all)));
+                }
+                self.once(format!("concern {name}"), &f.body(), &inner);
+            }
+        }
+    }
+
+    /// The arguments with the options a variable holds: `resources :notes, options`.
+    fn spread(&self, args: &[Arg], ctx: &Ctx) -> Option<Vec<Arg>> {
+        let held = |a: &Arg| {
+            let x = match &a.v.e {
+                E::Other(all) if all.len() == 1 => &all[0],
+                _ => &a.v,
+            };
+            let E::Name(parts, _) = &x.e else { return None };
+            let (_, v) = ctx.l.vars.get(parts.first()?)?;
+            match &v.as_ref()?.e {
+                E::Map(all) if parts.len() == 1 && a.label.is_none() => Some(all.clone()),
+                _ => None,
+            }
+        };
+        if !args.iter().any(|a| held(a).is_some()) {
+            return None;
+        }
+        let mut out = Vec::new();
+        for a in args {
+            let Some(all) = held(a) else {
+                out.push(a.clone());
+                continue;
+            };
+            out.extend(all.iter().filter_map(|(k, v)| match &k.e {
+                E::Str(k) => Some(Arg {
+                    label: Some(Rc::clone(k)),
+                    v: Rc::clone(v),
+                }),
+                _ => None,
+            }));
+        }
+        Some(out)
+    }
+
+    /// The pages of Doorkeeper, as its own mapper makes them.
+    fn doorkeeper(&mut self, x: &X, args: &[Arg], ctx: &Ctx) {
+        let r = self.r;
+        let mut at = labelled(args, "scope").and_then(|x| text(r, x, &ctx.l));
+        let mut skipped: Vec<String> = Vec::new();
+        for x in block_of(args).iter().flat_map(|f| f.body().to_vec()) {
+            match ask(&x) {
+                Some((_, "skip_controllers", args)) => {
+                    skipped.extend(plain(args).flat_map(|x| texts(r, x, &ctx.l)));
+                }
+                Some((_, "scope", args)) => {
+                    at = plain(args).next().and_then(|x| text(r, x, &ctx.l));
+                }
+                _ => {}
+            }
+        }
+        let base = under(&ctx.path, at.as_deref().unwrap_or("oauth"));
+        for (controller, action, method, path) in DOORKEEPER {
+            if !skipped.iter().any(|s| s == controller) {
+                let methods = method.split('|').map(str::to_owned).collect();
+                let to = To::Action(format!("/doorkeeper/{controller}"), (*action).to_owned());
+                self.add(x, methods, &under(&base, path), to, ctx);
             }
         }
     }
@@ -318,19 +507,33 @@ impl<'r> Rails<'r> {
         let rel = name.map(|n| format!("routes/{n}.rb"));
         let file = rel.and_then(|rel| r.p.files.iter().position(|f| f.rel.ends_with(&rel)));
         let Some(file) = file else {
-            self.out.look(ctx.l.file, x, "The file with these routes was not found.");
+            self.out
+                .look(ctx.l.file, x, "The file with these routes was not found.");
             return;
         };
         let mut inner = ctx.clone();
         inner.l.file = file as u32;
-        let body: Vec<X> = r
-            .p
-            .top
-            .iter()
-            .filter(|(f, _)| *f == inner.l.file)
-            .map(|(_, x)| Rc::clone(x))
-            .collect();
-        self.block(&body, &inner);
+        let body: Vec<X> =
+            r.p.top
+                .iter()
+                .filter(|(f, _)| *f == inner.l.file)
+                .map(|(_, x)| Rc::clone(x))
+                .collect();
+        self.once(format!("file {file}"), &body, &inner);
+    }
+
+    /// Read lines that may ask for themselves again.
+    fn once(&mut self, name: String, body: &[X], ctx: &Ctx) {
+        if self.open.contains(&name) {
+            if let Some(x) = body.first() {
+                self.out
+                    .look(ctx.l.file, x, "These routes contain themselves.");
+            }
+            return;
+        }
+        self.open.push(name);
+        self.block(body, ctx);
+        self.open.pop();
     }
 
     fn mount(&mut self, x: &X, args: &[Arg], ctx: &Ctx) {
@@ -356,20 +559,28 @@ impl<'r> Rails<'r> {
             Some((Some(on), ..)) => on.path(),
             _ => x.path(),
         });
-        let class = name.as_ref().and_then(|n| r.class(n, "")).map(|c| c.name.clone());
+        let class = name
+            .as_ref()
+            .and_then(|n| r.class(n, ""))
+            .map(|c| c.name.clone());
         match (class, at) {
             (Some(class), Some(at)) => self.mounts.push(Mount {
                 class,
                 at: under(&ctx.path, &at),
                 guards: Vec::new(),
             }),
-            _ => self.out.look(ctx.l.file, x, "The routes of the application mounted here are not known."),
+            _ => self.out.look(
+                ctx.l.file,
+                x,
+                "The routes of the application mounted here are not known.",
+            ),
         }
     }
 
     fn scope(&mut self, x: &X, namespace: bool, args: &[Arg], ctx: &Ctx) -> Option<Ctx> {
         let r = self.r;
         let mut inner = ctx.clone();
+        inner.direct = false;
         let mut all = Vec::new();
         for x in plain(args) {
             if let E::Map(_) = x.e {
@@ -380,7 +591,11 @@ impl<'r> Rails<'r> {
         let named = all.first().cloned().flatten();
         if let Some(x) = labelled(args, "path") {
             // `path: nil` adds nothing.
-            all = if matches!(x.e, E::Null) { Vec::new() } else { vec![text(r, x, &ctx.l)] };
+            all = if matches!(x.e, E::Null) {
+                Vec::new()
+            } else {
+                vec![text(r, x, &ctx.l)]
+            };
         }
         let mut module = labelled(args, "module").and_then(|x| text(r, x, &ctx.l));
         if namespace && labelled(args, "module").is_none() {
@@ -397,7 +612,9 @@ impl<'r> Rails<'r> {
             }
         }
         if let Some(module) = module {
-            inner.module = under(&inner.module, &module).trim_start_matches('/').to_owned();
+            inner.module = under(&inner.module, &module)
+                .trim_start_matches('/')
+                .to_owned();
         }
         if let Some(c) = labelled(args, "controller").and_then(|x| text(r, x, &ctx.l)) {
             inner.controller = Some(c);
@@ -432,12 +649,20 @@ impl<'r> Rails<'r> {
             for name in texts(r, name, &ctx.l) {
                 let segment = said("path").unwrap_or_else(|| name.clone());
                 let param = said("param").unwrap_or_else(|| "id".to_owned());
-                let controller = said("controller")
-                    .unwrap_or_else(|| if many { name.clone() } else { r.plural(&name) });
+                let controller = said("controller").unwrap_or_else(|| {
+                    if many {
+                        name.clone()
+                    } else {
+                        r.plural(&name)
+                    }
+                });
                 let mut inner = ctx.clone();
-                inner.shallow |= matches!(labelled(args, "shallow").map(|x| &x.e), Some(E::Bool(true)));
+                inner.shallow |=
+                    matches!(labelled(args, "shallow").map(|x| &x.e), Some(E::Bool(true)));
                 if let Some(module) = said("module") {
-                    inner.module = under(&inner.module, &module).trim_start_matches('/').to_owned();
+                    inner.module = under(&inner.module, &module)
+                        .trim_start_matches('/')
+                        .to_owned();
                 }
                 let collection = under(&ctx.path, &segment);
                 // A shallow member does without the path of its parents.
@@ -447,7 +672,11 @@ impl<'r> Rails<'r> {
                     collection.clone()
                 };
                 let below = format!("{}_{param}", r.singular(&name));
-                let member = if many { under(&own, &format!(":{param}")) } else { own.clone() };
+                let member = if many {
+                    under(&own, &format!(":{param}"))
+                } else {
+                    own.clone()
+                };
                 let mut limits = self.limits(args);
                 if let Some((_, p)) = limits.iter().find(|(n, _)| *n == param).cloned() {
                     limits.push((below.clone(), p));
@@ -467,11 +696,16 @@ impl<'r> Rails<'r> {
                         self.add(x, methods, &path, to, &inner);
                     }
                 }
-                inner.path = if many { under(&own, &format!(":{below}")) } else { member };
+                inner.path = if many {
+                    under(&own, &format!(":{below}"))
+                } else {
+                    member
+                };
                 inner.around = Some(place);
+                inner.direct = !many;
                 if let Some(names) = labelled(args, "concerns") {
                     let names = texts(r, names, &ctx.l);
-                    self.concerned(&names, &inner);
+                    self.concerned(&names, &[], &inner);
                 }
                 if let Some(f) = block_of(args) {
                     self.block(&f.body(), &inner);
@@ -486,7 +720,11 @@ impl<'r> Rails<'r> {
         names: &[(String, String)],
     ) -> Vec<(&'static str, &'static [&'static str], String)> {
         let word = |usual: &'static str| {
-            names.iter().find(|(k, _)| k == usual).map_or(usual, |(_, v)| v.as_str()).to_owned()
+            names
+                .iter()
+                .find(|(k, _)| k == usual)
+                .map_or(usual, |(_, v)| v.as_str())
+                .to_owned()
         };
         let mut out: Vec<(&'static str, &'static [&'static str], String)> = Vec::new();
         if many {
@@ -513,7 +751,10 @@ impl<'r> Rails<'r> {
         let mut all: Vec<String> = all.into_iter().map(str::to_owned).collect();
         let only = labelled(args, "only").map(|x| texts(self.r, x, &ctx.l));
         let except = labelled(args, "except").map(|x| texts(self.r, x, &ctx.l));
-        if let Some(only) = only.as_ref().or(ctx.only.as_ref().filter(|_| except.is_none())) {
+        if let Some(only) = only
+            .as_ref()
+            .or(ctx.only.as_ref().filter(|_| except.is_none()))
+        {
             all.retain(|a| only.contains(a));
         }
         let except = except.unwrap_or_else(|| ctx.except.clone());
@@ -524,7 +765,11 @@ impl<'r> Rails<'r> {
     fn root(&mut self, x: &X, args: &[Arg], ctx: &Ctx) {
         let to = labelled(args, "to").or_else(|| plain(args).next());
         let to = self.target(to, "", args, ctx);
-        let path = if ctx.path.is_empty() { "/".to_owned() } else { ctx.path.clone() };
+        let path = if ctx.path.is_empty() {
+            "/".to_owned()
+        } else {
+            ctx.path.clone()
+        };
         self.add(x, vec!["GET".to_owned()], &path, to, ctx);
     }
 
@@ -533,13 +778,20 @@ impl<'r> Rails<'r> {
         let methods: Vec<String> = match verb(name) {
             Some(m) => vec![m.to_owned()],
             None => {
-                let via = labelled(args, "via").map(|x| texts(r, x, &ctx.l)).unwrap_or_default();
+                let via = labelled(args, "via")
+                    .map(|x| texts(r, x, &ctx.l))
+                    .unwrap_or_default();
                 let all = via.iter().any(|v| v == "all");
                 let methods = via.iter().map(|m| m.to_uppercase());
-                if all { Vec::new() } else { methods.collect() }
+                if all {
+                    Vec::new()
+                } else {
+                    methods.collect()
+                }
             }
         };
         let mut base = ctx.path.clone();
+        let direct = ctx.direct || (ctx.around.is_some() && labelled(args, "on").is_some());
         if let (Some(on), Some(a)) = (labelled(args, "on"), &ctx.around) {
             base = match text(r, on, &ctx.l).as_deref() {
                 Some("member") => a.member.clone(),
@@ -551,7 +803,10 @@ impl<'r> Rails<'r> {
         self.options(args, &mut inner);
         let paths: Vec<(X, Option<X>)> = plain(args)
             .flat_map(|x| match &x.e {
-                E::Map(all) => all.iter().map(|(k, v)| (Rc::clone(k), Some(Rc::clone(v)))).collect(),
+                E::Map(all) => all
+                    .iter()
+                    .map(|(k, v)| (Rc::clone(k), Some(Rc::clone(v))))
+                    .collect(),
                 _ => vec![(Rc::clone(x), None)],
             })
             .collect();
@@ -563,7 +818,13 @@ impl<'r> Rails<'r> {
             let to = to.as_ref().or_else(|| labelled(args, "to"));
             let to = self.target(to, &own, args, &inner);
             let given = labelled(args, "path").and_then(|x| text(r, x, &ctx.l));
-            self.add(x, methods.clone(), &under(&base, given.as_deref().unwrap_or(&own)), to, &inner);
+            let usual = ["index", "create", "new", "show", "update", "destroy"];
+            let last = match given.as_deref() {
+                Some(given) => given,
+                None if direct && usual.contains(&&*own) => "",
+                None => &own,
+            };
+            self.add(x, methods.clone(), &under(&base, last), to, &inner);
         }
     }
 
@@ -574,7 +835,11 @@ impl<'r> Rails<'r> {
             if let Some(s) = text(self.r, x, &ctx.l) {
                 return match s.split_once('#') {
                     Some((c, a)) => {
-                        let c = if c.is_empty() { controller.unwrap_or_default() } else { c.to_owned() };
+                        let c = if c.is_empty() {
+                            controller.unwrap_or_default()
+                        } else {
+                            c.to_owned()
+                        };
                         To::Action(c, a.to_owned())
                     }
                     None => To::Action(controller.unwrap_or_default(), s),
@@ -600,7 +865,12 @@ impl<'r> Rails<'r> {
             return To::Other(x.path().unwrap_or_default());
         }
         let action = said("action");
-        let clean = path.split(['(', ':', '*']).next().unwrap_or("").trim_matches('/').replace('-', "_");
+        let clean = path
+            .split(['(', ':', '*'])
+            .next()
+            .unwrap_or("")
+            .trim_matches('/')
+            .replace('-', "_");
         match (controller, action, clean.rsplit_once('/')) {
             (Some(c), Some(a), _) => To::Action(c, a),
             (_, None, Some((c, a))) => To::Action(c.to_owned(), a.to_owned()),
@@ -640,7 +910,11 @@ impl<'r> Rails<'r> {
             }
         }
         for path in optional(path) {
-            route.path = if path.is_empty() { "/".to_owned() } else { path };
+            route.path = if path.is_empty() {
+                "/".to_owned()
+            } else {
+                path
+            };
             if ctx.format {
                 route.path.push_str(".:format");
             }
@@ -661,14 +935,22 @@ fn controller<'r>(r: &'r Ruby, name: &str) -> Option<&'r Rc<Class>> {
     let full = name.replace("::", ".");
     let lower = full.to_ascii_lowercase();
     let found = r.classes.iter().find(|c| c.name == full);
-    found.or_else(|| r.classes.iter().find(|c| c.name.to_ascii_lowercase() == lower))
+    found.or_else(|| {
+        r.classes
+            .iter()
+            .find(|c| c.name.to_ascii_lowercase() == lower)
+    })
 }
 
 /// Fill in what the controller says about a route.
 pub(super) fn attach(r: &Ruby, sink: &Sink<'_>, route: &mut Route) {
     let name = route.name.clone();
-    let Some((class, action)) = name.split_once('#') else { return };
-    let Some(class) = controller(r, class) else { return };
+    let Some((class, action)) = name.split_once('#') else {
+        return;
+    };
+    let Some(class) = controller(r, class) else {
+        return;
+    };
     route.handler = r.method(&class.name, action).cloned();
     for step in steps(r, &class.name, action) {
         let known = match step.name.as_str() {
@@ -691,7 +973,9 @@ fn steps(r: &Ruby, class: &str, action: &str) -> Vec<Step> {
     let mut next = Some(class.to_owned());
     while let Some(name) = next.take().filter(|_| chain.len() < 10) {
         let parent = r.parts(&name).find_map(|c| c.parent.clone());
-        next = parent.and_then(|p| r.class(&p, &name)).map(|c| c.name.clone());
+        next = parent
+            .and_then(|p| r.class(&p, &name))
+            .map(|c| c.name.clone());
         next = next.filter(|n| !chain.contains(n) && *n != name);
         chain.push(name);
     }
@@ -718,14 +1002,20 @@ fn read_steps(
     }
     let l = Locals::default();
     for x in body {
-        let Some((None, name, args)) = ask(x) else { continue };
+        let Some((None, name, args)) = ask(x) else {
+            continue;
+        };
         let on = |label: &str| labelled(args, label).map(|x| texts(r, x, &l));
         let meant = on("only").is_none_or(|all| all.iter().any(|a| a == action))
             && !on("except").is_some_and(|all| all.iter().any(|a| a == action));
         match name {
             "include" => {
                 for m in plain(args).filter_map(|x| x.path()) {
-                    for part in r.class(&m, around).into_iter().flat_map(|c| r.parts(&c.name)) {
+                    for part in r
+                        .class(&m, around)
+                        .into_iter()
+                        .flat_map(|c| r.parts(&c.name))
+                    {
                         read_steps(r, class, &part.name, &part.body, action, out, depth + 1);
                     }
                 }

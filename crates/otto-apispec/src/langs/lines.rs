@@ -30,7 +30,7 @@ pub const EXCLUDED_DIRS: &[&str] = &[
 ];
 
 /// One route registration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FoundRoute {
     /// Upper-case HTTP method, or `ANY`.
     pub method: String,
@@ -260,10 +260,7 @@ pub fn extract_js_routes(content: &str, file: &str) -> Vec<FoundRoute> {
     out
 }
 
-pub fn extract_rust_routes(
-    content: &str,
-    file: &str,
-) -> Vec<FoundRoute> {
+pub fn extract_rust_routes(content: &str, file: &str) -> Vec<FoundRoute> {
     let lines: Vec<&str> = content.lines().collect();
     let mut bindings: HashMap<String, String> = HashMap::new();
     let empty = HashMap::new();
@@ -399,10 +396,7 @@ pub fn extract_axum_methods(snippet: &str) -> Vec<&'static str> {
     found
 }
 
-pub fn extract_jvm_routes(
-    content: &str,
-    file: &str,
-) -> Vec<FoundRoute> {
+pub fn extract_jvm_routes(content: &str, file: &str) -> Vec<FoundRoute> {
     let lines: Vec<&str> = content.lines().collect();
     let mut bindings: HashMap<String, String> = HashMap::new();
     let empty = HashMap::new();

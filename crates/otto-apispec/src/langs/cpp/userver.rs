@@ -7,20 +7,23 @@ use std::rc::Rc;
 use serde_yaml::Value as Yaml;
 
 use super::body::CppBody;
-use super::decls::classes;
+use super::decls::{class_at, classes, method_of};
+use crate::langs::tokens::lex::{lex_part, Dialect};
 use crate::langs::tokens::out::{
     combine, describe, empty, file_reply, placeholders, reply, text, unread, Login, Sink, BYTES,
 };
 use crate::langs::tokens::parse::expr;
-use crate::langs::tokens::lex::{lex_part, Dialect};
 use crate::langs::tokens::scan::{called, fill, Scan};
-use crate::langs::tokens::syn::{walk_all, Func, Program, E};
+use crate::langs::tokens::syn::{walk, walk_all, Func, Program, TypeDecl, E};
 use crate::model::{Op, Reply, Request, Scheme};
 use crate::NeedsLook;
 
 /// Component classes that are handlers.
 const BASES: &[&str] = &[
-    "HttpHandlerBase", "HttpHandlerJsonBase", "HttpHandlerFlatbufBase", "WebsocketHandlerBase",
+    "HttpHandlerBase",
+    "HttpHandlerJsonBase",
+    "HttpHandlerFlatbufBase",
+    "WebsocketHandlerBase",
     "HttpHandlerStatic",
 ];
 
@@ -39,23 +42,78 @@ pub(crate) fn configs(all: &[&str], text: &dyn Fn(&str) -> Option<String>) -> Ve
         let Some(content) = text(rel).filter(|t| t.contains("components_manager")) else {
             continue;
         };
+        let content = if rel.ends_with(".in") {
+            filled(&content)
+        } else {
+            content
+        };
         let line = content.lines().find_map(|l| l.strip_prefix("config_vars:"));
-        let named = line.map(|l| l.split('#').next().unwrap_or(l).trim().trim_matches(['"', '\'']));
-        let dir = rel.rsplit_once('/').map_or(String::new(), |(dir, _)| format!("{dir}/"));
+        let named = line.map(|l| {
+            l.split('#')
+                .next()
+                .unwrap_or(l)
+                .trim()
+                .trim_matches(['"', '\''])
+        });
+        let dir = rel
+            .rsplit_once('/')
+            .map_or(String::new(), |(dir, _)| format!("{dir}/"));
         let vars = named.and_then(|named| {
             let last = named.rsplit('/').next().unwrap_or(named);
             let stem = last.split('.').next().unwrap_or(last);
-            let near = |r: &&&str| r.strip_prefix(&*dir).is_some_and(|n| !n.contains('/') && n.starts_with(stem));
-            let exact = [named.to_owned(), format!("{dir}{named}"), format!("{dir}{last}")];
+            let near = |r: &&&str| {
+                r.strip_prefix(&*dir)
+                    .is_some_and(|n| !n.contains('/') && n.starts_with(stem))
+            };
+            let exact = [
+                named.to_owned(),
+                format!("{dir}{named}"),
+                format!("{dir}{last}"),
+            ];
             let known = exact.iter().find(|e| all.contains(&e.as_str())).cloned();
             text(&known.or_else(|| all.iter().find(near).map(ToString::to_string))?)
+        });
+        // The path of the values is only known to the build.
+        let usual = |r: &&&str| {
+            let name = r.strip_prefix(&*dir).unwrap_or("");
+            name.starts_with("config_vars") && !name.contains('/') && !name.contains("test")
+        };
+        let vars = vars.or_else(|| {
+            let mut near: Vec<&&str> = all.iter().filter(usual).collect();
+            near.sort_by_key(|r| r.len());
+            text(near.first()?)
         });
         out.push(Config {
             rel: (*rel).to_owned(),
             text: content,
-            vars: vars.and_then(|v| serde_yaml::from_str(&v).ok()).unwrap_or_default(),
+            vars: vars
+                .and_then(|v| serde_yaml::from_str(&v).ok())
+                .unwrap_or_default(),
         });
     }
+    out
+}
+
+/// A template of CMake as YAML: `@NAME@` stands for a value of the build.
+fn filled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        let (before, after) = rest.split_at(at);
+        out.push_str(before);
+        let name = after[1..].split('@').next().unwrap_or("");
+        let word = !name.is_empty()
+            && after.len() > name.len() + 1
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if word {
+            out.push_str(name);
+            rest = &after[name.len() + 2..];
+        } else {
+            out.push('@');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -66,48 +124,92 @@ fn value<'y>(c: &'y Yaml, key: &str, vars: &'y Yaml) -> Option<&'y Yaml> {
     let Some(name) = plain.as_str().and_then(|t| t.strip_prefix('$')) else {
         return Some(plain);
     };
-    vars.get(name).or_else(|| c.get(format!("{key}#fallback").as_str()))
+    vars.get(name)
+        .or_else(|| c.get(format!("{key}#fallback").as_str()))
 }
 
 /// The handlers the program lists: `list.Append<Hello>("handler-hello")`.
-fn listed(p: &Program) -> HashMap<String, Rc<str>> {
+fn listed(p: &Program) -> HashMap<String, Class> {
     let mut out = HashMap::new();
     for f in &p.funcs {
         walk_all(&f.body(), &mut |x| {
-            let Some((_, "Append", [class], args)) = called(x) else { return };
-            let named = args.first().map(|a| &a.v.e);
-            let own = || {
-                let all = p.globals.get("kName")?;
-                all.iter().find(|g| g.owner.as_deref() == Some(&*class.name))?.value.clone()
+            let Some((_, "Append", [class], args)) = called(x) else {
+                return;
             };
-            let name = match (named, own().as_ref().map(|v| &v.e)) {
-                (Some(E::Str(s)), _) | (None, Some(E::Str(s))) => s.to_string(),
+            let named = args.first().map(|a| &a.v.e);
+            let d = class_at(p, class, f.file);
+            let own = d.as_ref().and_then(|d| own_name(p, d));
+            let name = match (named, own) {
+                (Some(E::Str(s)), _) => s.to_string(),
+                (None, Some(s)) => s.to_string(),
                 (None, _) if class.name == "HttpHandlerStatic" => "handler-static".to_owned(),
                 (None, _) if class.name == "Ping" => "handler-ping".to_owned(),
                 _ => return,
             };
-            out.insert(name, Rc::from(class.name.as_str()));
+            let class = Class {
+                name: Rc::from(class.name.as_str()),
+                d,
+            };
+            out.insert(name, class);
         });
     }
     out
 }
 
-/// The class whose `kName` is that of the component.
-fn class_of(p: &Program, name: &str) -> Option<Rc<str>> {
-    let named = p.globals.get("kName")?.iter().find(|g| {
-        matches!(g.value.as_ref().map(|v| &v.e), Some(E::Str(s)) if &**s == name)
-    })?;
-    named.owner.clone()
+/// The class of a component; `d` is not there for one of the framework.
+#[derive(Clone)]
+struct Class {
+    name: Rc<str>,
+    d: Option<Rc<TypeDecl>>,
 }
 
-fn handler_of(p: &Program, class: &str) -> Option<Rc<Func>> {
+impl Class {
+    fn is(&self, d: &Rc<TypeDecl>) -> bool {
+        self.d.as_ref().is_some_and(|own| Rc::ptr_eq(own, d))
+    }
+}
+
+/// What a class says its component is called.
+fn own_name(p: &Program, d: &TypeDecl) -> Option<Rc<str>> {
+    let inside = |line: u32| line >= d.line && d.src.last().is_none_or(|t| line <= t.line);
+    p.globals.get("kName")?.iter().find_map(|g| {
+        let mine = g.file == d.file && g.owner.as_deref() == Some(&*d.name);
+        // `kName = ".."` or `kName{".."}`.
+        let mut name = None;
+        walk(
+            g.value.as_ref().filter(|v| mine && inside(v.line))?,
+            &mut |x| {
+                if let (E::Str(s), None) = (&x.e, &name) {
+                    name = Some(Rc::clone(s));
+                }
+            },
+        );
+        name
+    })
+}
+
+/// The class whose `kName` is that of the component.
+fn class_of(p: &Program, all: &[Rc<TypeDecl>], name: &str) -> Option<Class> {
+    let d = all
+        .iter()
+        .find(|d| own_name(p, d).as_deref() == Some(name))?;
+    Some(Class {
+        name: Rc::clone(&d.name),
+        d: Some(Rc::clone(d)),
+    })
+}
+
+fn handler_of(p: &Program, d: &TypeDecl) -> Option<Rc<Func>> {
     [
-        "HandleRequestThrow", "HandleRequestJsonThrow", "HandleRequest", "HandleStreamRequest",
-        "HandleRequestFlatbufThrow", "Handle",
+        "HandleRequestThrow",
+        "HandleRequestJsonThrow",
+        "HandleRequest",
+        "HandleStreamRequest",
+        "HandleRequestFlatbufThrow",
+        "Handle",
     ]
     .iter()
-    .find_map(|name| p.method(class, name))
-    .cloned()
+    .find_map(|name| method_of(p, d, name))
 }
 
 /// The line of a component's key in the text of a configuration file.
@@ -128,7 +230,10 @@ fn line_of(text: &str, name: &str, key: &str) -> u32 {
 }
 
 fn login_of(c: &Yaml) -> Vec<Login> {
-    let Some(types) = c.get("auth").and_then(|a| a.get("types").or_else(|| a.get("type"))) else {
+    let Some(types) = c
+        .get("auth")
+        .and_then(|a| a.get("types").or_else(|| a.get("type")))
+    else {
         return Vec::new();
     };
     let names: Vec<&str> = match types {
@@ -149,8 +254,13 @@ fn login_of(c: &Yaml) -> Vec<Login> {
 /// Every handler of the given configuration files.
 pub(super) fn read(sink: &mut Sink<'_>, configs: &[Config]) {
     let p = sink.p;
-    let mut done: Vec<Rc<str>> = Vec::new();
-    let listed = if configs.is_empty() { HashMap::new() } else { listed(p) };
+    let all = classes(p);
+    let mut done: Vec<Class> = Vec::new();
+    let listed = if configs.is_empty() {
+        HashMap::new()
+    } else {
+        listed(p)
+    };
     for Config { rel, text, vars } in configs {
         let Ok(config) = serde_yaml::from_str::<Yaml>(text) else {
             continue;
@@ -163,7 +273,10 @@ pub(super) fn read(sink: &mut Sink<'_>, configs: &[Config]) {
             let (Some(name), Some(path)) = (name.as_str(), c.get("path")) else {
                 continue;
             };
-            let class = listed.get(name).cloned().or_else(|| class_of(p, name));
+            let class = listed
+                .get(name)
+                .cloned()
+                .or_else(|| class_of(p, &all, name));
             if class.is_none() && !name.starts_with("handler-") {
                 continue;
             }
@@ -197,13 +310,14 @@ pub(super) fn read(sink: &mut Sink<'_>, configs: &[Config]) {
                 .map(|m| m.trim().to_ascii_uppercase())
                 .filter(|m| !m.is_empty())
                 .collect();
-            let f = class.as_ref().and_then(|c| handler_of(p, c));
+            let f = class.as_ref().and_then(|c| handler_of(p, c.d.as_ref()?));
+            let title = class.as_ref().map(|c| &*c.name);
             let base = Op {
                 path: path.to_owned(),
                 file: rel.clone(),
                 line,
                 framework: "userver".to_owned(),
-                handler: class.as_deref().unwrap_or(name).to_owned(),
+                handler: title.unwrap_or(name).to_owned(),
                 ..Op::default()
             };
             let each: Vec<Vec<String>> = if methods.is_empty() {
@@ -222,10 +336,10 @@ pub(super) fn read(sink: &mut Sink<'_>, configs: &[Config]) {
                             op.auth = combine(logins);
                         }
                     }
-                    None if known_kind(class.as_deref(), name).is_some() => {
+                    None if known_kind(title, name).is_some() => {
                         op.handler = String::new();
                         op.auth = combine(login_of(c));
-                        op.replies = known_kind(class.as_deref(), name).unwrap_or_default();
+                        op.replies = known_kind(title, name).unwrap_or_default();
                     }
                     None => {
                         op.request = Request::Unknown;
@@ -241,11 +355,12 @@ pub(super) fn read(sink: &mut Sink<'_>, configs: &[Config]) {
             done.extend(class);
         }
     }
-    for d in classes(p) {
-        if !p.is_a(&d.name, BASES) || BASES.contains(&&*d.name) || done.contains(&d.name) {
+    for d in &all {
+        let known = done.iter().any(|c| c.is(d));
+        if known || !p.is_a(&d.name, BASES) || BASES.contains(&&*d.name) {
             continue;
         }
-        if handler_of(p, &d.name).is_none() {
+        if handler_of(p, d).is_none() {
             continue;
         }
         sink.look(
@@ -278,7 +393,11 @@ fn handler(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, methods: &[String], f
     // The second parameter is the body, parsed already.
     for p in f.params.iter().filter(|p| p.ty.is(&["Value"])) {
         if let Some(name) = p.names.last() {
-            let given = expr(Dialect::Cpp, f.file, &lex_part(Dialect::Cpp, "getJsonObject()", f.line));
+            let given = expr(
+                Dialect::Cpp,
+                f.file,
+                &lex_part(Dialect::Cpp, "getJsonObject()", f.line),
+            );
             s.l.vars.insert(Rc::clone(name), (None, Some(given)));
             s.take("application/json", crate::model::unknown_schema());
         }

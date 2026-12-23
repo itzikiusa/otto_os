@@ -45,6 +45,9 @@ pub(crate) struct Handler<'a, 'p> {
     binds: HashMap<Rc<str>, Ty>,
     /// The type that function returns.
     ret: Ty,
+    /// Types of parameters that are being read, one inside the other.
+    inside: Vec<String>,
+    line: u32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -57,16 +60,39 @@ enum Held {
 }
 
 const WRAPPERS: &[&str] = &[
-    "Valid", "Validated", "Garde", "WithRejection", "WithValidation", "Cached", "Unvalidated",
-    "ValidatedForm", "Box", "Lenient", "Strict",
+    "Valid",
+    "Validated",
+    "Garde",
+    "WithRejection",
+    "WithValidation",
+    "Cached",
+    "Unvalidated",
+    "ValidatedForm",
+    "Box",
+    "Lenient",
+    "Strict",
 ];
 const BODY_BYTES: &[&str] = &[
-    "Bytes", "Body", "Payload", "UntypedBody", "StreamingBody", "BodyStream", "Data", "BytesMut",
-    "BodyDataStream", "Binary",
+    "Bytes",
+    "Body",
+    "Payload",
+    "UntypedBody",
+    "StreamingBody",
+    "BodyStream",
+    "Data",
+    "BytesMut",
+    "BodyDataStream",
+    "Binary",
 ];
 const REQUESTS: &[&str] = &[
-    "Request", "HttpRequest", "Parts", "RequestParts", "RequestHead", "ServiceRequest",
-    "RequestContext", "State",
+    "Request",
+    "HttpRequest",
+    "Parts",
+    "RequestParts",
+    "RequestHead",
+    "ServiceRequest",
+    "RequestContext",
+    "State",
 ];
 
 impl<'a, 'p> Handler<'a, 'p> {
@@ -90,6 +116,8 @@ impl<'a, 'p> Handler<'a, 'p> {
             parts: false,
             binds: HashMap::new(),
             ret: f.ret.clone().unwrap_or_default(),
+            inside: Vec::new(),
+            line: f.line,
         }
     }
 
@@ -118,7 +146,9 @@ impl<'a, 'p> Handler<'a, 'p> {
     pub fn named_parts(&mut self, f: &Func) {
         let mut found: Vec<(String, Vec<X>)> = Vec::new();
         walk_all(&f.body(), &mut |x| {
-            let E::Branch(Some(head), arms) = &x.e else { return };
+            let E::Branch(Some(head), arms) = &x.e else {
+                return;
+            };
             if let E::Bin(op, a, b) = &head.e {
                 let of = if self.is_part_name(a) { b } else { a };
                 if &**op == "==" && (self.is_part_name(a) || self.is_part_name(b)) {
@@ -141,7 +171,16 @@ impl<'a, 'p> Handler<'a, 'p> {
                 }
             });
             let has = |all: &[&str]| all.iter().any(|n| calls.contains(*n));
-            let whole = ["file_name", "filename", "bytes", "chunk", "tempfile", "copy", "data", "stream"];
+            let whole = [
+                "file_name",
+                "filename",
+                "bytes",
+                "chunk",
+                "tempfile",
+                "copy",
+                "data",
+                "stream",
+            ];
             let schema = if has(&whole) {
                 binary()
             } else if has(&["text"]) {
@@ -204,7 +243,9 @@ impl<'a, 'p> Handler<'a, 'p> {
                 continue;
             };
             let optional = p.ty.is(&["Option", "Result", "Vec", "HashMap"]);
-            let inner = p.ty.inside(&["Option", "Result", "Strict", "Lenient"]).clone();
+            let inner =
+                p.ty.inside(&["Option", "Result", "Strict", "Lenient"])
+                    .clone();
             match self.sink.params_of(&inner, Place::Query, file) {
                 Some(all) => {
                     for mut one in all {
@@ -290,12 +331,15 @@ impl<'a, 'p> Handler<'a, 'p> {
         if place == Place::Header {
             let lower = name.to_ascii_lowercase();
             if lower == "authorization" {
-                self.out
-                    .logins
-                    .push(Login::Needs(vec![Scheme::Header("Authorization".to_owned())]));
+                self.out.logins.push(Login::Needs(vec![Scheme::Header(
+                    "Authorization".to_owned(),
+                )]));
                 return;
             }
-            if matches!(lower.as_str(), "content-type" | "accept" | "content-length" | "cookie") {
+            if matches!(
+                lower.as_str(),
+                "content-type" | "accept" | "content-length" | "cookie"
+            ) {
                 return;
             }
         }
@@ -308,6 +352,19 @@ impl<'a, 'p> Handler<'a, 'p> {
     // ----- parameters of the function -----
 
     fn extractor(&mut self, p: &Prm, ty: &Ty, optional: bool) {
+        // Such a type may be made of itself.
+        let name = ty.show();
+        if self.inside.len() > 12 || self.inside.contains(&name) {
+            let reason = "This type is read from the request and contains itself.";
+            self.sink.look(self.l.file, self.line, &name, reason);
+            return;
+        }
+        self.inside.push(name);
+        self.extracted(p, ty, optional);
+        self.inside.pop();
+    }
+
+    fn extracted(&mut self, p: &Prm, ty: &Ty, optional: bool) {
         let file = self.l.file;
         // An extractor imported under another name.
         let known = [Rc::from(ty.name.as_str())];
@@ -381,8 +438,8 @@ impl<'a, 'p> Handler<'a, 'p> {
             {
                 self.query(p, &first, optional);
             }
-            "Json" | "JsonBody" | "TypedBody" | "MsgPack" | "Cbor" | "Yaml" | "Xml" | "Protobuf"
-            | "Form" | "FormBody" | "QsForm" | "JsonDeserializer" | "JsonLines" => {
+            "Json" | "JsonBody" | "TypedBody" | "MsgPack" | "Cbor" | "Yaml" | "Xml"
+            | "Protobuf" | "Form" | "FormBody" | "QsForm" | "JsonDeserializer" | "JsonLines" => {
                 let mime = match ty.name.as_str() {
                     "Form" | "FormBody" | "QsForm" => FORM,
                     "MsgPack" => "application/msgpack",
@@ -429,7 +486,10 @@ impl<'a, 'p> Handler<'a, 'p> {
                 self.login(login, optional || ty.is(&["JWTWithUserOpt"]));
             }
             "BasicAuth" => self.login(vec![Scheme::Basic], optional),
-            "WebSocketUpgrade" | "WebSocket" | "WebsocketConnection" | "WebSocketUpgradeOnce"
+            "WebSocketUpgrade"
+            | "WebSocket"
+            | "WebsocketConnection"
+            | "WebSocketUpgradeOnce"
             | "Channel" => {
                 self.out.socket = true;
             }
@@ -472,7 +532,10 @@ impl<'a, 'p> Handler<'a, 'p> {
         // Pages of dropshot carry the scan parameters and a token.
         if ty.is(&["PaginationParams"]) {
             for (name, schema) in [
-                ("limit", json!({"type": "integer", "format": "int32", "minimum": 1})),
+                (
+                    "limit",
+                    json!({"type": "integer", "format": "int32", "minimum": 1}),
+                ),
                 ("page_token", text()),
             ] {
                 self.add(Place::Query, name, schema, false);
@@ -578,11 +641,15 @@ impl<'a, 'p> Handler<'a, 'p> {
 
     fn own_type(&mut self, p: &Prm, ty: &Ty, optional: bool, file: u32) {
         let program = self.sink.p;
-        let decl = program.decl(&ty.name, file).filter(|d| d.kind != Kind::Open);
+        let decl = program
+            .decl(&ty.name, file)
+            .filter(|d| d.kind != Kind::Open);
         let Some(d) = decl else {
             let login = self.sink.login_in(&ty.name, &[]);
             if login != Login::No {
-                self.out.logins.push(if optional { loosened(login) } else { login });
+                self.out
+                    .logins
+                    .push(if optional { loosened(login) } else { login });
             }
             return;
         };
@@ -593,10 +660,13 @@ impl<'a, 'p> Handler<'a, 'p> {
         }
         if derives(d, "SecurityScheme") {
             let login = security(d);
-            self.out.logins.push(if optional { loosened(login) } else { login });
+            self.out
+                .logins
+                .push(if optional { loosened(login) } else { login });
             return;
         }
-        if derives(d, "Multipart") || derives(d, "TryFromMultipart") || derives(d, "MultipartForm") {
+        if derives(d, "Multipart") || derives(d, "TryFromMultipart") || derives(d, "MultipartForm")
+        {
             return self.take(MULTIPART, ty, optional);
         }
         if derives(d, "TypedPath") {
@@ -648,7 +718,9 @@ impl<'a, 'p> Handler<'a, 'p> {
         let src: Vec<&[Tok]> = methods.iter().map(|f| &*f.src).collect();
         let login = self.sink.login_in(&ty.name, &src);
         if login != Login::No {
-            self.out.logins.push(if optional { loosened(login) } else { login });
+            self.out
+                .logins
+                .push(if optional { loosened(login) } else { login });
             return;
         }
         let inner = ty.args.first().or_else(|| d.tuple.first()).cloned();
@@ -689,7 +761,7 @@ impl<'a, 'p> Handler<'a, 'p> {
             .or_else(|| {
                 whole
                     .toks("parameters")
-                    .and_then(|t| t.iter().filter_map(Tok::id).last().map(str::to_lowercase))
+                    .and_then(|t| t.iter().rev().find_map(Tok::id).map(str::to_lowercase))
             })
             .unwrap_or_else(|| "query".to_owned());
         if usual == "body" {
@@ -700,9 +772,10 @@ impl<'a, 'p> Handler<'a, 'p> {
         for f in &d.fields {
             let own = Settings::of(&f.attrs);
             let from = source(own.toks("extract").unwrap_or(&[])).unwrap_or_else(|| usual.clone());
-            let name = own
-                .text("rename")
-                .map_or_else(|| super::schema::renamed(&f.name, rule.as_deref()), str::to_owned);
+            let name = own.text("rename").map_or_else(
+                || super::schema::renamed(&f.name, rule.as_deref()),
+                str::to_owned,
+            );
             if from == "body" {
                 let inner = f.ty.clone();
                 let schema = self.sink.schema(&inner, file);
@@ -787,7 +860,9 @@ impl<'a, 'p> Handler<'a, 'p> {
                 match (&**name, of) {
                     ("headers" | "headers_mut", Held::Request) => Some(Held::Headers),
                     ("match_info" | "params" | "path_params", Held::Request) => Some(Held::Path),
-                    ("queries" | "query_params" | "query_pairs", Held::Request) => Some(Held::Query),
+                    ("queries" | "query_params" | "query_pairs", Held::Request) => {
+                        Some(Held::Query)
+                    }
                     ("cookies" | "cookie_jar" | "cookie", Held::Request) => Some(Held::Cookies),
                     (
                         "clone" | "as_ref" | "unwrap" | "head" | "to_owned" | "iter" | "request"
@@ -868,12 +943,16 @@ impl<'a, 'p> Handler<'a, 'p> {
                     self.add(Place::Header, &n, schema, false);
                 }
             }
-            (Held::Headers, "get" | "get_one" | "get_all" | "contains_key" | "contains" | "get_str") => {
+            (
+                Held::Headers,
+                "get" | "get_one" | "get_all" | "contains_key" | "contains" | "get_str",
+            ) => {
                 if let Some(n) = named {
                     self.add(Place::Header, &n, text(), false);
                 }
             }
-            (Held::Request | Held::Cookies, "cookie") | (Held::Cookies, "get" | "get_private" | "get_pending") => {
+            (Held::Request | Held::Cookies, "cookie")
+            | (Held::Cookies, "get" | "get_private" | "get_pending") => {
                 if let Some(n) = named {
                     self.add(Place::Cookie, &n, text(), false);
                 }
@@ -936,7 +1015,10 @@ impl<'a, 'p> Handler<'a, 'p> {
         let last = parts.last().map_or("", |n| n);
         let owner = parts.len().checked_sub(2).map_or("", |i| &parts[i]);
         // Gotham reads a body or a type out of its state.
-        if matches!(last, "take_from" | "borrow_from" | "borrow_mut_from" | "try_borrow_from") {
+        if matches!(
+            last,
+            "take_from" | "borrow_from" | "borrow_mut_from" | "try_borrow_from"
+        ) {
             match owner {
                 "Body" => {
                     if matches!(self.out.request, Request::None) {
@@ -961,7 +1043,8 @@ impl<'a, 'p> Handler<'a, 'p> {
             let ty = gens.iter().rev().find(|t| !t.is(&["_"])).cloned();
             let ty = ty.or(given).unwrap_or(returned);
             let ty = self.bound(ty);
-            if let (Request::Bodies { bodies, .. }, false) = (&self.out.request, ty.name.is_empty()) {
+            if let (Request::Bodies { bodies, .. }, false) = (&self.out.request, ty.name.is_empty())
+            {
                 if bodies.iter().all(|b| b.mime == BYTES || b.mime == TEXT) {
                     self.out.request = Request::None;
                     self.take(mime, &ty, false);
@@ -1037,7 +1120,10 @@ fn parses(x: &X) -> Option<&'static str> {
     let [.., owner, last] = &parts[..] else {
         return None;
     };
-    if !matches!(&**last, "from_slice" | "from_str" | "from_reader" | "from_bytes") {
+    if !matches!(
+        &**last,
+        "from_slice" | "from_str" | "from_reader" | "from_bytes"
+    ) {
         return None;
     }
     Some(match &**owner {

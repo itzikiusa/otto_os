@@ -49,21 +49,24 @@ async function methods(path) {
 }
 const ops = [];
 const { locales } = manifest.i18n;
-async function add(route, kind) {
+async function add(route, kind, second) {
   for (const one of forms(route)) {
     const path = one.path.replace(/\/?$/, '/'); // trailingSlash: the short form is sent on to this one
     const seen = kind === 'implicit' ? [['GET', kind]] : await methods(path);
-    for (const [method, own] of seen) ops.push({ method, raw_path: base + route, ...one, path, ...(own ? { kind: own } : {}) });
+    for (const [method, own] of seen) ops.push({ method, raw_path: base + route, ...one, path, ...(own || second ? { kind: 'implicit' } : {}) });
   }
 }
 if (existsSync('.next/server/pages-manifest.json'))
   for (const route of Object.keys(json('.next/server/pages-manifest.json'))) if (!/^\/_|\/(404|500)$/.test(route)) await add(route, route.startsWith('/api') ? undefined : 'implicit');
 const rewrites = Array.isArray(manifest.rewrites) ? manifest.rewrites : Object.values(manifest.rewrites).flat();
 // "/:nextInternalLocale(en|de)/x" is "/x", and "/en/x" and "/de/x" beside it.
+// A second address for one value or for all of a route with parameters: that route is in the list at its own
+// address, so a reader may name these or not.
+const again = ['/api/clients/newest', '/archive/:path*'];
 for (const r of rewrites) {
   const page = r.destination.includes('/about');
   const short = r.source.replace(/^\/:nextInternalLocale\([^)]*\)/, '');
-  await add(short, page ? 'implicit' : undefined);
+  await add(short, page ? 'implicit' : undefined, again.includes(short));
   if (short !== r.source) for (const l of locales) for (const one of forms(short)) ops.push({ method: 'ANY', kind: 'implicit', raw_path: r.source, ...one, path: `/${l}${one.path}/` });
 }
 for (const r of manifest.redirects) if (!r.internal) await add(r.source.replace(base, ''), 'implicit');

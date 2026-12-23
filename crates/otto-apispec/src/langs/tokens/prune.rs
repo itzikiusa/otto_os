@@ -13,16 +13,19 @@ fn holds(x: &X, leaf: Judge<'_>) -> Option<bool> {
     match &x.e {
         E::Not(a) => holds(a, leaf).map(|b| !b),
         E::Bool(b) => Some(*b),
-        E::Bin(op, a, b) if matches!(&**op, "&&" | "and") => match (holds(a, leaf), holds(b, leaf)) {
+        E::Bin(op, a, b) if matches!(&**op, "&&" | "and") => match (holds(a, leaf), holds(b, leaf))
+        {
             (Some(false), _) | (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
             _ => None,
         },
-        E::Bin(op, a, b) if matches!(&**op, "||" | "or") => match (holds(a, leaf), holds(b, leaf)) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (Some(false), Some(false)) => Some(false),
-            _ => None,
-        },
+        E::Bin(op, a, b) if matches!(&**op, "||" | "or") => {
+            match (holds(a, leaf), holds(b, leaf)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
+        }
         _ => leaf(x),
     }
 }
@@ -176,7 +179,9 @@ pub(crate) fn is_path(x: &X) -> bool {
             _ => None,
         };
         let lower = word.to_ascii_lowercase();
-        let about = ["path", "uri", "url", "target"].iter().any(|w| lower.contains(w));
+        let about = ["path", "uri", "url", "target"]
+            .iter()
+            .any(|w| lower.contains(w));
         // `path_params` is something else.
         if about && !lower.contains("param") && !lower.contains("quer") {
             return true;
@@ -212,8 +217,13 @@ fn compared(p: &Program, l: &Locals, path: &str, x: &X) -> Option<bool> {
             equals(path, &other).map(|v| v == yes)
         }
         E::Bin(op, a, b) if &**op == "in" && is_path(a) => {
-            let (E::List(all) | E::Tuple(all)) = &b.e else { return None };
-            any(&all.iter().map(|x| equals(path, &text(x)?)).collect::<Vec<_>>())
+            let (E::List(all) | E::Tuple(all)) = &b.e else {
+                return None;
+            };
+            any(&all
+                .iter()
+                .map(|x| equals(path, &text(x)?))
+                .collect::<Vec<_>>())
         }
         E::Call(..) => called(p, l, path, x, false),
         _ => None,
@@ -234,10 +244,16 @@ fn called(p: &Program, l: &Locals, path: &str, x: &X, zero: bool) -> Option<bool
         .collect();
     let about = on.is_some_and(is_path) || args.iter().any(|a| is_path(&a.v));
     let one = texts.first().filter(|_| about && texts.len() == 1)?;
-    let short: String = name.chars().filter(|c| *c != '_').collect::<String>().to_ascii_lowercase();
+    let short: String = name
+        .chars()
+        .filter(|c| *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
     match (short.as_str(), zero) {
         ("startswith" | "hasprefix" | "strstartswith", false)
-        | ("rfind" | "find" | "indexof" | "strncmp" | "compare" | "strpos", true) => starts(path, one),
+        | ("rfind" | "find" | "indexof" | "strncmp" | "compare" | "strpos", true) => {
+            starts(path, one)
+        }
         ("equals" | "eq", false) | ("strcmp", true) => equals(path, one),
         ("contains" | "includes" | "strcontains", false) => contains(path, one),
         _ => None,

@@ -10,6 +10,7 @@
   import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
+  import Notice from '../../../lib/components/Notice.svelte';
   import { TableWindow } from '../../../lib/tableWindow.svelte';
   import { getCachedSecurityRoutes, setCachedSecurityRoutes } from './projectSecurity.svelte';
   import { downloadDiscoveredOpenApi } from './securityReportExport';
@@ -165,6 +166,9 @@
     </div>
   </header>
 
+  {#if !loading && !error && report?.notes?.length}
+    <Notice tone="warn" title="Some routes are missing" testid="security-routes-missing">{report.notes.join(' ')}</Notice>
+  {/if}
   {#if loading}
     <LoadState what="API routes" loading empty />
   {:else if error}

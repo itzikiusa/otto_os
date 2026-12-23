@@ -278,8 +278,17 @@ pub fn resolve_string_expr(
     local: &HashMap<String, String>,
     pkg: &HashMap<String, String>,
 ) -> Option<String> {
+    string_expr(expr, local, pkg, 0)
+}
+
+fn string_expr(
+    expr: &str,
+    local: &HashMap<String, String>,
+    pkg: &HashMap<String, String>,
+    depth: u8,
+) -> Option<String> {
     let trimmed = expr.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || depth > 20 {
         return None;
     }
     if let Some(lit) = exact_quoted_literal(trimmed) {
@@ -302,7 +311,7 @@ pub fn resolve_string_expr(
     if parts.len() > 1 {
         let mut combined = String::new();
         for part in parts {
-            let resolved = resolve_string_expr(part, local, pkg)?;
+            let resolved = string_expr(part, local, pkg, depth + 1)?;
             combined.push_str(&resolved);
         }
         return Some(combined);
@@ -311,10 +320,10 @@ pub fn resolve_string_expr(
     if let Some(rest) = trimmed.strip_prefix("fmt.Sprintf(") {
         let args = extract_call_args(rest);
         if args.len() >= 2 {
-            let fmt_str = resolve_string_expr(&args[0], local, pkg)?;
+            let fmt_str = string_expr(&args[0], local, pkg, depth + 1)?;
             let mut result = fmt_str;
             for arg in &args[1..] {
-                let replacement = resolve_string_expr(arg, local, pkg)?;
+                let replacement = string_expr(arg, local, pkg, depth + 1)?;
                 let pos = result.find("%s")?;
                 result.replace_range(pos..pos + 2, &replacement);
             }

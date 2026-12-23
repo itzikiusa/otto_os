@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use super::fs_lex::{words, Kind as Word, Part, Tok};
 use super::ir::*;
+use super::room::{cut, Level, MAX_WRAPS};
 
 /// Words an expression cannot start or go on with.
 const KEYWORDS: &[&str] = &[
@@ -155,7 +156,7 @@ fn join_twins(unit: &mut Unit) {
         let twin = unit
             .classes
             .iter_mut()
-            .find(|c| c.fq == module.fq && !is_module(c));
+            .find(|c| plain_name(&c.fq) == module.fq && !is_module(c));
         let Some(twin) = twin else { continue };
         let twin = Rc::make_mut(twin);
         twin.methods.extend(module.methods.iter().cloned());
@@ -246,6 +247,12 @@ fn apply(head: Expr, more: Vec<Expr>, line: u32) -> Expr {
     }
 }
 
+/// The arms of a `match`, whose patterns are not compared.
+fn picked(arms: Vec<Vec<Stmt>>) -> Ex {
+    let branch = |body| Branch { labels: None, body };
+    Ex::Pick(None, arms.into_iter().map(branch).collect())
+}
+
 /// Make the last line of a block its result.
 fn returning(mut stmts: Vec<Stmt>) -> Vec<Stmt> {
     if !matches!(stmts.last(), Some(Stmt::Expr(_))) {
@@ -267,7 +274,12 @@ fn returning(mut stmts: Vec<Stmt>) -> Vec<Stmt> {
         ),
         Ex::Pick(subject, arms) => Ex::Pick(
             subject.clone(),
-            arms.iter().cloned().map(returning).collect(),
+            arms.iter()
+                .map(|b| Branch {
+                    labels: b.labels.clone(),
+                    body: returning(b.body.clone()),
+                })
+                .collect(),
         ),
         Ex::Do(body) => Ex::Do(returning(body.clone())),
         Ex::Try(body, catches) => Ex::Try(
@@ -322,6 +334,16 @@ impl Parser {
             },
             open: Vec::new(),
         }
+    }
+
+    /// One level further into the code. Where that is too deep, the file ends for
+    /// this reader.
+    fn level(&mut self) -> Option<Level> {
+        let level = Level::enter(self.line());
+        if level.is_none() {
+            self.toks.truncate(self.i);
+        }
+        level
     }
 
     // ---- words ----
@@ -503,6 +525,7 @@ impl Parser {
             doc: None,
             owner: Some(on.fq.clone()),
             file: Rc::clone(&self.file),
+            chain: None,
         }
     }
 
@@ -520,6 +543,9 @@ impl Parser {
 
     /// One declaration that starts at `col`.
     fn declaration(&mut self, col: u32) {
+        let Some(_level) = self.level() else {
+            return;
+        };
         let Some(tok) = self.raw().cloned() else {
             return;
         };
@@ -693,6 +719,7 @@ impl Parser {
         let mut class = self.class(last_part(&name), Kind::Class, annos, line);
         class.doc = doc;
         class.generics = self.type_args().into_iter().map(|t| t.name).collect();
+        class.fq = identity(class.fq, class.generics.len());
         while ["private", "internal", "public"]
             .iter()
             .any(|w| self.take(w))
@@ -834,6 +861,9 @@ impl Parser {
 
     /// The members of a class.
     fn members(&mut self, outer: u32, class: &mut Class) {
+        let Some(_level) = self.level() else {
+            return;
+        };
         while let Some(col) = self.raw().filter(|t| t.col > outer).map(|t| t.col) {
             let before = self.i;
             let doc = self.raw().and_then(|t| t.doc.clone());
@@ -1016,6 +1046,9 @@ impl Parser {
     }
 
     fn ty(&mut self) -> Type {
+        let Some(_level) = self.level() else {
+            return Type::default();
+        };
         let left = self.product();
         if self.take("->") {
             let right = self.ty();
@@ -1055,7 +1088,14 @@ impl Parser {
             let args = self.type_args();
             named_type(&name, args)
         };
+        let mut wraps = 0;
         loop {
+            wraps += 1;
+            if wraps > MAX_WRAPS {
+                cut(self.line());
+                ty = Type::default();
+                wraps = 0;
+            }
             let word = self.peek().map(|t| t.text.clone()).unwrap_or_default();
             ty = match word.as_str() {
                 "list" | "seq" | "array" | "ResizeArray" => Type::array(ty),
@@ -1079,6 +1119,9 @@ impl Parser {
 
     /// One pattern of a parameter list, with tuples taken apart.
     fn patterns(&mut self) -> Vec<Param> {
+        let Some(_level) = self.level() else {
+            return Vec::new();
+        };
         let annos = self.attributes();
         let Some(tok) = self.peek().cloned() else {
             return Vec::new();
@@ -1275,6 +1318,9 @@ impl Parser {
 
     /// The items of a block. Inside a record a semicolon ends the value.
     fn sequence(&mut self, joined: bool) -> Vec<Stmt> {
+        let Some(_level) = self.level() else {
+            return Vec::new();
+        };
         let Some(col) = self.peek().map(|t| t.col) else {
             return Vec::new();
         };
@@ -1305,6 +1351,9 @@ impl Parser {
 
     /// One item of a block, whose further lines are right of `col`.
     fn item(&mut self, col: u32) -> Vec<Stmt> {
+        let Some(_level) = self.level() else {
+            return Vec::new();
+        };
         let before = std::mem::replace(&mut self.limit, col);
         let flat = std::mem::replace(&mut self.flat, false);
         // The word that starts the item is at the limit itself.
@@ -1412,6 +1461,7 @@ impl Parser {
     // ---- expressions ----
 
     fn expr(&mut self, least: u8) -> Option<Expr> {
+        let _level = self.level()?;
         let mut left = self.application()?;
         while let Some(tok) = self.operator().cloned() {
             let Some((level, right)) = precedence(&tok.text) else {
@@ -1560,6 +1610,7 @@ impl Parser {
 
     /// A value with all that is fixed to it, and whether it is a tuple in brackets.
     fn value(&mut self) -> Option<(Expr, bool)> {
+        let _level = self.level()?;
         let tok = self.peek()?.clone();
         let line = tok.line;
         let at = |ex: Ex| Expr::new(line, ex);
@@ -1651,7 +1702,7 @@ impl Parser {
             "function" => {
                 let subject = at(Ex::Name("$it".to_owned()));
                 let arms = self.arms(&subject);
-                let body = vec![Stmt::Expr(at(Ex::Pick(None, arms)))];
+                let body = vec![Stmt::Expr(at(picked(arms)))];
                 at(Ex::Lambda(Rc::new(Lambda {
                     params: vec![Param {
                         name: "$it".to_owned(),
@@ -1674,7 +1725,7 @@ impl Parser {
                     value: Some(subject),
                 };
                 let arms = self.arms(&at(Ex::Name("$it".to_owned())));
-                at(Ex::Do(vec![value, Stmt::Expr(at(Ex::Pick(None, arms)))]))
+                at(Ex::Do(vec![value, Stmt::Expr(at(picked(arms)))]))
             }
             "try" => {
                 let body = self.block();
@@ -1741,6 +1792,9 @@ impl Parser {
 
     /// The rest of an `if`.
     fn choice(&mut self, line: u32) -> Expr {
+        let Some(_level) = self.level() else {
+            return Expr::unknown(line);
+        };
         let test = self.expr(0).unwrap_or_else(|| Expr::new(line, Ex::Null));
         if self.sees_below("then") {
             self.i += 1;

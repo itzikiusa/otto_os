@@ -4,13 +4,14 @@
 //! a value that depends on run time stays a type, and code after a condition it
 //! cannot decide is read both ways.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::ctx::Rec;
-use super::routes::RouteLog;
+use super::routes::{is_register_name, RouteLog};
 use super::stdlib;
 use super::types::{named, no_binds, Binds, Method, Ty};
 use super::value::{FnVal, Val, K};
@@ -19,16 +20,24 @@ use crate::ast::{self, Nd, SrcFile};
 
 /// Evaluated nodes allowed per entry function or handler.
 pub(crate) const STEP_BUDGET: u32 = 400_000;
+/// Evaluated nodes that every route adds to that.
+const ROUTE_STEPS: u32 = 10_000;
+/// Evaluated nodes for all functions that seemed to lead to routes and did not.
+const DRY_BUDGET: u32 = 4_000_000;
+/// Evaluated nodes for each of them when that is used up.
+const DRY_STEPS: u32 = 5_000;
 /// Evaluated nodes allowed for one whole reading.
 const TOTAL_BUDGET: u64 = 200_000_000;
 /// Deepest nesting of expressions, functions called on the way included.
-const MAX_NESTED: u32 = 1_500;
+pub(super) const MAX_NESTED: u32 = 1_500;
 /// Longest text that is kept as a known value; no path comes near it.
 const MAX_TEXT: usize = 64 * 1024;
 /// Steps for a library function that is only followed for its result.
 pub(crate) const LIBRARY_STEPS: u32 = 4_000;
 /// The same for all such calls of an entry together.
 const PURSE: u32 = 120_000;
+/// Steps for such a call when that is used up.
+pub(super) const SHORT_STEPS: u32 = 2_000;
 /// Steps for a function of the service that surely registers nothing, while
 /// finding routes.
 pub(crate) const OWN_STEPS: u32 = 20_000;
@@ -131,7 +140,7 @@ pub(crate) struct Interp<'r> {
     pub repo: &'r GoRepo,
     pub steps: u32,
     /// What is left of [`TOTAL_BUDGET`].
-    total: u64,
+    pub total: u64,
     /// The first limit the current entry reached, and where.
     pub cut: Option<(&'static str, Option<Nd>)>,
     /// Functions being evaluated, to stop recursion.
@@ -145,6 +154,13 @@ pub(crate) struct Interp<'r> {
     pub st: State,
     pub globals: HashMap<(String, String), Val>,
     evaluating: HashSet<(String, String)>,
+    /// Packages whose `init` functions ran.
+    started: HashSet<String>,
+    /// Inside an `init` function, which may fill tables of other packages.
+    pub(super) starting: bool,
+    /// By function: whether it changes its receiver or what a parameter
+    /// points to.
+    pub(super) changing: HashMap<(usize, u32), bool>,
     pub chans: Vec<Vec<Val>>,
     /// Method of the operation being read; "" when it can be any.
     pub method: String,
@@ -168,17 +184,33 @@ pub(crate) struct Interp<'r> {
     pub last_param: Option<Val>,
     /// Steps left for all calls that are only followed for their result.
     pub purse: u32,
+    /// Evaluated nodes that functions without a route may still take.
+    pub dry: u32,
     /// Functions entered since the last call that got a share of the steps.
     pub entered: Vec<(usize, u32)>,
     /// Functions that took more than their share.
     pub costly: HashSet<(usize, u32)>,
+    /// Functions that told nothing, and how often in a row.
+    pub idle: HashMap<(usize, u32), u8>,
+    /// Changes of shared structs and package variables so far.
+    pub writes: u64,
     /// Whether a package imports a web framework.
     pub web_packages: HashMap<String, bool>,
     /// Set from outside to stop the whole reading.
     pub cancel: Option<Arc<AtomicBool>>,
     /// Expressions being evaluated inside each other.
-    nested: u32,
+    pub(super) nested: u32,
+    /// Shared structs changed since a path began, with what they were before.
+    pub(super) changes: Vec<(Shared, Val)>,
+    /// Where the changes of each open path begin.
+    pub(super) forks: Vec<usize>,
+    /// Whether the last call was followed into its body.
+    pub(super) followed: bool,
+    /// Whether it went to a function of the repository, followed or not.
+    pub(super) own_callee: bool,
 }
+
+pub(super) type Shared = Rc<RefCell<Val>>;
 
 impl<'r> Interp<'r> {
     pub fn new(repo: &'r GoRepo) -> Self {
@@ -194,6 +226,9 @@ impl<'r> Interp<'r> {
             st: State::default(),
             globals: HashMap::new(),
             evaluating: HashSet::new(),
+            started: HashSet::new(),
+            starting: false,
+            changing: HashMap::new(),
             chans: Vec::new(),
             method: String::new(),
             path: None,
@@ -206,11 +241,18 @@ impl<'r> Interp<'r> {
             last_recv: None,
             last_param: None,
             purse: PURSE,
+            dry: DRY_BUDGET,
             entered: Vec::new(),
             costly: HashSet::new(),
+            idle: HashMap::new(),
+            writes: 0,
             web_packages: HashMap::new(),
             cancel: None,
             nested: 0,
+            changes: Vec::new(),
+            forks: Vec::new(),
+            followed: false,
+            own_callee: false,
         }
     }
 
@@ -225,7 +267,66 @@ impl<'r> Interp<'r> {
         self.began.clear();
         self.sites.clear();
         self.returns.clear();
+        self.changes.clear();
+        self.forks.clear();
         self.st = State::default();
+    }
+
+    /// Give an entry that adds no routes itself the steps that are left for its
+    /// kind. In a large repository most of them only share a name with one.
+    pub(super) fn limit_dry(&mut self) -> u32 {
+        self.steps = self.steps.min(self.dry.max(DRY_STEPS));
+        self.steps
+    }
+
+    /// Give a struct an identity, so that all names for it see its changes.
+    pub(super) fn shared(&self, val: Val) -> Val {
+        let known = matches!(val.k, K::Struct { .. } | K::None);
+        let own = || {
+            let named = val.ty.base().named();
+            named.is_some_and(|t| {
+                !stdlib::is_framework(&t.pkg)
+                    && self.repo.pkg(&t.pkg).is_some()
+                    && stdlib::router_type(&val.ty).is_none()
+                    && stdlib::ctx_type(&val.ty).is_none()
+                    && matches!(self.repo.underlying(val.ty.base()), Ty::Struct(..))
+            })
+        };
+        if self.rec.is_some() || !known || !own() {
+            return val;
+        }
+        let inside = Val {
+            ty: val.ty.base().clone(),
+            ..val.clone()
+        };
+        Val {
+            k: K::Shared(Rc::new(RefCell::new(inside))),
+            ..val
+        }
+    }
+
+    /// Change a shared struct, so that a path can take it back.
+    pub(super) fn write(&mut self, cell: &Shared, val: Val) {
+        self.writes += 1;
+        if let Some(mark) = self.forks.last() {
+            let noted = self.changes[*mark..].iter();
+            if !noted.map(|(c, _)| c).any(|c| Rc::ptr_eq(c, cell)) {
+                let before = cell.borrow().clone();
+                self.changes.push((Rc::clone(cell), before));
+            }
+        }
+        // Dropped only when the cell is free again.
+        let old = cell
+            .try_borrow_mut()
+            .map(|mut now| std::mem::replace(&mut *now, val));
+        drop(old);
+    }
+
+    /// A route was found, so the function is worth more steps than one that
+    /// adds none.
+    pub fn earned(&mut self) {
+        let left = self.steps.saturating_add(ROUTE_STEPS);
+        self.steps = left.min(STEP_BUDGET.max(self.steps));
     }
 
     pub fn spend(&mut self) -> bool {
@@ -240,7 +341,7 @@ impl<'r> Interp<'r> {
             return false;
         }
         self.steps -= 1;
-        self.total -= 1;
+        self.total = self.total.saturating_sub(1);
         true
     }
 
@@ -346,6 +447,12 @@ impl<'r> Interp<'r> {
                 }
             }
             "type_conversion_expression" => {
+                if let Some(val) = self.generic_call(env, n) {
+                    return val;
+                }
+                if let Some(val) = self.indexed_call(env, n) {
+                    return val;
+                }
                 let ty = n
                     .field("type")
                     .map_or(Ty::Unknown, |t| self.repo.ty(&t, &env.binds));
@@ -390,8 +497,7 @@ impl<'r> Interp<'r> {
 
     /// Names brought in by `import . "pkg"`.
     fn dot_import(&mut self, env: &Env, name: &str, n: &Nd) -> Option<Val> {
-        let dotted: Vec<String> = ast::root(&env.file)
-            .all("import_spec")
+        let dotted: Vec<String> = GoRepo::imports(&env.file)
             .into_iter()
             .filter(|s| s.field("name").is_some_and(|a| a.text() == "."))
             .filter_map(|s| s.field("path").and_then(|p| ast::string_value(&p)))
@@ -431,6 +537,11 @@ impl<'r> Interp<'r> {
         if let Some(val) = self.globals.get(&key) {
             return val.clone();
         }
+        if !decl.is_const && self.rec.is_none() && self.start_package(pkg) {
+            if let Some(val) = self.globals.get(&key) {
+                return val.clone();
+            }
+        }
         if !self.evaluating.insert(key.clone()) {
             return Val::unknown();
         }
@@ -467,6 +578,81 @@ impl<'r> Interp<'r> {
         val
     }
 
+    /// Run the `init` functions of a package of this repository before its
+    /// variables are used, as Go does. Says whether there were any.
+    fn start_package(&mut self, pkg: &str) -> bool {
+        if !self.repo.is_own(pkg) || !self.started.insert(pkg.to_owned()) {
+            return false;
+        }
+        let Some(package) = self.repo.pkg(pkg) else {
+            return false;
+        };
+        let mut inits: Vec<_> = package
+            .funcs
+            .values()
+            .filter(|d| d.name == "init")
+            .collect();
+        inits.sort_by(|a, b| (&a.nd.f.rel, a.nd.i).cmp(&(&b.nd.f.rel, b.nd.i)));
+        let mut ran = false;
+        for decl in inits {
+            if self.log.visited.contains(&decl.nd.id()) || self.active.contains(&decl.nd.id()) {
+                continue;
+            }
+            ran = true;
+            if let Some(f) = self.function(&decl.nd, "init").func().cloned() {
+                let pending = std::mem::take(&mut self.log.pending);
+                let before = std::mem::replace(&mut self.starting, true);
+                self.call_aside(&f, Vec::new(), &decl.nd, Ty::Unknown, OWN_STEPS);
+                self.starting = before;
+                let kept = std::mem::replace(&mut self.log.pending, pending);
+                self.log.kept.extend(kept);
+            }
+        }
+        ran
+    }
+
+    /// `register[Book, Loan]("x")`, which reads like a conversion to a type.
+    fn generic_call(&mut self, env: &mut Env, n: &Nd) -> Option<Val> {
+        let (pkg, name, types) = self.repo.generic_callee(n)?;
+        let types = types.iter().map(|t| self.repo.ty(t, &env.binds)).collect();
+        let target = instantiate(self.member(&pkg, &name, n)?, types);
+        let arg = self.eval(env, &n.field("operand")?);
+        self.followed = false;
+        self.own_callee = false;
+        Some(self.apply(env, &target, vec![arg], n))
+    }
+
+    /// `parts[i](router)`, which reads like a conversion to a generic type.
+    fn indexed_call(&mut self, env: &mut Env, n: &Nd) -> Option<Val> {
+        let ty = n.field("type").filter(|t| t.is("generic_type"))?;
+        let args = ty.field("type_arguments")?.kids();
+        let [key] = args.as_slice() else {
+            return None;
+        };
+        let list = self.named_value(env, &ty.field("type")?)?;
+        let key = self.named_value(env, key).unwrap_or_else(Val::unknown);
+        let target = self.item(&list, &key).0;
+        let arg = self.eval(env, &n.field("operand")?);
+        self.followed = false;
+        self.own_callee = false;
+        Some(self.apply(env, &target, vec![arg], n))
+    }
+
+    /// The value behind `name` or `owner.name`, where it is read as a type.
+    fn named_value(&mut self, env: &mut Env, n: &Nd) -> Option<Val> {
+        let pkg = env.file.pkg.clone();
+        let mut names = n.text().split('.').map(str::trim);
+        let first = names.next()?;
+        let mut val = match env.get(first).cloned() {
+            Some(val) => val,
+            None => self.member(&pkg, first, n)?,
+        };
+        for name in names {
+            val = self.field(&val, name);
+        }
+        Some(val.real())
+    }
+
     fn closure(&mut self, env: &Env, n: &Nd) -> Val {
         let captured: HashMap<String, Val> = env.vars.iter().cloned().collect();
         Val::with(
@@ -497,6 +683,9 @@ impl<'r> Interp<'r> {
         };
         let name = field.text().to_owned();
         if let Some(pkg) = self.package_name(env, &operand) {
+            if let Some(router) = self.package_router(&pkg, &name) {
+                return router;
+            }
             return self
                 .member(&pkg, &name, n)
                 .unwrap_or_else(|| Val::with(Ty::Unknown, K::Extern(Rc::new((pkg, name)))).at(n));
@@ -517,7 +706,21 @@ impl<'r> Interp<'r> {
             }
         }
         let base = self.eval(env, &operand);
+        if self.rec.is_none() && matches!(base.k, K::Router(_)) && is_register_name(&name) {
+            return Val::with(Ty::Unknown, K::Bound(Rc::new((base, name))));
+        }
         self.field(&base, &name)
+    }
+
+    /// The router a library makes for everybody.
+    fn package_router(&mut self, pkg: &str, name: &str) -> Option<Val> {
+        let framework = match name {
+            "DefaultServeMux" if stdlib::is_http(pkg) => "go-net-http",
+            "DefaultContainer" if stdlib::is_restful(pkg) => "go-restful",
+            _ => return None,
+        };
+        let router = self.log.default_router(framework);
+        Some(Val::with(Ty::Unknown, K::Router(router)))
     }
 
     /// A field or method value.
@@ -533,8 +736,30 @@ impl<'r> Interp<'r> {
         if let Some(val) = self.part_field(base, name) {
             return val;
         }
-        // `m.Router` of an Iris controller application is its party.
-        if name == "Router" && matches!(&base.k, K::Router(r) if r.framework == "go-iris") {
+        if matches!(base.k, K::Shared(_)) {
+            let now = base.real();
+            if let Some(val) = now.known_field(name) {
+                return val.clone();
+            }
+            // When a request comes the service may have set the others.
+            if let (true, Some(ty)) = (self.rec.is_some(), self.repo.field_type(&base.ty, name)) {
+                return Val::of(ty);
+            }
+            return match self.method_value(base, name) {
+                Some(method) if self.repo.field_type(&base.ty, name).is_none() => method,
+                _ => self.field(&now, name),
+            };
+        }
+        // `m.Router` of an Iris controller application is its party, and
+        // `&engine.RouterGroup` the group that a Gin engine starts with.
+        let itself = |val: &Val| {
+            matches!(&val.k, K::Router(r) if match r.framework {
+                "go-iris" => matches!(name, "Router" | "APIBuilder"),
+                "go-gin" | "go-hertz" => matches!(name, "RouterGroup" | "Engine"),
+                _ => false,
+            })
+        };
+        if itself(base) {
             return base.clone();
         }
         if let K::Extern(owner) = &base.k {
@@ -547,7 +772,10 @@ impl<'r> Interp<'r> {
         let declared = self.repo.field_type(&base.ty, name);
         if let K::Struct { fields, complete } = &base.k {
             // Promoted through an embedded struct whose value is known.
-            for (_, val) in fields.iter() {
+            for (own, val) in fields.iter() {
+                if own != name && itself(val) && declared.is_none() {
+                    return val.clone();
+                }
                 if matches!(val.k, K::Struct { .. })
                     && self.repo.field_type(&val.ty, name).is_some()
                 {
@@ -601,6 +829,7 @@ impl<'r> Interp<'r> {
                 fields: Rc::new(Vec::new()),
                 complete: true,
             },
+            _ if stdlib::is_router_interface(ty) => K::Nil,
             _ => K::None,
         };
         Val::with(ty.clone(), k)
@@ -650,7 +879,7 @@ impl<'r> Interp<'r> {
                         .map_or(Ty::Unknown, |(f, _)| f.ty.clone());
                     fields.push((name, self.element(env, &field_ty, value)));
                 }
-                for (value, (field, _)) in plain.iter().zip(&declared) {
+                for (value, (field, _)) in plain.iter().zip(declared.iter()) {
                     fields.push((field.go_name.clone(), self.element(env, &field.ty, value)));
                 }
                 Val::with(
@@ -742,10 +971,20 @@ impl<'r> Interp<'r> {
         match n.field_text("operator").as_str() {
             "&" => {
                 let ty = Ty::Ptr(Rc::new(val.ty.clone()));
+                if operand.is("composite_literal") {
+                    return self.shared(val.typed(ty));
+                }
+                if operand.is("identifier") && matches!(val.k, K::Struct { .. }) {
+                    let val = self.shared(val);
+                    if matches!(val.k, K::Shared(_)) {
+                        env.assign(operand.text(), val.clone());
+                    }
+                    return val.typed(ty);
+                }
                 val.typed(ty)
             }
             "*" => match val.ty.clone() {
-                Ty::Ptr(inner) => val.typed((*inner).clone()),
+                Ty::Ptr(inner) => val.real().typed((*inner).clone()),
                 _ => val,
             },
             "!" => match val.as_bool() {
@@ -892,7 +1131,29 @@ fn instantiate(val: Val, targs: Vec<Ty>) -> Val {
 /// One result of a call that gives several.
 pub(crate) fn component(val: &Val, index: usize) -> Val {
     match &val.k {
-        K::OneOf(all) => Val::one_of(all.iter().map(|v| component(v, index)).collect()),
+        K::OneOf(all) => {
+            let last = |v: &Val| match &v.k {
+                K::Tuple(parts) if index + 1 < parts.len() => parts.last().cloned(),
+                _ => None,
+            };
+            let went_well = |v: &Val| {
+                last(v).is_some_and(|l| {
+                    l.as_bool() == Some(true) || (matches!(l.k, K::Nil) && l.ty.is_error())
+                })
+            };
+            // `return Config{}, false` beside `return config, true` gives no
+            // value: the caller looks at the flag or the error first.
+            let some = all.iter().any(went_well);
+            let given = all
+                .iter()
+                .filter(|v| !some || went_well(v) || last(v).is_none());
+            let mut values: Vec<Val> = given.map(|v| component(v, index)).collect();
+            let rest = all
+                .iter()
+                .filter(|v| some && !went_well(v) && last(v).is_some());
+            values.extend(rest.map(|v| component(v, index)).filter(|v| !is_empty(v)));
+            Val::one_of(values)
+        }
         K::Tuple(parts) => parts.get(index).cloned().unwrap_or_else(Val::unknown),
         K::Ret(f, _) => {
             let ty = match &val.ty {
@@ -919,6 +1180,18 @@ pub(crate) fn component(val: &Val, index: usize) -> Val {
     }
 }
 
+/// The zero value that stands beside a failure.
+fn is_empty(val: &Val) -> bool {
+    match &val.k {
+        K::Nil => true,
+        K::Str(text) => text.is_empty(),
+        K::Int(number) => *number == 0,
+        K::Bool(flag) => !flag,
+        K::Struct { fields, complete } => *complete && fields.is_empty(),
+        _ => false,
+    }
+}
+
 fn parse_int(text: &str) -> Option<i64> {
     let text = text.replace('_', "").to_ascii_lowercase();
     if let Some(hex) = text.strip_prefix("0x") {
@@ -936,6 +1209,8 @@ fn parse_int(text: &str) -> Option<i64> {
 fn is_nil(val: &Val) -> Option<bool> {
     match &val.k {
         K::Nil => Some(true),
+        K::Shared(cell) if matches!(cell.borrow().k, K::None) => None,
+        K::Shared(_) => Some(false),
         K::Struct { .. } | K::Func(_) | K::Ctx(_) | K::Router(_) | K::Part(..) => Some(false),
         K::List(items) if !items.is_empty() => Some(false),
         _ => None,

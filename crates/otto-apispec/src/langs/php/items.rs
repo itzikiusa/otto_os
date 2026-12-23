@@ -10,7 +10,14 @@ use crate::langs::tokens::types::ty;
 const D: Dialect = Dialect::Php;
 
 const MODIFIERS: &[&str] = &[
-    "public", "private", "protected", "static", "abstract", "final", "readonly", "var",
+    "public",
+    "private",
+    "protected",
+    "static",
+    "abstract",
+    "final",
+    "readonly",
+    "var",
 ];
 
 pub(super) fn add_file(p: &mut Program, rel: &str, text: &str) -> u32 {
@@ -36,7 +43,10 @@ struct Reader<'p> {
 
 /// `App\Http\Controllers` in parts.
 fn parts(name: &str) -> Vec<Rc<str>> {
-    name.split('\\').filter(|p| !p.is_empty()).map(Rc::from).collect()
+    name.split('\\')
+        .filter(|p| !p.is_empty())
+        .map(Rc::from)
+        .collect()
 }
 
 /// The token behind the next semicolon.
@@ -265,7 +275,10 @@ impl Reader<'_> {
     ) -> usize {
         let end = statement_end(toks, i);
         let part = &toks[i.min(end)..end];
-        let Some(at) = part.iter().position(|t| t.id().is_some_and(|w| w.starts_with('$'))) else {
+        let Some(at) = part
+            .iter()
+            .position(|t| t.id().is_some_and(|w| w.starts_with('$')))
+        else {
             return end;
         };
         let value = part.get(at + 1).filter(|t| t.is("=")).map(|_| {
@@ -397,10 +410,14 @@ pub(super) fn documented(of: &Ty, doc: Option<&str>) -> Ty {
 
 /// `@param list<string> $tags` for the parameter `$tags`.
 fn documented_param(of: &Ty, doc: Option<&str>, name: &str) -> Ty {
-    let line = doc.into_iter().flat_map(|d| d.split("@param").skip(1)).find(|rest| {
-        let line = rest.lines().next().unwrap_or("");
-        line.split_whitespace().any(|w| w.trim_start_matches("...") == name)
-    });
+    let line = doc
+        .into_iter()
+        .flat_map(|d| d.split("@param").skip(1))
+        .find(|rest| {
+            let line = rest.lines().next().unwrap_or("");
+            line.split_whitespace()
+                .any(|w| w.trim_start_matches("...") == name)
+        });
     told(of, line)
 }
 
@@ -457,8 +474,14 @@ fn in_comment(text: &str, depth: u8) -> Ty {
         let of = in_comment(inner[cut.map_or(0, |c| c + 1)..].trim(), depth + 1);
         let texts = cut.is_some_and(|c| inner[..c].trim() == "string");
         let listed = [
-            "array", "list", "iterable", "Collection", "non-empty-list", "non-empty-array",
-            "ArrayCollection", "EloquentCollection",
+            "array",
+            "list",
+            "iterable",
+            "Collection",
+            "non-empty-list",
+            "non-empty-array",
+            "ArrayCollection",
+            "EloquentCollection",
         ];
         let short = name.rsplit('\\').next().unwrap_or(name);
         return if listed.contains(&short) {
@@ -476,7 +499,13 @@ fn in_comment(text: &str, depth: u8) -> Ty {
     let real: Vec<Ty> = all
         .iter()
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("null"))
-        .map(|t| if all.len() > 1 { in_comment(t, depth + 1) } else { named(t) })
+        .map(|t| {
+            if all.len() > 1 {
+                in_comment(t, depth + 1)
+            } else {
+                named(t)
+            }
+        })
         .collect();
     let null = real.len() < all.len();
     let ty = match real.len() {

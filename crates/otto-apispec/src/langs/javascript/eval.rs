@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::interp::{key_text, push_new, Js};
 use crate::ast::{self, Nd};
+use crate::langs::script::pattern::{self, Match, Pattern};
 use crate::langs::script::value::{
     fits, put, short, Http, MapVal, Scope, Slot, SymKind, Ty, Val, MOST_ITEMS, MOST_TEXT,
 };
@@ -29,14 +30,18 @@ impl Js {
             "true" => Val::Bool(true),
             "false" => Val::Bool(false),
             "null" => Val::Null,
-            "regex" => Val::Regex(Rc::from(nd.field_text("pattern"))),
+            "regex" => {
+                let pattern = nd.field_text("pattern");
+                self.keep_flags(&pattern, &nd.field_text("flags"));
+                Val::Regex(Rc::from(pattern))
+            }
             "this" => scope.get("this").unwrap_or(Val::Nothing),
-            "parenthesized_expression"
-            | "non_null_expression"
-            | "instantiation_expression" => match nd.kids().first() {
-                Some(inner) => self.eval(inner, scope),
-                None => Val::Nothing,
-            },
+            "parenthesized_expression" | "non_null_expression" | "instantiation_expression" => {
+                match nd.kids().first() {
+                    Some(inner) => self.eval(inner, scope),
+                    None => Val::Nothing,
+                }
+            }
             "yield_expression" => {
                 let val = match nd.kids().first() {
                     Some(inner) => self.eval(inner, scope),
@@ -56,6 +61,8 @@ impl Js {
                 };
                 let val = self.eval(inner, scope);
                 match kids.get(1) {
+                    // (['GET', 'PUT'] as string[]).includes(...): the words tell more.
+                    _ if val.items().iter().any(|v| v.as_str().is_some()) => val,
                     Some(ty) if nd.is("as_expression") && ty.text() != "const" => {
                         self.with_type(val, ty, scope)
                     }
@@ -69,7 +76,13 @@ impl Js {
                 };
                 let val = self.eval(inner, scope);
                 let ty = kids.first().filter(|_| kids.len() > 1);
-                let ty = ty.map(|t| if t.is("type_arguments") { t.kids().first().cloned() } else { Some(t.clone()) });
+                let ty = ty.map(|t| {
+                    if t.is("type_arguments") {
+                        t.kids().first().cloned()
+                    } else {
+                        Some(t.clone())
+                    }
+                });
                 match ty.flatten() {
                     Some(ty) if ty.text() != "const" => self.with_type(val, &ty, scope),
                     _ => val,
@@ -84,10 +97,12 @@ impl Js {
             }
             "array" => Val::list(self.arguments(nd, scope)),
             "object" => self.object(nd, scope),
-            "arrow_function" | "function_expression" | "function" | "generator_function"
-            | "function_declaration" | "generator_function_declaration" => {
-                self.function(nd, scope, &nd.field_text("name"))
-            }
+            "arrow_function"
+            | "function_expression"
+            | "function"
+            | "generator_function"
+            | "function_declaration"
+            | "generator_function_declaration" => self.function(nd, scope, &nd.field_text("name")),
             "class" | "class_declaration" | "abstract_class_declaration" => {
                 self.class(nd, scope, Vec::new())
             }
@@ -99,6 +114,7 @@ impl Js {
                     "import.meta.dirname" | "import.meta.dir" => {
                         return Val::str(format!("/{}", dir_of(&nd.f.rel)));
                     }
+                    "import.meta.glob" => return Val::ext("%global", &["import", "meta", "glob"]),
                     "import.meta.env" => return Val::ext("%global", &["process", "env"]),
                     _ => {}
                 }
@@ -121,6 +137,11 @@ impl Js {
                 };
                 let owner = self.eval(&object, scope);
                 let key = self.eval(&index, scope);
+                if matches!(key.as_http(), Some(Http::Method)) {
+                    if let Some(found) = self.by_method(&owner) {
+                        return found;
+                    }
+                }
                 match key.display() {
                     Some(name) => self.get(&owner, &name, Some(nd)),
                     None => match &owner {
@@ -215,7 +236,7 @@ impl Js {
             "ternary_expression" => {
                 let known = nd
                     .field("condition")
-                    .and_then(|c| self.eval(&c, scope).truthy());
+                    .and_then(|c| self.condition(&c, scope));
                 let part = |name: &str| match nd.field(name) {
                     Some(p) => self.eval(&p, scope),
                     None => Val::Nothing,
@@ -295,10 +316,7 @@ impl Js {
             }
         }
         if !known {
-            return Val::typed(
-                Ty::Schema(Rc::new(json!({"type": "string"}))),
-                Some(nd),
-            );
+            return Val::typed(Ty::Schema(Rc::new(json!({"type": "string"}))), Some(nd));
         }
         out.push_str(&plain_escapes(rest));
         Val::str(out)
@@ -507,11 +525,14 @@ impl Js {
     }
 
     fn construct_val(&self, made: &Val, args: Vec<Val>, nd: &Nd) -> Val {
+        if self.container_module(made, &args) {
+            return Val::opaque(Some(nd));
+        }
         match made {
             Val::Class(class) => self.instance(class, args, Some(nd)),
             Val::Func(func) => {
                 // A constructor function with methods on its prototype.
-                let this = Val::map(Vec::new());
+                let this = Val::map(vec![(super::errors::MADE.to_owned(), Val::Bool(true))]);
                 if let Some(proto) = func.prop("prototype") {
                     self.merge(&this, &proto);
                 }
@@ -585,7 +606,9 @@ impl Js {
                 ("stack".to_owned(), Val::shaped(json!({"type": "string"}))),
             ]),
             "URL" => match args.first() {
-                Some(first) if matches!(first.as_http(), Some(Http::Url)) => Val::http(Http::Url),
+                Some(first) if matches!(first.as_http(), Some(Http::Url | Http::Path)) => {
+                    Val::http(Http::Url)
+                }
                 Some(first) => match (first.as_str(), args.get(1).and_then(Val::as_str)) {
                     (Some(path), Some(base)) => {
                         // new URL('./routes', import.meta.url) names a file.
@@ -646,6 +669,7 @@ impl Js {
                 Val::Func(_) | Val::Class(_) => Val::str("function"),
                 Val::Nothing => Val::str("undefined"),
                 Val::Map(_) | Val::List(_) | Val::Null | Val::Inst(_) => Val::str("object"),
+                _ if self.following() => Val::shaped(json!({"type": "string"})),
                 _ => Val::opaque(Some(nd)),
             },
             "void" => Val::Nothing,
@@ -700,10 +724,7 @@ impl Js {
                 self.learn_type(&left_nd, &right, scope);
                 self.learn_type(&right_nd, &left, scope);
                 self.learn_login(nd, &left, &right);
-                for (path, other, code) in [
-                    (&left, &right, &right_nd),
-                    (&right, &left, &left_nd),
-                ] {
+                for (path, other, code) in [(&left, &right, &right_nd), (&right, &left, &left_nd)] {
                     if Js::is_path(path) {
                         self.path_asked(other, code.text(), &nd.f.rel, nd.line());
                     }
@@ -729,7 +750,8 @@ impl Js {
             "in" | "instanceof" => {
                 let right = self.eval(&right_nd, scope);
                 let a_file = right.ext_name().is_some_and(|(pkg, name)| {
-                    matches!(name.as_str(), "File" | "Blob") && (pkg == "%global" || pkg.ends_with("buffer"))
+                    matches!(name.as_str(), "File" | "Blob")
+                        && (pkg == "%global" || pkg.ends_with("buffer"))
                 });
                 if let (true, Some(Http::Field(slot, name))) = (a_file, left.as_http().cloned()) {
                     self.refine_unknown(slot, &name, json!({"type": "string", "format": "binary"}));
@@ -799,6 +821,33 @@ impl Js {
             return right;
         }
         Val::one_of(vec![left, right])
+    }
+
+    /// handlers[req.method]: the keys are the methods that are answered.
+    fn by_method(&self, table: &Val) -> Option<Val> {
+        let Val::Map(map) = table else { return None };
+        let rows: Vec<(String, Val)> = map
+            .items
+            .borrow()
+            .iter()
+            .filter(|(key, _)| super::routers::verb(key).is_some_and(|v| v != "ANY"))
+            .map(|(key, val)| (key.to_uppercase(), val.clone()))
+            .collect();
+        if rows.is_empty() || !self.following() {
+            return None;
+        }
+        self.note(|r| {
+            for (key, _) in &rows {
+                push_new(&mut r.methods, key.clone());
+            }
+        });
+        Some(match self.method_now() {
+            Some(now) => rows
+                .into_iter()
+                .find(|(key, _)| *key == now)
+                .map_or(Val::Nothing, |(_, val)| val),
+            None => Val::one_of(rows.into_iter().map(|(_, val)| val).collect()),
+        })
     }
 
     pub fn compare(&self, left: &Val, right: &Val) -> Option<bool> {
@@ -880,8 +929,9 @@ impl Js {
                         self.turned_away(&right, scope);
                         None
                     }
-                    "===" | "==" => matches!(right.text(), "undefined" | "null" | "''" | "\"\"")
-                        .then_some(left),
+                    "===" | "==" => {
+                        matches!(right.text(), "undefined" | "null" | "''" | "\"\"").then_some(left)
+                    }
                     "!==" | "!=" if left.is("unary_expression") => left.field("argument"),
                     _ => None,
                 }
@@ -932,13 +982,19 @@ impl Js {
         if depth > 8 {
             return;
         }
-        if matches!(nd.kind(), "identifier" | "member_expression" | "subscript_expression") {
+        if matches!(
+            nd.kind(),
+            "identifier" | "member_expression" | "subscript_expression"
+        ) {
             if let Some(Http::Field(slot, name)) = self.eval(nd, scope).as_http() {
                 out.push((*slot, name.clone()));
             }
             return;
         }
-        if matches!(nd.kind(), "arrow_function" | "function_expression" | "string") {
+        if matches!(
+            nd.kind(),
+            "arrow_function" | "function_expression" | "string"
+        ) {
             return;
         }
         if nd.is("call_expression") {
@@ -998,7 +1054,13 @@ impl Js {
     }
 
     /// What methods of texts, lists and dates give, whatever they are called on.
-    pub fn sure_method(&self, owner: &Val, name: &str, args: &[Val], at: Option<&Nd>) -> Option<Val> {
+    pub fn sure_method(
+        &self,
+        owner: &Val,
+        name: &str,
+        args: &[Val],
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let schema = owner
             .as_sym()
             .and_then(|s| s.ty.as_ref())
@@ -1014,8 +1076,8 @@ impl Js {
             | "padEnd" | "toFixed" | "toLocaleLowerCase" | "toLocaleUpperCase" | "charAt"
             | "toLocaleString" | "toLocaleDateString" | "toPrecision" => text(),
             "toISOString" => Val::shaped(json!({"type": "string", "format": "date-time"})),
-            "replace" | "replaceAll" | "slice" | "substring" | "substr" | "repeat" | "normalize"
-            | "concat"
+            "replace" | "replaceAll" | "slice" | "substring" | "substr" | "repeat"
+            | "normalize" | "concat"
                 if kind == "string" =>
             {
                 text()
@@ -1071,9 +1133,7 @@ impl Js {
                 }
                 "has" if self.following() => Js::boolean(),
                 "hasOwnProperty" | "has" => match args.first() {
-                    Some(key) if !map.open.get() => {
-                        Val::Bool(map.get(&entry_key(key)).is_some())
-                    }
+                    Some(key) if !map.open.get() => Val::Bool(map.get(&entry_key(key)).is_some()),
                     _ => Js::boolean(),
                 },
                 "get" => match args.first() {
@@ -1152,9 +1212,18 @@ impl Js {
     /// /^a/.test(text)
     fn try_pattern(&self, rule: &str, name: &str, on: Option<&Val>, at: Option<&Nd>) -> Val {
         let known = match on {
-            Some(Val::Str(text)) => super::pattern::found(rule, text),
+            Some(Val::Str(text)) if name == "exec" => {
+                return match Pattern::read(rule, &self.flags_of(rule))
+                    .and_then(|p| p.places(text, 1))
+                {
+                    Some(all) => all.into_iter().next().map_or(Val::Null, match_value),
+                    None => Val::opaque(at),
+                };
+            }
+            Some(Val::Str(text)) => Pattern::read(rule, &self.flags_of(rule))
+                .and_then(|p| Some(!p.places(text, 1)?.is_empty())),
             Some(other) => match other.as_http() {
-                Some(Http::Path) => self.path_fits(rule),
+                Some(Http::Path) => self.path_fits(rule, at),
                 Some(Http::Field(Slot::Header, key)) if key.eq_ignore_ascii_case("cookie") => {
                     self.cookie_in(rule);
                     None
@@ -1163,7 +1232,9 @@ impl Js {
                     self.cookie_in(rule);
                     None
                 }
-                Some(Http::Field(Slot::Header, key)) if key.eq_ignore_ascii_case("authorization") => {
+                Some(Http::Field(Slot::Header, key))
+                    if key.eq_ignore_ascii_case("authorization") =>
+                {
                     self.learn_scheme(rule);
                     None
                 }
@@ -1180,8 +1251,27 @@ impl Js {
             ("test", Some(b)) => Val::Bool(b),
             (_, Some(false)) => Val::Null,
             ("test", None) => Js::boolean(),
+            // Either nothing, or the texts of the groups
+            ("exec", _) if self.following() => Val::one_of(vec![Val::Null, groups_of(rule)]),
             _ => Val::opaque(at),
         }
+    }
+
+    /// The letters after a regular expression; kept beside it.
+    fn keep_flags(&self, pattern: &str, flags: &str) {
+        let key = format!("flags:{pattern}");
+        if !flags.is_empty() || self.shared.borrow().contains_key(&key) {
+            self.shared.borrow_mut().insert(key, Val::str(flags));
+        }
+    }
+
+    pub(super) fn flags_of(&self, pattern: &str) -> String {
+        let kept = self
+            .shared
+            .borrow()
+            .get(&format!("flags:{pattern}"))
+            .and_then(Val::as_str);
+        kept.unwrap_or_default()
     }
 
     fn text_method(&self, text: &str, name: &str, args: &[Val], at: Option<&Nd>) -> Val {
@@ -1202,9 +1292,10 @@ impl Js {
             ("startsWith", Some(part)) => Val::Bool(text.starts_with(&part)),
             ("endsWith", Some(part)) => Val::Bool(text.ends_with(&part)),
             ("includes", Some(part)) => Val::Bool(text.contains(&part)),
-            ("indexOf", Some(part)) => {
-                Val::Num(text.find(&part).map_or(-1.0, |i| text[..i].chars().count() as f64))
-            }
+            ("indexOf", Some(part)) => Val::Num(
+                text.find(&part)
+                    .map_or(-1.0, |i| text[..i].chars().count() as f64),
+            ),
             ("concat", _) => {
                 let mut out = text.to_owned();
                 for arg in args {
@@ -1214,6 +1305,18 @@ impl Js {
                     }
                 }
                 Val::str(out)
+            }
+            ("replace", Some(from)) if args.get(1).is_some_and(Val::is_callable) => {
+                match text.contains(&from) {
+                    true => match args
+                        .get(1)
+                        .and_then(|run| self.call_val(run, vec![Val::str(&from)], at).display())
+                    {
+                        Some(to) => Val::str(text.replacen(&from, &to, 1)),
+                        None => Val::opaque(at),
+                    },
+                    false => Val::str(text),
+                }
             }
             ("replace", Some(from)) => match second {
                 Some(to) => Val::str(text.replacen(&from, &to, 1)),
@@ -1227,19 +1330,64 @@ impl Js {
             },
             ("match" | "search", None) => match args.first() {
                 Some(Val::Regex(rule)) if name == "match" => {
-                    match super::pattern::found(rule, text) {
-                        Some(false) => Val::Null,
-                        _ => Val::opaque(at),
+                    let flags = self.flags_of(rule);
+                    let places = Pattern::read(rule, &flags)
+                        .and_then(|p| p.places(text, if flags.contains('g') { 1_000 } else { 1 }));
+                    match places {
+                        Some(all) if all.is_empty() => Val::Null,
+                        Some(all) if flags.contains('g') => {
+                            Val::list(all.into_iter().map(|m| Val::str(m.whole)).collect())
+                        }
+                        Some(all) => all.into_iter().next().map_or(Val::Null, match_value),
+                        None => Val::opaque(at),
                     }
                 }
                 _ => Val::opaque(at),
             },
-            ("replace" | "replaceAll", None) => match (args.first(), second) {
-                (Some(Val::Regex(pattern)), Some(to)) => {
-                    replace_pattern(text, pattern, &to).map_or(Val::opaque(at), Val::str)
+            ("replace" | "replaceAll", None) => {
+                let Some(Val::Regex(rule)) = args.first() else {
+                    return Val::opaque(at);
+                };
+                let flags = self.flags_of(rule);
+                let most = if flags.contains('g') { 1_000 } else { 1 };
+                let made = Pattern::read(rule, &flags).and_then(|p| {
+                    p.replaced(text, most, |one| match (&second, args.get(1)) {
+                        (Some(to), _) => Some(pattern::filled(to, one)),
+                        (None, Some(run)) if run.is_callable() => {
+                            let mut given = vec![Val::str(&one.whole)];
+                            given.extend(
+                                one.groups
+                                    .iter()
+                                    .map(|g| g.as_ref().map_or(Val::Nothing, Val::str)),
+                            );
+                            self.call_val(run, given, at).display()
+                        }
+                        _ => None,
+                    })
+                });
+                made.map_or(Val::opaque(at), Val::str)
+            }
+            ("split", None) if matches!(args.first(), Some(Val::Regex(_))) => {
+                let Some(Val::Regex(rule)) = args.first() else {
+                    return Val::opaque(at);
+                };
+                let places =
+                    Pattern::read(rule, &self.flags_of(rule)).and_then(|p| p.places(text, 1_000));
+                match places {
+                    Some(all) if all.iter().all(|m| m.end > m.start) => {
+                        let chars: Vec<char> = text.chars().collect();
+                        let mut out = Vec::new();
+                        let mut from = 0;
+                        for one in all {
+                            out.push(Val::str(chars[from..one.start].iter().collect::<String>()));
+                            from = one.end;
+                        }
+                        out.push(Val::str(chars[from..].iter().collect::<String>()));
+                        Val::list(out)
+                    }
+                    _ => Val::opaque(at),
                 }
-                _ => Val::opaque(at),
-            },
+            }
             ("slice" | "substring" | "substr", _) => {
                 let count = text.chars().count() as i64;
                 let place = |i: i64| {
@@ -1433,11 +1581,23 @@ impl Js {
                 let place = |i: i64| (if i < 0 { i + len } else { i }).clamp(0, len) as usize;
                 let from = place(args.first().and_then(Val::as_int).unwrap_or(0));
                 let to = place(args.get(1).and_then(Val::as_int).unwrap_or(len));
-                Val::list(items.into_iter().skip(from).take(to.saturating_sub(from)).collect())
+                Val::list(
+                    items
+                        .into_iter()
+                        .skip(from)
+                        .take(to.saturating_sub(from))
+                        .collect(),
+                )
             }
             "reverse" | "toReversed" => Val::list(items.into_iter().rev().collect()),
             "sort" | "toSorted" => owner.clone(),
-            "flat" => Val::joined_list(items.iter().flat_map(|v| self.spread(v)).take(MOST_ITEMS + 1).collect()),
+            "flat" => Val::joined_list(
+                items
+                    .iter()
+                    .flat_map(|v| self.spread(v))
+                    .take(MOST_ITEMS + 1)
+                    .collect(),
+            ),
             "fill" => {
                 let with = args.first().cloned().unwrap_or(Val::Nothing);
                 Val::list(vec![with; items.len().max(1)])
@@ -1467,9 +1627,7 @@ impl Js {
                     .filter(|p| fits(p.len(), by.len()) && fits(1, p.iter().map(String::len).sum()))
                     .map_or(Val::opaque(at), |p| Val::str(p.join(&by)))
             }
-            "includes" | "has"
-                if args.first().and_then(Val::as_http) == Some(&Http::Path) =>
-            {
+            "includes" | "has" if args.first().and_then(Val::as_http) == Some(&Http::Path) => {
                 let all: Vec<Option<bool>> = items
                     .iter()
                     .filter_map(Val::as_str)
@@ -1481,6 +1639,26 @@ impl Js {
                     Val::Bool(false)
                 } else {
                     Js::boolean()
+                }
+            }
+            "includes" | "has" | "indexOf"
+                if args.first().and_then(Val::as_http) == Some(&Http::Method) =>
+            {
+                let all: Vec<Option<bool>> = items
+                    .iter()
+                    .filter(|v| v.as_str().is_some())
+                    .map(|text| self.compare(&args[0], text))
+                    .collect();
+                let known = if all.contains(&Some(true)) {
+                    Some(true)
+                } else {
+                    all.iter().all(|a| *a == Some(false)).then_some(false)
+                };
+                match known {
+                    Some(there) if name == "indexOf" => Val::Num(if there { 0.0 } else { -1.0 }),
+                    Some(there) => Val::Bool(there),
+                    None if name == "indexOf" => Js::whole_number(),
+                    None => Js::boolean(),
                 }
             }
             "includes" | "has" | "indexOf" | "findIndex" => {
@@ -1518,9 +1696,7 @@ impl Js {
             ("%global", "Object.keys" | "Object.values" | "Object.entries") => {
                 let what = name.rsplit('.').next().unwrap_or("keys");
                 match first {
-                    Some(Val::Module(id)) => {
-                        object_parts(&Val::map(self.module_map(*id)), what)
-                    }
+                    Some(Val::Module(id)) => object_parts(&Val::map(self.module_map(*id)), what),
                     Some(map @ Val::Map(m)) if !m.open.get() => object_parts(map, what),
                     Some(list @ Val::List(_)) if what == "values" => list.clone(),
                     // What it holds besides is not known, but it is a list.
@@ -1594,9 +1770,12 @@ impl Js {
             }
             (
                 "%global",
-                "Reflect.defineMetadata" | "Reflect.getMetadata" | "Reflect.getOwnMetadata"
-                | "Reflect.hasMetadata" | "Reflect.hasOwnMetadata",
-            ) => self.kept_note(name.trim_start_matches("Reflect."), &args)?,
+                "Reflect.defineMetadata"
+                | "Reflect.getMetadata"
+                | "Reflect.getOwnMetadata"
+                | "Reflect.hasMetadata"
+                | "Reflect.hasOwnMetadata",
+            ) => self.kept_note(name.trim_start_matches("Reflect."), args)?,
             ("%global", "Object.getPrototypeOf" | "Reflect.getPrototypeOf") => match first {
                 Some(Val::Inst(inst)) => Val::Class(Rc::clone(&inst.class)),
                 _ => Val::opaque(at),
@@ -1668,7 +1847,12 @@ impl Js {
                 None => Val::opaque(at),
             },
             ("%global", "RegExp") => match first {
-                Some(Val::Str(text) | Val::Regex(text)) => Val::Regex(Rc::clone(text)),
+                Some(Val::Str(text) | Val::Regex(text)) => {
+                    if let Some(flags) = args.get(1).and_then(Val::as_str) {
+                        self.keep_flags(text, &flags);
+                    }
+                    Val::Regex(Rc::clone(text))
+                }
                 _ => Val::opaque(at),
             },
             ("%global", "String") => match first {
@@ -1709,7 +1893,11 @@ impl Js {
             }
             ("%global", "Number.isInteger" | "Number.isSafeInteger" | "Number.isFinite") => {
                 if let Some(Http::Field(slot, field)) = first.and_then(Val::as_http).cloned() {
-                    let kind = if name.ends_with("Finite") { "number" } else { "integer" };
+                    let kind = if name.ends_with("Finite") {
+                        "number"
+                    } else {
+                        "integer"
+                    };
                     self.refine_unknown(slot, &field, json!({"type": kind}));
                 }
                 Js::boolean()
@@ -1721,6 +1909,34 @@ impl Js {
             },
             ("%global", "encodeURIComponent" | "decodeURIComponent") => first?.clone(),
             ("%global", "Symbol.for") => Val::str(text.unwrap_or_default()),
+            // import.meta.glob('./routes/*.ts', { eager: true })
+            ("%global", "import.meta.glob") => {
+                let nd = at?;
+                let near = |p: &str| match p.strip_prefix('/') {
+                    Some(rest) => Some(rest.to_owned()),
+                    None => clean_path(&format!("{}/{p}", dir_of(&nd.f.rel))),
+                };
+                let eager = args
+                    .get(1)
+                    .and_then(|o| o.entry("eager"))
+                    .and_then(|e| e.truthy())
+                    == Some(true);
+                let patterns = match first? {
+                    list @ Val::List(_) => list.items().iter().filter_map(Val::as_str).collect(),
+                    one => vec![one.as_str()?],
+                };
+                let mut out = Vec::new();
+                for pattern in patterns.iter().filter(|p| !p.starts_with('!')) {
+                    for file in self.project.sources.matching(&near(pattern)?)? {
+                        let module = self
+                            .load(&file)
+                            .map_or(Val::opaque(at), |m| Val::Module(m.id));
+                        let val = if eager { module } else { Val::opaque(at) };
+                        out.push((format!("/{file}"), val));
+                    }
+                }
+                Val::map(out)
+            }
             ("%global", "process.cwd") => Val::str(format!(
                 "/{}",
                 at.and_then(|n| self.project.package_of(&n.f.rel))
@@ -1743,6 +1959,9 @@ impl Js {
                 ])
             }
             ("path" | "path/posix" | "upath", _) => self.path_call(name, args, at),
+            ("glob" | "fast-glob" | "globby" | "tinyglobby" | "picoglob", _) => {
+                self.files_by_pattern(args, at)?
+            }
             ("fs" | "fs/promises" | "fs-extra" | "graceful-fs", _) => {
                 let name = name.trim_start_matches("promises.");
                 self.file_call(name, args, at)?
@@ -1804,8 +2023,16 @@ impl Js {
                 })
             }
             "relative" => {
-                let to = parts.get(1).cloned().unwrap_or_default();
-                let from = first.trim_end_matches('/');
+                let tidy = |text: &str| match clean_path(text) {
+                    Some(path) if text.starts_with('/') => format!("/{path}"),
+                    _ => text.to_owned(),
+                };
+                let to = tidy(&parts.get(1).cloned().unwrap_or_default());
+                let from = tidy(&first);
+                let from = from.trim_end_matches('/');
+                if to == from {
+                    return Val::str("");
+                }
                 match to.strip_prefix(&format!("{from}/")) {
                     Some(rest) => Val::str(rest),
                     None => Val::opaque(at),
@@ -1826,6 +2053,68 @@ impl Js {
             }
             _ => Val::opaque(at),
         }
+    }
+
+    /// glob.sync('./routes/**/*.js', { cwd }) and the packages like it.
+    fn files_by_pattern(&self, args: &[Val], at: Option<&Nd>) -> Option<Val> {
+        let options = args.iter().find(|a| matches!(a, Val::Map(_)));
+        let set = |key: &str| options.and_then(|o| o.entry(key));
+        let own = at
+            .and_then(|nd| self.project.package_of(&nd.f.rel))
+            .map(|(dir, _)| dir.clone())
+            .unwrap_or_default();
+        let (base, given) = match set("cwd").and_then(|c| c.as_str()) {
+            Some(cwd) => (clean_path(&cwd)?, true),
+            None => (own, false),
+        };
+        let mut files: Vec<String> = Vec::new();
+        let patterns: Vec<String> = args
+            .first()?
+            .items()
+            .iter()
+            .filter_map(Val::as_str)
+            .collect();
+        let patterns = if patterns.is_empty() {
+            vec![args.first()?.as_str()?]
+        } else {
+            patterns
+        };
+        let place = |pattern: &str| {
+            if pattern.starts_with('/') {
+                clean_path(pattern)
+            } else {
+                clean_path(&format!("{base}/{pattern}"))
+            }
+        };
+        for pattern in &patterns {
+            if let Some(without) = pattern.strip_prefix('!') {
+                let out = self.project.sources.matching(&place(without)?)?;
+                files.retain(|f| !out.contains(f));
+                continue;
+            }
+            // Names come back as they were asked for, from the folder given.
+            let rooted = pattern.starts_with('/')
+                || set("absolute").is_some_and(|a| a.truthy() == Some(true))
+                || !given && !base.is_empty();
+            for found in self.project.sources.matching(&place(pattern)?)? {
+                let short = found.strip_prefix(&format!("{base}/")).unwrap_or(&found);
+                let name = if rooted {
+                    format!("/{found}")
+                } else if pattern.starts_with("./") {
+                    format!("./{short}")
+                } else {
+                    short.to_owned()
+                };
+                if !files.contains(&name) {
+                    files.push(name);
+                }
+            }
+        }
+        let list = Val::list(files.iter().map(Val::str).collect());
+        if let Some(run) = args.iter().rev().find(|a| a.is_callable()) {
+            self.call_val(run, vec![Val::Null, list.clone()], at);
+        }
+        Some(list)
     }
 
     /// Listing a folder is how many projects find their route files.
@@ -1882,6 +2171,7 @@ impl Js {
                 }
                 Some(list)
             }
+            "globSync" | "glob" => self.files_by_pattern(args, at),
             "existsSync" => {
                 let rel = rel?;
                 Some(Val::Bool(
@@ -1903,7 +2193,14 @@ impl Js {
     fn dir_entry(&self, dir: &str, name: &str) -> Val {
         let full = clean_path(&format!("{dir}/{name}")).unwrap_or_default();
         let is_dir = self.project.sources.is_dir(&full);
-        let answer = |b: bool| Val::call(Val::ext("%global", &["%answer"]), vec![Val::Bool(b)], Vec::new(), None);
+        let answer = |b: bool| {
+            Val::call(
+                Val::ext("%global", &["%answer"]),
+                vec![Val::Bool(b)],
+                Vec::new(),
+                None,
+            )
+        };
         Val::map(vec![
             ("name".to_owned(), Val::str(name)),
             ("isDirectory".to_owned(), answer(is_dir)),
@@ -2055,52 +2352,54 @@ fn plain_escapes(text: &str) -> String {
     out
 }
 
-/// Replacing with the few patterns used to turn file names into paths.
-fn replace_pattern(text: &str, pattern: &str, to: &str) -> Option<String> {
-    let ends = pattern.ends_with('$');
-    let starts = pattern.starts_with('^');
-    let core = pattern.trim_start_matches('^').trim_end_matches('$');
-    // An alternative of plain endings, such as \.(js|ts).
-    let mut plain: Vec<String> = Vec::new();
-    if let Some((head, rest)) = core.split_once('(') {
-        let (inner, tail) = rest.split_once(')')?;
-        if !tail.is_empty() {
-            return None;
-        }
-        for one in inner.trim_start_matches("?:").split('|') {
-            plain.push(format!("{head}{one}"));
-        }
-    } else if let Some((head, rest)) = core.split_once('[') {
-        // \.[jt]s
-        let (inner, tail) = rest.split_once(']')?;
-        for c in inner.chars() {
-            plain.push(format!("{head}{c}{tail}"));
-        }
-    } else {
-        plain.push(core.to_owned());
+/// What match() and exec() give: the text, the groups and their names.
+fn match_value(one: Match) -> Val {
+    let group = |g: &Option<String>| g.as_ref().map_or(Val::Nothing, Val::str);
+    let mut out = vec![
+        ("0".to_owned(), Val::str(&one.whole)),
+        ("index".to_owned(), Val::Num(one.start as f64)),
+    ];
+    for (i, text) in one.groups.iter().enumerate() {
+        out.push(((i + 1).to_string(), group(text)));
     }
-    let mut words = Vec::new();
-    for one in plain {
-        let one = one.replace("\\.", ".").replace("\\/", "/").replace("\\-", "-");
-        if one.contains(['\\', '*', '+', '?', '[', '(', '|']) {
-            return None;
+    let named = one
+        .names
+        .iter()
+        .map(|(name, i)| (name.clone(), group(&one.groups[*i])))
+        .collect();
+    out.push(("groups".to_owned(), Val::map(named)));
+    Val::map(out)
+}
+
+/// The result of a regular expression that fits a text nobody knows.
+fn groups_of(rule: &str) -> Val {
+    let text = || Val::shaped(json!({"type": "string"}));
+    let mut out = vec![("0".to_owned(), text())];
+    let mut named = Vec::new();
+    let mut at = 0;
+    while let Some(next) = rule[at..].find('(').map(|i| at + i) {
+        let escaped = rule[..next]
+            .chars()
+            .rev()
+            .take_while(|c| *c == '\\')
+            .count()
+            % 2
+            == 1;
+        let inner = &rule[next + 1..];
+        let name = inner
+            .strip_prefix("?<")
+            .filter(|n| !n.starts_with(['=', '!']))
+            .and_then(|n| n.split_once('>'))
+            .map(|(n, _)| n);
+        if !escaped && (name.is_some() || !inner.starts_with('?')) {
+            out.push((out.len().to_string(), text()));
+            named.extend(name.map(|n| (n.to_owned(), text())));
         }
-        words.push(one);
+        at = next + 1;
     }
-    for word in words.iter().filter(|w| !w.is_empty()) {
-        if ends {
-            if let Some(stem) = text.strip_suffix(word.as_str()) {
-                return Some(format!("{stem}{to}"));
-            }
-        } else if starts {
-            if let Some(rest) = text.strip_prefix(word.as_str()) {
-                return Some(format!("{to}{rest}"));
-            }
-        } else if text.contains(word.as_str()) {
-            return Some(text.replacen(word.as_str(), to, 1));
-        }
-    }
-    Some(text.to_owned())
+    out.push(("index".to_owned(), Js::whole_number()));
+    out.push(("groups".to_owned(), Val::map(named)));
+    Val::map(out)
 }
 
 /// What a value was written as, for a remark.

@@ -15,6 +15,7 @@ use crate::langs::oo::handler::{
 };
 use crate::langs::oo::ir::*;
 use crate::langs::oo::program::{Program, Scope};
+use crate::langs::oo::room::Inside;
 use crate::langs::oo::routes::{text, Dialect, Login, Web};
 use crate::langs::oo::schema::{is_file, is_simple, problem, unwrap};
 use crate::langs::oo::status::{status_named, status_of};
@@ -710,6 +711,9 @@ fn spread(
 ) {
     for (class, of) in vm.prog.lineage(ty) {
         let Some(scope) = vm.prog.scope_of(&class) else {
+            continue;
+        };
+        let Some(_inside) = Inside::enter(&class) else {
             continue;
         };
         let bound = Program::bind(&class, &of);

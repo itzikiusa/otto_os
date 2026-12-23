@@ -8,13 +8,25 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use super::builtin;
+use super::collect;
 use super::ir::*;
 use super::program::{Program, Scope};
+use super::reflect;
+use super::room::{at, spent, too_deep, too_long};
 use super::schema::{is_list, is_number, unwrap};
+use crate::langs::script::out_of_stack;
 
 const MAX_STEPS: u32 = 6_000_000;
+/// Those of a statement that no other code runs, with all it calls.
+const RUN_STEPS: u32 = 500_000;
+/// The longest all runs may take together. What is left then stays unknown.
+const MAX_TIME: Duration = Duration::from_secs(20);
+/// Those of a call that has no part in adding routes: it is only run for the
+/// value it gives, such as a path.
+const ASIDE_STEPS: u32 = 10_000;
 const MAX_DEPTH: usize = 40;
 /// Most items of one list that are gone through.
 const MAX_ITEMS: usize = 400;
@@ -73,6 +85,14 @@ pub(crate) enum Code {
     Func(Rc<Func>),
 }
 
+/// The code that takes part in adding routes.
+#[derive(Default)]
+pub(crate) struct Adding {
+    pub funcs: HashSet<*const Func>,
+    /// Classes whose fields or first statements do.
+    pub classes: HashSet<String>,
+}
+
 pub(crate) struct Closure {
     pub code: Code,
     pub frame: Frame,
@@ -119,10 +139,13 @@ impl Env {
     }
 
     pub fn get(&self, name: &str) -> Option<Val> {
-        if let Some(v) = self.vars.borrow().get(name) {
-            return Some(v.clone());
+        let mut at = self;
+        loop {
+            if let Some(v) = at.vars.borrow().get(name) {
+                return Some(v.clone());
+            }
+            at = at.up.as_ref()?;
         }
-        self.up.as_ref().and_then(|u| u.get(name))
     }
 
     pub fn put(&self, name: &str, val: Val) {
@@ -132,18 +155,100 @@ impl Env {
     /// Change a variable where it was declared. In a branch that may not run the
     /// value from before stays possible.
     fn set(&self, name: &str, val: Val, level: u32) -> bool {
-        let old = self.vars.borrow().get(name).cloned();
-        match old {
-            Some(old) if level > self.level && !matches!(old, Val::Null) => {
-                self.put(name, Val::any(vec![old, val]));
-                true
+        let mut at = self;
+        loop {
+            let old = at.vars.borrow().get(name).cloned();
+            match (old, &at.up) {
+                (Some(old), _) => {
+                    let open = level > at.level && !matches!(old, Val::Null);
+                    let val = if open { Val::any(vec![old, val]) } else { val };
+                    at.put(name, val);
+                    return true;
+                }
+                (None, Some(up)) => at = up,
+                (None, None) => return false,
             }
-            Some(_) => {
-                self.put(name, val);
-                true
-            }
-            None => self.up.as_ref().is_some_and(|u| u.set(name, val, level)),
         }
+    }
+}
+
+/// Values that are let go later. A value may hold another one that holds the next,
+/// as many as the code had steps, and each would need stack of its own.
+enum Held {
+    Val(Val),
+    Env(Rc<Env>),
+    Rets(Rc<RefCell<Vec<Val>>>),
+}
+
+thread_local! {
+    static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep what something held for later when the stack is used up, else let go what
+/// was kept.
+fn let_go(held: impl FnOnce() -> Vec<Held>) {
+    if out_of_stack() {
+        let held = held();
+        HELD.with_borrow_mut(|all| all.extend(held));
+    } else {
+        let_all_go();
+    }
+}
+
+/// Let go every value that was kept for later.
+pub(super) fn let_all_go() {
+    while let Some(next) = HELD.with_borrow_mut(Vec::pop) {
+        match next {
+            Held::Val(val) => drop(val),
+            Held::Env(env) => drop(env),
+            Held::Rets(rets) => drop(rets),
+        }
+    }
+}
+
+impl Drop for Sym {
+    fn drop(&mut self) {
+        let_go(|| {
+            let args = std::mem::take(&mut self.args).into_iter().map(|(_, v)| v);
+            self.recv
+                .take()
+                .into_iter()
+                .chain(args)
+                .map(Held::Val)
+                .collect()
+        });
+    }
+}
+
+impl Drop for Obj {
+    fn drop(&mut self) {
+        let_go(|| {
+            let fields = std::mem::take(self.fields.get_mut());
+            fields.into_values().map(Held::Val).collect()
+        });
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let_go(|| {
+            let vars = std::mem::take(self.vars.get_mut()).into_values();
+            let up = self.up.take().map(Held::Env);
+            vars.map(Held::Val).chain(up).collect()
+        });
+    }
+}
+
+impl Drop for Closure {
+    fn drop(&mut self) {
+        let_go(|| {
+            let this = std::mem::take(&mut self.frame.this).into_iter();
+            let env = std::mem::take(&mut self.frame.env);
+            let rets = std::mem::take(&mut self.frame.rets);
+            this.map(Held::Val)
+                .chain([Held::Env(env), Held::Rets(rets)])
+                .collect()
+        });
     }
 }
 
@@ -285,6 +390,8 @@ pub(crate) trait Host {
     }
     /// A class of the program hands these arguments to its library parent.
     fn based(&mut self, _vm: &Vm<'_>, _frame: &Frame, _parent: &Type, _args: &Args) {}
+    /// A value went where it cannot be followed.
+    fn lost(&mut self, _val: &Val) {}
     fn thrown(&mut self, _vm: &Vm<'_>, _val: &Val, _line: u32) {}
     /// A function was not run because it does not see the request.
     fn skipped(&mut self, _vm: &Vm<'_>, _func: &Rc<Func>, _on: &Type) {}
@@ -315,12 +422,24 @@ pub(crate) enum Target {
 pub(crate) struct Vm<'p> {
     pub prog: &'p Program,
     steps: Cell<u32>,
+    /// Where the steps of the current run end, and those of all runs.
+    limit: Cell<u32>,
+    total: Cell<u32>,
+    began: Instant,
+    /// Whether a run is going on.
+    busy: Cell<bool>,
+    /// While routes are set up: the functions that may add some.
+    pub adding: RefCell<Option<Adding>>,
+    /// Whether what runs has no part in that.
+    aside: Cell<bool>,
     stack: RefCell<Vec<*const Func>>,
     /// Functions that ran, so that a root is not run on its own again.
     pub ran: RefCell<HashSet<*const Func>>,
+    /// Classes an object was made of.
+    pub made: RefCell<HashSet<String>>,
     /// Fields whose first value was worked out.
     pub worked_out: RefCell<HashSet<*const Field>>,
-    statics: RefCell<HashMap<String, Val>>,
+    pub(super) statics: RefCell<HashMap<String, Val>>,
     level: Cell<u32>,
     /// Inside a handler: a function that does not see the request is not run,
     /// its declared result is enough.
@@ -363,6 +482,9 @@ impl Val {
 
     /// Text of a string, a number or the last name of a library constant.
     pub fn word(&self) -> Option<String> {
+        if spent() {
+            return None;
+        }
         match self {
             Val::Str(s) => Some(s.clone()),
             Val::Int(n) => Some(n.to_string()),
@@ -414,8 +536,31 @@ impl Val {
         }
     }
 
+    /// Lists and maps inside each other. Copying the value copies them all.
+    fn inner_lists(&self) -> u32 {
+        let of = |v: &Val| match v {
+            Val::List(_) | Val::Any(_) | Val::Map(_) => v.inner_lists().saturating_add(1),
+            _ => 0,
+        };
+        match self {
+            Val::List(list) | Val::Any(list) => list.iter().map(of).fold(0, u32::saturating_add),
+            Val::Map(map) => map.iter().map(|(_, v)| of(v)).fold(0, u32::saturating_add),
+            _ => 0,
+        }
+    }
+
     /// Several possible values as one.
-    pub fn any(mut list: Vec<Val>) -> Val {
+    pub fn any(list: Vec<Val>) -> Val {
+        let mut list: Vec<Val> = list
+            .into_iter()
+            .flat_map(|v| match v {
+                Val::Any(inner) => inner,
+                other => vec![other],
+            })
+            .collect();
+        if list.len() > MAX_ITEMS {
+            return Val::Unknown;
+        }
         let known: Vec<Val> = list
             .iter()
             .filter(|v| !matches!(v, Val::Unknown))
@@ -432,13 +577,29 @@ impl Val {
     }
 }
 
+/// The constructor for so many arguments; the ones left out have a default.
+fn constructor(class: &Class, count: usize) -> Option<Rc<Func>> {
+    let fits = |c: &&Rc<Func>| {
+        c.params.len() > count && c.params[count..].iter().all(|p| p.default.is_some())
+    };
+    let same = class.ctors.iter().find(|c| c.params.len() == count);
+    same.or_else(|| class.ctors.iter().find(fits)).cloned()
+}
+
 impl<'p> Vm<'p> {
     pub fn new(prog: &'p Program) -> Self {
         Self {
             prog,
             steps: Cell::new(0),
+            limit: Cell::new(RUN_STEPS),
+            total: Cell::new(MAX_STEPS),
+            began: Instant::now(),
+            busy: Cell::new(false),
+            adding: RefCell::new(None),
+            aside: Cell::new(false),
             stack: RefCell::new(Vec::new()),
             ran: RefCell::new(HashSet::new()),
+            made: RefCell::new(HashSet::new()),
             worked_out: RefCell::new(HashSet::new()),
             statics: RefCell::new(HashMap::new()),
             level: Cell::new(0),
@@ -446,9 +607,54 @@ impl<'p> Vm<'p> {
         }
     }
 
-    /// Whether the limit on work was reached.
-    pub fn exhausted(&self) -> bool {
-        self.steps.get() >= MAX_STEPS
+    /// Whether the limit on the work of one run was reached.
+    fn exhausted(&self) -> bool {
+        self.steps.get() >= self.limit.get()
+    }
+
+    /// Whether a function may add routes, as far as that was found out.
+    fn adds(&self, func: *const Func) -> bool {
+        let adding = self.adding.borrow();
+        adding.as_ref().is_none_or(|all| all.funcs.contains(&func))
+    }
+
+    /// The same for making an object of a class.
+    fn makes(&self, ty: &Type) -> bool {
+        let adding = self.adding.borrow();
+        let Some(all) = adding.as_ref() else {
+            return true;
+        };
+        self.prog.line(ty).iter().any(|(c, _)| {
+            all.classes.contains(&c.fq)
+                || c.ctors.iter().any(|f| all.funcs.contains(&Rc::as_ptr(f)))
+        })
+    }
+
+    /// Run code that may have no part in adding routes: then it gets few steps.
+    /// Gives whether they were not enough.
+    fn beside(&self, takes_part: bool, work: impl FnOnce()) -> bool {
+        if takes_part || self.aside.get() || !self.busy.get() {
+            work();
+            return false;
+        }
+        let limit = self.limit.get();
+        let own = self.steps.get().saturating_add(ASIDE_STEPS);
+        if own >= limit {
+            work();
+            return false;
+        }
+        self.limit.set(own);
+        self.aside.set(true);
+        work();
+        self.aside.set(false);
+        let cut = self.exhausted();
+        self.limit.set(limit);
+        cut
+    }
+
+    /// The code that sets routes up is done: what comes next has work of its own.
+    pub fn refill(&self) {
+        self.total.set(self.steps.get().saturating_add(MAX_STEPS));
     }
 
     pub fn resolve(&self, ty: &Type, frame: &Frame) -> Type {
@@ -461,8 +667,8 @@ impl<'p> Vm<'p> {
         let mut out = Vec::new();
         for v in frame.this.iter().rev() {
             if let Val::Obj(o) = v {
-                for (class, ty) in self.prog.lineage(&o.ty) {
-                    out.extend(Program::bind(&class, &ty));
+                for (class, ty) in self.prog.line(&o.ty).iter() {
+                    out.extend(Program::bind(class, ty));
                 }
             }
         }
@@ -572,7 +778,13 @@ impl<'p> Vm<'p> {
                                 self.construct(host, frame, &ty, &s.args, s.line)
                             }
                             // A call into a library: its result has the declared type.
-                            Val::Sym(ref s) if s.is_call && self.is_data(&ty) => Val::Typed(ty),
+                            Val::Sym(ref s)
+                                if s.is_call
+                                    && (self.is_data(&ty)
+                                        || self.prog.class(&ty.name).is_some()) =>
+                            {
+                                Val::Typed(ty)
+                            }
                             other => other,
                         };
                     }
@@ -649,6 +861,7 @@ impl<'p> Vm<'p> {
         let mut out = match val {
             Val::List(list) => list.clone(),
             Val::Any(list) if list.iter().all(|v| matches!(v, Val::Obj(_))) => list.clone(),
+            Val::Map(map) if !self.shallow.get() => collect::pairs_of(map),
             other => {
                 let item = ty.cloned().or_else(|| {
                     self.type_of(other).and_then(|t| {
@@ -674,8 +887,32 @@ impl<'p> Vm<'p> {
 
     /// The value of an expression and whether it always leaves the function.
     fn flow(&self, host: &mut dyn Host, frame: &Frame, e: &Expr) -> (Val, bool) {
+        if self.busy.get() {
+            return self.step(host, frame, e);
+        }
+        // One statement whose calls lead through half the program leaves the
+        // others their share of the work.
+        at(&frame.scope.unit.file, e.line);
+        let start = self.steps.get();
+        if start < self.total.get() && self.began.elapsed() > MAX_TIME {
+            self.total.set(start);
+            too_long(&frame.scope.unit.file, e.line);
+        }
+        self.limit
+            .set(start.saturating_add(RUN_STEPS).min(self.total.get()));
+        self.busy.set(true);
+        let out = self.step(host, frame, e);
+        self.busy.set(false);
+        // Said once when there is no work left for anything.
+        if start < self.total.get() && self.exhausted() {
+            too_long(&frame.scope.unit.file, e.line);
+        }
+        out
+    }
+
+    fn step(&self, host: &mut dyn Host, frame: &Frame, e: &Expr) -> (Val, bool) {
         self.steps.set(self.steps.get() + 1);
-        if self.exhausted() {
+        if self.exhausted() || too_deep(&frame.scope.unit.file, e.line) {
             return (Val::Unknown, false);
         }
         let val = match &*e.ex {
@@ -707,14 +944,22 @@ impl<'p> Vm<'p> {
                 );
             }
             Ex::Pick(subject, list) => {
-                if let Some(s) = subject {
-                    self.eval(host, frame, s);
+                let on = subject.as_ref().map(|s| self.eval(host, frame, s));
+                if let Some(one) = self.chosen(host, frame, on.as_ref(), list) {
+                    return self.branches(host, frame, vec![&one.body], true);
                 }
                 let whole = subject.is_none();
-                return self.branches(host, frame, list.iter().collect(), whole);
+                let list = list.iter().map(|b| &b.body).collect();
+                return self.branches(host, frame, list, whole);
             }
             Ex::Else(left, right) => {
                 let left = self.eval(host, frame, left).present();
+                if matches!(
+                    left,
+                    Val::Str(_) | Val::Int(_) | Val::Bool(_) | Val::Type(_)
+                ) {
+                    return (left, false);
+                }
                 host.fork(true);
                 self.level.set(self.level.get() + 1);
                 let (right, ended) = self.flow(host, frame, right);
@@ -755,7 +1000,44 @@ impl<'p> Vm<'p> {
             }
             _ => self.value(host, frame, e),
         };
+        // Each step may put a list around the last value: that is work as well.
+        self.steps
+            .set(self.steps.get().saturating_add(val.inner_lists()));
         (val, false)
+    }
+
+    /// The branch that is certainly taken. Only asked while routes are set up.
+    fn chosen<'b>(
+        &self,
+        host: &mut dyn Host,
+        frame: &Frame,
+        on: Option<&Val>,
+        list: &'b [Branch],
+    ) -> Option<&'b Branch> {
+        let known = on.is_none_or(|v| matches!(v, Val::Str(_) | Val::Int(_) | Val::Bool(_)));
+        if self.shallow.get() || !known {
+            return None;
+        }
+        let mut left = None;
+        for branch in list {
+            let labels = branch.labels.as_ref()?;
+            if labels.is_empty() {
+                left = Some(branch);
+            }
+            for label in labels {
+                let fits = match (on, self.eval(host, frame, label)) {
+                    (Some(Val::Str(a)), Val::Str(b)) => *a == b,
+                    (Some(Val::Int(a)), Val::Int(b)) => *a == b,
+                    (Some(Val::Bool(a)), Val::Bool(b)) => *a == b,
+                    (None, Val::Bool(fits)) => fits,
+                    _ => return None,
+                };
+                if fits {
+                    return Some(branch);
+                }
+            }
+        }
+        left
     }
 
     fn branches(
@@ -813,7 +1095,7 @@ impl<'p> Vm<'p> {
                         Piece::Hole(h) => match self.eval(host, frame, h) {
                             Val::Str(s) => out.push_str(&s),
                             Val::Int(n) => out.push_str(&n.to_string()),
-                            other => match other.word().filter(|_| matches!(other, Val::Obj(_))) {
+                            other => match self.said(host, &other) {
                                 Some(w) => out.push_str(&w),
                                 None => known = false,
                             },
@@ -888,7 +1170,19 @@ impl<'p> Vm<'p> {
                 }
             }
             Ex::Ref(target, name) => self.reference(host, frame, target.as_ref(), name, line),
-            Ex::TypeOf(ty) => Val::Type(self.resolve(ty, frame)),
+            Ex::TypeOf(ty) => {
+                let ty = self.resolve(ty, frame);
+                // A type parameter nobody has given yet.
+                let mut letters = ty.name.chars();
+                let open = letters.next() == Some('T')
+                    && letters.next().is_none_or(char::is_uppercase)
+                    && self.prog.class(&ty.name).is_none();
+                if open {
+                    Val::Typed(Type::plain("Type"))
+                } else {
+                    Val::Type(ty)
+                }
+            }
             Ex::List(list) => Val::List(list.iter().map(|v| self.eval(host, frame, v)).collect()),
             Ex::Object(fields) => {
                 let fields: Vec<(String, Val)> = fields
@@ -947,6 +1241,11 @@ impl<'p> Vm<'p> {
         right: Val,
         line: u32,
     ) -> Val {
+        if !self.shallow.get() {
+            if let Some(sure) = reflect::decided(&left, op, &right) {
+                return Val::Bool(sure);
+            }
+        }
         match (op, &left, &right) {
             ("+", Val::Str(a), Val::Str(b)) => Val::Str(format!("{a}{b}")),
             ("+", Val::Str(a), Val::Int(b)) => Val::Str(format!("{a}{b}")),
@@ -960,6 +1259,14 @@ impl<'p> Vm<'p> {
                 out.push((*b).clone());
                 Val::List(out)
             }
+            ("+", Val::Str(a), Val::Obj(_)) => match self.said(host, &right) {
+                Some(b) => Val::Str(format!("{a}{b}")),
+                None => Val::Typed(Type::plain("String")),
+            },
+            ("+", Val::Obj(_), Val::Str(b)) => match self.said(host, &left) {
+                Some(a) => Val::Str(format!("{a}{b}")),
+                None => Val::Typed(Type::plain("String")),
+            },
             ("to", _, _) => Val::List(vec![left, right]),
             ("==" | "!=", Val::Str(a), Val::Str(b)) => Val::Bool((a == b) == (op == "==")),
             (">>", _, _) if frame.scope.unit.is_fsharp() => {
@@ -1009,6 +1316,17 @@ impl<'p> Vm<'p> {
         if op != "=" {
             let left = self.eval(host, frame, target);
             let right = self.eval(host, frame, value);
+            // Kotlin: `routes += route`.
+            if op == "+=" && !matches!(left, Val::List(_)) {
+                let args = vec![(None, right.clone())];
+                let named = match right {
+                    Val::List(_) => ("addAll", &args),
+                    _ => ("add", &args),
+                };
+                if let Some(v) = self.grown(host, frame, (target, &left), named, line) {
+                    return v;
+                }
+            }
             if let Some(v) = host.infix(self, frame, &left, op, &right, line) {
                 return v;
             }
@@ -1021,7 +1339,14 @@ impl<'p> Vm<'p> {
         val
     }
 
-    fn store(&self, host: &mut dyn Host, frame: &Frame, target: &Expr, val: Val, line: u32) {
+    pub(super) fn store(
+        &self,
+        host: &mut dyn Host,
+        frame: &Frame,
+        target: &Expr,
+        val: Val,
+        line: u32,
+    ) {
         match &*target.ex {
             Ex::Name(name) => {
                 if frame.env.set(name, val.clone(), self.level.get()) {
@@ -1038,7 +1363,8 @@ impl<'p> Vm<'p> {
                     return;
                 }
                 let on = frame.this.last().cloned().unwrap_or(Val::Unknown);
-                if !host.set(self, frame, &Target::Member(on, name.clone()), &val, line) {
+                let taken = host.set(self, frame, &Target::Member(on, name.clone()), &val, line);
+                if !taken && !self.kept(host, frame, target, &val, line) {
                     frame.env.put(name, val);
                 }
             }
@@ -1048,12 +1374,20 @@ impl<'p> Vm<'p> {
                     o.fields.borrow_mut().insert(name.clone(), val);
                     return;
                 }
+                if self.keep_static(&on, name, &val) {
+                    return;
+                }
                 host.set(self, frame, &Target::Member(on, name.clone()), &val, line);
             }
             Ex::Index(on, at) => {
                 let on = self.eval(host, frame, on);
                 let at: Vec<Val> = at.iter().map(|a| self.eval(host, frame, a)).collect();
-                host.set(self, frame, &Target::Index(on, at), &val, line);
+                if !host.set(self, frame, &Target::Index(on, at), &val, line) {
+                    self.kept(host, frame, target, &val, line);
+                }
+            }
+            Ex::Call(_) => {
+                self.kept(host, frame, target, &val, line);
             }
             _ => {}
         }
@@ -1064,6 +1398,12 @@ impl<'p> Vm<'p> {
     fn name(&self, host: &mut dyn Host, frame: &Frame, name: &str, line: u32) -> Val {
         if let Some(v) = frame.env.get(name) {
             return v;
+        }
+        // C#: `T.Map(app)` with a type parameter of the function.
+        if frame.scope.unit.tongue == Tongue::CSharp {
+            if let Some(v) = frame.env.get(&format!("<{name}")) {
+                return v;
+            }
         }
         for this in frame.this.iter().rev() {
             match this {
@@ -1305,18 +1645,30 @@ impl<'p> Vm<'p> {
                                     .filter(|_| class.tongue == Tongue::CSharp)?;
                                 Some(self.method_value(recv, &m))
                             })
+                            .or_else(|| reflect::of_type(self, t, name))
                             .unwrap_or(Val::Unknown),
                     },
                     None if matches!(name, "java" | "javaObjectType" | "kotlin") => recv.clone(),
                     None if matches!(name, "Name" | "simpleName") => Val::str(t.simple()),
+                    // The class around the statements of a C# program.
+                    None if name == "Assembly" && t.name == "Program" => {
+                        Val::Host(reflect::ASSEMBLY, 0)
+                    }
                     None => self.symbol(recv, name, line),
                 }
             }
             Val::Obj(_) | Val::Typed(_) => self.field(host, recv, name, line),
-            Val::Map(map) => map
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(Val::Unknown, |(_, v)| v.clone()),
+            Val::Map(map) => {
+                let part = map.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
+                let own = || {
+                    let known = !self.shallow.get();
+                    known.then(|| collect::property(recv, name)).flatten()
+                };
+                part.or_else(own).unwrap_or(Val::Unknown)
+            }
+            Val::List(_) if !self.shallow.get() => {
+                collect::property(recv, name).unwrap_or(Val::Unknown)
+            }
             Val::Any(list) => Val::any(
                 list.iter()
                     .map(|v| self.member(host, v, name, line))
@@ -1327,8 +1679,48 @@ impl<'p> Vm<'p> {
                 Val::Typed(Type::plain("int"))
             }
             Val::Str(_) if matches!(name, "length" | "Length") => Val::Typed(Type::plain("int")),
+            Val::Fn(_) | Val::Host(..) => reflect::member(self, recv, name).unwrap_or(Val::Unknown),
             _ => Val::Unknown,
         }
+    }
+
+    /// What the class below hands to a parameter of a parent's constructor, for an
+    /// object that injection made: no constructor ran.
+    fn handed(
+        &self,
+        host: &mut dyn Host,
+        this: &Val,
+        parent: &Rc<Class>,
+        name: &str,
+    ) -> Option<Val> {
+        let Val::Obj(o) = this else { return None };
+        let line = self.prog.line(&o.ty);
+        let at = line.iter().position(|(c, _)| c.fq == parent.fq)?;
+        let below = line[..at].iter().rev().find(|(c, _)| {
+            let scope = self.prog.scope_of(c);
+            scope.is_some_and(|s| {
+                let mut all = c.parents.iter();
+                all.any(|p| {
+                    self.prog
+                        .parent_class(c, p, &s)
+                        .is_some_and(|p| p.fq == parent.fq)
+                })
+            })
+        });
+        let (below, _) = below?;
+        let place = |params: &[Param]| params.iter().position(|p| p.name == name);
+        let i = parent.ctors.iter().find_map(|c| place(&c.params));
+        let i = i.or_else(|| {
+            let mut given = parent.fields.iter().filter(|f| f.param);
+            given.position(|f| f.name == name)
+        })?;
+        let args = &below.super_args;
+        let arg = args
+            .iter()
+            .find(|a| a.name.as_deref() == Some(name))
+            .or_else(|| args.get(i).filter(|a| a.name.is_none()))?;
+        let frame = Frame::new(self.prog.scope_of(below)?, vec![this.clone()]);
+        Some(self.eval(host, &frame, &arg.value))
     }
 
     fn symbol(&self, recv: &Val, name: &str, line: u32) -> Val {
@@ -1375,7 +1767,14 @@ impl<'p> Vm<'p> {
                 };
                 o.fields.borrow_mut().insert(name.to_owned(), Val::Unknown);
                 let frame = Frame::new(scope, vec![recv.clone()]);
-                let val = self.field_value(host, &frame, field);
+                let handed = match field.param && field.init.is_none() {
+                    true => self.handed(host, recv, &class, name),
+                    false => None,
+                };
+                let val = match handed {
+                    Some(val) => val,
+                    None => self.field_value(host, &frame, field),
+                };
                 o.fields.borrow_mut().insert(name.to_owned(), val.clone());
                 return val;
             }
@@ -1524,6 +1923,12 @@ impl<'p> Vm<'p> {
             }
         }
         let args = self.args(host, frame, &call.args);
+        if let (Some(target), Some(on)) = (&call.recv, &recv) {
+            let named = (call.name.as_str(), &args);
+            if let Some(v) = self.grown(host, frame, (target, on), named, line) {
+                return v;
+            }
+        }
         self.call_on(host, frame, recv.as_ref(), call, &args, line)
     }
 
@@ -1580,13 +1985,28 @@ impl<'p> Vm<'p> {
                         _ => continue,
                     };
                     if let Some((m, at)) = self.prog.find_method(&ty, name, args.len()) {
+                        // `with(boats) { register() }` where the class has
+                        // `fun Route.register()`: the route is further out.
+                        let is_other = |v: &&Val| match (*v, this) {
+                            (Val::Obj(a), Val::Obj(b)) => !Rc::ptr_eq(a, b),
+                            (v, this) => !std::ptr::eq(v, this),
+                        };
+                        let outer = m
+                            .receiver
+                            .as_ref()
+                            .and_then(|_| frame.this.iter().rev().find(is_other));
+                        if let Some(outer) = outer {
+                            let on = vec![this.clone(), outer.clone()];
+                            let declared = self.result_type(&m, &at);
+                            return self.apply(host, &m, on, args.clone(), &types, declared);
+                        }
                         return self.call_method(host, &m, this, &at, args.clone(), &types);
                     }
-                    if let Val::Obj(o) = this {
-                        let held = o.fields.borrow().get(name).cloned();
-                        if let Some(v @ Val::Fn(_)) = held {
-                            return self.invoke(host, &v, args.clone());
-                        }
+                    if let Some((v, on)) = self.held(host, this, name, args) {
+                        return match on {
+                            true => self.invoke_with(host, &v, args.clone()),
+                            false => self.invoke_here(host, frame, &v, args.clone()),
+                        };
                     }
                 }
                 if let Some(class) = &frame.scope.class {
@@ -1616,7 +2036,8 @@ impl<'p> Vm<'p> {
                     let this = f.receiver.as_ref().and_then(|_| frame.this.last().cloned());
                     return self.call_func_typed(host, &f, this, args.clone(), &types);
                 }
-                if let Some(class) = self.prog.find_class(name, &frame.scope) {
+                let called = Type::of(name, types.clone());
+                if let Some(class) = self.prog.type_class(&called, &frame.scope) {
                     let ty = Type::of(&class.fq, types);
                     return self.construct(host, frame, &ty, args, line);
                 }
@@ -1658,11 +2079,11 @@ impl<'p> Vm<'p> {
                     if let Some((m, at)) = self.prog.find_method(ty, name, args.len()) {
                         return self.dispatch(host, &m, on, &at, args, &types);
                     }
-                    if let Val::Obj(o) = on {
-                        let held = o.fields.borrow().get(name).cloned();
-                        if let Some(v @ Val::Fn(_)) = held {
-                            return self.invoke(host, &v, args.clone());
-                        }
+                    if let Some((v, on)) = self.held(host, on, name, args) {
+                        return match on {
+                            true => self.invoke_with(host, &v, args.clone()),
+                            false => self.invoke(host, &v, args.clone()),
+                        };
                     }
                 }
                 let found = self.pick(
@@ -1722,6 +2143,37 @@ impl<'p> Vm<'p> {
             is_call: true,
             line,
         }))
+    }
+
+    /// Code an object holds in a field, and whether the first argument is its
+    /// receiver: `val routes: Router.() -> Unit` is called as `routes(router)` too.
+    fn held(
+        &self,
+        host: &mut dyn Host,
+        this: &Val,
+        name: &str,
+        args: &Args,
+    ) -> Option<(Val, bool)> {
+        let Val::Obj(o) = this else { return None };
+        let known = o.fields.borrow().get(name).cloned();
+        let ty = self
+            .prog
+            .find_field(&o.ty, name)
+            .and_then(|(class, i, _)| class.fields[i].ty.clone());
+        let ty = ty.filter(|t| t.name.starts_with("fn"));
+        let val = match known {
+            Some(v) => v,
+            None if ty.is_some() => self.field(host, this, name, 0),
+            None => return None,
+        };
+        // The receiver and the result are among the parts of the type.
+        let on = ty.is_some_and(|t| t.name == "fn." && args.len() + 1 == t.args.len());
+        matches!(val, Val::Fn(_)).then_some((val, on))
+    }
+
+    fn invoke_with(&self, host: &mut dyn Host, target: &Val, mut args: Args) -> Val {
+        let (_, on) = args.remove(0);
+        self.invoke_on(host, target, on, args)
     }
 
     /// A library function that takes code runs it, some time and perhaps never.
@@ -1872,7 +2324,7 @@ impl<'p> Vm<'p> {
                     };
                     w.simple() == t.simple()
                         || f.generics.contains(&w.name)
-                        || self.prog.lineage(t).iter().any(|(c, _)| c.fq == w.name)
+                        || self.prog.line(t).iter().any(|(c, _)| c.fq == w.name)
                         || matches!(w.simple(), "Any" | "object")
                 }
                 _ => true,
@@ -2059,8 +2511,9 @@ impl<'p> Vm<'p> {
         };
         let mut frame = Frame::new(scope, this);
         frame.env = Rc::new(Env {
+            vars: RefCell::default(),
+            up: None,
             level: self.level.get(),
-            ..Env::default()
         });
         for (name, ty) in func.generics.iter().zip(types) {
             frame.env.put(&format!("<{name}"), Val::Type(ty.clone()));
@@ -2069,9 +2522,16 @@ impl<'p> Vm<'p> {
         self.ran.borrow_mut().insert(key);
         self.stack.borrow_mut().push(key);
         host.enter();
-        self.run(host, &frame, body);
+        let sees = frame.this.iter().any(Val::has_host)
+            || frame.env.vars.borrow().values().any(Val::matters);
+        let cut = self.beside(sees || self.adds(key), || {
+            self.run(host, &frame, body);
+        });
         host.leave();
         self.stack.borrow_mut().pop();
+        if cut {
+            return typed(&declared);
+        }
         let rets = frame.rets.take();
         let val = Val::any(rets);
         match val {
@@ -2188,6 +2648,9 @@ impl<'p> Vm<'p> {
             }
             // `ctx::json`: a method of something the framework reader made.
             Val::Sym(s) if !s.is_call => {
+                if let Some(v) = self.unbound(host, s, &args) {
+                    return v;
+                }
                 let (Some(recv), Some(unit)) = (&s.recv, self.prog.units.first()) else {
                     return Val::Unknown;
                 };
@@ -2205,7 +2668,9 @@ impl<'p> Vm<'p> {
                     args: &args,
                     line: s.line,
                 };
-                host.call(self, &frame, &call).unwrap_or(Val::Unknown)
+                host.call(self, &frame, &call)
+                    .or_else(|| reflect::call(self, host, &call))
+                    .unwrap_or(Val::Unknown)
             }
             _ => Val::Unknown,
         }
@@ -2251,8 +2716,58 @@ impl<'p> Vm<'p> {
         }
     }
 
+    fn is_handed_its_object(&self, func: &Func, args: &Args) -> bool {
+        let Some((_, Val::Obj(on))) = args.first() else {
+            return false;
+        };
+        let fits = func.owner.is_some() && !func.is("static") && args.len() > func.params.len();
+        fits && args.len() == func.params.len() + 1
+            && self.prog.line(&on.ty).iter().any(|(c, _)| {
+                let own = func.owner.as_deref() == Some(&c.fq);
+                own || c.methods.iter().any(|m| std::ptr::eq(&**m, func))
+            })
+    }
+
+    /// `RouterFunction::and`: a method of a library, called on the first argument.
+    fn unbound(&self, host: &mut dyn Host, sym: &Sym, args: &Args) -> Option<Val> {
+        let Some(Val::Sym(owner)) = &sym.recv else {
+            return None;
+        };
+        let ours =
+            !sym.is_call && !owner.is_call && matches!(args.first(), Some((_, Val::Host(..))));
+        if !ours {
+            return None;
+        }
+        // Read where the type is known.
+        let end = format!(".{}", owner.name);
+        let named = |u: &&Rc<Unit>| u.imports.iter().any(|i| i.path.ends_with(&end));
+        let units = &self.prog.units;
+        let unit = Rc::clone(units.iter().find(named).or(units.first())?);
+        let frame = Frame::new(Scope { unit, class: None }, Vec::new());
+        let mut args = args.clone();
+        let (_, on) = args.remove(0);
+        let call = CallIn {
+            recv: Some(&on),
+            name: &sym.name,
+            types: &[],
+            args: &args,
+            line: sym.line,
+        };
+        host.call(self, &frame, &call)
+    }
+
     fn enter(&self, host: &mut dyn Host, c: &Rc<Closure>, args: Args, on: Option<Val>) -> Val {
         let lambda = match &c.code {
+            // `parts.map(Part::routes)`: the method of the object that is handed over.
+            Code::Func(f) if self.is_handed_its_object(f, &args) => {
+                let mut args = args;
+                let (_, on) = args.remove(0);
+                let ty = self.type_of(&on).unwrap_or_default();
+                return match self.prog.find_method(&ty, &f.name, args.len()) {
+                    Some((m, at)) => self.call_method(host, &m, &on, &at, args, &[]),
+                    None => Val::Unknown,
+                };
+            }
             Code::Func(f) => {
                 let ty = match c.frame.this.last() {
                     Some(Val::Obj(o)) => o.ty.clone(),
@@ -2335,6 +2850,15 @@ impl<'p> Vm<'p> {
             .iter()
             .map(|e| self.eval(host, frame, e))
             .collect();
+        if new.ty.name == "ValueTuple" {
+            return match self.shallow.get() {
+                true => Val::Unknown,
+                false => Val::List(items),
+            };
+        }
+        if let Some(map) = collect::filled(self, host, &ty, &items) {
+            return map;
+        }
         if let Some(class) = &new.body {
             let obj = Rc::new(Obj {
                 class: Rc::clone(class),
@@ -2418,6 +2942,7 @@ impl<'p> Vm<'p> {
                 line,
             }));
         };
+        self.made.borrow_mut().insert(class.fq.clone());
         let obj = Rc::new(Obj {
             class,
             ty: ty.clone(),
@@ -2429,6 +2954,13 @@ impl<'p> Vm<'p> {
 
     /// Run the constructor of an object.
     fn fill(&self, host: &mut dyn Host, obj: &Rc<Obj>, args: Args) {
+        let sees = args.iter().any(|(_, v)| v.matters());
+        self.beside(sees || self.makes(&obj.ty), || {
+            self.set_up(host, obj, args);
+        });
+    }
+
+    fn set_up(&self, host: &mut dyn Host, obj: &Rc<Obj>, args: Args) {
         let class = Rc::clone(&obj.class);
         let Some(scope) = self.prog.scope_of(&class) else {
             return;
@@ -2466,11 +2998,7 @@ impl<'p> Vm<'p> {
                         }
                     }
                 }
-                self.parent(host, obj, &class, &frame);
-                self.run(host, &frame, &class.inits);
-                if let Some(body) = &ctor.body {
-                    self.run(host, &frame, body);
-                }
+                self.chained(host, (obj, &class), &frame, &ctor, &mut Vec::new());
             }
             None => {
                 let fields = class.fields.iter().filter(|f| f.param);
@@ -2480,19 +3008,83 @@ impl<'p> Vm<'p> {
                         obj.fields.borrow_mut().insert(name, val);
                     }
                 }
-                self.parent(host, obj, &class, &frame);
+                let given = &class.super_args;
+                self.parent(host, (obj, &class), &frame, given, &mut Vec::new());
                 self.run(host, &frame, &class.inits);
             }
         }
         self.stack.borrow_mut().pop();
     }
 
+    /// A constructor whose parameters are bound: first the one it names, or the
+    /// one of the parent, then its own body.
+    fn chained(
+        &self,
+        host: &mut dyn Host,
+        (obj, class): (&Rc<Obj>, &Rc<Class>),
+        frame: &Frame,
+        ctor: &Rc<Func>,
+        seen: &mut Vec<String>,
+    ) {
+        // Two constructors of broken code may name each other.
+        let mark = format!("{}#{:p}", class.fq, Rc::as_ptr(ctor));
+        if seen.contains(&mark) {
+            return;
+        }
+        seen.push(mark);
+        let mut handed = false;
+        if let Some(Chain::Own(given)) = &ctor.chain {
+            let args = self.args(host, frame, given);
+            let next = constructor(class, args.len());
+            if let Some(next) = next.filter(|n| !Rc::ptr_eq(n, ctor)) {
+                self.ran.borrow_mut().insert(Rc::as_ptr(&next));
+                let inner = Frame::new(frame.scope.clone(), frame.this.clone());
+                self.bind(host, &inner, &next.params, args);
+                if next.is("primary") {
+                    for p in &next.params {
+                        if let Some(v) = inner.env.get(&p.name) {
+                            obj.fields.borrow_mut().insert(p.name.clone(), v);
+                        }
+                    }
+                }
+                self.chained(host, (obj, class), &inner, &next, seen);
+                handed = true;
+            }
+        }
+        if !handed {
+            let says = |c: &Rc<Func>| matches!(c.chain, Some(Chain::Parent(_)));
+            let given: &[Arg] = match &ctor.chain {
+                Some(Chain::Parent(given)) => given,
+                // What another constructor hands over does not count here.
+                _ if class.ctors.iter().any(says) => &[],
+                _ => &class.super_args,
+            };
+            self.parent(host, (obj, class), frame, given, seen);
+            self.run(host, frame, &class.inits);
+        }
+        if let Some(body) = &ctor.body {
+            self.run(host, frame, body);
+        }
+    }
+
     /// The part of the constructor that belongs to a parent in the repository.
-    fn parent(&self, host: &mut dyn Host, obj: &Rc<Obj>, class: &Rc<Class>, frame: &Frame) {
+    fn parent(
+        &self,
+        host: &mut dyn Host,
+        (obj, class): (&Rc<Obj>, &Rc<Class>),
+        frame: &Frame,
+        given: &[Arg],
+        seen: &mut Vec<String>,
+    ) {
+        // Broken code may name a class among its own ancestors.
+        if seen.contains(&class.fq) || too_deep(&class.file, class.line) {
+            return;
+        }
+        seen.push(class.fq.clone());
         for parent in &class.parents {
-            let Some(p) = self.prog.find_class(&parent.name, &frame.scope) else {
-                if !class.super_args.is_empty() {
-                    let args = self.args(host, frame, &class.super_args);
+            let Some(p) = self.prog.parent_class(class, parent, &frame.scope) else {
+                if !given.is_empty() {
+                    let args = self.args(host, frame, given);
                     host.based(self, frame, parent, &args);
                 }
                 continue;
@@ -2500,13 +3092,13 @@ impl<'p> Vm<'p> {
             if p.kind == Kind::Interface {
                 continue;
             }
-            let args = self.args(host, frame, &class.super_args);
+            let args = self.args(host, frame, given);
             let Some(scope) = self.prog.scope_of(&p) else {
                 continue;
             };
             let inner = Frame::new(scope, frame.this.clone());
-            if let Some(ctor) = p.ctors.iter().find(|c| c.params.len() == args.len()) {
-                self.ran.borrow_mut().insert(Rc::as_ptr(ctor));
+            if let Some(ctor) = constructor(&p, args.len()) {
+                self.ran.borrow_mut().insert(Rc::as_ptr(&ctor));
                 self.bind(host, &inner, &ctor.params, args);
                 for param in &ctor.params {
                     if let Some(v) = inner.env.get(&param.name) {
@@ -2516,13 +3108,9 @@ impl<'p> Vm<'p> {
                             .or_insert(v);
                     }
                 }
-                self.parent(host, obj, &p, &inner);
-                self.run(host, &inner, &p.inits);
-                if let Some(body) = &ctor.body {
-                    self.run(host, &inner, body);
-                }
+                self.chained(host, (obj, &p), &inner, &ctor, seen);
             } else {
-                self.parent(host, obj, &p, &inner);
+                self.parent(host, (obj, &p), &inner, &p.super_args, seen);
                 self.run(host, &inner, &p.inits);
             }
         }
@@ -2585,8 +3173,15 @@ impl<'p> Vm<'p> {
 
     fn value_of(&self, host: &mut dyn Host, ty: &Type, injected: bool) -> Val {
         let ty = unwrap(ty);
-        if let Some(v) = host.given(self, &ty, injected) {
-            return v;
+        // A class of the program may have the name of one in a library.
+        let own = |c: &Rc<Class>| c.parents.is_empty() && !c.is_abstract();
+        if !self.prog.class(&ty.name).is_some_and(own) {
+            if let Some(v) = host.given(self, &ty, injected) {
+                return v;
+            }
+        }
+        if ty.name == "Assembly" {
+            return Val::Host(reflect::ASSEMBLY, 0);
         }
         let Some(class) = self.prog.class(&ty.name).cloned() else {
             // A list of services: one of each.

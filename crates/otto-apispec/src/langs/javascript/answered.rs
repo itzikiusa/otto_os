@@ -43,7 +43,10 @@ impl Js {
         };
         for text in texts {
             let entry = Val::map(vec![
-                ("path".to_owned(), text.as_str().map_or(Val::Nothing, Val::str)),
+                (
+                    "path".to_owned(),
+                    text.as_str().map_or(Val::Nothing, Val::str),
+                ),
                 ("code".to_owned(), Val::str(code)),
                 ("file".to_owned(), Val::str(file)),
                 ("line".to_owned(), Val::Num(f64::from(line))),
@@ -56,7 +59,12 @@ impl Js {
     }
 
     /// Run middleware for one path and method. True when it answers.
-    fn answers(&self, gate: &Gate, path: Option<&str>, method: Option<&str>) -> (bool, Vec<String>) {
+    fn answers(
+        &self,
+        gate: &Gate,
+        path: Option<&str>,
+        method: Option<&str>,
+    ) -> (bool, Vec<String>) {
         let kind = kind_of(gate.framework);
         self.fresh(path.unwrap_or("/"));
         *self.method.borrow_mut() = method.map(str::to_owned);
@@ -82,7 +90,8 @@ impl Js {
             other => vec![other.clone()],
         };
         let plain = kind.family == "nitro";
-        let good = |status: Option<i64>| status.is_none_or(|s| s < 400);
+        // Middleware that sends a visitor to another page does not answer for it.
+        let good = |status: Option<i64>| status.is_none_or(|s| s < 300);
         let returned = given.iter().all(|v| {
             let status = v.entry("status").and_then(|s| s.as_int());
             v.entry("%reply").is_some() && good(status)
@@ -123,6 +132,17 @@ impl Js {
     /// Operations of middleware that answers for some paths, except for those
     /// that are known already.
     pub fn answered(&self, gate: &Gate, known: &[Op]) -> Vec<Op> {
+        if gate.label != "generic" {
+            return self.answered_paths(gate, known);
+        }
+        let plain = super::place::PLAIN.to_owned();
+        self.shared.borrow_mut().insert(plain, Val::Bool(true));
+        let out = self.answered_paths(gate, known);
+        self.shared.borrow_mut().remove(super::place::PLAIN);
+        out
+    }
+
+    fn answered_paths(&self, gate: &Gate, known: &[Op]) -> Vec<Op> {
         let mut out: Vec<Op> = Vec::new();
         for asked in self.asked(gate) {
             let Some(path) = &asked.path else {

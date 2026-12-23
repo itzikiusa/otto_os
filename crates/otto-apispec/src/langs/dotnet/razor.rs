@@ -9,7 +9,7 @@ use super::http::*;
 use super::minimal::{attach, facts, NAME};
 use crate::langs::oo::annotated::*;
 use crate::langs::oo::answers::Style;
-use crate::langs::oo::eval::Vm;
+use crate::langs::oo::eval::{Val, Vm};
 use crate::langs::oo::handler::{with_body, Reading, FORM, HTML};
 use crate::langs::oo::ir::*;
 use crate::langs::oo::routes::{ant_match, join, text, Login, Origin, Route, Web};
@@ -21,6 +21,9 @@ use crate::model::{Op, Place};
 struct Page {
     /// The text after `@page`, without quotes.
     template: Option<String>,
+    /// The constant that has the template instead, as the compiler's note about
+    /// the page names it.
+    named: Option<String>,
     model: Option<String>,
     line: u32,
 }
@@ -73,6 +76,7 @@ pub(crate) fn inline_code(pages: &[(String, String)]) -> Vec<(String, String)> {
 fn parse(source: &str) -> Option<Page> {
     let mut page = None;
     let mut model = None;
+    let mut named = None;
     for (i, raw) in source.lines().enumerate() {
         let line = raw.trim().trim_start_matches('\u{feff}');
         if let Some(rest) = line.strip_prefix("@page") {
@@ -80,6 +84,13 @@ fn parse(source: &str) -> Option<Page> {
                 let template = crate::text::first_quoted_literal(rest).map(str::to_owned);
                 page = Some((template, u32::try_from(i + 1).unwrap_or(u32::MAX)));
             }
+        } else if let Some((_, rest)) = line
+            .strip_prefix("@attribute")
+            .and_then(|l| l.split_once("RazorCompiledItemMetadata"))
+            .and_then(|(_, l)| l.split_once("\"RouteTemplate\""))
+        {
+            let value = rest.trim().trim_start_matches(',').split(')').next();
+            named = value.map(|v| v.trim().to_owned());
         } else if let Some(rest) = line.strip_prefix("@model ") {
             model = Some(rest.trim().to_owned());
         }
@@ -87,6 +98,7 @@ fn parse(source: &str) -> Option<Page> {
     let (template, line) = page?;
     Some(Page {
         template,
+        named,
         model,
         line,
     })
@@ -162,7 +174,18 @@ pub(crate) fn read(
             }
         };
         let mut paths = Vec::new();
-        match page.template.as_deref() {
+        let given = page.named.as_deref().map(|name| constant(w, vm, name));
+        if let Some(None) = given {
+            w.need(
+                rel,
+                page.line,
+                "RouteTemplate",
+                "The path of this route is worked out at run time.",
+            );
+            continue;
+        }
+        let given = given.flatten();
+        match given.as_deref().or(page.template.as_deref()) {
             Some(t) if t.starts_with(['/', '~']) => paths.push(t.to_owned()),
             t => {
                 let below = t.unwrap_or("");
@@ -197,6 +220,20 @@ pub(crate) fn read(
             one(w, vm, &at, model.as_ref());
         }
     }
+}
+
+/// A text, or the constant of a class such as `Urls.Spa`.
+fn constant(w: &mut Web<'_>, vm: &Vm<'_>, written: &str) -> Option<String> {
+    if written.starts_with('"') {
+        return crate::text::first_quoted_literal(written).map(str::to_owned);
+    }
+    let (class, field) = written.rsplit_once('.')?;
+    let mut all = vm.prog.all_classes();
+    all.retain(|c| c.fq == class || c.name == last_part(class));
+    let [only] = all.as_slice() else { return None };
+    let on = Val::Type(Type::plain(&only.fq));
+    let val = vm.member(w, &on, field, 0);
+    val.as_str().map(str::to_owned)
 }
 
 /// The class behind a page: named by `@model`, in the file beside it.

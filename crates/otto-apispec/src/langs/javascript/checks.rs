@@ -12,9 +12,24 @@ use crate::langs::script::value::{Http, Slot, SymKind, Val};
 use crate::model::{unknown_schema, Scheme};
 
 const PARSE: &[&str] = &[
-    "parse", "parseAsync", "safeParse", "safeParseAsync", "spa", "validate", "validateAsync",
-    "validateSync", "tryValidate", "cast", "Check", "Parse", "Decode", "assert", "allows",
-    "decode", "from", "()",
+    "parse",
+    "parseAsync",
+    "safeParse",
+    "safeParseAsync",
+    "spa",
+    "validate",
+    "validateAsync",
+    "validateSync",
+    "tryValidate",
+    "cast",
+    "Check",
+    "Parse",
+    "Decode",
+    "assert",
+    "allows",
+    "decode",
+    "from",
+    "()",
 ];
 
 impl Js {
@@ -106,15 +121,21 @@ impl Js {
 
     /// Settings read from the environment through a schema with defaults.
     fn environment(&self, schema: &Value) -> Val {
-        let whole = self.settled(schema);
-        let props = whole
-            .get("properties")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let mut props = serde_json::Map::new();
+        let whole = self.env_names(schema, &mut props, 0);
         let mut items = Vec::new();
         for (name, inner) in props {
-            let val = match inner.get("default") {
+            // z.string().default('false').transform((v) => v === 'true') is a switch;
+            // the text alone would count as true. A switch can be set either way.
+            let switch = inner.get("default").is_some_and(|default| match default {
+                Value::Bool(_) => true,
+                Value::String(text) => matches!(
+                    text.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "yes" | "no" | "on" | "off" | "0" | "1"
+                ),
+                _ => false,
+            });
+            let val = match inner.get("default").filter(|_| !switch) {
                 Some(default) => {
                     let val = super::interp::from_json(default);
                     if let Some(text) = val.as_str().filter(|t| t.contains('/')) {
@@ -130,7 +151,52 @@ impl Js {
             };
             items.push((name, val));
         }
-        Val::map(items)
+        let all = Val::map(items);
+        if let (false, Val::Map(map)) = (whole, &all) {
+            map.open.set(true);
+        }
+        all
+    }
+
+    /// The settings a schema names, also one put together with .and() or a union.
+    /// False when it may name others too.
+    fn env_names(
+        &self,
+        schema: &Value,
+        props: &mut serde_json::Map<String, Value>,
+        depth: usize,
+    ) -> bool {
+        let schema = self.settled(schema);
+        if let Some(own) = schema.get("properties").and_then(Value::as_object) {
+            for (name, inner) in own {
+                props.entry(name.clone()).or_insert_with(|| inner.clone());
+            }
+            return true;
+        }
+        let mut whole = false;
+        for key in ["allOf", "anyOf", "oneOf"] {
+            for part in schema
+                .get(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if depth > 8 {
+                    return false;
+                }
+                let mut inner = serde_json::Map::new();
+                let known = self.env_names(part, &mut inner, depth + 1);
+                whole = known && key == "allOf" && (whole || props.is_empty());
+                for (name, mut one) in inner {
+                    // Only one of the forms has the default.
+                    if key != "allOf" {
+                        one = unknown_schema();
+                    }
+                    props.entry(name).or_insert(one);
+                }
+            }
+        }
+        whole
     }
 
     /// Checks written as functions of a library: v.parse(schema, value).
@@ -182,14 +248,22 @@ impl Js {
     }
 
     /// Functions that take the request, or make an answer.
-    pub fn request_call(&self, pkg: &str, name: &str, args: &[Val], at: Option<&Nd>) -> Option<Val> {
+    pub fn request_call(
+        &self,
+        pkg: &str,
+        name: &str,
+        args: &[Val],
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let last = name.rsplit('.').next().unwrap_or(name);
         match pkg {
             "%remix" => {
                 self.remix_config_call(last, args, at);
                 Some(Val::Nothing)
             }
-            "@nuxt/kit" if last == "addServerHandler" || last == "addDevServerHandler" => {
+            "@nuxt/kit" | "nuxt/kit"
+                if last == "addServerHandler" || last == "addDevServerHandler" =>
+            {
                 if last == "addServerHandler" {
                     self.handler_added(args.first()?);
                 }
@@ -205,16 +279,12 @@ impl Js {
                 };
                 of_request.then(|| Val::http(Http::Cookies))
             }
-            "h3" | "nitropack" | "nitropack/runtime" | "nitro" | "nitro/h3" | "nuxt" | "#imports"
-            | "h3-nightly" => self.h3_function(last, args, at),
+            "h3" | "nitropack" | "nitropack/runtime" | "nitro" | "nitro/h3" | "nuxt"
+            | "#imports" | "h3-nightly" => self.h3_function(last, args, at),
             "@sveltejs/kit" => match last {
                 "json" => Some(self.web_reply(args, Some("application/json"))),
                 "text" => Some(self.web_reply(args, Some("text/plain"))),
-                "fail" => Some(reply_map(
-                    args.get(1).cloned(),
-                    args.first().cloned(),
-                    None,
-                )),
+                "fail" => Some(reply_map(args.get(1).cloned(), args.first().cloned(), None)),
                 "error" | "redirect" => {
                     if last == "redirect" {
                         self.sent_to(args.get(1));
@@ -228,24 +298,25 @@ impl Js {
                 }
                 _ => None,
             },
-            "@remix-run/node" | "@remix-run/server-runtime" | "@remix-run/cloudflare"
-            | "@remix-run/deno" | "@remix-run/react" | "react-router" | "react-router-dom" => {
-                match last {
-                    "json" | "data" | "defer" => {
-                        Some(self.web_reply(args, Some("application/json")))
-                    }
-                    "redirect" | "redirectDocument" => {
-                        self.sent_to(args.first());
-                        let status = args.get(1).map(|s| s.entry("status").unwrap_or(s.clone()));
-                        Some(reply_map(
-                            None,
-                            Some(status.unwrap_or(Val::Num(302.0))),
-                            None,
-                        ))
-                    }
-                    _ => None,
+            "@remix-run/node"
+            | "@remix-run/server-runtime"
+            | "@remix-run/cloudflare"
+            | "@remix-run/deno"
+            | "@remix-run/react"
+            | "react-router"
+            | "react-router-dom" => match last {
+                "json" | "data" | "defer" => Some(self.web_reply(args, Some("application/json"))),
+                "redirect" | "redirectDocument" => {
+                    self.sent_to(args.first());
+                    let status = args.get(1).map(|s| s.entry("status").unwrap_or(s.clone()));
+                    Some(reply_map(
+                        None,
+                        Some(status.unwrap_or(Val::Num(302.0))),
+                        None,
+                    ))
                 }
-            }
+                _ => None,
+            },
             "elysia" if self.following() && matches!(last, "redirect" | "status" | "error") => {
                 let context = Http::Context("elysia");
                 Some(self.http_call(&context, last, args.to_vec(), at))
@@ -322,8 +393,14 @@ impl Js {
                     Some(mime.to_owned()),
                 ))
             }
-            "jsonwebtoken" | "jose" | "hono/jwt" | "hono/utils/jwt" | "fast-jwt" | "jwt-simple"
-            | "@node-rs/jsonwebtoken" | "aws-jwt-verify"
+            "jsonwebtoken"
+            | "jose"
+            | "hono/jwt"
+            | "hono/utils/jwt"
+            | "fast-jwt"
+            | "jwt-simple"
+            | "@node-rs/jsonwebtoken"
+            | "aws-jwt-verify"
                 if self.following()
                     && matches!(
                         last,
@@ -341,9 +418,16 @@ impl Js {
                 self.note(|r| r.scheme(Scheme::Basic));
                 Some(Val::opaque(at))
             }
-            "next-auth" | "next-auth/next" | "next-auth/jwt" | "@auth/sveltekit"
-            | "@auth/express" | "@clerk/nextjs" | "@clerk/nextjs/server" | "@clerk/express"
-            | "@auth0/nextjs-auth0" | "iron-session"
+            "next-auth"
+            | "next-auth/next"
+            | "next-auth/jwt"
+            | "@auth/sveltekit"
+            | "@auth/express"
+            | "@clerk/nextjs"
+            | "@clerk/nextjs/server"
+            | "@clerk/express"
+            | "@auth0/nextjs-auth0"
+            | "iron-session"
                 if self.following() =>
             {
                 self.note(|r| r.session = true);
@@ -363,7 +447,7 @@ impl Js {
                 Some(Val::http(Http::User))
             }
             "url" if matches!(last, "parse" | "URL") => match args.first()?.as_http() {
-                Some(Http::Url | Http::Request(_)) => Some(Val::http(Http::Url)),
+                Some(Http::Url | Http::Request(_) | Http::Path) => Some(Val::http(Http::Url)),
                 _ => None,
             },
             "querystring" | "qs" if last == "parse" => match args.first()?.as_http() {
@@ -421,9 +505,10 @@ impl Js {
     fn token_checked(&self, strict: bool) {
         let sure = self.unsure.get() == 0;
         self.note(|r| {
-            let header = r.reads.iter().any(|x| {
-                x.slot == Slot::Header && x.name.eq_ignore_ascii_case("authorization")
-            });
+            let header = r
+                .reads
+                .iter()
+                .any(|x| x.slot == Slot::Header && x.name.eq_ignore_ascii_case("authorization"));
             if header {
                 r.scheme(Scheme::Bearer);
             }
@@ -474,7 +559,9 @@ impl Js {
         }
         if name == "getSession" && maker.ends_with("SessionStorage") {
             let cookie = args.first().and_then(|o| o.entry("cookie"));
-            let cookie = cookie.and_then(|c| named(&c)).unwrap_or_else(|| "__session".to_owned());
+            let cookie = cookie
+                .and_then(|c| named(&c))
+                .unwrap_or_else(|| "__session".to_owned());
             self.note(|r| {
                 r.session = true;
                 r.read(Slot::Cookie, &cookie, string_schema(), false);
@@ -520,7 +607,13 @@ impl Js {
                 self.reply_value(one, 200);
                 sent = true;
             }
-            if sent || self.records.borrow().last().is_some_and(|r| !r.replies.is_empty()) {
+            if sent
+                || self
+                    .records
+                    .borrow()
+                    .last()
+                    .is_some_and(|r| !r.replies.is_empty())
+            {
                 return;
             }
         }
@@ -666,7 +759,11 @@ impl Js {
                 }
                 Val::Nothing
             }
-            "setCookie" | "deleteCookie" | "removeResponseHeader" | "handleCors" | "handleCacheHeaders" => Val::Nothing,
+            "setCookie"
+            | "deleteCookie"
+            | "removeResponseHeader"
+            | "handleCors"
+            | "handleCacheHeaders" => Val::Nothing,
             // createError stays a call, so that throwing it tells the status.
             _ => return None,
         })

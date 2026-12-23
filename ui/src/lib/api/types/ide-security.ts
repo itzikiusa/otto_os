@@ -238,6 +238,8 @@ export interface RouteDiscoveryReport {
   openapi_files: DiscoveredOpenApiFile[];
   endpoints: DiscoveredEndpoint[];
   truncated: boolean;
+  /** What could not be read, so its routes are missing. */
+  notes?: string[];
   openapi_spec: Record<string, unknown>;
 }
 

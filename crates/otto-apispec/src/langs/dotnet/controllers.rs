@@ -481,7 +481,23 @@ fn methods(vm: &Vm<'_>, class: &Rc<Class>) -> Vec<Action> {
             });
         }
     }
-    out.retain(|a| !has_anno(&a.annos(vm), &["NonAction", "ChildActionOnly"]));
+    out.retain(|a| {
+        let annos = a.annos(vm);
+        // What the framework lets a controller override are no actions, unless an
+        // attribute says so: `OnActionExecuting`, `ToString`.
+        let own = !a.func.is("override")
+            || annos
+                .iter()
+                .any(|x| verb_of(x).is_some() || x.name == "Route")
+            || lineage.iter().any(|(c, _)| {
+                c.methods.iter().any(|m| {
+                    m.name == a.func.name
+                        && m.params.len() == a.func.params.len()
+                        && !m.is("override")
+                })
+            });
+        own && !has_anno(&annos, &["NonAction", "ChildActionOnly"])
+    });
     out
 }
 
@@ -928,7 +944,7 @@ pub(crate) fn filters(w: &mut Web<'_>, vm: &Vm<'_>, annos: &[Anno], scope: &Scop
                 .first()
                 .cloned()
                 .or_else(|| class_arg(vm, a.value(), scope))
-                .and_then(|t| vm.prog.find_class(&t.name, scope)),
+                .and_then(|t| vm.prog.type_class(&t, scope)),
             name => vm
                 .prog
                 .find_class(&format!("{name}Attribute"), scope)
@@ -963,6 +979,29 @@ mod tests {
             replace_param("{controller=Home}/{id?}", "controller", "A"),
             "A/{id?}"
         );
+    }
+
+    #[test]
+    fn overridden_methods_of_the_framework_are_no_actions() {
+        let api = dotnet(&[(
+            "Boats.cs",
+            r#"
+public abstract class Fleet : Controller
+{
+    public override void OnActionExecuting(ActionExecutingContext context) { }
+    [HttpGet("{id}")] public abstract string One(int id);
+    [HttpGet] public virtual string All() => "x";
+}
+[Route("boats")]
+public class BoatsController : Fleet
+{
+    public override string One(int id) => "x";
+    public override string All() => "y";
+    public override string ToString() => "boats";
+}
+"#,
+        )]);
+        assert_eq!(api.lines(), ["GET /boats", "GET /boats/{id}"]);
     }
 
     #[test]

@@ -10,15 +10,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use ignore::{WalkBuilder, WalkState};
 use otto_apispec::routes::{
     extract_js_routes, extract_jvm_routes, extract_rust_routes, find_go_routes, has_js_route_token,
-    has_jvm_route_token, has_rust_route_token, is_test_path, may_hold_routes, FoundRoute, GoSource,
+    has_jvm_route_token, has_rust_route_token, is_test_path, FoundRoute, GoRoutes, GoSource,
     EXCLUDED_DIRS,
 };
 use otto_apispec::text::{merge_auth_hints, normalize_path, to_openapi_path};
+use otto_core::cancel_signal::CancelSignal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -65,8 +66,46 @@ pub struct RouteDiscoveryReport {
     pub endpoints: Vec<DiscoveredEndpoint>,
     #[serde(default)]
     pub truncated: bool,
+    /// What could not be read, so its routes are missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Synthesized OpenAPI 3.0.3 document aggregating all discovered routes.
     pub openapi_spec: Value,
+}
+
+/// Finds the routes that a repository's Go files, given by their paths in it,
+/// register, until the signal stops it. The error is the reason in words.
+pub type GoFinder = fn(&Path, Vec<String>, &CancelSignal) -> Result<GoRoutes, String>;
+
+/// The same for one discovery, with its signal.
+type FindGo<'a> = dyn Fn(&Path, Vec<String>) -> Result<GoRoutes, String> + Sync + 'a;
+
+static GO_FINDER: OnceLock<GoFinder> = OnceLock::new();
+
+/// Name what reads Go files. Reading them evaluates code of the scanned
+/// repository, so the daemon hands over a finder that runs in a process of its
+/// own. The first call wins.
+pub fn set_go_finder(find: GoFinder) {
+    let _ = GO_FINDER.set(find);
+}
+
+/// Tests have no daemon binary to start. A release daemon never reads Go files
+/// in its own process.
+pub(crate) fn go_finder() -> GoFinder {
+    match GO_FINDER.get() {
+        Some(find) => *find,
+        None if cfg!(any(test, debug_assertions)) => find_in_process,
+        None => find_nothing,
+    }
+}
+
+fn find_in_process(root: &Path, files: Vec<String>, _: &CancelSignal) -> Result<GoRoutes, String> {
+    let sources = files.into_iter().map(|rel| GoSource { rel, text: None });
+    Ok(find_go_routes(root, sources.collect()))
+}
+
+fn find_nothing(_: &Path, _: Vec<String>, _: &CancelSignal) -> Result<GoRoutes, String> {
+    Err("the reader could not be started".into())
 }
 
 struct RootScanResult {
@@ -75,6 +114,7 @@ struct RootScanResult {
     openapi_files: Vec<DiscoveredOpenApiFile>,
     endpoints: Vec<DiscoveredEndpoint>,
     truncated: bool,
+    note: Option<String>,
 }
 
 #[derive(Default)]
@@ -82,8 +122,8 @@ struct ParallelRootAcc {
     openapi_files: Vec<DiscoveredOpenApiFile>,
     endpoints: Vec<DiscoveredEndpoint>,
     /// Go files, read together once the walk is over: a path may be a constant
-    /// of another package. Files without routes are read again on demand.
-    go_files: Vec<GoSource>,
+    /// of another package.
+    go_files: Vec<String>,
 }
 
 impl ParallelRootAcc {
@@ -111,7 +151,12 @@ impl Drop for ThreadLocalRootAcc<'_> {
     }
 }
 
-fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -> RootScanResult {
+fn scan_single_root(
+    root: &Path,
+    settings: &ScanSettings,
+    walk_threads: usize,
+    find_go: &FindGo<'_>,
+) -> RootScanResult {
     let root_str = root.to_string_lossy().into_owned();
     let repo = repo_name(root);
     let excludes = settings.effective_excludes_for_root(root);
@@ -215,10 +260,7 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
                         }
                     }
                 }
-                FileKind::Go => {
-                    let text = may_hold_routes(&content).then_some(content);
-                    flusher.local.go_files.push(GoSource { rel: rel_str, text });
-                }
+                FileKind::Go => flusher.local.go_files.push(rel_str),
                 FileKind::JsTs => {
                     if has_js_route_token(&content) {
                         let extracted = collapse_any_middleware(endpoints_of(
@@ -288,8 +330,16 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
     }
 
-    acc.go_files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    let go = find_go_routes(root, std::mem::take(&mut acc.go_files));
+    acc.go_files.sort();
+    let mut note = None;
+    let go = if acc.go_files.is_empty() {
+        GoRoutes::default()
+    } else {
+        find_go(root, acc.go_files).unwrap_or_else(|why| {
+            note = Some(format!("The Go routes of {repo} are missing: {why}."));
+            GoRoutes::default()
+        })
+    };
     truncated |= go.truncated;
     for ep in collapse_any_middleware(endpoints_of(go.routes, &root_str, &repo)) {
         push_unique(&mut endpoints, &mut seen, ep, &mut truncated);
@@ -301,6 +351,7 @@ fn scan_single_root(root: &Path, settings: &ScanSettings, walk_threads: usize) -
         openapi_files: acc.openapi_files,
         endpoints,
         truncated,
+        note,
     }
 }
 
@@ -327,6 +378,20 @@ pub fn discover_routes(
     project_name: &str,
     settings: &ScanSettings,
 ) -> RouteDiscoveryReport {
+    let stop = CancelSignal::new();
+    discover_routes_with(roots, project_name, settings, &|root, files| {
+        go_finder()(root, files, &stop)
+    })
+}
+
+/// [`discover_routes`] with its reader of Go files. Where that fails, the
+/// report has every other route and says what is missing.
+pub(crate) fn discover_routes_with(
+    roots: &[PathBuf],
+    project_name: &str,
+    settings: &ScanSettings,
+    find_go: &FindGo<'_>,
+) -> RouteDiscoveryReport {
     let active_roots: Vec<&PathBuf> = roots
         .iter()
         .filter(|root| !settings.is_root_excluded(root))
@@ -340,7 +405,7 @@ pub fn discover_routes(
     let per_root: Vec<RootScanResult> = if active_roots.len() <= 1 {
         active_roots
             .into_iter()
-            .map(|root| scan_single_root(root, settings, max_threads))
+            .map(|root| scan_single_root(root, settings, max_threads, find_go))
             .collect()
     } else {
         let slots: Mutex<Vec<Option<RootScanResult>>> = Mutex::new(
@@ -358,7 +423,12 @@ pub fn discover_routes(
                     if idx >= active_roots.len() {
                         break;
                     }
-                    let res = scan_single_root(active_roots[idx], settings, walk_threads_per_root);
+                    let res = scan_single_root(
+                        active_roots[idx],
+                        settings,
+                        walk_threads_per_root,
+                        find_go,
+                    );
                     slots.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
                 });
             }
@@ -377,8 +447,10 @@ pub fn discover_routes(
     let mut endpoints = Vec::new();
     let mut seen: HashMap<(String, String, String), usize> = HashMap::new();
     let mut truncated = false;
+    let mut notes = Vec::new();
 
     for res in per_root {
+        notes.extend(res.note);
         roots_scanned.push(res.root_str);
         files_scanned = files_scanned.saturating_add(res.files_scanned);
         openapi_files.extend(res.openapi_files);
@@ -406,6 +478,7 @@ pub fn discover_routes(
         openapi_files,
         endpoints,
         truncated,
+        notes,
         openapi_spec,
     }
 }
@@ -1023,5 +1096,45 @@ func Register(app *fiber.App) {
             ]
         );
         assert!(!report.truncated);
+        assert!(report.notes.is_empty());
+    }
+
+    #[test]
+    fn a_scan_goes_on_without_the_go_routes_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shop, site) = (dir.path().join("shop"), dir.path().join("site"));
+        std::fs::create_dir_all(shop.join("api")).unwrap();
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(shop.join("main.go"), "package main\n").unwrap();
+        std::fs::write(shop.join("api/api.go"), "package api\n").unwrap();
+        let js = "app.get('/items', listItems);\n";
+        std::fs::write(shop.join("server.js"), js).unwrap();
+        std::fs::write(site.join("server.js"), js).unwrap();
+
+        let asked = Mutex::new(Vec::new());
+        let report = discover_routes_with(
+            &[shop.clone(), site],
+            "Shop",
+            &ScanSettings::default(),
+            &|root, files| {
+                asked.lock().unwrap().push((root.to_path_buf(), files));
+                Err("it took too long".into())
+            },
+        );
+        let found: Vec<_> = report
+            .endpoints
+            .iter()
+            .map(|e| (&*e.repo, &*e.path))
+            .collect();
+        assert_eq!(found, [("shop", "/items"), ("site", "/items")]);
+        assert_eq!(
+            report.notes,
+            ["The Go routes of shop are missing: it took too long."]
+        );
+        let sent = serde_json::to_value(&report).unwrap();
+        assert_eq!(sent["notes"][0], report.notes[0]);
+        // Only a repository with Go files is asked about.
+        let files = vec!["api/api.go".to_owned(), "main.go".to_owned()];
+        assert_eq!(*asked.lock().unwrap(), [(shop, files)]);
     }
 }

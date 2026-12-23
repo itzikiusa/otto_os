@@ -1,9 +1,11 @@
 //! Routers, what is registered on them and how they are mounted.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::value::{put, Val};
+use crate::model::Op;
 
 /// A path that was read, or the code of one that was not.
 pub(crate) type PathText = Result<String, String>;
@@ -17,6 +19,8 @@ pub(crate) struct Router {
     pub is_app: bool,
     pub file: String,
     pub line: u32,
+    /// The node that made it; two can stand on one line.
+    pub place: u32,
     pub data: RefCell<RouterData>,
 }
 
@@ -30,6 +34,54 @@ pub(crate) struct RouterData {
     pub props: Vec<(String, Val)>,
     /// Handlers and routers inside it do not see middleware from outside.
     pub detached: bool,
+}
+
+/// The applications that answer requests by themselves. Code that runs twice
+/// makes each application twice; the one that is mounted counts, unless the
+/// other one holds something else.
+pub(crate) fn roots(routers: &[Rc<Router>]) -> Vec<Rc<Router>> {
+    let lines = |router: &Router| -> HashSet<(String, u32)> {
+        let data = router.data.borrow();
+        let each = data.entries.iter().filter_map(|entry| match entry {
+            // A path that was not read may have been read the other time.
+            Entry::Route(route) if route.path.is_err() => None,
+            Entry::Route(route) => Some((route.file.clone(), route.line)),
+            Entry::Mount(mount) => Some((mount.child.file.clone(), mount.child.line)),
+            Entry::Use(_) => None,
+        });
+        each.collect()
+    };
+    let mut mounted: HashMap<(&str, u32), HashSet<(String, u32)>> = HashMap::new();
+    for router in routers
+        .iter()
+        .filter(|r| r.data.borrow().mounted && r.line > 0)
+    {
+        mounted
+            .entry((&router.file, router.place))
+            .or_default()
+            .extend(lines(router));
+    }
+    let is_copy = |router: &Router| {
+        let own = lines(router);
+        !own.is_empty()
+            && mounted
+                .get(&(router.file.as_str(), router.place))
+                .is_some_and(|known| own.is_subset(known))
+    };
+    routers
+        .iter()
+        .filter(|r| r.is_app && !r.data.borrow().mounted && !is_copy(r))
+        .cloned()
+        .collect()
+}
+
+/// Whether another operation is the same one, maybe with more in front: the
+/// route was first noted by code of the repository and then registered.
+pub(crate) fn told_again(op: &Op, others: &[Op]) -> bool {
+    let end = op.path.trim_end_matches('/');
+    others
+        .iter()
+        .any(|o| o.method == op.method && o.path.trim_end_matches('/').ends_with(end))
 }
 
 #[derive(Clone)]
@@ -155,7 +207,15 @@ pub(crate) fn flatten_cut(root: &Rc<Router>, rules: &Rules) -> (Vec<Flat>, Vec<R
         cut: RefCell::new(Vec::new()),
     };
     let start = root.data.borrow().prefix.clone();
-    walk.router(root, start, Vec::new(), Vec::new(), Vec::new(), None, &mut out);
+    walk.router(
+        root,
+        start,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        &mut out,
+    );
     (out, walk.cut.into_inner())
 }
 

@@ -13,6 +13,8 @@ use crate::langs::script::record::string_schema;
 use crate::langs::script::value::{Http, Scope, Val};
 use crate::model::Reply;
 
+/// On an object that new made with a constructor function.
+pub(super) const MADE: &str = "%made";
 /// Set while an error handler of the application is followed.
 const BUSY: &str = "local:%erring";
 /// The error handler gave the error on.
@@ -165,7 +167,7 @@ impl Js {
         }
         clear(BUSY);
         *self.trying.borrow_mut() = trying;
-        Some(found.unwrap_or_default()).filter(|_| !handlers.is_empty() || !caught.is_empty())
+        (!handlers.is_empty() || !caught.is_empty()).then(|| found.unwrap_or_default())
     }
 
     /// An error without a status: only an answer the application's own code
@@ -175,7 +177,10 @@ impl Js {
             return;
         }
         let family = self.family_now();
-        for reply in self.own_answer("errors", &family, 500, Some(err)).unwrap_or_default() {
+        for reply in self
+            .own_answer("errors", &family, 500, Some(err))
+            .unwrap_or_default()
+        {
             if reply.status.is_some_and(|s| (400..500).contains(&s)) {
                 self.note(|r| r.reply(reply.status, reply.mime, reply.schema));
             }
@@ -266,6 +271,11 @@ impl Js {
                 let own = |(_, name): &(String, String)| name.rsplit('.').next() == Some(&last);
                 Some(bases.iter().any(own) || last == "Error" && !bases.is_empty())
             }
+            // if (!(this instanceof Thing)) return new Thing(options)
+            (Val::Nothing, Val::Func(_)) => Some(false),
+            (Val::Map(map), Val::Func(func)) if self.is_running(func) => {
+                Some(map.get(MADE).is_some())
+            }
             (Val::Map(map), _) => {
                 let kind = map.get("%error")?.as_str()?;
                 match class {
@@ -282,7 +292,8 @@ impl Js {
                     _ => {
                         let last = last?;
                         let base = matches!(last.as_str(), "Error" | "HttpError" | "HttpException");
-                        (is_word(&last) || last == "Boom").then_some(base || own == last || last == "Boom")
+                        (is_word(&last) || last == "Boom")
+                            .then_some(base || own == last || last == "Boom")
                     }
                 }
             }
@@ -313,12 +324,18 @@ impl Js {
             return None;
         }
         let status = self.error_status(err);
-        let args = err.as_call().map(|(_, args, _)| args.to_vec()).unwrap_or_default();
+        let args = err
+            .as_call()
+            .map(|(_, args, _)| args.to_vec())
+            .unwrap_or_default();
         match name {
             // Hono's own: the response it was given, or its message.
-            "getResponse" if err.as_call().is_some_and(|(of, _, _)| {
-                of.ext_name().is_some_and(|(pkg, _)| pkg == "hono/http-exception")
-            }) => {
+            "getResponse"
+                if err.as_call().is_some_and(|(of, _, _)| {
+                    of.ext_name()
+                        .is_some_and(|(pkg, _)| pkg == "hono/http-exception")
+                }) =>
+            {
                 let given = args.get(1).and_then(|o| o.entry("res"));
                 Some(given.unwrap_or_else(|| {
                     reply_map(
@@ -396,7 +413,11 @@ fn target_text(to: &Val) -> String {
     match to {
         Val::Sym(sym) => match &sym.kind {
             crate::langs::script::value::SymKind::Opaque(text) => text.clone(),
-            _ => sym.at.as_ref().map(|nd| nd.text().to_owned()).unwrap_or_default(),
+            _ => sym
+                .at
+                .as_ref()
+                .map(|nd| nd.text().to_owned())
+                .unwrap_or_default(),
         },
         _ => String::new(),
     }
@@ -423,7 +444,11 @@ pub(super) fn is_error(val: &Val) -> bool {
     };
     match val {
         Val::Map(map) => map.get("%error").is_some(),
-        Val::Inst(inst) => inst.class.outside_bases().iter().any(|(_, name)| is_word(name)),
+        Val::Inst(inst) => inst
+            .class
+            .outside_bases()
+            .iter()
+            .any(|(_, name)| is_word(name)),
         Val::Sym(_) => val.as_call().is_some_and(|(of, _, _)| {
             of.ext_name()
                 .or_else(|| of.origin())

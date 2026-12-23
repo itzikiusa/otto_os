@@ -15,8 +15,14 @@ const BASE: &[&str] = &["Endpoint", "FutureCallEndpoint"];
 
 /// Methods of the base class itself.
 const OWN: &[&str] = &[
-    "initialize", "streamOpened", "streamClosed", "handleStreamMessage", "sendStreamMessage",
-    "getUserObject", "setUserObject", "toString",
+    "initialize",
+    "streamOpened",
+    "streamClosed",
+    "handleStreamMessage",
+    "sendStreamMessage",
+    "getUserObject",
+    "setUserObject",
+    "toString",
 ];
 
 /// The methods of a class and of those it extends, its own first.
@@ -139,7 +145,10 @@ fn method(sink: &mut Sink<'_>, d: &TypeDecl, f: &Rc<Func>, login: bool) {
         let schema = sink.schema(given, f.file);
         reply(200, JSON, schema)
     }];
-    let open = f.attrs.iter().any(|a| a.last() == "unauthenticatedClientCall");
+    let open = f
+        .attrs
+        .iter()
+        .any(|a| a.last() == "unauthenticatedClientCall");
     op.auth = combine(vec![if login && !open {
         Login::Needs(vec![Scheme::Bearer])
     } else {

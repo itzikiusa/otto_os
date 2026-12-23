@@ -37,22 +37,57 @@ const CRATES: &[(&str, &str)] = &[
     ("dropshot", "dropshot"),
 ];
 
-const WORDS: &[&str] = &[
-    "Router", "OpenApiRouter", "ApiRouter", "MethodRouter", "App", "Scope", "Resource",
-    "ServiceConfig", "HttpServer", "Rocket", "rocket", "routes", "RouteMethod", "OpenApiService",
-    "tide", "build_simple_router", "build_router", "RouterBuilder", "AppRoutes", "Routes",
-    "ApiDescription", "warp", "Filter", "scope", "ScopeBuilder", "DrawRoutes", "Route",
+/// Names that make code worth following, for the frameworks that have them.
+const WORDS: &[(&str, &[&str])] = &[
+    ("Router", &["axum", "salvo", "gotham"]),
+    ("OpenApiRouter", &["axum"]),
+    ("ApiRouter", &["axum"]),
+    ("MethodRouter", &["axum"]),
+    ("App", &["actix-web", "ntex"]),
+    ("Scope", &["actix-web", "ntex"]),
+    ("Resource", &["actix-web", "ntex"]),
+    ("ServiceConfig", &["actix-web", "ntex"]),
+    ("HttpServer", &["actix-web", "ntex", "dropshot"]),
+    ("scope", &["actix-web", "ntex", "gotham"]),
+    ("Rocket", &["rocket"]),
+    ("rocket", &["rocket"]),
+    ("routes", &["rocket", "loco", "salvo", "axum"]),
+    ("RouteMethod", &["poem"]),
+    ("OpenApiService", &["poem"]),
+    ("Route", &["poem"]),
+    ("tide", &["tide"]),
+    ("Server", &["tide"]),
+    ("build_simple_router", &["gotham"]),
+    ("build_router", &["gotham"]),
+    ("RouterBuilder", &["gotham"]),
+    ("ScopeBuilder", &["gotham"]),
+    ("DrawRoutes", &["gotham"]),
+    ("AppRoutes", &["loco"]),
+    ("Routes", &["loco"]),
+    ("ApiDescription", &["dropshot"]),
+    ("warp", &["warp"]),
+    ("Filter", &["warp"]),
 ];
 
 /// Services that hand out files.
 const FILES: &[&str] = &[
-    "ServeDir", "ServeFile", "StaticDir", "StaticFile", "FileServer", "Files", "StaticFilesEndpoint",
-    "StaticFileEndpoint", "EmbeddedFilesEndpoint", "EmbeddedFileEndpoint", "static_embed",
+    "ServeDir",
+    "ServeFile",
+    "StaticDir",
+    "StaticFile",
+    "FileServer",
+    "Files",
+    "StaticFilesEndpoint",
+    "StaticFileEndpoint",
+    "EmbeddedFilesEndpoint",
+    "EmbeddedFileEndpoint",
+    "static_embed",
 ];
 
 pub(crate) struct RustHost {
     /// Frameworks named anywhere in the program.
     known: HashSet<&'static str>,
+    words: Vec<&'static str>,
 }
 
 impl RustHost {
@@ -65,7 +100,12 @@ impl RustHost {
                 }
             }
         }
-        Self { known }
+        let words = WORDS
+            .iter()
+            .filter(|(_, of)| known.is_empty() || of.iter().any(|fw| known.contains(fw)))
+            .map(|(word, _)| *word)
+            .collect();
+        Self { known, words }
     }
 
     /// Which of these frameworks a name in a file belongs to.
@@ -165,7 +205,8 @@ fn handler(c: &Call<'_>, i: usize) -> (V, String) {
 /// A record for what hands out files: one of a known name, or a folder.
 fn files(it: &Interp<'_>, c: &Call<'_>, kind: &str) -> V {
     let mut fields = vec![("path", c.arg(0))];
-    let single = kind.contains("File") && !matches!(kind, "Files" | "FileServer") && !kind.contains("Files");
+    let single =
+        kind.contains("File") && !matches!(kind, "Files" | "FileServer") && !kind.contains("Files");
     if let (true, V::Str(_)) = (single, c.arg(0)) {
         fields.push(("file", c.arg(0)));
     }
@@ -205,7 +246,11 @@ fn add_stated(it: &mut Interp<'_>, node: usize, f: &V, all: Vec<Stated>, more: &
 
 impl Host for RustHost {
     fn words(&self) -> &[&'static str] {
-        WORDS
+        &self.words
+    }
+
+    fn near(&self, p: &Program, file: u32) -> bool {
+        CRATES.iter().any(|(name, _)| p.uses(file, &[name]))
     }
 
     fn join(&self, fw: &str, prefix: &str, path: &str) -> String {
@@ -224,7 +269,11 @@ impl Host for RustHost {
             "ApiDescription" => &["dropshot"],
             _ => return None,
         };
-        if it.p.decl(&ty.name, file).is_some_and(|d| d.kind != Kind::Open) {
+        if it
+            .p
+            .decl(&ty.name, file)
+            .is_some_and(|d| d.kind != Kind::Open)
+        {
             return None;
         }
         let fw = self.fw(it.p, file, &ty.path, of)?;
@@ -288,7 +337,15 @@ impl Host for RustHost {
                 let (h, title) = handler(c, from + 2);
                 let path = c.path(from + 1);
                 let node = it.node(fw);
-                add(it, node.node()?, upper(&c.arg(from)), path, c, (h, title), Vec::new());
+                add(
+                    it,
+                    node.node()?,
+                    upper(&c.arg(from)),
+                    path,
+                    c,
+                    (h, title),
+                    Vec::new(),
+                );
                 Some(node)
             }
             ("RouteScheme" | "RouteDomain", "new") => {
@@ -339,7 +396,15 @@ impl Host for RustHost {
                     for path in ["/_ping", "/_health", "/_readiness"] {
                         let get = vec!["GET".to_owned()];
                         let of = (V::Nil, "monitoring".to_owned());
-                        add(it, node.node()?, get, Ok(path.to_owned()), c, of, Vec::new());
+                        add(
+                            it,
+                            node.node()?,
+                            get,
+                            Ok(path.to_owned()),
+                            c,
+                            of,
+                            Vec::new(),
+                        );
                     }
                 }
                 Some(node)
@@ -376,7 +441,9 @@ impl Host for RustHost {
                 Some(it.rec("redirect", c, vec![("status", V::Num(status))]))
             }
             // A method that is not among the usual ones: `Method::from_bytes(b"LOCK")`.
-            ("Method" | "MethodFilter", "from_bytes" | "from_str" | "try_from" | "from") => Some(c.arg(0)),
+            ("Method" | "MethodFilter", "from_bytes" | "from_str" | "try_from" | "from") => {
+                Some(c.arg(0))
+            }
             _ if is_static(owner) => Some(files(it, c, owner)),
             _ => method_router(it, name, owner, last, c),
         }
@@ -499,7 +566,14 @@ impl Host for RustHost {
         }
     }
 
-    fn mac(&self, it: &mut Interp<'_>, name: &str, toks: &[Tok], env: &Env, line: u32) -> Option<V> {
+    fn mac(
+        &self,
+        it: &mut Interp<'_>,
+        name: &str,
+        toks: &[Tok],
+        env: &Env,
+        line: u32,
+    ) -> Option<V> {
         let last = name.rsplit('.').next().unwrap_or(name);
         let all = |it: &mut Interp<'_>| {
             let items: Vec<V> = split(toks, ",")
@@ -523,7 +597,10 @@ impl Host for RustHost {
             V::list(items)
         };
         match last {
-            "routes" | "services" | "openapi_get_routes" | "openapi_get_routes_spec"
+            "routes"
+            | "services"
+            | "openapi_get_routes"
+            | "openapi_get_routes_spec"
             | "routes_with_openapi" => Some(all(it)),
             "vec" | "array" | "smallvec" => {
                 let items = split(toks, ",")
@@ -647,10 +724,15 @@ fn method_router(
     last: &str,
     c: &Call<'_>,
 ) -> Option<V> {
-    let framework = matches!(owner, "routing" | "handler" | "service" | "poem" | "method_routing")
-        || (owner.is_empty()
-            && it.p.uses(c.file(), &["axum", "poem", "loco_rs", "aide"])
-            && it.p.func(None, last, c.file()).is_none_or(|f| f.file != c.file()));
+    let framework = matches!(
+        owner,
+        "routing" | "handler" | "service" | "poem" | "method_routing"
+    ) || (owner.is_empty()
+        && it.p.uses(c.file(), &["axum", "poem", "loco_rs", "aide"])
+        && it
+            .p
+            .func(None, last, c.file())
+            .is_none_or(|f| f.file != c.file()));
     if !framework || c.args.is_empty() || name.starts_with("crate") {
         return None;
     }
@@ -700,8 +782,17 @@ fn method_router_call(it: &mut Interp<'_>, on: &V, name: &str, c: &Call<'_>) -> 
                 push(it, vec![method.to_owned()], handler(c, 0));
             } else if !matches!(
                 name,
-                "with_state" | "fallback" | "fallback_service" | "handle_error" | "data"
-                    | "boxed" | "into" | "clone" | "after" | "catch_error" | "inspect_err"
+                "with_state"
+                    | "fallback"
+                    | "fallback_service"
+                    | "handle_error"
+                    | "data"
+                    | "boxed"
+                    | "into"
+                    | "clone"
+                    | "after"
+                    | "catch_error"
+                    | "inspect_err"
             ) {
                 return None;
             }
@@ -735,13 +826,29 @@ fn add_methods(it: &mut Interp<'_>, node: usize, path: &Path, v: &V, i: usize, c
             let n = *n;
             it.mount(node, path.clone(), n, Vec::new(), c);
         }
-        V::Fun(..) => add(it, node, Vec::new(), path.clone(), c, handler(c, i), Vec::new()),
+        V::Fun(..) => add(
+            it,
+            node,
+            Vec::new(),
+            path.clone(),
+            c,
+            handler(c, i),
+            Vec::new(),
+        ),
         _ => {
             let shown = path.clone().unwrap_or_else(|e| format!("<{e}>"));
             let name = c.xs.get(i).map(|a| callee(&a.v)).unwrap_or_default();
             if is_static(&name) {
                 let get = vec!["GET".to_owned()];
-                add(it, node, get, path.clone(), c, (v.clone(), name), Vec::new());
+                add(
+                    it,
+                    node,
+                    get,
+                    path.clone(),
+                    c,
+                    (v.clone(), name),
+                    Vec::new(),
+                );
                 return;
             }
             // Pages that show the API are not part of it.
@@ -797,7 +904,15 @@ fn axum(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Opti
                             "A router is mounted here that could not be followed.",
                         );
                     } else {
-                        add(it, n, get.into_iter().collect(), path, c, (inner, title), Vec::new());
+                        add(
+                            it,
+                            n,
+                            get.into_iter().collect(),
+                            path,
+                            c,
+                            (inner, title),
+                            Vec::new(),
+                        );
                     }
                 }
             }
@@ -807,7 +922,10 @@ fn axum(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Opti
             _ if name == "merge" => {
                 let title = c.xs.first().map(|a| callee(&a.v)).unwrap_or_default();
                 // Pages that show the API are not part of it.
-                if !["SwaggerUi", "Redoc", "RapiDoc", "Scalar"].iter().any(|d| title.contains(d)) {
+                if !["SwaggerUi", "Redoc", "RapiDoc", "Scalar"]
+                    .iter()
+                    .any(|d| title.contains(d))
+                {
                     it.look(
                         c.file(),
                         c.line,
@@ -851,7 +969,15 @@ fn axum(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Opti
                 let (h, title) = handler(c, 0);
                 let path = h.fun().and_then(|f| typed_path(it.p, f));
                 let path = path.ok_or_else(|| title.clone());
-                add(it, n, vec![method.to_owned()], path, c, (h, title), Vec::new());
+                add(
+                    it,
+                    n,
+                    vec![method.to_owned()],
+                    path,
+                    c,
+                    (h, title),
+                    Vec::new(),
+                );
             }
         }
     }
@@ -862,7 +988,11 @@ fn axum(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Opti
 fn typed_path(p: &Program, f: &Func) -> Option<String> {
     f.params.iter().find_map(|prm| {
         let d = p.decl(&prm.ty.name, f.file)?;
-        d.attr(&["typed_path"])?.args.first()?.text().map(str::to_owned)
+        d.attr(&["typed_path"])?
+            .args
+            .first()?
+            .text()
+            .map(str::to_owned)
     })
 }
 
@@ -880,8 +1010,13 @@ impl RustHost {
             // The function behind a middleware tells what it asks for.
             (
                 _,
-                "from_fn" | "from_fn_with_state" | "from_extractor" | "from_extractor_with_state"
-                | "map_request" | "map_request_with_state" | "fn_middleware",
+                "from_fn"
+                | "from_fn_with_state"
+                | "from_extractor"
+                | "from_extractor_with_state"
+                | "map_request"
+                | "map_request_with_state"
+                | "fn_middleware",
             ) => match c.gens.first() {
                 Some(ty) if last.starts_with("from_extractor") => {
                     Some(V::Name(Rc::from(ty.name.as_str())))
@@ -987,7 +1122,8 @@ fn actix_only(p: &Program, file: u32) -> bool {
 fn actix_route(it: &mut Interp<'_>, on: &V, name: &str, c: &Call<'_>) -> Option<V> {
     let V::Rec(r) = on else { return None };
     match name {
-        "to" | "to_async" | "f" | "h" | "a" | "with" | "with_async" | "service" => {
+        "to" | "to_async" | "to_with_state" | "f" | "h" | "a" | "with" | "with_async"
+        | "service" => {
             let (h, title) = handler(c, 0);
             r.set("handler", h);
             r.set("name", V::str(&title));
@@ -1019,7 +1155,11 @@ fn actix_route(it: &mut Interp<'_>, on: &V, name: &str, c: &Call<'_>) -> Option<
 
 /// The hosts among the conditions of a route.
 fn hosts(v: &V) -> Vec<Guard> {
-    v.items().iter().filter(|v| v.rec("guard").is_some()).map(unpacked).collect()
+    v.items()
+        .iter()
+        .filter(|v| v.rec("guard").is_some())
+        .map(unpacked)
+        .collect()
 }
 
 fn add_actix(it: &mut Interp<'_>, n: usize, path: Path, route: &V, c: &Call<'_>) {
@@ -1060,7 +1200,15 @@ fn actix(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Opt
                 add_actix(it, n, c.path(0), &c.arg(1), c);
             }
         }
-        "to" | "to_async" => add(it, n, Vec::new(), Ok(String::new()), c, handler(c, 0), Vec::new()),
+        "to" | "to_async" | "to_with_state" => add(
+            it,
+            n,
+            Vec::new(),
+            Ok(String::new()),
+            c,
+            handler(c, 0),
+            Vec::new(),
+        ),
         "service" | "register" => {
             for (i, one) in c.arg(0).items().into_iter().enumerate() {
                 service(it, n, &one, i, c);
@@ -1134,7 +1282,19 @@ fn service(it: &mut Interp<'_>, n: usize, v: &V, i: usize, c: &Call<'_>) {
             return;
         }
         V::Fun(f, _) => {
-            if add_stated(it, n, v, stated(f), &[]) {
+            let mut all = stated(f);
+            // The module it stands in may give every route a prefix.
+            let module = f.owner.as_deref().and_then(|o| it.p.types.get(o));
+            let module = module
+                .into_iter()
+                .flatten()
+                .find(|d| d.file == f.file && d.mods.iter().any(|m| &**m == "module"));
+            if let Some(at) = module.and_then(|d| d.attr(&["scope"])?.args.first()?.text()) {
+                for one in &mut all {
+                    one.path = join("actix-web", at, &one.path);
+                }
+            }
+            if add_stated(it, n, v, all, &[]) {
                 return;
             }
         }
@@ -1162,14 +1322,19 @@ fn service(it: &mut Interp<'_>, n: usize, v: &V, i: usize, c: &Call<'_>) {
     }
     let name = match v {
         V::Name(name) => name.to_string(),
-        _ => c.xs.get(i).or(c.xs.first()).map(|a| callee(&a.v)).unwrap_or_default(),
+        _ => {
+            c.xs.get(i)
+                .or(c.xs.first())
+                .map(|a| callee(&a.v))
+                .unwrap_or_default()
+        }
     };
     let p = it.p;
     let last = name.rsplit('.').next().unwrap_or("");
-    let module = p.types.get(last).and_then(|all| {
-        all.iter()
-            .find(|t| t.mods.iter().any(|m| &**m == "module"))
-    });
+    let module = p
+        .types
+        .get(last)
+        .and_then(|all| all.iter().find(|t| t.mods.iter().any(|m| &**m == "module")));
     if let Some(prefix) = module.and_then(|d| d.attr(&["scope"])) {
         let at = prefix.args.first().and_then(Tok::text).unwrap_or("");
         let inner = it.child(n, Ok(at.to_owned()), Vec::new(), c);
@@ -1216,7 +1381,15 @@ fn poem(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Opti
                 let title = c.xs.get(1).map(|a| callee(&a.v)).unwrap_or_default();
                 let get = is_static(&title).then(|| "GET".to_owned());
                 let get = get.into_iter().collect();
-                add(it, n, get, below(c.path(0)), c, (c.arg(1), title), Vec::new());
+                add(
+                    it,
+                    n,
+                    get,
+                    below(c.path(0)),
+                    c,
+                    (c.arg(1), title),
+                    Vec::new(),
+                );
             }
         },
         "http" | "https" | "ws" | "wss" => add_methods(it, n, &Ok(String::new()), &c.arg(0), 0, c),
@@ -1353,7 +1526,15 @@ fn salvo(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Opt
             }
         }
         "handle" | "goal" => {
-            add(it, n, Vec::new(), Ok(String::new()), c, handler(c, 0), Vec::new());
+            add(
+                it,
+                n,
+                Vec::new(),
+                Ok(String::new()),
+                c,
+                handler(c, 0),
+                Vec::new(),
+            );
         }
         _ => {
             if let Some(method) = verb(name) {
@@ -1438,18 +1619,37 @@ fn tide_at(it: &mut Interp<'_>, on: &V, name: &str, c: &Call<'_>) -> Option<V> {
         "reset_middleware" => r.set("guards", V::Nil),
         "serve_dir" => {
             let get = vec!["GET".to_owned()];
-            add(it, n, get, below(path), c, (V::Nil, "Files".to_owned()), guards);
+            add(
+                it,
+                n,
+                get,
+                below(path),
+                c,
+                (V::Nil, "Files".to_owned()),
+                guards,
+            );
         }
         "serve_file" => {
             let get = vec!["GET".to_owned()];
-            let of = (it.rec("files", c, vec![("file", c.arg(0))]), "Files".to_owned());
+            let of = (
+                it.rec("files", c, vec![("file", c.arg(0))]),
+                "Files".to_owned(),
+            );
             add(it, n, get, path, c, of, guards);
         }
         "all" => add(it, n, Vec::new(), path, c, handler(c, 0), guards),
         "method" => add(it, n, upper(&c.arg(0)), path, c, handler(c, 1), guards),
         _ => {
             if let Some(method) = verb(name) {
-                add(it, n, vec![method.to_owned()], path, c, handler(c, 0), guards);
+                add(
+                    it,
+                    n,
+                    vec![method.to_owned()],
+                    path,
+                    c,
+                    handler(c, 0),
+                    guards,
+                );
             }
         }
     }
@@ -1532,7 +1732,10 @@ fn gotham_at(it: &mut Interp<'_>, on: &V, name: &str, c: &Call<'_>) -> Option<V>
         }
         "to_dir" | "to_file" => {
             let single = if name == "to_file" { c.arg(0) } else { V::Nil };
-            let of = (it.rec("files", c, vec![("file", single)]), "Files".to_owned());
+            let of = (
+                it.rec("files", c, vec![("file", single)]),
+                "Files".to_owned(),
+            );
             add(it, n, methods, path, c, of, Vec::new());
         }
         "to_router" => {
@@ -1634,7 +1837,11 @@ fn rocket(it: &mut Interp<'_>, on: &V, n: usize, name: &str, c: &Call<'_>) -> Op
         "attach" => {
             if let Some(stage) = c.arg(0).rec("stage") {
                 let made = it.apply(&stage.get("f"), vec![on.clone()]);
-                return Some(if made.node().is_some() { made } else { on.clone() });
+                return Some(if made.node().is_some() {
+                    made
+                } else {
+                    on.clone()
+                });
             }
         }
         _ => {}

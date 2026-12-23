@@ -83,7 +83,12 @@ fn names(found: &Found, schema: &Value) -> Vec<String> {
     let schema = match schema.get("$ref").and_then(Value::as_str) {
         Some(to) => {
             let name = to.rsplit('/').next().unwrap_or(to);
-            known = found.components.schemas.get(name).cloned().unwrap_or_default();
+            known = found
+                .components
+                .schemas
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
             &known
         }
         None => schema,

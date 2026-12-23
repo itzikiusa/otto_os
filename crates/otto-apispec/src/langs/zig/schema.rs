@@ -27,11 +27,15 @@ impl Lang for Zig {
             }
             "?" | "!" => Basic::Same(first()),
             "[]" if t.args.first().is_some_and(|a| a.is(&["u8"])) => text(),
-            "[]" | "ArrayList" | "ArrayListUnmanaged" | "Managed" | "BoundedArray" | "MultiArrayList" => {
-                Basic::List(first())
-            }
-            "StringHashMap" | "StringArrayHashMap" | "StringHashMapUnmanaged" | "ArrayHashMap"
-            | "StringArrayHashMapUnmanaged" | "AutoHashMap" | "BufMap" => Basic::Map(last()),
+            "[]" | "ArrayList" | "ArrayListUnmanaged" | "Managed" | "BoundedArray"
+            | "MultiArrayList" => Basic::List(first()),
+            "StringHashMap"
+            | "StringArrayHashMap"
+            | "StringHashMapUnmanaged"
+            | "ArrayHashMap"
+            | "StringArrayHashMapUnmanaged"
+            | "AutoHashMap"
+            | "BufMap" => Basic::Map(last()),
             "Parsed" => Basic::Same(first()),
             "" | "void" | "anytype" | "type" | "noreturn" | "Value" | "ObjectMap" | "anyopaque" => {
                 Basic::Unknown
@@ -70,7 +74,8 @@ impl Lang for Zig {
             Kind::Enum => {
                 // An object with the name of the case as its only key.
                 let one = |v: &Variant| {
-                    let mut prop = Prop::new(&v.name, v.tuple.first().cloned().unwrap_or_default(), true);
+                    let mut prop =
+                        Prop::new(&v.name, v.tuple.first().cloned().unwrap_or_default(), true);
                     if v.tuple.is_empty() {
                         prop.of = Of::Value(json!({"type": "object"}));
                     }
@@ -94,9 +99,16 @@ impl Lang for Zig {
             _ => return None,
         };
         match &**name {
-            "parseFromSlice" | "parseFromSliceLeaky" | "parseFromTokenSource"
-            | "parseFromTokenSourceLeaky" | "parseFromValue" | "parseFromValueLeaky" | "parseInt"
-            | "parseUnsigned" | "parseFloat" | "@as" => written(&args.first()?.v),
+            "parseFromSlice"
+            | "parseFromSliceLeaky"
+            | "parseFromTokenSource"
+            | "parseFromTokenSourceLeaky"
+            | "parseFromValue"
+            | "parseFromValueLeaky"
+            | "parseInt"
+            | "parseUnsigned"
+            | "parseFloat"
+            | "@as" => written(&args.first()?.v),
             "json" | "expectParams" | "stringToEnum" if args.len() < 3 => written(&args.first()?.v)
                 .filter(|t| t.is(&["[]"]) || t.name.starts_with(|c: char| c.is_ascii_uppercase())),
             "allocPrint" | "allocPrintZ" | "bufPrint" | "bufPrintZ" | "param" | "header"

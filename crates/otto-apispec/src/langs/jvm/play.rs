@@ -6,6 +6,7 @@ use std::rc::Rc;
 use serde_json::{json, Value};
 
 use super::docs;
+use super::sird;
 use crate::langs::oo::annotated::{class_arg, login_of, Action};
 use crate::langs::oo::answers::{answers, Style};
 use crate::langs::oo::common::*;
@@ -13,9 +14,10 @@ use crate::langs::oo::eval::{Args, CallIn, Frame, Val, Vm};
 use crate::langs::oo::handler::{add_reply, untold, with_body, Reading, FORM, HTML, JSON, TEXT};
 use crate::langs::oo::ir::*;
 use crate::langs::oo::program::{Program, Scope};
+use crate::langs::oo::room::{at, spent};
 use crate::langs::oo::routes::{join, text, Dialect, Kept, Login, Origin, Route, Web};
 use crate::langs::oo::schema::unwrap;
-use crate::model::{Op, Place, Reply, Scheme};
+use crate::model::{unknown_schema, Op, Place, Reply, Scheme};
 
 const NAME: &str = "play";
 const DSL: &str = "play.dsl";
@@ -189,23 +191,38 @@ pub(crate) fn is_routes_file(rel: &str) -> bool {
     conf && (name == "routes" || name.ends_with(".routes"))
 }
 
-pub(crate) fn read(w: &mut Web<'_>, vm: &Vm<'_>, files: &[(String, String)]) {
-    let parsed: Vec<(&str, Vec<(u32, Line)>)> = files
-        .iter()
-        .map(|(rel, text)| (rel.as_str(), parse(text)))
-        .collect();
+/// The routes files with their lines, and the Scala files that may have routers.
+struct Files<'a> {
+    parsed: Vec<(&'a str, Vec<(u32, Line)>)>,
+    scala: &'a [(String, String)],
+}
+
+pub(crate) fn read(
+    w: &mut Web<'_>,
+    vm: &Vm<'_>,
+    files: &[(String, String)],
+    scala: &[(String, String)],
+) {
+    let lines = files.iter();
+    let all = Files {
+        parsed: lines
+            .map(|(rel, text)| (rel.as_str(), parse(text)))
+            .collect(),
+        scala,
+    };
+    let parsed = &all.parsed;
     let mut included = HashSet::new();
-    for (rel, lines) in &parsed {
+    for (rel, lines) in parsed {
         if is_root(rel) {
             let node = w.node(NAME, Origin::Made);
-            follow(w, vm, &parsed, (rel, lines), node, &mut included);
+            follow(w, vm, &all, (rel, lines), node, &mut included);
         }
     }
     // A file nobody includes has routes at a place that is not known.
-    for (rel, lines) in &parsed {
+    for (rel, lines) in parsed {
         if !included.contains(*rel) && !is_root(rel) {
             let node = w.node(NAME, Origin::Orphan);
-            follow(w, vm, &parsed, (rel, lines), node, &mut included);
+            follow(w, vm, &all, (rel, lines), node, &mut included);
         }
     }
 }
@@ -217,7 +234,7 @@ fn is_root(rel: &str) -> bool {
 fn follow(
     w: &mut Web<'_>,
     vm: &Vm<'_>,
-    all: &[(&str, Vec<(u32, Line)>)],
+    all: &Files<'_>,
     (rel, lines): (&str, &[(u32, Line)]),
     node: usize,
     included: &mut HashSet<String>,
@@ -232,6 +249,7 @@ fn follow(
                 let name = router.trim_end_matches("Routes").trim_end_matches('.');
                 let wanted = format!("{name}.routes");
                 let found = all
+                    .parsed
                     .iter()
                     .find(|(r, _)| r.rsplit('/').next() == Some(wanted.as_str()));
                 match found {
@@ -239,6 +257,7 @@ fn follow(
                         let child = w.below(node, Some(prefix.clone()));
                         follow(w, vm, all, (r, lines), child, included);
                     }
+                    None if scala_router(w, all.scala, (node, prefix), router) => {}
                     None => {
                         let text = format!("-> {prefix} {router}");
                         let reason = "The routes included here were not found.";
@@ -259,8 +278,55 @@ fn follow(
     }
 }
 
+/// Add the routes of a router written in Scala. False when it has none.
+fn scala_router(
+    w: &mut Web<'_>,
+    files: &[(String, String)],
+    (node, prefix): (usize, &str),
+    router: &str,
+) -> bool {
+    let Some((rel, cases)) = sird::routes(files, router) else {
+        return false;
+    };
+    if cases.is_empty() {
+        return false;
+    }
+    let child = w.below(node, Some(prefix.to_owned()));
+    for case in cases {
+        let Some(path) = &case.path else {
+            let reason = "The path of this route is worked out at run time.";
+            w.need(&rel, case.line, &case.method, reason);
+            continue;
+        };
+        let mut reading = Reading::new();
+        case.read(&mut reading);
+        reading.replies.push(untold(Some(200)));
+        let handler = case.calls.split('(').next().unwrap_or("").trim();
+        let op = Op {
+            method: case.method.clone(),
+            path: path.trim_end_matches('/').to_owned(),
+            file: rel.clone(),
+            line: case.line,
+            framework: NAME.to_owned(),
+            handler: handler.to_owned(),
+            notes: vec!["The code of this action was not found.".to_owned()],
+            ..Op::default()
+        };
+        let route = Route {
+            op,
+            reading,
+            ..Route::default()
+        };
+        w.route(child, route);
+    }
+    true
+}
+
 /// Schema of a type as a routes file writes it, and whether it may be missing.
 fn schema(w: &Web<'_>, ty: &str) -> (Value, bool) {
+    if spent() {
+        return (unknown_schema(), false);
+    }
     let (name, arg) = match ty.split_once('[') {
         Some((n, a)) => (n.trim(), Some(a.strip_suffix(']').unwrap_or(a).trim())),
         None => (ty, None),
@@ -295,6 +361,7 @@ fn one(
         ..Op::default()
     };
     let mut reading = Reading::new();
+    at(rel, line);
     for a in args {
         // The request itself, or a value the file sets.
         if a.fixed || matches!(last_part(&a.ty), "Request" | "RequestHeader") {

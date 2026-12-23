@@ -12,11 +12,11 @@ use serde_json::{json, Value};
 
 use super::lex::Dialect;
 use super::out::{
-    add_body, add_param, add_reply, empty, merge, nest, param, reply, scheme_text,
-    status_code, text_of, unread, Basic, Locals, Login, Sink, Step, JSON, TEXT,
+    add_body, add_param, add_reply, empty, merge, nest, param, reply, scheme_text, status_code,
+    text_of, unread, Basic, Locals, Login, Sink, Step, JSON, TEXT, TOO_DEEP,
 };
-use super::value::V;
 use super::syn::{walk_all, Arg, Arm, Ex, Func, Toks, Ty, E, X};
+use super::value::V;
 use crate::model::{self, Param, Place, Reply, Request};
 
 /// Everything a handler says about its operation.
@@ -73,8 +73,21 @@ pub(crate) trait Body {
 
 /// Calls whose function argument gives the value of the whole call.
 const PASSED_ON: &[&str] = &[
-    "map", "flatMap", "then", "flatMapThrowing", "map_err", "catchError", "transform", "always",
-    "or_else", "tap", "whenComplete", "flatMapError", "flatMapErrorThrowing", "mapError", "recover",
+    "map",
+    "flatMap",
+    "then",
+    "flatMapThrowing",
+    "map_err",
+    "catchError",
+    "transform",
+    "always",
+    "or_else",
+    "tap",
+    "whenComplete",
+    "flatMapError",
+    "flatMapErrorThrowing",
+    "mapError",
+    "recover",
 ];
 
 pub(crate) struct Scan<'s, 'p> {
@@ -178,7 +191,9 @@ impl<'s, 'p> Scan<'s, 'p> {
         };
         let now = Rc::clone(&self.now);
         walk_all(&now, &mut keep);
-        for (_, v) in self.l.vars.values() {
+        let mut vars: Vec<_> = self.l.vars.iter().collect();
+        vars.sort_by_key(|(name, (_, v))| (v.as_ref().map(|v| v.line), *name));
+        for (_, (_, v)) in vars {
             walk_all(v.as_slice(), &mut keep);
         }
         // And in the functions whose values are read from what they return.
@@ -250,7 +265,9 @@ impl<'s, 'p> Scan<'s, 'p> {
     }
 
     fn expr(&mut self, x: &X, given: bool) {
-        if self.depth > 300 {
+        if self.depth > 300 || matches!(x.e, E::Cut) {
+            let file = self.l.file;
+            self.sink.look(file, x.line, "..", TOO_DEEP);
             return;
         }
         self.depth += 1;
@@ -275,8 +292,33 @@ impl<'s, 'p> Scan<'s, 'p> {
                     }
                 }
             }
+            // A sum of hundreds of parts is not nested.
+            E::Bin(op, a, _) if &**op == "+" && matches!(&a.e, E::Bin(op, ..) if &**op == "+") => {
+                let mut parts = Vec::new();
+                let mut first = x;
+                while let E::Bin(op, a, b) = &first.e {
+                    if &**op != "+" {
+                        break;
+                    }
+                    parts.push(b);
+                    first = a;
+                }
+                self.expr(first, false);
+                for part in parts.into_iter().rev() {
+                    self.expr(part, false);
+                }
+                body.see(self, x);
+                if given {
+                    body.give(self, x);
+                }
+            }
             // What stands behind may not run at all.
-            E::Bin(op, a, b) if matches!(&**op, "orelse" | "catch" | "??" | "&&" | "||" | "and" | "or") => {
+            E::Bin(op, a, b)
+                if matches!(
+                    &**op,
+                    "orelse" | "catch" | "??" | "&&" | "||" | "and" | "or"
+                ) =>
+            {
                 self.expr(a, false);
                 let kept = self.drafts.clone();
                 self.expr(b, false);
@@ -342,7 +384,9 @@ impl<'s, 'p> Scan<'s, 'p> {
     /// `request.json().then([](value body) { .. })`
     fn passed_body(&mut self, x: &X) {
         let E::Call(f, args) = &x.e else { return };
-        let E::Dot(Some(on), name, _) = &f.e else { return };
+        let E::Dot(Some(on), name, _) = &f.e else {
+            return;
+        };
         if !PASSED_ON.contains(&&**name) || !self.is_body(on) {
             return;
         }
@@ -408,7 +452,11 @@ impl<'s, 'p> Scan<'s, 'p> {
                 carried = methods;
                 continue;
             }
-            let rest = arm.pat.is_empty() || arm.pat.first().is_some_and(|t| t.is("default") || t.is("_"));
+            let rest = arm.pat.is_empty()
+                || arm
+                    .pat
+                    .first()
+                    .is_some_and(|t| t.is("default") || t.is("_"));
             if !self.methods.is_empty() {
                 let mine = methods.iter().any(|m| self.methods.contains(m));
                 if (!methods.is_empty() && !mine) || (rest && found) {
@@ -561,7 +609,9 @@ impl<'s, 'p> Scan<'s, 'p> {
             };
             let vague = p.ty.name.is_empty()
                 || p.ty.name.len() == 1
-                || p.ty.is(&["auto", "dynamic", "Object", "Any", "mixed", "anytype", "Json", "json"]);
+                || p.ty.is(&[
+                    "auto", "dynamic", "Object", "Any", "mixed", "anytype", "Json", "json",
+                ]);
             let ty = if vague {
                 self.sink.type_of(&arg.v, &self.l)
             } else {
@@ -570,7 +620,10 @@ impl<'s, 'p> Scan<'s, 'p> {
             let mut same = self.literal(&arg.v);
             if self.is_body(&arg.v) {
                 let e = E::Name(vec![Rc::from(BODY)], Vec::new());
-                same = Some(Rc::new(Ex { e, line: arg.v.line }));
+                same = Some(Rc::new(Ex {
+                    e,
+                    line: arg.v.line,
+                }));
             } else if ty.as_ref().is_none_or(|t| self.sink.vague(t, f.file)) {
                 let body = self.body;
                 let of = body.value(self, &arg.v);
@@ -608,13 +661,17 @@ impl<'s, 'p> Scan<'s, 'p> {
                         }
                     }
                     let own = self.owner.as_ref().and_then(|o| p.method(o, name));
-                    own.or_else(|| p.func(None, name, self.l.file).filter(|f| f.owner.is_none()))
+                    own.or_else(|| {
+                        p.func(None, name, self.l.file)
+                            .filter(|f| f.owner.is_none())
+                    })
                 }
                 _ => {
                     let mut parts = p.expand(self.l.file, parts);
-                    if let (true, Some(owner)) =
-                        (matches!(&*parts[0], "self" | "static" | "Self"), &self.owner)
-                    {
+                    if let (true, Some(owner)) = (
+                        matches!(&*parts[0], "self" | "static" | "Self"),
+                        &self.owner,
+                    ) {
                         parts[0] = Rc::clone(owner);
                     }
                     p.find(&parts, self.l.file)
@@ -763,9 +820,18 @@ impl<'s, 'p> Scan<'s, 'p> {
     pub fn param_as(&mut self, place: Place, name: &str, schema: Value, required: bool) {
         // Not a parameter of its own: it says how to log in or what is sent.
         let quiet = place == Place::Header
-            && ["authorization", "content-type", "accept", "cookie", "content-length", "host"]
-                .contains(&name.to_ascii_lowercase().as_str());
-        let key = (place == Place::Header).then(|| scheme_text(name)).flatten();
+            && [
+                "authorization",
+                "content-type",
+                "accept",
+                "cookie",
+                "content-length",
+                "host",
+            ]
+            .contains(&name.to_ascii_lowercase().as_str());
+        let key = (place == Place::Header)
+            .then(|| scheme_text(name))
+            .flatten();
         if let Some(scheme) = key {
             let how = match self.sink.login_in("", &[&self.src]) {
                 how @ Login::Needs(_) => how,
@@ -802,7 +868,9 @@ impl<'s, 'p> Scan<'s, 'p> {
     /// The whole body turned into a declared type, which says more than the
     /// keys that were read on the way.
     pub fn take_type(&mut self, mime: &str, schema: Value) {
-        if let (Request::Bodies { bodies, .. }, true) = (&mut self.out.request, schema.get("$ref").is_some()) {
+        if let (Request::Bodies { bodies, .. }, true) =
+            (&mut self.out.request, schema.get("$ref").is_some())
+        {
             bodies.retain(|b| b.mime != mime);
             if bodies.is_empty() {
                 self.out.request = Request::None;
@@ -867,7 +935,10 @@ impl<'s, 'p> Scan<'s, 'p> {
                 .flat_map(|x| self.statuses_at(x, depth + 1))
                 .collect(),
             E::Dot(Some(base), name, _)
-                if matches!(&**name, "code" | "rawValue" | "value" | "value_of" | "statusCode") =>
+                if matches!(
+                    &**name,
+                    "code" | "rawValue" | "value" | "value_of" | "statusCode"
+                ) =>
             {
                 self.statuses_at(base, depth + 1)
             }
@@ -918,7 +989,29 @@ impl<'s, 'p> Scan<'s, 'p> {
                 }
             }
         }
-        self.sink.value_schema(x, &self.l)
+        // Such variables may also stand somewhere inside of it.
+        let mut names: Vec<Rc<str>> = Vec::new();
+        if self.filling.len() < 5 {
+            walk_all(std::slice::from_ref(x), &mut |x| {
+                let E::Name(parts, _) = &x.e else { return };
+                let [name] = &parts[..] else { return };
+                let l = &self.l;
+                if l.vars.contains_key(name) && !l.given.contains_key(name) && !names.contains(name)
+                {
+                    names.push(Rc::clone(name));
+                }
+            });
+        }
+        let made: Vec<(Rc<str>, Value)> = names
+            .into_iter()
+            .filter_map(|n| self.written(&n).map(|of| (n, of)))
+            .collect();
+        if made.is_empty() {
+            return self.sink.value_schema(x, &self.l);
+        }
+        let mut l = self.l.clone();
+        l.given.extend(made);
+        self.sink.value_schema(x, &l)
     }
 
     /// What a variable is made into by setting its keys or adding elements one
@@ -926,7 +1019,11 @@ impl<'s, 'p> Scan<'s, 'p> {
     pub fn written(&mut self, name: &str) -> Option<Value> {
         // Another function may have a variable of the same name.
         let around = self.active.last().copied();
-        if self.filling.iter().any(|(f, n)| *f == around && &**n == name) {
+        if self
+            .filling
+            .iter()
+            .any(|(f, n)| *f == around && &**n == name)
+        {
             return None;
         }
         let mut set: Vec<(Way, X)> = Vec::new();
@@ -942,7 +1039,10 @@ impl<'s, 'p> Scan<'s, 'p> {
                     return;
                 };
                 match (&**method, &args[..]) {
-                    ("push_back" | "PushBack" | "append" | "add" | "emplace_back" | "push", [.., v]) => {
+                    (
+                        "push_back" | "PushBack" | "append" | "add" | "emplace_back" | "push",
+                        [.., v],
+                    ) => {
                         if let Some(mut way) = self.way(base, name) {
                             way.steps.push(Step::Item);
                             set.push((way, Rc::clone(&v.v)));
@@ -966,7 +1066,8 @@ impl<'s, 'p> Scan<'s, 'p> {
         let (declared, first) = self.l.vars.get(name).cloned().unwrap_or((None, None));
         // A type of a library says nothing about its elements.
         let foreign = |t: &Ty| {
-            matches!(self.sink.basic(t, self.l.file), Basic::Named) && self.sink.p.decl(&t.name, self.l.file).is_none()
+            matches!(self.sink.basic(t, self.l.file), Basic::Named)
+                && self.sink.p.decl(&t.name, self.l.file).is_none()
         };
         let told = declared.is_some_and(|t| !self.sink.vague(&t, self.l.file) && !foreign(&t));
         if told && set.iter().all(|(w, _)| matches!(w.steps[0], Step::Item)) {
@@ -979,7 +1080,10 @@ impl<'s, 'p> Scan<'s, 'p> {
             (None, Some(v)) => body.value(self, &v),
             _ => Value::Null,
         };
-        if out.get("properties").is_none() && out.get("items").is_none() {
+        // `$all = []` says nothing when keys follow.
+        let keys = set.iter().any(|(w, _)| matches!(w.steps[0], Step::Key(_)));
+        let nothing = keys && out.get("items").is_some_and(model::is_unknown_schema);
+        if nothing || (out.get("properties").is_none() && out.get("items").is_none()) {
             out = Value::Null;
         }
         for (way, v) in set {
@@ -1099,8 +1203,11 @@ fn schema_of(value: &Value) -> Value {
     }
 }
 
-/// A call taken apart: what it is called on, its name and its arguments.
-pub(crate) fn called(x: &X) -> Option<(Option<&X>, &str, &[Ty], &[Arg])> {
+/// What a call is on, its name, its types and its arguments.
+type Called<'x> = (Option<&'x X>, &'x str, &'x [Ty], &'x [Arg]);
+
+/// A call taken apart.
+pub(crate) fn called(x: &X) -> Option<Called<'_>> {
     let E::Call(f, args) = &x.e else { return None };
     match &f.e {
         E::Name(parts, gens) => Some((None, parts.last()?, gens, args)),

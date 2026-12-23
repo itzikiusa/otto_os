@@ -64,17 +64,91 @@ pub(crate) struct Record {
     pub login_unknown: bool,
 }
 
+/// What is known of a call that a handler makes: the same call in the next
+/// handler does not have to be followed again.
+pub(crate) enum Known {
+    Once,
+    /// It does more than answer, so it is followed each time.
+    Never,
+    Same(Val, Box<Record>),
+}
+
+/// What the reader keeps for the handler being followed, to see whether a call
+/// changed any of it.
+pub(crate) fn locals(
+    shared: &std::collections::BTreeMap<String, Val>,
+    start: &str,
+) -> Vec<(String, String)> {
+    shared
+        .range(start.to_owned()..)
+        .take_while(|(name, _)| name.starts_with(start))
+        .map(|(name, val)| {
+            let mut text = String::new();
+            if !val.mark(&mut text, &mut 40) {
+                text = format!("at {}", val.address());
+            }
+            (name.clone(), text)
+        })
+        .collect()
+}
+
 impl Record {
+    /// Nothing in it depends on what comes before or after the code.
+    pub fn stands_alone(&self) -> bool {
+        self.status.is_none()
+            && !self.status_open
+            && self.mime.is_none()
+            && self.open.is_none()
+            && self.methods.is_empty()
+            && !self.ended
+            && !self.lost
+            && !self.body_optional
+            && self.expected.is_none()
+    }
+
+    /// The code showed nothing at all.
+    pub fn is_empty(&self) -> bool {
+        self.stands_alone()
+            && self.reads.is_empty()
+            && self.bodies.is_empty()
+            && self.replies.is_empty()
+            && self.guards.is_empty()
+            && self.schemes.is_empty()
+            && self.remarks.is_empty()
+            && !(self.body_whole || self.body_seen || self.body_raw || self.form_whole)
+            && !(self.parts || self.denies || self.session || self.user_set || self.login_unknown)
+    }
+
+    /// Take over what the next piece of the same code showed.
+    pub fn go_on(&mut self, other: Record) {
+        let before = self.replies.len();
+        if other.status.is_some() || other.status_open {
+            self.status = other.status;
+            self.status_open = other.status_open;
+        }
+        self.mime = other.mime.clone().or(self.mime.take());
+        if let Some(open) = other.open {
+            self.open = Some(before + open);
+        }
+        for method in &other.methods {
+            if !self.methods.contains(method) {
+                self.methods.push(method.clone());
+            }
+        }
+        self.ended |= other.ended;
+        self.body_optional |= other.body_optional;
+        self.absorb(other);
+    }
+
     pub fn read(&mut self, slot: Slot, name: &str, schema: Value, required: bool) {
         if let Some(known) = self
             .reads
             .iter_mut()
             .find(|r| r.slot == slot && same_name(slot, &r.name, name))
         {
-            if is_unknown_schema(&known.schema) || is_plain_string(&known.schema) {
-                if !is_unknown_schema(&schema) {
-                    known.schema = schema;
-                }
+            let open = is_unknown_schema(&known.schema) || is_plain_string(&known.schema);
+            if open && !is_unknown_schema(&schema) {
+                known.schema = schema;
             }
             known.required |= required;
             return;
@@ -125,7 +199,13 @@ impl Record {
     pub fn reply(&mut self, status: Option<i64>, mime: Option<String>, schema: Option<Value>) {
         // Whatever it says, it is text.
         let text = mime.as_ref().is_some_and(|m| m.starts_with("text/"));
-        let schema = schema.map(|s| if text && is_unknown_schema(&s) { string_schema() } else { s });
+        let schema = schema.map(|s| {
+            if text && is_unknown_schema(&s) {
+                string_schema()
+            } else {
+                s
+            }
+        });
         let unknown = schema.as_ref().is_some_and(is_unknown_schema);
         if matches!(status, Some(401 | 403)) {
             self.denies = true;
@@ -224,7 +304,11 @@ impl Record {
                 }
                 continue;
             }
-            let mime = if files || self.parts && slot == Slot::Form { "multipart/form-data" } else { mime };
+            let mime = if files || self.parts && slot == Slot::Form {
+                "multipart/form-data"
+            } else {
+                mime
+            };
             // A declared type for the whole body says more than single reads.
             if bodies
                 .iter()

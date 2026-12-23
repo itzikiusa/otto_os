@@ -1,5 +1,6 @@
 //! go-zero `.api` files: types and routes a service is generated from.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
@@ -50,6 +51,8 @@ struct RouteDecl {
 struct Api {
     types: BTreeMap<String, Vec<Field>>,
     routes: Vec<RouteDecl>,
+    /// Types inside types whose schema is written now.
+    open: Cell<u8>,
 }
 
 /// Add the routes of `.api` files that no Go code registered.
@@ -231,6 +234,10 @@ fn fields(c: &mut Cursor) -> Vec<Field> {
 }
 
 fn ty(c: &mut Cursor) -> Option<Ty> {
+    c.inside(ty_here)
+}
+
+fn ty_here(c: &mut Cursor) -> Option<Ty> {
     while c.eat('*') {}
     if c.eat('[') {
         c.word();
@@ -346,6 +353,17 @@ fn basic(name: &str) -> Option<Value> {
 }
 
 fn schema(folder: &str, api: &Api, ty: &Ty, components: &mut Components) -> Value {
+    // `type Shelf []Shelf` never comes to an end.
+    if api.open.get() > 60 {
+        return unknown_schema();
+    }
+    api.open.set(api.open.get() + 1);
+    let out = schema_here(folder, api, ty, components);
+    api.open.set(api.open.get() - 1);
+    out
+}
+
+fn schema_here(folder: &str, api: &Api, ty: &Ty, components: &mut Components) -> Value {
     match ty {
         Ty::List(inner) => {
             let items = schema(folder, api, inner, components);

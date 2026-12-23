@@ -23,12 +23,30 @@ use super::tokens::generic;
 use super::tokens::lex::Tok;
 use super::tokens::out::{
     add_hints, binary, describe, empty, file_reply, placeholders, reply, template, text, unread,
-    Hint, Login, Sink, Style, BYTES, FORM, JSON, MULTIPART, TEXT,
+    Hint, Login, Sink, Style, BYTES, FORM, JSON, MULTIPART, TEXT, TOO_DEEP,
 };
-use super::tokens::syn::{Func, Program, Ty};
+use super::tokens::syn::{walk_all, Func, Program, Ty, E};
 use super::tokens::value::V;
 use super::{Found, LanguageReader, RepoFiles};
 use crate::model::{self, Op, Place, Reply, Request};
+
+/// Words of a source that show which framework it uses.
+const USED: &[(&str, &str)] = &[
+    ("axum", "Axum"),
+    ("actix_web", "Actix Web"),
+    ("ntex", "Ntex"),
+    ("rocket", "Rocket"),
+    ("warp", "Warp"),
+    ("poem", "Poem"),
+    ("poem_openapi", "Poem"),
+    ("salvo", "Salvo"),
+    ("tide", "Tide"),
+    ("gotham", "Gotham"),
+    ("loco_rs", "Loco"),
+    ("dropshot", "Dropshot"),
+    ("rouille", "Rouille"),
+    ("trillium", "Trillium"),
+];
 
 pub(crate) struct RustReader;
 
@@ -60,7 +78,22 @@ impl LanguageReader for RustReader {
 
 fn read_files(repo: &RepoFiles, files: &[&str]) -> Found {
     let mut p = Program::default();
+    let mut tests: Vec<String> = Vec::new();
     for rel in files {
+        if let Some(text) = repo.text(rel) {
+            tests.extend(test_modules(rel, &text));
+        }
+    }
+    let of_test = |rel: &str| {
+        let stem = rel.trim_end_matches(".rs");
+        tests.iter().any(|t| {
+            stem == t
+                || stem
+                    .strip_prefix(t.as_str())
+                    .is_some_and(|s| s.starts_with('/'))
+        })
+    };
+    for rel in files.iter().filter(|rel| !of_test(rel)) {
         if let Some(text) = repo.text(rel) {
             items::add_file(&mut p, rel, &text);
         }
@@ -69,10 +102,38 @@ fn read_files(repo: &RepoFiles, files: &[&str]) -> Found {
     let manifests: Vec<&str> = repo.paths().filter(|p| p.ends_with("Cargo.toml")).collect();
     for rel in manifests {
         if let Some(text) = repo.text(rel) {
-            items::add_crate(&mut p, &text);
+            items::add_crate(&mut p, rel, &text);
         }
     }
     read_program(&p)
+}
+
+/// Where the modules are that a file has in other files for tests only:
+/// `#[cfg(test)] mod tests;`. Paths without their ending.
+fn test_modules(rel: &str, text: &str) -> Vec<String> {
+    let stem = rel.trim_end_matches(".rs");
+    let (dir, name) = stem.rsplit_once('/').unwrap_or(("", stem));
+    let home = match name {
+        "mod" | "lib" | "main" => dir,
+        _ => stem,
+    };
+    let after = text.split("#[cfg(test)]").skip(1);
+    after
+        .filter_map(|rest| {
+            let mut rest = rest.trim_start();
+            for word in ["pub(crate)", "pub(super)", "pub"] {
+                rest = rest.strip_prefix(word).unwrap_or(rest).trim_start();
+            }
+            let (module, _) = rest.strip_prefix("mod ")?.split_once(';')?;
+            let module = module.trim();
+            let plain = module.chars().all(|c| c.is_alphanumeric() || c == '_');
+            plain.then(|| {
+                format!("{home}/{module}")
+                    .trim_start_matches('/')
+                    .to_owned()
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn read_program(p: &Program) -> Found {
@@ -92,10 +153,21 @@ pub(crate) fn read_program(p: &Program) -> Found {
     for f in &p.funcs {
         let fw = host.fw(p, f.file, "", &["actix-web", "ntex", "rocket"]);
         let near = p.uses(f.file, &["actix_web", "ntex", "rocket", "rocket_okapi"]);
-        if fw.is_none() || !near {
-            continue;
+        let owner = f.owner.as_deref().and_then(|o| p.types.get(o));
+        let of_trait = owner.is_some_and(|all| {
+            let marks = ["api_description"];
+            all.iter().any(|d| d.attr(&marks).is_some())
+        });
+        let dropshot = p.uses(f.file, &["dropshot"]) && !of_trait;
+        let mut all = if dropshot {
+            attrs::dropshot(f).into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        if fw.is_some() && near {
+            all.extend(attrs::stated(f));
         }
-        for s in attrs::stated(f) {
+        for s in all {
             if done.insert((f.file, s.line)) {
                 let text = format!("{} {}", s.methods.join("|"), s.path);
                 sink.look(
@@ -111,8 +183,20 @@ pub(crate) fn read_program(p: &Program) -> Found {
         p.uses(
             file,
             &[
-                "axum", "axum_extra", "actix_web", "ntex", "rocket", "warp", "poem", "poem_openapi",
-                "salvo", "tide", "gotham", "loco_rs", "dropshot", "reqwest",
+                "axum",
+                "axum_extra",
+                "actix_web",
+                "ntex",
+                "rocket",
+                "warp",
+                "poem",
+                "poem_openapi",
+                "salvo",
+                "tide",
+                "gotham",
+                "loco_rs",
+                "dropshot",
+                "reqwest",
             ],
         )
     };
@@ -142,6 +226,7 @@ pub(crate) fn read_program(p: &Program) -> Found {
         add_hints(&mut op, &hints);
         sink.add(&op, &raw.methods);
     }
+    sink.nothing(USED);
     sink.found
 }
 
@@ -157,7 +242,9 @@ fn traits(sink: &mut Sink<'_>) {
     all.sort_by_key(|d| (d.file, d.line));
     for d in all {
         for f in p.methods(&d.name).filter(|f| f.file == d.file) {
-            let Some(s) = attrs::dropshot(f) else { continue };
+            let Some(s) = attrs::dropshot(f) else {
+                continue;
+            };
             let (path, hints) = template(&s.path, Style::default());
             let mut op = Op {
                 path,
@@ -226,11 +313,22 @@ fn operation(sink: &mut Sink<'_>, hit: &mut Hit) {
             if let V::Rec(r) = &route.extra {
                 gotham_types(sink, &mut op, f, r);
             }
-            details(sink, &mut op, f, hit.fw, &route.methods, &logins, (&hints, query));
+            details(
+                sink,
+                &mut op,
+                f,
+                hit.fw,
+                &route.methods,
+                &logins,
+                (&hints, query),
+            );
         }
         None if is_files(&title) => {
             op.summary = Some("Static files".to_owned());
-            let one = route.handler.rec("files").and_then(|r| r.get("file").text());
+            let one = route
+                .handler
+                .rec("files")
+                .and_then(|r| r.get("file").text());
             op.replies = vec![match one.as_deref() {
                 Some(name) if hit.fw == "tide" => tide_file(name),
                 one => file_reply(one),
@@ -272,7 +370,10 @@ fn operation(sink: &mut Sink<'_>, hit: &mut Hit) {
 /// are sent as bytes.
 fn tide_file(name: &str) -> Reply {
     let known = file_reply(Some(name));
-    let text_file = known.mime.as_deref().is_some_and(|m| m.starts_with("text/"));
+    let text_file = known
+        .mime
+        .as_deref()
+        .is_some_and(|m| m.starts_with("text/"));
     let ending = name.rsplit('.').next().unwrap_or("");
     match ending {
         "html" | "css" => known,
@@ -284,9 +385,18 @@ fn tide_file(name: &str) -> Reply {
 }
 
 fn is_files(title: &str) -> bool {
-    ["Files", "ServeDir", "ServeFile", "StaticDir", "StaticFile", "FileServer", "Static", "Embedded"]
-        .iter()
-        .any(|w| title.contains(w))
+    [
+        "Files",
+        "ServeDir",
+        "ServeFile",
+        "StaticDir",
+        "StaticFile",
+        "FileServer",
+        "Static",
+        "Embedded",
+    ]
+    .iter()
+    .any(|w| title.contains(w))
 }
 
 /// Everything a function and its attributes say about the operation.
@@ -305,6 +415,11 @@ fn details(
     } else {
         fw
     };
+    walk_all(&f.body(), &mut |x| {
+        if let E::Cut = &x.e {
+            sink.look(f.file, x.line, "..", TOO_DEEP);
+        }
+    });
     let names: Vec<String> = hints.iter().map(|(n, _)| n.clone()).collect();
     let mut set: Vec<(String, Rc<[Tok]>)> = Vec::new();
     let mut h = Handler::new(sink, mode, methods, names, f);
@@ -327,7 +442,6 @@ fn details(
     }
     fill(op, read, &logins);
     describe(op, f.doc.as_deref());
-    let mut set = set;
     let documented = attrs::utoipa(f);
     let by_salvo = f.attr(&["endpoint"]).filter(|_| fw == "salvo");
     if let Some(s) = documented {
@@ -341,7 +455,10 @@ fn details(
     }
     // A form of dropshot is told by the content type of the endpoint.
     let form = set.iter().any(|(k, v)| {
-        k == "content_type" && v.first().and_then(Tok::text).is_some_and(|t| t.contains("urlencoded"))
+        k == "content_type"
+            && v.first()
+                .and_then(Tok::text)
+                .is_some_and(|t| t.contains("urlencoded"))
     });
     if let (true, Request::Bodies { bodies, .. }) = (form && fw == "dropshot", &mut op.request) {
         for b in bodies.iter_mut().filter(|b| b.mime == JSON) {
@@ -384,7 +501,9 @@ fn gotham_types(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, r: &super::token
 
 /// A Warp route: its filters say what it takes, its function what it answers.
 fn warp_route(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
-    let V::Rec(alt) = &hit.route.extra else { return };
+    let V::Rec(alt) = &hit.route.extra else {
+        return;
+    };
     let names = texts(&alt.get("names"));
     let mut logins: Vec<Login> = hit.guards.iter().map(|g| sink.login(g)).collect();
     let mut h = Handler::new(sink, "warp", &hit.route.methods, Vec::new(), f);

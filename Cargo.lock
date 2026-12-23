@@ -5586,6 +5586,7 @@ dependencies = [
  "otto-keychain",
  "otto-mcp",
  "otto-netguard",
+ "otto-security",
  "otto-server",
  "otto-sessions",
  "otto-state",

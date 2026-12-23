@@ -196,7 +196,7 @@ impl Dialect for Setup {
                 let patterns = c.args.iter().flat_map(|(_, v)| v.items());
                 for pattern in patterns.filter_map(|v| v.as_str().map(str::to_owned)) {
                     if !pattern.trim_matches(['/', '*']).is_empty() {
-                        files(w, spot, &pattern);
+                        files_like(w, spot, &pattern);
                     }
                 }
                 Some(Val::Unknown)
@@ -426,6 +426,23 @@ pub(crate) fn read(w: &mut Web<'_>, vm: &Vm<'_>, builds: &Builds) {
             "Spring Data REST also publishes the repositories of this project; those operations are not listed.",
         );
     }
+}
+
+/// The paths in front of what a class serves for an interface that a build
+/// generates. `None` when one is worked out at run time.
+pub(super) fn fronts(
+    w: &mut Web<'_>,
+    vm: &Vm<'_>,
+    class: &Rc<Class>,
+    scope: &Scope,
+) -> Option<Vec<String>> {
+    let annos = expand(vm, &class.annos, scope);
+    let own = match read_mapping(vm, &annos, scope) {
+        Some(mapping) => mapping.paths?,
+        None => vec![String::new()],
+    };
+    let prefix = prefixes(w, vm, class, &annos);
+    Some(own.iter().map(|path| join(&prefix, path)).collect())
 }
 
 /// How a request names the version of the API: in the query or in a header, and

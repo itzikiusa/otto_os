@@ -70,6 +70,31 @@ pub(crate) fn files(w: &mut Web<'_>, spot: Spot<'_>, prefix: &str) {
     files_of(w, spot.node, op, prefix);
 }
 
+/// The files that a pattern lets through: `/css/**`, `/themes/{*file}`, `/a*.js`,
+/// or `/favicon.ico`, which is one file.
+pub(crate) fn files_like(w: &mut Web<'_>, spot: Spot<'_>, pattern: &str) {
+    let mut path = String::new();
+    let mut wild = 0;
+    for part in pattern.split_inclusive('*') {
+        let Some(text) = part.strip_suffix('*') else {
+            path.push_str(part);
+            continue;
+        };
+        path.push_str(text);
+        // `{*file}` has a name of its own, and `**` is one star.
+        if text.ends_with('{') || (text.is_empty() && wild > 0) {
+            continue;
+        }
+        wild += 1;
+        path.push_str(&match wild {
+            1 => "{path}".to_owned(),
+            more => format!("{{path{more}}}"),
+        });
+    }
+    let op = w.op(spot.node, "GET", "", spot.frame, spot.line);
+    files_on(w, spot.node, op, path);
+}
+
 /// The same for a folder that a settings file names.
 pub(crate) fn files_set(w: &mut Web<'_>, node: usize, (file, line): (&str, u32), prefix: &str) {
     let op = Op {
@@ -82,8 +107,13 @@ pub(crate) fn files_set(w: &mut Web<'_>, node: usize, (file, line): (&str, u32),
     files_of(w, node, op, prefix);
 }
 
-fn files_of(w: &mut Web<'_>, node: usize, mut op: Op, prefix: &str) {
-    op.path = format!("{}/{{path}}", prefix.trim_end_matches(['/', '*']));
+fn files_of(w: &mut Web<'_>, node: usize, op: Op, prefix: &str) {
+    let path = format!("{}/{{path}}", prefix.trim_end_matches(['/', '*']));
+    files_on(w, node, op, path);
+}
+
+fn files_on(w: &mut Web<'_>, node: usize, mut op: Op, path: String) {
+    op.path = path;
     let mut route = route(op, &Val::Unknown);
     let schema = json!({"type": "string", "format": "binary"});
     route.reading.param(Place::Path, "path", text(), true);

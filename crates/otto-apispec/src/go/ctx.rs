@@ -87,6 +87,8 @@ pub(crate) struct Rec {
     pub bearer: bool,
     /// A body that cannot be read is answered with 400 by the framework.
     pub checks_body: bool,
+    /// Looks at the method of the request.
+    pub asks_method: bool,
     /// Passes the request on to another service.
     pub forwards: bool,
     /// Functions that got the request but could not be read.
@@ -246,7 +248,7 @@ impl Interp<'_> {
         if depth > 5 {
             return out;
         }
-        for (field, embedded) in self.repo.struct_fields(&body, &binds) {
+        for (field, embedded) in self.repo.struct_fields(&body, &binds).iter().cloned() {
             let name = tag_value(&field.tag, tag)
                 .map(|t| t.split(',').next().unwrap_or("").to_owned())
                 .unwrap_or_default();
@@ -981,7 +983,12 @@ impl Interp<'_> {
                 "Form" => Some(Val::from_request(string_map(), Src::FormMap)),
                 "PostForm" => Some(Val::from_request(string_map(), Src::PostMap)),
                 "MultipartForm" => Some(multipart_form()),
-                "Method" if !self.method.is_empty() => Some(Val::str(self.method.clone())),
+                "Method" if !self.method.is_empty() => {
+                    if let Some(rec) = &mut self.rec {
+                        rec.asks_method = true;
+                    }
+                    Some(Val::str(self.method.clone()))
+                }
                 "Method" | "Host" | "RemoteAddr" | "RequestURI" => {
                     Some(Val::of(Ty::Basic("string")))
                 }

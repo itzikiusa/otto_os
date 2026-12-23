@@ -31,6 +31,7 @@ pub(crate) mod python;
 pub(crate) mod ruby;
 pub(crate) mod rust;
 pub(crate) mod script;
+pub(crate) mod silent;
 pub(crate) mod swift;
 pub(crate) mod tokens;
 pub(crate) mod zig;

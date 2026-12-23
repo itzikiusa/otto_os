@@ -4,7 +4,7 @@ use super::items::add_file;
 use super::read_program;
 use crate::langs::tokens::check::{answer, fields, mime, needs, op, params, routes, statuses};
 use crate::langs::tokens::syn::Program;
-use crate::langs::Found;
+use crate::langs::{Found, LanguageReader, RepoFiles};
 use crate::model::{Auth, Op, Scheme};
 use serde_json::Value;
 
@@ -277,7 +277,10 @@ void run(List<String> args) async {
     assert_eq!(answer(&found, find, 200), ["name"]);
     assert!(needs(find, &Scheme::Bearer));
     assert_eq!(answer(&found, op(&found, "GET", "/status"), 200), ["up"]);
-    assert_eq!(op(&found, "GET", "/status").host.as_deref(), Some("health.example"));
+    assert_eq!(
+        op(&found, "GET", "/status").host.as_deref(),
+        Some("health.example")
+    );
     assert!(op(&found, "GET", "/crud").host.is_none());
     assert_eq!(statuses(op(&found, "GET", "/crud/{id}")), [404]);
     assert_eq!(found.needs_look.len(), 0);
@@ -553,15 +556,27 @@ void main() async {
     assert_eq!(answer(&found, list, 200), ["at", "owner", "wings"]);
     assert_eq!(part(&found, list, 200, "owner")["nullable"], true);
     assert_eq!(part(&found, list, 200, "wings")["type"], "array");
-    assert_eq!(op(&found, "PUT", "/kites").replies[0].mime.as_deref(), Some("text/plain"));
+    assert_eq!(
+        op(&found, "PUT", "/kites").replies[0].mime.as_deref(),
+        Some("text/plain")
+    );
     let one = op(&found, "GET", "/kites/{n}/{code}");
     assert_eq!(part(&found, one, 200, "n")["type"], "integer");
     assert_eq!(part(&found, one, 200, "code")["type"], "string");
     assert_eq!(part(&found, one, 200, "verb")["type"], "string");
     let post = op(&found, "POST", "/pictures");
-    assert_eq!((mime(post), fields(&found, post)), ("multipart/form-data", vec!["sheet".to_owned(), "title".to_owned()]));
+    assert_eq!(
+        (mime(post), fields(&found, post)),
+        (
+            "multipart/form-data",
+            vec!["sheet".to_owned(), "title".to_owned()]
+        )
+    );
     assert_eq!(part(&found, post, 200, "file")["type"], "string");
-    assert_eq!(op(&found, "GET", "/icon").replies[0].mime.as_deref(), Some("image/png"));
+    assert_eq!(
+        op(&found, "GET", "/icon").replies[0].mime.as_deref(),
+        Some("image/png")
+    );
     assert_eq!(statuses(op(&found, "OPTIONS", "/kites")), [200]);
 }
 
@@ -661,7 +676,10 @@ class CrewController extends ResourceController {
 }
 "#,
     )]);
-    assert_eq!(routes(&found), ["GET /feed", "PUT /crews/{crew}", "PUT /crews/{crew}/tasks"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /feed", "PUT /crews/{crew}", "PUT /crews/{crew}/tasks"]
+    );
     let put = op(&found, "PUT", "/crews/{crew}/tasks");
     assert_eq!(fields(&found, put), ["due", "size"]);
     assert_eq!(part(&found, put, 200, "due")["nullable"], true);
@@ -669,10 +687,9 @@ class CrewController extends ResourceController {
 
 #[test]
 fn text_of_shelf_and_angels_errors() {
-    let found = read(&[
-        (
-            "bin/shelf.dart",
-            r#"
+    let found = read(&[(
+        "bin/shelf.dart",
+        r#"
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 void main() {
@@ -681,9 +698,11 @@ void main() {
   app.post('/raw', (Request request) async => Response(201, body: await request.readAsString()));
 }
 "#,
-        ),
-    ]);
-    assert_eq!(op(&found, "PUT", "/raw").replies[0].mime.as_deref(), Some("text/plain"));
+    )]);
+    assert_eq!(
+        op(&found, "PUT", "/raw").replies[0].mime.as_deref(),
+        Some("text/plain")
+    );
     assert_eq!(mime(op(&found, "POST", "/raw")), "*/*");
     let found = read(&[(
         "bin/angel.dart",
@@ -700,10 +719,139 @@ void main() {
 }
 "#,
     )]);
-    assert_eq!(answer(&found, op(&found, "POST", "/rocks"), 201), ["created_at", "id", "updated_at"]);
-    let mimes: Vec<_> = op(&found, "GET", "/rocks/first").replies.iter().filter_map(|r| r.mime.clone()).collect();
+    assert_eq!(
+        answer(&found, op(&found, "POST", "/rocks"), 201),
+        ["created_at", "id", "updated_at"]
+    );
+    let mimes: Vec<_> = op(&found, "GET", "/rocks/first")
+        .replies
+        .iter()
+        .filter_map(|r| r.mime.clone())
+        .collect();
     assert_eq!(mimes, ["text/html", "application/json"]);
-    assert_eq!(op(&found, "GET", "/web/*").replies[0].mime.as_deref(), Some("*/*"));
+    assert_eq!(
+        op(&found, "GET", "/web/*").replies[0].mime.as_deref(),
+        Some("*/*")
+    );
     let scans = op(&found, "POST", "/scans");
-    assert_eq!((mime(scans), fields(&found, scans)), ("multipart/form-data", vec!["by".to_owned()]));
+    assert_eq!(
+        (mime(scans), fields(&found, scans)),
+        ("multipart/form-data", vec!["by".to_owned()])
+    );
+}
+
+/// Read files as they lie in a folder.
+fn read_folder(files: &[(&str, &str)]) -> Found {
+    let dir = tempfile::tempdir().expect("temp folder");
+    for (rel, text) in files {
+        let at = dir.path().join(rel);
+        std::fs::create_dir_all(at.parent().expect("parent")).expect("folder");
+        std::fs::write(at, text).expect("file");
+    }
+    let repo = RepoFiles::open(dir.path(), &crate::ReadControl::default());
+    super::DartReader.read(&repo)
+}
+
+#[test]
+fn a_framework_that_the_own_library_hands_on() {
+    let found = read_folder(&[
+        ("pubspec.yaml", "name: pens_test\n"),
+        (
+            "lib/pens_test.dart",
+            "library pens_test;\nexport 'package:conduit/conduit.dart';\nexport 'channel.dart';\n",
+        ),
+        (
+            "lib/channel.dart",
+            r#"
+import 'package:pens_test/pens_test.dart';
+part 'routes.dart';
+class PenChannel extends ApplicationChannel {
+  late AuthServer authServer;
+  @override
+  Controller get entryPoint {
+    final router = Router();
+    router.route('/auth/form').link(() => AuthRedirectController(authServer));
+    more(router);
+    return router;
+  }
+}
+"#,
+        ),
+        (
+            "lib/routes.dart",
+            r#"
+part of 'channel.dart';
+void more(Router router) {
+  router.route('/pens').linkFunction((request) async => Response.ok([]));
+}
+"#,
+        ),
+    ]);
+    assert_eq!(
+        routes(&found),
+        ["ANY /pens", "GET /auth/form", "POST /auth/form"]
+    );
+}
+
+#[test]
+fn a_page_of_dart_frog_that_refuses_methods_with_a_helper() {
+    let found = read(&[
+        (
+            "routes/pens/index.dart",
+            r#"
+import 'package:dart_frog/dart_frog.dart';
+import 'package:shop/answers.dart';
+Future<Response> onRequest(RequestContext context) async {
+  return switch (context.request.method) {
+    HttpMethod.get => Response.json(body: []),
+    HttpMethod.post => _add(context),
+    _ => refused(),
+  };
+}
+Future<Response> _add(RequestContext context) async => Response(statusCode: 201);
+"#,
+        ),
+        (
+            "routes/caps/index.dart",
+            r#"
+import 'package:dart_frog/dart_frog.dart';
+import 'package:shop/answers.dart';
+Response onRequest(RequestContext context) {
+  if (context.request.method == HttpMethod.put) return Response();
+  return notThat;
+}
+"#,
+        ),
+        (
+            "lib/answers.dart",
+            r#"
+import 'package:dart_frog/dart_frog.dart';
+final notThat = Response(statusCode: 405);
+Response refused() => Response(statusCode: HttpStatus.methodNotAllowed);
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /pens", "POST /pens", "PUT /caps"]);
+}
+
+#[test]
+fn routes_from_a_map() {
+    let found = read(&[(
+        "bin/main.dart",
+        r#"
+import 'package:shelf/shelf.dart';
+import 'package:shelf_router/shelf_router.dart';
+Response pens(Request r) => Response.ok('');
+void main() {
+  final app = Router();
+  final all = {'/pens': pens, '/caps': pens};
+  all.forEach((path, handler) => app.get(path, handler));
+  for (final e in all.entries) { app.put(e.key, e.value); }
+}
+"#,
+    )]);
+    assert_eq!(
+        routes(&found),
+        ["GET /caps", "GET /pens", "PUT /caps", "PUT /pens"]
+    );
 }

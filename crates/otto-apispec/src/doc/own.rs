@@ -23,15 +23,14 @@ pub(crate) struct OwnSpec {
 impl OwnSpec {
     /// Line of an operation in the file.
     pub fn line_of(&self, path: &str, method: &str) -> Option<u32> {
-        let names = [
-            path.to_owned(),
-            format!("\"{path}\""),
-            format!("'{path}'"),
-        ];
+        let names = [path.to_owned(), format!("\"{path}\""), format!("'{path}'")];
         let mut lines = self.text.lines().enumerate();
         let (at, _) = lines.find(|(_, line)| {
             let key = line.trim_start().split(": ").next().unwrap_or("");
-            let key = key.trim_end().trim_end_matches(['{', ' ']).trim_end_matches(':');
+            let key = key
+                .trim_end()
+                .trim_end_matches(['{', ' '])
+                .trim_end_matches(':');
             names.iter().any(|n| n == key)
         })?;
         for (i, line) in lines.take(400) {
@@ -95,8 +94,11 @@ fn looks_like_spec(head: &str) -> bool {
         let line = line.trim_start().trim_start_matches(['{', ' ']);
         ["openapi", "swagger"].iter().any(|word| {
             let line = line.trim_start_matches(['"', '\'']);
-            line.strip_prefix(word)
-                .is_some_and(|r| r.trim_start_matches(['"', '\'']).trim_start().starts_with(':'))
+            line.strip_prefix(word).is_some_and(|r| {
+                r.trim_start_matches(['"', '\''])
+                    .trim_start()
+                    .starts_with(':')
+            })
         })
     })
 }
@@ -166,10 +168,7 @@ impl Bundler<'_> {
             return;
         }
         self.left -= 1;
-        let reference = node
-            .get("$ref")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let reference = node.get("$ref").and_then(Value::as_str).map(str::to_owned);
         if let Some(reference) = reference {
             self.follow(file, main, &reference, node, depth);
             return;

@@ -18,13 +18,17 @@ use crate::model::{is_unknown_schema, unknown_schema, Auth, Op, Reply};
 
 /// An application made with NestFactory, with its settings.
 pub(super) struct NestApp {
-    /// Tells the application apart from others.
-    key: usize,
+    /// Tells the application apart from others. The value itself is kept, or
+    /// another one could get its address.
+    value: Val,
     root: Val,
     prefix: PathText,
     exclude: Vec<Val>,
     versioning: Option<Val>,
     guards: Vec<Val>,
+    /// Whether it waits for requests. One that only hands out settings, or is
+    /// closed again, does not.
+    listens: bool,
 }
 
 /// A decorator: library, name and arguments.
@@ -85,11 +89,42 @@ struct Module {
     controllers: Vec<Rc<Class>>,
 }
 
+/// if (prefix) { app.setGlobalPrefix(prefix); }
+fn only_if_set(call: &Nd) -> bool {
+    let Some(asked) = call
+        .field("arguments")
+        .and_then(|a| a.kids().first().cloned())
+    else {
+        return false;
+    };
+    let mut up = call.parent();
+    for _ in 0..5 {
+        let Some(nd) = up else { return false };
+        let condition = match nd.kind() {
+            "if_statement" => nd.field("condition"),
+            "binary_expression" => nd.field("left"),
+            "arrow_function" | "function_declaration" | "method_definition" => return false,
+            _ => None,
+        };
+        if condition.is_some_and(|c| c.text().contains(asked.text())) {
+            return true;
+        }
+        up = nd.parent();
+    }
+    false
+}
+
 impl Js {
     // ----- Settings of the application -----
 
     /// Calls on what NestFactory.create gave, and on the middleware consumer.
-    pub fn nest_app_call(&self, of: &Val, name: &str, args: &[Val], at: Option<&Nd>) -> Option<Val> {
+    pub fn nest_app_call(
+        &self,
+        of: &Val,
+        name: &str,
+        args: &[Val],
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         let (pkg, start) = of.origin()?;
         if pkg == "@nestjs/common" && start == "%consumer" {
             if name == "forRoutes" {
@@ -145,16 +180,17 @@ impl Js {
         let key = of.address();
         let (_, given, _) = of.as_call()?;
         let mut apps = self.nest.borrow_mut();
-        let index = match apps.iter().position(|a| a.key == key) {
+        let index = match apps.iter().position(|a| a.value.address() == key) {
             Some(index) => index,
             None => {
                 apps.push(NestApp {
-                    key,
+                    value: of.clone(),
                     root: given.first().cloned().unwrap_or(Val::Nothing),
                     prefix: Ok(String::new()),
                     exclude: Vec::new(),
                     versioning: None,
                     guards: Vec::new(),
+                    listens: false,
                 });
                 apps.len() - 1
             }
@@ -163,17 +199,38 @@ impl Js {
         match name {
             "setGlobalPrefix" => {
                 if let Some(prefix) = args.first() {
-                    app.prefix = self.path_text(prefix);
+                    let text = self.path_text(prefix);
+                    // Without the setting there is no prefix, and the routes stay.
+                    if text.is_err() && at.is_some_and(only_if_set) {
+                        self.notes.borrow_mut().insert(
+                            "All routes get a prefix here if a setting is there; they are listed without it."
+                                .to_owned(),
+                        );
+                    } else {
+                        app.prefix = text;
+                    }
                 }
                 if let Some(exclude) = args.get(1).and_then(|o| o.entry("exclude")) {
                     app.exclude = exclude.items();
                 }
             }
             "enableVersioning" => {
-                app.versioning = Some(args.first().cloned().unwrap_or_else(|| Val::map(Vec::new())));
+                app.versioning = Some(
+                    args.first()
+                        .cloned()
+                        .unwrap_or_else(|| Val::map(Vec::new())),
+                );
             }
             "useGlobalGuards" => app.guards.extend(flat(args)),
-            "getHttpAdapter" | "getHttpServer" | "get" | "resolve" => return Some(Val::opaque(at)),
+            "listen" | "listenAsync" => app.listens = true,
+            "get" | "resolve" => {
+                let root = app.root.clone();
+                drop(apps);
+                self.nest_settings(&root);
+                let given = args.first().and_then(|key| self.nest_given(key));
+                return Some(given.unwrap_or_else(|| Val::opaque(at)));
+            }
+            "getHttpAdapter" | "getHttpServer" => return Some(Val::opaque(at)),
             _ => {}
         }
         Some(of.clone())
@@ -241,14 +298,19 @@ impl Js {
     // ----- Modules -----
 
     /// Every operation of the controllers in the repository.
-    pub fn controllers(&self) -> Vec<Op> {
+    /// The second list is what decorators of the repository itself look like,
+    /// which only counts when their own code did not register it.
+    pub fn controllers(&self) -> (Vec<Op>, Vec<Op>) {
+        let mut own = Vec::new();
         let classes = self.classes.borrow().clone();
         let mut out = Vec::new();
         let mut done: Vec<usize> = Vec::new();
         self.learn_strategies(&classes);
-        let apps = std::mem::take(&mut *self.nest.borrow_mut());
+        let mut apps = std::mem::take(&mut *self.nest.borrow_mut());
+        // The same module may be started twice; the one that listens counts.
+        apps.sort_by_key(|a| !a.listens);
         for app in &apps {
-            let Some(root) = self.module_class(&app.root) else {
+            let (Some(root), given) = self.module_made(&app.root) else {
                 continue;
             };
             let mut around = Around {
@@ -258,14 +320,14 @@ impl Js {
                 guards: app.guards.clone(),
                 consumers: Vec::new(),
             };
-            let ops = self.nest_modules(&root, &mut around, &mut done);
+            let ops = self.nest_modules(&root, given, &mut around, &mut done);
             out.extend(self.by_condition(ops));
         }
         if apps.is_empty() {
             // Without a visible start every module nobody imports is one.
             for root in self.loose_modules(&classes) {
                 let mut around = Around::default();
-                out.extend(self.nest_modules(&root, &mut around, &mut done));
+                out.extend(self.nest_modules(&root, Val::Nothing, &mut around, &mut done));
             }
         }
         for class in &classes {
@@ -275,6 +337,9 @@ impl Js {
             }
             let marks = self.marks(&class.decorators);
             let Some(mark) = marks.iter().find(|m| is_controller(m)) else {
+                if self.bare_controller(class) {
+                    out.extend(self.controller(class, &Around::default(), ""));
+                }
                 continue;
             };
             if mark.pkg == "@nestjs/common" {
@@ -295,9 +360,14 @@ impl Js {
                 prefix: Some(prefix),
                 ..Around::default()
             };
-            out.extend(self.controller(class, &around, ""));
+            let found = self.controller(class, &around, "");
+            if mark.pkg == "%local" {
+                own.extend(found);
+            } else {
+                out.extend(found);
+            }
         }
-        out
+        (out, own)
     }
 
     /// One operation for the methods that only differ in their version.
@@ -366,12 +436,23 @@ impl Js {
         }
     }
 
+    /// The controllers of LoopBack are classes without a mark of their own.
+    fn bare_controller(&self, class: &Rc<Class>) -> bool {
+        let methods = class.methods.borrow().clone();
+        methods.iter().any(|(_, f)| {
+            self.marks(&f.decorators)
+                .iter()
+                .any(|m| m.pkg.starts_with("@loopback/") && route_mark(m).is_some())
+        })
+    }
+
     fn has_routes(&self, class: &Rc<Class>) -> bool {
         class.line_up().iter().any(|c| {
-            c.methods
-                .borrow()
-                .iter()
-                .any(|(_, f)| self.marks(&f.decorators).iter().any(|m| route_mark(m).is_some()))
+            c.methods.borrow().iter().any(|(_, f)| {
+                self.marks(&f.decorators)
+                    .iter()
+                    .any(|m| route_mark(m).is_some())
+            })
         })
     }
 
@@ -397,7 +478,8 @@ impl Js {
         if pkg.starts_with("@tsed/") {
             for other in self.classes.borrow().iter() {
                 for mark in self.marks(&other.decorators) {
-                    if !mark.word.ends_with("Configuration") && !mark.word.ends_with("ServerSettings")
+                    if !mark.word.ends_with("Configuration")
+                        && !mark.word.ends_with("ServerSettings")
                     {
                         continue;
                     }
@@ -420,33 +502,73 @@ impl Js {
         Ok(String::new())
     }
 
-    fn module_class(&self, val: &Val) -> Option<Rc<Class>> {
-        self.deeper(None, || self.module_class_in(val))
+    /// PrometheusModule.register(): the routes come from the library.
+    fn unread_module(&self, class: &Rc<Class>, one: &Val) {
+        let made = one.as_call().map_or(one, |(of, _, _)| of);
+        let Some((pkg, name)) = made.ext_name() else {
+            return;
+        };
+        let known = matches!(
+            pkg,
+            "@willsoto/nestjs-prometheus"
+                | "@nestjs/graphql"
+                | "@nestjs/serve-static"
+                | "@bull-board/nestjs"
+                | "@adminjs/nestjs"
+                | "@thallesp/nestjs-better-auth"
+        );
+        if known && !name.contains("forFeature") {
+            self.look_at(
+                &class.nd.f.rel,
+                class.nd.line(),
+                &name,
+                "This library adds routes of its own, which are not listed.",
+            );
+        }
     }
 
-    fn module_class_in(&self, val: &Val) -> Option<Rc<Class>> {
+    fn module_class(&self, val: &Val) -> Option<Rc<Class>> {
+        self.module_made(val).0
+    }
+
+    /// The class of an entry of "imports", with the settings it was given.
+    pub(super) fn module_made(&self, val: &Val) -> (Option<Rc<Class>>, Val) {
+        self.deeper((None, Val::Nothing), || self.module_made_in(val))
+    }
+
+    fn module_made_in(&self, val: &Val) -> (Option<Rc<Class>>, Val) {
         match val {
-            Val::Class(class) => Some(Rc::clone(class)),
-            Val::Map(map) => self.module_class(&map.get("module")?),
+            Val::Class(class) => (Some(Rc::clone(class)), Val::Nothing),
+            Val::Map(map) => match map.get("module") {
+                Some(inner) => (self.module_class(&inner), val.clone()),
+                None => (None, Val::Nothing),
+            },
             Val::Func(func) => {
                 let made = self.call_func(func, Vec::new(), None, None);
-                self.module_class(&made)
+                self.module_made(&made)
             }
             Val::Sym(_) => {
-                // forwardRef(() => OtherModule)
-                let (_, args, _) = val.as_call()?;
-                match args.first()? {
-                    func @ Val::Func(_) => self.module_class(func),
-                    _ => None,
+                // forwardRef(() => OtherModule), and
+                // ConditionalModule.registerWhen(OtherModule, 'USE_OTHER')
+                let Some((of, args, _)) = val.as_call() else {
+                    return (None, Val::Nothing);
+                };
+                let chosen = of
+                    .ext_name()
+                    .is_some_and(|(_, n)| n.ends_with(".registerWhen"));
+                match args.first() {
+                    Some(func @ Val::Func(_)) => self.module_made(func),
+                    Some(inner) if chosen => self.module_made(inner),
+                    _ => (None, Val::Nothing),
                 }
             }
-            _ => None,
+            _ => (None, Val::Nothing),
         }
     }
 
     /// The settings of a module: those of its decorator and, for a dynamic
     /// module, those it was imported with.
-    fn module_meta(&self, class: &Rc<Class>, given: &Val) -> Vec<Val> {
+    pub(super) fn module_meta(&self, class: &Rc<Class>, given: &Val) -> Vec<Val> {
         let mut out: Vec<Val> = self
             .marks(&class.decorators)
             .into_iter()
@@ -480,8 +602,14 @@ impl Js {
         modules
     }
 
-    fn nest_modules(&self, root: &Rc<Class>, around: &mut Around, done: &mut Vec<usize>) -> Vec<Op> {
-        let mut queue: Vec<(Rc<Class>, Val)> = vec![(Rc::clone(root), Val::Nothing)];
+    fn nest_modules(
+        &self,
+        root: &Rc<Class>,
+        given: Val,
+        around: &mut Around,
+        done: &mut Vec<usize>,
+    ) -> Vec<Op> {
+        let mut queue: Vec<(Rc<Class>, Val)> = vec![(Rc::clone(root), given)];
         let mut seen: Vec<usize> = Vec::new();
         let mut modules: Vec<Module> = Vec::new();
         let mut paths: Vec<(usize, PathText)> = Vec::new();
@@ -501,7 +629,9 @@ impl Js {
                     }
                 }
                 for one in flat(&[meta.entry("providers").unwrap_or(Val::Nothing)]) {
-                    let token = one.entry("provide").and_then(|p| p.ext_name().map(|(_, n)| n));
+                    let token = one
+                        .entry("provide")
+                        .and_then(|p| p.ext_name().map(|(_, n)| n));
                     if token.is_some_and(|t| t.ends_with("APP_GUARD")) {
                         let guard = one
                             .entry("useClass")
@@ -527,8 +657,9 @@ impl Js {
                         }
                         continue;
                     }
-                    if let Some(inner) = self.module_class(&one) {
-                        queue.push((inner, one));
+                    self.unread_module(&class, &one);
+                    if let (Some(inner), given) = self.module_made(&one) {
+                        queue.push((inner, given));
                     }
                 }
             }
@@ -602,7 +733,11 @@ impl Js {
         if let Some(class) = entry.entry("module").and_then(|m| self.module_class(&m)) {
             out.push((Val::Class(class).address(), own.clone()));
         }
-        for child in entry.entry("children").map(|c| c.items()).unwrap_or_default() {
+        for child in entry
+            .entry("children")
+            .map(|c| c.items())
+            .unwrap_or_default()
+        {
             self.module_paths(&child, &own, out);
         }
     }
@@ -611,10 +746,13 @@ impl Js {
 
     fn controller(&self, class: &Rc<Class>, around: &Around, module_path: &str) -> Vec<Op> {
         let marks = self.marks(&class.decorators);
-        let Some(mark) = marks.iter().find(|m| is_controller(m)) else {
+        let mark = marks.iter().find(|m| is_controller(m));
+        if mark.is_none() && !self.bare_controller(class) {
             return Vec::new();
-        };
-        let first = mark.args.first().cloned().unwrap_or(Val::Nothing);
+        }
+        let first = mark
+            .and_then(|m| m.args.first().cloned())
+            .unwrap_or(Val::Nothing);
         let (path, version) = match &first {
             Val::Map(_) => (
                 first.entry("path").unwrap_or(Val::Nothing),
@@ -677,9 +815,12 @@ impl Js {
                                             method_version.as_ref(),
                                             &mut info,
                                         );
-                                        let ops = self.controller_op(
-                                            class, &func, &marks, &own, route, around, &path, info,
-                                        );
+                                        let ops = self.as_one(|| {
+                                            self.controller_op(
+                                                class, &func, &marks, &own, route, around, &path,
+                                                info,
+                                            )
+                                        });
                                         self.keep_condition(&ops, &condition);
                                         out.extend(ops);
                                     }
@@ -877,7 +1018,14 @@ impl Js {
             .map(|m| (m, false))
             .chain(marks.iter().map(|m| (m, true)))
         {
-            self.apply_mark(mark, on_method, &mut status, &mut declared, &mut info, &mut way);
+            self.apply_mark(
+                mark,
+                on_method,
+                &mut status,
+                &mut declared,
+                &mut info,
+                &mut way,
+            );
         }
         self.doc_of(func, &mut info);
 
@@ -917,7 +1065,14 @@ impl Js {
     }
 
     /// The reply of a method that hands its answer to the framework.
-    fn settle_reply(&self, func: &Rc<Func>, status: i64, sse: bool, record: &mut Record, info: &Info) {
+    fn settle_reply(
+        &self,
+        func: &Rc<Func>,
+        status: i64,
+        sse: bool,
+        record: &mut Record,
+        info: &Info,
+    ) {
         if sse {
             record.replies.retain(|r| r.status != Some(status));
             record.reply(
@@ -984,12 +1139,18 @@ impl Js {
         info: &mut Info,
         way: &mut Way,
     ) {
-        let word = mark.word.rsplit('.').next().unwrap_or(&mark.word).to_owned();
+        let word = mark
+            .word
+            .rsplit('.')
+            .next()
+            .unwrap_or(&mark.word)
+            .to_owned();
         let first = mark.args.first();
         match word.as_str() {
             "HttpCode" | "SuccessResponse" => {
                 if let Some(code) = first.and_then(|v| {
-                    v.as_int().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    v.as_int()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                 }) {
                     *status = code;
                 }
@@ -1003,7 +1164,7 @@ impl Js {
                     schema: words.then(string_schema),
                     unknown: false,
                 });
-                info.replies.extend(declared.replies.drain(..));
+                info.replies.append(&mut declared.replies);
             }
             "Render" | "View" => declared.mime = Some("text/html".to_owned()),
             "Header" | "Produces" | "ContentType" if on_method => {
@@ -1108,9 +1269,7 @@ impl Js {
             "ApiBearerAuth" | "ApiBasicAuth" | "ApiCookieAuth" | "ApiOAuth2" | "ApiSecurity" => {
                 let name = first.and_then(Val::as_str);
                 let login = match word.as_str() {
-                    "ApiBasicAuth" => {
-                        super::login::any(&[crate::model::Scheme::Basic], false)
-                    }
+                    "ApiBasicAuth" => super::login::any(&[crate::model::Scheme::Basic], false),
                     "ApiBearerAuth" | "ApiOAuth2" => {
                         super::login::any(&[crate::model::Scheme::Bearer], false)
                     }
@@ -1321,7 +1480,9 @@ impl Js {
                 }
             }
             other => {
-                let known = other.origin().is_some_and(|(pkg, _)| pkg == "@nestjs/throttler");
+                let known = other
+                    .origin()
+                    .is_some_and(|(pkg, _)| pkg == "@nestjs/throttler");
                 if !known && !other.is_nothing() {
                     way.add(Auth::Unknown);
                 }
@@ -1367,8 +1528,15 @@ impl Js {
         });
         let asks = record.denies;
         let before = way.auth.clone();
-        way.follow(self, record, &class.name, true);
-        let changed = !matches!((&before, &way.auth), (None, None));
+        // Every guard is called one; what stands before that says more.
+        let about = class.name.strip_suffix("Guard").unwrap_or(&class.name);
+        let about = if record.lost {
+            class.name.as_str()
+        } else {
+            about
+        };
+        way.follow(self, record, about, true);
+        let changed = way.guessed || !matches!((&before, &way.auth), (None, None));
         if asks && !sure && changed {
             way.record.reply(Some(403), None, Some(unknown_schema()));
         }
@@ -1385,9 +1553,18 @@ impl Js {
     ) -> Val {
         let declared = ty.map(|t| self.type_here(t, &func.scope));
         let typed = declared.as_ref().map(|t| self.type_schema(t));
-        let own_name = param.pattern.text().trim_matches(['{', '}', ' ']).to_owned();
+        let own_name = param
+            .pattern
+            .text()
+            .trim_matches(['{', '}', ' '])
+            .to_owned();
         for mark in marks {
-            let word = mark.word.rsplit('.').next().unwrap_or(&mark.word).to_owned();
+            let word = mark
+                .word
+                .rsplit('.')
+                .next()
+                .unwrap_or(&mark.word)
+                .to_owned();
             let name = mark.args.first().and_then(Val::as_str);
             let pipes: &[Val] = if name.is_some() {
                 mark.args.get(1..).unwrap_or_default()
@@ -1411,8 +1588,8 @@ impl Js {
                     "Query" | "Queries" | "QueryParam" | "QueryParams" | "queryParam" => {
                         Some(Http::Query)
                     }
-                    "Body" | "BodyParam" | "BodyParams" | "BodyProp" | "requestBody" | "RawBody"
-                    | "RawBodyParams" => Some(Http::Body),
+                    "Body" | "BodyParam" | "BodyParams" | "BodyProp" | "requestBody"
+                    | "RawBody" | "RawBodyParams" => Some(Http::Body),
                     "Headers" | "Header" | "HeaderParam" | "HeaderParams" | "requestHeaders" => {
                         Some(Http::Headers)
                     }
@@ -1431,33 +1608,30 @@ impl Js {
                         }
                         return val;
                     }
-                    "Res" | "Response" | "response" => {
-                        return Val::http(Http::Response("express"))
-                    }
-                    "Next" | "next" => {
-                        return Val::http(Http::Next)
-                    }
+                    "Res" | "Response" | "response" => return Val::http(Http::Response("express")),
+                    "Next" | "next" => return Val::http(Http::Next),
                     "UploadedFile" | "UploadedFiles" | "MultipartFile" => {
                         if let Some(field) = name {
                             let schema = json!({"type": "string", "format": "binary"});
                             self.note(|r| r.read(Slot::Form, &field, schema, true));
                         } else {
                             // The interceptor named the fields; the method needs them.
-                            let needed = !param.optional;
+                            // A schema of @ApiBody says so itself.
+                            let needed = !param.optional && !self.has_body_schema();
                             self.note(|r| {
                                 for read in &mut r.reads {
-                                    if read.slot == Slot::Form && !param.optional {
+                                    if read.slot == Slot::Form {
                                         read.required |= needed;
                                     }
                                 }
                             });
                         }
-                        return Val::opaque(None);
+                        return Val::http(Http::Files);
                     }
                     "Session" | "SessionParam" | "CurrentUser" | "User" => {
                         return match &declared {
-                                Some(ty) => Val::typed(ty.clone(), None),
-                                None => Val::opaque(None),
+                            Some(ty) => Val::typed(ty.clone(), None),
+                            None => Val::opaque(None),
                         }
                     }
                     _ => {}
@@ -1501,7 +1675,13 @@ impl Js {
             });
             if let Some(name) = name {
                 let known = !is_unknown_schema(&schema);
-                let start = if known { schema } else if slot == Slot::Body { unknown_schema() } else { string_schema() };
+                let start = if known {
+                    schema
+                } else if slot == Slot::Body {
+                    unknown_schema()
+                } else {
+                    string_schema()
+                };
                 self.note(|r| {
                     r.read(slot, &name, start.clone(), required);
                     let plain = known
@@ -1531,11 +1711,7 @@ impl Js {
                 if let Some(run @ Val::Func(_)) = mark.args.first() {
                     let data = Val::opaque(None);
                     let context = Val::http(Http::Context("execution"));
-                    let session = self
-                        .records
-                        .borrow()
-                        .last()
-                        .is_some_and(|r| r.session);
+                    let session = self.records.borrow().last().is_some_and(|r| r.session);
                     let val = self.call_val(run, vec![data, context], None);
                     self.note(|r| r.session = session);
                     let val = match (&declared, val.is_opaque() || val.as_http().is_some()) {
@@ -1547,9 +1723,14 @@ impl Js {
             }
         }
         match declared {
-                Some(ty) => Val::typed(ty, None),
-                None => Val::opaque(None),
+            Some(ty) => Val::typed(ty, None),
+            None => Val::opaque(None),
         }
+    }
+
+    fn has_body_schema(&self) -> bool {
+        let records = self.records.borrow();
+        records.last().is_some_and(|r| !r.bodies.is_empty())
     }
 
     /// The type a parameter has after its pipes, and whether it is needed.
@@ -1568,14 +1749,10 @@ impl Js {
                 Val::Class(class) => (class.name.clone(), Vec::new()),
                 Val::Inst(inst) => {
                     // new ZodValidationPipe(schema) of the repository
-                    let found = inst
-                        .props
-                        .borrow()
-                        .iter()
-                        .find_map(|(_, v)| match v {
-                            Val::Sym(_) => self.built_schema(v),
-                            _ => None,
-                        });
+                    let found = inst.props.borrow().iter().find_map(|(_, v)| match v {
+                        Val::Sym(_) => self.built_schema(v),
+                        _ => None,
+                    });
                     if let Some((found, _)) = found {
                         schema = found;
                     }
@@ -1636,7 +1813,7 @@ impl Js {
                         if is_unknown_schema(&schema) {
                             schema = super::types::enum_schema(vec![val.clone()]);
                             if let Some(map) = schema.as_object_mut() {
-                                map.remove("enum");
+                                map.shift_remove("enum");
                             }
                         }
                         if schema.is_object() && schema.get("$ref").is_none() {
@@ -1677,7 +1854,10 @@ impl Consumer {
                     });
                 let Some(text) = text else { return false };
                 let rule = text.trim_matches('/');
-                if matches!(rule, "*" | "(.*)" | "{*splat}" | "*splat" | "*path" | "{*path}") {
+                if matches!(
+                    rule,
+                    "*" | "(.*)" | "{*splat}" | "*splat" | "*path" | "{*path}"
+                ) {
                     return right;
                 }
                 right && within(rule, path)
@@ -1705,6 +1885,13 @@ fn excluded_by(rule: &Val, path: &str, method: &str) -> bool {
 
 /// Compare a rule with a path, segment by segment.
 fn same_path(rule: &str, path: &str) -> bool {
+    // docs{/*rest}: what is in braces may be missing.
+    if let Some((before, rest)) = rule.split_once("{/") {
+        if let Some((inner, after)) = rest.split_once('}') {
+            return same_path(&format!("{before}{after}"), path)
+                || same_path(&format!("{before}/{inner}{after}"), path);
+        }
+    }
     let want: Vec<&str> = rule.trim_matches('/').split('/').collect();
     let have: Vec<&str> = path.trim_matches('/').split('/').collect();
     let mut i = 0;
@@ -1751,8 +1938,15 @@ fn join(a: &str, b: &str) -> String {
 fn is_controller(mark: &Mark) -> bool {
     matches!(
         mark.word.rsplit('.').next().unwrap_or(""),
-        "Controller" | "JsonController" | "RestController" | "controller" | "Route" | "Prefix"
-            | "api" | "Path" | "Resource"
+        "Controller"
+            | "JsonController"
+            | "RestController"
+            | "controller"
+            | "Route"
+            | "Prefix"
+            | "api"
+            | "Path"
+            | "Resource"
     ) && mark.pkg != "@nestjs/graphql"
         && mark
             .args
@@ -1783,8 +1977,10 @@ fn route_mark(mark: &Mark) -> Option<(String, bool)> {
     }
     let short = word.strip_prefix("http").unwrap_or(word);
     let plain = short.strip_suffix("Mapping").unwrap_or(short);
-    if matches!(plain, "Query" | "query" | "Head" | "Search" | "Copy" | "Move" | "Link" | "Report")
-        && !matches!(plain, "Head")
+    if matches!(
+        plain,
+        "Query" | "query" | "Head" | "Search" | "Copy" | "Move" | "Link" | "Report"
+    ) && !matches!(plain, "Head")
     {
         return None;
     }
@@ -1799,9 +1995,19 @@ fn route_mark(mark: &Mark) -> Option<(String, bool)> {
     }
     let known = matches!(
         mark.pkg.as_str(),
-        "%local" | "routing-controllers" | "tsoa" | "@tsoa/runtime" | "inversify-express-utils"
-            | "@loopback/rest" | "@loopback/openapi-v3" | "@overnightjs/core" | "@midwayjs/core"
-            | "@midwayjs/decorator" | "@foal/core" | "type-express" | "@decorators/express"
+        "%local"
+            | "routing-controllers"
+            | "tsoa"
+            | "@tsoa/runtime"
+            | "inversify-express-utils"
+            | "@loopback/rest"
+            | "@loopback/openapi-v3"
+            | "@overnightjs/core"
+            | "@midwayjs/core"
+            | "@midwayjs/decorator"
+            | "@foal/core"
+            | "type-express"
+            | "@decorators/express"
     ) || mark.pkg.starts_with("@tsed/");
     (known && has_path)
         .then(|| verb(plain))

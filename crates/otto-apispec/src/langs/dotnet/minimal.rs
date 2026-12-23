@@ -15,6 +15,7 @@ use crate::langs::oo::handler::{
     empty, mime_named, untold, with_body, Reading, BINARY, HTML, JSON, TEXT,
 };
 use crate::langs::oo::ir::*;
+use crate::langs::oo::room::spent;
 use crate::langs::oo::routes::{text, Dialect, Guard, Kept, Login, Origin, Rule, Web};
 use crate::langs::oo::schema::{problem, unwrap};
 use crate::langs::oo::status::status_of;
@@ -179,12 +180,17 @@ impl Dialect for Minimal {
         false
     }
 
-    fn based(&self, w: &mut Web<'_>, _vm: &Vm<'_>, _frame: &Frame, parent: &Type, args: &Args) {
+    fn based(&self, w: &mut Web<'_>, _vm: &Vm<'_>, frame: &Frame, parent: &Type, args: &Args) {
         if parent.simple() != "CarterModule" {
             return;
         }
-        if let (Some(node), Some((_, Val::Str(path)))) = (w.scope.last().copied(), args.first()) {
-            w.nodes[node].prefix.clone_from(path);
+        match (w.scope.last().copied(), args.first()) {
+            (Some(node), Some((_, Val::Str(path)))) => w.nodes[node].prefix.clone_from(path),
+            (_, None | Some((_, Val::Null))) | (None, _) => {}
+            (Some(node), _) => {
+                let line = frame.scope.class.as_ref().map_or(0, |c| c.line);
+                w.unknown_front(node, &frame.file(), line, "base(...)");
+            }
         }
     }
 
@@ -325,6 +331,9 @@ fn type_name(val: &Val) -> Option<&str> {
 
 /// `WebApplication.CreateBuilder(args)` and its shorter forms.
 fn is_builder(s: &Sym) -> bool {
+    if spent() {
+        return false;
+    }
     let made = matches!(
         s.name.as_str(),
         "CreateBuilder" | "CreateSlimBuilder" | "CreateEmptyBuilder"
@@ -396,6 +405,9 @@ fn is_web_host(val: &Val) -> bool {
 /// Where the versions of an API are read from: `query:api-version` or
 /// `header:X-Version`. One in the path or the media type needs no parameter.
 fn version_places(val: &Val, out: &mut Vec<String>) {
+    if spent() {
+        return;
+    }
     for v in val.items() {
         let Val::Sym(s) = &v else { continue };
         let place = match s.name.as_str() {
@@ -489,6 +501,13 @@ impl Minimal {
         c: &CallIn<'_>,
         id: usize,
     ) -> Option<Val> {
+        // `group.MapGet(List, "{id}")`: a method of the program with the same name.
+        let ours = c.name.starts_with("Map")
+            && matches!(c.arg(0), Some(Val::Fn(_) | Val::Obj(_) | Val::Type(_)))
+            && !vm.prog.functions(c.name, &frame.scope).is_empty();
+        if ours {
+            return None;
+        }
         let method = match c.name {
             "MapGet" => Some("GET"),
             "MapPost" | "MapFormPost" => Some("POST"),
@@ -537,6 +556,8 @@ impl Minimal {
                 let path = path_arg(w, frame, c, c.arg(0));
                 Some(Val::Host(APP, w.below(id, path.map(|p| template(&p)))))
             }
+            // The library's takes a block; this is the program's own.
+            "UseEndpoints" if c.args.is_empty() => None,
             "UseEndpoints" | "UseMvc" | "UseWhen" | "MapWhen" => {
                 if let Some(f) = c.last().filter(|v| v.is_fn()).cloned() {
                     vm.invoke(w, &f, vec![(None, Val::Host(APP, id))]);
@@ -555,7 +576,7 @@ impl Minimal {
                 filter(w, vm, c, id);
                 Some(Val::Host(APP, id))
             }
-            _ => known_endpoint(w, frame, c, id).or_else(|| {
+            _ => known_endpoint(w, vm, frame, c, id).or_else(|| {
                 // What is not known hands the application on, as they all do; a
                 // method of the program still runs.
                 if !vm.prog.functions(c.name, &frame.scope).is_empty() {
@@ -1023,7 +1044,13 @@ fn sends(status: i64, mime: &str) -> Reading {
     out
 }
 
-fn known_endpoint(w: &mut Web<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -> Option<Val> {
+fn known_endpoint(
+    w: &mut Web<'_>,
+    vm: &Vm<'_>,
+    frame: &Frame,
+    c: &CallIn<'_>,
+    id: usize,
+) -> Option<Val> {
     let path = c.str(0);
     Some(match c.name {
         "MapHealthChecks" => {
@@ -1088,18 +1115,31 @@ fn known_endpoint(w: &mut Web<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -> 
             mapped(w, id, "controllers")
         }
         "UsePathBase" => {
-            if let Some(path) = path {
-                w.note(&format!(
-                    "The application can also be reached below {path} (UsePathBase)."
-                ));
-            }
+            let below = path.unwrap_or("a path worked out at run time");
+            w.note(&format!(
+                "The application can also be reached below {below} (UsePathBase)."
+            ));
             Val::Host(APP, id)
         }
-        "MapHub" | "MapGrpcService" | "MapBlazorHub" | "MapRazorComponents" | "MapReverseProxy" => {
+        "MapHub" | "MapGrpcService" | "MapBlazorHub" | "MapRazorComponents" | "MapReverseProxy"
+        | "MapStaticAssets" => {
             w.note(&format!(
                 "{} adds endpoints that are not listed as operations.",
                 c.name
             ));
+            Val::Unknown
+        }
+        // An extension of a library that is not part of the repository.
+        name if name.starts_with("Map")
+            && name.len() > 3
+            && vm.prog.functions(name, &frame.scope).is_empty() =>
+        {
+            w.need(
+                &frame.file(),
+                c.line,
+                &format!("{name}(...)"),
+                "This call may add routes, but its code is not in this repository.",
+            );
             Val::Unknown
         }
         _ => return None,

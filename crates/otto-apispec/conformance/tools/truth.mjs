@@ -43,6 +43,29 @@ export function openApiPaths(raw) {
   return out;
 }
 
+/**
+ * A regular expression that is plain text and groups without a name, each inside one segment, from the start to the
+ * end of the path: /^\/a\/(\d+)$/ is "/a/{path}". Anything else has no OpenAPI form and gives null.
+ */
+export function regexPath(re) {
+  if (re.flags || !/^\^.*\$$/.test(re.source)) return null;
+  const parameters = [];
+  let path = '';
+  let rest = re.source.slice(1, -1);
+  while (rest) {
+    const text = /^(?:\\([/.-])|([\w/~-]))/.exec(rest);
+    const group = /^\(((?:\\[dw]|\[[^\][/]+\])\+)\)/.exec(rest);
+    if (text) path += text[1] ?? text[2];
+    else if (group && !path.endsWith('}')) {
+      const p = param(`path${parameters.length ? parameters.length + 1 : ''}`, { unnamed: true, pattern: group[1] });
+      parameters.push(p);
+      path += `{${p.name}}`;
+    } else return null;
+    rest = rest.slice((text ?? group)[0].length);
+  }
+  return { path, parameters };
+}
+
 export function sample(op) {
   return op.sample ?? op.path.replace(/\{(\w+)\}/g, '7');
 }

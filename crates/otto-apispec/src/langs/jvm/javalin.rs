@@ -79,10 +79,10 @@ impl Dialect for Javalin {
         &self,
         w: &mut Web<'_>,
         _vm: &Vm<'_>,
-        _frame: &Frame,
+        frame: &Frame,
         to: &Target,
         val: &Val,
-        _line: u32,
+        line: u32,
     ) -> bool {
         match to {
             Target::Member(Val::Host(FILES, k), name) => {
@@ -92,8 +92,12 @@ impl Dialect for Javalin {
                 true
             }
             Target::Member(Val::Host(CONFIG, id), name) => {
-                if let ("contextPath", Val::Str(s)) = (name.as_str(), val) {
-                    w.nodes[*id].prefix.clone_from(s);
+                match (name.as_str(), val) {
+                    ("contextPath", Val::Str(s)) => w.nodes[*id].prefix.clone_from(s),
+                    ("contextPath", _) => {
+                        w.open_front(&frame.file(), line, "contextPath");
+                    }
+                    _ => {}
                 }
                 true
             }
@@ -184,6 +188,29 @@ fn config(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize
             vm.invoke(w, c.last()?, vec![(None, Val::Host(APP, id))]);
             Some(Val::Host(CONFIG, id))
         }
+        "apply" | "also" | "let" | "run" => None,
+        // A page with all routes: `enableRouteOverview("/routes")` or
+        // `registerPlugin(new RouteOverviewPlugin("/routes"))`
+        "enableRouteOverview" | "registerPlugin" | "addPlugin" => {
+            let path = match c.arg(0) {
+                Some(Val::Sym(s)) if s.name == "RouteOverviewPlugin" => match s.args.first() {
+                    Some((_, Val::Str(path))) => Some(path.clone()),
+                    None => Some("/routes".to_owned()),
+                    _ => None,
+                },
+                Some(Val::Str(path)) if c.name == "enableRouteOverview" => Some(path.clone()),
+                _ => None,
+            };
+            if let Some(path) = path {
+                let mut page = route(w.op(id, "GET", &path, frame, c.line), &Val::Unknown);
+                page.reading
+                    .reply(Some(200), Some("text/html"), Some(text()));
+                w.route(id, page);
+            }
+            Some(Val::Host(CONFIG, id))
+        }
+        // An extension of the program may add routes.
+        _ if !vm.prog.functions(c.name, &frame.scope).is_empty() => None,
         // Settings of other parts; none of them adds a route.
         _ => Some(Val::Host(CONFIG, id)),
     }
@@ -282,7 +309,9 @@ fn app(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -
             // The ApiBuilder takes a handler without a path.
             let (path, at) = match c.arg(0) {
                 Some(v)
-                    if v.is_fn() || matches!(v, Val::Obj(_) | Val::Sym(_)) && c.args.len() == 1 =>
+                    if v.is_fn()
+                        || matches!(v, Val::Obj(_) | Val::Sym(_))
+                            && (c.args.len() == 1 || is_roles(c.arg(1))) =>
                 {
                     (Some(String::new()), 0)
                 }
@@ -327,6 +356,12 @@ fn add(
 /// `<rest>` is a parameter that may hold slashes.
 fn template(path: &str) -> String {
     path.replace('<', "{").replace('>', "}")
+}
+
+/// `roles(ADMIN)` or `Set.of(ADMIN)` behind a handler that has no path.
+fn is_roles(val: Option<&Val>) -> bool {
+    matches!(val, Some(Val::Sym(s)) if matches!(s.name.as_str(), "roles" | "of" | "setOf" | "singleton"))
+        || matches!(val, Some(Val::List(_)))
 }
 
 /// The five routes of a `CrudHandler`.

@@ -29,6 +29,16 @@ use crate::model::{Op, Place, Request, Scheme};
 /// Files of a folder are of any type.
 const ANY_FILE: &str = "*/*";
 
+/// Words of a source that show which framework it uses.
+const USED: &[(&str, &str)] = &[
+    ("Vapor", "Vapor"),
+    ("Hummingbird", "Hummingbird"),
+    ("HummingbirdRouter", "Hummingbird"),
+    ("Kitura", "Kitura"),
+    ("PerfectHTTP", "Perfect"),
+    ("PerfectHTTPServer", "Perfect"),
+];
+
 pub(crate) struct SwiftReader;
 
 impl LanguageReader for SwiftReader {
@@ -80,6 +90,7 @@ pub(crate) fn read_program(p: &Program) -> Found {
         }
         sink.add(&op, &raw.methods);
     }
+    sink.nothing(USED);
     sink.found
 }
 
@@ -205,13 +216,21 @@ fn scheme_of(p: &Program, name: &str) -> Option<Scheme> {
     }
     let is = |names: &[&str]| p.is_a(last, names);
     if is(&[
-        "ModelTokenAuthenticatable", "BearerAuthenticator", "AsyncBearerAuthenticator",
-        "JWTAuthenticator", "AsyncJWTAuthenticator", "TypeSafeJWT", "HBBearerAuthenticator",
+        "ModelTokenAuthenticatable",
+        "BearerAuthenticator",
+        "AsyncBearerAuthenticator",
+        "JWTAuthenticator",
+        "AsyncJWTAuthenticator",
+        "TypeSafeJWT",
+        "HBBearerAuthenticator",
     ]) {
         return Some(Scheme::Bearer);
     }
     if is(&[
-        "ModelAuthenticatable", "BasicAuthenticator", "AsyncBasicAuthenticator", "TypeSafeHTTPBasic",
+        "ModelAuthenticatable",
+        "BasicAuthenticator",
+        "AsyncBasicAuthenticator",
+        "TypeSafeHTTPBasic",
         "CredentialsHTTPBasic",
     ]) {
         return Some(Scheme::Basic);
@@ -253,10 +272,17 @@ fn lenient(p: &Program, name: &str) -> bool {
         || p.is_a(
             last,
             &[
-                "AuthenticatorMiddleware", "HBAuthenticator", "HBAsyncAuthenticator",
-                "BearerAuthenticator", "AsyncBearerAuthenticator", "BasicAuthenticator",
-                "AsyncBasicAuthenticator", "JWTAuthenticator", "AsyncJWTAuthenticator",
-                "RequestAuthenticator", "AsyncRequestAuthenticator",
+                "AuthenticatorMiddleware",
+                "HBAuthenticator",
+                "HBAsyncAuthenticator",
+                "BearerAuthenticator",
+                "AsyncBearerAuthenticator",
+                "BasicAuthenticator",
+                "AsyncBasicAuthenticator",
+                "JWTAuthenticator",
+                "AsyncJWTAuthenticator",
+                "RequestAuthenticator",
+                "AsyncRequestAuthenticator",
             ],
         )
 }
@@ -288,7 +314,9 @@ fn logins(sink: &Sink<'_>, guards: &[Guard], required: bool) -> Vec<Login> {
     match (needed, ways.is_empty()) {
         (true, false) => out.push(Login::Needs(ways)),
         (false, false) => out.push(Login::Optional(ways)),
-        (true, true) if !out.iter().any(|l| matches!(l, Login::Needs(_))) => out.push(Login::Unclear),
+        (true, true) if !out.iter().any(|l| matches!(l, Login::Needs(_))) => {
+            out.push(Login::Unclear)
+        }
         _ => {}
     }
     out
@@ -329,7 +357,12 @@ fn typed_route(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
 /// A Kitura route whose handler takes and gives values.
 fn codable(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
     let p = sink.p;
-    let method = hit.route.methods.first().map_or("", |m| m.as_str()).to_owned();
+    let method = hit
+        .route
+        .methods
+        .first()
+        .map_or("", |m| m.as_str())
+        .to_owned();
     let mut logins = logins(sink, &hit.guards, false);
     let mut values = Vec::new();
     for prm in f.params.iter().filter(|prm| !prm.ty.is(&["fn"])) {
@@ -340,7 +373,9 @@ fn codable(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
             values.push(prm.ty.clone());
         }
     }
-    let id = placeholders(&op.path).pop().filter(|_| op.path.ends_with("{id}"));
+    let id = placeholders(&op.path)
+        .pop()
+        .filter(|_| op.path.ends_with("{id}"));
     let mut values = values.into_iter();
     if let (Some(id), true) = (id, matches!(&*method, "GET" | "PUT" | "PATCH" | "DELETE")) {
         if let Some(ty) = values.next() {
@@ -351,7 +386,10 @@ fn codable(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
     if let Some(ty) = values.next() {
         if matches!(&*method, "GET" | "DELETE") {
             let optional = ty.is(&["?"]);
-            for mut one in sink.params_of(&ty, Place::Query, f.file).unwrap_or_default() {
+            for mut one in sink
+                .params_of(&ty, Place::Query, f.file)
+                .unwrap_or_default()
+            {
                 one.required &= !optional;
                 add_param(&mut op.params, one);
             }
@@ -362,7 +400,11 @@ fn codable(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
     }
     op.auth = super::tokens::out::combine(logins);
     // `(Output?, RequestError?) -> Void`
-    let done = f.params.last().map(|p| p.ty.args.clone()).unwrap_or_default();
+    let done = f
+        .params
+        .last()
+        .map(|p| p.ty.args.clone())
+        .unwrap_or_default();
     let output = done
         .iter()
         .rev()
@@ -386,7 +428,11 @@ fn codable(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
     for code in own {
         add_reply(&mut op.replies, empty(*code));
     }
-    let end = f.params.last().map(|p| p.name().to_owned()).unwrap_or_default();
+    let end = f
+        .params
+        .last()
+        .map(|p| p.name().to_owned())
+        .unwrap_or_default();
     walk_all(&f.body(), &mut |x| {
         let Some((None, name, _, args)) = called(x) else {
             return;
@@ -410,10 +456,13 @@ fn error_of(x: &X) -> Option<i64> {
     }
 }
 
+/// A dictionary of the program: file, line, keys and values.
+type Table = (u32, u32, Vec<(X, X)>);
+
 /// Perfect's servers described as nested dictionaries.
 fn tables(sink: &mut Sink<'_>) {
     let p = sink.p;
-    let mut rows: Vec<(u32, u32, Vec<(X, X)>)> = Vec::new();
+    let mut rows: Vec<Table> = Vec::new();
     let mut look = |file: u32, x: &X| {
         crate::langs::tokens::syn::walk(x, &mut |x| {
             if let E::Map(pairs) = &x.e {
@@ -428,7 +477,12 @@ fn tables(sink: &mut Sink<'_>) {
     for (file, x) in p.top.iter().filter(|(file, _)| perfect(*file)) {
         look(*file, x);
     }
-    let mut globals: Vec<_> = p.globals.values().flatten().filter(|g| perfect(g.file)).collect();
+    let mut globals: Vec<_> = p
+        .globals
+        .values()
+        .flatten()
+        .filter(|g| perfect(g.file))
+        .collect();
     globals.sort_by_key(|g| (g.file, Rc::clone(&g.name)));
     for g in globals {
         if let Some(x) = &g.value {

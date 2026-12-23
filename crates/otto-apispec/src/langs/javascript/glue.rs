@@ -9,7 +9,10 @@ use crate::langs::script::value::Val;
 const LOADED: &str = "confidence:loaded";
 
 fn is_store(pkg: &str) -> bool {
-    matches!(pkg, "@hapipal/confidence" | "@hapi/confidence" | "confidence")
+    matches!(
+        pkg,
+        "@hapipal/confidence" | "@hapi/confidence" | "confidence"
+    )
 }
 
 impl Js {
@@ -139,7 +142,9 @@ fn chosen(val: &Val, criteria: Option<&Val>, depth: usize) -> Val {
                     path.split('.')
                         .try_fold(criteria?.clone(), |at, key| at.entry(key))
                 });
-                return given.or(default.map(|d| inner(&d))).unwrap_or(Val::opaque(None));
+                return given
+                    .or(default.map(|d| inner(&d)))
+                    .unwrap_or(Val::opaque(None));
             }
             if let Some(filter) = map.get("$filter") {
                 let asked = filter.as_str().and_then(|path| {
@@ -153,7 +158,10 @@ fn chosen(val: &Val, criteria: Option<&Val>, depth: usize) -> Val {
                 if let Some(found) = found {
                     return inner(&found);
                 }
-                let all = val.entries().into_iter().filter(|(k, _)| !k.starts_with('$'));
+                let all = val
+                    .entries()
+                    .into_iter()
+                    .filter(|(k, _)| !k.starts_with('$'));
                 return Val::one_of(all.map(|(_, v)| inner(&v)).collect());
             }
             let entries = val

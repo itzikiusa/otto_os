@@ -42,6 +42,7 @@ pub(super) fn forms(dialect: Dialect, raw: &str) -> Result<Vec<Form>, String> {
         types: Vec::new(),
         patterns: Vec::new(),
         wild: 0,
+        pieces: 0,
     };
     let parts = read.parts(false)?;
     let types = read.types;
@@ -87,6 +88,113 @@ pub(super) fn forms(dialect: Dialect, raw: &str) -> Result<Vec<Form>, String> {
     Ok(out)
 }
 
+/// Marks around the name and the pattern of a group, and a slash inside it.
+const GROUP: char = '\u{1}';
+const RULE: char = '\u{2}';
+const GROUP_END: char = '\u{3}';
+const RULE_SLASH: char = '\u{4}';
+
+/// The path of a regular expression that a server compares by itself:
+/// ^/pens/(\d+)$ is /pens/{p0}.
+pub(super) fn regex_template(rule: &str) -> Option<String> {
+    let marked = plain_regex(rule)?;
+    let mut out = String::new();
+    let mut rest = marked.as_str();
+    while let Some((before, group)) = rest.split_once(GROUP) {
+        let (name, after) = group.split_once(RULE)?;
+        out.push_str(before);
+        let own = if name.chars().all(|c| c.is_ascii_digit()) {
+            format!("p{name}")
+        } else {
+            name.to_owned()
+        };
+        out.push_str(&format!("{{{own}}}"));
+        rest = after.split_once(GROUP_END)?.1;
+    }
+    out.push_str(rest);
+    out.starts_with('/').then_some(out)
+}
+
+/// A route given as a regular expression that is plain text and groups, each
+/// inside one segment: /^\/pens\/(\d+)$/. The groups are marked, so that a prefix
+/// can be put before it like before any other path. None for everything else,
+/// also when the expression fits in the middle of a path.
+pub(super) fn plain_regex(rule: &str) -> Option<String> {
+    let core: Vec<char> = rule.strip_prefix('^')?.strip_suffix('$')?.chars().collect();
+    let mut out = String::new();
+    let mut number = 0;
+    let mut at = 0;
+    while at < core.len() {
+        let c = core[at];
+        at += 1;
+        match c {
+            '\\' => {
+                let next = *core.get(at)?;
+                if next.is_alphanumeric() {
+                    return None;
+                }
+                out.push(next);
+                at += 1;
+            }
+            '(' => {
+                if out.ends_with(GROUP_END) {
+                    return None;
+                }
+                let length = core[at..].iter().position(|c| *c == ')')?;
+                let mut inner: String = core[at..at + length].iter().collect();
+                at += length + 1;
+                let mut name = number.to_string();
+                number += 1;
+                if let Some(rest) = inner.strip_prefix("?<") {
+                    let (own, rule) = rest.split_once('>')?;
+                    name = own.to_owned();
+                    inner = rule.to_owned();
+                }
+                if !one_segment(&inner) || name.is_empty() || name.contains(['=', '!']) {
+                    return None;
+                }
+                let inner = inner.replace('/', &RULE_SLASH.to_string());
+                out.extend([
+                    GROUP.to_string(),
+                    name,
+                    RULE.to_string(),
+                    inner,
+                    GROUP_END.to_string(),
+                ]);
+            }
+            '/' | '-' | '_' | '~' => out.push(c),
+            c if c.is_alphanumeric() => out.push(c),
+            _ => return None,
+        }
+    }
+    (out.starts_with('/') && !core.is_empty()).then_some(out)
+}
+
+/// \d+, [a-z]{2}, [^/]+: one kind of character, never a slash.
+fn one_segment(rule: &str) -> bool {
+    let (kind, times) = if let Some(rest) = rule.strip_prefix('[') {
+        let Some((set, times)) = rest.split_once(']') else {
+            return false;
+        };
+        let excluded = set.strip_prefix('^');
+        let slash = set.contains('/');
+        if excluded.is_some() != slash || set.contains(['[', '\\']) && set.contains("\\S") {
+            return false;
+        }
+        ("[", times)
+    } else {
+        match rule.get(..2) {
+            Some("\\d" | "\\w") => ("\\", &rule[2..]),
+            _ => return false,
+        }
+    };
+    let counted = times
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .is_some_and(|t| !t.starts_with('0') && t.chars().all(|c| c.is_ascii_digit() || c == ','));
+    !kind.is_empty() && (matches!(times, "" | "+") || counted)
+}
+
 struct Reader {
     chars: Vec<char>,
     at: usize,
@@ -94,6 +202,7 @@ struct Reader {
     types: Vec<(String, Value)>,
     patterns: Vec<(String, String)>,
     wild: u32,
+    pieces: u32,
 }
 
 impl Reader {
@@ -117,10 +226,9 @@ impl Reader {
         if matches!(self.dialect, Dialect::Radix | Dialect::Segments) {
             // Everything up to a mark belongs to the name.
             let whole = self.dialect == Dialect::Segments;
-            while self
-                .peek()
-                .is_some_and(|c| !matches!(c, '/' | '(' | '?') && (whole || !matches!(c, '-' | '.')))
-            {
+            while self.peek().is_some_and(|c| {
+                !matches!(c, '/' | '(' | '?') && (whole || !matches!(c, '-' | '.'))
+            }) {
                 self.at += 1;
             }
             let name: String = self.chars[start..self.at].iter().collect();
@@ -194,6 +302,18 @@ impl Reader {
     fn parts(&mut self, inside: bool) -> Result<Parts, String> {
         let mut out: Parts = Vec::new();
         while let Some(c) = self.peek() {
+            if c == GROUP {
+                let rest: String = self.chars[self.at + 1..]
+                    .iter()
+                    .take_while(|c| **c != GROUP_END)
+                    .collect();
+                self.at += rest.chars().count() + 2;
+                if let Some((name, rule)) = rest.split_once(RULE) {
+                    let rule = rule.replace(RULE_SLASH, "/");
+                    self.param(&mut out, name, Some(&rule), false);
+                }
+                continue;
+            }
             match (self.dialect, c) {
                 (Dialect::Hapi, '{') => {
                     let inner = self.enclosed('{', '}').ok_or("An open bracket.")?;
@@ -243,7 +363,7 @@ impl Reader {
                 (Dialect::Braces, '(' | ')' | '[' | ']' | '?' | '+' | '!') => {
                     return Err("The path is a pattern without an OpenAPI form.".to_owned());
                 }
-                (Dialect::Segments, _) if c != ':' || !out_ends_open(&out) => {
+                (Dialect::Segments, _) if c != '[' && (c != ':' || !out_ends_open(&out)) => {
                     if "*+?()[]|\\".contains(c) {
                         return Err("The path is a pattern without an OpenAPI form.".to_owned());
                     }
@@ -306,13 +426,43 @@ impl Reader {
                     let name = self.wildcard();
                     self.param(&mut out, &name, None, false);
                 }
-                (Dialect::Colon, '?' | '+' | '[' | ']') => {
+                // [a-f0-9]{8}: any text of some kind, without a name for it
+                (Dialect::Colon | Dialect::Segments, '[') => {
+                    let Some(text) = self.piece() else {
+                        return Err("The path is a pattern without an OpenAPI form.".to_owned());
+                    };
+                    self.pieces += 1;
+                    let name = format!("part_{}", self.pieces);
+                    self.param(&mut out, &name, Some(&text), false);
+                }
+                (Dialect::Colon, '?' | '+' | ']') => {
                     return Err("The path is a pattern without an OpenAPI form.".to_owned());
                 }
                 _ => self.literal(&mut out, c),
             }
         }
         Ok(out)
+    }
+
+    /// A set of characters and how many of them.
+    fn piece(&mut self) -> Option<String> {
+        let start = self.at;
+        self.at += 2;
+        while *self.chars.get(self.at)? != ']' {
+            self.at += if self.chars[self.at] == '\\' { 2 } else { 1 };
+        }
+        self.at += 1;
+        match self.peek() {
+            Some('*' | '+') => self.at += 1,
+            Some('{') => {
+                while self.peek()? != '}' {
+                    self.at += 1;
+                }
+                self.at += 1;
+            }
+            _ => {}
+        }
+        Some(self.chars.get(start..self.at)?.iter().collect())
     }
 
     fn literal(&mut self, out: &mut Parts, c: char) {
@@ -375,6 +525,32 @@ pub(super) fn regex_schema(regex: &str) -> Option<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_regular_expression_of_text_and_groups_is_a_path() {
+        let read = |rule: &str| {
+            Some(
+                forms(Dialect::Colon, &format!("/dock{}", plain_regex(rule)?))
+                    .unwrap()
+                    .remove(0),
+            )
+        };
+        let one = read(r"^\/pens\/(\d+)-(?<side>[a-z]{2})$").unwrap();
+        assert_eq!(one.path, "/dock/pens/{0}-{side}");
+        assert_eq!(one.patterns[0], ("0".to_owned(), r"\d+".to_owned()));
+        assert_eq!(read(r"^/pens/([^/]+)/x$").unwrap().path, "/dock/pens/{0}/x");
+        for other in [
+            r"^\/pens",
+            r"\/pens$",
+            r"^\/(a|b)$",
+            r"^\/pens(\/\d+)?$",
+            r"^\/(\d+)(\w+)$",
+            r"^\/pens\/(.+)$",
+            r"^\/pe.s$",
+        ] {
+            assert!(plain_regex(other).is_none(), "{other}");
+        }
+    }
+
     fn paths(dialect: Dialect, raw: &str) -> Vec<String> {
         forms(dialect, raw)
             .unwrap()
@@ -392,9 +568,15 @@ mod tests {
         assert_eq!(paths(d, "/files/*"), ["/files/{wildcard}"]);
         assert_eq!(paths(d, "/files/(.*)"), ["/files/{wildcard}"]);
         assert!(forms(d, "/ab?cd").is_err());
+        assert_eq!(paths(d, "/up/[0-f]+/:id"), ["/up/{part_1}/{id}"]);
+        assert_eq!(paths(d, "/up/[a-f]{8}-[a-f]{4}"), ["/up/{part_1}-{part_2}"]);
+        assert!(forms(d, "/up/[a-f").is_err());
         let typed = forms(d, "/orders/:id(\\d+)").unwrap();
         assert_eq!(typed[0].path, "/orders/{id}");
-        assert_eq!(typed[0].types, [("id".to_owned(), json!({"type": "integer"}))]);
+        assert_eq!(
+            typed[0].types,
+            [("id".to_owned(), json!({"type": "integer"}))]
+        );
     }
 
     #[test]
@@ -402,7 +584,10 @@ mod tests {
         let d = Dialect::Braces;
         assert_eq!(paths(d, "/files/*path"), ["/files/{path}"]);
         assert_eq!(paths(d, "/list{/:page}"), ["/list", "/list/{page}"]);
-        assert_eq!(paths(d, "/f/:name{.:ext}"), ["/f/{name}", "/f/{name}.{ext}"]);
+        assert_eq!(
+            paths(d, "/f/:name{.:ext}"),
+            ["/f/{name}", "/f/{name}.{ext}"]
+        );
         assert_eq!(paths(d, "/a{/:b{/:c}}"), ["/a", "/a/{b}", "/a/{b}/{c}"]);
         assert!(forms(d, "/x(\\d+)").is_err());
     }
@@ -412,7 +597,10 @@ mod tests {
         assert_eq!(paths(Dialect::Hapi, "/a/{id?}"), ["/a", "/a/{id}"]);
         assert_eq!(paths(Dialect::Hapi, "/a/{rest*}"), ["/a/{rest}"]);
         assert_eq!(paths(Dialect::Hapi, "/a/{p*2}"), ["/a/{p}"]);
-        assert_eq!(paths(Dialect::Hono, "/p/:date{[0-9]+}/:t?"), ["/p/{date}", "/p/{date}/{t}"]);
+        assert_eq!(
+            paths(Dialect::Hono, "/p/:date{[0-9]+}/:t?"),
+            ["/p/{date}", "/p/{date}/{t}"]
+        );
         assert_eq!(paths(Dialect::H3, "/docs/**:slug"), ["/docs/{slug}"]);
     }
 
@@ -422,11 +610,17 @@ mod tests {
         assert_eq!(paths(d, "/time/::now"), ["/time/:now"]);
         assert_eq!(paths(d, "/crates::batch"), ["/crates:batch"]);
         assert_eq!(paths(d, "/near/:lat-:lng"), ["/near/{lat}-{lng}"]);
-        assert_eq!(paths(d, "/at/:hour(^\\d+)h:minute(^\\d+)m"), ["/at/{hour}h{minute}m"]);
+        assert_eq!(
+            paths(d, "/at/:hour(^\\d+)h:minute(^\\d+)m"),
+            ["/at/{hour}h{minute}m"]
+        );
         assert_eq!(paths(d, "/crates/:id?"), ["/crates", "/crates/{id}"]);
         assert_eq!(paths(d, "/files/*"), ["/files/{wildcard}"]);
         let d = Dialect::Segments;
-        assert_eq!(paths(d, "/crates/:crate-id/a:b"), ["/crates/{crate-id}/a:b"]);
+        assert_eq!(
+            paths(d, "/crates/:crate-id/a:b"),
+            ["/crates/{crate-id}/a:b"]
+        );
         assert_eq!(paths(d, "/crates/:id([0-9]+)"), ["/crates/{id}"]);
         assert!(forms(d, "/crates/.*").is_err());
     }

@@ -1,5 +1,6 @@
 //! The declarations of a Dart file.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::langs::tokens::lex::{angle_len, lex, split, Dialect, Tok, K};
@@ -28,19 +29,23 @@ pub(crate) fn add_file(p: &mut Program, rel: &str, text: &str) {
 /// Remember the packages a file imports, and the names it gives to files.
 fn imports(p: &mut Program, file: u32, toks: &[Tok]) {
     for (i, t) in toks.iter().enumerate() {
-        if !(t.nl && (t.is("import") || t.is("export"))) {
+        let how = ["import", "export", "part"].into_iter().find(|w| t.is(w));
+        let Some(how) = how.filter(|_| t.nl) else {
             continue;
-        }
+        };
         let Some(uri) = toks.get(i + 1).and_then(Tok::text) else {
             continue;
         };
+        p.links.push((file, Rc::from(how), uri.to_owned()));
         if let Some(rest) = uri.strip_prefix("package:") {
             let package = rest.split('/').next().unwrap_or(rest);
             p.files[file as usize]
                 .words
                 .insert(Rc::from(format!("package:{package}").as_str()));
         }
-        let end = (i..toks.len()).find(|k| toks[*k].is(";")).unwrap_or(toks.len());
+        let end = (i..toks.len())
+            .find(|k| toks[*k].is(";"))
+            .unwrap_or(toks.len());
         let name = (i..end)
             .find(|k| toks[*k].is("as"))
             .and_then(|k| toks.get(k + 1)?.id());
@@ -50,6 +55,83 @@ fn imports(p: &mut Program, file: u32, toks: &[Tok]) {
             p.import(file, name, vec![Rc::from(stem)]);
         }
     }
+}
+
+/// A file that takes in another file of the program also has the packages that
+/// one exports, and a part has those of its library. `own` holds the packages of
+/// the program with their folders.
+pub(crate) fn hand_on(p: &mut Program, own: &[(String, String)]) {
+    let at: HashMap<&str, usize> = p
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.rel.as_str(), i))
+        .collect();
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    let mut exports: Vec<(usize, usize)> = Vec::new();
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut given: Vec<HashSet<Rc<str>>> = vec![HashSet::new(); p.files.len()];
+    for (file, how, uri) in &p.links {
+        let from = *file as usize;
+        let inside = uri.strip_prefix("package:").and_then(|r| r.split_once('/'));
+        let rel = match inside {
+            Some((name, rest)) => own
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, dir)| format!("{dir}lib/{rest}")),
+            None => Some(beside(&p.files[from].rel, uri)),
+        };
+        let to = rel.and_then(|rel| at.get(rel.as_str()).copied());
+        match (how.as_ref(), to) {
+            ("export", Some(to)) => exports.push((from, to)),
+            ("export", None) => {
+                given[from].extend(inside.map(|(n, _)| Rc::from(format!("package:{n}").as_str())));
+            }
+            ("part", Some(to)) => parts.push((to, from)),
+            (_, Some(to)) => taken.push((from, to)),
+            _ => {}
+        }
+    }
+    // Exports of exports; every round adds a package or is the last.
+    loop {
+        let mut more = false;
+        for (to, by) in &exports {
+            let new: Vec<Rc<str>> = given[*by].difference(&given[*to]).cloned().collect();
+            more |= !new.is_empty();
+            given[*to].extend(new);
+        }
+        if !more {
+            break;
+        }
+    }
+    for (to, by) in taken.iter().chain(&exports) {
+        p.files[*to].words.extend(given[*by].iter().cloned());
+    }
+    for (to, library) in parts {
+        let all: Vec<Rc<str>> = p.files[library]
+            .words
+            .iter()
+            .filter(|w| w.starts_with("package:"))
+            .cloned()
+            .collect();
+        p.files[to].words.extend(all);
+    }
+}
+
+/// A file named from another one.
+fn beside(rel: &str, uri: &str) -> String {
+    let mut dirs: Vec<&str> = rel.split('/').collect();
+    dirs.pop();
+    for part in uri.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                dirs.pop();
+            }
+            name => dirs.push(name),
+        }
+    }
+    dirs.join("/")
 }
 
 struct Items<'p> {
@@ -75,8 +157,20 @@ impl Head {
 }
 
 const MODIFIERS: &[&str] = &[
-    "static", "final", "late", "const", "external", "abstract", "covariant", "factory", "var",
-    "base", "interface", "sealed", "augment", "mixin",
+    "static",
+    "final",
+    "late",
+    "const",
+    "external",
+    "abstract",
+    "covariant",
+    "factory",
+    "var",
+    "base",
+    "interface",
+    "sealed",
+    "augment",
+    "mixin",
 ];
 
 /// The end of a statement: behind its semicolon.
@@ -155,7 +249,10 @@ impl Items<'_> {
         let end = (at + 1..part.len())
             .find(|k| words.iter().any(|w| part[*k].is(w)))
             .unwrap_or(part.len());
-        split(&part[at + 1..end], ",").into_iter().map(|t| ty(D, t)).collect()
+        split(&part[at + 1..end], ",")
+            .into_iter()
+            .map(|t| ty(D, t))
+            .collect()
     }
 
     fn class(&mut self, toks: &[Tok], i: usize, head: Head) -> usize {
@@ -314,7 +411,13 @@ impl Items<'_> {
     }
 
     /// Reads from the parameters on; gives how many tokens were used.
-    fn function(&mut self, toks: &[Tok], mut f: Func, head: Head, owner: Option<&Rc<str>>) -> usize {
+    fn function(
+        &mut self,
+        toks: &[Tok],
+        mut f: Func,
+        head: Head,
+        owner: Option<&Rc<str>>,
+    ) -> usize {
         let mut i = 0;
         if let Some(g) = toks.first().filter(|g| g.group("(")) {
             f.params = params_of(D, self.file, g.kids());
@@ -334,7 +437,10 @@ impl Items<'_> {
             if t.is(";") || t.is("=>") {
                 break;
             }
-            let value = i > 0 && ["=", "(", ",", ":", "??", "?"].iter().any(|w| toks[i - 1].is(w));
+            let value = i > 0
+                && ["=", "(", ",", ":", "??", "?"]
+                    .iter()
+                    .any(|w| toks[i - 1].is(w));
             if t.group("{") && !(value && !before.is_empty()) {
                 break;
             }
@@ -387,7 +493,11 @@ impl Items<'_> {
         owner: Option<&Rc<str>>,
     ) -> usize {
         let end = statement(toks, i);
-        let last = if end > i && toks[end - 1].is(";") { end - 1 } else { end };
+        let last = if end > i && toks[end - 1].is(";") {
+            end - 1
+        } else {
+            end
+        };
         for part in split(&toks[i..last], ",") {
             let Some(name) = part[0].id() else { continue };
             let value: Option<X> = part
@@ -467,7 +577,8 @@ pub(crate) fn add_model(p: &mut Program, rel: &str, text: &str) {
             section = key;
             continue;
         }
-        let told = (!doc.is_empty()).then(|| Rc::from(std::mem::take(&mut doc).join("\n").as_str()));
+        let told =
+            (!doc.is_empty()).then(|| Rc::from(std::mem::take(&mut doc).join("\n").as_str()));
         if section == "values" {
             let value = trimmed.trim_start_matches('-').trim().trim_end_matches(':');
             variants.push(Variant {
@@ -565,7 +676,13 @@ Response _ok(Request r) => Response.ok('');
         assert_eq!(user.supers.len(), 3);
         assert_eq!(user.generics.len(), 1);
         assert_eq!(user.fields[1].attrs.len(), 1);
-        for (name, params) in [("User", 3), ("all", 2), ("run", 1), ("hi", 0), ("fromJson", 1)] {
+        for (name, params) in [
+            ("User", 3),
+            ("all", 2),
+            ("run", 1),
+            ("hi", 0),
+            ("fromJson", 1),
+        ] {
             let f = p.method("User", name).unwrap();
             assert_eq!(f.params.len(), params, "{name}");
         }

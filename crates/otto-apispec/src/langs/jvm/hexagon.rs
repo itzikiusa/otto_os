@@ -1,5 +1,7 @@
 //! Hexagon: `path("/x") { get { ok() } }`.
 
+use serde_json::json;
+
 use crate::langs::oo::answers::{answers, Style};
 use crate::langs::oo::common::*;
 use crate::langs::oo::eval::{CallIn, Frame, Val, Vm};
@@ -9,6 +11,8 @@ use crate::langs::oo::routes::{Dialect, Guard, Origin, Web};
 use crate::langs::oo::status::{status_named, status_of};
 use crate::model::Place;
 
+/// The library was renamed once.
+const PACKAGES: &[&str] = &["com.hexagontk", "com.hexagonkt"];
 const APP: &str = "hexagon";
 const CTX: &str = "hexagon.ctx";
 const REQ: &str = "hexagon.request";
@@ -26,7 +30,7 @@ pub(crate) struct Hexagon;
 
 impl Dialect for Hexagon {
     fn packages(&self) -> &[&str] {
-        &["com.hexagontk"]
+        PACKAGES
     }
 
     fn triggers(&self) -> &[&str] {
@@ -112,7 +116,7 @@ impl Dialect for Hexagon {
         if let Some((CTX, _)) = target(frame, c) {
             return reply(w, vm, c);
         }
-        if !frame.scope.unit.imports_from("com.hexagontk") {
+        if !PACKAGES.iter().any(|p| frame.scope.unit.imports_from(p)) {
             return None;
         }
         let around = match c.recv {
@@ -137,6 +141,67 @@ fn parameter(w: &mut Web<'_>, id: usize, name: Option<&Val>) -> Option<Val> {
     Some(w.value(place, name, None, false))
 }
 
+/// The routers in a value. A controller has its own as a property.
+fn routers(w: &mut Web<'_>, vm: &Vm<'_>, val: &Val) -> Vec<usize> {
+    let mut out = hosts_in(val, APP);
+    for v in val.items() {
+        if let Val::Obj(o) = &v {
+            if vm.prog.ancestor(&o.class, &["HttpController"]).is_some() {
+                let own = vm.field(w, &v, "handler", 0);
+                out.extend(hosts_in(&own, APP));
+            }
+        }
+    }
+    out
+}
+
+/// `HttpServerSettings(address, port, "/api")` puts everything below a path; with
+/// nothing inside when that path is worked out at run time.
+fn context(args: &[(Option<String>, Val)]) -> Option<Option<String>> {
+    args.iter().find_map(|(_, v)| match v {
+        Val::Sym(s) if s.name == "HttpServerSettings" || s.name == "copy" => {
+            let named = s
+                .args
+                .iter()
+                .find(|(n, _)| n.as_deref() == Some("contextPath"));
+            let placed = s
+                .args
+                .iter()
+                .find(|(n, v)| n.is_none() && v.as_str().is_some());
+            Some(named.or(placed)?.1.as_str().map(str::to_owned))
+        }
+        _ => None,
+    })
+}
+
+/// A path may be a regular expression whose named groups are the parameters.
+fn plain(path: String) -> String {
+    let mut out = String::new();
+    let mut rest = path.as_str();
+    while let Some(at) = rest.find("(?") {
+        let mut depth = 0;
+        let close = rest[at..].char_indices().find_map(|(i, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            (depth == 0).then_some(at + i)
+        });
+        let Some(close) = close else { break };
+        out.push_str(&rest[..at]);
+        let group = &rest[at + 2..close];
+        if let Some((name, _)) = group.strip_prefix('<').and_then(|g| g.split_once('>')) {
+            if !name.starts_with(['=', '!']) {
+                out.push_str(&format!("{{{name}}}"));
+            }
+        }
+        rest = &rest[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn app(
     w: &mut Web<'_>,
     vm: &Vm<'_>,
@@ -147,10 +212,13 @@ fn app(
     let block = c.last().filter(|v| v.is_fn()).cloned();
     match c.name {
         "path" | "PathHandler" => {
-            let inner = |v: &Val| v.is_fn() || !hosts_in(v, APP).is_empty();
+            let inner = match c.arg(0) {
+                Some(v) => v.is_fn() || !routers(w, vm, v).is_empty(),
+                None => false,
+            };
             let prefix = match c.arg(0) {
-                Some(v) if inner(v) => Some(String::new()),
-                v => path_arg(w, frame, c, v),
+                Some(_) if inner => Some(String::new()),
+                v => path_arg(w, frame, c, v).map(plain),
             };
             let child = match around {
                 Some(id) => w.below(id, prefix),
@@ -161,7 +229,7 @@ fn app(
                 }
             };
             for (_, v) in c.args {
-                for inner in hosts_in(v, APP) {
+                for inner in routers(w, vm, v) {
                     w.mount(inner, child, Some(String::new()), Vec::new());
                 }
             }
@@ -172,8 +240,13 @@ fn app(
         }
         "serve" | "HttpServer" => {
             let node = w.node(APP, Origin::Made);
+            match context(c.args) {
+                Some(Some(path)) => w.nodes[node].prefix = path,
+                Some(None) => w.open_front(&frame.file(), c.line, "contextPath"),
+                None => {}
+            }
             for (_, v) in c.args {
-                for inner in hosts_in(v, APP) {
+                for inner in routers(w, vm, v) {
                     w.mount(inner, node, Some(String::new()), Vec::new());
                 }
             }
@@ -184,7 +257,7 @@ fn app(
         }
         "use" => {
             for (_, v) in c.args {
-                for inner in hosts_in(v, APP) {
+                for inner in routers(w, vm, v) {
                     w.mount(inner, around?, Some(String::new()), Vec::new());
                 }
             }
@@ -219,12 +292,21 @@ fn app(
         "after" => return Some(Val::Null),
         _ => {}
     }
-    // `get("/assets/*", UrlCallback(url))` serves a folder.
-    if let (Some(Val::Sym(s)), Some(path)) = (c.last(), c.str(0)) {
-        if matches!(s.name.as_str(), "UrlCallback" | "FileCallback") && c.args.len() == 2 {
+    // `get("/assets/*", UrlCallback(url))` serves a folder, without the star
+    // one file.
+    if let (Some(Val::Sym(s)), Some(method)) = (c.last(), verb(c.name)) {
+        if matches!(s.name.as_str(), "UrlCallback" | "FileCallback") {
             let node = around.unwrap_or_else(|| w.node(APP, Origin::Made));
             let line = c.line;
-            files(w, Spot { frame, node, line }, path);
+            let path = c.str(0).unwrap_or("").to_owned();
+            if path.ends_with('*') {
+                files(w, Spot { frame, node, line }, &path);
+            } else {
+                let mut one = route(w.op(node, method, &path, frame, line), &Val::Unknown);
+                let schema = json!({"type": "string", "format": "binary"});
+                one.reading.reply(Some(200), Some("*/*"), Some(schema));
+                w.route(node, one);
+            }
             return Some(Val::Host(APP, node));
         }
     }
@@ -250,7 +332,7 @@ fn app(
             let method = verb(name)?.to_owned();
             let path = match c.arg(0) {
                 Some(v) if v.is_fn() => String::new(),
-                v => path_arg(w, frame, c, v)?,
+                v => plain(path_arg(w, frame, c, v)?),
             };
             (vec![method], path)
         }

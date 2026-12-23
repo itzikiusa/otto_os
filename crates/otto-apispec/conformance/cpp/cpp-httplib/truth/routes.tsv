@@ -13,7 +13,7 @@ OPTIONS	/probe
 GET	/feed
 GET	/old
 GET	/assets/*	static
-GET	/perches/([0-9]+)	regex
+GET	/perches/([0-9]+)	groups
 GET	/live	websocket
 GET	/sides/east
 GET	/sides/west

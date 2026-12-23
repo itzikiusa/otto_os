@@ -120,7 +120,10 @@ async fn remove(Path(id): Path<u64>) -> StatusCode { StatusCode::NO_CONTENT }
         ]
     );
     let list = op(&found, "GET", "/api/v1/users");
-    assert_eq!(params(list), ["header:x-tenant?", "query:name", "query:page?"]);
+    assert_eq!(
+        params(list),
+        ["header:x-tenant?", "query:name", "query:page?"]
+    );
     assert_eq!(list.summary.as_deref(), Some("List the users"));
     assert!(matches!(&list.auth, Auth::Schemes { any_of, .. } if any_of[0] == [Scheme::Bearer]));
     let create = op(&found, "POST", "/api/v1/users");
@@ -273,7 +276,10 @@ fn rocket() -> _ {
         ]
     );
     let note = op(&found, "GET", "/api/notes/{id}");
-    assert_eq!(params(note), ["path:id", "query:full?", "query:page", "query:per-page?"]);
+    assert_eq!(
+        params(note),
+        ["path:id", "query:full?", "query:page", "query:per-page?"]
+    );
     assert_eq!(statuses(note), [200, 404]);
     let add = op(&found, "POST", "/api/notes");
     assert_eq!(mime(add), "application/json");
@@ -356,7 +362,12 @@ async fn main() {
     )]);
     assert_eq!(
         routes(&found),
-        ["GET /api/pets/{id}", "GET /hello/{name}", "POST /api/pets", "POST /hello/{name}"]
+        [
+            "GET /api/pets/{id}",
+            "GET /hello/{name}",
+            "POST /api/pets",
+            "POST /hello/{name}"
+        ]
     );
     let find = op(&found, "GET", "/api/pets/{id}");
     assert_eq!(params(find), ["path:id", "query:long?"]);
@@ -583,7 +594,13 @@ fn main() { let mut api = ApiDescription::new(); api.register(get_disk).unwrap()
     assert_eq!(routes(&found), ["GET /disks/{id}", "POST /disks"]);
     let get = op(&found, "GET", "/disks/{id}");
     assert_eq!(params(get), ["path:id", "query:all"]);
-    assert_eq!(get.params.iter().find(|p| p.place == Place::Path).map(|p| p.schema["format"].clone()), Some("uuid".into()));
+    assert_eq!(
+        get.params
+            .iter()
+            .find(|p| p.place == Place::Path)
+            .map(|p| p.schema["format"].clone()),
+        Some("uuid".into())
+    );
     assert_eq!(get.tags, ["disks"]);
     assert_eq!(statuses(op(&found, "POST", "/disks")), [201, 400, 4, 5]);
 }
@@ -658,7 +675,11 @@ async fn pallets() -> &'static str { "none" }
     )]);
     assert_eq!(routes(&found), ["GET /depot/bins", "GET /pallets"]);
     let looks: Vec<u32> = found.needs_look.iter().map(|n| n.line).collect();
-    assert_eq!(looks, [10], "a prefix that is not known is shown where it is mounted");
+    assert_eq!(
+        looks,
+        [10],
+        "a prefix that is not known is shown where it is mounted"
+    );
 }
 
 #[test]
@@ -718,12 +739,18 @@ async fn add(mut state: State) -> HandlerResult {
 }
 "#,
     )]);
-    assert_eq!(answer(&found, op(&found, "GET", "/kites"), 200), ["colour", "tail"]);
+    assert_eq!(
+        answer(&found, op(&found, "GET", "/kites"), 200),
+        ["colour", "tail"]
+    );
     let add = op(&found, "POST", "/kites");
     assert_eq!(statuses(add), [201, 409]);
     assert_eq!(answer(&found, add, 201), ["colour", "tail"]);
     assert_eq!(answer(&found, add, 409), ["why"]);
-    assert_eq!((mime(add), fields(&found, add)), ("application/json", vec!["colour".into(), "tail".into()]));
+    assert_eq!(
+        (mime(add), fields(&found, add)),
+        ("application/json", vec!["colour".into(), "tail".into()])
+    );
 }
 
 #[test]
@@ -751,11 +778,17 @@ async fn find(_: Request<()>) -> tide::Result { Ok("none".into()) }
 "#,
     )]);
     let add = op(&found, "POST", "/looms");
-    assert_eq!((statuses(add), answer(&found, add, 201)), (vec![201], vec!["warp".to_owned()]));
+    assert_eq!(
+        (statuses(add), answer(&found, add, 201)),
+        (vec![201], vec!["warp".to_owned()])
+    );
     assert!(routes(&found).contains(&"SEARCH /looms".to_owned()));
     assert_eq!(statuses(op(&found, "GET", "/start")), [308]);
     let notes = op(&found, "GET", "/notes.log");
-    assert_eq!(notes.replies[0].mime.as_deref(), Some("application/octet-stream"));
+    assert_eq!(
+        notes.replies[0].mime.as_deref(),
+        Some("application/octet-stream")
+    );
 }
 
 #[test]
@@ -773,7 +806,10 @@ async fn hats(size: web::types::Path<u32>) -> HttpResponse {
     )]);
     assert_eq!(routes(&found), ["GET /hats", "GET /hats/{size}"]);
     let one = op(&found, "GET", "/hats/{size}");
-    assert_eq!((statuses(one), answer(&found, one, 200)), (vec![200, 404], vec!["left".to_owned()]));
+    assert_eq!(
+        (statuses(one), answer(&found, one, 200)),
+        (vec![200, 404], vec!["left".to_owned()])
+    );
 }
 
 #[test]
@@ -802,7 +838,10 @@ async fn gulls(_: RequestContext<()>, _who: Badge) -> Result<HttpResponseOk<Vec<
     let gulls = op(&found, "GET", "/gulls");
     // 4 and 5 stand for 4XX and 5XX.
     assert_eq!(statuses(gulls), [200, 4, 5]);
-    assert_eq!(answer(&found, gulls, 4), ["error_code", "message", "request_id"]);
+    assert_eq!(
+        answer(&found, gulls, 4),
+        ["error_code", "message", "request_id"]
+    );
     assert!(needs(gulls, &Scheme::Bearer));
     assert_eq!(found.needs_look.len(), 1);
 }
@@ -831,11 +870,20 @@ async fn main() {
 }
 "#,
     )]);
-    assert_eq!(routes(&found), ["GET /gate", "GET /talk", "LOCK /door", "POST /plans"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /gate", "GET /talk", "LOCK /door", "POST /plans"]
+    );
     let old = op(&found, "GET", "/gate");
-    assert_eq!((params(old), statuses(old)), (vec!["cookie:lang?".to_owned()], vec![303]));
+    assert_eq!(
+        (params(old), statuses(old)),
+        (vec!["cookie:lang?".to_owned()], vec![303])
+    );
     let send = op(&found, "POST", "/plans");
-    assert_eq!((fields(&found, send), statuses(send)), (vec!["plan".to_owned()], vec![202]));
+    assert_eq!(
+        (fields(&found, send), statuses(send)),
+        (vec!["plan".to_owned()], vec![202])
+    );
 }
 
 #[test]
@@ -874,10 +922,22 @@ struct Oops { why: u8 }
     )]);
     let send = op(&found, "POST", "/reels/{side}/{turn}");
     assert_eq!(fields(&found, send), ["label", "tape"]);
-    let told = send.replies.iter().find(|r| r.status == Some(200)).unwrap().schema.clone().unwrap();
+    let told = send
+        .replies
+        .iter()
+        .find(|r| r.status == Some(200))
+        .unwrap()
+        .schema
+        .clone()
+        .unwrap();
     assert_eq!(told["properties"]["side"]["type"], "string");
     assert_eq!(told["properties"]["turn"]["type"], "integer");
-    let refused: Vec<_> = send.replies.iter().filter(|r| r.status == Some(400)).map(|r| r.mime.as_deref().unwrap()).collect();
+    let refused: Vec<_> = send
+        .replies
+        .iter()
+        .filter(|r| r.status == Some(400))
+        .map(|r| r.mime.as_deref().unwrap())
+        .collect();
     assert_eq!(refused, ["application/json", "text/plain"]);
 }
 
@@ -933,15 +993,270 @@ async fn main() {
     let mut all: Vec<String> = found
         .ops
         .iter()
-        .map(|o| format!("{} {}{}", o.method, o.host.as_deref().unwrap_or("*"), o.path))
+        .map(|o| {
+            format!(
+                "{} {}{}",
+                o.method,
+                o.host.as_deref().unwrap_or("*"),
+                o.path
+            )
+        })
         .collect();
     all.sort();
     assert_eq!(
         all,
         [
-            "GET */", "GET +.example/", "GET kelp.example/beds/{id}", "GET reef.example/",
-            "GET shop.reef.example/", "GET tide.example/now", "GET urchin.example/spines",
+            "GET */",
+            "GET +.example/",
+            "GET kelp.example/beds/{id}",
+            "GET reef.example/",
+            "GET shop.reef.example/",
+            "GET tide.example/now",
+            "GET urchin.example/spines",
         ]
     );
     assert!(found.ops.iter().all(|o| matches!(o.auth, Auth::None)));
+}
+
+#[test]
+fn tide_servers_with_a_state() {
+    let found = read(&[
+        (
+            "src/main.rs",
+            r#"
+use tide::Server;
+mod web;
+pub struct Shop { repo: Repo }
+async fn main() -> Result<(), std::io::Error> {
+    let app = web::build(Shop { repo: Repo::new() });
+    app.listen("0.0.0.0:80").await
+}
+"#,
+        ),
+        (
+            "src/web.rs",
+            r#"
+use crate::Shop;
+use tide::{Server, Request, Response};
+pub fn build(shop: Shop) -> Server<Shop> {
+    let mut app = Server::with_state(shop);
+    app.at("/api").nest(inner);
+    pens(&mut app);
+    app
+}
+fn pens(app: &mut Server<Shop>) {
+    app.at("/pens").get(|_| async { Ok("a") }).post(add);
+}
+async fn add(_: Request<Shop>) -> tide::Result { Ok(Response::new(201)) }
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /pens", "POST /pens"]);
+}
+
+#[test]
+fn ntex_handlers_with_the_state_of_the_application() {
+    let found = read(&[(
+        "src/main.rs",
+        r#"
+use ntex::web;
+pub fn setup(config: &mut web::ServiceConfig<Shop>) {
+    config.service(web::scope("/{version}").configure(|c| pens(c)));
+}
+fn pens(config: &mut web::ServiceConfig<Shop>) {
+    config.service(web::resource("/pens").guard(web::guard::Post()).to_with_state(add));
+    config.service(web::resource("/pens").guard(web::guard::Get()).to_with_state(all));
+}
+async fn add(shop: &Shop, _: (), body: web::types::Json<Pen>) -> web::HttpResponse { web::HttpResponse::Created().finish() }
+async fn all(shop: &Shop) -> web::HttpResponse { web::HttpResponse::Ok().finish() }
+#[ntex::main]
+async fn main() -> std::io::Result<()> {
+    web::HttpServer::new(|| web::App::new().configure(setup)).bind("0.0.0.0:80")?.run().await
+}
+"#,
+    )]);
+    assert_eq!(
+        routes(&found),
+        ["GET /{version}/pens", "POST /{version}/pens"]
+    );
+}
+
+#[test]
+fn a_function_of_a_file_is_not_the_one_of_a_module_in_it() {
+    let found = read(&[
+        (
+            "src/main.rs",
+            r#"
+use axum::Router;
+mod v1;
+async fn main() {
+    let app = Router::new().nest("/api", v1::router());
+    axum::serve(listener, app).await.unwrap();
+}
+"#,
+        ),
+        (
+            "src/v1/mod.rs",
+            r#"
+use axum::{Router, routing::get};
+pub fn router() -> Router { Router::new().route("/pens", get(|| async { "a" })).merge(inner::router()) }
+mod inner {
+    pub fn router() -> Router { Router::new().route("/echo", get(|| async { "b" })) }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /api/echo", "GET /api/pens"]);
+}
+
+#[test]
+fn modules_for_tests_in_files_of_their_own() {
+    let of = |rel: &str, text: &str| super::test_modules(rel, text);
+    let text = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\npub(crate) mod fakes;\nmod real;\n#[cfg(test)]\nmod here { }\n";
+    assert_eq!(
+        of("src/pens.rs", text),
+        ["src/pens/tests", "src/pens/fakes"]
+    );
+    assert_eq!(
+        of("src/pens/mod.rs", text),
+        ["src/pens/tests", "src/pens/fakes"]
+    );
+    assert_eq!(of("lib.rs", text), ["tests", "fakes"]);
+}
+
+#[test]
+fn code_that_costs_much_and_says_nothing_does_not_hide_the_routes() {
+    // Each of these calls the next one three times.
+    let mut text = String::from("use axum::{Router, routing::get};\n");
+    for i in 0..24 {
+        let next = i + 1;
+        let line = format!(
+            "fn step{i}(r: &Pool) {{ let x = Router::name(); step{next}(r); step{next}(r); step{next}(r); }}\n"
+        );
+        text.push_str(&line);
+    }
+    text.push_str("fn step24(r: &Pool) { let x = Router::name(); }\n");
+    text.push_str(
+        "async fn main() { step0(pool); let app = Router::new().route(\"/pens\", get(all)); }\n",
+    );
+    let found = read(&[("src/main.rs", &text)]);
+    assert_eq!(routes(&found), ["GET /pens"]);
+    assert!(!found.truncated);
+}
+
+#[test]
+fn actix_modules_taken_in_whole() {
+    let routes_rs = r#"
+use actix_web::web::*;
+use crate::pens::{all, one};
+pub fn configure(cfg: &mut ServiceConfig) {
+    cfg.service(scope("/pens").route("", get().to(all)).service(resource("/{id}").route(delete().to(one))));
+}
+"#;
+    let found = read(&[
+        ("src/main.rs", "use actix_web::{App, HttpServer}; mod routes; fn main() { HttpServer::new(|| App::new().configure(routes::configure)); }"),
+        ("src/routes.rs", routes_rs),
+        ("src/pens.rs", "pub async fn all() {} pub async fn one() {}"),
+    ]);
+    assert_eq!(routes(&found), ["DELETE /pens/{id}", "GET /pens"]);
+}
+
+#[test]
+fn crates_in_folders_of_another_name() {
+    let mut p = Program::default();
+    add_file(
+        &mut p,
+        "libs/api/src/lib.rs",
+        "pub const BASE: &str = \"/base\";",
+    );
+    add_file(
+        &mut p,
+        "src/main.rs",
+        "use actix_web::{web, App, HttpServer}; async fn h() {}
+         fn main() { HttpServer::new(|| App::new().service(web::scope(shop_api::BASE).route(\"/x\", web::get().to(h)))); }",
+    );
+    super::items::add_crate(
+        &mut p,
+        "libs/api/Cargo.toml",
+        "[package]\nname = \"shop_api\"\n",
+    );
+    assert_eq!(routes(&read_program(&p)), ["GET /base/x"]);
+}
+
+#[test]
+fn prefixes_on_modules_and_joined_lists() {
+    let actix = r#"
+use actix_web::{scope, web, App, HttpServer};
+#[scope("/box")]
+mod lids { #[actix_web::get("/lid")] pub async fn lid() {} }
+fn main() { HttpServer::new(|| App::new().service(web::scope("/all").service(lids::lid))); }
+"#;
+    assert_eq!(
+        routes(&read(&[("src/main.rs", actix)])),
+        ["GET /all/box/lid"]
+    );
+    let rocket = r#"
+#[macro_use] extern crate rocket;
+#[get("/a")] fn a() {}
+#[post("/b")] fn b() {}
+#[put("/c")] fn c() {}
+fn more() -> Vec<rocket::Route> { let mut all = routes![b]; all.append(&mut routes![c]); all }
+#[launch] fn rocket() -> _ { rocket::build().mount("/x", [routes![a], more()].concat()) }
+"#;
+    assert_eq!(
+        routes(&read(&[("src/main.rs", rocket)])),
+        ["GET /x/a", "POST /x/b", "PUT /x/c"]
+    );
+}
+
+#[test]
+fn types_with_other_names_and_endpoints_left_out() {
+    let state = "pub type Shop = axum::Router<State>;\npub struct State;\n";
+    let main = r#"
+use axum::routing::get;
+use crate::state::Shop;
+mod state;
+fn pens() -> Shop { Shop::new().route("/pens", get(h)) }
+async fn h() {}
+fn main() { let app = Shop::default().nest("/api", pens()); axum::serve(l, app); }
+"#;
+    let found = read(&[("src/state.rs", state), ("src/main.rs", main)]);
+    assert_eq!(routes(&found), ["GET /api/pens"]);
+    let main = r#"
+use dropshot::{endpoint, ApiDescription, HttpResponseOk, RequestContext};
+#[endpoint { method = GET, path = "/pens" }]
+async fn pens(r: RequestContext<()>) -> Result<HttpResponseOk<()>, HttpError> { todo!() }
+#[endpoint { method = PUT, path = "/lost" }]
+async fn lost(r: RequestContext<()>) -> Result<HttpResponseOk<()>, HttpError> { todo!() }
+type Api = ApiDescription<Ctx>;
+fn all(api: &mut Api) { api.register(pens).unwrap(); }
+fn main() { let mut api = Api::new(); all(&mut api); }
+"#;
+    let found = read(&[("src/main.rs", main)]);
+    assert_eq!(routes(&found), ["GET /pens"]);
+    assert_eq!(found.needs_look.len(), 1);
+    assert_eq!(found.needs_look[0].text, "PUT /lost");
+}
+
+#[test]
+fn a_helper_that_chooses_by_method() {
+    let main = r#"
+use axum::{http::Method, routing::{get, post, put}, Router};
+fn with(app: Router, verb: Method, path: &str) -> Router {
+    match verb {
+        Method::GET => app.route(path, get(show)),
+        Method::POST => app.route(path, post(show)),
+        _ => app.route(path, put(show)),
+    }
+}
+async fn show() {}
+fn main() {
+    let app = with(Router::new(), Method::GET, "/pens");
+    let app = with(app, Method::POST, "/caps");
+    let app = with(app, Method::PUT, "/inks");
+    axum::serve(listener, app);
+}
+"#;
+    let found = read(&[("src/main.rs", main)]);
+    assert_eq!(routes(&found), ["GET /pens", "POST /caps", "PUT /inks"]);
 }

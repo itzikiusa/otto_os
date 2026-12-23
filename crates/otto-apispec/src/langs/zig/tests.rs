@@ -12,7 +12,11 @@ fn read(files: &[(&str, &str)]) -> Found {
     for (rel, text) in files.iter().filter(|f| f.0.ends_with(".zig")) {
         add_file(&mut p, rel, text);
     }
-    let pages: Vec<&str> = files.iter().map(|f| f.0).filter(|rel| rel.ends_with(".zmpl")).collect();
+    let pages: Vec<&str> = files
+        .iter()
+        .map(|f| f.0)
+        .filter(|rel| rel.ends_with(".zmpl"))
+        .collect();
     read_program(&p, &pages)
 }
 
@@ -330,15 +334,28 @@ fn shard(req: *httpz.Request, res: *httpz.Response) !void {
     assert_eq!(statuses(create), [201, 400]);
     let pot = &found.components.schemas["Pot"];
     assert_eq!(pot["properties"]["glaze"]["nullable"], true);
-    let of = |x: &Op, status: i64| x.replies.iter().find(|r| r.status == Some(status)).unwrap().schema.clone().unwrap();
-    assert_eq!(of(op(&found, "PUT", "/pots"), 200)["properties"]["glaze"]["type"], "string");
+    let of = |x: &Op, status: i64| {
+        x.replies
+            .iter()
+            .find(|r| r.status == Some(status))
+            .unwrap()
+            .schema
+            .clone()
+            .unwrap()
+    };
+    assert_eq!(
+        of(op(&found, "PUT", "/pots"), 200)["properties"]["glaze"]["type"],
+        "string"
+    );
     let shard = op(&found, "POST", "/shards");
     assert_eq!(of(shard, 200)["properties"]["size"]["type"], "integer");
     let Request::Bodies { bodies, .. } = &shard.request else {
         panic!("no form");
     };
     assert_eq!(bodies[0].schema["properties"]["scan"]["format"], "binary");
-    assert!(bodies[0].schema["properties"]["words"].get("format").is_none());
+    assert!(bodies[0].schema["properties"]["words"]
+        .get("format")
+        .is_none());
 }
 
 #[test]
@@ -396,7 +413,10 @@ pub fn post(request: *jetzig.Request) !jetzig.View {
 "#,
         ),
     ]);
-    assert_eq!(routes(&found), ["GET /up", "GET /vault/coins", "POST /vault/coins"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /up", "GET /vault/coins", "POST /vault/coins"]
+    );
     let up = op(&found, "GET", "/up");
     assert_eq!(up.replies[0].mime.as_deref(), Some("text/plain"));
     assert!(matches!(up.auth, Auth::None));
@@ -404,7 +424,11 @@ pub fn post(request: *jetzig.Request) !jetzig.View {
     assert!(needs(list, &Scheme::Bearer));
     assert_eq!(statuses(list), [200, 401]);
     // There is no template, so there is no page.
-    let good: Vec<_> = list.replies.iter().filter(|r| r.status == Some(200)).collect();
+    let good: Vec<_> = list
+        .replies
+        .iter()
+        .filter(|r| r.status == Some(200))
+        .collect();
     assert_eq!(good.len(), 1);
     let of = good[0].schema.as_ref().unwrap();
     assert_eq!(of["properties"]["from"]["type"], "integer");
@@ -452,11 +476,17 @@ fn one(id: u32) !Leaf {
 "#,
         ),
     ]);
-    assert_eq!(routes(&found), ["GET /tree/leaves/{id}", "POST /tree/leaves"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /tree/leaves/{id}", "POST /tree/leaves"]
+    );
     assert_eq!(statuses(op(&found, "POST", "/tree/leaves")), [201]);
     assert_eq!(statuses(op(&found, "GET", "/tree/leaves/{id}")), [200, 404]);
     assert_eq!(found.needs_look.len(), 1);
-    assert_eq!((found.needs_look[0].file.as_str(), found.needs_look[0].line), ("src/app.zig", 8));
+    assert_eq!(
+        (found.needs_look[0].file.as_str(), found.needs_look[0].line),
+        ("src/app.zig", 8)
+    );
 }
 
 #[test]
@@ -564,4 +594,86 @@ fn index(_: *httpz.Request, res: *httpz.Response) !void { res.body = "x"; }
     assert_eq!(found.ops[0].framework, "generic");
     assert_eq!(found.needs_look.len(), 1);
     assert_eq!(found.needs_look[0].line, 4);
+}
+
+#[test]
+fn an_endpoint_of_zap_with_a_value_behind_its_path() {
+    let found = read(&[(
+        "src/main.zig",
+        r#"
+const std = @import("std");
+const zap = @import("zap");
+const Pens = struct {
+    ep: zap.Endpoint = undefined,
+    fn init(at: []const u8) Pens {
+        return .{ .ep = zap.Endpoint.init(.{ .path = at, .get = get, .post = post, .delete = remove }) };
+    }
+    fn numberOf(self: *Pens, path: []const u8) ?usize {
+        if (path.len >= self.ep.settings.path.len + 2) {
+            const rest = path[self.ep.settings.path.len + 1 ..];
+            return std.fmt.parseUnsigned(usize, rest, 10) catch null;
+        }
+        return null;
+    }
+    fn get(e: *zap.Endpoint, r: zap.Request) void {
+        const self = @fieldParentPtr(Pens, "ep", e);
+        if (r.path) |path| {
+            if (path.len == e.settings.path.len) return r.sendJson("[]") catch return;
+            if (self.numberOf(path)) |number| r.sendJson("{}") catch return;
+        }
+    }
+    fn post(_: *zap.Endpoint, r: zap.Request) void { r.setStatusNumeric(201); }
+    fn remove(e: *zap.Endpoint, r: zap.Request) void {
+        const self = @fieldParentPtr(Pens, "ep", e);
+        if (self.numberOf(r.path.?)) |number| r.setStatusNumeric(204);
+    }
+};
+pub fn main() !void {
+    var listener = zap.Endpoint.Listener.init(std.heap.page_allocator, .{ .port = 1, .on_request = null });
+    var pens = Pens.init("/pens");
+    try listener.register(&pens.ep);
+    try listener.listen();
+}
+"#,
+    )]);
+    assert_eq!(
+        routes(&found),
+        [
+            "DELETE /pens/{number}",
+            "GET /pens",
+            "GET /pens/{number}",
+            "POST /pens"
+        ]
+    );
+}
+
+#[test]
+fn routes_of_tokamak_in_variables() {
+    let found = read(&[
+        (
+            "src/main.zig",
+            r#"
+const tk = @import("tokamak");
+const pens = @import("pens.zig");
+const routes: []const tk.Route = &.{
+    tk.logger(.{}, &.{.group("/api", &.{pens.all})}),
+    .get("/up", up),
+};
+fn up() []const u8 { return "ok"; }
+"#,
+        ),
+        (
+            "src/pens.zig",
+            r#"
+const tk = @import("tokamak");
+pub const all = tk.Route.group("/pens", &.{ .get("/", list), .delete("/:id", drop) });
+fn list() []const u8 { return "a"; }
+fn drop(id: u32) void { _ = id; }
+"#,
+        ),
+    ]);
+    assert_eq!(
+        routes(&found),
+        ["DELETE /api/pens/{id}", "GET /api/pens", "GET /up"]
+    );
 }

@@ -10,7 +10,8 @@ use super::ops::{names_of, Info};
 use super::params::{is_binary, mark_word, unwrapped, BodyPart, Declared};
 use super::paths::Form;
 use super::types::{called, generic_of, last, named, FieldOf};
-use crate::langs::script::graph::Flat;
+use crate::ast::Nd;
+use crate::langs::script::graph::{Flat, Router};
 use crate::langs::script::record::{string_schema, Record};
 use crate::langs::script::value::{put, Func, Http, Slot, Val};
 use crate::model::{is_unknown_schema, unknown_schema, Auth, Scheme};
@@ -125,7 +126,11 @@ impl Py {
         let func = Rc::clone(func);
         self.name_handler(&func, info);
         let layers = self.litestar_layers(flat);
-        if func.decorators.iter().any(|(d, _)| called(d).is_some_and(|(_, w)| w == "asgi")) {
+        if func
+            .decorators
+            .iter()
+            .any(|(d, _)| called(d).is_some_and(|(_, w)| w == "asgi"))
+        {
             self.litestar_logins(&layers, &form.path, way);
             return self.enter(way, Record::default(), info, || {
                 self.call_func(&func, self.asgi_given(), None, None);
@@ -157,7 +162,9 @@ impl Py {
 
         let mut declared = Declared::default();
         for path in route.entry("path").map(|p| p.items()).unwrap_or_default() {
-            declared.elsewhere.extend(names_of(&path.as_str().unwrap_or_default()));
+            declared
+                .elsewhere
+                .extend(names_of(&path.as_str().unwrap_or_default()));
         }
         let mut form = form.clone();
         for (_, schema) in &mut form.types {
@@ -168,23 +175,37 @@ impl Py {
         let start = self.recorded(|| {
             let mut deps: Vec<(String, Val)> = Vec::new();
             for layer in &layers {
-                for (name, val) in layer.entry("dependencies").map(|d| d.entries()).unwrap_or_default() {
+                for (name, val) in layer
+                    .entry("dependencies")
+                    .map(|d| d.entries())
+                    .unwrap_or_default()
+                {
                     put(&mut deps, &name, val);
                 }
             }
             given = self.litestar_given(&func, &deps, form, &mut declared, way);
             for layer in &layers {
-                for (name, param) in layer.entry("parameters").map(|p| p.entries()).unwrap_or_default() {
+                for (name, param) in layer
+                    .entry("parameters")
+                    .map(|p| p.entries())
+                    .unwrap_or_default()
+                {
                     let known = given.named.iter().any(|(n, _)| *n == name);
                     if !known {
                         declared.checked = true;
-                        let ty = named(&param, "annotation").or_else(|| named(&param, "value_type")).unwrap_or(Val::Nothing);
+                        let ty = named(&param, "annotation")
+                            .or_else(|| named(&param, "value_type"))
+                            .unwrap_or(Val::Nothing);
                         self.litestar_value(&name, &ty, Some(&param), None, &func, form);
                     }
                 }
             }
             if let Some(part) = declared.bodies.pop() {
-                let dto = layers.iter().rev().find_map(|l| l.entry("dto")).filter(|d| !d.is_nothing());
+                let dto = layers
+                    .iter()
+                    .rev()
+                    .find_map(|l| l.entry("dto"))
+                    .filter(|d| !d.is_nothing());
                 let schema = match dto {
                     Some(dto) => self.dto_schema(&part.schema, &dto, true),
                     None => part.schema,
@@ -204,7 +225,11 @@ impl Py {
                 self.raised(&Val::call(error, Vec::new(), Vec::new(), None));
             });
             for reply in record.replies {
-                info.reply(reply.status.or(Some(400)), reply.mime.as_deref(), reply.schema);
+                info.reply(
+                    reply.status.or(Some(400)),
+                    reply.mime.as_deref(),
+                    reply.schema,
+                );
             }
         }
         let status = info.status;
@@ -213,6 +238,39 @@ impl Py {
             self.returned(&done, status);
             true
         })
+    }
+
+    /// Plugins and hooks get the settings of an application and may add to
+    /// them; the application stands for its settings here.
+    pub(super) fn litestar_plugins(&self, app: &Rc<Router>, given: &Given, at: Option<&Nd>) {
+        let all = |key: &str| given.name(key).map(|v| v.items()).unwrap_or_default();
+        let hooks = all("plugins")
+            .into_iter()
+            .filter(
+                |p| matches!(p, Val::Inst(inst) if inst.class.find_method("on_app_init").is_some()),
+            )
+            .map(|p| self.get(&p, "on_app_init", at))
+            .chain(
+                all("on_app_init")
+                    .into_iter()
+                    .filter(|h| matches!(h, Val::Func(_))),
+            );
+        for hook in hooks {
+            self.call_val(&hook, Given::of(vec![Val::Router(Rc::clone(app))]), at);
+        }
+    }
+
+    /// config.route_handlers.append(...), config.middleware.append(...)
+    pub(super) fn litestar_grow(&self, app: &Rc<Router>, what: &str, items: &[Val]) {
+        if what == "route_handlers" {
+            for one in items {
+                self.litestar_add(app, one, None);
+            }
+        } else if let Some(Val::Map(table)) = app.data.borrow().options.as_ref() {
+            let mut all = table.get(what).map(|l| l.items()).unwrap_or_default();
+            all.extend(items.iter().cloned());
+            table.set(what, Val::list(all));
+        }
     }
 
     /// Guards, middleware and the logins an application is set up with.
@@ -224,15 +282,25 @@ impl Py {
                 .and_then(|e| e.as_bool())
         }) == Some(true);
         for layer in layers {
-            for hook in layer.entry("on_app_init").map(|h| h.items()).unwrap_or_default() {
+            for hook in layer
+                .entry("on_app_init")
+                .map(|h| h.items())
+                .unwrap_or_default()
+            {
                 if let Some((owner, "on_app_init")) = hook.as_member() {
                     self.litestar_backend(owner, layers, path, way);
                 }
             }
         }
         for layer in layers {
-            for one in layer.entry("middleware").map(|m| m.items()).unwrap_or_default() {
-                let patterns = named(&one, "exclude").map(|e| e.items()).unwrap_or_default();
+            for one in layer
+                .entry("middleware")
+                .map(|m| m.items())
+                .unwrap_or_default()
+            {
+                let patterns = named(&one, "exclude")
+                    .map(|e| e.items())
+                    .unwrap_or_default();
                 let out = patterns
                     .iter()
                     .filter_map(Val::as_str)
@@ -256,7 +324,9 @@ impl Py {
             return;
         };
         let text = |key: &str, default: &str| {
-            named(made, key).and_then(|v| v.as_str()).unwrap_or_else(|| default.to_owned())
+            named(made, key)
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| default.to_owned())
         };
         let header = || {
             let name = text("auth_header", "Authorization");
@@ -284,13 +354,17 @@ impl Py {
         if free {
             return;
         }
-        for pattern in named(made, "exclude").map(|e| e.items()).unwrap_or_default() {
+        for pattern in named(made, "exclude")
+            .map(|e| e.items())
+            .unwrap_or_default()
+        {
             match pattern.as_str().and_then(|p| left_out(&p, path)) {
                 Some(true) => return,
                 Some(false) => {}
                 None => {
                     way.add(Auth::Unknown);
-                    way.record.remark("A pattern decides by the path who may call this.");
+                    way.record
+                        .remark("A pattern decides by the path who may call this.");
                     return;
                 }
             }
@@ -313,7 +387,10 @@ impl Py {
             if param.kind != Kind::Plain {
                 continue;
             }
-            let ty = param.ty.as_ref().map_or(Val::Nothing, |t| self.eval(t, &func.scope));
+            let ty = param
+                .ty
+                .as_ref()
+                .map_or(Val::Nothing, |t| self.eval(t, &func.scope));
             let ty = self.meant(&ty, &func.scope);
             let default = param.default.as_ref().map(|d| self.eval(d, &func.scope));
             let request = self.value_of_type(&ty, &func.scope);
@@ -337,10 +414,14 @@ impl Py {
                     None => {
                         // Dependency() marks one that is provided elsewhere.
                         let marks = unwrapped(&ty).1;
-                        let provided = default
-                            .iter()
-                            .chain(marks.iter())
-                            .any(|m| mark_word(m).is_some_and(|(_, w)| matches!(w.as_str(), "Dependency" | "NamedDependency" | "SkipValidation")));
+                        let provided = default.iter().chain(marks.iter()).any(|m| {
+                            mark_word(m).is_some_and(|(_, w)| {
+                                matches!(
+                                    w.as_str(),
+                                    "Dependency" | "NamedDependency" | "SkipValidation"
+                                )
+                            })
+                        });
                         if provided {
                             request
                         } else if !names_of(&form.path).iter().any(|n| n == name)
@@ -385,7 +466,8 @@ impl Py {
                 let Val::Func(init) = super::interp::bound(&init, &self.row(class)) else {
                     return Val::opaque(None);
                 };
-                let (given, own) = self.own_reads(|| self.litestar_given(&init, deps, form, declared, way));
+                let (given, own) =
+                    self.own_reads(|| self.litestar_given(&init, deps, form, declared, way));
                 let mut made = Val::Nothing;
                 let record = self.sub_record(|| {
                     self.note(|r| r.reads = own);
@@ -402,7 +484,8 @@ impl Py {
             .filter(|(_, d)| d.address() != dep.address())
             .cloned()
             .collect();
-        let (given, own) = self.own_reads(|| self.litestar_given(&func, &inner, form, declared, way));
+        let (given, own) =
+            self.own_reads(|| self.litestar_given(&func, &inner, form, declared, way));
         let mut done = Val::Nothing;
         let record = self.sub_record(|| {
             self.note(|r| r.reads = own);
@@ -431,7 +514,10 @@ impl Py {
         let mut slot = None;
         // FromHeader[str], FromQuery[int]
         if let Some((base, args)) = generic_of(&ty) {
-            let word = base.ext_name().map(|(_, n)| last(&n).to_owned()).unwrap_or_default();
+            let word = base
+                .ext_name()
+                .map(|(_, n)| last(&n).to_owned())
+                .unwrap_or_default();
             let from = match word.as_str() {
                 "FromPath" => Some(Slot::Path),
                 "FromQuery" => Some(Slot::Query),
@@ -448,15 +534,28 @@ impl Py {
         let (_, marks) = unwrapped(&ty);
         let mark = mark
             .cloned()
-            .or_else(|| default.filter(|d| called(d).is_some_and(|(_, w)| w.ends_with("Parameter"))).cloned())
-            .or_else(|| marks.iter().find(|m| called(m).is_some_and(|(_, w)| w.ends_with("Parameter"))).cloned());
+            .or_else(|| {
+                default
+                    .filter(|d| called(d).is_some_and(|(_, w)| w.ends_with("Parameter")))
+                    .cloned()
+            })
+            .or_else(|| {
+                marks
+                    .iter()
+                    .find(|m| called(m).is_some_and(|(_, w)| w.ends_with("Parameter")))
+                    .cloned()
+            });
         let mut field = self.one_field(name, &ty, default, scope);
         field.name = name.to_owned();
         if let Some(mark) = &mark {
             self.constrain(&mut field.schema, mark);
             let word = called(mark).map(|(_, w)| w).unwrap_or_default();
             let alias = |key: &str| named(mark, key).and_then(|a| a.as_str());
-            for (key, place) in [("header", Slot::Header), ("cookie", Slot::Cookie), ("query", Slot::Query)] {
+            for (key, place) in [
+                ("header", Slot::Header),
+                ("cookie", Slot::Cookie),
+                ("query", Slot::Query),
+            ] {
                 if let Some(text) = alias(key) {
                     slot = Some(place);
                     field.name = text;
@@ -507,12 +606,21 @@ impl Py {
     }
 
     /// The data parameter is the body.
-    fn litestar_data(&self, ty: &Val, default: Option<&Val>, func: &Rc<Func>, declared: &mut Declared) -> Val {
+    fn litestar_data(
+        &self,
+        ty: &Val,
+        default: Option<&Val>,
+        func: &Rc<Func>,
+        declared: &mut Declared,
+    ) -> Val {
         let scope = &func.scope;
         let mut mime = None;
         let mut ty = ty.clone();
         if let Some((base, args)) = generic_of(&ty) {
-            let word = base.ext_name().map(|(_, n)| last(&n).to_owned()).unwrap_or_default();
+            let word = base
+                .ext_name()
+                .map(|(_, n)| last(&n).to_owned())
+                .unwrap_or_default();
             mime = match word.as_str() {
                 "JSONBody" => Some("application/json"),
                 "URLEncodedBody" => Some(FORM),
@@ -556,7 +664,11 @@ impl Py {
         let mime = mime.or_else(|| files.then(|| PARTS.to_owned()));
         declared.bodies.push(BodyPart {
             name: "data".to_owned(),
-            schema: if ty.is_nothing() { unknown_schema() } else { field.schema },
+            schema: if ty.is_nothing() {
+                unknown_schema()
+            } else {
+                field.schema
+            },
             required: field.required,
             embed: false,
             mime,
@@ -576,11 +688,17 @@ impl Py {
             .iter()
             .rev()
             .find_map(|l| l.entry("media_type"))
-            .map(|m| m.as_str().unwrap_or_else(|| last(&m.ext_name().map(|(_, n)| n).unwrap_or_default()).to_lowercase()));
+            .map(|m| {
+                m.as_str().unwrap_or_else(|| {
+                    last(&m.ext_name().map(|(_, n)| n).unwrap_or_default()).to_lowercase()
+                })
+            });
         let mut inner = ty.clone();
         let mut own = false;
         if let Some((base, args)) = generic_of(&ty) {
-            if base.ext_name().is_some_and(|(p, n)| matches!(p, "litestar" | "starlite") && last(&n) == "Response") {
+            if base.ext_name().is_some_and(|(p, n)| {
+                matches!(p, "litestar" | "starlite") && last(&n) == "Response"
+            }) {
                 inner = args.first().cloned().unwrap_or(Val::Nothing);
             }
         } else if let Some((pkg, name)) = ty.ext_name() {
@@ -589,8 +707,13 @@ impl Py {
                     last(&name),
                     "Response" | "Redirect" | "Template" | "File" | "Stream" | "ServerSentEvent"
                 );
-            if last(&name) == "Redirect" && route.entry("status_code").is_none() {
-                info.status = 302;
+            if last(&name) == "Redirect" {
+                if route.entry("status_code").is_none() {
+                    info.status = 302;
+                } else {
+                    // Its document says so; Redirect() has a status of its own.
+                    info.reply(Some(info.status), None, None);
+                }
             }
         }
         if known && !own {
@@ -607,7 +730,8 @@ impl Py {
                 if let Some(dto) = dto {
                     schema = self.dto_schema(&schema, &dto, false);
                 }
-                let text = schema.get("type") == Some(&json!("string")) && schema.get("format").is_none();
+                let text =
+                    schema.get("type") == Some(&json!("string")) && schema.get("format").is_none();
                 let mime = match media.as_deref() {
                     Some("text") => "text/plain".to_owned(),
                     Some("html") => "text/html".to_owned(),
@@ -625,15 +749,23 @@ impl Py {
         }
         // responses={404: ResponseSpec(data_container=Problem)}
         for layer in layers.iter().rev() {
-            for (key, spec) in layer.entry("responses").map(|r| r.entries()).unwrap_or_default() {
+            for (key, spec) in layer
+                .entry("responses")
+                .map(|r| r.entries())
+                .unwrap_or_default()
+            {
                 let schema = named(&spec, "data_container")
                     .or_else(|| spec.as_call()?.1.first().cloned())
                     .filter(|m| !m.is_nothing())
                     .map(|m| self.type_schema(&m, scope));
                 info.reply(key.parse().ok(), Some("application/json"), schema);
             }
+            // The document shows the library's own answer for these, whatever
+            // handler the application has for them.
             for what in layer.entry("raises").map(|r| r.items()).unwrap_or_default() {
+                let handlers = self.failures.replace(Vec::new());
                 let record = self.sub_record(|| self.raised(&what));
+                self.failures.replace(handlers);
                 for reply in record.replies {
                     if !info.replies.iter().any(|r| r.status == reply.status) {
                         info.replies.push(reply);

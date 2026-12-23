@@ -1,5 +1,7 @@
 //! Giraffe: routes and handlers joined with `>=>`, and its endpoint routing.
 
+use std::collections::HashSet;
+
 use serde_json::json;
 
 use super::fsharp::*;
@@ -10,6 +12,7 @@ use crate::langs::oo::common::regex_path;
 use crate::langs::oo::eval::{CallIn, Frame, Val, Vm};
 use crate::langs::oo::handler::{untold, BINARY, FORM, JSON, TEXT};
 use crate::langs::oo::ir::*;
+use crate::langs::oo::room::spent;
 use crate::langs::oo::routes::{text, Dialect, Kept, Login, Origin, Web};
 use crate::langs::oo::status::status_of;
 use crate::model::Place;
@@ -331,8 +334,11 @@ struct Walk<'a, 'p> {
 impl Walk<'_, '_> {
     /// Follow a handler; `rest` is what comes after it.
     fn go(&self, w: &mut Web<'_>, h: &Val, rest: &[Val], mut st: State) {
+        if spent() {
+            return;
+        }
         // One route that answers in several ways.
-        if matches!(h, Val::Any(_)) && st.full && !holds_routes(w, h, 0) {
+        if matches!(h, Val::Any(_)) && st.full && !holds_routes(w, h) {
             st.chain.push(h.clone());
             self.on(w, rest, st);
             return;
@@ -441,7 +447,7 @@ impl Walk<'_, '_> {
         let k = w.keep(Kept::default());
         let args = vec![Val::Host(NEXT, k), Val::Host(CTX, 0)];
         let got = self.vm.give(w, self.frame, h, plain(args));
-        holds_routes(w, &got, 0).then_some(got)
+        holds_routes(w, &got).then_some(got)
     }
 
     /// A piece that looks at the path.
@@ -606,18 +612,25 @@ fn unusual(w: &mut Web<'_>, p: &Part, raw: &str) {
 }
 
 /// Whether a value has a route somewhere inside.
-fn holds_routes(w: &Web<'_>, val: &Val, depth: usize) -> bool {
-    if depth > 30 {
-        return false;
+fn holds_routes(w: &Web<'_>, val: &Val) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![val.clone()];
+    while let Some(val) = todo.pop() {
+        match &val {
+            Val::List(list) | Val::Any(list) => todo.extend(list.iter().cloned()),
+            Val::Host(PART, k) if seen.insert(*k) => {
+                let Some(p) = view(w, &val, known) else {
+                    continue;
+                };
+                if is_route(&p.name) {
+                    return true;
+                }
+                todo.extend(p.args);
+            }
+            _ => {}
+        }
     }
-    if let Val::List(list) | Val::Any(list) = val {
-        return list.iter().any(|v| holds_routes(w, v, depth + 1));
-    }
-    let Val::Host(PART, _) = val else {
-        return false;
-    };
-    view(w, val, known)
-        .is_some_and(|p| is_route(&p.name) || p.args.iter().any(|v| holds_routes(w, v, depth + 1)))
+    false
 }
 
 /// The name a controller's action gives the key of its record.
@@ -668,6 +681,9 @@ fn go_on(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, k: usize) {
 
 /// Run a chain of handlers for the request that is being read.
 pub(crate) fn proceed(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, list: &[Val]) {
+    if spent() {
+        return;
+    }
     let Some((h, rest)) = list.split_first() else {
         return;
     };

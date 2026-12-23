@@ -31,15 +31,52 @@ struct Items<'p> {
 }
 
 const MODIFIERS: &[&str] = &[
-    "public", "private", "fileprivate", "internal", "open", "package", "static", "final",
-    "override", "mutating", "nonmutating", "convenience", "required", "lazy", "weak", "unowned",
-    "dynamic", "optional", "indirect", "nonisolated", "isolated", "async", "distributed",
-    "prefix", "postfix", "infix",
+    "public",
+    "private",
+    "fileprivate",
+    "internal",
+    "open",
+    "package",
+    "static",
+    "final",
+    "override",
+    "mutating",
+    "nonmutating",
+    "convenience",
+    "required",
+    "lazy",
+    "weak",
+    "unowned",
+    "dynamic",
+    "optional",
+    "indirect",
+    "nonisolated",
+    "isolated",
+    "async",
+    "distributed",
+    "prefix",
+    "postfix",
+    "infix",
 ];
 
 const DECLARES: &[&str] = &[
-    "struct", "class", "actor", "enum", "protocol", "extension", "func", "init", "let", "var",
-    "typealias", "associatedtype", "subscript", "deinit", "case", "import", "operator",
+    "struct",
+    "class",
+    "actor",
+    "enum",
+    "protocol",
+    "extension",
+    "func",
+    "init",
+    "let",
+    "var",
+    "typealias",
+    "associatedtype",
+    "subscript",
+    "deinit",
+    "case",
+    "import",
+    "operator",
 ];
 
 /// What stands before a declaration.
@@ -55,8 +92,11 @@ struct Head {
 fn line_end(toks: &[Tok], from: usize) -> usize {
     let open = |t: &Tok| {
         t.k == K::P
-            && ["=", ",", "+", "-", "*", "/", "&&", "||", "??", ":", "->", ".", "==", "!=", "<", "&"]
-                .contains(&&*t.s)
+            && [
+                "=", ",", "+", "-", "*", "/", "&&", "||", "??", ":", "->", ".", "==", "!=", "<",
+                "&",
+            ]
+            .contains(&&*t.s)
     };
     (from + 1..toks.len())
         .find(|i| {
@@ -93,11 +133,14 @@ impl Items<'_> {
                 // `class func` is a static one.
                 let next = toks.get(i + 1);
                 let class = word == "class"
-                    && next.is_some_and(|n| ["func", "var", "let", "override"].iter().any(|w| n.is(w)));
+                    && next.is_some_and(|n| {
+                        ["func", "var", "let", "override"].iter().any(|w| n.is(w))
+                    });
                 if !class && !MODIFIERS.contains(&word) {
                     break;
                 }
-                head.mods.push(Rc::from(if class { "static" } else { word }));
+                head.mods
+                    .push(Rc::from(if class { "static" } else { word }));
                 i += 1;
                 // `private(set)`
                 if toks.get(i).is_some_and(|g| g.group("(") && !g.nl) {
@@ -180,15 +223,21 @@ impl Items<'_> {
         let mut d = TypeDecl::new(name, kind, self.file, toks[i].line);
         if toks.get(j).is_some_and(|t| t.is("<")) {
             let len = angle_len(&toks[j..]).unwrap_or(1);
-            d.generics = split(&toks[(j + 1).min(open)..(j + len - 1).clamp(j + 1, open)], ",")
-                .into_iter()
-                .filter_map(|part| part.first()?.id().map(Rc::from))
-                .collect();
+            d.generics = split(
+                &toks[(j + 1).min(open)..(j + len - 1).clamp(j + 1, open)],
+                ",",
+            )
+            .into_iter()
+            .filter_map(|part| part.first()?.id().map(Rc::from))
+            .collect();
             j += len;
         }
         if toks.get(j).is_some_and(|t| t.is(":")) {
             let end = (j..open).find(|k| toks[*k].is("where")).unwrap_or(open);
-            d.supers = split(&toks[j + 1..end], ",").into_iter().map(|t| ty(D, t)).collect();
+            d.supers = split(&toks[j + 1..end], ",")
+                .into_iter()
+                .map(|t| ty(D, t))
+                .collect();
         }
         d.attrs = head.attrs;
         d.mods = head.mods;
@@ -244,13 +293,7 @@ impl Items<'_> {
         end
     }
 
-    fn function(
-        &mut self,
-        toks: &[Tok],
-        i: usize,
-        head: Head,
-        owner: Option<&Rc<str>>,
-    ) -> usize {
+    fn function(&mut self, toks: &[Tok], i: usize, head: Head, owner: Option<&Rc<str>>) -> usize {
         let word = toks[i].id().unwrap_or("");
         let mut j = i + 1;
         let name = match toks.get(j) {
@@ -312,13 +355,7 @@ impl Items<'_> {
     }
 
     /// A stored or computed value.
-    fn variable(
-        &mut self,
-        toks: &[Tok],
-        i: usize,
-        head: Head,
-        owner: Option<&Rc<str>>,
-    ) -> usize {
+    fn variable(&mut self, toks: &[Tok], i: usize, head: Head, owner: Option<&Rc<str>>) -> usize {
         let Some(name) = toks.get(i + 1).and_then(Tok::id) else {
             // `let (a, b) = ..`
             let end = line_end(toks, i);
@@ -353,7 +390,9 @@ impl Items<'_> {
                 .iter()
                 .position(|t| t.is("get"))
                 .and_then(|at| kids[at + 1..].iter().take(3).find(|g| g.group("{")));
-            let watched = kids.first().is_some_and(|t| t.is("get") || t.is("set") || t.is("@"));
+            let watched = kids
+                .first()
+                .is_some_and(|t| t.is("get") || t.is("set") || t.is("@"));
             f.src = match getter {
                 Some(g) => Rc::from(g.kids()),
                 None if watched => Rc::from(Vec::new()),

@@ -5,7 +5,7 @@
 //! of something outside the repository, kept as written so that a later step can
 //! still tell what it is, for example a schema builder chain.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -48,7 +48,14 @@ pub(crate) enum Val {
 
 /// The items of a list.
 #[derive(Default)]
-pub(crate) struct ListVal(RefCell<Vec<Val>>);
+pub(crate) struct ListVal(RefCell<Vec<Val>>, Cell<bool>);
+
+impl ListVal {
+    /// Python tells tuples from lists.
+    pub fn is_tuple(&self) -> bool {
+        self.1.get()
+    }
+}
 
 impl std::ops::Deref for ListVal {
     type Target = RefCell<Vec<Val>>;
@@ -91,6 +98,8 @@ pub(crate) struct Class {
     pub methods: RefCell<Vec<(String, Rc<Func>)>>,
     /// Class-level values.
     pub statics: RefCell<Vec<(String, Val)>>,
+    /// The bases at any depth, once somebody asked.
+    pub above: OnceCell<Vec<Rc<Class>>>,
 }
 
 pub(crate) struct Inst {
@@ -126,8 +135,14 @@ pub(crate) struct Sym {
 
 pub(crate) enum SymKind {
     /// Something a library exports; the names below the package follow.
-    Ext { pkg: String, path: Vec<String> },
-    Member { of: Val, name: String },
+    Ext {
+        pkg: String,
+        path: Vec<String>,
+    },
+    Member {
+        of: Val,
+        name: String,
+    },
     Call {
         of: Val,
         args: Vec<Val>,
@@ -181,6 +196,9 @@ pub(crate) enum Slot {
     Form,
 }
 
+/// What was called, with what in order and with what by name.
+pub(crate) type CallParts<'a> = (&'a Val, &'a [Val], &'a [(String, Val)]);
+
 impl Val {
     pub fn str(text: impl AsRef<str>) -> Val {
         let text = text.as_ref();
@@ -200,7 +218,11 @@ impl Val {
     }
 
     pub fn list(items: Vec<Val>) -> Val {
-        Val::List(Rc::new(ListVal(RefCell::new(items))))
+        Val::List(Rc::new(ListVal(RefCell::new(items), Cell::new(false))))
+    }
+
+    pub fn tuple(items: Vec<Val>) -> Val {
+        Val::List(Rc::new(ListVal(RefCell::new(items), Cell::new(true))))
     }
 
     pub fn map(items: Vec<(String, Val)>) -> Val {
@@ -439,7 +461,7 @@ impl Val {
     }
 
     /// For a call: what was called and with which arguments.
-    pub fn as_call(&self) -> Option<(&Val, &[Val], &[(String, Val)])> {
+    pub fn as_call(&self) -> Option<CallParts<'_>> {
         match &self.as_sym()?.kind {
             SymKind::Call { of, args, named } => Some((of, args, named)),
             _ => None,
@@ -457,13 +479,15 @@ impl Val {
     /// The outermost library name a chain of calls and members starts from.
     pub fn origin(&self) -> Option<(&str, String)> {
         let mut at = self;
-        loop {
+        // Nobody writes longer chains, and each link asks for its start again.
+        for _ in 0..1_000 {
             match &at.as_sym()?.kind {
                 SymKind::Ext { pkg, path } => return Some((pkg.as_str(), path.join("."))),
                 SymKind::Member { of, .. } | SymKind::Call { of, .. } => at = of,
                 _ => return None,
             }
         }
+        None
     }
 
     /// Every name on a chain of calls and members, for telling what it is about.
@@ -494,6 +518,121 @@ impl Val {
             },
             _ => String::new(),
         }
+    }
+
+    /// Write down what the value is, so that two calls with the same values can
+    /// be told to be the same. Fails for a value that belongs to one request, and
+    /// for a large one.
+    pub fn mark(&self, out: &mut String, left: &mut u32) -> bool {
+        use std::fmt::Write;
+        if *left == 0 || super::out_of_stack() {
+            return false;
+        }
+        *left -= 1;
+        let mut all = |mut vals: &mut dyn Iterator<Item = &Val>, out: &mut String| {
+            out.push('(');
+            let good = Iterator::all(&mut vals, |v| {
+                let good = v.mark(out, left);
+                out.push(',');
+                good
+            });
+            out.push(')');
+            good
+        };
+        match self {
+            Val::Nothing => out.push('n'),
+            Val::Null => out.push('0'),
+            Val::Bool(b) => {
+                let _ = write!(out, "{b}");
+            }
+            Val::Int(i) => {
+                let _ = write!(out, "{i}");
+            }
+            Val::Num(n) => {
+                let _ = write!(out, "{n:?}");
+            }
+            Val::Str(s) if s.len() < 200 => {
+                let _ = write!(out, "{s:?}");
+            }
+            Val::Str(_) | Val::Router(_) => return false,
+            Val::Regex(r) => {
+                let _ = write!(out, "/{r:?}/");
+            }
+            Val::Module(id) => {
+                let _ = write!(out, "m{id}");
+            }
+            Val::Class(c) => {
+                let _ = write!(out, "c{:?}", c.nd.id());
+            }
+            Val::List(l) => return all(&mut l.borrow().iter(), out),
+            Val::OneOf(l) => {
+                out.push('|');
+                return all(&mut l.iter(), out);
+            }
+            Val::Map(m) => {
+                let _ = write!(out, "{}", if m.open.get() { "{+" } else { "{" });
+                return m.items.borrow().iter().all(|(name, val)| {
+                    let _ = write!(out, "{name:?}:");
+                    all(&mut std::iter::once(val), out)
+                });
+            }
+            Val::Inst(i) => {
+                let _ = write!(out, "i{:?}", i.class.nd.id());
+                return i.props.borrow().iter().all(|(name, val)| {
+                    let _ = write!(out, "{name:?}:");
+                    all(&mut std::iter::once(val), out)
+                });
+            }
+            Val::Func(f) => {
+                // What a function inside another one sees is different each time.
+                if f.scope.parent.is_some() {
+                    return false;
+                }
+                let _ = write!(out, "f{:?}", f.nd.id());
+                return all(&mut f.this.iter(), out);
+            }
+            Val::Sym(sym) => {
+                match &sym.ty {
+                    None => {}
+                    Some(Ty::Schema(schema)) => {
+                        let text = schema.to_string();
+                        if text.len() > 500 {
+                            return false;
+                        }
+                        let _ = write!(out, "t{text}");
+                    }
+                    Some(Ty::Written { nd, module, binds }) if binds.is_empty() => {
+                        let _ = write!(out, "t{:?}{module}", nd.id());
+                    }
+                    Some(Ty::Written { .. }) => return false,
+                }
+                match &sym.kind {
+                    SymKind::Http(_) => return false,
+                    SymKind::Env(name) => {
+                        let _ = write!(out, "${name}");
+                    }
+                    SymKind::Opaque(text) => {
+                        let _ = write!(out, "?{text:?}");
+                    }
+                    SymKind::Ext { pkg, path } => {
+                        let _ = write!(out, "e{pkg:?}{path:?}");
+                    }
+                    SymKind::Member { of, name } => {
+                        let _ = write!(out, ".{name:?}");
+                        return all(&mut std::iter::once(of), out);
+                    }
+                    SymKind::Call { of, args, named } => {
+                        out.push('!');
+                        for (name, _) in named {
+                            let _ = write!(out, "{name:?}=");
+                        }
+                        let rest = args.iter().chain(named.iter().map(|(_, v)| v));
+                        return all(&mut std::iter::once(of).chain(rest), out);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Identity for recursion guards.
@@ -566,7 +705,12 @@ thread_local! {
 fn let_go(vals: impl IntoIterator<Item = Val>) {
     let mut vals = vals
         .into_iter()
-        .filter(|v| !matches!(v, Val::Nothing | Val::Null | Val::Bool(_) | Val::Int(_) | Val::Num(_)))
+        .filter(|v| {
+            !matches!(
+                v,
+                Val::Nothing | Val::Null | Val::Bool(_) | Val::Int(_) | Val::Num(_)
+            )
+        })
         .peekable();
     if vals.peek().is_none() {
         return;
@@ -590,29 +734,49 @@ impl Drop for ListVal {
 
 impl Drop for MapVal {
     fn drop(&mut self) {
-        let_go(std::mem::take(self.items.get_mut()).into_iter().map(|(_, v)| v));
+        let_go(
+            std::mem::take(self.items.get_mut())
+                .into_iter()
+                .map(|(_, v)| v),
+        );
     }
 }
 
 impl Drop for Inst {
     fn drop(&mut self) {
-        let_go(std::mem::take(self.props.get_mut()).into_iter().map(|(_, v)| v));
+        let_go(
+            std::mem::take(self.props.get_mut())
+                .into_iter()
+                .map(|(_, v)| v),
+        );
     }
 }
 
 impl Drop for Func {
     fn drop(&mut self) {
-        let props = std::mem::take(self.props.get_mut()).into_iter().map(|(_, v)| v);
-        let decorators = std::mem::take(&mut self.decorators).into_iter().map(|(v, _)| v);
+        let props = std::mem::take(self.props.get_mut())
+            .into_iter()
+            .map(|(_, v)| v);
+        let decorators = std::mem::take(&mut self.decorators)
+            .into_iter()
+            .map(|(v, _)| v);
         let_go(props.chain(decorators).chain(self.this.take()));
     }
 }
 
 impl Drop for Class {
     fn drop(&mut self) {
-        let statics = std::mem::take(self.statics.get_mut()).into_iter().map(|(_, v)| v);
-        let decorators = std::mem::take(&mut self.decorators).into_iter().map(|(v, _)| v);
-        let_go(statics.chain(decorators).chain(std::mem::take(&mut self.bases)));
+        let statics = std::mem::take(self.statics.get_mut())
+            .into_iter()
+            .map(|(_, v)| v);
+        let decorators = std::mem::take(&mut self.decorators)
+            .into_iter()
+            .map(|(v, _)| v);
+        let_go(
+            statics
+                .chain(decorators)
+                .chain(std::mem::take(&mut self.bases)),
+        );
     }
 }
 
@@ -627,7 +791,11 @@ impl Drop for Sym {
         match std::mem::replace(&mut self.kind, SymKind::Opaque(String::new())) {
             SymKind::Member { of, .. } => let_go([of]),
             SymKind::Call { of, args, named } => {
-                let_go(args.into_iter().chain(named.into_iter().map(|(_, v)| v)).chain([of]));
+                let_go(
+                    args.into_iter()
+                        .chain(named.into_iter().map(|(_, v)| v))
+                        .chain([of]),
+                );
             }
             _ => {}
         }
@@ -711,6 +879,16 @@ impl Class {
 
     /// The class and its bases that are in the repository, nearest first.
     pub fn line_up(self: &Rc<Self>) -> Vec<Rc<Class>> {
+        let mut out = vec![Rc::clone(self)];
+        out.extend(self.above().iter().cloned());
+        out
+    }
+
+    fn above(self: &Rc<Self>) -> &[Rc<Class>] {
+        self.above.get_or_init(|| self.find_above())
+    }
+
+    fn find_above(self: &Rc<Self>) -> Vec<Rc<Class>> {
         let mut out: Vec<Rc<Class>> = vec![Rc::clone(self)];
         let mut at = 0;
         while at < out.len() && out.len() < 64 {
@@ -724,16 +902,19 @@ impl Class {
             }
             at += 1;
         }
+        out.remove(0);
         out
     }
 
     /// A method of the class or of a base.
     pub fn find_method(self: &Rc<Self>, name: &str) -> Option<Rc<Func>> {
-        self.line_up().iter().find_map(|c| c.method(name))
+        self.method(name)
+            .or_else(|| self.above().iter().find_map(|c| c.method(name)))
     }
 
     pub fn find_fixed(self: &Rc<Self>, name: &str) -> Option<Val> {
-        self.line_up().iter().find_map(|c| c.fixed(name))
+        self.fixed(name)
+            .or_else(|| self.above().iter().find_map(|c| c.fixed(name)))
     }
 
     /// Names of the library classes this one is built on, at any depth.
@@ -783,7 +964,12 @@ pub(crate) fn put(items: &mut Vec<(String, Val)>, key: &str, val: Val) {
 
 /// Text fit for one line of a remark.
 pub(crate) fn short(text: &str) -> String {
-    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // The text may be the code of half a file; only its start is looked at.
+    let start = text
+        .char_indices()
+        .nth(4_000)
+        .map_or(text, |(i, _)| &text[..i]);
+    let line: String = start.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= 160 {
         return line;
     }

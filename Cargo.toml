@@ -233,6 +233,9 @@ opt-level = 2
 opt-level = 1
 [profile.dev.package.serde_json]
 opt-level = 1
+# The parser library; its C code takes most of the time of otto-apispec's tests.
+[profile.dev.package.tree-sitter]
+opt-level = 2
 
 [profile.dev]
 debug = false

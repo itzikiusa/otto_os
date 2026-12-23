@@ -504,7 +504,7 @@ for (const s of ['light', 'dark'] as const) {
         await scheme(page, s);
         await page.addInitScript((id) => localStorage.setItem('otto_workspace', id as string), ws);
         await page.goto('/#/mcp/profiles');
-        const rows = page.getByRole('complementary', { name: 'Profiles' }).locator('.side-row');
+        const rows = page.getByRole('complementary', { name: 'Profiles' }).locator('.side-row').filter({ hasNotText: 'Back to tools' });
         await expect(rows.nth(1)).toBeVisible({ timeout: 20_000 });
         await expect(page.getByTestId('mcp-profile-config')).toBeHidden();
         await expectNoHorizontalOverflow(page);

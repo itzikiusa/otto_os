@@ -17,6 +17,8 @@ otto-keychain.workspace = true
 otto-server.workspace = true
 # `ottod repo-reader`: reads a repository in a process of its own.
 otto-apirepo.workspace = true
+# Handed the reader for the Go files a security scan looks through.
+otto-security.workspace = true
 # `ottod lsp jenkinsfile`: the Jenkinsfile language server.
 otto-jenkins.workspace = true
 # The control-plane catalog (`otto_mcp::outward`) the native tool listing is
