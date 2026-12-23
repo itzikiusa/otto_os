@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::agents::{Call, wait_for_human};
+use super::plan_words;
 use super::repos::{self, RepoDraft};
 use super::tasks::{MAX_CHECKS, standing, task_context, valid_drafts};
 use super::{
@@ -31,25 +32,6 @@ pub(super) const DROPPED: &str = "plan-dropped-steps";
 /// The person's answers to a change that waits for them.
 const APPLY: &str = "Apply the change";
 const LEAVE: &str = "Leave the plan as it is";
-/// What a change must not bring in without a person, wherever it says it.
-const PERSONS: &[&str] = &[
-    "git push",
-    "push to",
-    "push the",
-    "force push",
-    "force-push",
-    "publish",
-    "deploy",
-    "production",
-    "credential",
-    "password",
-    "secret",
-    "api key",
-    "access token",
-    "no-verify",
-    "continue-on-error",
-    "xfail",
-];
 
 /// The lead's answer: what to change, by the ids it was given.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -299,20 +281,6 @@ pub(super) fn waves(tasks: Vec<ThreadFlowTask>) -> Vec<Vec<ThreadFlowTask>> {
         }
     }
     waves
-}
-
-/// Words about tests that say they would no longer count.
-fn silences(text: &str) -> bool {
-    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
-    has(&[
-        "skip",
-        "disable",
-        "comment out",
-        "mute",
-        "ignore",
-        "remove",
-        "delete",
-    ]) && has(&["test", "assert", "lint", "ci "])
 }
 
 /// The changes a run applied before its blueprint, with what was asked for.
@@ -995,10 +963,8 @@ impl Stage<'_> {
         settled: &mut Settled,
     ) -> Result<bool> {
         let lines = self.lines(snap, settled);
-        let risky = lines.iter().any(|l| {
-            let l = l.to_lowercase();
-            PERSONS.iter().any(|w| l.contains(w)) || (!l.starts_with("drop") && silences(&l))
-        });
+        // A dropped task or check has its own rule.
+        let risky = (lines.iter()).any(|l| !l.starts_with("Drop") && plan_words::waits(l));
         if lines.is_empty() || !(self.run.config.pause_after_planning || risky) {
             return Ok(true);
         }
