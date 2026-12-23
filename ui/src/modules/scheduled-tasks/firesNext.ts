@@ -1,6 +1,7 @@
 // Pure helpers for the unified "Fires next" radar and emergency "Pause all
 // automations" summary across Scheduled Tasks and Personal Agent routines.
 import type { PersonalAgent, PersonalAgentSchedule, ScheduledTask } from '../../lib/api/types';
+import type { WeekSource } from '../../lib/scheduleWeek';
 
 export interface UpcomingFire {
   id: string;
@@ -82,4 +83,39 @@ export function countActiveAutomations(
     routines: activeRoutines,
     total: activeTasks + activeAgents.length,
   };
+}
+
+/** Everything the week view lays out: enabled tasks, and enabled routines of
+ *  enabled agents (the daemon runs nothing else). */
+export function weekSources(
+  tasks: readonly ScheduledTask[],
+  agents: readonly PersonalAgent[],
+  schedulesByAgent: Record<string, PersonalAgentSchedule[]>,
+): WeekSource[] {
+  const out: WeekSource[] = [];
+  for (const t of tasks) {
+    if (!t.enabled) continue;
+    out.push({
+      id: t.id, kind: 'task', title: t.name,
+      owner: t.kind === 'workflow' ? 'Workflow task' : 'Task',
+      schedule: t.schedule, timezone: t.timezone, nextRunAt: t.next_run_at, route: `scheduled-tasks/${t.id}`,
+    });
+  }
+  for (const a of agents) {
+    if (!a.enabled) continue;
+    for (const s of schedulesByAgent[a.id] ?? []) {
+      if (!s.enabled) continue;
+      out.push({
+        id: s.id, kind: 'routine', title: routineTitle(s.directive), owner: a.name,
+        schedule: s.schedule, timezone: s.timezone, nextRunAt: s.next_run_at, route: `personal-agents/${a.id}/routines`,
+      });
+    }
+  }
+  return out;
+}
+
+export type ScheduleView = 'week' | 'list';
+/** The saved choice; anything else (or nothing) is the week. */
+export function savedScheduleView(raw: string | null): ScheduleView {
+  return raw === 'list' ? 'list' : 'week';
 }

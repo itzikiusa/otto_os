@@ -12,12 +12,14 @@
   import Tabs from '../../lib/components/Tabs.svelte';
   import { AUTOMATE_TASKS_TABS, type AutomateTasksTab } from '../../lib/automateTasksTabs';
 
-  let { title, formOpen, formBusy, canEdit, tasks, onclose, oncreate, onrefresh, automateView }: {
+  let { title, formOpen, formBusy, canEdit, tasks, showNew, onclose, oncreate, onrefresh, automateView }: {
     title: string;
     formOpen: boolean;
     formBusy: boolean;
     canEdit: boolean;
     tasks: ScheduledTask[];
+    /** The empty state has its own New task button; anything else shows this one. */
+    showNew: boolean;
     onclose: () => void;
     oncreate: () => void;
     onrefresh: () => void;
@@ -83,7 +85,7 @@
         {#if tasks.length && pinned.includes('history')}
           <button type="button" class="icon-btn" aria-label="Task history" title="Task history" data-icon="clock" aria-haspopup="menu" onclick={(event) => ctxMenu.show(event, historyItems())}><Icon name="clock" size={14} /></button>
         {/if}
-        {#if canEdit && tasks.length && pinned.includes('new')}
+        {#if canEdit && showNew && pinned.includes('new')}
           <button type="button" class="btn small primary" onclick={oncreate}><Icon name="plus" size={12} /> New task</button>
         {/if}
       {/if}

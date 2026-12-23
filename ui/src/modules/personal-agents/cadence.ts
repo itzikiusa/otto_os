@@ -1,10 +1,11 @@
-import { getCollator, getDateTimeFormat } from '../../lib/intlCache.ts';
+import { clockText, getCollator } from '../../lib/intlCache.ts';
 // Cadence form helpers shared by the Schedules tab — same schedule_json shape
 // as scheduled tasks (`{cadence:'interval'|'daily'|'weekly'|'cron'|'once', …}`).
 
 import { pickerTime } from '../../lib/cadenceFields.ts';
 export { intervalProblem } from '../../lib/cadenceFields.ts';
 import { cadenceLabel, runAtLocal } from '../../lib/cadence.ts';
+import { tzOffset, wallToInstant } from '../../lib/zonedTime.ts';
 
 // The label and the `run_at` reader are shared with scheduled tasks and
 // workflow triggers (one humane cadence vocabulary, ux-design-2-04).
@@ -115,67 +116,6 @@ export function scheduleForDays(days: number[], at: string): Record<string, unkn
   return { cadence: 'cron', expr: `${m || 0} ${h || 0} * * ${[...days].sort((x, y) => x - y).join(',')}` };
 }
 
-const tzFmtCache = new Map<string, Intl.DateTimeFormat>();
-const TZ_FMT_CACHE_MAX = 64;
-
-function tzFormatter(tz: string): Intl.DateTimeFormat {
-  let fmt = tzFmtCache.get(tz);
-  if (!fmt) {
-    fmt = getDateTimeFormat('en-US', {
-      timeZone: tz,
-      hourCycle: 'h23',
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: 'numeric',
-      second: 'numeric',
-    });
-    if (tzFmtCache.size >= TZ_FMT_CACHE_MAX) tzFmtCache.clear();
-    tzFmtCache.set(tz, fmt);
-  }
-  return fmt;
-}
-
-/** `tz`'s offset from UTC at `at`, in ms. */
-function tzOffset(at: number, tz: string): number {
-  const parts = tzFormatter(tz).formatToParts(new Date(at));
-  let year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
-    switch (p.type) {
-      case 'year': year = Number(p.value); break;
-      case 'month': month = Number(p.value); break;
-      case 'day': day = Number(p.value); break;
-      case 'hour': hour = Number(p.value); break;
-      case 'minute': minute = Number(p.value); break;
-      case 'second': second = Number(p.value); break;
-    }
-  }
-  return Date.UTC(year, month - 1, day, hour % 24, minute, second) - at;
-}
-
-/** The instant of a wall-clock time in `tz`, by the daemon's rule
- *  (otto-core cadence.rs resolve_local): an ambiguous fall-back time takes the
- *  earlier instant; one in a spring-forward gap, the moment the clock jumps. */
-function wallToInstant(y: number, mo: number, d: number, h: number, mi: number, tz: string): number {
-  const guess = Date.UTC(y, mo, d, h, mi);
-  // The offsets either side of any transition that day.
-  const offs = [tzOffset(guess - 86_400_000, tz), tzOffset(guess + 86_400_000, tz)];
-  const valid = offs.map((o) => guess - o).filter((t) => tzOffset(t, tz) === guess - t);
-  if (valid.length > 0) return Math.min(...valid);
-  // In the gap: binary-search the jump (transitions fall on whole minutes).
-  let lo = Math.min(guess - offs[0], guess - offs[1]);
-  let hi = Math.max(guess - offs[0], guess - offs[1]);
-  const after = tzOffset(hi, tz);
-  while (hi - lo > 60_000) {
-    const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
-    if (tzOffset(mid, tz) === after) hi = mid;
-    else lo = mid;
-  }
-  return hi;
-}
-
 /** Parse a `datetime-local` value (`YYYY-MM-DDTHH:MM`) in `tz` into a Date, or null. */
 export function nextForOnce(runAt: string, tz: string): Date | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(runAt.trim());
@@ -222,13 +162,23 @@ export function routineWhen(s: { schedule: Record<string, unknown>; timezone: st
   const bare = label.slice(0, -zone.length);
   const d = daysOf(s.schedule);
   const next = d && nextForDays(d.days, d.at, s.timezone, now);
-  if (!d || !next || !bare.includes(`at ${d.at}`)) return `${bare} (${s.timezone})`;
-  const local = `${String(next.getHours()).padStart(2, '0')}:${String(next.getMinutes()).padStart(2, '0')}`;
+  const theirs = d ? clockText(d.at) : '';
+  if (!d || !next || !bare.includes(`at ${theirs}`)) return `${bare} (${s.timezone})`;
+  const local = clockText(`${next.getHours()}:${String(next.getMinutes()).padStart(2, '0')}`);
   // The same calendar day in both zones, or the day names would be wrong.
   const theirDay = new Date(next.getTime() + tzOffset(next.getTime(), s.timezone)).getUTCDate();
   if (theirDay !== next.getDate()) return `${bare} (${s.timezone})`;
   // Your time first, its own clock named so a routine set elsewhere is clear.
-  return `${bare.replace(`at ${d.at}`, `at ${local}`)} (${d.at} ${s.timezone})`;
+  return `${bare.replace(`at ${theirs}`, `at ${local}`)} (${theirs} ${s.timezone})`;
+}
+
+/** A routine's one line: "Sun to Thu, 09:00. Next tomorrow". The next run says
+ *  its time only when the cadence hasn't. `next` is nextRunParts' day and time. */
+export function routineLine(when: string, next: { day: string; time: string } | null): string {
+  const words = when.replace('–', ' to ').replace(' at ', ', ');
+  if (!next) return words;
+  // The space keeps "1:00 AM" from being found in "11:00 AM".
+  return `${words}. Next ${next.day}${words.includes(` ${next.time}`) ? '' : ` ${next.time}`}`;
 }
 
 /** Every IANA zone the browser knows (the viewer's first), for a select. */

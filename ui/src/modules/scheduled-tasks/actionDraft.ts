@@ -7,17 +7,31 @@ export interface StagedTaskDraft {
   prompt: string;
 }
 
+function read(): StagedTaskDraft | null {
+  const raw = sessionStorage.getItem(KEY);
+  if (!raw) return null;
+  const parsed = safeJsonParseObject<{ target?: unknown; title?: unknown; prompt?: unknown }>(raw, {});
+  if (parsed.target !== 'scheduled_task' || typeof parsed.prompt !== 'string') return null;
+  return {
+    title: typeof parsed.title === 'string' ? parsed.title : '',
+    prompt: parsed.prompt,
+  };
+}
+
+/** A draft is waiting: the page loads the form, and the form takes it. */
+export function hasStagedTaskDraft(): boolean {
+  try {
+    return read() !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function takeStagedTaskDraft(): StagedTaskDraft | null {
   try {
-    const raw = sessionStorage.getItem(KEY);
-    if (!raw) return null;
-    const parsed = safeJsonParseObject<{ target?: unknown; title?: unknown; prompt?: unknown }>(raw, {});
-    if (parsed.target !== 'scheduled_task' || typeof parsed.prompt !== 'string') return null;
-    sessionStorage.removeItem(KEY);
-    return {
-      title: typeof parsed.title === 'string' ? parsed.title : '',
-      prompt: parsed.prompt,
-    };
+    const draft = read();
+    if (draft) sessionStorage.removeItem(KEY);
+    return draft;
   } catch {
     return null;
   }
