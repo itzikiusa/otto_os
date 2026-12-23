@@ -211,6 +211,8 @@ export interface FlowRunMetrics {
   expected_secs?: number | null;
   /** The run has told that it works longer than that. Nothing paused. */
   expected_passed?: boolean;
+  /** What the settled agents used, per step and role. */
+  spent?: FlowSpend[];
   /** Agents whose turn reached its role's budget (only older builds wrote it). */
   budget_exhausted_agents?: Id[];
 }
@@ -649,6 +651,31 @@ export interface ThreadFlowAgent {
   quiet_secs?: number;
   /** The settled turn's usage as its provider reported it. */
   usage?: TurnTokenUsage | null;
+  /** The step it worked for (absent on older rows). */
+  step_id?: Id | null;
+  /** What its conversation began with: nothing but its prompt, its own
+   *  session that went on, or a copy of one that had read the shared files. */
+  began?: 'fresh' | 'continued' | 'forked' | null;
+}
+
+/** What the agents of one step and role used. */
+export interface FlowSpend {
+  step_id: Id | null;
+  role: FlowAgentRole;
+  agents: number;
+  /** Input that no cache served or kept. */
+  fresh_input: number;
+  cache_write: number;
+  /** The part of `cache_write` kept for an hour. */
+  cache_write_1h: number;
+  cache_read: number;
+  output: number;
+  /** Requests to the model, of the agents whose provider reports them. */
+  model_calls: number;
+  /** The first request's input, summed over those agents. */
+  first_context: number;
+  /** The largest input of one request. */
+  peak_context: number;
 }
 
 /** `GET /thread-flows/{id}`, `POST …/start`, `POST …/control`. */

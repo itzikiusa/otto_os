@@ -9042,7 +9042,11 @@ parked time do not count), `budget_hits`, `budget_base_wall_secs` and
 `budget_base_tokens` (the usage at the last budget hit; `null` before one),
 `budget_near`, `expected_secs` (how long the run is expected to work by its
 depth: 1 h / 3 h / 8 h; `null` when a time budget is set), `expected_passed`
-(the run has told that it works longer; nothing paused) and
+(the run has told that it works longer; nothing paused), `spent[]` (`FlowSpend`:
+what the settled agents used, per step and role: `{step_id, role, agents,
+fresh_input, cache_write, cache_write_1h, cache_read, output, model_calls,
+first_context, peak_context}`; an agent row names its `step_id` and what its
+conversation `began` with: `fresh`, `continued` or `forked`) and
 `budget_exhausted_agents` (only builds that ended turns by the clock wrote it).
 
 **What runs long.** No check, query, command or turn has a time limit.

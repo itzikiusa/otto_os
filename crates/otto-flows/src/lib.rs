@@ -15,6 +15,7 @@ pub mod presets;
 mod pull_request;
 pub mod security;
 mod service;
+mod spend;
 mod store;
 mod token_opt;
 pub mod types;

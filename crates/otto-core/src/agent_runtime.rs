@@ -351,6 +351,16 @@ pub struct TurnTokenUsage {
     /// this turn (Claude). A resumed CLI goes on from it in a new process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_cost_usd: Option<f64>,
+    /// How many requests the turn sent to its model, where the provider
+    /// reports each one. Every request sends the whole context again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_calls: Option<u64>,
+    /// The input of the turn's first request: the context it started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_context_tokens: Option<u64>,
+    /// The largest input of one request of the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_context_tokens: Option<u64>,
 }
 
 /// The selection and additions Otto prepared for a user turn. Only the

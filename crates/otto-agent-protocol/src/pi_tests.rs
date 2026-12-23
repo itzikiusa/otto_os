@@ -899,7 +899,8 @@ fn pi_usage_preserves_writes_and_explicit_zero_cost_across_messages() {
         .iter()
         .any(|e| matches!(e, DriverEvent::Usage(u) if
         u.input_tokens == 11 && u.cached_input_tokens == Some(2) &&
-        u.cache_write_tokens == Some(3) && u.output_tokens == 6 && u.cost_usd == Some(0.0))));
+        u.cache_write_tokens == Some(3) && u.output_tokens == 6 && u.cost_usd == Some(0.0) &&
+        (u.model_calls, u.first_context_tokens, u.peak_context_tokens) == (Some(2), Some(6), Some(6)))));
 }
 
 #[test]

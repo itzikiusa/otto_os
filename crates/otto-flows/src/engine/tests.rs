@@ -168,6 +168,9 @@ impl FlowAgentExecutor for MockFlowExecutor {
                 cached_input_tokens: Some(8),
                 cache_write_tokens: Some(1),
                 cache_write_1h_tokens: Some(1),
+                model_calls: Some(2),
+                first_context_tokens: Some(4),
+                peak_context_tokens: Some(6),
                 answered_by: Some("claude-opus-5-6".into()),
                 ..Default::default()
             },
@@ -232,6 +235,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0324_thread_flow_plan_changes.sql"),
         include_str!("../../../otto-state/migrations/0325_thread_flow_permissions.sql"),
         include_str!("../../../otto-state/migrations/0326_thread_flow_waits.sql"),
+        include_str!("../../../otto-state/migrations/0327_thread_flow_agent_start.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -455,6 +459,24 @@ async fn waits_for_user_then_resumes_and_broadcasts_the_persisted_rows() {
     let usage = data.agents[0].usage.as_ref().expect("the turn's usage");
     assert_eq!(usage.answered_by.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(usage.cache_write_1h_tokens, Some(1));
+    // Per step and role: where the run's tokens went.
+    assert_eq!(data.agents[0].step_id.as_ref(), Some(&data.steps[0].id));
+    let plan = FlowSpend {
+        agents: 2,
+        fresh_input: 2,
+        cache_write: 2,
+        cache_write_1h: 2,
+        cache_read: 16,
+        output: 10,
+        model_calls: 4,
+        first_context: 8,
+        peak_context: 6,
+        ..FlowSpend::of(Some(data.steps[0].id.clone()), AgentRole::Planner)
+    };
+    assert_eq!(data.run.metrics.spent[0], plan);
+    let last = &data.run.metrics.spent[1];
+    assert_eq!(last.step_id.as_ref(), Some(&data.steps[2].id));
+    assert_eq!(data.agents[0].began, Some(AgentStart::Fresh));
     assert_eq!(
         data.run.summary_markdown.as_deref(),
         Some("verified summary")

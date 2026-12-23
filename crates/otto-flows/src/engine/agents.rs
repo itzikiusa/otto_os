@@ -1062,6 +1062,8 @@ impl Stage<'_> {
             last_activity_at: None,
             quiet_secs: 0,
             usage: None,
+            step_id: Some(self.step.id.clone()),
+            began: None,
         };
         let limit = self.linked_parallel_agents().await;
         let registered = loop {
@@ -1091,6 +1093,10 @@ impl Stage<'_> {
                         (self.run.config.session_mode == SessionMode::Reuse && !job.delta_only)
                             .then(|| reusable_thread(&agent, &s.agents))
                             .flatten()
+                    });
+                    agent.began = Some(match &session {
+                        Some(_) => AgentStart::Continued,
+                        None => AgentStart::Fresh,
                     });
                     agent.session_id = session;
                     s.agents.push(agent.clone());
@@ -1610,6 +1616,7 @@ impl Stage<'_> {
                     }
                     task.updated_at = Utc::now();
                 }
+                snap.run.metrics.spent = crate::spend::by_step_and_role(&snap.agents);
                 update_time(snap, &self.step.id, delta);
                 Ok(accepted)
             })

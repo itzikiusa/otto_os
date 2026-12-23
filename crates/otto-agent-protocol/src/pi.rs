@@ -175,6 +175,13 @@ struct Spent {
     cost: f64,
     #[serde(default)]
     cost_reported: bool,
+    /// Requests to the model, the first one's input and the largest.
+    #[serde(default)]
+    calls: u64,
+    #[serde(default)]
+    first_context: u64,
+    #[serde(default)]
+    peak_context: u64,
 }
 
 /// A typed prompt or steer awaiting the session identity and, when
@@ -480,6 +487,11 @@ impl PiDriver {
         }
         self.spent.missing_input |= u.get("input").and_then(Value::as_u64).is_none();
         self.spent.missing_output |= u.get("output").and_then(Value::as_u64).is_none();
+        if self.spent.calls == 0 {
+            self.spent.first_context = input;
+        }
+        self.spent.calls += 1;
+        self.spent.peak_context = self.spent.peak_context.max(input);
         self.spent.input = self.spent.input.saturating_add(input);
         self.spent.output = self.spent.output.saturating_add(n("output"));
         if u.get("cacheRead").and_then(Value::as_u64).is_some() {
@@ -507,6 +519,9 @@ impl PiDriver {
             cached_input_tokens: sp.cached,
             cache_write_tokens: sp.written,
             cost_usd: (sp.cost_reported || sp.cost > 0.0).then_some(sp.cost),
+            model_calls: Some(sp.calls),
+            first_context_tokens: Some(sp.first_context),
+            peak_context_tokens: Some(sp.peak_context),
             ..Default::default()
         }));
         step.push(DriverEvent::ContextUsage(ThreadTokenUsage {

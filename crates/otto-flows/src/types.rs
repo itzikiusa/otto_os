@@ -589,6 +589,8 @@ pub struct FlowRunMetrics {
     pub expected_secs: Option<u64>,
     /// The run has told that it works longer than that.
     pub expected_passed: bool,
+    /// What the settled agents used, per step and role.
+    pub spent: Vec<FlowSpend>,
     /// Agents whose turn reached its role's budget. Only builds that ended
     /// turns by the clock wrote it.
     pub budget_exhausted_agents: Vec<Id>,
@@ -1487,6 +1489,63 @@ pub struct ThreadFlowAgent {
     /// `None` until it settles, and on rows from before it was kept.
     #[serde(default)]
     pub usage: Option<otto_core::agent_runtime::TurnTokenUsage>,
+    /// The step the agent worked for (`None` on rows from before it was kept).
+    #[serde(default)]
+    pub step_id: Option<Id>,
+    /// What its conversation began with.
+    #[serde(default)]
+    pub began: Option<AgentStart>,
+}
+
+/// What an agent's conversation began with: every request sends it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStart {
+    /// Nothing but its prompt.
+    Fresh,
+    /// A session of its own that went on.
+    Continued,
+    /// A copy of a session that had read the shared files.
+    Forked,
+}
+
+/// What the agents of one step and role used.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowSpend {
+    pub step_id: Option<Id>,
+    pub role: AgentRole,
+    pub agents: u64,
+    /// Input that no cache served or kept.
+    pub fresh_input: u64,
+    /// Input written to the cache, and the part of it kept for an hour.
+    pub cache_write: u64,
+    pub cache_write_1h: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    /// Requests to the model, of the agents whose provider reports them.
+    pub model_calls: u64,
+    /// The first request's input, summed over those agents.
+    pub first_context: u64,
+    /// The largest input of one request.
+    pub peak_context: u64,
+}
+
+impl FlowSpend {
+    pub(crate) fn of(step_id: Option<Id>, role: AgentRole) -> Self {
+        Self {
+            step_id,
+            role,
+            agents: 0,
+            fresh_input: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            cache_read: 0,
+            output: 0,
+            model_calls: 0,
+            first_context: 0,
+            peak_context: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

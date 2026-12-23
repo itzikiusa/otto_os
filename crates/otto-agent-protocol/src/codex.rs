@@ -607,6 +607,9 @@ impl CodexDriver {
         // own usage. Subsequent increments are exact even if a packet was
         // skipped. Without comparable totals retain the last report alone.
         let mut usage = call.clone();
+        if self.turn_usage.is_none() {
+            usage.saw_call(call.input_tokens);
+        }
         if let Some(total) = u
             .get("total")
             .and_then(counts)
@@ -633,6 +636,7 @@ impl CodexDriver {
                         .or(call.reasoning_tokens),
                     ..Default::default()
                 });
+                usage.saw_call(call.input_tokens);
             }
             self.turn_usage = Some((total, usage.clone()));
         } else {
@@ -2383,7 +2387,9 @@ mod tests {
         assert!(feed(&mut restored, packet(510, 104, 42)).events.is_empty());
         let next = feed(&mut restored, packet(520, 108, 44));
         assert!(
-            matches!(&next.events[0],DriverEvent::Usage(u) if u.input_tokens==20 && u.output_tokens==8 && u.cached_input_tokens==Some(4))
+            matches!(&next.events[0],DriverEvent::Usage(u) if u.input_tokens==20 && u.output_tokens==8 && u.cached_input_tokens==Some(4)
+                && (u.model_calls, u.first_context_tokens, u.peak_context_tokens)
+                    == (Some(2), Some(10), Some(10)))
         );
         assert!(
             matches!(&next.events[1],DriverEvent::ContextUsage(u) if u.used_tokens==14 && u.max_tokens==Some(1000))
