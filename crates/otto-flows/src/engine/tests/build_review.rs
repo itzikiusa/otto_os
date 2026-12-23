@@ -167,3 +167,98 @@ async fn a_review_and_the_builds_share_one_agent_limit() {
     assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
     assert!(executor.most.load(SeqCst) <= 2);
 }
+
+/// Pause the run while `role`, which is held, works; skip Build and leave its
+/// task as `left`.
+async fn skip_build(
+    executor: &Arc<Paced>,
+    role: AgentRole,
+    patch: Value,
+    left: fn(&mut ThreadFlowTask),
+) -> (Arc<FlowsService>, Id, tempfile::TempDir) {
+    let (svc, id, fs) = start_on(executor.clone(), steps(), patch).await;
+    let working = async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            if (snap.agents.iter()).any(|a| a.finished_at.is_none() && a.role == role) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    (tokio::time::timeout(Duration::from_secs(60), working).await).unwrap();
+    let control = |action, step_key: Option<&str>| ControlFlowReq {
+        action,
+        step_key: step_key.map(str::to_string),
+        reason: None,
+        adopt_reply: false,
+    };
+    svc.control(&id, control(ControlAction::Pause, None))
+        .await
+        .unwrap();
+    until(&svc, &id, RunStatus::Paused).await;
+    let skip = control(ControlAction::SkipStep, Some("implement"));
+    svc.control(&id, skip).await.unwrap();
+    svc.store
+        .change(&id, |snap, _| {
+            assert_eq!(snap.run.status, RunStatus::Paused);
+            left(&mut snap.tasks[0]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    executor.gate.store(true, SeqCst);
+    svc.control(&id, control(ControlAction::Resume, None))
+        .await
+        .unwrap();
+    (svc, id, fs)
+}
+
+#[tokio::test]
+async fn the_review_step_finishes_a_fix_that_build_left_open() {
+    let mock = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => plan(&["a.txt"]),
+        AgentRole::Implementer | AgentRole::Fixer => {
+            std::fs::write(turn.cwd.join("a.txt"), format!("{:?}\n", turn.role)).unwrap();
+            json!({"summary": "built"})
+        }
+        AgentRole::TaskReviewer => {
+            let changed = std::fs::read_to_string(turn.cwd.join("a.txt")).unwrap();
+            json!({"approved": changed.contains("Fixer"), "summary": "not right yet"})
+        }
+        _ => json!({"summary": "covered"}),
+    });
+    let executor = Paced::new(mock, |t| t.role == AgentRole::Fixer);
+    let (svc, id, fs) = skip_build(&executor, AgentRole::Fixer, json!({}), |task| {
+        assert_eq!(task.fix_attempts, 1);
+        // As when Otto stopped before it was integrated.
+        task.status = TaskStatus::InProgress;
+    })
+    .await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(end.tasks[0].status, TaskStatus::Done);
+    assert_eq!(landed(fs.path().join("repo/a.txt")).unwrap(), "Fixer\n");
+}
+
+/// A bet is kept or dropped by its number, never by a review.
+#[tokio::test]
+async fn the_review_step_leaves_an_open_bet_alone() {
+    let mock = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Planner => {
+            let mut plan = plan(&["a.txt"]);
+            plan["tasks"][0]["bet"] = json!({"hypothesis": "a.txt is the cost"});
+            plan
+        }
+        AgentRole::TaskReviewer => json!({"approved": false, "summary": "no"}),
+        _ => json!({"summary": "done"}),
+    });
+    let executor = Paced::new(mock, |t| t.role == AgentRole::Implementer);
+    let patch = json!({"keep_only_measured_wins": true});
+    let (svc, id, _fs) = skip_build(&executor, AgentRole::Implementer, patch, |task| {
+        assert!(task.bet.is_some());
+        task.status = TaskStatus::NeedsFixes;
+    })
+    .await;
+    until(&svc, &id, RunStatus::Completed).await;
+    assert!(!(executor.calls().iter()).any(|t| t.role == AgentRole::TaskReviewer));
+}

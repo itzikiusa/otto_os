@@ -208,3 +208,54 @@ async fn a_stuck_task_goes_on_after_the_one_the_lead_adds() {
     assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
     assert_eq!(count(&executor, |t| t.role == AgentRole::Fixer), 1);
 }
+
+/// The closing verification of the review runs out of attempts: what the lead
+/// asks for then is built, not answered with the reply that was rejected.
+#[tokio::test]
+async fn a_rejected_fix_the_lead_edits_is_worked_on_again_in_build() {
+    let checklist =
+        json!([{"title": "a.txt keeps its header", "kind": "inspect", "priority": "high"}]);
+    let finding = json!({"lens": "correctness", "severity": "major", "title": "Unsafe write",
+        "file_path": "a.txt", "line_start": 1, "claim": "c", "evidence": "a.txt:1"});
+    let closing = |t: &Value| {
+        let text = t["description"].as_str().unwrap();
+        text.contains("Make this check pass")
+    };
+    let inner = checklist_executor(
+        super::plan(checklist, false, json!({})),
+        Arc::new(|turn, n, ids, count| {
+            let rows = (ids.iter())
+                .map(|id| json!({"id": id, "passed": count != 2, "evidence": "a.txt:1"}))
+                .collect();
+            verifier_output(turn, n, rows, Vec::new())
+        }),
+    );
+    let executor = OutputExecutor::new(move |turn, n| {
+        if deciding(turn) {
+            let rows = context_items(&turn.prompt, "change-tasks");
+            let task = rows.into_iter().find(|t| closing(t)).unwrap();
+            let change =
+                json!({"edit_tasks": [{"id": task["id"], "description": "sort it first"}]});
+            let reply = json!({"summary": "sort first", "change": change});
+            return turn_output(turn, n, reply.to_string());
+        }
+        if turn.role == AgentRole::TaskReviewer {
+            let ok = turn.prompt.contains("sort it first");
+            let reply = json!({"approved": ok, "summary": "the order is wrong"});
+            return turn_output(turn, n, reply.to_string());
+        }
+        reviewer_reply(turn, n, &finding, "reverified").unwrap_or_else(|| (inner.script)(turn, n))
+    });
+    let patch = json!({"review_fix_iterations": 1, "review_lenses": ["correctness"]});
+    let (svc, id, _fs) = start_review_run(executor.clone(), patch).await;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    let turns = executor.calls.lock().unwrap().clone();
+    let decided = turns.iter().position(deciding).unwrap();
+    let worked = (turns[decided..].iter())
+        .filter(|t| matches!(t.role, AgentRole::Implementer | AgentRole::Fixer))
+        .filter(|t| t.prompt.contains("sort it first"));
+    assert_eq!(worked.count(), 1);
+    let last = end.tasks.last().unwrap();
+    assert_eq!(last.status, TaskStatus::Done);
+    assert_eq!(last.fix_attempts, 2);
+}

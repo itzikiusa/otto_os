@@ -997,6 +997,8 @@ impl Stage<'_> {
         let tasks = snap
             .tasks
             .into_iter()
+            // A measured bet is kept or not by its number.
+            .filter(|t| t.bet.is_none() || !self.measures_bets())
             .filter(|t| {
                 matches!(
                     t.status,
@@ -1690,8 +1692,22 @@ impl Stage<'_> {
             if read(&step.id, &ready).await?.is_none_or(|v| v.is_null()) {
                 continue;
             }
+            // A review there refused what this attempt left on the branch: it is
+            // over, and what was asked for since needs a new worker.
+            let reviewed = key.replacen("task-", "review-", 1);
+            if (read(&step.id, &reviewed).await?).is_some_and(|v| !v.is_null()) {
+                return Ok(());
+            }
             // The folder is ready last: a stop on the way carries over again.
-            for job in ["", "-base", "-saved", "-skills", "-outside", "-generation"] {
+            for job in [
+                "",
+                "-base",
+                "-saved",
+                "-skills",
+                "-outside",
+                "-generation",
+                "-integrated",
+            ] {
                 let job = format!("{key}{job}");
                 if let Some(value) = read(&step.id, &job).await? {
                     self.mark(&job, value).await?;
