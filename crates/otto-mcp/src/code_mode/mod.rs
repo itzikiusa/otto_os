@@ -88,11 +88,13 @@ async fn discover(
 pub async fn run(host: &impl Host, name: &str, args: &Value) -> Value {
     let mut completed = Vec::new();
     let result = match name {
-        SEARCH => discover(args,host.catalog()).await.map_err(|e|json!({"error":e})),
+        SEARCH => discover(args, host.catalog())
+            .await
+            .map_err(|e| json!({"error":e})),
         // No limit of its own: a program is short, and every call it makes has
         // the budget of its tool (a database query none).
-        EXECUTE => program::run(host,args,&mut completed).await,
-        _ => Err(json!({"error":"Code mode exposes only otto_search and otto_execute"}))
+        EXECUTE => program::run(host, args, &mut completed).await,
+        _ => Err(json!({"error":"Code mode exposes only otto_search and otto_execute"})),
     };
     match result {
         Ok(data) => {
