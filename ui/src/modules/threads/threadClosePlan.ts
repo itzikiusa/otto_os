@@ -1,6 +1,6 @@
-// What closing a thread asks (runtime/runtimeMenu.ts): a thread with open
+// What ending a thread asks (runtime/runtimeMenu.ts): a thread with open
 // child threads (`meta.child_of`, docs/features/threads-structured-runtime.md
-// "Threads inside a thread") says they keep running and offers to close them
+// "Threads inside a thread") says they keep running and offers to end them
 // too. Import-free, unit-tested in unit/threadsStage.test.ts.
 
 interface ThreadRow {
@@ -54,7 +54,7 @@ export function openDescendants<R extends ThreadRow>(rows: readonly R[], id: str
 
 export type CloseChoice = 'this' | 'all';
 
-/** The dialog for closing a thread with `n` open children (n ≥ 1). */
+/** The dialog for ending a thread with `n` open children (n ≥ 1). */
 export function closeWithChildrenDialog(title: string, n: number): {
   title: string;
   message: string;
@@ -62,11 +62,11 @@ export function closeWithChildrenDialog(title: string, n: number): {
 } {
   const kids = n === 1 ? '1 thread opened from it keeps running.' : `${n} threads opened from it keep running.`;
   return {
-    title: 'Close thread?',
+    title: 'End thread?',
     message: `This stops the agent of “${title}” and moves it to History, where you can reopen it. ${kids}`,
     options: [
-      { label: 'Close only this', value: 'this', kind: 'normal' },
-      { label: `Close all ${n + 1}`, value: 'all', kind: 'danger' },
+      { label: 'End only this', value: 'this', kind: 'normal' },
+      { label: `End all ${n + 1}`, value: 'all', kind: 'danger' },
     ],
   };
 }

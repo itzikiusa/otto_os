@@ -1,28 +1,34 @@
 <script lang="ts">
   import { changeCount } from '../../lib/gitNextStep';
-  // Thread details: the Threads Detail pane (design.md §3, DetailPane) as T3's
-  // "Open a surface" (person-facing: "panel"): with nothing open it lists them
-  // (B F C P S O while the panel has focus); opened ones are the pane's views
-  // (its header), with + (another) as its one action and Close <surface> /
-  // Widen under ⋯. Inline while the conversation keeps its floor, else a right
-  // sheet (a phone, a tablet): there the card folds to one line and the key
-  // badges and Widen go. Every surface is its own lazy chunk, prefetched on
-  // hover, so the panel itself stays light.
+  // The Threads right panel (design.md §3, DetailPane), the only one: Changes,
+  // Files, Browser and More as fixed tabs, the thread's details (folder,
+  // context, subagents) at its foot. More lists what a thread needs now and
+  // then (side chat, pull request, background tasks, connections, MCP, Flow
+  // Monitor; S and P open the first two, C F B the tabs, while the list has
+  // focus) and holds an opened subagent. Inline while the conversation keeps
+  // its floor, else a right sheet (a phone, a tablet), where Widen goes. Every
+  // view is its own lazy chunk, prefetched on hover, so the panel stays light.
   import { tick, untrack } from 'svelte';
   import { runtimeDrafts } from '../../lib/stores/runtimeDrafts.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { addComposerContext, type ComposerContext } from './runtime/composerContext';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import type { IconName } from '../../lib/components/Icon.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { isRuntimeThread } from './runtime/runtimeThreads.svelte';
   import { loadBrowserView } from '../../lib/browserPort';
   import { ws } from '../../lib/stores/workspace.svelte';
   import ThreadDetailsCard from './ThreadDetailsCard.svelte';
+  import { panelFoot } from './threadDetails';
+  import ThreadMoreList, { type MoreRow } from './ThreadMoreList.svelte';
+  import { factoryRunId } from '../../lib/factoryRuns.ts';
+  import { openRunInFactory } from '../../lib/factoryLinks';
+  import { mcpServerRows, mcpSummary } from './runtime/mcpServers';
+  import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
+  import { runtimeViews } from './runtime/runtimeView.svelte';
   import DetailPane from '../../lib/components/side/DetailPane.svelte';
   import { MIN_CONVERSATION_W, SURFACE_W } from './threadsLayout';
   import { PrSurfaceView, SideChatView } from './threadLazy.svelte';
@@ -73,7 +79,7 @@
     const task = threadsChrome.subagentTask;
     if (task && task.sessionId !== contextThreadId) untrack(() => {
       threadsChrome.subagentTask = null;
-      if (!threadsChrome.subagentId) closeSurface('subagent');
+      if (!threadsChrome.subagentId) threads.leaveInspectorTab('subagent');
     });
   });
 
@@ -95,54 +101,44 @@
     return true;
   }
 
-  interface Surface {
-    id: ThreadsInspectorTab;
-    label: string;
-    key: string;
-    icon: IconName;
-    disabled?: string | null;
-    prefetch?: () => void;
-  }
   const SURFACE_LABEL: Record<ThreadsInspectorTab, string> = {
-    files: 'Files',
     changes: 'Changes',
-    pr: 'Pull request',
-    side: 'Side chat',
-    connections: 'Connections',
+    files: 'Files',
     browser: 'Browser',
+    more: 'More',
+    side: 'Side chat',
+    pr: 'Pull request',
+    connections: 'Connections',
+    tasks: 'Background tasks',
     subagent: 'Subagent',
   };
-  const launcher = $derived<Surface[]>([
-    { id: 'browser', label: 'Browser', key: 'B', icon: 'globe', prefetch: () => BrowserTab.prefetch() },
-    { id: 'files', label: 'Files', key: 'F', icon: 'file', prefetch: () => FilesView.prefetch() },
-    { id: 'changes', label: 'Changes', key: 'C', icon: 'branch', disabled: repo || repoError || ottoFolder ? null : repoHint, prefetch: () => ChangesView.prefetch() },
-    {
-      id: 'pr',
-      label: 'Pull request',
-      key: 'P',
-      icon: 'pr',
-      disabled: pr || prNeedsAccount ? null : repo ? 'No open pull request for this branch' : repoHint,
-      prefetch: () => PrSurfaceView.prefetch(),
-    },
-    { id: 'side', label: 'Side chat', key: 'S', icon: 'comment', disabled: canSide ? null : 'Open an agent thread first', prefetch: () => SideChatView.prefetch() },
-  ]);
-
-  const open = $derived(threadsChrome.surfaces);
-  const active = $derived(open.includes(threads.inspectorTab) ? threads.inspectorTab : open[0] ?? null);
-  // Restored tabs are labels until selected. Retain visited views for instant
+  const TABS = ['changes', 'files', 'browser', 'more'] as const;
+  type PanelTab = (typeof TABS)[number];
+  const subagentOpen = $derived(!!(threadsChrome.subagentId || threadsChrome.subagentTask));
+  /** The view on screen. One whose subject is gone falls back to More's list. */
+  const active = $derived<ThreadsInspectorTab>(
+    (threads.inspectorTab === 'subagent' && !subagentOpen) || (threads.inspectorTab === 'tasks' && !contextThreadId) ? 'more' : threads.inspectorTab,
+  );
+  const foot = $derived(panelFoot(active, contextCwd, threadsChrome.cardVisible));
+  const tab = $derived<PanelTab>(active === 'changes' || active === 'files' || active === 'browser' ? active : 'more');
+  /** The view opened from More; null while its list shows. */
+  const moreView = $derived(tab === 'more' && active !== 'more' ? active : null);
+  const moreTitle = $derived(
+    moreView === 'subagent' ? (threadsChrome.subagentTask?.title ?? runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[active],
+  );
+  // Tabs are labels until selected. Retain visited views for instant
   // return, but never prefetch a different thread's files, changes or browser.
   let visited = $state.raw<ThreadsInspectorTab[]>([]);
   let lastKey = '';
   $effect.pre(() => {
-    const scope = wsKey, shown = active, ids = open, visible = threads.inspectorVisible;
-    const keep = visible && scope === lastKey ? untrack(() => visited.filter((id) => ids.includes(id))) : [];
+    const scope = wsKey, shown = active, visible = threads.inspectorVisible;
+    const keep = visible && scope === lastKey ? [...untrack(() => visited)] : [];
     lastKey = scope;
-    if (visible && shown && !keep.includes(shown)) keep.push(shown);
+    if (visible && !keep.includes(shown)) keep.push(shown);
     visited = keep;
   });
   const files = $derived(threads.fileState(wsKey));
-  const filesCount = $derived(files.tabs.length);
-  const onlyFiles = $derived(active === 'files' && open.length === 1);
+  /** The open file's folder, on the Files tab's tooltip. */
   const parentFolder = $derived.by(() => {
     const path = relToRoot(files.activeFilePath ?? '', rootPath);
     const slash = path.lastIndexOf('/');
@@ -152,43 +148,66 @@
     const status = repo && git.statusById[repo.id];
     return status ? changeCount(status) : 0;
   });
-  const connCount = $derived(
-    focusedSession ? threads.mcpActivities.filter((a) => a.session_id === focusedSession.id).length : 0,
-  );
-  const tabCount = (id: ThreadsInspectorTab): number =>
-    id === 'files' ? filesCount : id === 'changes' ? changesCount : id === 'connections' ? connCount : 0;
   const tabs = $derived(
-    open.map((id) => ({
+    TABS.map((id) => ({
       id,
-      label: id === 'subagent' ? (threadsChrome.subagentTask?.title ?? runtimeThreads.get(threadsChrome.subagentId)?.title ?? 'Subagent') : SURFACE_LABEL[id],
-      count: tabCount(id) || undefined,
-      closeTestid: `threads-tab-close-${id}`,
+      label: SURFACE_LABEL[id],
+      count: (id === 'changes' ? changesCount : id === 'files' ? files.tabs.length : 0) || undefined,
+      title: id === 'files' && parentFolder ? `Files in ${parentFolder}` : undefined,
       testid: `threads-tab-${id}`,
     })),
   );
+  const PREFETCH: Partial<Record<PanelTab, () => void>> = {
+    changes: () => ChangesView.prefetch(), files: () => FilesView.prefetch(), browser: () => BrowserTab.prefetch(),
+  };
 
-  // No Terminal surface: the drawer is the toolbar ⋯ › Terminal drawer, the
-  // pane's own button and /terminal. Connections shows once the thread has
-  // touched a database (or its tab is already open); related threads live in
-  // ⋯ › Send to another thread… (subagents sit in the details card).
-  const dbActive = $derived(
-    open.includes('connections') || threads.mcpActivities.some((a) => a.session_id === focusedSession?.id),
-  );
+  // More: what a thread needs now and then. Connections shows once the thread
+  // has touched a database, the Flow Monitor when a run started it. The
+  // terminals are the toolbar ⋯ › Terminal; related threads live in
+  // ⋯ › Send to another thread… (subagents sit at the panel's foot).
+  const connCount = $derived(focusedSession ? threads.mcpActivities.filter((a) => a.session_id === focusedSession.id).length : 0);
+  const runId = $derived(factoryRunId(focusedSession));
+  const mcpServers = $derived(contextThreadId ? (runtimeViews.projections[contextThreadId]?.mcpServers ?? null) : null);
+  const moreRows = $derived.by((): MoreRow[] => {
+    const rows: MoreRow[] = [
+      { id: 'side', label: 'Side chat', key: 'S', icon: 'comment', disabled: canSide ? null : 'Open an agent thread first', prefetch: () => SideChatView.prefetch() },
+      {
+        id: 'pr', label: 'Pull request', key: 'P', icon: 'pr',
+        disabled: pr || prNeedsAccount ? null : repo ? 'No open pull request for this branch' : repoHint,
+        prefetch: () => PrSurfaceView.prefetch(),
+      },
+    ];
+    if (contextThreadId) rows.push({ id: 'tasks', label: 'Background tasks', icon: 'terminal', prefetch: () => ThreadAgentsTasksView.prefetch() });
+    if (connCount) rows.push({ id: 'connections', label: 'Connections', icon: 'db', count: connCount, prefetch: () => ConnectionsView.prefetch() });
+    if (contextThreadId && mcpServers?.length) {
+      const id = contextThreadId;
+      rows.push({ id: 'mcp', label: mcpSummary(mcpServerRows(mcpServers, [], 'The agent')), icon: 'plug', testid: 'details-mcp', title: 'What this thread’s agent can use over MCP, and why a server is missing', open: () => mcpServersSheet.open(id) });
+    }
+    if (runId && focusedSession) {
+      const run = { id: runId, workspace_id: focusedSession.workspace_id, title: focusedSession.title };
+      rows.push({ id: 'flow', label: 'Flow Monitor', icon: 'pipeline', title: 'The run this thread belongs to', open: () => void openRunInFactory(run) });
+    }
+    return rows;
+  });
 
-  // One remembered width from the launcher through every tab. A changing
-  // task list belongs to the overview, never above the document being read.
-  let tasksVisible = $state(false);
-  let lastReveal = 0;
-  $effect(() => {
-    void active;
-    void contextThreadId;
-    tasksVisible = false;
-  });
-  $effect(() => {
-    const reveal = threads.agentsTasksReveal;
-    if (reveal > lastReveal) tasksVisible = true;
-    lastReveal = reveal;
-  });
+  function openMoreRow(row: MoreRow): void {
+    if (row.disabled) return;
+    if (row.open) row.open();
+    else threads.setInspectorTab(row.id as ThreadsInspectorTab);
+  }
+
+  /** Back to More's list, on the row this view was opened from. */
+  function backToMore(): void {
+    const from = active;
+    if (from === 'subagent') { threadsChrome.subagentId = null; threadsChrome.subagentTask = null; }
+    threads.setInspectorTab('more');
+    void tick().then(() => {
+      const panel = document.querySelector<HTMLElement>('[data-testid="threads-inspector"]');
+      (panel?.querySelector<HTMLElement>(`[data-testid="threads-surface-${from}"]`) ?? panel?.querySelector<HTMLElement>('[data-testid="threads-tab-more"]'))?.focus({ preventScroll: true });
+    });
+  }
+
+  // One remembered width through every tab.
   const SURFACE_RANGE = { default: SURFACE_W, min: 300, max: Infinity };
   // svelte-ignore state_referenced_locally
   let sheet = $state(threads.inspectorCompact);
@@ -210,101 +229,27 @@
   }
 
   function paneMenu(): MenuItem[] {
-    const items: MenuItem[] = [];
-    if (active && contextThreadId) items.push({
-      label: 'Background tasks', icon: 'terminal', checked: tasksVisible, action: () => (tasksVisible = !tasksVisible),
-    });
-    if (active) items.push({ label: `Close ${SURFACE_LABEL[active]}`, icon: 'x', action: closeActive });
-    if (active && open.length > 1) {
-      items.push({ label: 'Close other panels', icon: 'x', action: () => closeOtherSurfaces(active) });
-    }
-    if (open.length > 1) {
-      items.push({ label: 'Close all panels', icon: 'x', action: closeAllSurfaces });
-    }
-    if (!sheet) items.push({ label: threadsChrome.maximized ? 'Restore panel width' : 'Widen panel', icon: threadsChrome.maximized ? 'minimize' : 'maximize', title: 'The conversation stays beside it', action: () => (threadsChrome.maximized = !threadsChrome.maximized) });
-    return items;
+    return [{ label: threadsChrome.maximized ? 'Restore panel width' : 'Widen panel', icon: threadsChrome.maximized ? 'minimize' : 'maximize', title: 'The conversation stays beside it', action: () => (threadsChrome.maximized = !threadsChrome.maximized) }];
   }
 
-  function closeOtherSurfaces(keep: ThreadsInspectorTab): void {
-    if (keep !== 'subagent') { threadsChrome.subagentId = null; threadsChrome.subagentTask = null; }
-    threadsChrome.closeOtherSurfaces(keep);
-    threads.setInspectorTab(keep);
-  }
-
-  function closeAllSurfaces(): void {
-    threadsChrome.subagentId = null;
-    threadsChrome.subagentTask = null;
-    threadsChrome.closeAllSurfaces();
-  }
-
-  function openTabMenu(e: MouseEvent, id: ThreadsInspectorTab): void {
-    e.preventDefault();
-    ctxMenu.show(e, [
-      { label: `Close ${SURFACE_LABEL[id]}`, icon: 'x', action: () => closeSurface(id) },
-      ...(open.length > 1
-        ? [
-            { label: 'Close other panels', icon: 'x' as const, action: () => closeOtherSurfaces(id) },
-            { label: 'Close all panels', icon: 'x' as const, action: closeAllSurfaces },
-          ]
-        : []),
-    ]);
-  }
-
-  function launch(s: Surface): void {
-    if (!s.disabled) threads.setInspectorTab(s.id);
-  }
-
-  let addBtnEl = $state<HTMLButtonElement | null>(null);
-
-  function closeSurface(id: ThreadsInspectorTab): void {
-    const wasActive = active === id;
-    const next = threadsChrome.closeSurface(id);
-    if (id === 'subagent') { threadsChrome.subagentId = null; threadsChrome.subagentTask = null; }
-    if (wasActive && next) threads.setInspectorTab(next);
-    void tick().then(() => {
-      const focusId = wasActive ? next : active;
-      const target = focusId
-        ? document.querySelector<HTMLElement>(`[data-testid="threads-inspector"] [data-testid="threads-tab-${focusId}"]`)
-        : addBtnEl;
-      target?.focus({ preventScroll: true });
-    });
-  }
-
-  function closeActive(): void {
-    if (active) closeSurface(active);
-  }
-
-  function openAddMenu(e: MouseEvent): void {
-    const extra: Surface[] = dbActive
-      ? [{ id: 'connections', label: 'Connections', key: '', icon: 'plug', prefetch: () => ConnectionsView.prefetch() }]
-      : [];
-    const items: MenuItem[] = [...launcher, ...extra].map((s) => ({
-      label: s.label,
-      icon: s.icon,
-      hint: s.key || undefined,
-      disabled: !!s.disabled,
-      title: s.disabled ?? undefined,
-      action: () => launch(s),
-    }));
-    ctxMenu.showAt(e.currentTarget as HTMLElement, items);
-  }
-
-  // Single-key surface shortcuts only while the empty launcher is shown
-  // (never hijack bare letters while viewing Files, Changes, PR, Browser, etc.).
+  // Single-key shortcuts only while More's list is shown (never hijack bare
+  // letters while viewing Files, Changes, PR, Browser, etc.).
+  const TAB_KEYS: Record<string, PanelTab> = { b: 'browser', f: 'files', c: 'changes' };
   function surfaceKeys(node: HTMLElement): { destroy(): void } {
     node.addEventListener('keydown', onKey);
     return { destroy: () => node.removeEventListener('keydown', onKey) };
   }
 
   function onKey(e: KeyboardEvent): void {
-    if (active !== null || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+    if (active !== 'more' || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
     const t = e.target as HTMLElement | null;
     if (t?.closest('input, textarea, select, [contenteditable="true"], .xterm, .cm-editor')) return;
-    const s = launcher.find((x) => x.key.toLowerCase() === e.key.toLowerCase());
-    if (s && !s.disabled) {
-      e.preventDefault();
-      launch(s);
-    }
+    const key = e.key.toLowerCase();
+    const row = moreRows.find((x) => x.key?.toLowerCase() === key);
+    if (!row && !TAB_KEYS[key]) return;
+    e.preventDefault();
+    if (row) openMoreRow(row);
+    else threads.setInspectorTab(TAB_KEYS[key]);
   }
 </script>
 
@@ -316,91 +261,75 @@
   inlineClose={false}
   open={threads.inspectorVisible}
   onclose={dismissPanel}
-  menuLabel={active === 'files' ? 'Panel' : undefined}
+  menuLabel={active === 'files' && !sheet ? 'Panel' : undefined}
   ontoggle={() => threads.toggleInspector()}
   range={SURFACE_RANGE}
   minContent={MIN_CONVERSATION_W}
   bind:maximized={threadsChrome.maximized}
   bind:sheet
-  menu={active || !sheet ? paneMenu : undefined}
+  menu={sheet ? undefined : paneMenu}
   testid="threads-inspector"
 >
   {#snippet views()}
-    {#if onlyFiles}
-      <div class="ti-file-heading" id="threads-insp-tab-files">
-        <span class="ti-title">Files</span>
-        {#if parentFolder}
-          <Icon name="chevronRight" size={12} />
-          <bdi class="ellipsis" dir="ltr" title={files.activeFilePath ?? undefined}>{parentFolder}</bdi>
-        {/if}
-      </div>
-    {:else if active}
-      <Tabs {tabs} value={active} label="Open panels" idBase="threads-insp" testid="threads-inspector-tabs"
-        onchange={(id) => threads.setInspectorTab(id)} onclose={closeSurface} onmenu={openTabMenu} />
-    {:else}
-      <span class="ti-title">Thread details</span>
-    {/if}
-  {/snippet}
-  {#snippet action()}
-    <button
-      bind:this={addBtnEl}
-      type="button"
-      class="icon-btn"
-      aria-haspopup="menu"
-      aria-label="Open another panel"
-      title="Open another panel"
-      data-testid="threads-surface-add"
-      onclick={openAddMenu}
-    >
-      <Icon name="plus" size={14} />
-    </button>
+    <Tabs {tabs} value={tab} label="Side panel" idBase="threads-insp" testid="threads-inspector-tabs"
+      onchange={(id) => threads.setInspectorTab(id)} onwarm={(id) => PREFETCH[id]?.()} />
   {/snippet}
 <div class="ti" use:surfaceKeys>
-  <!-- A file keeps its full reading height. Tasks are an explicit request. -->
-  {#if (tasksVisible || (active !== 'files' && (!sheet || active !== 'subagent'))) && (contextCwd || contextThreadId)}
-    <div class="ti-overview">
-      {#if contextCwd}
-        <div class="ti-card"><ThreadDetailsCard cwd={contextCwd} threadId={focusedSession?.id ?? null} summary={active !== null} /></div>
-      {/if}
-      {#if contextThreadId && (!active || tasksVisible)}<LazyMount lazy={ThreadAgentsTasksView} what="background tasks" variant="compact" quiet props={{ sessionId: contextThreadId }} />{/if}
-    </div>
-  {/if}
-
   <div class="ti-panel" id="thread-inspector-content">
-    {#if open.length > 0}
-      {#if visited.includes('files')}
-        <div class="ti-surface" hidden={active !== 'files'} role={onlyFiles ? 'region' : 'tabpanel'} id="threads-insp-panel-files" aria-labelledby="threads-insp-tab-files">
-          {#key wsKey}
-            <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey, visible: active === 'files', oncontext: addContext }} />
-          {/key}
+    {#if visited.includes('changes')}
+      <div class="ti-surface" hidden={active !== 'changes'} role="tabpanel" id="threads-insp-panel-changes" aria-labelledby="threads-insp-tab-changes">
+        {#key checkoutKey}
+          <LazyMount lazy={ChangesView} what="changes" variant="panel" props={{ workspaceId, sessionCwd: contextCwd, wsKey, threadId: contextThreadId, oncontext: addContext, visible: active === 'changes' && threads.inspectorVisible }} />
+        {/key}
+      </div>
+    {/if}
+    {#if visited.includes('files')}
+      <div class="ti-surface" hidden={active !== 'files'} role="tabpanel" id="threads-insp-panel-files" aria-labelledby="threads-insp-tab-files">
+        {#key wsKey}
+          <LazyMount lazy={FilesView} what="files" variant="panel" props={{ rootPath, wsKey, visible: active === 'files', oncontext: addContext }} />
+        {/key}
+      </div>
+    {/if}
+    {#if visited.includes('browser')}
+      <div class="ti-surface" hidden={active !== 'browser'} role="tabpanel" id="threads-insp-panel-browser" aria-labelledby="threads-insp-tab-browser">
+        <!-- The ask bar submits to the focused terminal thread; a structured
+             thread has no PTY to type into, so it gets the unbound hint. -->
+        <LazyMount lazy={BrowserTab} what="the browser" variant="panel" props={{ embedded: true, targetSessionId: focusedSession && !isRuntimeThread(focusedSession) && focusedSession.kind === 'agent' ? focusedSession.id : null }} />
+      </div>
+    {/if}
+    <div class="ti-surface" hidden={tab !== 'more'} role="tabpanel" id="threads-insp-panel-more" aria-label={moreView ? moreTitle : 'More'}>
+      {#if moreView}
+        <div class="ti-back">
+          <button type="button" class="btn small ghost" title="Back to More" data-testid="threads-more-back" onclick={backToMore}><Icon name="chevronLeft" size={12} />More</button>
+          <span class="ti-title ellipsis" dir="auto" title={moreTitle} data-testid="threads-more-title">{moreTitle}</span>
         </div>
-      {/if}
-      {#if visited.includes('changes')}
-        <div class="ti-surface" hidden={active !== 'changes'} role="tabpanel" id="threads-insp-panel-changes" aria-labelledby="threads-insp-tab-changes">
-          {#key checkoutKey}
-            <LazyMount lazy={ChangesView} what="changes" variant="panel" props={{ workspaceId, sessionCwd: contextCwd, wsKey, threadId: contextThreadId, oncontext: addContext, visible: active === 'changes' && threads.inspectorVisible }} />
-          {/key}
-        </div>
+      {:else}
+        <ThreadMoreList rows={moreRows} onpick={openMoreRow} />
       {/if}
       {#if visited.includes('pr')}
-        <div class="ti-surface" hidden={active !== 'pr'} role="tabpanel" id="threads-insp-panel-pr" aria-labelledby="threads-insp-tab-pr">
+        <div class="ti-surface" hidden={active !== 'pr'}>
           {#key checkoutKey}
             <LazyMount lazy={PrSurfaceView} what="the pull request" variant="panel" props={{ repo, branch, threadId: contextThreadId, oncontext: addContext, visible: active === 'pr' && threads.inspectorVisible }} />
           {/key}
         </div>
       {/if}
       {#if visited.includes('side')}
-        <div class="ti-surface" hidden={active !== 'side'} role="tabpanel" id="threads-insp-panel-side" aria-labelledby="threads-insp-tab-side">
+        <div class="ti-surface" hidden={active !== 'side'}>
           <LazyMount lazy={SideChatView} what="the side chat" variant="panel" props={{ mainId: focusedSession?.id ?? null }} />
         </div>
       {/if}
       {#if visited.includes('connections')}
-        <div class="ti-surface" hidden={active !== 'connections'} role="tabpanel" id="threads-insp-panel-connections" aria-labelledby="threads-insp-tab-connections">
+        <div class="ti-surface" hidden={active !== 'connections'}>
           <LazyMount lazy={ConnectionsView} what="connections" variant="panel" props={{ workspaceId, focusedSessionId: threads.focusedSessionId }} />
         </div>
       {/if}
-      {#if visited.includes('subagent') && (threadsChrome.subagentId || threadsChrome.subagentTask)}
-        <div class="ti-surface" hidden={active !== 'subagent'} role="tabpanel" id="threads-insp-panel-subagent" aria-labelledby="threads-insp-tab-subagent">
+      {#if active === 'tasks' && contextThreadId}
+        <div class="ti-surface ti-scroll">
+          <LazyMount lazy={ThreadAgentsTasksView} what="background tasks" variant="panel" props={{ sessionId: contextThreadId }} />
+        </div>
+      {/if}
+      {#if visited.includes('subagent') && subagentOpen}
+        <div class="ti-surface" hidden={active !== 'subagent'}>
           {#if threadsChrome.subagentId}
             <LazyMount lazy={RuntimeSubagentPaneView} what="subagent" variant="panel" props={{ id: threadsChrome.subagentId }} />
           {:else if threadsChrome.subagentTask}
@@ -408,36 +337,14 @@
           {/if}
         </div>
       {/if}
-      {#if visited.includes('browser')}
-        <div class="ti-surface" hidden={active !== 'browser'} role="tabpanel" id="threads-insp-panel-browser" aria-labelledby="threads-insp-tab-browser">
-          <!-- The ask bar submits to the focused terminal thread; a structured
-               thread has no PTY to type into, so it gets the unbound hint. -->
-          <LazyMount lazy={BrowserTab} what="the browser" variant="panel" props={{ embedded: true, targetSessionId: focusedSession && !isRuntimeThread(focusedSession) && focusedSession.kind === 'agent' ? focusedSession.id : null }} />
-        </div>
-      {/if}
-    {:else}
-      <ul class="ti-launcher" data-testid="threads-surface-launcher">
-        {#each launcher as s (s.id)}
-          <li>
-            <button
-              type="button"
-              class="ti-row"
-              disabled={!!s.disabled}
-              title={s.disabled ?? `Open ${s.label} (${s.key})`}
-              aria-keyshortcuts={s.key}
-              data-testid="threads-surface-{s.id}"
-              onpointerenter={() => s.prefetch?.()}
-              onclick={() => launch(s)}
-            >
-              <Icon name={s.icon} size={14} />
-              <span class="ti-label">{s.label}</span>
-              <kbd class="ti-key">{s.key}</kbd>
-            </button>
-          </li>
-        {/each}
-      </ul>
-    {/if}
+    </div>
   </div>
+  <!-- A file keeps its full reading height. -->
+  {#if foot && contextCwd}
+    <div class="ti-foot" class:ti-foot-list={foot !== 'line'}>
+      <ThreadDetailsCard cwd={contextCwd} threadId={focusedSession?.id ?? null} summary={foot === 'line'} overview={active === 'more'} />
+    </div>
+  {/if}
 </div>
 </DetailPane>
 
@@ -449,32 +356,31 @@
     min-width: 0;
     min-height: 0;
   }
-  /* Bound the overview as a whole so the surface or launcher has room. */
-  .ti-overview {
+  /* The foot never takes more than half: the view above keeps the room. */
+  .ti-foot {
     flex: 0 1 auto;
     min-block-size: 0;
     max-block-size: 45%;
     overflow-y: auto;
   }
-  .ti-card {
-    padding: 10px 10px 6px;
+  /* Room under the last row: scrolled to its end, the row stays clear of the screen edge. */
+  .ti-foot-list { padding-block-end: 8px; }
+  .ti-back {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-block-size: 36px;
+    padding-inline: 8px 12px;
+    border-block-end: 1px solid var(--separator);
   }
   .ti-title {
-    flex: 1;
-    padding-inline-start: 8px;
-    font-size: var(--fs-m);
+    min-inline-size: 0;
+    font-size: var(--fs-s);
     font-weight: 600;
     color: var(--text);
   }
-  .ti-file-heading {
-    display: flex;
-    align-items: center;
-    min-inline-size: 0;
-    gap: 6px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .ti-file-heading .ti-title, .ti-file-heading :global(svg) { flex: none; }
+  .ti-scroll { overflow-y: auto; }
   .ti-panel {
     flex: 1;
     display: flex;
@@ -493,61 +399,5 @@
   }
   .ti-surface[hidden] {
     display: none;
-  }
-  .ti-launcher {
-    min-block-size: 0;
-    overflow-y: auto;
-    list-style: none;
-    margin: 0;
-    padding: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .ti-row {
-    inline-size: 100%;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    block-size: 40px;
-    padding-inline: 10px;
-    border: 0;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-m);
-    text-align: start;
-    cursor: pointer;
-  }
-  .ti-row :global(svg) {
-    color: var(--text-dim);
-  }
-  .ti-row:hover:not(:disabled) {
-    background: var(--hover);
-  }
-  .ti-row:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: default;
-  }
-  .ti-label {
-    flex: 1;
-  }
-  .ti-key {
-    min-inline-size: 20px;
-    padding-inline: 4px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    font-family: var(--font-mono);
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    text-align: center;
-  }
-  /* Touch: no keyboard to press the key with. */
-  @media (hover: none) {
-    .ti-row { block-size: 44px; }
-    .ti-key {
-      display: none;
-    }
   }
 </style>

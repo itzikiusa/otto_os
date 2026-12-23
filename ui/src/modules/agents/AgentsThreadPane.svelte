@@ -1,8 +1,8 @@
 <script lang="ts">
   import { isImeComposing } from '../../lib/safeNum';
   // A structured thread as an Agents pane (spec A2: terminals and chats tile
-  // together). ONE header line, the terminal pane's — status word · title ·
-  // folder or branch · ⋯ (· ✕ in a split) — over the Threads conversation and
+  // together). ONE header line, the terminal pane's — title · workspace ·
+  // folder or branch · status word · ⋯ · End (· ✕ in a split) — over the Threads conversation and
   // composer, imported through the runtime-thread port (EmbeddedRuntimeThread:
   // approvals and questions are answered in it), never copied. Its own chunk:
   // a canvas of terminals only never loads it. No pop-out (terminals only), no
@@ -22,6 +22,9 @@
   import { sessionState } from '../../lib/status';
   import { sessionWord } from '../../lib/statusWords';
   import PaneIdentity from './PaneIdentity.svelte';
+  import PaneStatus from './PaneStatus.svelte';
+  import PaneZoom from './PaneZoom.svelte';
+  import PaneEnd from './PaneEnd.svelte';
   import { paneWorkspaceTip } from './PaneWorkspace.svelte';
   import { pendingKinds } from './threadFeeds.svelte';
   import { cwdLabel } from '../../lib/paneHeader';
@@ -34,7 +37,7 @@
   interface Props {
     threadId: string;
     focused: boolean;
-    /** In a split: ✕ closes the pane (the thread keeps running); ⋯ › Close pane always. */
+    /** In a split: ✕ closes the view (the thread keeps running); ⋯ › Close this view always. */
     showClose: boolean;
     /** In tiled view: maximize / restore zoom button. */
     showZoom?: boolean;
@@ -132,10 +135,11 @@
   });
 
   /** The thread's own menu (Threads' runtimeMenu) without what belongs to
-   *  the Threads page (its pins, its "beside", its terminal drawer, its
-   *  Active / History tidy — Agents' History is Close thread's, so "Move to
+   *  the Threads page (its pins, its "beside", its terminal, its
+   *  Active / History tidy — Agents' History is End thread's, so "Move to
    *  History" beside it was a near-duplicate that changed nothing here). */
-  const THREADS_ONLY = new Set(['Open beside', 'Terminal drawer', 'Pin thread', 'Unpin thread', 'Move to History', 'Move back to Active']);
+  const THREADS_ONLY = new Set(['Open beside', 'Terminal', 'Pin thread', 'Unpin thread', 'Move to History', 'Move back to Active']);
+  const threadMenus = () => import('../threads/runtime/runtimeMenu'); // ui-guards: allow — a thread's own menu
   const narrow = $derived(paneW > 0 && paneW < 240);
   const tight = $derived(paneW > 0 && paneW < 180);
   const showFolder = $derived(!viewport.isPhone && !compactMarkerWidth);
@@ -144,7 +148,7 @@
     e.stopPropagation();
     const trigger = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
     const isContext = e.type === 'contextmenu' && (e.clientX !== 0 || e.clientY !== 0);
-    void import('../threads/runtime/runtimeMenu').then((m) => { // ui-guards: allow — a thread's own menu
+    void threadMenus().then((m) => {
       const own = m.runtimeThreadMenu(threadId).filter((i) => !THREADS_ONLY.has(i.label ?? ''));
       const cwd = s?.cwd;
       const sep = { separator: true } as MenuItem;
@@ -155,11 +159,17 @@
         ...own,
         // Always: a lone chat tab has no strip ✕ (only ⌘W).
         sep,
-        { label: 'Close pane', icon: 'x', title: 'The thread keeps running', action: onclose } as MenuItem,
+        { label: 'Close this view', icon: 'x', title: 'The thread keeps running', action: onclose } as MenuItem,
       ];
       if (!isContext && trigger) ctxMenu.showAt(trigger, items);
       else ctxMenu.show(e, items);
     });
+  }
+  const CLOSE_VIEW = 'Close this view (the thread keeps running)';
+  const canEnd = $derived(ws.myRole !== 'viewer' && !!s && !s.archived);
+  /** The same question the menu's End thread… asks. */
+  async function endThread(): Promise<void> {
+    try { await (await threadMenus()).closeThread(threadId); } catch (e) { toastError('Couldn’t end the thread', e); }
   }
   function onDragStart(e: DragEvent): void {
     if (!dragKey) return;
@@ -174,12 +184,13 @@
   class="tpane"
   class:focused
   class:current
+  class:needs={st.key === 'needs-you'}
   aria-label="Thread {s?.title ?? ''}"
   data-testid="thread-pane-{threadId}"
   bind:clientWidth={paneW}
   onpointerdown={() => { if (!focused) onfocus(); }}
 >
-  <header class="tpane-head" class:touch={!viewport.isDesktop} bind:this={headEl}>
+  <header class="tpane-head" class:touch={!viewport.isDesktop} class:quiet-head={showZoom && !maximized && viewport.isDesktop} bind:this={headEl}>
     <PanePhoneRow part="lead" />
     <PaneIdentity state={st} {word} {tight} workspaceId={s?.workspace_id}>
       {#if renaming}
@@ -218,19 +229,11 @@
     </PaneIdentity>
     {#if showFolder && where}<button type="button" class="tpane-where mono" dir="ltr" title="Copy {s?.cwd ?? where}" onclick={() => void copyWithToast(s?.cwd ?? where, 'folder path')}>{where}</button>{/if}
     <span class="grow"></span>
-    {#if showZoom && !narrow}
-      <button
-        type="button"
-        class="icon-btn tpane-zoom"
-        aria-pressed={maximized}
-        onmousedown={(e) => e.stopPropagation()}
-        onclick={() => ws.toggleMaximize(threadId)}
-        title={maximized ? 'Restore layout' : 'Zoom in on this thread'}
-        aria-label={maximized ? 'Restore layout' : 'Zoom in on this thread'}
-      ><Icon name={maximized ? 'minimize' : 'maximize'} size={13} /></button>
-    {/if}
+    {#if !tight && !viewport.navDrawer}<PaneStatus state={st} {word} />{/if}
+    {#if showZoom && !narrow}<PaneZoom id={threadId} noun="thread" />{/if}
     <button type="button" class="icon-btn tpane-more" title="More…" aria-label="More… — {s?.title ?? 'thread'}" aria-haspopup="menu" onclick={openMenu}><Icon name="more" size={13} /></button>
-    {#if showClose && !narrow}<button type="button" class="icon-btn tpane-close" title="Close pane (the thread keeps running)" aria-label="Close pane" onclick={onclose}><Icon name="x" size={12} /></button>{/if}
+    {#if canEnd && (paneW === 0 || paneW >= 320)}<PaneEnd label="End thread — stops its agent; reopen it from History" onend={() => void endThread()} />{/if}
+    {#if showClose && !narrow}<button type="button" class="icon-btn tpane-close" title={CLOSE_VIEW} aria-label={CLOSE_VIEW} onclick={onclose}><Icon name="x" size={12} /></button>{/if}
     <PanePhoneRow part="trail" head={headEl} />
   </header>
   <PanePhoneRow part="below" head={headEl} />
@@ -258,6 +261,9 @@
   .tpane.focused {
     border-color: var(--border-strong);
   }
+  .tpane.needs {
+    border-color: var(--warning);
+  }
   .tpane-head {
     display: flex;
     align-items: center;
@@ -283,7 +289,7 @@
     border: 0;
     background: none;
     font: inherit;
-    font-size: var(--fs-s);
+    font-size: var(--fs-m);
     font-weight: 600;
     color: var(--text);
     text-align: start;
@@ -335,7 +341,6 @@
     flex: 1 1 0;
     min-width: 0;
   }
-  .tpane-zoom,
   .tpane-more,
   .tpane-close {
     flex-shrink: 0;

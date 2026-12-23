@@ -58,7 +58,7 @@
   const ModelPicker = lazyComponent(() => import('../../lib/components/ModelPickerPopover.svelte'));
 
   let {
-    cwd, pickerStart = '', draftKey, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
+    cwd, pickerStart = '', draftKey, defaultOf = null, workspaceId, compact = false, runtimeOnly = false, allowTerminal = false, allowCouncil = true, defaultProvider, rememberScope,
     accessMode = null, onaccess, placeholder, inputLabel = 'Opening prompt for new thread', error = '', onlaunch, onescape, above, below, prefill = null, onprefilled, onpromptchange, onfactory, flows = [],
   }: RuntimeStartComposerProps = $props();
 
@@ -107,10 +107,19 @@
   const stageExtrasByKey = new Map<string, StageAttachments>();
   const canTerminal = $derived(allowTerminal && runtime && !runtimeOnly && !councilOn);
   let hydratedKey = '';
-  $effect(() => hydrateDraft(draftKey));
-  function hydrateDraft(nextKey: string): void {
+  let hydratedOf: string | null = null;
+  $effect(() => hydrateDraft(draftKey, defaultOf));
+  function hydrateDraft(nextKey: string, of: string | null = null): void {
+    const settled = of !== null && of === hydratedOf;
+    hydratedOf = of;
     if (nextKey !== hydratedKey) {
       const prevKey = hydratedKey;
+      // Only the default folder settled: the text being typed moves along.
+      if (settled && prevKey && untrack(() => prompt || files.picked.length || files.pending) && !getTransientComposerDraft(nextKey)) {
+        saveTransientComposerDraft(prevKey, '');
+        hydratedKey = nextKey;
+        return;
+      }
       // Persist outgoing project draft, @file context chips, and attachments to its own key BEFORE switching (#25).
       if (prevKey) {
         // Keep the attachment owner, including any reads still in progress.

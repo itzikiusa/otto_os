@@ -1,6 +1,6 @@
 <script lang="ts">
   import { isImeComposing } from '../../lib/safeNum';
-  // The bottom terminal drawer under the stage (T3): plain project shells in
+  // The folder half of Terminal, under the stage (T3): plain project shells in
   // the thread's folder, as tabs, with New, Split (two side by side) and Kill.
   // Its shells are ordinary shell sessions tagged `meta.threads_terminal`, so
   // they stay out of the thread lists. Lazy: loads when first opened.
@@ -18,12 +18,15 @@
   import { threads } from './threadsStore.svelte';
   import { runtimeThreads } from './runtime/runtimeThreads.svelte';
   import TerminalAddToChat from './TerminalAddToChat.svelte';
+  import TerminalSwitch from './TerminalSwitch.svelte';
   import { projectNameFromCwd } from './threadsHelpers';
 
   interface Props {
     cwd: string | null;
+    /** The focused thread, when it has a shell of its own to switch to. */
+    shellThread?: string | null;
   }
-  let { cwd }: Props = $props();
+  let { cwd, shellThread = null }: Props = $props();
 
   let busy = $state(false);
   let selection = $state('');
@@ -196,7 +199,7 @@
     class="ttd-resize"
     role="separator"
     aria-orientation="horizontal"
-    aria-label="Resize terminal dock"
+    aria-label="Resize terminal"
     title={RESIZE_TITLE}
     use:paneResizer={{
       value: effectiveHeight,
@@ -211,6 +214,7 @@
     }}
   ></div>
   <header class="ttd-bar">
+    <TerminalSwitch threadId={shellThread} shows="folder" />
     <div class="ttd-tabs" role="group" aria-label="Terminals">
       {#each terms as t, i (t.id)}
         {#if renamingId === t.id}
@@ -299,7 +303,7 @@
     <button
       type="button"
       class="icon-btn"
-      aria-label="Hide terminal drawer"
+      aria-label="Hide terminal"
       title="Hide terminal"
       onclick={() => threadsChrome.setTerminal(false)}
     >

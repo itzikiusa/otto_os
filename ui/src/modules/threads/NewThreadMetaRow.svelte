@@ -4,6 +4,7 @@
   import type { Repo } from '../../lib/api/types';
   import Icon from '../../lib/components/Icon.svelte';
   import type { InteractionMode } from '../../lib/providerModels';
+  import { canonicalPath } from './newThreadDefaults';
   import { openBranchMenu, openCheckoutMenu } from './threadGitMenus';
   import { modeLabel } from './threadPickerMenus';
   import { threads } from './threadsStore.svelte';
@@ -58,8 +59,10 @@
 
   // A folder switch can reuse this button while refs are still loading.
   function menuOwner(): () => boolean {
-    const id = repo?.id, path = cleanCwd, choice = newWorktree;
-    return () => repo?.id === id && cleanCwd === path && newWorktree === choice;
+    // The default folder may settle to the repository's own spelling
+    // (/var → /private/var) while the menu is open: still the same place.
+    const id = repo?.id, path = canonicalPath(cleanCwd), choice = newWorktree;
+    return () => repo?.id === id && canonicalPath(cleanCwd) === path && newWorktree === choice;
   }
 </script>
 

@@ -9,7 +9,8 @@ export const threadView = {
     { id: 'needs-you', label: 'Only what needs you' },
     { id: 'select-mode', label: 'Select threads' },
   ],
-  defaultActions: ['new-thread', 'needs-you', 'select-mode'],
+  // Select is in the filter menu; a person who pins it gets its button back.
+  defaultActions: ['new-thread', 'needs-you'],
   views: [
     { id: 'inbox', label: 'All Inbox' },
     { id: 'needs', label: 'Only Needs You' },
@@ -27,9 +28,9 @@ export function applyThreadDefaultView(): (() => void) | undefined {
   // Respect the existing Group by project preference until a default is picked.
   if (!threadView.views.some(({ id }) => id === view)) return;
   threadsChrome.projectGroupingOverride = view === 'grouped';
-  threadsChrome.onlyNeedsYou = view === 'needs';
+  threadsChrome.setStatusFilter(view === 'needs' ? 'needs' : null);
   return () => {
     threadsChrome.projectGroupingOverride = null;
-    threadsChrome.onlyNeedsYou = false;
+    threadsChrome.setStatusFilter(null);
   };
 }

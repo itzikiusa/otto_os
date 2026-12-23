@@ -1,4 +1,4 @@
-// The Agents list's filter menu, and what its button says about the order.
+// The Agents list's filter menu (Select is in it too), and what its button says about the order.
 // Pure: AgentsInbox passes the current choice and what each item does.
 import type { MenuItem } from '../../lib/contextmenu.svelte';
 import type { OrderMode } from '../../lib/stores/sessionOrder';
@@ -20,13 +20,19 @@ export function sortLabel({ grouping, mode, hideThreads }: AgentsSort): string {
 }
 
 export function sortMenuItems(
-  { grouping, mode, hideThreads, needsOnly, canUsage }: AgentsSort & { needsOnly: boolean; canUsage: boolean },
+  { grouping, mode, hideThreads, needsOnly, canUsage, selecting }: AgentsSort & {
+    needsOnly: boolean;
+    canUsage: boolean;
+    /** Select mode is on; null while no listed session can be selected. */
+    selecting: boolean | null;
+  },
   act: {
     setMode: (mode: OrderMode) => void;
     reset: () => void;
     groupBy: (by: SessionGrouping) => void;
     needsOnly: (on: boolean) => void;
     hideThreads: (on: boolean) => void;
+    select: (on: boolean) => void;
   },
 ): MenuItem[] {
   const sort = (to: OrderMode, label: string, title?: string): MenuItem => ({ label: `Sort: ${label}`, title, checked: mode === to, action: () => act.setMode(to) });
@@ -52,5 +58,11 @@ export function sortMenuItems(
     { label: 'Hide threads', checked: hideThreads, title: 'Show only terminal sessions in Agents', action: () => act.hideThreads(!hideThreads) },
     { separator: true },
     ...order,
+    ...(selecting === null ? [] : [
+      { separator: true },
+      selecting
+        ? { label: 'Done selecting', icon: 'check', action: () => act.select(false) }
+        : { label: 'Select sessions', icon: 'square', title: 'Pick sessions to tile, archive or delete', action: () => act.select(true) },
+    ]),
   ];
 }

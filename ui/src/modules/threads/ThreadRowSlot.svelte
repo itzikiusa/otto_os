@@ -82,7 +82,7 @@
 
 <style>
   .row-slot { min-inline-size: 0; flex-shrink: 0; }
-  .placeholder { block-size: calc(var(--row-content) + 2 * var(--row-pad, 6px)); display: block; inline-size: 100%; color: var(--text-dim); text-align: start; font-size: var(--fs-m); padding-inline: var(--sp-4); }
+  .placeholder { block-size: calc(var(--row-content) + 2 * var(--row-pad, 6px)); display: block; inline-size: 100%; color: var(--text-dim); text-align: start; font-size: var(--fs-m); padding-inline: 32px var(--sp-4); }
   /* Match the mounted row before the scroll anchor is measured. */
   @media (min-width: 641px) and (hover: hover) and (pointer: fine) {
     .placeholder[data-spacing="compact"] { --row-pad: var(--sp-2); }

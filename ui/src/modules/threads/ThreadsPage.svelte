@@ -37,7 +37,7 @@
   let setupId = $state<string | null>(null);
   const ThreadPopoverView = lazyComponent(() => import('./ThreadPopover.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import { DetailsCardView, NewThreadStageView, RelatedListView, PullRequestsView, StartRoomView, TerminalDock, ThreadSheetsView } from './threadLazy.svelte';
+  import { GitStepsView, NewThreadStageView, RelatedListView, PullRequestsView, StartRoomView, TerminalDock, ThreadSheetsView } from './threadLazy.svelte';
   import { threadRepos } from './threadRepos.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
   import ThreadSidebar from './ThreadSidebar.svelte';
@@ -47,13 +47,12 @@
   import { useThreadInbox, useThreadRoute } from './threadInboxView.svelte';
   import { historyBrowseState } from './historyBrowseState.svelte';
   import { markThreadControl } from './threadControlTestId';
-  import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
-  import { CARD_RESERVE, cardFloats } from './threadDetails';
+  import ThreadHeaderWhere from './ThreadHeaderWhere.svelte';
   import { relatedPopover } from './relatedPopover.svelte';
   import { threadPrefs } from './runtime/threadPrefs.svelte';
   import { isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
-  import { isThreadSession, projectName } from './threadsHelpers';
+  import { isPlainShellSession, isThreadSession, projectName } from './threadsHelpers';
   import { threadOrigin } from './threadOrigins';
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import { threads, type ThreadsLayoutMode } from './threadsStore.svelte';
@@ -62,13 +61,11 @@
   const remote = $derived(computerPane.forMode('threads'));
   $effect(() => computerPane.watch('threads'));
   onMount(() => () => computerPane.release('threads'));
-  let centerWidth = $state(1000);
   let roomSessionId = $state<string | null>(null);
   useThreadInbox();
   onMount(applyThreadDefaultView);
 
-  // Menus and the floating card read "compact" (a phone or a tablet; the card
-  // also needs a whole reading column beside it, threadDetails.ts). The thread
+  // Menus and the header read "compact" (a phone or a tablet). The thread
   // list and the inspector follow the shared rules instead (ListDetail /
   // DetailPane): a column while there is room, push / a sheet below.
   const compact = $derived(viewport.isPhone || viewport.isTablet);
@@ -80,7 +77,7 @@
 
   // Typing with the on-screen keyboard up: what folds away (threadsTyping.ts).
   // `focusIn` is where the caret is — the composer, the attention dock above
-  // it (a question's answer, a secret), or elsewhere (the terminal drawer).
+  // it (a question's answer, a secret), or elsewhere (the terminal).
   let pageEl = $state<HTMLDivElement | null>(null);
   let focusIn = $state<'composer' | 'dock' | null>(null);
   $effect(() => (pageEl ? trackComposerFocus(pageEl, (f) => (focusIn = f)) : undefined));
@@ -346,7 +343,7 @@
       },
       {
         id: 'threads.toggle.terminal',
-        title: 'Threads: toggle terminal drawer',
+        title: 'Threads: show or hide terminal',
         group: 'Threads',
         run: () => threadsChrome.setTerminal(!threadsChrome.terminalOpen),
       },
@@ -380,6 +377,10 @@
     const cwd = focused?.cwd ?? (showWelcomeStage ? threads.stageCwd : null) ?? ws.current?.root_path ?? null;
     return cwd ? projectName(cwd, ws.current?.name ?? 'Workspace') : (ws.current?.name ?? 'Scratch');
   });
+  /** An agent's own folder is Otto's: its branch says nothing. */
+  const atAgent = $derived(!showWelcomeStage && !!focused && !!personalAgentName(focused.meta as Record<string, unknown> | undefined, focused.title));
+  /** A phone's header holds the title only: the panel's foot says where. */
+  const narrowHeader = $derived(viewport.isPhone || viewport.isShort);
   const crumbTitle = $derived(showWelcomeStage ? 'New thread' : (focused?.title ?? 'Thread'));
   async function renameFocusedThread(): Promise<void> {
     if (!focused) return;
@@ -395,28 +396,16 @@
     focused?.cwd ?? (showWelcomeStage ? threads.stageCwd : null) ?? ws.current?.root_path ?? null,
   );
   const contextRepo = $derived(threadRepos.repoFor(contextCwd, focused?.workspace_id ?? ws.currentId));
-  // Thread details (ThreadDetailsCard): float top-right beside ONE
-  // conversation while the right panel is closed and a whole reading column
-  // is left over (threadDetails.ts `cardFloats`) — the column then centres in
-  // the space left of it (`--thread-card-reserve` on .th-stage), so the card
-  // never covers a message. Anywhere else the card heads the right panel.
-  // Hidden with its ×, remembered on this device; ⋯ › View brings it back.
   const reading = $derived(threadsChrome.reading && !!focused && isRuntimeThread(focused));
-  const cardRoom = $derived(
-    !reading && cardFloats({
-      centerWidth,
-      compact,
-      rightPanel: threads.inspectorOpen || (ui.rightOpenNow && rightPanel.shown === 'page:selection'),
-      panes: showWelcomeStage ? 1 : threads.paneIds.length,
-      altView: !!threadsChrome.stageView,
-    }),
-  );
-  const cardShown = $derived(cardRoom && threadsChrome.cardVisible && !!contextCwd);
-  // The card mounts once the opened thread has painted (its space is already
-  // reserved by the layout rule, so nothing moves when it appears).
-  let cardIdle = $state(false);
-  // Defer first paint once. Re-arming this on every thread switch blinked the card.
-  onMount(() => whenIdle(() => (cardIdle = true), 300));
+  /** ⋯ › View › Thread details: the rows at the panel's foot (folder, context,
+   *  subagents), or one line. With the panel closed it opens with the rows. */
+  function toggleDetails(): void {
+    const shown = threads.inspectorVisible;
+    if (!shown) threads.setInspectorOpen(true);
+    if (shown || !threadsChrome.cardVisible) threadsChrome.toggleCard();
+  }
+  // The folder's terminals sit beside the focused thread's own shell, when it can have one.
+  const shellThread = $derived(focused && !focused.archived && (isRuntimeThread(focused) || (!isPlainShellSession(focused) && !focused.meta?.terminal_thread)) ? focused.id : null);
   let menuBtn = $state<HTMLButtonElement | null>(null);
 
   $effect(() => {
@@ -433,7 +422,7 @@
         threadItems,
         layout: threads.layoutMode, reading,
         terminalOpen: threadsChrome.terminalOpen,
-        cardOn: cardRoom ? threadsChrome.cardVisible : null,
+        cardOn: compact ? null : threads.inspectorVisible && threadsChrome.cardVisible,
         threadId: target?.id ?? null,
         compact, touch: isTouchFirst(),
         // A phone on its side is tablet-wide but still the phone: no hand-off to itself.
@@ -445,7 +434,7 @@
       {
         newThread: () => threads.startNewThread({ workspaceId: ws.currentId }),
         related: (id) => relatedPopover.open(id),
-        toggleCard: () => threadsChrome.toggleCard(),
+        toggleCard: toggleDetails,
         layout: pickLayout,
         toggleReading: target && isRuntimeThread(target) ? () => threadsChrome.setReading(!reading) : undefined,
         toggleTerminal: () => threadsChrome.setTerminal(!threadsChrome.terminalOpen),
@@ -531,14 +520,12 @@
   <PageHeader title="Threads" more={openThreadMenu}>
     {#snippet titleContent()}
       <span class="th-crumbs" data-testid="threads-breadcrumb">
-        <ProjectBadge name={crumbProject} />
-        <span class="th-crumb-project ellipsis" dir="auto">{crumbProject}</span>
-        <span class="th-crumb-sep" aria-hidden="true">/</span>
         {#if focused}
           <button type="button" class="th-crumb-title th-crumb-btn ellipsis" dir="auto" title="{crumbTitle} — click to rename (F2)" onclick={() => void renameFocusedThread()} onkeydown={(e) => { if (e.key === 'F2') { e.preventDefault(); void renameFocusedThread(); } }}>{crumbTitle}</button>
         {:else}
           <span class="th-crumb-title ellipsis" dir="auto">{crumbTitle}</span>
         {/if}
+        {#if !narrowHeader}<ThreadHeaderWhere project={crumbProject} repo={atAgent ? null : contextRepo} />{/if}
       </span>
     {/snippet}
 
@@ -546,6 +533,7 @@
       {#if viewport.isDesktop && pageNav.show && isThreadActionPinned('new-thread')}
         <button type="button" class="btn primary sm" onclick={() => threads.startNewThread({ workspaceId: ws.currentId })}><Icon name="plus" size={14} />New thread</button>
       {/if}
+      {#if !compact && !threadsChrome.stageView && contextRepo}{#key contextRepo.id}<LazyMount lazy={GitStepsView} what="the git steps" quiet props={{ repo: contextRepo, header: true }} />{/key}{/if}
     {/snippet}
   </PageHeader>
 
@@ -562,7 +550,7 @@
         {#snippet list()}
           <ThreadSidebar onstartroom={(sid) => (roomSessionId = sid)} />
         {/snippet}
-        <div class="th-center-col" bind:clientWidth={centerWidth}>
+        <div class="th-center-col">
           {#if threadListError && !(liveThreadIds.length === 0 && showWelcomeStage)}
             <LoadState what="threads" variant="compact" error={threadListError} onretry={retryThreads} />
           {/if}
@@ -573,7 +561,7 @@
               <LoadState what="the related threads menu" variant="compact" loading={!pending.error} error={pending.error} empty onretry={() => pending.retry()} />
             {/if}
           {/if}
-          <div class="th-stage" style:--thread-card-reserve={cardShown ? `${CARD_RESERVE}px` : '0px'}>
+          <div class="th-stage">
             {#if threadListError && liveThreadIds.length === 0 && showWelcomeStage}
               <LoadState what="threads" error={threadListError} empty onretry={retryThreads} />
             {:else if threadsChrome.stageView === 'prs'}
@@ -583,14 +571,9 @@
             {:else}
               <LazyMount lazy={ThreadCanvas} what="the conversation" variant="panel" props={{ reading, onstartroom: (sid: string) => (roomSessionId = sid) }} />
             {/if}
-            {#if cardShown && cardIdle && contextCwd && DetailsCardView.component}
-              <div class="th-card-float">
-                <DetailsCardView.component floating cwd={contextCwd} threadId={focused?.id ?? null} ondismiss={() => threadsChrome.toggleCard()} />
-              </div>
-            {/if}
           </div>
           {#if threadsChrome.terminalOpen}
-            <LazyMount lazy={TerminalDock} what="the terminal" variant="compact" props={{ cwd: contextCwd }} />
+            <LazyMount lazy={TerminalDock} what="the terminal" variant="compact" props={{ cwd: contextCwd, shellThread }} />
           {/if}
         </div>
         {#snippet detail()}
@@ -643,19 +626,9 @@
     font-size: var(--fs-l);
     font-weight: 400;
   }
-  .th-crumb-project {
-    color: var(--text-dim);
-    max-width: 200px;
-  }
-  .th-crumb-sep {
-    color: var(--text-dim);
-  }
   .th-crumb-title { color: var(--text); font-weight: 600; min-width: 0; }
   .th-crumb-btn { border: 0; background: none; padding: 0 2px; border-radius: var(--radius-s); font: inherit; font-weight: 600; color: var(--text); cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   @media (hover: hover) { .th-crumb-btn:hover { background: var(--hover); } } /* never a "selected" look on touch */
-  @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
-    .th-crumbs > :global(.pb), .th-crumb-project, .th-crumb-sep { display: none; }
-  }
   .th-workspace {
     position: relative;
     display: flex;
@@ -672,20 +645,6 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-  }
-  /* While the details card floats, the conversation keeps out of its way. */
-  .th-stage {
-    padding-inline-end: var(--thread-card-reserve, 0px);
-  }
-  .th-card-float {
-    position: absolute;
-    inset-block-start: var(--sp-6);
-    inset-inline-end: 16px;
-    inline-size: calc(var(--thread-card-reserve) - 32px);
-    max-block-size: calc(100% - 2 * var(--sp-6));
-    overflow-y: auto;
-    border-radius: var(--radius-l);
-    z-index: var(--z-sticky);
   }
   .th-center-col {
     flex: 1;

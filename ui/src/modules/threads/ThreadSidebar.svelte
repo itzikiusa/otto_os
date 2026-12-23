@@ -1,17 +1,23 @@
 <script lang="ts">
   import { isImeComposing } from '../../lib/safeNum';
-  // The Threads list pane (a ListPane, design.md §3): "Threads N" with New
-  // thread and ⋯ (Hide · Add project · Pull requests · Settings · Refresh),
-  // one search row (search · project filter), then Working and Pinned,
-  // then one list across projects — needs you, failed, finished unread, then
-  // the most recent (threadInbox.ts) — with workers nested under their lead;
-  // "Group by project" (filter menu) brings back the per-project folders.
+  // The Threads list pane (a ListPane without a header row, design.md §3): one
+  // search row (search · filter · New thread) and the counts, then Pinned, then
+  // every thread under its workspace's heading, newest first: a row keeps its
+  // place, with workers nested under their lead. The search row, counts,
+  // headings and rows are the Agents list's (lib/components/side/Session*).
+  // The filter menu also holds "Group by project" (the per-project folders),
+  // Select, and the pane's other actions; on a phone those are the page's ⋯.
   // Below: the other modules' groups, folded History, and the footer (usage meter; Back while a stage view is open).
   import Icon from '../../lib/components/Icon.svelte';
   import ComputerSelector from '../../lib/components/ComputerSelector.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
+  import SessionCounts from '../../lib/components/side/SessionCounts.svelte';
+  import SessionSearch from '../../lib/components/side/SessionSearch.svelte';
+  import WorkspaceGroup from '../../lib/components/side/WorkspaceGroup.svelte';
+  import { sessionWorkspaceName } from '../../lib/sessionRow';
+  import { agentsInboxState } from '../../lib/stores/agentsInboxState.svelte';
   import { historyOrder, keepHistoryPosition } from './historyPosition';
   import { threadInboxScope } from './historyBrowseState.svelte';
   import { worktreeProjects } from './worktreeProjects.svelte';
@@ -23,7 +29,6 @@
   import type { Repo, Session } from '../../lib/api/types';
   import { personalAgentName } from '../../lib/personalAgentBadges';
   import ThreadRowSlot from './ThreadRowSlot.svelte';
-  import ThreadHistoryBrowser from './ThreadHistoryBrowser.svelte';
   import ThreadSidebarRow from './ThreadSidebarRow.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import ThreadHistoryFold from './ThreadHistoryFold.svelte';
@@ -37,9 +42,11 @@
   import { registry } from '../../lib/commands.svelte';
   import { openAdjacentThread, openNextNeedsYou, THREAD_KEYS, threadNav, threadNeedsYou } from './threadNav.svelte';
   import { flowPresetName, originGroups, threadAncestors, threadOrigin, threadParentId } from './threadOrigins';
-  import { inboxOrder, type FamilyRow } from './threadFamilies';
-  import { filterFolded, inboxClass, inboxScore, inboxSections, observeThreadRows, splitPinnedFamilies, threadInboxClass } from './threadInbox';
-  import { setContext, untrack } from 'svelte';
+  import { byStart, placedRows, type FamilyRow } from './threadFamilies';
+  import { familyCounts, inboxClass, observeThreadRows, splitPinnedFamilies, threadInboxClass, workspaceSections } from './threadInbox';
+  import { getContext, setContext, untrack } from 'svelte';
+  import { LIST_HOST, type ListDetailCtx } from '../../lib/components/side/context';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { inboxLive } from './threadInbox.svelte';
@@ -54,7 +61,7 @@
     projectNameFromCwd,
     sessionBranch,
   } from './threadsHelpers';
-  import { FilterPopover, FolderPickerModal, OriginGroupsView, ProjectGroupsView } from './threadLazy.svelte';
+  import { FilterPopover, FolderPickerModal, HistoryBrowserView, OriginGroupsView, ProjectGroupsView } from './threadLazy.svelte';
   import { threadsChrome } from './threadsChrome.svelte';
   import { buildSidebarLegacyThreadMenu, reviveLegacyThread } from './threadMenu';
   import { pullToRefresh } from '../../lib/pullToRefresh';
@@ -75,13 +82,14 @@
   const searchRepo = $derived(indexRepoFolders(git.repos));
   const worktreeRepo = $derived(git.allRepos.length ? indexRepoFolders([...git.repos, ...git.allRepos]) : searchRepo);
   const onlyNeedsYou = $derived(threadsChrome.onlyNeedsYou);
+  const onlyWorking = $derived(!onlyNeedsYou && threadsChrome.onlyWorking);
+  const statusFilter = $derived(onlyNeedsYou ? 'needs' : onlyWorking ? 'working' : null);
   $effect(() => {
     const wid = ws.currentId;
     return untrack(() => threadRunStates.watch(wid));
   });
-  const hasFilter = $derived(!!search.trim() || threads.projectFilters.length > 0 || onlyNeedsYou);
+  const hasFilter = $derived(!!search.trim() || threads.projectFilters.length > 0 || statusFilter !== null);
   const historyExpanded = $derived(threads.historyExpanded);
-  const workingExpanded = $derived(threads.workingExpanded);
   const foldedFamilies = $derived(threads.foldedFamilies);
   const archivedError = $derived(ws.archivedError);
   const inboxKey = $derived(JSON.stringify([threadInboxScope(ws.currentId), threadSidebarFilters()]));
@@ -120,7 +128,7 @@
   // lookup is O(1) instead of a scan of every session per row.
   const allPool = $derived(new Map([...ws.archivedSessions, ...ws.otherWsSessions, ...ws.sessions].map((s) => [s.id, s] as const)));
   const selection = setupThreadSelection(() => allPool);
-  const toggleNeedsYou = () => (threadsChrome.onlyNeedsYou = !threadsChrome.onlyNeedsYou);
+  const toggleNeedsYou = () => threadsChrome.setStatusFilter(onlyNeedsYou ? null : 'needs');
   const toggleSelection = () => selection.sel.active ? selection.stop() : selection.sel.start();
   const allLiveThreads = $derived([
     ...[...ws.sessions, ...ws.otherWsSessions].filter((s) => !s.archived && (isThreadSession(s, allPool) || s.meta?.source === 'thread_flow')),
@@ -197,7 +205,8 @@
     const factory = threadOrigin(s) === 'factory';
     const lead = factory ? knownThread(threadParentId(s) ?? '') : undefined;
     if (!threads.inProjectFilter(s.cwd) && (!lead || !threads.inProjectFilter(lead.cwd))) return false;
-    if (onlyNeedsYou && classOf(s) !== 'needs' && !threadNeedsYou(s.id)) return false;
+    if (onlyNeedsYou && !needsYou(s)) return false;
+    if (onlyWorking && classOf(s) !== 'working') return false;
     const q = searchQuery;
     if (!q) return true;
     if (s.title.toLowerCase().includes(q) || s.provider.toLowerCase().includes(q) || s.cwd?.toLowerCase().includes(q)) return true;
@@ -220,7 +229,7 @@
     return [...rows.values()];
   });
   const sideGroups = $derived(originGroups(
-    [...allLiveThreads, ...runtimeThreads.rows(true)].filter((s) => !workingIds.has(s.id) && matchesFilters(s)),
+    [...allLiveThreads, ...runtimeThreads.rows(true)].filter((s) => matchesFilters(s)),
   ));
 
   // Pinned on the thread itself (threadMeta): every device shows the same.
@@ -229,7 +238,7 @@
     for (const s of allLiveThreads) byId.set(s.id, s);
     for (const s of ws.archivedSessions) if (s.meta?.source !== 'thread_flow' && isThreadSession(s, allPool)) byId.set(s.id, s);
     return [...byId.values()]
-      .filter((s) => !workingIds.has(s.id) && threadMeta.pinned(s.id) && matchesFilters(s));
+      .filter((s) => threadMeta.pinned(s.id) && matchesFilters(s));
   });
 
   const focusedParents = $derived(threadAncestors(threads.focusedSessionId, (id) => {
@@ -246,45 +255,43 @@
     const hasAgentWork = runtimeThreads.get(s.id)?.background_tasks?.some((t) => t.kind === 'agent' || t.kind === 'swarm') ?? false;
     return threadInboxClass(cls, hasAgentWork);
   }
-  const score = (s: Session): number => inboxScore(classOf(s));
-  // A run at work shows in Factory: its agents never fill the Working fold.
-  const inboxThreads = $derived(allLiveThreads.filter((s) => {
-    if (!matchesFilters(s)) return false;
-    const origin = threadOrigin(s);
-    return origin === 'main' || (origin !== 'factory' && classOf(s) === 'working');
-  }));
-  const cameBack = (s: Session): string => threadMeta.cameBackAt(s);
-  const workingRows = $derived(inboxSections(inboxThreads, classOf, threadParentId, undefined, cameBack, true).working);
-  const workingIds = $derived(new Set(workingRows.map((r) => r.session.id)));
-  const visibleFamilies = $derived(splitPinnedFamilies(filteredLive.filter((s) => !workingIds.has(s.id) && !threads.isSettled(s.id)), pinnedThreads, threadParentId));
-  const pinnedRows = $derived(inboxOrder(visibleFamilies.pinned, () => 0, threadParentId, isFolded, cameBack));
+  const needsYou = (s: Session): boolean => classOf(s) === 'needs' || threadNeedsYou(s.id);
+  // What the two counts above the list say, whatever the filters hide.
+  const counts = $derived(familyCounts(allLiveThreads, threadParentId, needsYou, (s) => classOf(s) === 'working'));
+  // A thread moved to History stays there while it works; the counts include it.
+  const visibleFamilies = $derived(splitPinnedFamilies(filteredLive.filter((s) => !threads.isSettled(s.id)), pinnedThreads, threadParentId));
+  const pinnedRows = $derived(placedRows(visibleFamilies.pinned, threadParentId, isFolded));
   const mainPool = $derived(visibleFamilies.main);
-  const sections = $derived({
-    main: inboxOrder(mainPool, score, threadParentId, isFolded, cameBack),
-    working: filterFolded(workingRows, isFolded),
-  });
-  const visibleWorking = $derived(workingExpanded
-    ? sections.working
-    : sections.working.filter((r) => r.session.id === threads.focusedSessionId || focusedParents.has(r.session.id)));
+  const workspaceLabel = (id: string): string => sessionWorkspaceName(id, ws.workspaceById);
+  const sections = $derived(workspaceSections(mainPool, threadParentId, workspaceLabel, isFolded));
+  const collapsed = $derived(new Set(agentsInboxState.preferences.collapsed));
+  function toggleWorkspace(id: string): void {
+    const next = new Set(collapsed);
+    if (!next.delete(id)) next.add(id);
+    agentsInboxState.patchPreferences({ collapsed: [...next] });
+  }
+  /** A folded workspace still shows the thread in front of you. */
+  const focusRows = (rows: readonly FamilyRow[]): FamilyRow[] =>
+    rows.filter((r) => r.session.id === threads.focusedSessionId || focusedParents.has(r.session.id));
   const grouped = $derived(threads.groupByProject);
 
   // History combines settled + archived daemon threads; build full array only when expanded.
-  function visitHistory(fn: (s: Session, kind: 'settled' | 'archived') => void): void {
+  function visitHistory(fn: (s: Session, kind: 'settled' | 'archived') => void, live = filteredLive): void {
     const seen = new Set<string>();
-    for (const s of filteredLive) if (threads.isSettled(s.id) && !workingIds.has(s.id)) { seen.add(s.id); fn(s, 'settled'); }
+    for (const s of live) if (threads.isSettled(s.id)) { seen.add(s.id); fn(s, 'settled'); }
     for (const s of archived) if (!seen.has(s.id) && isMain(s)) fn(s, 'archived');
   }
   const historyItems = $derived.by(() => {
     if (!historyExpanded) {
       const id = threads.focusedSessionId;
       if (!id) return [];
-      const live = filteredLive.find((s) => s.id === id && threads.isSettled(s.id) && !workingIds.has(s.id));
+      const live = filteredLive.find((s) => s.id === id && threads.isSettled(s.id));
       if (live) return [{ session: live, kind: 'settled' as const }];
       const closed = archived.find((s) => s.id === id && isMain(s));
       return closed ? [{ session: closed, kind: 'archived' as const }] : [];
     }
     const combined: { session: Session; kind: 'settled' | 'archived' }[] = [];
-    visitHistory((session, kind) => combined.push({ session, kind }));
+    visitHistory((session, kind) => combined.push({ session, kind }), [...filteredLive].sort(byStart));
     const list = sidebarBodyEl?.querySelector('[data-testid="threads-history-list"]');
     return ordered(inboxKey, combined, !!list?.matches(':hover, :focus-within'));
   });
@@ -307,9 +314,10 @@
   $effect(() => {
     const request = threadsChrome.threadReveal;
     if (!request || request === appliedReveal) return;
-    if (workingIds.has(request.id)) {
+    const section = sections.find((g) => g.rows.some((r) => r.session.id === request.id));
+    if (section) {
       appliedReveal = request;
-      if (!workingExpanded) threads.setWorkingExpanded(true);
+      if (collapsed.has(section.key)) untrack(() => toggleWorkspace(section.key));
     } else if (historyItems.some((item) => item.session.id === request.id)) {
       appliedReveal = request;
       if (!historyExpanded) threads.setHistoryExpanded(true);
@@ -325,6 +333,17 @@
 
   // The filter popover (lazy; multi-select, pin, per-project options).
   let filterAnchor = $state<HTMLElement | null>(null);
+  let filterActions = $state.raw<MenuItem[]>([]);
+  const host = getContext<ListDetailCtx | null | undefined>(LIST_HOST);
+  function toggleFilter(anchor: HTMLElement): void {
+    if (filterAnchor) { filterAnchor = null; return; }
+    // A phone has them in the page header's ⋯.
+    filterActions = viewport.navDrawer ? [] : [
+      ...paneMenu(),
+      ...(host?.canHide ? [{ label: 'Hide Threads', icon: 'sidebar', hint: '⌘B', action: () => host.hide() }] : []),
+    ];
+    filterAnchor = anchor;
+  }
 
   function showProjectMenu(e: MouseEvent, grp: { key: string; label: string; cwd: string }): void {
     e.preventDefault();
@@ -349,8 +368,8 @@
     ]);
   }
 
-  function newThreadIn(cwd: string | null): void {
-    threads.startNewThread({ workspaceId: ws.currentId, cwd });
+  function newThreadIn(cwd: string | null, workspaceId = ws.currentId): void {
+    threads.startNewThread({ workspaceId, cwd });
     onselect?.();
   }
 
@@ -423,7 +442,7 @@
   let browsing = $state(false);
   const atInboxLimit = $derived(runtimeThreads.liveRows.length + runtimeThreads.closedRows.length >= 500);
 
-  // ⋯: what used to be the top row's and the footer's icon buttons.
+  // The pane's own actions: the filter menu's last rows, a phone's ⋯.
   let syncing = $state(false);
   async function sync(includeGit = true): Promise<void> {
     if (syncing) return;
@@ -452,7 +471,8 @@
     UsageView.prefetch();
     return [
       ...(!isThreadActionPinned('needs-you') ? [{ label: 'Only what needs you', icon: 'hand', checked: onlyNeedsYou, action: toggleNeedsYou }] : []),
-      ...(!isThreadActionPinned('select-mode') && selection.visibleCount > 0 ? [{ label: 'Select threads', icon: 'square', action: selection.startFromMenu }] : []),
+      ...(isThreadActionPinned('select-mode') ? [] : selection.sel.active ? [{ label: 'Done selecting', icon: 'check', action: selection.stop }]
+        : selection.visibleCount > 0 ? [{ label: 'Select threads', icon: 'square', action: selection.startFromMenu }] : []),
       { label: 'Add project…', icon: 'folder', action: () => (addingProject = true) },
       { label: 'Pull requests', icon: 'branch', action: () => { threadsChrome.stageView = 'prs'; onselect?.(); } },
       { label: 'Threads settings…', icon: 'gear', action: () => (threadsChrome.sheet = 'settings') },
@@ -466,7 +486,7 @@
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
   function clearSearch(): void { threads.setSidebarSearch(''); searchInputEl?.focus(); }
-  function clearAllFilters(): void { threads.setSidebarSearch(''); threads.projectFilters = []; threadsChrome.onlyNeedsYou = false; }
+  function clearAllFilters(): void { threads.setSidebarSearch(''); threads.projectFilters = []; threadsChrome.setStatusFilter(null); }
   function onSearchKey(e: KeyboardEvent): void {
     if (e.key === 'Escape') { e.preventDefault(); if (selection.sel.active) selection.stop(); else if (search) clearSearch(); else searchInputEl?.blur(); }
     else if (e.key === 'ArrowDown') { e.preventDefault(); sidebarBodyEl?.querySelector<HTMLElement>('.tr-main')?.focus(); }
@@ -495,9 +515,9 @@
 {/snippet}
 
 {#snippet noMainThreads()}
-  {#if hasFilter && pinnedThreads.length === 0 && sections.working.length === 0 && sideGroups.length === 0 && historyCount === 0}
-    <EmptyState variant="panel" icon="filter" title={onlyNeedsYou ? 'Nothing needs you right now' : 'No threads match'} actionLabel="Clear filters" actionKind="secondary" onaction={clearAllFilters} />
-  {:else if !hasFilter && sections.working.length === 0 && pinnedThreads.length === 0 && sideGroups.length === 0 && historyCount === 0}
+  {#if hasFilter && pinnedThreads.length === 0 && sideGroups.length === 0 && historyCount === 0}
+    <EmptyState variant="panel" icon="filter" title={onlyNeedsYou ? 'Nothing needs you right now' : onlyWorking ? 'Nothing is working right now' : 'No threads match'} actionLabel="Clear filters" actionKind="secondary" onaction={clearAllFilters} />
+  {:else if !hasFilter && pinnedThreads.length === 0 && sideGroups.length === 0 && historyCount === 0}
     <EmptyState variant="panel" title="No threads yet">
       <button type="button" class="btn small ghost" data-testid="threads-empty-new" onclick={() => newThreadIn(null)}>New thread</button>
     </EmptyState>
@@ -520,10 +540,15 @@
 {/snippet}
 
 {#snippet filterNote()}
+  {#if isThreadActionPinned('needs-you')}
+    <SessionCounts {counts} filter={statusFilter} onfilter={(next) => threadsChrome.setStatusFilter(next)} noun="threads" testids={{ needs: 'threads-needs-filter', working: 'threads-working-filter' }} />
+  {/if}
+  {#if threads.projectFilters.length > 0 || statusFilter}
     <div class="th-filter-note">
-      <span class="ellipsis">Showing {[onlyNeedsYou ? 'needs you' : null, threads.projectFilters.length > 0 ? activeFilterLabel : null].filter(Boolean).join(' · ')}</span>
-      <button type="button" class="btn small ghost" data-testid="threads-filter-clear" onclick={() => { threads.projectFilters = []; threadsChrome.onlyNeedsYou = false; }}>Clear</button>
+      <span class="ellipsis">Showing {[onlyNeedsYou ? 'needs you' : onlyWorking ? 'working' : null, threads.projectFilters.length > 0 ? activeFilterLabel : null].filter(Boolean).join(' · ')}</span>
+      <button type="button" class="btn small ghost" data-testid="threads-filter-clear" onclick={() => { threads.projectFilters = []; threadsChrome.setStatusFilter(null); }}>Clear</button>
     </div>
+  {/if}
 {/snippet}
 
 <svelte:window onkeydown={(e) => { if (isPageActive()) selection.onKey(e); }} />
@@ -531,56 +556,37 @@
 <ListPane
   name="Threads"
   count={ownThreads.length}
+  head={false}
   primary={isThreadActionPinned('new-thread') ? { icon: 'plus', label: 'New thread', onclick: () => newThreadIn(null), testid: 'threads-new-btn' } : undefined}
   menu={paneMenu}
   selection={selection.sel.active ? selectionBar : undefined}
-  filterRow={threads.projectFilters.length > 0 || onlyNeedsYou ? filterNote : undefined}
+  filterRow={isThreadActionPinned('needs-you') || threads.projectFilters.length > 0 || statusFilter ? filterNote : undefined}
   rows=".tr-main"
   testid="threads-sidebar"
 >
   {#snippet searchRow()}
-    <div class="side-search th-search">
-      <Icon name="search" size={14} />
-      <input
-        bind:this={searchInputEl}
-        type="search"
-        dir="auto"
-        value={search}
-        oninput={(e) => threads.setSidebarSearch(e.currentTarget.value)}
-        onkeydown={onSearchKey}
-        placeholder="Filter threads…"
-        aria-label="Search threads, branches, projects"
-        data-testid="threads-search"
-      />
-      {#if search}
-        <button type="button" class="icon-btn th-search-clear" aria-label="Clear search" title="Clear search" onclick={clearSearch}><Icon name="x" size={12} /></button>
-      {/if}
-      {#if isThreadActionPinned('needs-you')}
-      <button
-        type="button"
-        class="icon-btn"
-        class:th-on={onlyNeedsYou}
-        aria-pressed={onlyNeedsYou}
-        aria-label="Only what needs you"
-        title={onlyNeedsYou ? 'Showing only threads that need you' : 'Only what needs you'}
-        data-testid="threads-needs-filter"
-        onclick={toggleNeedsYou}
-      ><Icon name="hand" size={14} /></button>
-      {/if}
-      {#if isThreadActionPinned('select-mode') && (selection.sel.active || selection.visibleCount > 0)}
-        <button type="button" class="icon-btn" class:th-on={selection.sel.active} aria-pressed={selection.sel.active} aria-label="Select threads" title={selection.sel.active ? 'Done selecting (Esc)' : 'Select threads'} data-testid="threads-select-toggle" onclick={toggleSelection}>
-          <Icon name={selection.sel.active ? 'check' : 'square'} size={14} />
-        </button>
-      {/if}
-      <ComputerSelector mode="threads" />
-      <button type="button" class="icon-btn" class:th-on={threads.projectFilters.length > 0} aria-haspopup="menu" aria-label="Filter by project: {activeFilterLabel}" title="Filter by project ({activeFilterLabel})" data-testid="threads-project-filter" aria-expanded={!!filterAnchor} onpointerenter={() => FilterPopover.prefetch()} onclick={(e) => (filterAnchor = filterAnchor ? null : e.currentTarget)}>
-        <Icon name="filter" size={14} />
-      </button>
-    </div>
+    <SessionSearch bind:input={searchInputEl} value={search} oninput={(q) => threads.setSidebarSearch(q)} onclear={clearSearch} onkeydown={onSearchKey}
+      placeholder="Find a thread" label="Search threads, branches, projects" testid="threads-search"
+      filter={{ label: `Filter and select: ${activeFilterLabel}`, title: `Filter and select: ${activeFilterLabel}`, testid: 'threads-project-filter', on: threads.projectFilters.length > 0,
+        expanded: !!filterAnchor, onhover: () => FilterPopover.prefetch(), onclick: (e) => toggleFilter(e.currentTarget) }}>
+      {#snippet tools()}
+        {#if isThreadActionPinned('select-mode') && (selection.sel.active || selection.visibleCount > 0)}
+          <button type="button" class="icon-btn" class:on={selection.sel.active} aria-pressed={selection.sel.active} aria-label="Select threads" title={selection.sel.active ? 'Done selecting (Esc)' : 'Select threads'} data-testid="threads-select-toggle" onclick={toggleSelection}>
+            <Icon name={selection.sel.active ? 'check' : 'square'} size={14} />
+          </button>
+        {/if}
+        <ComputerSelector mode="threads" />
+      {/snippet}
+      {#snippet after()}
+        {#if !viewport.navDrawer && isThreadActionPinned('new-thread')}
+          <button type="button" class="icon-btn" aria-label="New thread" title="New thread" data-testid="threads-new-btn" onclick={() => newThreadIn(null)}><Icon name="plus" size={16} /></button>
+        {/if}
+      {/snippet}
+    </SessionSearch>
   {/snippet}
   {#snippet footer()}<ThreadSidebarFooter />{/snippet}
 
-  <!-- Working and Pinned sit right at the top of the list; History stays pinned above the footer. -->
+  <!-- Pinned sits at the top of the list; History stays pinned above the footer. -->
   <div class="th-body" bind:this={sidebarBodyEl}>
   {#if atInboxLimit}
     <button type="button" class="btn small ghost" data-testid="threads-browse-all" onclick={() => (browsing = true)}>Search all threads…</button>
@@ -589,14 +595,6 @@
     {#if ws.otherWsStale}
       <LoadState variant="compact" what="other workspaces" loading={syncing} error="Status may be stale." onretry={() => void sync(false)} />
     {/if}
-    {#if sections.working.length > 0}
-      <InboxFold label="Working" ariaLabel="Working threads" count={workingRows.filter((r) => !r.child).length} expanded={workingExpanded} testid="threads-working-toggle" ontoggle={() => threads.setWorkingExpanded(!workingExpanded)}>
-        <div class="th-list" data-testid="threads-working-list">
-          {@render familyRows(visibleWorking)}
-        </div>
-      </InboxFold>
-    {/if}
-
     {#if pinnedThreads.length > 0}
       <InboxFold label="Pinned" ariaLabel="Pinned threads">
         <div class="th-list" data-testid="threads-pinned-list">
@@ -614,8 +612,6 @@
           live: ownThreads,
           mainPool,
           folderLabel,
-          score,
-          cameBack,
           empty: noMainThreads,
           isFolded,
           rows: familyRows,
@@ -628,9 +624,15 @@
           onselect,
         }}
       />
-    {:else if sections.main.length}
-      <div class="th-list" data-testid="threads-active-list">
-        {@render familyRows(sections.main)}
+    {:else if sections.length}
+      <div class="th-list th-workspaces" data-testid="threads-active-list">
+        {#each sections as g (g.key)}
+          {@const open = hasFilter || !collapsed.has(g.key)}
+          <WorkspaceGroup name={g.label} count={g.count} expanded={open} testid={`threads-workspace-${g.key}`} ontoggle={hasFilter ? undefined : () => toggleWorkspace(g.key)}
+            newLabel="New thread in {g.label}" onnew={() => newThreadIn(null, g.key || null)}>
+            <div class="th-list">{@render familyRows(open ? g.rows : focusRows(g.rows))}</div>
+          </WorkspaceGroup>
+        {/each}
       </div>
     {:else}
       {@render noMainThreads()}
@@ -643,6 +645,7 @@
         variant="compact"
         props={{
           groups: sideGroups,
+          filtering: onlyWorking,
           onrowclick: handleRowClick,
           onreopen: (sess: Session, beside: boolean) => readHistory(sess, beside),
           onmenu: showThreadMenu,
@@ -670,12 +673,12 @@
 </ListPane>
 
 {#if browsing}
-  <ThreadHistoryBrowser onclose={() => (browsing = false)} {onselect} />
+  <LazyMount lazy={HistoryBrowserView} what="the thread search" quiet onerror={() => (browsing = false)} props={{ onclose: () => (browsing = false), onselect }} />
 {/if}
 
 {#if filterAnchor}
   <LazyMount lazy={FilterPopover} what="project filters" quiet onerror={() => (filterAnchor = null)} props={{
-    anchor: filterAnchor, projects: projectOptions, homePath,
+    anchor: filterAnchor, projects: projectOptions, homePath, actions: filterActions,
     onclose: () => (filterAnchor = null), onsettings: showProjectMenu,
   }} />
 {/if}
@@ -692,17 +695,13 @@
 {/if}
 
 <style>
-  /* The pane's one search row: a field with the project filter at its end. */
   .th-selection { display: contents; }
-  .th-search { margin-block-start: var(--sp-3); }
-  .th-on { background: var(--sel-fill); color: var(--text); }
-  .th-search input[type='search']::-webkit-search-cancel-button { display: none; }
   .th-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-inline: 14px 8px; font-size: var(--fs-s); color: var(--text-dim); flex-shrink: 0; }
-  /* The pane body scrolls nothing itself: the inbox (with Pinned & Working at the top) scrolls, History stays pinned at the bottom. */
+  /* The pane body scrolls nothing itself: the inbox (with Pinned at the top) scrolls, History stays pinned at the bottom. */
   .th-body { --side-bg: var(--bg-sidebar); user-select: none; block-size: 100%; min-height: 0; display: flex; flex-direction: column; }
   .th-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-anchor: none; scrollbar-gutter: stable; padding-block: var(--sp-2) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-5); }
   .th-list { display: flex; flex-direction: column; gap: 2px; }
-  .th-search-clear { flex-shrink: 0; }
+  .th-workspaces { gap: var(--sp-4); }
   @media (pointer: coarse) {
     .th-scroll [data-testid='threads-empty-new'] { min-block-size: calc(var(--hit-min) + 8px); }
   }

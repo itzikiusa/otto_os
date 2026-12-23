@@ -145,7 +145,7 @@
           ? { text: 'Failed', tone: 'err' }
           : null,
   );
-  // The terminal drawer lives in the store so the page's top bar can drive
+  // Whether the terminal shows lives in the store so the page's top bar can drive
   // the focused pane (single view has no pane header of its own).
   const showTerminal = $derived(!archived && threads.isTerminalOpen(paneId));
   // A runtime thread has no terminal of its own: its drawer is a plain shell in
@@ -286,11 +286,7 @@
     const zoomItem: MenuItem[] = ontogglezoom
       ? [{ label: zoomed ? 'Restore split' : 'Zoom pane', icon: zoomed ? 'minimize' : 'maximize', action: ontogglezoom }]
       : [];
-    const term: MenuItem[] =
-      !archived && narrow && !terminalThread && !isPlainShellSession(session)
-        ? [{ label: showTerminal ? 'Hide terminal drawer' : 'Terminal drawer', icon: 'terminal', action: toggleTerminal }]
-        : [];
-    const prefix = [...zoomItem, ...swapItems, ...term];
+    const prefix = [...zoomItem, ...swapItems];
     const sep: MenuItem[] = prefix.length ? [{ separator: true }] : [];
     if (runtime) {
       const ev = { preventDefault() {}, stopPropagation() {}, currentTarget: e.currentTarget, type: e.type, detail: e.detail, clientX: e.clientX, clientY: e.clientY } as unknown as MouseEvent;
@@ -404,8 +400,8 @@
             class="icon-btn"
             class:active={showTerminal}
             aria-pressed={showTerminal}
-            aria-label={showTerminal ? 'Hide terminal drawer' : 'Show terminal drawer'}
-            title="Terminal drawer"
+            aria-label={showTerminal ? 'Hide terminal' : 'Show terminal'}
+            title={showTerminal ? 'Hide terminal' : 'Show terminal'}
             data-testid="pane-terminal-btn-{paneId}"
             onclick={toggleTerminal}
           >
@@ -503,12 +499,13 @@
   {/if}
 
   {#if showTerminal && runtime && TerminalDrawerView.component}
-    {#if runtimeShell}<TerminalDrawerView.component sessionId={runtimeShell.id} title={runtime.title} onclose={toggleTerminal} threadId={runtime.id} />{/if}
+    {#if runtimeShell}<TerminalDrawerView.component sessionId={runtimeShell.id} title={runtime.title} onclose={toggleTerminal} threadId={runtime.id} {paneId} />{/if}
   {:else if showTerminal && session && !terminalThread && !isPlainShellSession(session) && TerminalDrawerView.component}
     <TerminalDrawerView.component
       sessionId={paneId}
       title={session.title}
       onclose={toggleTerminal}
+      {paneId}
     />
   {/if}
 </article>

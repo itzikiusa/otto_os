@@ -43,7 +43,7 @@
   import { isTermParked } from '../../lib/components/termPark';
   import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import { buildRepoPathMap, findRepoByPath, sessionMatcher, sessionBranch, sessionWorkspaceName } from './agentsInbox';
-  import { agentsInboxState } from './agentsInboxState.svelte';
+  import { agentsInboxState } from '../../lib/stores/agentsInboxState.svelte';
   import { startThreadFeeds } from './threadFeeds.svelte';
 
   let { onequalize, routedTile }: {
@@ -54,7 +54,11 @@
   const MAX_LIVE_TILES = MAX_PANES;
   const TILE_SCROLLBACK = EMBED_SCROLLBACK;
 
-  const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
+  // All workspaces selected above the list: their sessions are tiles too.
+  $effect(() => {
+    if (ws.multiWorkspaceScope && !ws.otherWsLoaded) untrack(() => void ws.refreshOtherSessions());
+  });
+  const allOrdered = $derived(applyTileOrder([...ws.mainSessions, ...(ws.multiWorkspaceScope ? ws.otherAgentSessions : []), ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder));
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
   let threadFilters = $state.raw<Awaited<ReturnType<typeof startThreadFeeds>> | null>(null);
   $effect(() => {
@@ -93,6 +97,15 @@
       return idMatch || matchesText(session);
     });
   });
+  // The focus of another workspace's tile ends with the tile, and with this view.
+  $effect(() => {
+    if (ws.guestId && !ordered.some((s) => s.id === ws.guestId)) ws.guestId = null;
+  });
+  onDestroy(() => (ws.guestId = null));
+  // One text size: a narrow tile fits 80 columns with smaller text, and the wide one follows.
+  let fitted = $state<Record<string, number>>({});
+  const maxFont = $derived(Math.min(Infinity, ...ordered.map((s) => (mountedIds.has(s.id) ? fitted[s.id] ?? Infinity : Infinity))));
+  const fontFit = (id: string) => ({ maxFont, onfontfit: (px: number) => { if (untrack(() => fitted[id]) !== px) fitted[id] = px; } });
   function clearFilters(): void {
     agentsInboxState.query = '';
     ws.statusFilter = null;
@@ -465,7 +478,7 @@
     pinned.add(id);
     pinned = new Set(pinned);
     savePinned();
-    ws.openSession(id);
+    ws.focusTile(id);
   }
   function unpinTile(id: string): void {
     if (!pinned.delete(id)) return;
@@ -476,7 +489,12 @@
     e.preventDefault();
     ctxMenu.show(e, [
       { label: 'Attach terminal', icon: 'terminal', action: () => attach(id) },
-      { label: 'Open in tabbed view', icon: 'square', action: () => { ws.setViewMode('tabs'); ws.openSession(id); } },
+      { label: 'Open on its own', icon: 'square', action: () => {
+        ws.setViewMode('tabs');
+        const other = ws.getSession(id) ? null : ws.getAnySession(id);
+        if (other) void ws.openInWorkspace(other.workspace_id, id);
+        else ws.openSession(id);
+      } },
       { separator: true },
       { label: 'Archive', icon: 'archive', action: () => void ws.requestArchive(id) },
       { label: 'Delete…', icon: 'trash', danger: true, action: () => void ws.requestDeleteSession(id) },
@@ -499,7 +517,7 @@
       if (!next || next.id === ws.activeSessionId) return;
       e.preventDefault();
       e.stopPropagation();
-      ws.openSession(next.id);
+      ws.focusTile(next.id);
       gridEl?.querySelector<HTMLElement>(`.tile-slot[data-tile-id="${CSS.escape(next.id)}"]`)?.scrollIntoView({ block: 'nearest' });
     };
     window.addEventListener('keydown', onKey, { capture: true });
@@ -542,8 +560,9 @@
           focused={true}
           showClose={false}
           showZoom={true}
-          onfocus={() => ws.openSession(maxed.id)}
+          onfocus={() => ws.focusTile(maxed.id)}
           onclosepane={() => {}}
+          onend={() => void ws.requestCloseTab(maxed.id)}
         />
       {/if}
     {/key}
@@ -610,8 +629,10 @@
             dragKey={s.id}
             onunpin={pinned.has(s.id) ? () => unpinTile(s.id) : undefined}
             ondragpane={(phase) => (tileDragId = phase === 'start' ? s.id : null)}
-            onfocus={() => ws.openSession(s.id)}
+            onfocus={() => ws.focusTile(s.id)}
+            fontFit={fontFit(s.id)}
             onclosepane={() => {}}
+            onend={() => void ws.requestCloseTab(s.id)}
           />
         {:else}
           <!-- Lightweight placeholder: no terminal, no WebSocket, no resume. -->
@@ -632,7 +653,7 @@
               <StatusDot state={tileState(s)} />
               <span class="ph-title" title={s.title ?? s.id}>{s.title ?? s.id}</span>
               <PaneWorkspace id={s.workspace_id} />
-              {#if s.last_active_at}<span class="ph-age">{rel(s.last_active_at, { compact: true })}</span>{/if}
+              {#if s.last_active_at}<span class="ph-age">{rel(s.last_active_at, { compact: true, long: true })}</span>{/if}
               <Badge label={s.provider ?? '?'} />
             </span>
             <span class="ph-body">
@@ -704,7 +725,7 @@
   .tile-placeholder { display: flex; flex-direction: column; min-width: 0; min-height: 0; width: 100%; padding: 0; text-align: start; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; background: var(--term-bg); color: var(--text); cursor: pointer; transition: border-color var(--dur-fast) ease-out; contain: layout style; }
   .tile-placeholder:hover { border-color: var(--accent-line-strong); }
   .ph-head { display: flex; align-items: center; gap: 8px; block-size: 30px; inline-size: 100%; padding-block: 0; padding-inline: 10px 8px; background: var(--surface); border-block-end: 1px solid var(--separator); flex-shrink: 0; }
-  .ph-title { flex: 1; min-width: 0; font-size: var(--fs-s); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ph-title { flex: 1; min-width: 0; font-size: var(--fs-m); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .ph-age { font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .ph-body { flex: 1; min-height: 0; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--text-dim); }
   .ph-cta { font-size: var(--fs-s); font-weight: 600; color: var(--text); }

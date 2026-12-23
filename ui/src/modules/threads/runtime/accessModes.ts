@@ -9,7 +9,7 @@ import type { MenuItem } from '../../../lib/contextmenu.svelte';
 import type { RuntimeAccessMode } from '../../../lib/api/types';
 
 export const ACCESS: Record<RuntimeAccessMode, { label: string; description: string; icon: IconName }> = {
-  'approval-required': { label: 'Supervised', description: 'Ask before commands and file changes.', icon: 'lock' },
+  'approval-required': { label: 'Asks before acting', description: 'Ask before commands and file changes.', icon: 'lock' },
   'auto-accept-edits': { label: 'Auto-accept edits', description: 'Auto-approve edits, ask before other actions.', icon: 'edit' },
   'full-access': { label: 'Full access', description: 'Allow commands and edits without prompts.', icon: 'shieldOff' },
 };

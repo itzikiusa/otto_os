@@ -12,6 +12,7 @@ import type {
   TurnItemStatus,
 } from '../../../lib/api/types';
 import { plural } from '../../../lib/plural.ts';
+import { elapsedText } from '../../../lib/durationText.ts';
 import { getItemsDelta, getItemsRev, getItemsTaskRev } from './projection.ts';
 import { subagentChildren, workLabel } from './timeline.ts';
 import { perfCount } from '../../../lib/perfCount.ts';
@@ -709,18 +710,12 @@ export function backgroundStripText(tasks: readonly AgentTask[]): string {
   return `${tasks.length} background tasks`;
 }
 
-/** "12s", "4m 5s", "1h 2m" from a start to an end (or `nowMs`); null without a start. */
+/** "12 s", "4 min 5 s", "1 h 2 min" from a start to an end (or `nowMs`); null without a start. */
 export function taskElapsed(
   t: Pick<AgentTask, 'startedAt' | 'endedAt'>,
   nowMs: number,
 ): string | null {
   if (!t.startedAt) return null;
-  const s = Math.max(
-    0,
-    Math.floor(((t.endedAt ? Date.parse(t.endedAt) : nowMs) - Date.parse(t.startedAt)) / 1000),
-  );
-  if (!Number.isFinite(s)) return null;
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  const ms = (t.endedAt ? Date.parse(t.endedAt) : nowMs) - Date.parse(t.startedAt);
+  return Number.isFinite(ms) ? elapsedText(ms) : null;
 }

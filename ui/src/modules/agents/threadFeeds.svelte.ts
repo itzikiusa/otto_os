@@ -4,6 +4,8 @@
 // reconnect's resync keep it current. A failed read is retried by the next
 // caller, and an identity change (sign-out / sign-in) reads again.
 import { getToken } from '../../lib/api/client';
+import type { Session } from '../../lib/api/types';
+import type { WaitingRequest } from '../../lib/sessionRow';
 
 type Modules = [
   typeof import('../threads/runtime/runtimeThreads.svelte'), // ui-guards: allow — the inbox lists the Threads store's rows (one store)
@@ -22,6 +24,16 @@ export function ensurePendingKinds(id: string): void {
 
 export function pendingKinds(id: string): string[] {
   return live?.kindsOf(id) ?? [];
+}
+
+/** What a thread's row can say about itself: the request it waits on
+ *  (lib/sessionRow.ts `sessionWants`), what it does and since when. */
+export function threadNow(s: Session): { request: WaitingRequest | null; doing: string | null; since: number | null } {
+  return {
+    request: live?.requestOf(s.id) ?? null,
+    doing: live?.doingOf(s.id) ?? null,
+    since: live?.workingSince(s.id, s.meta as Record<string, unknown> | null) ?? null,
+  };
 }
 
 let mods: Promise<Modules> | null = null;

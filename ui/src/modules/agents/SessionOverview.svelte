@@ -106,7 +106,7 @@
         loading={sessionUsage.workspaceLoad[usageWs] === 'loading'}
         empty={!usageAt && sessionUsage.workspaceLoad[usageWs] !== 'ready'}
         onretry={() => void sessionUsage.loadWorkspace(usageWs, true)}>
-        <p>{usageAt ? 'Current workspace cost · Last 30 days · Read ' + rel(usageAt) + ' · Missing costs are unknown.' : 'Usage tracking is unavailable.'}</p>
+        <p>{usageAt ? 'Current workspace cost · Last 30 days · Read ' + rel(usageAt, { long: true }) + ' · Missing costs are unknown.' : 'Usage tracking is unavailable.'}</p>
       </LoadState>
     {/if}
     {#if rows.length > 1}<SharedEdits {rows} {onopen} {onclose} />{/if}
@@ -122,7 +122,7 @@
           <button type="button" class="entry" onclick={() => openSession(s)}>
             <span class="details">
               <strong dir="auto">{s.title}</strong>
-              <span>{row.workspace} · {typeof s.meta?.nested_provider === "string" ? s.meta.nested_provider : s.provider} · Last activity {rel(s.last_active_at)}</span>
+              <span>{row.workspace} · {typeof s.meta?.nested_provider === "string" ? s.meta.nested_provider : s.provider} · Last activity {rel(s.last_active_at, { long: true })}</span>
               {#if row.parentTitle}<span>Delegated by {row.parentTitle}</span>{/if}
             </span>
             <span class="details state">
@@ -143,7 +143,7 @@
   .overview { color: var(--text-dim); font-size: var(--fs-s); }
   .filters { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
   .filters span { margin-inline-end: auto; }
-  [aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); }
+  [aria-pressed='true'] { background: var(--sel-fill); color: var(--text); box-shadow: var(--sel-edge); }
   p { margin-block: var(--sp-2); }
   .sessions { margin-block-start: var(--sp-3); }
   .entry { display: flex; justify-content: space-between; inline-size: 100%; gap: var(--sp-3); padding: var(--sp-3) var(--sp-2); font: inherit; color: inherit; background: transparent; border: 0; border-block-start: 1px solid var(--separator); text-align: start; cursor: pointer; }

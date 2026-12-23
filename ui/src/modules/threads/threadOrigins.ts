@@ -7,10 +7,10 @@
 // a Factory run ("Factory runs", its lead with its agents under it): Factory is
 // where a run is followed. Pure — unit-tested in
 // unit/threadsOrigins.test.ts.
-import { getCollator } from '../../lib/intlCache.ts';
 import type { Session } from '../../lib/api/types';
 import { isFlowRootSession } from '../../lib/factoryRuns.ts';
 import { BACKGROUND_SOURCES, delegatedParentId } from '../../lib/stores/sessionBuckets';
+import { byStart } from './threadFamilies';
 
 /** `meta.source` of threads embedded in another module (lib/runtimeThreadPort.ts):
  *  they belong to that module, not the Threads list. Together with
@@ -67,13 +67,14 @@ export function threadOrigin(s: Session): ThreadOrigin {
 export interface OriginGroup {
   key: string;
   label: string;
-  /** Newest activity first. */
+  /** Newest started first: activity moves none of them. */
   items: Session[];
   /** Its threads nest (a run's agents under its lead) and it counts the top ones. */
   nested?: boolean;
 }
 
-const byRecent = (a: Session, b: Session): number => getCollator().compare(b.last_active_at, a.last_active_at);
+/** The helper groups' order, so none jumps when its thread is the latest to act. */
+const HELPER_ORDER = ['Pull requests', 'Connections', 'Helpers'];
 
 /** The folded groups for the non-main threads of `list`: "Factory runs", then
  *  "Agent runs", then one group per helper label. Empty groups are left out. */
@@ -96,9 +97,12 @@ export function originGroups(list: readonly Session[]): OriginGroup[] {
     }
   }
   const out: OriginGroup[] = [];
-  if (factory.length) out.push({ key: 'factory-runs', label: 'Factory runs', items: factory.sort(byRecent), nested: true });
-  if (runs.length) out.push({ key: 'agent-runs', label: 'Agent runs', items: runs.sort(byRecent) });
-  for (const [label, items] of helpers) out.push({ key: `helpers-${label.toLowerCase().replace(/\s+/g, '-')}`, label, items: items.sort(byRecent) });
+  if (factory.length) out.push({ key: 'factory-runs', label: 'Factory runs', items: factory.sort(byStart), nested: true });
+  if (runs.length) out.push({ key: 'agent-runs', label: 'Agent runs', items: runs.sort(byStart) });
+  for (const label of HELPER_ORDER) {
+    const items = helpers.get(label);
+    if (items) out.push({ key: `helpers-${label.toLowerCase().replace(/\s+/g, '-')}`, label, items: items.sort(byStart) });
+  }
   return out;
 }
 

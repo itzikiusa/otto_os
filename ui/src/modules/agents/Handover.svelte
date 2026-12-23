@@ -208,13 +208,12 @@
     </p>
 
     <!-- Target: new vs existing -->
-    <div class="seg" role="group" aria-label="Hand over to">
-      <button class="seg-btn" class:active={mode === 'new'} aria-pressed={mode === 'new'} onclick={() => (mode = 'new')}>
+    <div class="segmented wide" role="group" aria-label="Hand over to">
+      <button type="button" aria-pressed={mode === 'new'} onclick={() => (mode = 'new')}>
         New agent
       </button>
       <button
-        class="seg-btn"
-        class:active={mode === 'existing'}
+        type="button"
         aria-pressed={mode === 'existing'}
         disabled={otherAgents.length === 0}
         title={otherAgents.length === 0 ? 'No other agents in this workspace' : ''}
@@ -374,43 +373,13 @@
     padding: 6px 8px;
   }
 
-  /* Segmented control: new vs existing target */
-  .seg {
-    display: flex;
-    gap: 4px;
-    padding: 2px;
-    margin-bottom: 12px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-  }
-  .seg-btn {
-    flex: 1;
-    padding: 6px 10px;
-    border: none;
-    border-radius: var(--radius-s);
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-s);
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .seg-btn:focus-visible,
+  .wide { display: flex; margin-block-end: var(--sp-5); }
+  .wide > button { flex: 1; min-inline-size: 0; }
   .provider-card:focus-visible,
   .agent-row:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
-  .seg-btn.active {
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: var(--glass-shadow);
-  }
-  .seg-btn:disabled {
-    opacity: var(--disabled-opacity);
-    cursor: not-allowed;
-  }
-
   .provider-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));

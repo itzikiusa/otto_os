@@ -2,6 +2,7 @@
 // Pure so every state transition is covered by unit tests (unit/runtimeLiveSyncAndScroll.test.ts).
 
 import type { TurnItem } from '../../../lib/api/types';
+import { elapsedText } from '../../../lib/durationText.ts';
 import type { AgentTask } from './agentTasks';
 import type { RuntimeProjection } from './projection';
 import { latestTurn, toolWords } from './timeline';
@@ -21,18 +22,9 @@ export type LiveFooterState =
       detail: string;
     };
 
-/** Format elapsed seconds as `0s`, `14s`, `2m 08s`, or `1h 04m`. */
+/** Elapsed seconds as "0 s", "14 s", "2 min 8 s" or "1 h 4 min". */
 export function formatLiveElapsed(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) {
-    const m = Math.floor(s / 60);
-    const rem = String(s % 60).padStart(2, '0');
-    return `${m}m ${rem}s`;
-  }
-  const h = Math.floor(s / 3600);
-  const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
-  return `${h}h ${m}m`;
+  return elapsedText(seconds * 1000);
 }
 
 function itemActivity(item: TurnItem): string | null {

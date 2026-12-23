@@ -300,9 +300,9 @@
     if (diff <= 0) return 'expired';
     const h = Math.floor(diff / 3_600_000);
     const m = Math.floor((diff % 3_600_000) / 60_000);
-    if (h >= 24) return `expires in ~${Math.ceil(h / 24)}d`;
-    if (h > 0) return `expires in ${h}h ${m}m`;
-    return `expires in ${m}m`;
+    if (h >= 24) return `expires in ~${Math.ceil(h / 24)} d`;
+    if (h > 0) return `expires in ${h} h ${m} min`;
+    return `expires in ${m} min`;
   }
 
   // Plain share TTL options (max 24h per base design).

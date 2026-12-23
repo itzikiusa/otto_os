@@ -1,6 +1,7 @@
-// The Threads sidebar's inbox order inside a project: needs-you first, then
-// working, then failed, then most recent (a family by its most urgent member) — and threads that belong to a thread (a linked
-// child, a delegated worker, a council's seats) nested under it, foldable.
+// Threads that belong to a thread (a linked child, a delegated worker, a
+// council's seats) nested under it, foldable. `placedRows` is the sidebar's
+// order: newest started first, never moved by a state. `inboxOrder` takes any
+// score (a family then goes by its best member), for the Agents list's sorts.
 // A child whose parent is not in the list (closed, archived, filtered out)
 // still shows at the top level, marked detached. Pure
 // (unit/threadsChildren.test.ts).
@@ -78,6 +79,25 @@ export function inboxOrder(
   // Malformed cyclic parent links should still leave the sessions reachable.
   for (const s of sorted) if (!rooted.has(s.id)) out.push({ session: s, child: false, kids: [], detached: true });
   return out;
+}
+
+/** The time that never changes: what every list that keeps its rows in place sorts by. */
+export const createdAt = (s: Session): string => s.created_at ?? '';
+
+/** Newest started first, then by id, whatever order the list came in. */
+export function byStart(a: Session, b: Session): number {
+  const at = createdAt(a), bt = createdAt(b);
+  return bt > at ? 1 : bt < at ? -1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** Families in the order they were started. Nothing about a thread's state or
+ *  activity is read, so no row moves when an agent starts, stops or asks. */
+export function placedRows(
+  list: readonly Session[],
+  parentOf: (s: Session) => string | null,
+  folded?: (id: string) => boolean,
+): FamilyRow[] {
+  return inboxOrder([...list].sort(byStart), () => 0, parentOf, folded, createdAt);
 }
 
 /** Follow focus only until the person explicitly sets a fold's state. */

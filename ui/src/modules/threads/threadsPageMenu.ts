@@ -1,5 +1,5 @@
 // The Threads toolbar's ⋯ menu: the focused thread's actions, then the page's
-// view toggles (terminal drawer, project card, layout). The toolbar keeps
+// view toggles (terminal, layout). The toolbar keeps
 // four controls — sidebar, the breadcrumb, right panel, ⋯ — so the
 // conversation stays the loudest thing on screen (T3 Code's header).
 // Back / Forward stay on ⌘⇧← / ⌘⇧→, the shell's own buttons and ⌘K.
@@ -7,7 +7,8 @@
 // It holds only what has no other home: Pin, Open beside and Move to History
 // stay on the sidebar row (its hover buttons and ⋯), New thread is the
 // sidebar's pencil and ⌘T while the sidebar shows, and there is ONE terminal
-// entry (the thread's own drawer, or the page's while that one is open).
+// entry (the thread's own shell, or the folder's while that one is open;
+// TerminalSwitch moves between them).
 // Layout lives in a View submenu, with the per-device thread prefs
 // (threadPrefs.svelte.ts: tool-call visibility, what Enter does while the
 // agent works); a phone
@@ -18,7 +19,7 @@ import type { ToolVisibility } from './runtime/workLog';
 import type { ThreadsLayoutMode } from './threadsStore.svelte';
 
 export const RELATED_LABEL = 'Send to another thread…';
-export const TERMINAL_LABEL = 'Terminal drawer';
+export const TERMINAL_LABEL = 'Terminal';
 
 /** Thread items the sidebar row already offers (runtimeMenu.ts, threadMenu.ts). */
 const ROW_ONLY = new Set([
@@ -29,7 +30,7 @@ const ROW_ONLY = new Set([
 const NOT_COMPACT = new Set(['Open with parent in Split', 'Open side by side']);
 const PHONE_HANDOFF = 'Continue on phone…';
 
-const isTerminal = (i: MenuItem): boolean => !!i.label && /terminal drawer/i.test(i.label);
+const isTerminal = (i: MenuItem): boolean => !!i.label && i.label === TERMINAL_LABEL;
 
 export interface PageMenuState {
   /** A touch screen (no hover): the minimap rail's ticks are too small to tap,
@@ -39,9 +40,9 @@ export interface PageMenuState {
   threadItems: MenuItem[];
   layout: ThreadsLayoutMode;
   reading?: boolean;
-  /** The page's terminal drawer (under the stage). */
+  /** The folder's terminals show (under the stage). */
   terminalOpen: boolean;
-  /** Null where the card can't show (phone / tablet: it heads the right panel). */
+  /** The panel shows the thread's details as rows; null on a phone / tablet. */
   cardOn: boolean | null;
   /** The focused thread, for "Related threads…"; null on the stage. */
   threadId: string | null;
@@ -108,7 +109,7 @@ export function threadsPageMenu(s: PageMenuState, act: PageMenuActions): MenuIte
   return thread.length ? [...thread, { separator: true }, ...page] : page;
 }
 
-/** Layout (and the project card where it can float), then the thread
+/** Layout (and the panel's thread details), then the thread
  *  prefs: one row, a flyout. A phone / tablet keeps only the prefs. */
 function viewMenu(s: PageMenuState, act: PageMenuActions): MenuItem[] {
   const layout: MenuItem[] = s.compact === true ? [] : [
@@ -117,7 +118,7 @@ function viewMenu(s: PageMenuState, act: PageMenuActions): MenuItem[] {
     { label: 'Grid', hint: '4-up', checked: !s.reading && s.layout === 'grid', action: () => act.layout('grid') },
     ...(s.cardOn !== null || (s.sidebarVisible !== false && act.toggleSidebar) ? [{ separator: true }] : []),
     ...(s.cardOn !== null
-      ? [{ label: 'Thread details', icon: 'note', checked: s.cardOn, action: () => act.toggleCard() }] : []),
+      ? [{ label: 'Thread details', icon: 'note', title: 'Folder, context and subagents at the foot of the side panel', checked: s.cardOn, action: () => act.toggleCard() }] : []),
     ...(s.sidebarVisible !== false && act.toggleSidebar
       ? [{ label: 'Hide Threads sidebar', icon: 'sidebar', hint: '⌘B', action: () => act.toggleSidebar!() }] : []),
   ];

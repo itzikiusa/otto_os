@@ -1,31 +1,14 @@
 import { getCollator } from '../../lib/intlCache.ts';
-import { safeJsonParseObject } from '../../lib/safeJson.ts';
+import type { SessionGrouping } from '../../lib/sessionListPrefs.ts';
 import type { Repo, Session } from '../../lib/api/types';
 import type { InboxClass } from '../../lib/statusWords';
 import { SCRATCH_ID, delegatedParentId } from '../../lib/stores/sessionBuckets.ts';
 import { inboxOrder } from '../threads/threadFamilies.ts'; // ui-guards: allow — shared session family ordering
 
-export const SESSION_GROUPING_LABELS = { workspace: 'Workspace', status: 'Status', none: 'None' } as const;
-export type SessionGrouping = keyof typeof SESSION_GROUPING_LABELS;
-
-export interface AgentsInboxPreferences {
-  groupBy: SessionGrouping;
-  collapsed: string[];
-  hideThreads: boolean;
-}
-
-export function agentsInboxPrefsKey(userId: string | null | undefined): string {
-  return `otto_agents_inbox:${userId ?? 'anonymous'}`;
-}
-
-export function parseAgentsInboxPreferences(raw: string | null): AgentsInboxPreferences {
-  const saved = safeJsonParseObject<Record<string, unknown>>(raw, {});
-  return {
-    groupBy: saved.groupBy === 'status' || saved.groupBy === 'none' ? saved.groupBy : 'workspace',
-    collapsed: Array.isArray(saved.collapsed) ? saved.collapsed.filter((id): id is string => typeof id === 'string') : [],
-    hideThreads: saved.hideThreads === true,
-  };
-}
+export {
+  SESSION_GROUPING_LABELS, agentsInboxPrefsKey, parseAgentsInboxPreferences, type AgentsInboxPreferences, type SessionGrouping,
+} from '../../lib/sessionListPrefs.ts';
+export { sessionWorkspaceName } from '../../lib/sessionRow.ts';
 
 /** Return structured runtime threads for the Agents inbox, or an empty list
  *  when the user has enabled "Hide threads". */
@@ -82,16 +65,16 @@ function statusBuckets(): StatusBuckets {
 }
 
 /** Group sessions for the Agents inbox.
- *  - In `workspace` mode: workspace groups stay in a completely stable
- *    alphabetical order by `workspaceLabel(id)` (falling back to `id`, tie-broken
- *    by `id`) — never hoisting `currentWorkspaceId` — and rows inside each group
- *    sort stably by `created_at` descending (tie-broken by `id`) so switching
- *    sessions or status/activity flips never reshuffle the sidebar.
- *  - In `status`, `single`, and `none` modes: `order` decides. `fixed` (the
- *    default) is that same `created_at` order, so a row has one place in every
- *    scope and only `status` groups move it. `recent` sorts by last activity,
- *    and `single` then lists by status. `keepInputOrder` (a manual or token
- *    sort) keeps the list exactly as given. */
+ *  - `workspace` and `single` (one workspace shown) put rows under workspace
+ *    headings. Those stay in a completely stable alphabetical order by
+ *    `workspaceLabel(id)` (falling back to `id`, tie-broken by `id`), with
+ *    "No workspace" last, and never hoist `currentWorkspaceId`.
+ *  - Rows sort by `created_at` descending (tie-broken by `id`), so switching
+ *    sessions or status/activity flips never reshuffle the sidebar and a row
+ *    has one place in every scope.
+ *  - Only a choice of the person's changes that: `status` groups; `recent`
+ *    (last activity, and by status in `single`) outside `workspace` mode; and
+ *    `keepInputOrder` in `single` (a manual or token sort: rows as given). */
 export function groupAgentSessions(
   list: readonly Session[],
   statusOf: (s: Session) => SessionListStatus,
@@ -103,29 +86,28 @@ export function groupAgentSessions(
 ): InboxGroup[] {
   if (list.length === 0) return [];
 
-  if (groupBy === 'workspace') {
-    const workspaces = new Map<string, Session[]>();
-    for (const row of byCreated(list)) {
-      let groupRows = workspaces.get(row.workspace_id);
-      if (!groupRows) {
-        groupRows = [];
-        workspaces.set(row.workspace_id, groupRows);
-      }
-      groupRows.push(row);
-    }
-    const labelOf = (id: string): string => workspaceLabel?.(id) ?? id;
-    return [...workspaces.entries()]
-      .sort(([a], [b]) => INBOX_COLLATOR.compare(labelOf(a), labelOf(b)) || INBOX_COLLATOR.compare(a, b))
-      .map(([key, sessions]) => ({ kind: 'workspace' as const, key, sessions }));
+  const kept = groupBy === 'single' && keepInputOrder;
+  const recent = order === 'recent' && groupBy !== 'workspace';
+  let rows = kept ? list : recent ? byRecent(list) : byCreated(list);
+  if (groupBy === 'none') return [{ kind: 'flat', key: 'flat', sessions: rows }];
+  if (groupBy === 'status' || (recent && !kept)) {
+    const buckets = statusBuckets();
+    for (const row of rows) buckets[statusOf(row)].push(row);
+    if (groupBy === 'status') return STATUS_ORDER.filter((key) => buckets[key].length > 0).map((key) => ({ kind: 'status', key, sessions: buckets[key] }));
+    rows = STATUS_ORDER.flatMap((status) => buckets[status]);
   }
 
-  const rows = groupBy === 'single' && keepInputOrder ? list : order === 'recent' ? byRecent(list) : byCreated(list);
-  if (groupBy === 'none' || (groupBy === 'single' && order === 'fixed')) return [{ kind: 'flat', key: 'flat', sessions: rows }];
-
-  const buckets = statusBuckets();
-  for (const row of rows) buckets[statusOf(row)].push(row);
-  if (groupBy === 'single') return [{ kind: 'flat', key: 'flat', sessions: STATUS_ORDER.flatMap((status) => buckets[status]) }];
-  return STATUS_ORDER.filter((key) => buckets[key].length > 0).map((key) => ({ kind: 'status', key, sessions: buckets[key] }));
+  const workspaces = new Map<string, Session[]>();
+  for (const row of rows) {
+    const group = workspaces.get(row.workspace_id);
+    if (group) group.push(row);
+    else workspaces.set(row.workspace_id, [row]);
+  }
+  const labelOf = (id: string): string => workspaceLabel?.(id) ?? id;
+  const last = (id: string): number => Number(!id || id === SCRATCH_ID);
+  return [...workspaces.entries()]
+    .sort(([a], [b]) => last(a) - last(b) || INBOX_COLLATOR.compare(labelOf(a), labelOf(b)) || INBOX_COLLATOR.compare(a, b))
+    .map(([key, sessions]) => ({ kind: 'workspace', key, sessions }));
 }
 
 /** The score that keeps an already sorted list in its order once threadFamilies
@@ -174,11 +156,6 @@ export function statusCounts(sessions: Iterable<Session>, classOf: (s: Session) 
     if (cls === 'needs' || cls === 'working') counts[cls]++;
   }
   return counts;
-}
-
-/** The workspace a session is listed under. A scratch session has none. */
-export function sessionWorkspaceName(id: string | null | undefined, workspaces: ReadonlyMap<string, { name: string }>): string {
-  return !id || id === SCRATCH_ID ? 'No workspace' : (workspaces.get(id)?.name ?? 'Workspace');
 }
 
 /** Filter the already sorted groups. A query changes membership, never the

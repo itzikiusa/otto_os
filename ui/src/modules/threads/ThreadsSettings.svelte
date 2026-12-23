@@ -238,7 +238,7 @@
     <div class="section-title">Layout</div>
     <div class="toggle-block">
       {@render toggle('threads-pref-group', 'Group the sidebar by project', 'Folders per project instead of one inbox of every thread.', threads.groupByProject, (v) => threads.setGroupByProject(v))}
-      {@render toggle('threads-pref-card', 'Show the thread details card', 'The card beside the conversation with the thread’s folder, branch, changes and agents, where there is room. It always heads the right panel.', threadsChrome.cardVisible, (v) => { if (v !== threadsChrome.cardVisible) threadsChrome.toggleCard(); })}
+      {@render toggle('threads-pref-card', 'Show thread details as rows', 'The thread’s folder, context and subagents at the foot of the right panel. Off, they fold to one line you can open.', threadsChrome.cardVisible, (v) => { if (v !== threadsChrome.cardVisible) threadsChrome.toggleCard(); })}
     </div>
 
     {#if auth.isRoot}

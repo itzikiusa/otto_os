@@ -67,12 +67,12 @@
   });
   const reason = $derived(choice ? unavailable(choice) : '');
   const summary = (p: Configuration) => [p.provider, p.provider === 'shell' ? '' : p.model || 'Default model', p.effort,
-    p.restriction === 'supervised' ? 'Supervised' : p.restriction === 'browser-off' ? 'Browser tools off' : ''].filter(Boolean).join(' · ');
+    p.restriction === 'supervised' ? 'Asks before acting' : p.restriction === 'browser-off' ? 'Browser tools off' : ''].filter(Boolean).join(' · ');
   function preview(p: Configuration) {
     const description = p.model ? modelsForProvider(p.provider, auth.meta).find(m => m.id === p.model)?.description : null;
     const canShow = showLimits && (p.provider === 'claude' || p.provider === 'codex');
     const left = canShow && !limits.error ? presetCapacity(limits.data, p.provider, accountIds[p.provider], limits.now) : null;
-    const permission = kind === 'chat' ? (p.restriction === 'supervised' || supervised ? 'Supervised' : 'Inherit server permissions')
+    const permission = kind === 'chat' ? (p.restriction === 'supervised' || supervised ? 'Asks before acting' : 'Inherit server permissions')
       : browserCapable(p.provider) ? (p.restriction === 'browser-off' || !browser ? 'Browser tools off' : 'Browser tools on')
       : 'No browser tools';
     const login = p.provider === 'codex' || p.provider === 'claude' ? (accountIds[p.provider] ? 'Selected account' : 'Default login') : '';

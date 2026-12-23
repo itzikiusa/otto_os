@@ -4,6 +4,7 @@
   import { startMouseDrag } from '../../lib/dragCursor';
   import { paneResizer, RESIZE_TITLE } from '../../lib/paneResizer';
   import TerminalAddToChat from './TerminalAddToChat.svelte';
+  import TerminalSwitch from './TerminalSwitch.svelte';
 
   interface Props {
     sessionId: string;
@@ -11,8 +12,10 @@
     onclose: () => void;
     /** The runtime thread a selection can be added to ("Add to chat"). */
     threadId?: string | null;
+    /** The pane this shell belongs to (a transcript thread is its own shell). */
+    paneId: string;
   }
-  let { sessionId, title, onclose, threadId = null }: Props = $props();
+  let { sessionId, title, onclose, threadId = null, paneId }: Props = $props();
   let selection = $state('');
 
   let tall = $state(false);
@@ -56,7 +59,7 @@
     class="tt-resize"
     role="separator"
     aria-orientation="horizontal"
-    aria-label="Resize terminal drawer"
+    aria-label="Resize terminal"
     title={RESIZE_TITLE}
     use:paneResizer={{
       value: effectiveHeight,
@@ -76,6 +79,7 @@
       <span>Terminal</span>
       <span class="tt-sub ellipsis" dir="auto">{title}</span>
     </div>
+    <TerminalSwitch threadId={paneId} shows="thread" />
     <div class="tt-actions">
       <button
         type="button"
@@ -89,7 +93,7 @@
       <button
         type="button"
         class="icon-btn"
-        aria-label="Hide terminal drawer"
+        aria-label="Hide terminal"
         title="Hide terminal"
         onclick={onclose}
       >

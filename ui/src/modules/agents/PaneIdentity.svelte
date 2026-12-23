@@ -4,13 +4,14 @@
   import type { SessionStateInfo } from '../../lib/status';
   import type { StatusWord } from '../../lib/statusWords';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import PaneStatus from './PaneStatus.svelte';
   import PaneWorkspace from './PaneWorkspace.svelte';
 
   let { state, word, hint, workspaceId, tight = false, children }: {
     state: SessionStateInfo;
     word: StatusWord;
     hint?: string | null;
-    /** Named after the title while All workspaces is on. */
+    /** Named beside the title. */
     workspaceId?: string | null;
     tight?: boolean;
     children: Snippet;
@@ -23,36 +24,15 @@
 <div class="identity" class:stacked={viewport.navDrawer}>
   {#if tight}
     <StatusDot {state} />
-  {:else}
-    <div class="lead">
-      <span class="word {word.tone}" data-testid="pane-status" data-state={state.key} title={hint ?? state.hint ?? state.label}>{word.word}</span>
-      {#if viewport.navDrawer}<PaneWorkspace id={workspaceId} />{/if}
-    </div>
+  {:else if viewport.navDrawer}
+    <div class="lead"><PaneStatus {state} {word} {hint} /><PaneWorkspace id={workspaceId} /></div>
   {/if}
   {@render children()}
   {#if !tight && !viewport.navDrawer}<PaneWorkspace id={workspaceId} />{/if}
 </div>
 
 <style>
-  .identity, .lead { display: contents; }
-  .word {
-    flex: none;
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-  .word:is(.warning, .danger, .success) { font-weight: 600; }
-  .word.warning { color: var(--warning); }
-  .word.danger { color: var(--danger); }
-  .word.success { color: var(--success); }
-
-  @container pane (width < 200px) {
-    .word:not(.warning, .danger, .success) { flex-shrink: 100; }
-  }
+  .identity { display: contents; }
   .stacked {
     display: flex;
     flex: 1 1 auto;
@@ -76,7 +56,7 @@
     gap: var(--sp-3);
     min-inline-size: 0;
   }
-  .stacked .word {
+  .stacked :global(.word) {
     font-size: var(--fs-xs);
     line-height: 1.2;
   }
