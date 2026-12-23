@@ -2,16 +2,18 @@
 // Mirrors crates/otto-flows (docs/contracts/api.md "Thread Flows", ws.md
 // `thread_flow_updated`). DB `*_json` columns travel without the suffix.
 import type { Id } from './core';
+import type { FlowPermission } from './thread-flow-permission';
 import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './security-review';
 import type { TurnTokenUsage } from './agent-runtime/events';
 import type { PromptImage } from './agent-runtime/sessions';
 
+export type { FlowPermission };
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
 export type FlowStepKind =
   | 'plan' | 'plan_review' | 'scan' | 'task_list' | 'implement' | 'task_review' | 'summary'
   | 'full_review' | 'verify_findings' | 'fix_loop' | 'final_summary' | 'verify_gate';
 /** `verifier` runs as a skeptic agent; an empty pick falls back to `skeptic`. */
-export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer' | 'verifier';
+export type FlowRole = 'planner' | 'plan_reviewer' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer' | 'verifier' | 'scanner' | 'collector';
 export type FlowAgentRole = 'conductor' | 'planner' | 'plan_reviewer' | 'scanner' | 'implementer' | 'task_reviewer' | 'lens_reviewer' | 'skeptic' | 'fixer' | 'summarizer';
 export type FlowSessionMode = 'new' | 'reuse';
 
@@ -276,32 +278,6 @@ export interface ThreadFlowRun {
   branch_notice?: string | null;
   /** The agents' permission requests, oldest first (absent on older daemons). */
   permissions?: FlowPermission[];
-}
-
-/** A command an agent's CLI would not run without permission. Allowed means once: this request only. */
-export interface FlowPermission {
-  id: Id;
-  request_id: Id;
-  thread_id: Id;
-  agent_id: Id;
-  task_id: Id | null;
-  asked_by: string;
-  /** The whole command, or the tool and what it was given; known secrets are masked. */
-  command: string;
-  /** Why the CLI asked, in its own words. */
-  reason: string | null;
-  /** `deciding`: Otto's check or the deciding AI has it. `waiting`: it waits for a person. */
-  status: 'deciding' | 'waiting' | 'allowed' | 'denied' | 'withdrawn';
-  /** Why it was decided so or, while it waits, why a person decides. */
-  why: string;
-  /** A user id, `ai` (a turn of another role) or `otto` (the fixed check). */
-  decided_by: string | null;
-  /** What it would delete or replace, counted before the decision. */
-  holds: { path: string; files: number; bytes: number; uncommitted: number }[];
-  /** Answered in Otto's approvals, not on the run. */
-  elsewhere: boolean;
-  asked_at: string;
-  decided_at: string | null;
 }
 
 /** A repository's branch of an own-branch run. */
