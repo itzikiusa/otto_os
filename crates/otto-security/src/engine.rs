@@ -473,6 +473,7 @@ impl Engine {
                         &stats.quiet_lines,
                         &stats.guessed_lines,
                     );
+                    crate::audit_notes::record::mark(&mut parsed);
                 }
                 // Refuted findings stay in the report as low confidence, with the reason.
                 parsed.append(&mut stats.refuted);

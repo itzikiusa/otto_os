@@ -1683,6 +1683,7 @@ async fn run_gosec_for_root(
                     let (root, mut marked) = (scan_root.to_path_buf(), parsed.clone());
                     let work = tokio::task::spawn_blocking(move || {
                         crate::audit_notes::mark_gosec(&root, &mut marked);
+                        crate::audit_notes::record::mark(&mut marked);
                         marked
                     });
                     // If the worker stops, every finding stays in the normal list.

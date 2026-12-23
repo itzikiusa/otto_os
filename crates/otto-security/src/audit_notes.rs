@@ -14,6 +14,7 @@ mod go;
 mod java;
 mod js;
 mod python;
+pub(crate) mod record;
 
 use serde_json::Value;
 

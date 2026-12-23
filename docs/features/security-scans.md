@@ -667,6 +667,13 @@ request, the finding becomes **low confidence** and says why. Low-confidence fin
 stay in the report and its exports. A second engine that follows the data to the same
 line brings the finding back to normal confidence.
 
+Findings in test files, and source rules that are wrong too often on real Go and JavaScript
+projects, are low confidence as well. For Go, a rule of another engine is shown by default only
+with a good record there, or when it covers a serious weakness such as SQL injection. A GitHub
+Action from another owner that is used by tag is shown once per project, at its first use;
+repeats, and GitHub's own actions, are low confidence. The report opens on **Actionable**; choose
+**All** to see everything.
+
 Expect wrong findings on real code. Review a finding before you change anything because
 of it. An empty report means that Otto found nothing, not that the code is safe: it
 doesn't look for every kind of weakness, and input that passes through a library,
