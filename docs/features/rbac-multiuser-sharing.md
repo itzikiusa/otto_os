@@ -85,6 +85,16 @@ a guest with no Otto account.
 | `Edit` | `"edit"` | Read + mutate/run (POST/PUT/PATCH/DELETE on the feature's data). |
 | `Admin` | `"admin"` | Manage: privileged config / lifecycle for that feature. |
 
+> **Feature `Admin` is not host access.** Anything whose request fields
+> become a program, argv or key-file path on this Mac stays **root-only**
+> whatever the feature tier: a 3D provider with the `local_cli` transport /
+> `custom_cli` kind (or a changed `cli_binary` / `cli_args_template` /
+> `cli_workdir`), and a connection's `identity_file`. And a stored secret is
+> bound to its address: moving a media provider's endpoint (or auth header), a
+> connection's host / port / jump / tunnel / key file, a Jenkins controller's
+> or an Argo CD connection's URL needs the secret entered again
+> (`otto_core::secrets::require_secret_for_moved_address`).
+
 The check is "**at least**": a route requiring `View` is satisfied by `View`,
 `Edit`, or `Admin`. The UI uses the identical ladder (`CAP_ORDER` in
 `auth.svelte.ts`); `auth.can(feature, required)` returns true when
@@ -257,6 +267,10 @@ and users, deliberately bypassing the per-session owner gate. Each row
 `created_by`), **kind/provider**, **title**, **status**, **live** dot, and
 **viewers** (attached `/ws/term` count). Rows are persisted sessions enriched with
 in-memory state (`live = is_live(id)`, `viewers = attached_count(id)`).
+
+The open list follows sessions as they start, change state and end. Viewer counts
+send no event, so the list is also read again every 60 seconds for root and every
+30 seconds for others while it is on screen. The rows you selected stay selected.
 
 Two destructive actions (single or bulk, with confirm), plus a "Remove all exited"
 sweep:

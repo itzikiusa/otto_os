@@ -23,6 +23,7 @@ let ctx: APIRequestContext;
 let base: string;
 let wsId = '';
 let shellId = '';
+let loads = 0;
 
 test.beforeEach(async ({ page }, info) => {
   test.skip(info.project.name !== 'desktop-browser', 'desktop-browser project only');
@@ -32,20 +33,32 @@ test.beforeEach(async ({ page }, info) => {
   wsId = await seedWorkspace(ctx, base);
   shellId = await seedShellSession(ctx, base, wsId);
 
-  await page.route('**/browser/page?url=**', (route) =>
-    route.fulfill({
+  loads = 0;
+  await page.route('**/browser/page?url=**', (route) => {
+    const load = ++loads;
+    return route.fulfill({
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
         url: FIXTURE_URL,
         title: 'Agent Fixture',
-        markdown: 'Fixture body for the browser-agent E2E.',
-        html: '<p>Fixture body for the browser-agent E2E.</p>',
+        markdown: `Fixture body for the browser-agent E2E. Load ${load}.`,
+        html: `<p>Fixture body for the browser-agent E2E. Load ${load}.</p>`,
         engine: 'mock',
         degraded: false,
       }),
-    }),
-  );
+    });
+  });
+
+  // The daemon refuses to move a tab to a host it can't resolve, and the page
+  // then goes back to the tab's saved address, ending a mark in progress. The
+  // page read is mocked, so its tab update has to succeed as well.
+  await page.route('**/api/v1/browser/tabs/*', async (route) => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    const id = new URL(route.request().url()).pathname.split('/').pop();
+    const tabs = (await (await ctx.get(`${base}/api/v1/workspaces/${wsId}/browser/tabs`)).json()) as { id: string }[];
+    await route.fulfill({ json: { ...tabs.find((t) => t.id === id), ...route.request().postDataJSON() } });
+  });
 
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id as string);
@@ -61,8 +74,13 @@ test.afterEach(async () => {
 
 async function openFixture(page: Page): Promise<void> {
   await page.getByPlaceholder('e.g. https://example.com').fill(FIXTURE_URL);
+  const before = loads;
   await page.getByRole('button', { name: 'Go', exact: true }).click();
-  await expect(page.locator('.reader .page-title')).toHaveText('Agent Fixture', { timeout: 15_000 });
+  // Wait for THIS load: a tab restored after a reload already shows the same
+  // page, and a new load ends any mark started on the old one.
+  await expect.poll(() => loads).toBeGreaterThan(before);
+  await expect(page.locator('.reader')).toContainText(`Load ${loads}.`, { timeout: 15_000 });
+  await expect(page.locator('.reader .page-title')).toHaveText('Agent Fixture');
 }
 
 async function markHeading(page: Page, note: string): Promise<void> {
@@ -119,6 +137,7 @@ test('browser page: dock starts detached, attaches a session, ask sends page + m
   await expect(page.locator('.shell')).toBeVisible({ timeout: 15_000 });
   await showAgent(page);
   await expect(page.getByRole('region', { name: 'Browser agent' })).toContainText('E2E Shell');
+  await expect(page.locator('.reader .page-title')).toHaveText('Agent Fixture', { timeout: 15_000 });
 
   await openFixture(page);
   await markHeading(page, 'this heading');

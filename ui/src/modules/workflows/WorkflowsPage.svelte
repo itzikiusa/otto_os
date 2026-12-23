@@ -12,15 +12,18 @@
   import Badge from '../../lib/components/Badge.svelte';
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
-  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs, type ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { liveQuery, onLive, type LiveEvent } from '../../lib/live';
   import { ui } from '../../lib/stores/ui.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
-  import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
+  import AutomateGuideSheet from '../../lib/automate/AutomateGuideSheet.svelte';
   import { api } from '../../lib/api/client';
   import { intended, reportAction } from '../../lib/receipts/send';
   import type { RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../lib/api/types';
@@ -42,6 +45,7 @@
   import { openGoal } from './goal/goalLauncher.svelte';
   import { EditorLazy, NewWorkflowLazy, OlderLoopsLazy, OptimizeLazy, RunPageLazy, StartRunLazy, WorkflowListLazy } from './lazyViews';
   import type { LibraryPosition } from './list/workflowRows';
+  import { RunCues } from './list/runCues';
   import type { RunQueuePosition, RunStatusFilter } from './runs/inboxFilter';
   import RunsInbox from './runs/RunsInbox.svelte';
   import { stopRun } from './runs/runActions';
@@ -94,7 +98,9 @@
   let loadedWs = '';
   let loadedAt = 0;
   onDestroy(() => loadAc?.abort());
-  async function load(force = false): Promise<void> {
+  /** `quiet`: a background refresh shows no loading state and, when it fails,
+   *  keeps what is on screen (resolves false, so its poller backs off). */
+  async function load(force = false, quiet = false): Promise<boolean | void> {
     const wsId = ws.currentId;
     if (!wsId) return;
     if (!force && loadedWs === wsId && error === null && Date.now() - loadedAt < WORKFLOWS_SWR_MS) return;
@@ -102,7 +108,7 @@
     const ac = new AbortController();
     loadAc = ac;
     const seq = ++loadSeq;
-    loading = true;
+    if (!quiet) loading = true;
     try {
       const rows = await api.get<Workflow[]>(`/workspaces/${encodeURIComponent(wsId)}/workflows`, ac.signal);
       if (seq !== loadSeq || ac.signal.aborted || ws.currentId !== wsId) return;
@@ -111,7 +117,9 @@
       loadedWs = wsId;
       loadedAt = Date.now();
     } catch (e) {
-      if (seq === loadSeq && !ac.signal.aborted && ws.currentId === wsId) error = loadErrorText(e);
+      if (seq !== loadSeq || ac.signal.aborted || ws.currentId !== wsId) return;
+      if (!quiet || loadedWs !== wsId) error = loadErrorText(e);
+      return false;
     } finally {
       if (seq === loadSeq && !ac.signal.aborted) loading = false;
     }
@@ -138,6 +146,37 @@
     });
   });
 
+  // Another client created, renamed or deleted a workflow (`resource_changed`):
+  // re-read the list. The open workflow, deleted elsewhere, closes to the list.
+  let goneNotice = $state(false);
+  useResourceSync({
+    kinds: ['workflow'],
+    workspaceId: () => ws.currentId,
+    refetch: () => (ws.currentId ? load(true, true) : undefined),
+    openId: () => (route.view === 'editor' || route.view === 'optimize' ? route.workflowId : null),
+    // Only a list read for this workspace can say the open workflow is gone.
+    has: (id) => loadedWs !== ws.currentId || workflows.some((w) => w.id === id),
+    onOpenDeleted: () => { goneNotice = true; router.go('workflows/all'); },
+  });
+
+  // The Workflows tab shows each workflow's running count and last result: read
+  // the list again when a run starts, waits or ends anywhere. Off the tab the
+  // list is only marked stale, and showing the tab reads it.
+  const runCues = new RunCues();
+  $effect(() => {
+    const id = ws.currentId;
+    if (!id) return;
+    const match = (ev: LiveEvent): boolean => ev.workspace_id === id && runCues.changed(ev);
+    if (!isPageActive() || route.view !== 'list') {
+      return onLive(['workflow_run_updated'], (ev) => { if (match(ev)) loadedAt = 0; });
+    }
+    const poller = liveQuery({
+      on: ['workflow_run_updated'], match, run: () => load(true, true),
+      fallbackMs: 60_000, minIntervalMs: 3_000, immediate: false,
+    });
+    return () => poller.stop();
+  });
+
   function refreshActiveView(tab: 'runs' | 'list'): void {
     if (tab === 'runs') {
       void ws.refreshActiveWorkflowRuns();
@@ -152,11 +191,14 @@
   let starting = $state.raw<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
   let creating = $state<'new' | 'templates' | null>(null);
 
+  let guideOpen = $state(false);
   function headerMenu(tab: 'runs' | 'list'): MenuItem[] {
     return [
       ...(ws.currentId && !viewport.navDrawer && !pinned.includes('new') ? [{ label: 'New workflow', icon: 'plus', action: () => { creating = 'new'; } }] : []),
-      ...(ws.currentId && !viewport.navDrawer && !pinned.includes('templates') ? [{ label: 'Templates', icon: 'list', action: () => { creating = 'templates'; } }] : []),
+      ...(ws.currentId && !viewport.navDrawer && !pinned.includes('templates') ? [{ label: 'Templates', icon: 'listBullet', action: () => { creating = 'templates'; } }] : []),
       ...(ws.currentId && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', action: () => refreshActiveView(tab) }] : []),
+      { label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) },
+      { label: 'Which automation should I use?', icon: 'info', action: () => { guideOpen = true; } },
     ];
   }
 
@@ -309,7 +351,7 @@
 <div class="wf-root">
 {#if route.view === 'runs' || route.view === 'list'}
   {@const tab = route.view}
-  <PageHeader title="Workflows" class="wf-overview-header" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={ws.currentId && (!pinned.includes('refresh') || (!viewport.navDrawer && (!pinned.includes('new') || !pinned.includes('templates')))) ? () => headerMenu(tab) : undefined}>
+  <PageHeader title="Workflows" class="wf-overview-header" tabsPlacement={viewport.isPhone ? 'below' : 'inline'} more={() => headerMenu(tab)}>
     {#snippet tabs()}
       <div class="segmented" role="tablist" tabindex="-1" aria-label="Workflows view" onkeydown={(e) => onTabKey(e, { activate: 'click' })}>
         <button type="button" class="runs-tab" role="tab" data-testid="wf-tab-runs" tabindex={tab === 'runs' ? 0 : -1} aria-selected={tab === 'runs'} class:active={tab === 'runs'} onclick={() => router.go('workflows/runs')}>
@@ -319,23 +361,24 @@
       </div>
     {/snippet}
     {#snippet actions()}
-      <AutomateGuideButton current="workflows" />
-      <CustomizeViewButton {...customization} />
       {#if ws.currentId && pinned.includes('refresh')}
         <button type="button" class="icon-btn" aria-label="Refresh" title="Refresh" data-icon="refresh" onclick={() => refreshActiveView(tab)}><Icon name="refresh" size={14} /></button>
       {/if}
       {#if ws.currentId && !viewport.navDrawer && pinned.includes('templates')}
-        <button type="button" class="btn small" data-icon="list" onclick={() => (creating = 'templates')}>Templates</button>
-      {/if}
-      {#if tab === 'runs' && workflows.length}
-        <button type="button" class="btn primary" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
+        <button type="button" class="btn small" data-icon="listBullet" onclick={() => (creating = 'templates')}>Templates</button>
       {/if}
       {#if ws.currentId && workflows.length && !viewport.navDrawer && pinned.includes('new')}
-        <button type="button" class="btn small" class:primary={tab === 'list'} data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
+        <button type="button" class="btn small" data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
+      {/if}
+      {#if workflows.length}
+        <button type="button" class="btn primary" data-testid="wf-header-run" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
       {/if}
     {/snippet}
   </PageHeader>
   <PageBody padded={false}>
+    {#if goneNotice}
+      <Notice title="Workflow deleted" ondismiss={() => (goneNotice = false)} dismissLabel="Dismiss the deleted-workflow notice">The workflow you had open was deleted from another window or device, so it was closed.</Notice>
+    {/if}
     {#if ws.currentId && !loading && !error && !workflows.length && !ws.activeWorkflowRuns.length}
       <!-- A first visit: which Automate tool fits, beside the empty state. -->
       <div class="read-col wf-guide"><AutomateGuide current="workflows" open /></div>
@@ -346,7 +389,7 @@
         onaction={() => (ui.newWorkspaceOpen = true)} />
     {:else if tab === 'runs' && error && !workflows.length}
       <!-- Without its workflows the inbox would claim "No workflows yet". -->
-      <div class="read-col"><LoadState what="workflows" variant="page" {error} onretry={() => void load()} /></div>
+      <div class="read-col"><LoadState what="workflows" variant="page" empty {error} onretry={() => void load()} /></div>
     {:else if tab === 'runs'}
       {#key ws.currentId}
         <RunsInbox definitionsLoading={loading && !workflows.length} workspaceId={ws.currentId} active={ws.activeWorkflowRuns} workflows={workflows} refreshKey={runsRefreshTick}
@@ -380,7 +423,8 @@
       runId: r.runId, nodeId: r.nodeId ?? null, childId: r.childId ?? null,
       onselect: (n: string | null, c: string | null) => router.go(runRoutePath(r.workflowId, r.runId, n, c)),
       onback: () => router.go('workflows/runs'),
-      onopenworkflow: () => router.go(`workflows/${r.workflowId}`),
+      // The editor opens on this run's step states (one click back: Open run).
+      onopenworkflow: () => { workflowsUi.editorFromRun = { workflowId: r.workflowId, runId: r.runId }; router.go(`workflows/${r.workflowId}`); },
       onrunagain: (run: WorkflowRun) => void runAgain(run),
     }} />
   {/key}
@@ -400,6 +444,7 @@
 {/if}
 <!-- The Goal form: "A goal…", ⌘K "New goal…" and every staged hand-off (Insights, the Automate guide, an older loop's Continue). -->
 {#if ws.currentId}<GoalHost workspaceId={ws.currentId} />{/if}
+{#if guideOpen}<AutomateGuideSheet current="workflows" onclose={() => (guideOpen = false)} />{/if}
 {#if creating && ws.currentId}
   <LazyMount lazy={NewWorkflowLazy} what="New workflow" quiet onerror={() => (creating = null)} props={{ workspaceId: ws.currentId, templatesOnly: creating === 'templates', oncreated: created, onclose: () => (creating = null) }} />
 {/if}

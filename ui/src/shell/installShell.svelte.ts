@@ -23,6 +23,11 @@ import { installPaletteSources, type PaletteDeps } from './paletteSources.svelte
 import { keyContext } from '../lib/keys';
 import { selectAllInScope } from '../lib/selectall';
 import { installFieldHistoryGuard } from '../lib/fieldHistory';
+import { liveQuery } from '../lib/live';
+import { agentRunsWorking } from '../lib/stores/agentRunsWorking.svelte';
+import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
+import { workingNow } from '../lib/workingNow';
+import { reloadAgentRuns, reloadThreadWork } from '../lib/stores/workResync';
 import { registerBrowserView } from '../lib/browserPort';
 import { registerSqlResults } from '../lib/sqlResultsPort';
 import {
@@ -48,11 +53,20 @@ registerSqlResults(
   async () => (await import('../modules/database/destructive-gate')).confirmRun,
 );
 
+/** After the shell starts: past the first page's own requests on a slow start too. */
+const FACTORY_BADGE_DELAY_MS = 6_000;
+
 export function installShell(deps: PaletteDeps): () => void {
-  let disposed = false, stopWork: (() => void) | undefined;
+  let disposed = false, stopWork: (() => void) | undefined, stopFactory: (() => void) | undefined;
   void import('../lib/stores/workAttention.svelte').then(({ workAttention }) => {
     if (!disposed) stopWork = workAttention.install();
   }, () => { /* keep raw notices available when offline */ });
+  // The Factory badge's two reads wait until the first page has loaded.
+  const factoryTimer = setTimeout(() => {
+    void import('../lib/stores/factoryNeedsLive.svelte').then(({ installFactoryNeeds }) => {
+      if (!disposed) stopFactory = installFactoryNeeds();
+    }, () => { /* no badge until the next start */ });
+  }, FACTORY_BADGE_DELAY_MS);
   const stopPalette = installPaletteSources(deps);
   const stopBadge = $effect.root(() => {
     // Dock badge = sessions waiting on you (A1). Once per window; the shell
@@ -62,6 +76,27 @@ export function installShell(deps: PaletteDeps): () => void {
     $effect(() => badge.set(ws.needsYouCount));
     return () => badge.flush(0);
   });
+  const stopThreads = $effect.root(() => {
+    // The structured threads behind "N working" and "waiting on you", and the
+    // personal agents' runs: one background read each, again after a
+    // reconnect; the event routes keep them (lib/events/routes/shell.ts).
+    $effect(() => {
+      if (auth.phase !== 'ready' || !auth.me?.id) return;
+      const q = liveQuery({ run: reloadThreadWork, on: [], fallbackMs: 60_000, hidden: 'pause' });
+      return () => {
+        q.stop();
+        runtimeWorking.reset();
+      };
+    });
+    $effect(() => {
+      if (auth.phase !== 'ready' || !auth.me?.id || !auth.can('scheduled_tasks', 'view')) return;
+      const q = liveQuery({ run: reloadAgentRuns, on: [], fallbackMs: 60_000, hidden: 'pause' });
+      return () => {
+        q.stop();
+        agentRunsWorking.reset();
+      };
+    });
+  });
   const stopTrayStatus = $effect.root(() => {
     // Menu-bar glyph & tooltip: driven from the primary app window so the
     // tray popover WebView stays unbuilt until first click. Unmount → (0, 0).
@@ -70,7 +105,7 @@ export function installShell(deps: PaletteDeps): () => void {
     $effect(() => {
       if (auth.phase !== 'ready') return;
       const counts = trayStatusCounts({
-        running: ws.workingCount + ws.threadsWorkingCount,
+        running: workingNow().listed,
         notices: notifications.displayed,
         approvalsCount: triage.activeApprovals.length,
       });
@@ -130,9 +165,12 @@ export function installShell(deps: PaletteDeps): () => void {
     stopLight();
     stopKnown();
     stopTrayStatus();
+    stopThreads();
     stopBadge();
     disposed = true;
     stopWork?.();
+    clearTimeout(factoryTimer);
+    stopFactory?.();
     stopPalette();
   };
 }

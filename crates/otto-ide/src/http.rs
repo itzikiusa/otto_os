@@ -47,7 +47,7 @@ mod tree_watch;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
@@ -92,10 +92,9 @@ use self::toolchains_env::{
     remove_project_folder, test_network_bridge, toolchain_python_venv,
 };
 use crate::types::{
-    IdeFileQuery, IdeFileReadResp, IdeFileWriteReq, IdeFileWriteResp, IdeFsEntryKind,
-    IdeFsMutateReq, IdeFsMutateResp, IdeFsTreeQuery, IdeFsTreeResp, IdeGitBaseQuery,
-    IdeGitBaseResp, IdeGutterReq, IdeGutterResp, IdeReplaceReq, IdeReplaceResp, IdeSearchReq,
-    IdeSearchResp,
+    IdeFileQuery, IdeFileWriteReq, IdeFileWriteResp, IdeFsEntryKind, IdeFsMutateReq,
+    IdeFsMutateResp, IdeFsTreeQuery, IdeFsTreeResp, IdeGitBaseQuery, IdeGitBaseResp, IdeGutterReq,
+    IdeGutterResp, IdeReplaceReq, IdeReplaceResp, IdeSearchReq, IdeSearchResp,
 };
 use crate::IdeCtx;
 
@@ -510,10 +509,21 @@ async fn fs_read_file(
     State(ctx): State<Arc<dyn IdeCtx>>,
     Extension(AuthUser(user)): Extension<AuthUser>,
     Query(q): Query<IdeFileQuery>,
-) -> ApiResult<Json<IdeFileReadResp>> {
+    headers: HeaderMap,
+) -> ApiResult<Response> {
     let spec = q.target_spec()?;
     let resolved = ctx.ide().targets.resolve(&ctx, &user, &spec).await?;
     let mut resp = ctx.ide().targets.read_file(&resolved, &q.path).await?;
+    // An open tab asks whether its file is still the one it read. The full answer
+    // carries no ETag: its body names the path too, and one ETag must mean one
+    // body (otto-server keeps gzipped bodies by ETag).
+    let tag = format!("\"{}\"", resp.sha256);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .is_some_and(|held| held.as_bytes() == tag.as_bytes())
+    {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, tag)]).into_response());
+    }
     if resp.language == "plaintext" {
         if let Some(plugin_lang) = ctx.ide().plugins.detect_language_for_path(&resp.path) {
             resp.language = plugin_lang.id;
@@ -623,7 +633,7 @@ async fn fs_read_file(
             resp.symbols = Some(symbols);
         }
     }
-    Ok(Json(resp))
+    Ok(Json(resp).into_response())
 }
 
 async fn fs_git_base(

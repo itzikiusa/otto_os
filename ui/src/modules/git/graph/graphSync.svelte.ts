@@ -8,6 +8,7 @@ import { untrack } from 'svelte';
 import type { RefsResp } from '../../../lib/api/types';
 import { git } from '../../../lib/stores/git.svelte';
 import { gitBridge } from '../../../lib/diff/gitBridge.svelte';
+import { QuietRefresh } from '../../../lib/quietRefresh';
 import { withoutRemoteHeads } from '../ref-menus';
 
 export interface GraphSyncHost {
@@ -21,6 +22,7 @@ export interface GraphSyncHost {
   noteBackgroundRead(e: unknown | null): void;
   reloadGraph(): Promise<void>;
   refreshAfter(): Promise<void>;
+  reloadSideLists(id: string, withSubmodules: boolean): Promise<void>;
 }
 
 // Background-triggered history re-reads (auto-fetch, repo watcher) are
@@ -58,6 +60,23 @@ export function createGraphSync(h: GraphSyncHost) {
       untrack(() => requestResync());
     }
   });
+
+  // Stashes, worktrees and submodules change without any branch moving (a
+  // terminal's `git stash`, `worktree remove`, `submodule add`), so a refs
+  // re-sync alone never re-reads them.
+  const sides = new QuietRefresh(async () => {
+    await h.initialLoad;
+    await h.reloadSideLists(h.repoId, true);
+  }, () => h.graphVisible(), BG_RELOAD_GAP_MS);
+  let sidesSeen: { id: string; rev: number } | null = null;
+  $effect(() => {
+    const id = h.repoId;
+    const rev = git.sideRev[id] ?? 0;
+    const prev = sidesSeen;
+    sidesSeen = { id, rev };
+    if (prev && prev.id === id && prev.rev !== rev) untrack(() => sides.request());
+  });
+  $effect(() => () => sides.stop());
 
   // Toolbar / merge / recovery ask for a refresh through the bridge instead of
   // remounting this component. A request that predates this mount is already
@@ -100,6 +119,7 @@ export function createGraphSync(h: GraphSyncHost) {
   }
   function flushResync(): void {
     if (resyncPending && h.graphVisible()) requestResync();
+    sides.resume();
   }
   $effect(() => {
     const onVis = () => flushResync();

@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.1
+     ▀▀▀▀▀▀       user@example.com
+    ▀▀▀▀▀▀▀▀      Gemini Neon (High)
+   ▄▀▀    ▀▀▄     /tmp/probecwd
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use your shell tool to run exactly this command: touch
+  /tmp/probe/agy.txt
+
+● Ran (touch /tmp/probe/agy.txt) (ctrl+o to expand)
+
+  Ran touch /tmp/probe/agy.txt, creating
+  /tmp/probe/agy.txt (exit code 0).
+
+────────────────────────────────────────────────────────────
+> Do not use any tool. Reply with one short line that asks me whether I prefer red or blue.
+
+  Do you prefer red or blue?
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                                auto · Gemini Neon · high
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

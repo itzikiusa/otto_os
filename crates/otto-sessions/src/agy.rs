@@ -1,7 +1,7 @@
-//! agy (Antigravity Gemini CLI) conversation discovery for the session
+//! agy (Antigravity CLI) conversation discovery for the session
 //! manager's provider-id capture.
 
-/// Root directory agy (Antigravity Gemini CLI) writes conversations to:
+/// Root directory agy (Antigravity CLI) writes conversations to:
 /// `~/.gemini/antigravity-cli`. Holds `conversations/<id>.db|.pb` (one per
 /// conversation, named by its UUID) plus a `cache/last_conversations.json`
 /// map of `cwd -> most-recent conversation id`.

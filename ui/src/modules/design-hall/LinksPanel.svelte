@@ -212,7 +212,7 @@
           </span>
           <span class="sub">
             {relLabel(r.link.rel)}{r.link.src_node ? ` · ${r.link.src_node}` : ''}
-            {#if r.link.origin === 'extracted'}<span class="dim" title="Found in the document (otto://design link) — edit the document to change it"> · in document</span>{/if}
+            {#if r.link.origin === 'extracted'}<span class="dim" title="Found in the document (otto://design link) — edit the document to change it">{' · '}in document</span>{/if}
           </span>
           <span class="pills">
             {#if r.link.broken}

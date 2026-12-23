@@ -25,3 +25,8 @@ declare module 'virtual:help-guide-index' {
   const index: Record<string, string>;
   export default index;
 }
+
+/** The Otto (daemon) version this bundle was built for, and its build id
+ *  (short git sha or build time) — vite.config.ts `ottoBuildInfo`. */
+declare const __OTTO_UI_VERSION__: string;
+declare const __OTTO_UI_BUILD__: string;

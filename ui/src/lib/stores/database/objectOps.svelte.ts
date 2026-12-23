@@ -266,6 +266,29 @@ export class DbObjectOpsStore {
     }
   }
 
+  /** The detail a background re-read put up. It is the object already on
+   *  screen, so the Structure view keeps its column filter, its open sections
+   *  and a half-filled index form. */
+  quietDetail: ObjectDetail | null = null;
+
+  /** The schema changed elsewhere: re-read the open object without a loading
+   *  state; a failed read (it may be gone) keeps the last detail. */
+  async refreshObjectQuietly(): Promise<void> {
+    const id = this.db.selectedConnId, path = this.db.selectedObjectPath, before = this.db.objectDetail;
+    if (!id || !path || !before) return;
+    const epoch = this.db.epochs.of(id);
+    try {
+      const detail = await this.loadObjectDetail(id, path, { force: true });
+      if (!this.db.epochs.live(id, epoch) || this.db.selectedConnId !== id) return;
+      if (this.db.selectedObjectPath !== path || this.db.objectDetail !== before) return;
+      if (JSON.stringify(detail) === JSON.stringify(before)) return;
+      this.quietDetail = detail;
+      this.db.objectDetail = detail;
+    } catch {
+      /* keep the last detail */
+    }
+  }
+
   /** Re-fetch the currently-open object's detail (e.g. after an import changes
    *  its row count). No-op when no object is open. */
   async refreshObject(): Promise<void> {

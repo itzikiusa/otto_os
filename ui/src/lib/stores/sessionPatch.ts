@@ -1,11 +1,50 @@
 // Session-list patching — the PURE half (no runes) so `node --test` can
 // exercise it; used by the workspace store's session events.
 import type { Id, Session, WorkspaceWithRole } from '../api/types';
+import { statusSourceOf, type ProviderFamilyMeta } from '../providerRegistry.ts';
 
 /** Events received after one session read started. A complete row may
  *  create membership. A field update never creates or revives a session. */
-export type SessionChange = Session | Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting' | 'title' | 'meta'> | null;
+export type SessionChange = Session | Pick<Partial<Session>, 'status' | 'last_active_at' | 'prompt_waiting' | 'waiting' | 'working_agents' | 'waits_for_command' | 'title' | 'meta'> | null;
 export type SessionUpdates = Map<Id, SessionChange>;
+
+type WaitingFields = Required<Pick<Session, 'prompt_waiting' | 'waiting'>>;
+export const NOT_WAITING: WaitingFields = { prompt_waiting: false, waiting: null };
+
+/** The row fields a `session_attention` event sets, or null for the reasons
+ *  that say nothing about what is open on the session now (a notice). */
+export function waitingChange(ev: { reason: string; text?: string }): WaitingFields | null {
+  switch (ev.reason) {
+    case 'prompt_open':
+      return { prompt_waiting: true, waiting: { kind: 'approval', text: null } };
+    case 'question_open':
+      return { prompt_waiting: false, waiting: { kind: 'question', text: ev.text ?? null } };
+    case 'prompt_closed':
+    case 'question_closed':
+      return NOT_WAITING;
+    default:
+      return null;
+  }
+}
+
+/** The row fields a new status ends: a session waits on you only while it is
+ *  idle (a question open beside working agents is sent again), and has working
+ *  agents or a command of its own only while it is `working`. */
+export function statusEnds(status: string): Pick<Partial<Session>, 'prompt_waiting' | 'waiting' | 'working_agents' | 'waits_for_command'> {
+  return { ...(status === 'idle' ? {} : NOT_WAITING), ...(status === 'working' ? {} : { working_agents: 0, waits_for_command: false }) };
+}
+
+/** The row fields a `session_agents` event sets (a list leaves out 0 and false). */
+export function agentsChange(ev: { working_agents: number; waits_for_command?: boolean }): Pick<Session, 'working_agents' | 'waits_for_command'> {
+  return { working_agents: ev.working_agents, waits_for_command: ev.waits_for_command ?? false };
+}
+
+/** `s` with its `status_source`: create, resume and archive answers (and their
+ *  events) carry the bare row, which would read Idle until the next list load. */
+export function withStatusSource(s: Session, meta: Partial<ProviderFamilyMeta> | null | undefined): Session {
+  const status_source = s.status_source ?? statusSourceOf(s, meta);
+  return status_source === s.status_source ? s : { ...s, status_source };
+}
 
 export function recordSessionChange(updates: SessionUpdates, id: Id, change: SessionChange): void {
   const prev = updates.get(id);

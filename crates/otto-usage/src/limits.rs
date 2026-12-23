@@ -382,7 +382,6 @@ impl ActiveLimitProviders {
                 ("claude", "claude"),
                 ("codex", "codex"),
                 ("agy", "agy"),
-                ("gemini", "agy"),
                 ("grok", "grok"),
             ] {
                 if slug_lc.starts_with(prefix) || cmd_lc.starts_with(prefix) {

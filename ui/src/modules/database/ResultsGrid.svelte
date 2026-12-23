@@ -2194,7 +2194,7 @@
     width: 4ch;
     font-size: var(--fs-xs);
     text-align: center;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface-2);
     color: var(--text);
@@ -2476,7 +2476,7 @@
     box-sizing: border-box;
     padding: 0 8px;
     border-radius: var(--radius-s);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     background: var(--surface-2);
     color: var(--text-dim);
     flex: 0 1 240px;

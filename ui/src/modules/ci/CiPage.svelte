@@ -16,6 +16,8 @@
   import { recallSelection, rememberSelection } from '../../lib/lastSelection';
   import { winKey } from '../../lib/win';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { chooseProvider, ciProviders, pickEntry, type CiDialog, type CiProvider } from './providers';
 
   const consoles = new Map(ciProviders.map((p) => [p.id, lazyComponent(p.console)]));
@@ -71,6 +73,18 @@
   }
   void load();
 
+  // A connection added, edited or deleted on another client (ws.md §
+  // `resource_changed`) re-reads the list past the 30 s cache; the open one
+  // gone returns to the first remaining connection with a calm notice.
+  let gone = $state(false);
+  useResourceSync({
+    kinds: ['jenkins_controller', 'argocd_connection', 'gha_connection'],
+    refetch: () => load(true),
+    openId: () => sel?.connection.id,
+    has: (id) => entries.some((e) => e.connection.id === id),
+    onOpenDeleted: () => { gone = true; selectedId = null; },
+  });
+
   function select(id: string): void {
     selectedId = id;
     rememberSelection(winKey('ci.connection'), id);
@@ -104,6 +118,7 @@
   {#if sel && Console?.component}
     <Console.component connections={mine(sel.provider)} selected={sel.connection.id} onselect={select} onmanage={manage} onedit={menu?.editCurrent} phoneItems={menu?.phoneItems}>
       {#snippet connectionNotice()}
+        {@render goneNotice()}
         {#if error}<LoadState variant="compact" what="some CI connections" {loading} {error} empty onretry={() => load(true)} />{/if}
       {/snippet}
       {#snippet switcher()}
@@ -131,6 +146,7 @@
         {#if sel && EnvBadge.component}<EnvBadge.component env={sel.connection.environment} />{/if}
       {/snippet}
     </PageHeader>
+    {@render goneNotice()}
     {#if !sel && (loading || (error && !entries.length))}
       <LoadState variant="page" what="CI connections" {loading} {error} empty onretry={() => load(true)} />
     {:else if !sel}
@@ -144,6 +160,10 @@
     {/if}
   {/if}
 </div>
+
+{#snippet goneNotice()}
+  {#if gone}<Notice title="Connection deleted" ondismiss={() => (gone = false)}>The connection you had open was deleted on another device.</Notice>{/if}
+{/snippet}
 
 {#if dialog && Dialog.component}
   <Dialog.component request={dialog} {entries} editable={menu?.editable ?? []} onchange={() => void load(true)} onclose={() => (dialog = null)} />

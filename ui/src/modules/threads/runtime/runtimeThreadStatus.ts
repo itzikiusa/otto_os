@@ -1,6 +1,8 @@
 // Runtime list rows and terminal outcomes shared by first load and live updates.
 import type { ProviderSession, RuntimePromptReq, RuntimeSession, Session } from '../../../lib/api/types';
+import { agentThreadTitle } from '../../../lib/flowWords.ts';
 import { sessionProviderSlug } from '../../../lib/providerRegistry.ts';
+import { workingAgents } from '../../../lib/runtimeAgents.ts';
 import { childOf } from './childThreads';
 
 const ROW_META_KEYS = [
@@ -12,7 +14,7 @@ const threadSessionRowCache = new WeakMap<RuntimeSession, Session>();
 /** ACP confirms reasoning settings separately. Accepting a prompt only
  *  means the daemon accepted the request. */
 export function confirmsEffort(provider?: string): boolean {
-  return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse' || provider === 'gemini';
+  return provider === 'grok' || provider === 'agy' || provider === 'opencode' || provider === 'muse';
 }
 
 /** Follow all confirmed driver selections, including resets and changes
@@ -58,11 +60,15 @@ export function asThreadSession(r: RuntimeSession): Session {
   if (cached) return cached;
   const kept: Record<string, unknown> = {};
   for (const k of ROW_META_KEYS) if (r.meta && r.meta[k] !== undefined) kept[k] = r.meta[k];
+  // Its turn is over: the agents it started keep it working, a command or a
+  // timer only shows as running (taskStop.ts `withBackgroundState`).
+  const agents = r.status === 'idle' ? workingAgents(r.background_tasks) : 0;
   const mapped: Session = {
     id: r.id, workspace_id: r.workspace_id, kind: 'agent', provider: sessionProviderSlug(r), title: r.title,
-    status: r.status === 'working' || r.status === 'starting' || r.status === 'awaiting_permission' ? 'working' : r.status !== 'closed' && (r.background_tasks?.length ?? 0) > 0 ? 'running' : 'idle',
+    status: agents > 0 || r.status === 'working' || r.status === 'starting' || r.status === 'awaiting_permission' ? 'working' : r.status !== 'closed' && (r.background_tasks?.length ?? 0) > 0 ? 'running' : 'idle',
     cwd: r.cwd, provider_session_id: r.native_thread_id ?? null, connection_id: null,
     created_by: r.created_by, created_at: r.created_at, last_active_at: r.last_active_at, archived: r.status === 'closed',
+    ...(agents > 0 ? { working_agents: agents } : {}),
     meta: {
       ...kept, surface: 'threads', runtime: 'structured',
       parent_session_id: childOf(r)?.id ?? r.parent_id ?? kept.parent_session_id,
@@ -86,6 +92,14 @@ export function turnOutcomeOf(status: string, failure?: { class?: string; messag
   }
   if (status === 'interrupted' || status === 'cancelled') return { last_turn_status: 'interrupted', last_error_class: null };
   return { last_turn_status: 'completed', last_error_class: null };
+}
+
+/** A run agent's row with a readable title ("Build · Builder", not
+ *  "Build · task-01…-0"); any other thread's row unchanged. */
+export function readableTitle(r: RuntimeSession): RuntimeSession {
+  if (r.meta?.source !== 'thread_flow') return r;
+  const title = agentThreadTitle(r.title);
+  return title === r.title ? r : { ...r, title };
 }
 
 export function keepOutcome(next: RuntimeSession, prev: RuntimeSession | undefined): RuntimeSession {

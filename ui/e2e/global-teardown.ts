@@ -3,6 +3,7 @@ import { readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { request } from '@playwright/test';
 import type { TelemetryConfig, TelemetryStatus } from '../src/lib/api/types';
+import { fixtureHomeFor } from './fixture-agent-env.ts';
 import { killHoldersFor } from './holders.ts';
 
 // Playwright also runs teardown when setup rejects an occupied port. In that
@@ -59,7 +60,7 @@ export default async function globalTeardown(): Promise<void> {
       killHoldersFor(meta.dataDir);
       try {
         rmSync(meta.dataDir, { recursive: true, force: true });
-        if (owner.fixtureHome === owner.dataDir + '-home') rmSync(owner.fixtureHome, { recursive: true, force: true });
+        if (owner.fixtureHome === fixtureHomeFor(owner.dataDir)) rmSync(owner.fixtureHome, { recursive: true, force: true });
         rmSync(`${meta.dataDir}-scratches`, { recursive: true, force: true });
       } catch {
         /* ignore */

@@ -158,7 +158,7 @@ test('GitAccounts.fromDateInput handles invalid dates and load/testForm drop sta
   const dLoad = deferred<Array<{ id: string; label: string; user_id: string; provider: string; api_base_url: null; username: string; token_ref: string; token_expires_at: null }>>();
   const dTest = deferred<{ ok: boolean; login: string }>();
   const urls: string[] = [];
-  const ga = componentFunctions(src('modules/git/GitAccounts.svelte'), ['fromDateInput', 'load', 'testForm', 'closeModal', 'save'], {
+  const ga = componentFunctions(src('modules/git/GitAccounts.svelte'), ['fromDateInput', 'toDateInput', 'load', 'testForm', 'closeModal', 'save'], {
     disposed: false,
     loadSeq: 0,
     formTestSeq: 0,
@@ -716,7 +716,7 @@ test('git API helpers encode repoId/reviewId and prAiOverlay aborts post after P
     },
     '../../lib/confirm.svelte': { confirmer: { ask: async () => false } },
     '../../lib/confirmOutward': { confirmOutward: () => dConfirm.promise },
-    '../../lib/events.svelte': { reviewBus: { tick: 0, reviewId: null } },
+    './reviewLive.svelte': { useReviewLive: () => ({ again() {} }) },
     '../../lib/toast.svelte': { toasts: { success() {}, error() {}, info() {} } },
     '../../lib/toastError': { toastError() {} },
     './pr-agent-bridge.svelte': { prAgentBridge: { askToFix() {} } },

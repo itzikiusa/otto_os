@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // The agent's plan (task-list state AFTER a TodoWrite / TaskCreate /
   // TaskUpdate call) as a checklist in the flow: "Plan · 1 of 4 done" + items
   // with a status mark. Earlier snapshots of the same response start folded to
@@ -28,7 +29,7 @@
   </button>
   {#if open}
     <ul>
-      {#each tasks as t, i (t.ext_id ?? `${i}:${t.title}`)}
+      {#each tasks as t, i (keyAt(t.ext_id ?? t.title, i))}
         <li class={t.status}>
           <span class="mark" aria-hidden="true">
             {#if t.status === 'completed'}<Icon name="check" size={12} />{:else}<span class="ring"></span>{/if}

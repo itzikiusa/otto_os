@@ -4,13 +4,13 @@
   // Local working-tree review panel: diff against a chosen base branch, run
   // the configured review agents, show findings with checkboxes, and hand
   // selected findings off to a new agent session.
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { runStatus } from '../../lib/status';
   import { api, ApiError } from '../../lib/api/client';
   import { git } from '../../lib/stores/git.svelte';
-  import type { Review, ReviewComment, RefsResp, RepoReviewConfigResp, Session } from '../../lib/api/types';
+  import type { Review, ReviewComment, RefsResp, Session } from '../../lib/api/types';
   import ReviewConfigModal from './ReviewConfigModal.svelte';
   import { repoReviewConfigBadge } from './gitUiHelpers';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -19,6 +19,7 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import SearchSelect from '../../lib/pick/SearchSelect.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { rel } from '../../lib/stores/now.svelte';
@@ -28,11 +29,12 @@
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import { agentProviders } from '../../lib/providers';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { reviewBus } from '../../lib/events.svelte';
+  import { usePinnedReview, useRepoReviewConfig, useReviewLive } from './reviewLive.svelte'; import Notice from '../../lib/components/Notice.svelte';
   import { appLive } from '../../lib/live';
   import { usePageActive } from '../../lib/pageActive.svelte'; import { watchPageActive } from '../../lib/pagePoll.svelte'; const isPageActive = usePageActive();
   import { routeReviewId } from './deepLink';
   import { summaryFallback, summaryFallbackSentence, summaryFallbackTitle } from './reviewFallback';
+  import { followLocalRuns, pickAll, pickDefault, picksTouched, reviewDrafter } from './reviewPanelHelpers';
   import { buildBranchOptions, pickDefaultBase } from './localReviewRefs';
 
   interface Props { repoId: string; }
@@ -59,13 +61,15 @@
   });
   let pollCount = $state(0);
   const MAX_POLLS = 90;
-  let historyExpanded: Record<number, boolean> = $state.raw({});
+  let historyExpanded: Record<string, boolean> = $state.raw({});
   let checked: Record<string, boolean> = $state.raw({});
   let showConfig = $state(false);
-  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
-  const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg));
+  const repoCfg = useRepoReviewConfig(() => repoId);
+  const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg.value));
   const checkedIds = $derived(Object.entries(checked).filter(([, v]) => v).map(([k]) => k));
-  const pastRuns = $derived(review ? history.slice(1) : history);
+  const pastRuns = $derived(review ? history.filter((r) => r.id !== review?.id) : history);
+  /** A run started elsewhere while the picked findings below are still in use. */
+  let newer: Review | null = $state.raw(null);
 
   // ---------------------------------------------------------------------------
   // Deep link to ONE review (S20-301): `#/git/<repo>/review/<review_id>`.
@@ -118,12 +122,11 @@
     alive = true;
     starting = false;
     cancelling = false;
+    newer = null;
     refs = null;
     selectedBase = '';
     void loadRefs(rid);
     void loadExisting(rid);
-    repoCfg = null;
-    void api.get<RepoReviewConfigResp>(`/repos/${encodeURIComponent(rid)}/review-config`).then((r) => { if (alive && !disposed && rid === repoId) repoCfg = r; }).catch(() => {});
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
@@ -142,18 +145,41 @@
   function onVisibility(): void { if (document.hidden || !isPageActive()) pausePolls(); else resumePolls(); }
   watchPageActive(isPageActive, pausePolls, resumePolls);
 
-  // `review_changed` for the running local review re-reads it at once (the
-  // shared review runner emits it per agent step), so the timer chain below
-  // is only a safety net while the event socket is up.
-  $effect(() => {
-    void reviewBus.tick;
-    const evId = reviewBus.reviewId;
-    if (!evId) return;
-    const cur = untrack(() => review);
-    if (cur && cur.id === evId) void poll(true);
-    const p = untrack(() => pinned);
-    if (p && p.id === evId && p.status === 'running') void loadPinned(p.id, true);
+  // Progress, runs started elsewhere and drafts changed elsewhere; the timer
+  // chain below is only a safety net while the event socket is up.
+  const live = useReviewLive({
+    scope: () => repoId,
+    current: () => review?.id ?? null,
+    reread: refreshFromEvent,
+    busy: () => starting || cancelling,
   });
+  usePinnedReview(() => pinned?.id, (id) => loadPinned(id, true));
+
+  async function refreshFromEvent(unknown: boolean): Promise<string[] | null> {
+    const rid = repoId;
+    const gen = reviewGen;
+    if (!unknown && review) { await poll(true); return []; }
+    const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/local-reviews`);
+    if (disposed || !alive || gen !== reviewGen || rid !== repoId) return null;
+    historyError = null;
+    history = runs;
+    const next = followLocalRuns(runs, review?.id ?? null, newer?.id ?? null, picksTouched(review, checked));
+    newer = next.offered;
+    if (next.shown) review = next.shown;
+    if (next.shown?.status === 'done') initChecked(next.shown.comments);
+    if (next.open) showRun(next.open);
+    return runs.map((r) => r.id);
+  }
+
+  function showRun(r: Review): void {
+    newer = null;
+    checked = {};
+    pollCount = 0;
+    budgetWarned = false;
+    review = r;
+    if (r.status === 'running') schedulePoll();
+    if (r.status === 'done') initChecked(r.comments);
+  }
 
   /** Why the base-branch list or the review history failed to load — shown
    *  inline with Retry (a silent failure left an empty "Compare to" select). */
@@ -211,14 +237,7 @@
     }
   }
 
-  function initChecked(comments: ReviewComment[]): void {
-    const next: Record<string, boolean> = {};
-    for (const c of comments) {
-      // Default: check all non-declined comments.
-      next[c.id] = c.state !== 'declined';
-    }
-    checked = next;
-  }
+  function initChecked(comments: ReviewComment[]): void { checked = pickDefault(comments, checked); }
 
   function schedulePoll(): void {
     if (!alive || disposed) return;
@@ -234,7 +253,7 @@
     if (disposed || !alive) return;
     reviewGen++;
     review = r;
-    history = history.length > 0 ? [r, ...history.slice(1)] : [r];
+    history = history.map((x) => (x.id === r.id ? r : x));
     pollCount = 0;
     schedulePoll();
   }
@@ -265,12 +284,10 @@
     try {
       const r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/local-review`);
       if (stale()) return;
+      // Someone started another run meanwhile: let it in the careful way.
+      if (review && review.id !== r.id) return void live.event(r.id);
       review = r;
-      if (history.length > 0) {
-        history = [r, ...history.slice(1)];
-      } else {
-        history = [r];
-      }
+      history = [r, ...history.filter((x) => x.id !== r.id)];
       if (r.status === 'running') {
         schedulePoll();
       } else {
@@ -296,7 +313,7 @@
     starting = true;
     pollCount = 0;
     budgetWarned = false;
-    checked = {};
+    checked = {}; newer = null;
     try {
       const newRun = await api.post<Review>(`/repos/${encodeURIComponent(rid)}/local-review`, { base: selectedBase });
       if (disposed || !alive || gen !== reviewGen || rid !== repoId) return;
@@ -335,39 +352,22 @@
     }
   }
 
-  const draftedBy = $derived.by(() => {
-    const ag = review?.agents ?? [];
-    if (ag.length === 0) return null;
-    const summ = ag[ag.length - 1];
-    const reviewers = ag.length > 1 ? ag.slice(0, -1) : ag;
-    const lenses = [...new Set(reviewers.map((a) => a.lens ?? a.name).filter((n) => n.trim() !== ''))];
-    return { provider: summ.provider, model: summ.model, lenses };
-  });
+  const draftedBy = $derived(reviewDrafter(review));
 
   // ---------------------------------------------------------------------------
   // Select all / none helpers
   // ---------------------------------------------------------------------------
 
   function allComments(): ReviewComment[] { return review?.comments ?? []; }
-  function selectAll(): void {
-    const next: Record<string, boolean> = {};
-    for (const c of allComments()) next[c.id] = true;
-    checked = next;
-  }
-  function selectNone(): void {
-    const next: Record<string, boolean> = {};
-    for (const c of allComments()) next[c.id] = false;
-    checked = next;
-  }
+  function selectAll(): void { checked = pickAll(allComments(), true); }
+  function selectNone(): void { checked = pickAll(allComments(), false); }
 
   const allSelected = $derived.by(() => {
     const cs = allComments();
     return cs.length > 0 && cs.every((c) => checked[c.id]);
   });
 
-  const noneSelected = $derived.by(() => {
-    return allComments().every((c) => !checked[c.id]);
-  });
+  const noneSelected = $derived(allComments().every((c) => !checked[c.id]));
 
   // ---------------------------------------------------------------------------
   // Handoff to agent
@@ -406,7 +406,7 @@
   }
 
   const timeAgo = (iso: string): string => rel(iso);
-  function toggleHistoryRun(idx: number): void { historyExpanded = { ...historyExpanded, [idx]: !historyExpanded[idx] }; }
+  function toggleHistoryRun(idx: string): void { historyExpanded = { ...historyExpanded, [idx]: !historyExpanded[idx] }; }
   const allBranches = $derived(buildBranchOptions(refs));
   $effect(() => registry.register(`local-review:${repoId}`, reviewLoading || focusId ? [] : [
     review?.status === 'running'
@@ -452,14 +452,9 @@
     {:else if refsError}
       <LoadState what="branches" error={refsError} empty variant="compact" onretry={() => void loadRefs(repoId)} />
     {:else}
-      <select id="lrp-base" class="lrp-select" bind:value={selectedBase} disabled={starting}>
-        {#each allBranches as b (b.value)}
-          <option value={b.value}>{b.label}</option>
-        {/each}
-        {#if allBranches.length === 0}
-          <option value="">No branches found</option>
-        {/if}
-      </select>
+      <div class="lrp-select">
+        <SearchSelect id="lrp-base" value={selectedBase} options={allBranches} noun="branches" missing="not in this repository" disabled={starting} onchange={(v) => (selectedBase = v)} />
+      </div>
     {/if}
     <!-- The view's one primary until a finished review offers "Send to agent". -->
     <button
@@ -483,6 +478,7 @@
     </button>
   </div>
 
+  {#if newer}<Notice title="Another review was started" action={{ label: 'Show it', onclick: () => newer && showRun(newer) }}>Your picks below stay until you open it.</Notice>{/if}
   <!-- Body -->
   {#if reviewLoading}
     <Skeleton rows={4} height={36} label="local reviews" />
@@ -609,23 +605,23 @@
 
   <!-- Past local reviews history: all stored runs except the active one -->
   {#if pastRuns.length > 0}
-    {@const headerOpen = !!historyExpanded['_header' as unknown as number]}
+    {@const headerOpen = !!historyExpanded['_header']}
     <div class="lrp-history">
       <button
         class="lrp-history-toggle"
-        onclick={() => { historyExpanded = { ...historyExpanded, ['_header' as unknown as number]: !headerOpen }; }}
+        onclick={() => { historyExpanded = { ...historyExpanded, ['_header']: !headerOpen }; }}
         aria-expanded={headerOpen}
       >
         <Icon name={headerOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Past reviews ({pastRuns.length})
       </button>
       {#if headerOpen}
         <div class="lrp-history-list">
-          {#each pastRuns as run, i (run.id)}
-            {@const isOpen = !!historyExpanded[i]}
+          {#each pastRuns as run (run.id)}
+            {@const isOpen = !!historyExpanded[run.id]}
             <div class="lrp-history-run card">
               <button
                 class="lrp-history-run-header"
-                onclick={() => toggleHistoryRun(i)}
+                onclick={() => toggleHistoryRun(run.id)}
                 aria-expanded={isOpen}
               >
                 <span class="dim" style="font-size: var(--fs-xs)">{timeAgo(run.created_at)}</span>
@@ -668,7 +664,7 @@
 </div>
 
 {#if showConfig}
-  <ReviewConfigModal {repoId} onclose={() => (showConfig = false)} onupdated={(rc) => (repoCfg = rc)} />
+  <ReviewConfigModal {repoId} onclose={() => (showConfig = false)} onupdated={(rc) => (repoCfg.value = rc)} />
 {/if}
 
 <style>
@@ -733,14 +729,8 @@
     white-space: nowrap;
   }
   .lrp-select {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    color: var(--text);
-    font-size: var(--fs-s);
-    padding: 4px 8px;
+    flex: 0 1 320px;
     min-width: 180px;
-    max-width: 260px;
   }
   .lrp-select-loading {
     width: 200px;

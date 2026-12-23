@@ -161,7 +161,7 @@ fn drivers() -> Arc<dyn DriverFactory> {
             RuntimeProvider::Codex => {
                 Box::new(CodexDriver::with_program(fake_bin!("otto-fake-codex")))
             }
-            _ => Box::new(AcpDriver::gemini(&fake_bin!("otto-fake-agent"))),
+            _ => Box::new(AcpDriver::muse(&fake_bin!("otto-fake-agent"))),
         })
     })
 }
@@ -313,7 +313,7 @@ async fn a_waiting_thread_signals_once_per_episode_and_settles_when_answered() {
     let pool = pool().await;
     let host = Host::new(cwd);
     let rt = runtime(&pool, &host);
-    let s = create(&rt, cwd, RuntimeProvider::Gemini, None).await;
+    let s = create(&rt, cwd, RuntimeProvider::Muse, None).await;
 
     // Two approvals at once: ONE episode.
     rt.prompt(&s.id, "ask2").await.unwrap();
@@ -349,7 +349,7 @@ async fn a_waiting_thread_signals_once_per_episode_and_settles_when_answered() {
     let bg = create(
         &rt,
         cwd,
-        RuntimeProvider::Gemini,
+        RuntimeProvider::Muse,
         Some(serde_json::json!({"source": "workflow"})),
     )
     .await;
@@ -373,9 +373,9 @@ async fn agent_messages_pause_a_linked_group_and_a_person_resumes_it() {
     let pool = pool().await;
     let host = Host::with_max_hops(cwd, LIMIT);
     let rt = runtime(&pool, &host);
-    let lead = create(&rt, cwd, RuntimeProvider::Gemini, None).await;
+    let lead = create(&rt, cwd, RuntimeProvider::Muse, None).await;
     let open = |prompt: Option<&str>| OpenPeerReq {
-        provider: RuntimeProvider::Gemini,
+        provider: RuntimeProvider::Muse,
         prompt: prompt.map(str::to_string),
         title: None,
         model: None,

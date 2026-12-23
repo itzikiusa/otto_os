@@ -363,15 +363,54 @@ impl SkillEvalsRepo {
 
     /// Fail every run still marked `running` (daemon-startup recovery): the
     /// background task dies with the process, so an orphaned row would poll
-    /// forever in the UI. Returns the number of rows updated.
+    /// forever in the UI. Its in-flight CHILDREN are failed with it (LJ-06):
+    /// an iteration still `pending|implementing|improving|validating` and any
+    /// validation agent still `pending|running|waiting` become `error` with
+    /// the same message, so nothing under an `error` eval stays "running" and
+    /// finished iterations/agents keep their results for a targeted Retry.
+    /// Returns the number of eval rows updated.
     pub async fn fail_running(&self, error: &str) -> Result<u64> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(dberr("begin fail running skill evals"))?;
+        let children = sqlx::query(
+            "SELECT i.id, i.status, i.agents_json FROM skill_eval_iterations i \
+             JOIN skill_evals e ON e.id = i.eval_id WHERE e.status = 'running'",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(dberr("load orphaned skill eval iterations"))?;
+        for row in children {
+            let id: String = row.get("id");
+            let status: String = row.get("status");
+            let agents_json: String = row.get("agents_json");
+            let (status, agents) = fail_orphaned_iteration(&status, &agents_json, error);
+            sqlx::query(
+                "UPDATE skill_eval_iterations SET status = ?, agents_json = ?, \
+                 note = CASE WHEN ? = 'error' AND status <> 'error' THEN ? ELSE note END \
+                 WHERE id = ?",
+            )
+            .bind(&status)
+            .bind(agents)
+            .bind(&status)
+            .bind(error)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(dberr("fail orphaned skill eval iteration"))?;
+        }
         let res = sqlx::query(
             "UPDATE skill_evals SET status = 'error', error = ? WHERE status = 'running'",
         )
         .bind(error)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(dberr("fail running skill evals"))?;
+        tx.commit()
+            .await
+            .map_err(dberr("commit fail running skill evals"))?;
         Ok(res.rows_affected())
     }
 
@@ -878,6 +917,37 @@ fn best_published_score(candidates: impl IntoIterator<Item = (i64, f64)>) -> Opt
         .into_iter()
         .filter(|(_, score)| score.is_finite())
         .max_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+}
+
+/// Restart semantics for one iteration of an orphaned eval: in-flight status
+/// → `error`, in-flight agents → `error` with `error` as their note; finished
+/// agents (and an unparseable agents payload) are left untouched.
+fn fail_orphaned_iteration(status: &str, agents_json: &str, error: &str) -> (String, String) {
+    let status = if matches!(
+        status,
+        "pending" | "implementing" | "improving" | "validating"
+    ) {
+        "error".to_string()
+    } else {
+        status.to_string()
+    };
+    let agents = match serde_json::from_str::<Vec<serde_json::Value>>(agents_json) {
+        Ok(mut agents) => {
+            for agent in &mut agents {
+                let live = agent
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| matches!(s, "pending" | "running" | "waiting"));
+                if let (true, Some(obj)) = (live, agent.as_object_mut()) {
+                    obj.insert("status".into(), "error".into());
+                    obj.insert("note".into(), error.into());
+                }
+            }
+            serde_json::to_string(&agents).unwrap_or_else(|_| agents_json.to_string())
+        }
+        Err(_) => agents_json.to_string(),
+    };
+    (status, agents)
 }
 
 #[cfg(test)]
@@ -1438,5 +1508,126 @@ mod tests {
         ]);
         assert_eq!(best, Some((5, 88.0)));
         assert_eq!(best_published_score([(1, f64::NAN)]), None);
+    }
+
+    /// LJ-06: a restart fails the orphaned eval AND its in-flight children —
+    /// no iteration or validation agent stays "running" under an `error`
+    /// eval (which would block a targeted Retry), while finished agents keep
+    /// their results. A settled eval's children are untouched.
+    #[tokio::test]
+    async fn restart_fails_orphaned_iterations_and_agents_but_keeps_finished_ones() {
+        let repo = SkillEvalsRepo::new(mem_pool().await);
+        let eval = repo
+            .create_eval(
+                &"ws".into(),
+                "skill",
+                "task",
+                "fixture",
+                2,
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        repo.set_status(&eval.id, SkillEvalStatus::Running, None)
+            .await
+            .unwrap();
+        let done_iter = repo
+            .add_iteration(
+                &eval.id,
+                1,
+                None,
+                "s",
+                "",
+                "claude",
+                &[agent("logs", "done")],
+            )
+            .await
+            .unwrap();
+        repo.set_iter_status(&done_iter.id, "done", "scored")
+            .await
+            .unwrap();
+        let live_iter = repo
+            .add_iteration(
+                &eval.id,
+                2,
+                Some(1),
+                "s",
+                "",
+                "claude",
+                &[
+                    agent("logs", "done"),
+                    agent("docs", "running"),
+                    agent("naming", "pending"),
+                ],
+            )
+            .await
+            .unwrap();
+        repo.set_iter_status(&live_iter.id, "validating", "running validation agents")
+            .await
+            .unwrap();
+        // A settled eval with a stale child must not be touched.
+        let settled = repo
+            .create_eval(
+                &"ws".into(),
+                "skill",
+                "task",
+                "fixture",
+                1,
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        let settled_iter = repo
+            .add_iteration(
+                &settled.id,
+                1,
+                None,
+                "s",
+                "",
+                "claude",
+                &[agent("logs", "running")],
+            )
+            .await
+            .unwrap();
+        repo.set_status(&settled.id, SkillEvalStatus::Done, None)
+            .await
+            .unwrap();
+
+        assert_eq!(repo.fail_running("daemon restarted").await.unwrap(), 1);
+
+        let saved = repo.get_eval(&eval.id).await.unwrap();
+        assert_eq!(saved.status, SkillEvalStatus::Error);
+        let first = saved
+            .iterations
+            .iter()
+            .find(|i| i.id == done_iter.id)
+            .unwrap();
+        assert_eq!(first.status, "done");
+        assert_eq!(first.agents[0].status, "done");
+        let second = saved
+            .iterations
+            .iter()
+            .find(|i| i.id == live_iter.id)
+            .unwrap();
+        assert_eq!(second.status, "error");
+        assert_eq!(second.note, "daemon restarted");
+        let states: Vec<&str> = second.agents.iter().map(|a| a.status.as_str()).collect();
+        assert_eq!(states, vec!["done", "error", "error"]);
+        assert_eq!(second.agents[1].note, "daemon restarted");
+        // The failed agent is retryable: the admission path accepts it.
+        let mut pending = second.agents[1].clone();
+        pending.status = "pending".into();
+        assert!(repo
+            .begin_validation_retry(&eval.id, &live_iter.id, 1, &pending)
+            .await
+            .unwrap());
+
+        let untouched = repo.get_eval(&settled.id).await.unwrap();
+        let child = untouched
+            .iterations
+            .iter()
+            .find(|i| i.id == settled_iter.id)
+            .unwrap();
+        assert_eq!(child.agents[0].status, "running");
     }
 }

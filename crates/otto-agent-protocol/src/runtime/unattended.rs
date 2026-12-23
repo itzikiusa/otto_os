@@ -66,6 +66,10 @@ impl TurnOpts {
     }
 }
 
+/// How many running turns [`AgentRuntime::run_turn_when_free`] waits out
+/// before it gives up with "a turn is already running".
+const BUSY_WAITS: u32 = 3;
+
 /// Why [`AgentRuntime::await_settled`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
@@ -303,6 +307,38 @@ impl AgentRuntime {
         otto_core::heap(|| self.settle(id, since, opts, on, true)).await
     }
 
+    /// [`Self::run_turn`] for a caller that owns the thread but shares it
+    /// with a person: a turn already running (a person's steer that began
+    /// just as the caller's last turn ended) is waited out — its events go
+    /// to `on` — and the prompt is sent after it, up to [`BUSY_WAITS`]
+    /// times, instead of the caller failing on "a turn is already running".
+    /// A wait that ends any other way (cancel, deadline…) is returned as is.
+    pub async fn run_turn_when_free(
+        &self,
+        id: &Id,
+        req: &RuntimePromptReq,
+        opts: TurnOpts,
+        mut on: impl FnMut(StepEvent) + Send,
+    ) -> Result<SettledTurn> {
+        let mut waits = 0;
+        loop {
+            match self.run_turn(id, req, opts.clone(), &mut on).await {
+                Err(Error::Conflict(m)) if m == TURN_RUNNING && waits < BUSY_WAITS => {
+                    waits += 1;
+                    let since = self.live(id).await?.lock().proj.next_turn_ordinal;
+                    let busy = otto_core::heap(|| {
+                        self.settle(id, since.saturating_sub(1), opts.clone(), &mut on, false)
+                    })
+                    .await?;
+                    if busy.ended != Ended::Settled {
+                        return Ok(busy);
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Wait until the thread settles; usage and turns count every turn with
     /// an ordinal above `since`. Emits `Working` / `Finishing` as the turn
     /// runs and ends, `NeedsYou` for each request waiting on a person (a
@@ -391,6 +427,7 @@ impl AgentRuntime {
                     activity.phase = if look.turn { "Working" } else { "Finishing" }.into();
                 }
                 activity.last_progress_at = Some(activity.updated_at);
+                activity.live = live_of(&root.lock(), since, look.turn);
                 on(StepEvent::Activity(activity));
                 last_report = look.last_activity.map(|at| (at, now));
                 heartbeat_due = None;
@@ -846,25 +883,28 @@ fn state_has_active_work(st: &State) -> bool {
         return true;
     }
     let recent = st.last_provider_activity().elapsed() < ACTIVE_STREAM_WINDOW;
+    // An open tool item counts only while the agent's process lives: a
+    // crashed agent leaves its last command "running" forever.
     st.turn.as_ref().is_some_and(|turn| {
-        st.proj.items.values().any(|item| {
-            item.turn_id.as_ref() == Some(&turn.id)
-                && item.status == TurnItemStatus::Running
-                && match item.kind {
-                    TurnItemKind::CommandExecution { .. }
-                    | TurnItemKind::DynamicTool { .. }
-                    | TurnItemKind::WebSearch { .. }
-                    | TurnItemKind::FileChange { .. }
-                    | TurnItemKind::Subagent { .. } => true,
-                    TurnItemKind::Reasoning {
-                        streaming: true, ..
+        st.proc.is_some()
+            && st.proj.items.values().any(|item| {
+                item.turn_id.as_ref() == Some(&turn.id)
+                    && item.status == TurnItemStatus::Running
+                    && match item.kind {
+                        TurnItemKind::CommandExecution { .. }
+                        | TurnItemKind::DynamicTool { .. }
+                        | TurnItemKind::WebSearch { .. }
+                        | TurnItemKind::FileChange { .. }
+                        | TurnItemKind::Subagent { .. } => true,
+                        TurnItemKind::Reasoning {
+                            streaming: true, ..
+                        }
+                        | TurnItemKind::AssistantMessage {
+                            streaming: true, ..
+                        } => recent,
+                        _ => false,
                     }
-                    | TurnItemKind::AssistantMessage {
-                        streaming: true, ..
-                    } => recent,
-                    _ => false,
-                }
-        })
+            })
     })
 }
 
@@ -964,6 +1004,24 @@ fn subagents(proj: &Projection, since: u32) -> Vec<otto_core::workflows::Subagen
 }
 
 /// A step's activity from its sub-agent rows.
+/// The step's live line: the timeline items of its turns (ordinal above
+/// `since`), with the newest provider activity (output included) as its time.
+fn live_of(st: &State, since: u32, running: bool) -> Option<otto_core::agent_runtime::LiveLine> {
+    let items = st
+        .proj
+        .turns
+        .values()
+        .filter(|t| t.ordinal > since)
+        .filter_map(|t| st.proj.items_by_turn.get(&t.id))
+        .flatten()
+        .filter_map(|id| st.proj.items.get(id));
+    let mut line = crate::live_line::project(items, &st.session.cwd, running)?;
+    let quiet =
+        chrono::Duration::from_std(st.last_provider_activity().elapsed()).unwrap_or_default();
+    line.last_activity_at = line.last_activity_at.max(Some(chrono::Utc::now() - quiet));
+    Some(line)
+}
+
 fn sub_activity(
     rows: &[otto_core::workflows::SubagentActivity],
 ) -> otto_core::workflows::NodeActivity {
@@ -978,5 +1036,6 @@ fn sub_activity(
         pending_tasks: running as u32,
         subagents: rows.to_vec(),
         hold_reason: None,
+        live: None,
     }
 }

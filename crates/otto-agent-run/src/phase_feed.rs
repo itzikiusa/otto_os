@@ -34,6 +34,15 @@ pub fn bound_activity(mut a: NodeActivity) -> NodeActivity {
     if let Some(ref mut r) = a.hold_reason {
         truncate_in_place(r, 200);
     }
+    if let Some(live) = a.live.as_mut() {
+        truncate_in_place(&mut live.activity, 200);
+        if let Some(d) = live.detail.as_mut() {
+            truncate_in_place(d, otto_core::agent_runtime::LIVE_COMMAND_MAX);
+        }
+        if let Some(m) = live.last_message.as_mut() {
+            truncate_in_place(m, otto_core::agent_runtime::LIVE_MESSAGE_MAX);
+        }
+    }
     a
 }
 
@@ -170,6 +179,9 @@ impl PhaseFeed {
             pending_tasks: self.pending as u32,
             subagents: self.subagents.clone(),
             hold_reason: holds.then(|| line.clone()),
+            // The PTY runner has no timeline items: its phase line is all
+            // there is to show (no live line).
+            live: None,
         }));
     }
 
@@ -360,6 +372,7 @@ pub async fn e2e_subagent_sequence(
         pending_tasks: n as u32,
         subagents: subs.clone(),
         hold_reason: None,
+        live: None,
     }));
     tokio::time::sleep(half).await;
     let finished = chrono::Utc::now();
@@ -375,6 +388,7 @@ pub async fn e2e_subagent_sequence(
         pending_tasks: 0,
         subagents: subs,
         hold_reason: None,
+        live: None,
     }));
     tokio::time::sleep(hold.saturating_sub(half)).await;
     let _ = log_tx.send("📄 handoff file written".to_string());

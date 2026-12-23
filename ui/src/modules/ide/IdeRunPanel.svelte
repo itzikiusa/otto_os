@@ -30,6 +30,7 @@
   } from './ideStore.svelte';
   import { ideAgent } from './store/ideAgentController.svelte';
   import IdeConsoleView, { type ConsoleLineInput } from './debug/IdeConsoleView.svelte';
+  import IdeRunPicker from './debug/IdeRunPicker.svelte';
   import IdeRunTestDetailCard from './debug/IdeRunTestDetailCard.svelte';
   import { stripAnsiCodes } from './debug/ideLogParser';
   import {
@@ -540,18 +541,13 @@
 
 <div class="run-root" data-testid="ide-run-panel">
   {#if !shownRun}
+    <IdeRunPicker runs={allRuns} shown={null} onpick={(id) => (selectedRunId = id)} />
     <div class="run-empty">
       <EmptyState icon="play" title="No runs yet" body="Run a configuration from the toolbar or click the run icon in the gutter next to any main function or test." actionLabel={ide.hasTarget ? 'Run' : undefined} actionIcon="play" actionKind="secondary" onaction={ide.hasTarget ? () => void ide.startRun() : undefined} headingLevel={2} />
     </div>
   {:else}
     <header class="run-bar">
-      {#if allRuns.length > 1}
-        <select class="input run-picker" dir="ltr" aria-label="Select run" value={shownRun.id} onchange={(e) => { historySelectSeq++; selectedRunId = (e.currentTarget as HTMLSelectElement).value; historySession = null; }}>
-          {#each allRuns as r (r.id)}<option value={r.id}>{r.title} ({r.status})</option>{/each}
-        </select>
-      {:else}
-        <span class="run-title ellipsis" title={shownRun.title}>{shownRun.title}</span>
-      {/if}
+      <IdeRunPicker runs={allRuns} shown={shownRun} onpick={(id) => { historySelectSeq++; selectedRunId = id; historySession = null; }} />
 
       <Badge tone={runBadge.tone} label={runBadge.label} dot={runBadge.dot} live={runBadge.live} status={(historySession ?? shownRun).status} />
       <Badge tone="neutral" variant="outline" label={(historySession ?? shownRun).runner} />
@@ -750,8 +746,6 @@
     padding-inline: 8px; border-block-end: 1px solid var(--border);
     background: var(--surface); flex-shrink: 0; overflow-x: auto; overflow-y: hidden;
   }
-  .run-picker { block-size: 22px; font-size: var(--fs-xs); max-inline-size: 220px; flex-shrink: 0; }
-  .run-title { font-size: var(--fs-s); font-weight: 600; max-inline-size: 220px; flex-shrink: 0; }
   .run-counts { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
   .run-cnt-ok { color: var(--success); font-weight: 500; }
   .run-cnt-bad { color: var(--danger); font-weight: 500; }

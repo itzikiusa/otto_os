@@ -29,9 +29,9 @@ pub const SUMMARIZE_CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// ([`SHORTEST_CLIENT_CAP`]).
 pub const GOVERNED_WAIT_SECS: u64 = 300;
 
-/// The shortest per-call MCP timeout an agent CLI applies to Otto's server
-/// without being told one: Gemini CLI's 10 min default (ACP agents get no
-/// per-server timeout field). Codex is told [`CLIENT_TOOL_TIMEOUT_SECS`].
+/// The shortest per-call MCP timeout Otto plans for in an agent CLI it can't
+/// tell one: 10 min (ACP agents get no per-server timeout field). Codex is
+/// told [`CLIENT_TOOL_TIMEOUT_SECS`].
 pub const SHORTEST_CLIENT_CAP: Duration = Duration::from_secs(600);
 
 /// What the governed proxy allows the tool's own run after the approval wait:

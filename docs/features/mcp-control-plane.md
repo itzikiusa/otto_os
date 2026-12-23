@@ -104,7 +104,7 @@ the token kind, and the routes.
 | **Gateway** | `ottod mcp-tools` surfaces governed downstream tools (namespaced `mcp__<server>__<tool>`) and proxies them through the same pipeline. |
 | **Persistence** | SQLite (migration **0077**): augmented `mcp_servers` + `mcp_tools`, `mcp_allowlist`, `mcp_policies`, `mcp_call_log`, `mcp_approvals`. |
 | **RBAC** | `Feature::Mcp` (`mcp`): reads = **View**, mutations/invoke = **Edit**, posture (policy writes/import, outward config, approvals) = **Admin**; stdio registration = **Admin** in-handler. |
-| **UI** | **Overview** is the default (`#/mcp`): the approvals waiting for you as inbox rows (who asks, the request, what it will do; **Approve** the one primary, **Deny** beside it; a bottom sheet on a phone), and when nothing waits four sentences — servers connected · tools agents may use · what asks first · recent denials — each with one link. **Tools** (`#/mcp/otto`) is Otto's own server: session attach, external clients, auto-approve rules and the tool catalog (collapsed by category, searchable, windowed; full descriptions behind Details). **External servers** (`#/mcp/servers`) holds every MCP server — *Direct* and *Through Otto* (§3.1.1) — and **Activity** (`#/mcp/activity`) holds the approval history, audit and per-tool stats. An outage is one notice line with one Retry. Approvals refresh on the `mcp_approval_changed` event (every approval write emits it); the poll runs only while the event socket is down. |
+| **UI** | **Overview** is the default (`#/mcp`): the approvals waiting for you as inbox rows (who asks, the request, what it will do; **Approve** the one primary, **Deny** beside it; a bottom sheet on a phone), and when nothing waits four sentences — servers connected · tools agents may use · what asks first · recent denials — each with one link. **Tools** (`#/mcp/otto`) is Otto's own server: session attach, external clients, auto-approve rules and the tool catalog (collapsed by category, searchable, windowed; full descriptions behind Details). **External servers** (`#/mcp/servers`) holds every MCP server — *Direct* and *Through Otto* (§3.1.1) — and **Activity** (`#/mcp/activity`) holds the approval history, audit and per-tool stats. An outage is one notice line with one Retry. Approvals refresh on the `mcp_approval_changed` event (every approval write emits it); the poll runs only while the event socket is down. The four sentences, the audit, the stats, the servers' tools and health, the auto-approve rules and Otto's own server settings follow changes made anywhere (`resource_changed`, one quiet read per burst); a denial reason or a filter being typed stays. |
 | **Defaults** | Outward server **off**; dangerous-tool approval **on**; health sweep every **300 s**. |
 
 ---
@@ -391,11 +391,27 @@ A category's ⋯ menu offers **Auto-approve eligible _category_ writes** (a glob
 - With `mcp_require_approval_dangerous` off, ordinary writes run without a prompt
   (audited `allowed`). Sensitive actions and explicit agent rules can still require approval.
 - **Slack identity matters.** Agent posts and reactions as the bot can match a rule.
-  Agent calls acting as you ask by default. For `as=user` or `as=me`, a separate
-  rule can cover one action in one channel for your Slack account and Otto
-  workspace. Select **As you**, check the policy and confirm **Allow this channel
-  as you…**. This includes future replies in the channel. Direct messages, file uploads
-  (`slack_upload_file`) and `slack_mark_unread` always ask. Existing bot rules never grant personal access.
+  Agent calls acting as you (`as=user` or `as=me`) ask by default, even when the bot
+  runs without asking. Bot rules never grant personal access. A Slack tool's
+  **Details** has one switch for each sender.
+  - **As the bot: send without asking** covers the workspace's Slack bot.
+  - **As you: send without asking** covers every channel and direct message, from every
+    Otto workspace, for your own connected Slack account. It is off by default. Only you
+    can turn it on, signed in as an MCP admin, and it covers only calls that run as you.
+    With several Slack accounts there is one switch for each. If none is connected,
+    connect one in **Settings → Channels → Act as me in Slack** first. A waiting request
+    that acts as you offers the same choice.
+  - For less, open **Check Slack approval rules**, select **As you**, check the policy and
+    confirm **Allow this channel as you…**. That covers one action in one channel and one
+    Otto workspace, including future replies there.
+
+  The tool's state names who still asks, for example **Bot won’t ask · posts as you still
+  ask**. It says **Runs without asking** only when both are covered. File uploads
+  (`slack_upload_file`) and `slack_mark_unread` always ask. A personal agent's own rules
+  and allowed Slack workspaces still apply, and so do read-only sessions and token scopes.
+  A message that starts with a link or path to a sharing, password or members page counts as a
+  sensitive action and still asks, for the bot too. Disconnecting the Slack account stops
+  the calls, but the permission stays until you turn it off.
   To check either sender, open the Slack tool's **Details → Check Slack approval rules**.
   Choose the sender, channel and optional session, then **Check policy**. This can read
   Slack's directory but sends no message and creates no approval or rule.
@@ -724,7 +740,7 @@ changes it. Deleting the default hands it back to Full.
    default change — the same as every session created before profiles existed.
 2. The ids are stored on the session (`meta.mcp_profiles`). When the agent
    starts, Otto passes them to its `otto` MCP server for every provider
-   (`OTTO_MCP_PROFILES` in the environment Claude, agy/Gemini and grok hand to
+   (`OTTO_MCP_PROFILES` in the environment Claude, agy and grok hand to
    the server; the `profiles` field of Codex's per-session creds file).
 3. The session's `ottod mcp-tools` resolves them through
    `GET /mcp/otto-server/enabled?profiles=…` (the enable-list read it already
@@ -1030,15 +1046,15 @@ per-tool stats.
 
 ### 8.1 Live signals
 
-There is **no dedicated MCP WebSocket event** in the contract. When a **gateway**
-call lands in `pending_approval`, the daemon broadcasts a generic
-`notice` event (*"MCP approval needed"*) so a connected client is nudged toward the
-Approvals queue; otherwise the UI refreshes on demand. The background health sweep
-updates server health rows without a WS push.
-
-> **Drift note:** the design doc proposed `McpApprovalPending` / `McpServerHealth` WS
-> events; the shipped code uses the generic `notice` event for the gateway approval
-> nudge and polls for the rest.
+Every approval write emits `mcp_approval_changed`; when a **gateway** call lands
+in `pending_approval`, the daemon also broadcasts a generic `notice` event
+(*"MCP approval needed"*). Everything else travels as the id-less
+`resource_changed` cue (`docs/contracts/ws.md`): `mcp_server` (registered,
+edited, discovered, or its health flipped, also by the background sweep),
+`mcp_policy`, `mcp_auto_approve`, `mcp_otto_server` (Otto's own server settings
+and a workspace's session attach) and `mcp_audit` (audit rows written; at most
+one cue per 500 ms). The open tab reads again with the reader's own rights; the
+cues carry no tool names, arguments or reasons.
 
 ---
 
@@ -1200,7 +1216,6 @@ confirm a connection. Only Codex offers **Reconnect Otto…** in Threads.
 | [Standalone Codex CLI](https://learn.chatgpt.com/docs/developer-commands?surface=cli) | A fresh list can appear alongside `failed`. Manual resume by saved ID worked in local tests. | After work finishes, exit the affected CLI with Ctrl-C. Run its printed [`codex resume <id>` command](remote-mcp.md#resume-standalone-codex-after-a-local-helper-exits) in the same project. Check `/mcp verbose` for `connected` and the expected tools. |
 | Interactive Claude Code | A startup check can succeed just before a helper exits. Recovery in an open conversation remains unverified. | Open `/mcp`, select the Otto server and choose [**Reconnect**](https://code.claude.com/docs/en/mcp#stdio-servers-that-exit-or-fail-to-start). |
 | Claude in Threads | Startup status cannot establish continued availability after an exit. | Check the server in a new Claude thread. |
-| Gemini in Threads | **Added** can persist after exit. Same-thread recovery is unverified. | Start a new Gemini thread if a separate conversation is suitable. |
 | Antigravity in Threads | The agent reports no live connection state. | Start a new Antigravity thread if a separate conversation is suitable. |
 | Grok in Threads | The agent reports no live connection state. | Start a new Grok thread if a separate conversation is suitable. |
 | opencode in Threads | The agent reports no live connection state. | Start a new opencode thread if a separate conversation is suitable. |
@@ -1484,8 +1499,8 @@ the workspace role.
 | `GET /mcp/otto-server/enabled` (`?profiles=`) | **CP24a** — the light read the stdio bridges poll: enabled `otto.*` names, master switch, the calling session's `ui_granted`, and the resolved MCP profile filter when `?profiles=` is sent | View (or `mcp` token) |
 | `PATCH /mcp/otto-server` | Enable/disable and per-tool allow; legacy-token rotation affects only `otto-mcp-server`-labelled tokens (prefer CP37) | **Admin** |
 | `GET /mcp/auto-approve` | **CP40** — auto-approve rules + the categories / irreversible tools a rule can name | View |
-| `POST /mcp/auto-approve` | **CP41** — create a rule (`{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?}`) | **Admin** (human credential) |
-| `PATCH /mcp/auto-approve/{id}` · `DELETE …` | **CP42/CP43** — rename / enable / flip `allow_irreversible`; delete | **Admin** (human credential) |
+| `POST /mcp/auto-approve` | **CP41** — create a rule (`{scope, workspace_id?, session_id?, target_kind, target, allow_irreversible?, name?, slack_as_me?}`) | **Admin** (human credential) |
+| `PATCH /mcp/auto-approve/{id}` · `DELETE …` | **CP42/CP43** — rename / enable / flip `allow_irreversible`; delete | **Admin** (human credential); turning off or deleting your own Slack "as you" rule needs no MCP access |
 | `GET /mcp/profiles` | **CP44** — MCP profiles + the tool groups they are built from + `default_id` | View |
 | `POST /mcp/profiles` | **CP45** — create (`{name, description?, all_tools?, groups?, include_tools?, exclude_tools?}`) | **Admin** (human credential) |
 | `PATCH /mcp/profiles/{id}` · `DELETE …` | **CP46/CP47** — edit / delete (the locked Full profile: `400`) | **Admin** (human credential) |

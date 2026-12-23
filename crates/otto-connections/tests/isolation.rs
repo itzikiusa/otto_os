@@ -576,10 +576,30 @@ async fn import_reconciliation_create_update_skip_preserves_secret_and_reports_i
         )
         .await
         .unwrap();
+    // A profile with no stored secret: its endpoint may move on import.
+    let open = ctx
+        .svc
+        .create(
+            None,
+            &root.id,
+            otto_core::api::UpsertConnectionReq {
+                name: "open".into(),
+                kind: ConnectionKind::Mysql,
+                params: serde_json::json!({"host":"before", "advanced":"keep"}),
+                secret: None,
+                first_command: Some("select 1".into()),
+                section_id: None,
+                environment: Some(Environment::Prod),
+                read_only: Some(true),
+            },
+        )
+        .await
+        .unwrap();
     let router = otto_connections::api_router(Arc::new(ctx.clone()))
         .layer(Extension(otto_core::auth::AuthUser(root)));
     let body = serde_json::json!({"connections":[
-        {"name":"updated", "kind":"mysql", "params":{"host":"after"}, "action":"update", "target_id":saved.id},
+        {"name":"moved", "kind":"mysql", "params":{"host":"after"}, "action":"update", "target_id":saved.id},
+        {"name":"updated", "kind":"mysql", "params":{"host":"after"}, "action":"update", "target_id":open.id},
         {"name":"new", "kind":"mysql", "params":{"host":"new"}, "action":"create"},
         {"name":"skipped", "kind":"mysql", "params":{"host":"skip"}, "action":"skip"},
         {"name":"invalid", "kind":"mysql", "params":{"host":"bad"}, "action":"update", "target_id":"missing"}
@@ -601,16 +621,29 @@ async fn import_reconciliation_create_update_skip_preserves_secret_and_reports_i
     assert_eq!(result["created"].as_array().unwrap().len(), 1);
     assert_eq!(result["updated"].as_array().unwrap().len(), 1);
     assert_eq!(result["skipped"], serde_json::json!(["skipped"]));
-    assert_eq!(result["failed"].as_array().unwrap().len(), 1);
-    let updated = ctx.svc.get(&saved.id).await.unwrap();
+    let failed = result["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    // AZ2-03: moving a profile that holds a secret needs the secret again;
+    // an import carries none, so that row is reported and left as it was.
+    let moved = failed.iter().find(|f| f["name"] == "moved").unwrap();
+    assert!(
+        moved["error"]
+            .as_str()
+            .unwrap()
+            .contains("The address changed"),
+        "{moved}"
+    );
+    let kept = ctx.svc.get(&saved.id).await.unwrap();
+    assert_eq!(kept.params["host"], "before");
+    assert_eq!(kept.secret_ref, saved.secret_ref);
+    let updated = ctx.svc.get(&open.id).await.unwrap();
     // C-466: Update refreshes the endpoint; the profile keeps its own name.
-    assert_eq!(updated.name, "original");
+    assert_eq!(updated.name, "open");
     assert_eq!(
         updated.params,
         serde_json::json!({"host":"after", "advanced":"keep"})
     );
-    assert_eq!(updated.secret_ref, saved.secret_ref);
-    assert_eq!(updated.first_command, saved.first_command);
+    assert_eq!(updated.first_command, open.first_command);
     assert_eq!(updated.environment, Environment::Prod);
     assert!(updated.read_only);
     assert_eq!(
@@ -619,7 +652,7 @@ async fn import_reconciliation_create_update_skip_preserves_secret_and_reports_i
             .await
             .unwrap()
             .len(),
-        2
+        3
     );
 }
 

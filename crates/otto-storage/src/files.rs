@@ -16,6 +16,66 @@ pub struct FsSizes {
     pub top: Vec<(String, u64)>,
     /// The bytes of each claimed path (relative to the data dir).
     pub paths: HashMap<String, u64>,
+    /// `<provider>/<project>` bundles under the agent context root, labelled
+    /// with their last use ([`measure_context`]).
+    pub context: Vec<(String, u64)>,
+    /// Otto's `otto-*` entries in the system temp dir ([`measure_prefixed`]).
+    pub temp: Vec<(String, u64)>,
+}
+
+/// A real (not symlinked) directory's entries that are real directories.
+fn real_subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // `file_type` does not follow a link: a symlinked folder is skipped.
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            out.push((e.file_name().to_string_lossy().into_owned(), e.path()));
+        }
+    }
+    out
+}
+
+/// Size of every `<provider>/<project>` bundle under `root` (the agent
+/// context root), labelled `provider/project · last used N d ago`. Last use
+/// is the bundle's `.otto-cwd` marker (rewritten on every provision), else
+/// the newest change inside. Read-only; symlinks are never followed.
+pub fn measure_context(root: &Path, now: SystemTime) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return out;
+    }
+    for (provider, pdir) in real_subdirs(root) {
+        for (project, bdir) in real_subdirs(&pdir) {
+            let t = walk(&bdir);
+            let used = std::fs::symlink_metadata(bdir.join(".otto-cwd"))
+                .and_then(|m| m.modified())
+                .ok()
+                .or(t.newest);
+            let days = used
+                .and_then(|u| now.duration_since(u).ok())
+                .map_or(0, |d| d.as_secs() / 86_400);
+            out.push((
+                format!("{provider}/{project} · last used {days} d ago"),
+                t.bytes,
+            ));
+        }
+    }
+    out
+}
+
+/// Size of every top-level entry of `dir` whose name starts with `prefix`
+/// (each measured as itself: a symlink is sized as the link).
+pub fn measure_prefixed(dir: &Path, prefix: &str) -> Vec<(String, u64)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(prefix)
+                .then(|| (name, walk(&e.path()).bytes))
+        })
+        .collect()
 }
 
 pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
@@ -66,7 +126,12 @@ pub fn measure(dir: &Path, claimed: &[&str]) -> FsSizes {
     for (idx, p) in claimed.iter().enumerate() {
         paths.insert((*p).to_string(), totals[idx]);
     }
-    FsSizes { top, paths }
+    FsSizes {
+        top,
+        paths,
+        context: Vec::new(),
+        temp: Vec::new(),
+    }
 }
 
 /// Walk `root` once, accumulating both its total allocated bytes and the exact

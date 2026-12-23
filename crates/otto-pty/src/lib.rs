@@ -1147,6 +1147,11 @@ impl PtyHandle {
         self.mirror.echo.last_input_at()
     }
 
+    /// When Enter last reached the PTY; `None` before the first one.
+    pub fn last_enter_at(&self) -> Option<Instant> {
+        self.mirror.echo.last_enter_at()
+    }
+
     /// Lock-free monotonic screen revision (bumped on output, reset, or resize).
     pub fn screen_revision(&self) -> u64 {
         self.mirror.screen_rev.load(Ordering::Acquire)
@@ -1666,7 +1671,7 @@ fn spawn_writer(writer: Box<dyn std::io::Write + Send>, echo: Arc<echo::EchoCloc
                 job.authorization.as_ref(),
             );
             if res.is_ok() {
-                echo.input_written();
+                echo.input_written(&job.data);
             }
             let failed = res.as_ref().is_err_and(|e| {
                 !matches!(

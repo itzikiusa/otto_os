@@ -334,6 +334,10 @@ test('AdminSessions: stale loadMore after refresh/archive toggle does not toast 
     {
       generation: 1,
       moreSeq: 0,
+      PAGE: 200,
+      MAX_PAGE: 1000,
+      refreshing: false,
+      missed: false,
       sessions: [{ id: 's1' }],
       nextCursor: 'cur-1',
       loading: false,
@@ -448,7 +452,7 @@ test('FlowFindingsView: switching run drops stale getSecurityRequest and dedupli
   const reqA = deferred<any>();
   let calls = 0;
   const c = componentFunctions(
-    new URL('../src/modules/threads/flows/FlowFindingsView.svelte', import.meta.url),
+    new URL('../src/modules/factory/flows/FlowFindingsView.svelte', import.meta.url),
     ['loadRequest'],
     {
       snap: { run: { id: 'run-a' } },
@@ -874,6 +878,8 @@ test('IdeAttachModal and RoomSettingsModal: overlapping load drops stale earlier
       configured: false,
       relayOnly: false,
       loaded: false,
+      saved: null,
+      newer: null,
       loadErrorText: (e: Error) => e.message,
       api: { get: () => (++rCalls === 1 ? r1d.promise : r2d.promise) },
     },

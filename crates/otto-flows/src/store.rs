@@ -87,7 +87,8 @@ row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
     summary_markdown, comparison_json: Json => comparison, error_message, created_by,
     created_at, updated_at, finished_at, goal, pull_requests_json: Json => pull_requests,
     review_scores_json: Json => review_scores, attachments_json: Json => attachments,
-    directions_json: Json => directions,
+    directions_json: Json => directions, outcome_json: Json => outcome, branch, base_branch,
+    base_sha, worktree_path, branches_json: Json => branches, branch_notice,
 );
 
 row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";
@@ -112,7 +113,8 @@ row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";
 
 row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
     id, run_id, task_id, step_key, question, context, options_json: Json => options,
-    status, answer, answered_by, blocking: Bool, created_at, answered_at,
+    status, answer, answered_by, blocking: Bool, created_at, answered_at, recommended,
+    auto_answer_at,
 );
 
 row!(ThreadFlowFinding, "thread_flow_findings", "round, created_at, id";
@@ -125,6 +127,7 @@ row!(ThreadFlowAgent, "thread_flow_agents", "started_at, id";
     id, run_id, role, label, provider, model, session_id, task_id, lens, worktree_path,
     status, activity, budget_secs, active_secs, lock_wait_secs, tokens_in, tokens_out,
     tokens_cached, last_heartbeat_at, started_at, finished_at,
+    last_message, last_activity_at, quiet_secs, usage_json: Json => usage,
 );
 
 // Both table names and projections come only from the static Row definitions.
@@ -303,6 +306,35 @@ impl Store {
         rows.iter().map(|row| decode(row)).collect()
     }
 
+    /// The workspace's runs no Factory item points at (an archived item still
+    /// counts), newest first.
+    pub async fn runs_without_item(&self, ws: &str, limit: u32) -> Result<Vec<ThreadFlowRun>> {
+        let rows: Vec<String> = sqlx::query_scalar(select::<ThreadFlowRun>(
+            "WHERE workspace_id = ?1 AND NOT EXISTS (SELECT 1 FROM factory_items i
+               WHERE i.flow_run_id = thread_flow_runs.id OR i.starting_run_id = thread_flow_runs.id)
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        ))
+        .bind(ws)
+        .bind(limit)
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)?;
+        rows.iter().map(|row| decode(row)).collect()
+    }
+
+    /// Agents of the workspace's runs that have not finished.
+    pub async fn open_agents(&self, ws: &str) -> Result<i64> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thread_flow_agents a JOIN thread_flow_runs r ON r.id = a.run_id
+             WHERE r.workspace_id = ? AND a.finished_at IS NULL
+               AND r.status IN ('queued','running','waiting_input')",
+        )
+        .bind(ws)
+        .fetch_one(self.pool.reader())
+        .await
+        .map_err(db)
+    }
+
     /// A run other than `except` still active (or resumable from a pause) in
     /// this root thread.
     pub async fn live_run_on_root(&self, root: &str, except: Option<&str>) -> Result<Option<Id>> {
@@ -401,7 +433,8 @@ impl Store {
         Ok(r.rows_affected() != 0)
     }
 
-    pub async fn insert(&self, snap: &FlowRunSnapshot) -> Result<()> {
+    /// A new run with its first checkpoints.
+    pub async fn insert(&self, snap: &FlowRunSnapshot, notes: Payloads) -> Result<()> {
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin().await.map_err(db)?;
         put(&mut tx, &snap.run).await?;
@@ -410,6 +443,7 @@ impl Store {
         payloads.extend(snap.steps.iter().map(|step| ("step", json!(step))));
         put_rows(&mut tx, &snap.checks.iter().collect::<Vec<_>>()).await?;
         payloads.extend(snap.checks.iter().map(|check| ("check", json!(check))));
+        payloads.extend(notes);
         record(&mut tx, &snap.run.id, &mut payloads).await?;
         tx.commit().await.map_err(db)?;
         self.publish(&snap.run, payloads);
@@ -437,6 +471,9 @@ impl Store {
         let mut after = before.clone();
         let mut payloads = Vec::new();
         let result = f(&mut after, &mut payloads)?;
+        if after.checks != before.checks {
+            crate::engine::recount(&mut after);
+        }
         // Settled history never counts against the live caps, so a flow
         // running for days cannot brick itself: only unfinished agents and
         // findings still in play do.

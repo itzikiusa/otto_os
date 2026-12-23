@@ -63,8 +63,8 @@ export class ApiCollectionsSync {
     const current = this.host.workspaceOwner();
     const targetWid = this.host.wsId();
     try {
-      const text = await file.text();
-      if (current() && targetWid) await this.importParsed(detectAndParse(text, file.name), false, targetWid);
+      const parsed = await detectAndParse(await file.text(), file.name);
+      if (current() && targetWid) await this.importParsed(parsed, false, targetWid);
     } catch (error) {
       if (current()) toasts.error('Couldn’t import the file', loadErrorText(error));
     }
@@ -207,7 +207,7 @@ export class ApiCollectionsSync {
         (doc as { info?: { name?: string } }).info?.name ?? 'collection';
       try {
         // Pass pre-parsed object directly into detectAndParse (no stringify→parse round-trip).
-        const parsed = detectAndParse(doc as Record<string, unknown>, 'postman.json');
+        const parsed = await detectAndParse(doc as Record<string, unknown>, 'postman.json');
         const out = await this.importParsed(parsed, true, targetWid);
         if (out.created) cols++;
         else failed.push({ name, error: 'The collection couldn’t be saved.' });
@@ -219,7 +219,7 @@ export class ApiCollectionsSync {
     for (const env of res.environments) {
       try {
         const { created } = await this.importParsed(
-          detectAndParse(env as Record<string, unknown>, 'postman_environment.json'),
+          await detectAndParse(env as Record<string, unknown>, 'postman_environment.json'),
           true,
           targetWid,
         );
@@ -266,7 +266,7 @@ export class ApiCollectionsSync {
     for (const f of res.files) {
       let doc: ImportedDoc;
       try {
-        doc = detectAndParse(f.content, f.name);
+        doc = await detectAndParse(f.content, f.name);
       } catch {
         skipped++;
         continue;

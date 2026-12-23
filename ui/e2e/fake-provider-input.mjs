@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 
 const [provider, root, ...args] = process.argv.slice(2);
 const checkout = process.cwd();
-if (checkout !== join(realpathSync(dirname(root)) + '-home', 'provider-input', provider)) {
+if (checkout !== join(realpathSync('/var/tmp'), basename(dirname(root)) + '-home', 'provider-input', provider)) {
   throw new Error('Fixture requires the isolated input checkout');
 }
 const fixture = JSON.parse(readFileSync(join(checkout, 'case.json'), 'utf8'));
@@ -45,7 +45,6 @@ function supervised() {
     case 'codex': return codexPolicy;
     case 'pi': return option('--tools') === 'read,grep,find,ls';
     case 'grok': return option('--permission-mode') === 'default';
-    case 'gemini': return option('--approval-mode') === 'default';
     case 'agy': return mode === 'default';
     case 'muse': return mode === 'promptUnmatched';
     case 'opencode': {

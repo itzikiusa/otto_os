@@ -9,6 +9,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { plural } from '../../lib/plural';
   import { loadErrorText } from '../../lib/loadError';
   import { safeJsonParseResult } from '../../lib/safeJson';
@@ -61,6 +63,18 @@
   $effect(() => {
     void wsId;
     void load();
+  });
+
+  // Rules written from another window or device (`mcp_policy`): re-read. A
+  // rule being edited here that was deleted there closes with a notice.
+  let removedNotice = $state(false);
+  useResourceSync({
+    kinds: ['mcp_policy'],
+    workspaceId: () => wsId,
+    refetch: () => load(),
+    openId: () => (formOpen ? editing?.id : null),
+    has: (id) => policies.some((p) => p.id === id),
+    onOpenDeleted: () => { formOpen = false; editing = null; removedNotice = true; },
   });
 
   function openNew(): void {
@@ -219,15 +233,15 @@
     <span class="grow"></span>
     <button class="btn small" onclick={() => void exportJson()}><Icon name="arrowDown" size={13} /> Export</button>
     <button class="btn small" onclick={() => (importOpen = !importOpen)}><Icon name="arrowUp" size={13} /> Import</button>
-    <button class="btn primary small" onclick={openNew}><Icon name="plus" size={13} /> New policy</button>
+    <button class="btn small" class:primary={policies.length > 0} onclick={openNew}><Icon name="plus" size={13} /> New policy</button>
   </div>
 
   {#if importOpen}
     <div class="import-panel">
       <textarea dir="ltr" aria-label="Policies JSON to import"
         bind:value={importText}
-        rows="5"
-        class="mono"
+        style:--min-rows={8}
+        class="mono grow"
         spellcheck="false"
         placeholder={'Paste an exported {"version":1,"policies":[…]} document or a bare [ … ] array'}
       ></textarea>
@@ -286,9 +300,12 @@
     {/if}
   </div>
 
+  {#if removedNotice}
+    <Notice title="Rule deleted" ondismiss={() => (removedNotice = false)}>The rule you were editing was deleted elsewhere.</Notice>
+  {/if}
   <LoadState what="policies" {loading} error={loadError} empty={policies.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}
-      <EmptyState icon="split" title="No policy rules yet" body="Without rules, calls fall through to allowlists and per-tool permission." actionLabel="Create a rule" onaction={openNew} />
+      <EmptyState icon="split" title="No policy rules yet" body="Without rules, calls fall through to allowlists and per-tool permission." actionLabel="Create a policy" onaction={openNew} />
     {/snippet}
     <div class="grid">
       <div class="thead">
@@ -493,11 +510,14 @@
   input,
   textarea {
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 6px 8px;
     font-size: var(--fs-m);
+  }
+  select {
+    height: 32px;
   }
   textarea {
     width: 100%;

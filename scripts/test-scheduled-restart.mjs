@@ -19,7 +19,7 @@ const dataDir = join(fixture, 'data');
 const fakeBin = join(fixture, 'fake-bin');
 const workspace = join(fixture, 'workspace');
 for (const dir of [dataDir, fakeBin, workspace]) mkdirSync(dir);
-for (const cli of ['claude', 'codex', 'agy', 'gemini', 'grok']) {
+for (const cli of ['claude', 'codex', 'agy', 'grok']) {
   const file = join(fakeBin, cli);
   writeFileSync(file, '#!/bin/sh\necho "unexpected provider invocation in restart fixture" >&2\nexit 97\n');
   chmodSync(file, 0o755);

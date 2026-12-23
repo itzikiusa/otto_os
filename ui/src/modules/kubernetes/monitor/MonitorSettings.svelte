@@ -1,6 +1,6 @@
 <script lang="ts">
   import Badge from '../../../lib/components/Badge.svelte';
-  import { announce } from '../../../lib/announce.svelte';
+  import { announce, announceShown, focusAppContent } from '../../../lib/announce.svelte';
   // Per-cluster monitoring settings: enable, cadence, namespaces, probes
   // (preset-fillable; JSON probes carry field mappings, prometheus probes
   // carry include/exclude globs), exclusions, transport / concurrency /
@@ -12,7 +12,8 @@
   import { toastError } from '../../../lib/toastError';
   import { kindLabel } from '../../../lib/labels';
   import { plural } from '../../../lib/plural';
-  import { untrack, tick } from 'svelte';
+  import { onDestroy, untrack, tick } from 'svelte';
+  import { appLive } from '../../../lib/live';
   import { toasts } from '../../../lib/toast.svelte';
   import { ctxMenu } from '../../../lib/contextmenu.svelte';
   import { k8sApi } from '../../../lib/api/k8s';
@@ -87,6 +88,7 @@
     testOpen = false;
     toggleError = '';
     savedConfig = null;
+    changedElsewhere = false;
     cfg = null;
     try {
       const r = await k8sApi.monitor(id);
@@ -129,6 +131,49 @@
     untrack(() => void load());
   });
 
+  // Saved from another window, a teammate or an agent: a form without edits
+  // takes the saved values; one with edits keeps them and says so.
+  let changedElsewhere = $state(false);
+  let heard = $state(0);
+  onDestroy(appLive.on(['k8s_cluster_updated'], (ev) => { if (ev.cluster_id === cluster.id && !ev.deleted) heard += 1; }));
+  onDestroy(appLive.onResync(() => (heard += 1)));
+  $effect(() => {
+    // Waits for our own write or test: its answer is the newest version then.
+    if (!heard || loading || saving || toggling || testBusy) return;
+    heard = 0;
+    untrack(() => void followSaved());
+  });
+  const splitNamespaces = (text: string): string[] => text.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  function hasEdits(): boolean {
+    return !!cfg && !!savedConfig && JSON.stringify({ ...cfg, namespaces: splitNamespaces(nsText) }) !== JSON.stringify(savedConfig);
+  }
+  function showSaved(c: K8sMonitorConfig): void {
+    savedConfig = structuredClone(c);
+    cfg = c;
+    nsText = c.namespaces.join(', ');
+    errors = {};
+    changedElsewhere = false;
+  }
+  async function followSaved(): Promise<void> {
+    if (!savedConfig || !cfg) return;
+    const id = cluster.id;
+    const generation = loadGeneration;
+    try {
+      const r = await k8sApi.monitor(id);
+      if (generation !== loadGeneration || id !== cluster.id || !cfg || !savedConfig || saving || toggling || testBusy) return;
+      status = r.status;
+      if (JSON.stringify(r.config) === JSON.stringify(savedConfig)) return;
+      if (hasEdits()) {
+        savedConfig = structuredClone(r.config);
+        cfg.enabled = r.config.enabled; // the switch is never a draft
+        changedElsewhere = hasEdits();
+      } else showSaved(r.config);
+      onsaved?.(r.config, r.status);
+    } catch {
+      // The settings shown stay; the next change or reconnect reads again.
+    }
+  }
+
   function validate(c: K8sMonitorConfig): Record<string, string> {
     return validateMonitorConfig(c, NEEDS_NS);
   }
@@ -141,10 +186,7 @@
 
   function syncNamespaces(): void {
     if (!cfg) return;
-    cfg.namespaces = nsText
-      .split(/[,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    cfg.namespaces = splitNamespaces(nsText);
   }
 
   async function save(): Promise<void> {
@@ -165,10 +207,8 @@
     try {
       const r = await k8sApi.monitorSave(id, cfg);
       if (id !== cluster.id || generation !== loadGeneration) return;
-      savedConfig = structuredClone(r.config);
-      cfg = r.config;
+      showSaved(r.config);
       status = r.status;
-      nsText = r.config.namespaces.join(', ');
       toasts.success('Monitoring saved', r.config.enabled ? 'The collector picks the change up within 15 s.' : 'Monitoring is off for this cluster.');
       onsaved?.(r.config, r.status);
     } catch (e) {
@@ -216,8 +256,7 @@
       if (cfg) {
         const r = await k8sApi.monitorSave(id, cfg);
         if (id !== cluster.id || generation !== loadGeneration) return;
-        savedConfig = structuredClone(r.config);
-        cfg = r.config;
+        showSaved(r.config);
         status = r.status;
         onsaved?.(r.config, r.status);
       }
@@ -271,7 +310,7 @@
     );
   }
   function globs(list: string[] | undefined): string {
-    return (list ?? []).join(', ');
+    return (list ?? []).join('\n');
   }
   function setGlobs(p: K8sProbe, key: 'include' | 'exclude', text: string): void {
     p[key] = text
@@ -338,6 +377,12 @@
       </div>
       <div class="dim status">{collectorLine(status, cfg.enabled, rel)}</div>
       <div class="dim">The switch saves immediately. Use Save for changes to the settings below.</div>
+      {#if changedElsewhere}
+        <div class="row elsewhere" data-testid="k8s-monitor-changed-elsewhere">
+          <span class="dim" use:announceShown={'These settings were changed elsewhere.'}>These settings were changed elsewhere. Save replaces them with yours.</span>
+          <button class="btn small" onclick={() => { if (savedConfig) showSaved(structuredClone(savedConfig)); void focusAppContent(); }}>Load saved settings</button>
+        </div>
+      {/if}
       {#if errorCount}<p class="err field-error">{errors.probes ?? `Fix the ${plural(errorCount, 'highlighted field')} to save.`}</p>{/if}
       {#if toggleError}<p class="error">Couldn’t update monitoring: {toggleError} Try the switch again.</p>{/if}
       {#if rbacMessage(status?.metrics_server)}
@@ -345,22 +390,22 @@
       {/if}
       <div class="grid3">
         <label class="field">
-          <span>Interval (s)</span>
+          <span>Interval <span class="dim">(seconds, 15–3600)</span></span>
           <input class="input" type="number" min="15" max="3600" bind:value={cfg.interval_secs} {...invalid('interval_secs')} disabled={!canEdit} data-testid="k8s-monitor-interval" />
           {#if errors.interval_secs}<p class="err field-error" id={errId('interval_secs')}>{errors.interval_secs}</p>{/if}
         </label>
         <label class="field">
-          <span>Concurrency</span>
+          <span>Concurrency <span class="dim">(pods read at once, 1–32)</span></span>
           <input class="input" type="number" min="1" max="32" bind:value={cfg.concurrency} {...invalid('concurrency')} disabled={!canEdit} />
           {#if errors.concurrency}<p class="err field-error" id={errId('concurrency')}>{errors.concurrency}</p>{/if}
         </label>
         <label class="field">
-          <span>Retention (days) <span class="dim">(hourly history; minute detail 2 d)</span></span>
+          <span title="Hourly history is kept this long; minute-by-minute detail for 2 days">Retention <span class="dim">(days, 1–90)</span></span>
           <input class="input" type="number" min="1" max="90" bind:value={cfg.retention_days} {...invalid('retention_days')} disabled={!canEdit} />
           {#if errors.retention_days}<p class="err field-error" id={errId('retention_days')}>{errors.retention_days}</p>{/if}
         </label>
         <label class="field">
-          <span>Series cap / pod <span class="dim">(prometheus; buckets dropped first)</span></span>
+          <span title="Most Prometheus series stored for one pod; histogram buckets are dropped first">Series cap per pod <span class="dim">(100–10,000)</span></span>
           <input class="input" type="number" min="100" max="10000" step="100" bind:value={cfg.series_cap} {...invalid('series_cap')} disabled={!canEdit} data-testid="k8s-monitor-series-cap" />
           {#if errors.series_cap}<p class="err field-error" id={errId('series_cap')}>{errors.series_cap}</p>{/if}
         </label>
@@ -368,12 +413,12 @@
       <div class="grid2">
         <label class="field">
           <span>Namespaces {#if !NEEDS_NS}<span class="dim">(blank = {cluster.default_namespace})</span>{/if}</span>
-          <input dir="auto" class="input" placeholder={NEEDS_NS ? 'required: e.g. groove, groove-jobs' : cluster.default_namespace ?? ''} bind:value={nsText} {...invalid('namespaces')} onblur={syncNamespaces} disabled={!canEdit} data-testid="k8s-monitor-namespaces" />
+          <textarea dir="ltr" class="input mono grow" style:--min-rows={3} placeholder={NEEDS_NS ? 'required: e.g. groove, groove-jobs' : cluster.default_namespace ?? ''} bind:value={nsText} {...invalid('namespaces')} onblur={syncNamespaces} spellcheck="false" disabled={!canEdit} data-testid="k8s-monitor-namespaces"></textarea>
           {#if errors.namespaces}<p class="err field-error" id={errId('namespaces')}>{errors.namespaces}</p>{/if}
         </label>
         <div class="field">
           <span>Transport</span>
-          <button class="input picker" onclick={transportMenu} disabled={!canEdit}>{cfg.transport} <Icon name="dot" size={12} /></button>
+          <button class="input picker" onclick={transportMenu} disabled={!canEdit}>{cfg.transport} <Icon name="chevronDown" size={12} /></button>
         </div>
       </div>
       <label class="toggle small">
@@ -392,7 +437,7 @@
         {#if canEdit}
           <div class="row">
             <button class="btn small" onclick={presetMenu} data-testid="k8s-monitor-preset"><Icon name="layers" size={12} /> Preset</button>
-            <button class="btn small" onclick={addProbe} disabled={cfg.probes.length >= 10}><Icon name="plus" size={12} /> Probe</button>
+            <button class="btn small" onclick={addProbe} disabled={cfg.probes.length >= 10} title={cfg.probes.length >= 10 ? 'Up to 10 probes per cluster' : undefined}><Icon name="plus" size={12} /> Probe</button>
           </div>
         {/if}
       </div>
@@ -404,9 +449,9 @@
         <div class="probe" data-testid="k8s-monitor-probe">
           <div class="grid-probe">
             <label class="field"><span>Name</span><input dir="auto" class="input" bind:value={p.name} {...invalid(`probe.${i}.name`)} disabled={!canEdit} />{#if errors[`probe.${i}.name`]}<p class="err field-error" id={errId(`probe.${i}.name`)}>{errors[`probe.${i}.name`]}</p>{/if}</label>
-            <label class="field"><span>Port</span><input class="input" type="number" placeholder="first" bind:value={p.port} {...invalid(`probe.${i}.port`)} disabled={!canEdit} />{#if errors[`probe.${i}.port`]}<p class="err field-error" id={errId(`probe.${i}.port`)}>{errors[`probe.${i}.port`]}</p>{/if}</label>
+            <label class="field"><span>Port</span><input class="input" type="number" min="1" max="65535" placeholder="first" title="Blank = the container’s first declared port" bind:value={p.port} {...invalid(`probe.${i}.port`)} disabled={!canEdit} />{#if errors[`probe.${i}.port`]}<p class="err field-error" id={errId(`probe.${i}.port`)}>{errors[`probe.${i}.port`]}</p>{/if}</label>
             <label class="field wide"><span>Path</span><input dir="ltr" class="input mono" bind:value={p.path} {...invalid(`probe.${i}.path`)} disabled={!canEdit} />{#if errors[`probe.${i}.path`]}<p class="err field-error" id={errId(`probe.${i}.path`)}>{errors[`probe.${i}.path`]}</p>{/if}</label>
-            <div class="field"><span>Format</span><button class="input picker" onclick={(e) => formatMenu(e, p)} disabled={!canEdit}>{p.format}</button></div>
+            <div class="field"><span>Format</span><button class="input picker" onclick={(e) => formatMenu(e, p)} disabled={!canEdit}>{p.format} <Icon name="chevronDown" size={12} /></button></div>
             <label class="field"><span>Timeout (ms)</span><input class="input" type="number" min="100" max="30000" bind:value={p.timeout_ms} disabled={!canEdit} /></label>
             {#if canEdit}<button class="icon-btn del" onclick={() => removeProbe(i)} title="Remove probe" aria-label="Remove probe"><Icon name="trash" size={13} /></button>{/if}
           </div>
@@ -418,7 +463,7 @@
                   <input dir="ltr" class="input mono" placeholder="memory_stats.sys" bind:value={m.field} {...invalid(`probe.${i}.map.${j}`)} disabled={!canEdit} title="Dotted path; numbers index arrays" />
                   <input dir="ltr" aria-label="Metric name" class="input mono" placeholder="metric name" bind:value={m.metric} disabled={!canEdit} />
                   <input dir="ltr" aria-label="Metric label" class="input mono" placeholder="or label" bind:value={m.label} disabled={!canEdit} />
-                  <button class="input picker" onclick={(e) => unitMenu(e, m)} disabled={!canEdit}>{m.unit ?? 'number'}</button>
+                  <button class="input picker" onclick={(e) => unitMenu(e, m)} disabled={!canEdit}>{m.unit ?? 'number'} <Icon name="chevronDown" size={12} /></button>
                   {#if canEdit}<button class="icon-btn" onclick={() => removeMapping(p, j)} aria-label="Remove mapping" title="Remove mapping"><Icon name="x" size={12} /></button>{/if}
                   {#if errors[`probe.${i}.map.${j}`]}<p class="err field-error span" id={errId(`probe.${i}.map.${j}`)}>{errors[`probe.${i}.map.${j}`]}</p>{/if}
                 </div>
@@ -426,8 +471,8 @@
             </div>
           {:else if p.format === 'prometheus'}
             <div class="sub-block grid2">
-              <label class="field"><span>Include globs <span class="dim">(blank = all)</span></span><input dir="ltr" class="input mono" value={globs(p.include)} oninput={(e) => setGlobs(p, 'include', e.currentTarget.value)} placeholder="http_*, process_*" disabled={!canEdit} /></label>
-              <label class="field"><span>Exclude globs</span><input dir="ltr" class="input mono" value={globs(p.exclude)} oninput={(e) => setGlobs(p, 'exclude', e.currentTarget.value)} placeholder="*_bucket" disabled={!canEdit} /></label>
+              <label class="field"><span>Include globs <span class="dim">(one per line; blank = all)</span></span><textarea dir="ltr" class="input mono grow" style:--min-rows={4} value={globs(p.include)} onchange={(e) => setGlobs(p, 'include', e.currentTarget.value)} placeholder={'http_*\nprocess_*'} spellcheck="false" disabled={!canEdit}></textarea></label>
+              <label class="field"><span>Exclude globs <span class="dim">(one per line)</span></span><textarea dir="ltr" class="input mono grow" style:--min-rows={4} value={globs(p.exclude)} onchange={(e) => setGlobs(p, 'exclude', e.currentTarget.value)} placeholder="*_bucket" spellcheck="false" disabled={!canEdit}></textarea></label>
             </div>
           {/if}
         </div>
@@ -573,6 +618,7 @@
     gap: 10px;
   }
   .field {
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -685,6 +731,9 @@
     border-top: 1px solid var(--border);
     vertical-align: top;
     word-break: break-all;
+  }
+  .elsewhere {
+    flex-wrap: wrap;
   }
   .samples .num {
     text-align: end;

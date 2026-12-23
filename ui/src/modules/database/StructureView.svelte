@@ -90,6 +90,7 @@
   // per object (tracks `detail`); the user can still collapse it afterwards.
   $effect(() => {
     const d = detail;
+    if (d && d === database.objects?.quietDetail) return; // the same object, read again in the background
     ddlOpen = !!d?.ddl && (d.kind === 'procedure' || d.kind === 'function' || d.columns.length === 0);
     openIdxDef = null;
     colQuery = '';
@@ -129,13 +130,7 @@
   }
 
   async function copyDdl(): Promise<void> {
-    if (!detail?.ddl) return;
-    try {
-      await copyTextOrThrow(detail.ddl);
-      toasts.success('Copied DDL');
-    } catch {
-      toasts.error('Couldn’t copy', 'Select the text and copy it manually.');
-    }
+    if (detail?.ddl) await copyNotify(detail.ddl, 'DDL');
   }
 
   function explain(): void {
@@ -1114,7 +1109,7 @@
               <span class="fk-name mono">{fk.name}</span>
               <span class="fk-map mono">
                 ({fk.columns.join(', ')})
-                <Icon name="arrowDown" size={12} />
+                <Icon name="chevronRight" size={12} />
                 <button
                   class="fk-ref-btn mono"
                   title="Open {fk.ref_schema ? `${fk.ref_schema}.` : ''}{fk.ref_table}"
@@ -1323,7 +1318,7 @@
     width: 180px;
     height: 22px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);
@@ -1462,7 +1457,7 @@
   .ib-cond input {
     height: 24px;
     padding: 0 6px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);
@@ -1513,7 +1508,7 @@
     max-width: 320px;
     height: 24px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--surface);
     color: var(--text);

@@ -19,19 +19,17 @@ import { safeJsonParseObject } from '../../safeJson.ts';
 
 import type { ApiAuth, ApiRequest, ApiResponse, Id } from '../../api/types';
 import type { TestResult } from '../../api/scripts';
-import { stripSecretsForStorage } from '../../api/apiSecretShapes';
+import { stillLost, stripSecretsForStorage } from '../../api/apiSecretShapes';
 import { confirmer } from '../../confirm.svelte';
 import type { ApiClientStore } from '../apiClient.svelte';
 import {
   blankDraft, emptySlot, MAX_TAB_RESPONSE_BYTES, MAX_TAB_RESPONSES, sanitizeDraft, tabResponseBytes, tabsKey, TABS_FALLBACK_BODY_MAX, TABS_WRITE_DELAY_MS,
   type ApiDraft, type PersistedTabs, type TabResponse,
 } from './model';
+import { baseWithout, bodyUntouched, editedSince, followRow, RESTORE_SAVED_BODY_REASON, rowDraft, savedBase } from './revisions';
 import { requestLabels } from './tabLabels';
 import { newId } from '../../id';
 
-/** Reason marker for clean saved requests whose >200 KB body was omitted from
- *  localStorage and should be reloaded automatically from the daemon (UX #75). */
-export const RESTORE_SAVED_BODY_REASON = 'Restoring large request body from saved request…';
 const MAX_SESSION_BODY_BYTES = 10 * 1024 * 1024;
 
 /** The store members this part reads and calls (its whole contract with the façade). */
@@ -85,6 +83,17 @@ export class ApiTabs {
     }
   }
 
+  /** A tab as it is written to localStorage: without plaintext credentials and
+   *  oversized bodies. A credential of the saved request is written only when it
+   *  is the tab's own: `saved` may be a newer version than the tab came from. */
+  private forStorage(tab: ApiDraft, saved: ApiRequest | undefined): ApiDraft {
+    const { lost, ...stripped } = stripSecretsForStorage(tab, saved, !!tab.base && saved?.updated_at === tab.base.version);
+    const missing = [...stillLost(tab, tab.lostCredentials ?? []), ...(tab.requestId ? lost : [])];
+    if (tab.base && lost.length && !editedSince(tab, tab.base)) stripped.base = baseWithout(stripped, tab.base);
+    stripped.lostCredentials = missing.length ? missing : undefined;
+    return this.boundTabForStorage(stripped, saved);
+  }
+
   /** Cap oversized bodies before writing to localStorage without ever silently
    *  turning them into runnable/savable empty bodies on restore (UX #75). */
   private boundTabForStorage(stripped: ApiDraft, saved: ApiRequest | undefined): ApiDraft {
@@ -93,7 +102,8 @@ export class ApiTabs {
       return stripped;
     }
     if (this.wid) this.rememberSessionBody(this.wid, stripped.tabId, stripped.body);
-    const matchesSaved = Boolean(stripped.requestId && saved && stripped.body === saved.body);
+    const matchesSaved = Boolean(stripped.requestId &&
+      (stripped.base ? bodyUntouched(stripped, stripped.base) : saved && stripped.body === saved.body));
     return {
       ...stripped,
       body: '',
@@ -168,7 +178,7 @@ export class ApiTabs {
   /** Single batched dirty-tab confirmation for multi-tab close operations. */
   private async confirmCloseBatch(targets: readonly ApiDraft[]): Promise<boolean> {
     const dirty = targets.filter((t) => this.host.isDirty(t, 'discard'));
-    const uncertain = dirty.some(t => t.requestId && !this.host.fullRequests.has(t.requestId));
+    const uncertain = dirty.some(t => t.requestId && !t.base && !this.host.fullRequests.has(t.requestId));
     if (dirty.length === 0) return true;
     if (dirty.length === 1) {
       const t = dirty[0];
@@ -205,6 +215,33 @@ export class ApiTabs {
       }
     }
     this.persist();
+  }
+
+  /** Bumped when a saved version replaced the URL of the tab in front, so the
+   *  builder drops its half-typed copy of the old one. */
+  loads = $state(0);
+
+  /** The saved request now reads `row`: bring the tabs showing it along
+   *  (`followRow`), except those `hold` keeps back. */
+  follow(row: ApiRequest, hold: (tab: ApiDraft) => boolean): void {
+    if (!this.tabs.some((t) => t.requestId === row.id)) return;
+    const next = savedBase(row);
+    const tabs = this.tabs.map((t) => (t.requestId !== row.id || hold(t) ? t : followRow(t, row, next)));
+    if (tabs.every((t, i) => t === this.tabs[i])) return;
+    this.replaceTabs(tabs);
+  }
+
+  private replaceTabs(tabs: ApiDraft[]): void {
+    const url = (d: ApiDraft) => JSON.stringify([d.url, d.query]);
+    const before = url(this.draft);
+    this.tabs = tabs;
+    if (url(this.draft) !== before) this.loads++;
+    this.persist();
+  }
+
+  /** Replace a tab's content, edits included, by a saved version. */
+  showRow(tabId: string | undefined, row: ApiRequest, name = row.name): void {
+    this.replaceTabs(this.tabs.map((t) => (t.tabId === tabId ? { ...rowDraft(row), tabId, name } : t)));
   }
 
   /** A save, import or another editor can change a target during confirmation. */
@@ -266,7 +303,7 @@ export class ApiTabs {
     const key = tabsKey(this.wid);
     // Never at rest outside the Keychain: plaintext credentials typed into a
     // tab (or imported from curl / fetched via OAuth) are stripped from the
-    // persisted copy (see stripSecretsForStorage).
+    // persisted copy (see forStorage).
     // Cache serialized JSON per tab ref and cap oversized bodies upfront
     // before hitting QuotaExceededError.
     const rawTabs = this.tabs;
@@ -280,9 +317,7 @@ export class ApiTabs {
         continue;
       }
       const snap = $state.snapshot(tab) as ApiDraft;
-      const stripped = stripSecretsForStorage(snap, saved);
-      const bounded = this.boundTabForStorage(stripped, saved);
-      const json = JSON.stringify(bounded);
+      const json = JSON.stringify(this.forStorage(snap, saved));
       this.tabJsonCache.set(tab, { saved, json });
       tabJsons[i] = json;
     }
@@ -295,9 +330,7 @@ export class ApiTabs {
       try {
         const slim = ($state.snapshot(this.tabs) as ApiDraft[]).map((t) => {
           const saved = t.requestId ? this.host.fullRequests.get(t.requestId) : undefined;
-          const stripped = stripSecretsForStorage(t, saved);
-          const bounded = this.boundTabForStorage(stripped, saved);
-          return { ...bounded, proto: '' };
+          return { ...this.forStorage(t, saved), proto: '' };
         });
         localStorage.setItem(key, JSON.stringify({ tabs: slim, active: this.activeTab }));
       } catch {
@@ -350,8 +383,10 @@ export class ApiTabs {
    * keeping auth edits made after the flow started. Saved values are markers. */
   applySavedAuth(wid: Id, request: ApiRequest, previousAuth: ApiAuth): void {
     const before = JSON.stringify(previousAuth);
+    // The new auth is this window's own, so it is part of what the tab came
+    // from; `follow` then sees any other change the row carries.
     const update = (tab: ApiDraft): ApiDraft => tab.requestId === request.id && JSON.stringify(tab.auth) === before
-      ? {...tab,auth:{...request.auth}} : tab;
+      ? {...tab,auth:{...request.auth},base:tab.base && {...tab.base,auth:savedBase(request).auth}} : tab;
     if (this.wid === wid) {
       this.tabs = this.tabs.map(update); this.persist();
       if (this.host.wsId() === wid) this.host.upsertRequest(request);

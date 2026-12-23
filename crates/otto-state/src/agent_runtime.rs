@@ -261,7 +261,7 @@ fn row_to_session(r: &sqlx::sqlite::SqliteRow) -> Result<RuntimeSessionRecord> {
 }
 
 /// The rows a list can show. One a build can't read (a provider added by a
-/// newer build, after a rollback) is skipped and logged, never failing the
+/// newer build, or one since removed) is skipped and logged, never failing the
 /// whole list.
 fn listable(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<RuntimeSessionRecord> {
     rows.iter()
@@ -599,12 +599,19 @@ impl AgentRuntimeRepo {
     }
 
     /// Every session that has an entity a previous life left open — boot
-    /// recovery's work list.
+    /// recovery's work list. One on a provider this build doesn't have can't
+    /// be loaded, so it is left out instead of stopping the recovery.
     pub async fn session_ids(&self) -> Result<Vec<Id>> {
-        sqlx::query_scalar("SELECT id FROM agent_runtime_sessions WHERE closed = 0")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(dberr("list runtime session ids"))
+        let rows: Vec<(Id, String)> =
+            sqlx::query_as("SELECT id, provider FROM agent_runtime_sessions WHERE closed = 0")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("list runtime session ids"))?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, provider)| RuntimeProvider::parse(provider).is_some())
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// The open sessions with an armed resume, without hydrating their history.
@@ -1097,7 +1104,7 @@ mod tests {
             .create(NewRuntimeSession {
                 id: "r1".into(),
                 workspace_id: "w1".into(),
-                provider: RuntimeProvider::Gemini,
+                provider: RuntimeProvider::Muse,
                 title: "t".into(),
                 cwd: "/tmp".into(),
                 model: None,
@@ -1468,6 +1475,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&got), ["a"]);
+    }
+
+    /// Gemini was a provider once. A thread stored with it is left out of the
+    /// lists and of boot recovery's work list; every other thread stays.
+    #[tokio::test]
+    async fn a_stored_gemini_thread_hides_no_other_thread() {
+        let pool = mem_pool().await;
+        seed(&pool).await;
+        let repo = AgentRuntimeRepo::new(pool.clone());
+        new_session(&repo, "a", "u1", json!(null)).await;
+        new_session(&repo, "b", "u1", json!(null)).await;
+        sqlx::query("UPDATE agent_runtime_sessions SET provider = 'gemini' WHERE id = 'b'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (w, u) = ("w1".to_string(), "u1".to_string());
+        assert_eq!(ids(&repo.list(&w, Some(&u)).await.unwrap()), ["a"]);
+        assert_eq!(ids(&repo.list_all(Some(&u)).await.unwrap()), ["a"]);
+        let member = repo.list_all_in_workspaces(None, &[w]).await.unwrap();
+        assert_eq!(ids(&member), ["a"]);
+        assert_eq!(repo.session_ids().await.unwrap(), ["a"]);
     }
 
     /// The auto-close sweep's candidates: open, a listed source, idle before

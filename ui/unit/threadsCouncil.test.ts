@@ -41,21 +41,21 @@ test('toggleSeat adds up to ten seats and takes a picked one out', () => {
   seats = toggleSeat(seats, seat('claude', 'opus', 'high'));
   assert.equal(seats.length, 2, 'the same provider and model with another effort is another seat');
   seats = toggleSeat(seats, seat('codex'));
-  seats = toggleSeat(seats, seat('gemini'));
+  seats = toggleSeat(seats, seat('muse'));
   seats = toggleSeat(seats, seat('grok'));
-  for (let i = 1; i <= 6; i++) seats = toggleSeat(seats, seat('gemini', 'model-' + i));
+  for (let i = 1; i <= 6; i++) seats = toggleSeat(seats, seat('muse', 'model-' + i));
   assert.equal(seats.length, 10);
   assert.equal(seats.at(-1)?.model, 'model-5', 'a full council rejects an eleventh seat');
   seats = toggleSeat(seats, seat('codex'));
   assert.equal(seats.length, 9);
-  assert.deepEqual(seats.slice(0, 4).map((s) => s.provider), ['claude', 'claude', 'gemini', 'grok']);
-  const repeated = [seat('codex'), seat('codex'), seat('gemini')];
-  assert.deepEqual(toggleSeat(repeated, seat('codex')), [seat('codex'), seat('gemini')], 'remove one copy at a time');
+  assert.deepEqual(seats.slice(0, 4).map((s) => s.provider), ['claude', 'claude', 'muse', 'grok']);
+  const repeated = [seat('codex'), seat('codex'), seat('muse')];
+  assert.deepEqual(toggleSeat(repeated, seat('codex')), [seat('codex'), seat('muse')], 'remove one copy at a time');
 });
 
 test('the agent chip names two seats and counts the rest', () => {
   assert.equal(councilChipLabel(['Opus', 'Sol']), 'Opus, Sol');
-  assert.equal(councilChipLabel(['Opus', 'Sol', 'Gemini']), 'Opus, Sol, +1');
+  assert.equal(councilChipLabel(['Opus', 'Sol', 'Muse']), 'Opus, Sol, +1');
   assert.equal(councilChipLabel(['A', 'B', 'C', 'D']), 'A, B, +2');
 });
 

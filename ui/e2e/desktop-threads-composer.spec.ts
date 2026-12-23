@@ -56,7 +56,7 @@ test.beforeEach(async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 });
 });
 
-async function open(page: Page, provider: 'codex' | 'claude' | 'gemini', title: string): Promise<{ id: string; thread: Locator }> {
+async function open(page: Page, provider: 'codex' | 'claude' | 'muse', title: string): Promise<{ id: string; thread: Locator }> {
   const r = await ctx.post(`${base}/api/v1/workspaces/${wsId}/runtime-sessions`, { data: { provider, cwd: fixtureDir, title } });
   expect(r.ok(), await r.text()).toBeTruthy();
   const id = (await r.json()).id as string;
@@ -149,7 +149,7 @@ test('claude: the / popup lists the agent’s own commands under its heading; ch
   const composer = thread.getByTestId('runtime-composer');
   await composer.fill('/');
   const pop = thread.locator('[data-slash-pop]');
-  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', 'Claude commands']);
+  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', 'Send to Factory', 'Claude commands']);
   await expect(pop.locator('[data-source="agent"]')).toHaveText([/\/compact/]); // /review is Otto's here, so the agent's is left out
   await expect(pop.getByRole('option', { name: /\/review/ })).toHaveCount(1);
   await expectFullyInViewport(page, pop, 'slash popup');
@@ -169,7 +169,8 @@ test('codex: its skills are its commands; one Otto takes itself is not offered t
   await composer.fill('/re');
   const pop = thread.locator('[data-slash-pop]');
   await expect(pop.getByRole('option', { name: /\/review/ })).toHaveCount(1);
-  await expect(pop.getByTestId('slash-group')).toHaveCount(0);
+  // Only the flows have a heading: no group of the agent's own is left.
+  await expect(pop.getByTestId('slash-group')).toHaveText(['Send to Factory']);
 });
 
 test('↑ in an empty composer recalls sent prompts, ↓ goes back to the empty draft; an edit leaves history', async ({ page }) => {
@@ -295,15 +296,15 @@ test('codex: View › Tool calls hides successful (or all) calls; failures and r
   await expect(okTool).toHaveCount(1);
 });
 
-test('gemini (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it cannot steer; its commands; a reply', async ({ page }) => {
+test('muse (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it cannot steer; its commands; a reply', async ({ page }) => {
   test.setTimeout(120_000);
-  const { thread } = await open(page, 'gemini', 'ACP composer');
+  const { thread } = await open(page, 'muse', 'ACP composer');
   await send(thread, 'hello');
   const composer = thread.getByTestId('runtime-composer');
   // Its own slash commands under its heading (/review is Otto's here).
   await composer.fill('/');
   const pop = thread.locator('[data-slash-pop]');
-  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', /commands$/]);
+  await expect(pop.getByTestId('slash-group')).toHaveText(['Otto', 'Send to Factory', /commands$/]);
   await expect(pop.locator('[data-source="agent"]')).toHaveText([/\/compact/]);
   await composer.fill('');
   // Working: Queue is the only mid-turn delivery, and the button says why.
@@ -327,9 +328,9 @@ test('gemini (ACP, otto-fake-agent): Queue only — the button and ⌘↵ say it
   await expect(thread.getByText('echo: after the hang').last()).toBeVisible({ timeout: 30_000 });
 });
 
-test('gemini (ACP): gated tool calls never fold or hide; ↑ recalls the prompt', async ({ page }) => {
+test('muse (ACP): gated tool calls never fold or hide; ↑ recalls the prompt', async ({ page }) => {
   test.setTimeout(90_000);
-  const { thread } = await open(page, 'gemini', 'ACP gated tools');
+  const { thread } = await open(page, 'muse', 'ACP gated tools');
   const composer = thread.getByTestId('runtime-composer');
   await composer.fill('ask2');
   await composer.press('Enter');
@@ -463,9 +464,9 @@ test('context meter: codex reports its window (fake: 7 of 1000 → 1 %); the det
   await expect(page.getByTestId('thread-details-card').getByTestId('details-context')).toContainText('1 %');
 });
 
-test('context meter: gemini (ACP usage_update) — percent of 1M; Compact inserts the agent’s /compact', async ({ page }) => {
+test('context meter: muse (ACP usage_update) — percent of 1M; Compact inserts the agent’s /compact', async ({ page }) => {
   test.setTimeout(90_000);
-  const { thread } = await open(page, 'gemini', 'Context meter ACP');
+  const { thread } = await open(page, 'muse', 'Context meter ACP');
   await thread.getByTestId('runtime-composer').fill('usage');
   await thread.getByTestId('runtime-send').click();
   const meter = thread.getByTestId('runtime-context-meter');

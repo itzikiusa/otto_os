@@ -31,7 +31,14 @@ struct Rig {
 /// The built-in Otto Forge points at a fake `forge`; with `audio` the two
 /// audio commands sit beside it.
 async fn rig(audio: bool) -> Rig {
-    let (ctx, ws_id, dd, ws_dir, _secrets) = setup_test(true).await;
+    rig_with(audio, None).await
+}
+
+async fn rig_with(
+    audio: bool,
+    events: Option<tokio::sync::broadcast::Sender<otto_core::event::Event>>,
+) -> Rig {
+    let (ctx, ws_id, dd, ws_dir, _secrets) = setup_events(true, true, events).await;
     let dir = tempfile::tempdir().unwrap();
     let forge = write_script(dir.path(), "forge", "#!/bin/sh\nexit 0\n");
     if audio {
@@ -175,6 +182,41 @@ async fn sound_and_music_jobs_run_to_clips_with_their_kind_and_manifest() {
     }
     let all = get_json(&rig.app, &format!("/product/tts/clips?workspace_id={ws}")).await;
     assert_eq!(all.as_array().unwrap().len(), 2);
+}
+
+/// The daemon writes the clip itself, so it sends the cue itself: the job's,
+/// and the clip's only when one was made.
+#[tokio::test]
+async fn a_finished_sound_sends_its_cues_and_a_failed_one_sends_no_clip_cue() {
+    use otto_core::event::Event;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+    let r = rig_with(true, Some(tx)).await;
+    let mut cues = |ws: &str| {
+        let mut kinds = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::ResourceChanged {
+                kind, workspace_id, ..
+            } = ev
+            {
+                assert_eq!(workspace_id.as_deref(), Some(ws));
+                kinds.push(kind);
+            }
+        }
+        kinds.sort();
+        kinds
+    };
+    for (prompt, want) in [
+        ("rain", vec!["media_clip", "media_job"]),
+        ("boom", vec!["media_job"]),
+    ] {
+        let job = r
+            .start(json!({ "kind": "sound", "prompt": prompt, "seconds": 1 }))
+            .await;
+        r.settle(job["id"].as_str().unwrap()).await;
+        // The cue follows the row the poll above just read.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(cues(&r.ws_id), want, "{prompt}");
+    }
 }
 
 #[tokio::test]

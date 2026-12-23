@@ -78,7 +78,7 @@ export class DbConnectionsStore {
   /** Last `/history` fetch timestamp per connection (TTL guard on snapshot restore). */
   private historyLoadedAt = new Map<Id, number>();
 
-  markHistoryDirty(id: Id): void { this.historyLoadedAt.delete(id); }
+  markHistoryDirty(id?: Id): void { if (id) this.historyLoadedAt.delete(id); else this.historyLoadedAt.clear(); }
   ensureHistoryLoaded(id: Id): void { this.refreshHistoryIfStale(id); }
   private refreshHistoryIfStale(id: Id): void {
     const last = this.historyLoadedAt.get(id);

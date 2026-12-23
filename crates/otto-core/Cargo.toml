@@ -21,4 +21,7 @@ tracing.workspace = true
 otto-telemetry.workspace = true
 # `cadence`: schedule wall-clock times in the schedule's IANA timezone.
 chrono-tz = "0.10.4"
+# `secrets::url_origin`: the secret <-> address binding parses a URL the
+# way the request will (the WHATWG parser reqwest uses).
+url = "2.5.9"
 

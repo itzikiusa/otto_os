@@ -226,14 +226,20 @@ export function groupPrs(prs: readonly PrSummary[], needs: (pr: PrSummary) => bo
 /** Merge a refreshed page 1 over the rows already on screen: the fresh page
  *  replaces the old page 1 (so a PR that left this state disappears), and
  *  rows from later pages (`prev` past `page1Count`) stay unless page 1 now
- *  has them. */
+ *  has them. A list read has no check result: a row keeps the one already
+ *  known for the same commit. */
 export function mergeRefreshed(
   prev: readonly PrSummary[],
   fresh: readonly PrSummary[],
   page1Count: number,
 ): PrSummary[] {
   const seen = new Set(fresh.map((p) => p.number));
-  return [...fresh, ...prev.slice(page1Count).filter((p) => !seen.has(p.number))];
+  const known = new Map(prev.filter((p) => p.ci_status && p.head_sha).map((p) => [p.number, p]));
+  const merged = fresh.map((p) => {
+    const was = p.ci_status ? undefined : known.get(p.number);
+    return was && was.head_sha === p.head_sha ? { ...p, ci_status: was.ci_status } : p;
+  });
+  return [...merged, ...prev.slice(page1Count).filter((p) => !seen.has(p.number))];
 }
 
 /** A PR list failure that is about the repo's git account, not the network:
@@ -241,9 +247,9 @@ export function mergeRefreshed(
  *  an account by id once the accounts are known. */
 export function accountCause(message: string, label?: (id: string) => string | undefined): string | null {
   if (/repo has no git account/i.test(message)) {
-    return 'No git account is linked to this repo. Link one on the repo card (Account), or add one in Settings → Git Accounts.';
+    return 'No git account is linked to this repo. Link one on the repo card (Account), or add one in Settings → Git accounts.';
   }
   const id = /token missing for git account (\S+)/i.exec(message)?.[1];
-  if (id) return `The token for ${label?.(id) ?? 'this repo’s git account'} is missing. Add it again in Settings → Git Accounts.`;
+  if (id) return `The token for ${label?.(id) ?? 'this repo’s git account'} is missing. Add it again in Settings → Git accounts.`;
   return null;
 }

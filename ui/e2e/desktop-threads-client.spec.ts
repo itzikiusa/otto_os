@@ -58,7 +58,7 @@ for (const provider of RUNTIME_PROVIDERS) {
     const thread = await open(page, provider);
     await thread.getByTestId('runtime-plus').click();
     const picked = page.waitForEvent('filechooser');
-    await page.getByRole('menuitem', { name: /Attach text or code/ }).click();
+    await page.getByRole('menuitem', { name: /Text or code file/ }).click();
     const chooser = await picked;
     expect(await chooser.element().getAttribute('accept')).toContain('.ts');
     await chooser.setFiles(code);
@@ -91,7 +91,7 @@ for (const provider of RUNTIME_PROVIDERS) {
 }
 
 test('turning off subagent instructions in Settings applies to an open conversation in another window', async ({ page, context }) => {
-  const thread = await open(page, 'gemini');
+  const thread = await open(page, 'muse');
   const settings = await context.newPage();
   await settings.goto('/#/settings/threads');
   const pref = settings.getByTestId('threads-pref-delegation');
@@ -182,7 +182,7 @@ test('a failed Plan turn keeps its intent on Send again and Edit without absorbi
 });
 
 test('an @ mention resolves to the workspace file, and the actual draft reloads before sending', async ({ page }) => {
-  const thread = await open(page, 'gemini');
+  const thread = await open(page, 'muse');
   const composer = thread.getByTestId('runtime-composer');
   const saved = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().endsWith('/draft') &&
     r.request().postDataJSON().draft.context.some((c: { label: string }) => c.label === 'parser.ts'));
@@ -202,7 +202,7 @@ test('an @ mention resolves to the workspace file, and the actual draft reloads 
   await expect(thread.getByText(/echo: Explain/).last()).toBeVisible();
 });
 
-for (const provider of ['gemini', 'agy', 'grok', 'muse', 'opencode']) {
+for (const provider of ['agy', 'grok', 'muse', 'opencode']) {
   test(provider + ' asks before a command, cancels on Stop and accepts the next turn', async ({ page }) => {
     const thread = await open(page, provider);
     await send(page, thread, 'ask');
@@ -324,7 +324,7 @@ test('workspace references require review, send edited excerpts and preserve a c
   const prior = (await other.getAttribute('data-testid'))!.slice('runtime-thread-'.length);
   await send(page, other, 'Preserve the conversation.');
   await expect(other.getByText(/echo:/).last()).toBeVisible();
-  const thread = await open(page, 'gemini');
+  const thread = await open(page, 'muse');
   const composer = thread.getByTestId('runtime-composer');
   const dialog = page.getByRole('dialog', { name: 'Add workspace context' });
   const excerpt = dialog.getByRole('textbox', { name: 'Context to attach' });
@@ -422,7 +422,7 @@ for (const mode of ['light', 'dark', 'warm-phone'] as const) {
       { id: 'answer', turn_id: 't2', ordinal: 4, type: 'assistant_message', status: 'completed', text: 'The sync fix is ready for review.', updated_at: at(134), streaming: false },
     ], [
       { ...TURNS[0], model: 'analysis-model', effort: 'high', completed_at: at(23),
-        input: { provider: 'gemini', access_mode: 'approval-required', workspace_text: true } },
+        input: { provider: 'muse', access_mode: 'approval-required', workspace_text: true } },
       { ...TURNS[0], id: 't2', ordinal: 2, started_at: at(45), model: 'review-model', effort: 'minimal',
         input: { provider: 'claude', access_mode: 'approval-required', history_handoff: true } },
     ], '/tmp/harbor/worktrees/fix-sync', true);

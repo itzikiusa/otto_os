@@ -3,7 +3,7 @@
 'use strict';
 (function () {
   const TP = window.TP;
-  const { esc, M, fmtD, fmtPct, fmtX, isNum, put, section, table, histogram, jiraLink, badge, modal, toast, notAvailable } = TP;
+  const { esc, M, fmtD, fmtPct, fmtX, isNum, section, table, histogram, jiraLink, badge, modal, toast, notAvailable } = TP;
   // Below 600px the data table opens by default (see TP.openTablesOnNarrow).
   const chartBlock = (o) => (TP.openTablesOnNarrow ? TP.openTablesOnNarrow(TP.chartBlock(o)) : TP.chartBlock(o));
 
@@ -28,7 +28,7 @@
         return;
       }
       try {
-        await put('/override', { account: app.account, project: t.project || t.key.split('-')[0], key: t.key, est_days: days, est_reason: reason || null });
+        await app.saveEdit('/override', { account: app.account, project: t.project || t.key.split('-')[0], key: t.key, est_days: days, est_reason: reason || null });
         toast(`Estimate for ${t.key} corrected.`, 'success');
         app.refresh();
       } catch (e) {

@@ -7,6 +7,9 @@ import type { StatusInfo } from '../../../lib/status';
 import type { GhaConclusion, GhaGraphNode, GhaJob, GhaPin, GhaRunSummary, GhaStatus, GhaStatusResp, GhaWorkflow } from '../../../lib/api/types';
 import type { GhaSel } from './ghaViewState';
 
+/** The workflow lists on screen: rarely (rate limited), and never more than about 10 minutes apart while GitHub fails. */
+export const WORKFLOWS_POLL = { ms: 5 * 60_000, immediate: false, maxBackoff: 2 };
+
 /** A run's, job's, node's or step's state in words and a tone (colour never alone). */
 export function ghaStatus(s: { status: GhaStatus | string; conclusion?: GhaConclusion }): StatusInfo {
   if (s.status === 'waiting') return { key: 'waiting', label: 'Waiting for approval', tone: 'warning' };
@@ -33,6 +36,19 @@ export function ghaStatus(s: { status: GhaStatus | string; conclusion?: GhaConcl
 
 /** The pane row's glyph (StatusGlyph). */
 export type Glyph = 'success' | 'failed' | 'needs' | 'approval' | 'running' | 'queued' | 'idle';
+const ANNOTATION_LEVEL = {
+  failure: { icon: 'x', tone: 'danger', word: 'Error' },
+  warning: { icon: 'warning', tone: 'warning', word: 'Warning' },
+  notice: { icon: 'info', tone: 'info', word: 'Notice' },
+} as const;
+/** How a check-run annotation level renders. GitHub types `annotation_level`
+ *  as `string | null` and the daemon passes it through, so an empty, null or
+ *  future level renders as a notice instead of throwing mid-`{#each}` and
+ *  blanking the Problems tab (SK-06). */
+export function annotationLevel(level: string | null | undefined): (typeof ANNOTATION_LEVEL)[keyof typeof ANNOTATION_LEVEL] {
+  return Object.hasOwn(ANNOTATION_LEVEL, level ?? '') ? ANNOTATION_LEVEL[level as keyof typeof ANNOTATION_LEVEL] : ANNOTATION_LEVEL.notice;
+}
+
 export function ghaGlyph(s: { status: GhaStatus | string; conclusion?: GhaConclusion }): Glyph {
   const k = ghaStatus(s).key;
   return k === 'succeeded' ? 'success' : k === 'failed' ? 'failed' : k === 'waiting' ? 'approval' : k === 'running' ? 'running' : k === 'queued' ? 'queued' : 'idle';

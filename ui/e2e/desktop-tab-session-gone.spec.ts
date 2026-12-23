@@ -72,8 +72,9 @@ test('select mode: bulk delete closes every deleted session’s tab', async ({ p
   const baggio = await openTab(page, 'Baggio');
   const zola = await openTab(page, 'Zola');
   await page.getByTestId('agents-select-toggle').click();
-  await page.getByLabel('Select Baggio').check();
-  await page.getByLabel('Select Zola').check();
+  const mine = page.locator(`.ai-row[data-workspace="${wsId}"]`);
+  await mine.getByLabel('Select Baggio').check();
+  await mine.getByLabel('Select Zola').check();
   await page.getByTestId('agents-select-more').click();
   await page.getByRole('menuitem', { name: 'Delete…' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();

@@ -6,6 +6,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import MetricChart from '../../lib/components/MetricChart.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { formatCount as fmt, formatBytes, formatSeconds, type MetricChartPoint } from '../../lib/metric-format';
   import { ottoTelemetry as t } from './ottoTelemetryStore.svelte';
@@ -16,8 +17,11 @@
   import { scrollFocus } from './scrollFocus';
   import { usageUi } from './usageUiState.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   const isPageActive = usePageActive();
+  // Off, nothing polls: collection turned on in another window shows by this.
+  useResourceSync({ kinds: ['telemetry_config'], ignoreOwn: true, refetch: () => t.follow() });
 
   $effect(() => {
     usageUi.telemetryDirty = t.dirty;
@@ -161,6 +165,7 @@
           </div>
           <p class="hint">Profiles sample the daemon only, on supported macOS systems. They can briefly add CPU load. Browser timings and process metrics do not require native profiling.</p>
         </details>
+        {#if t.newer}<SavedElsewhere what="The telemetry configuration" disabled={t.savingRetention || t.togglingEnabled} onshow={() => t.discardChanges()} />{/if}
         <button class="btn primary" type="submit" disabled={t.savingRetention || t.togglingEnabled}>{t.savingRetention ? 'Saving…' : 'Save telemetry settings'}</button>
         {#if t.message}<p class="saved">{t.message}</p>{/if}
       </form>
@@ -178,7 +183,7 @@
   {#if t.overview}
     <div class="section-heading"><h2>Application health</h2><label class="toggle">Window <select class="input" value={usageUi.telemetryHours} onchange={handleHoursChange}><option value={1}>Last hour</option><option value={6}>Last 6 hours</option><option value={24}>Last day</option><option value={168}>Last week</option></select></label></div>
     {#if resources.processes.length}
-      <p class="hint">Last {plural(t.overview.hours, 'hour')} · Each point shows the peak in that interval.{#if resources.hostLoad !== null} Latest one-minute system load {fmt(resources.hostLoad)}.{/if}</p>
+      <p class="hint">Last {plural(t.overview.hours, 'hour')} · Each point shows the peak in that interval.{#if resources.hostLoad !== null}{' '}Latest one-minute system load {fmt(resources.hostLoad)}.{/if}</p>
       <div class="resource-grid">
         {#each resources.processes as resource (resource.name)}
           <article class="resource"><h3>{resource.name}</h3>

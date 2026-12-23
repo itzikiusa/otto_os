@@ -6,11 +6,13 @@ import { api } from '../api/client';
 import { postCommit } from '../gitCommit';
 import { isBroadNonProjectRootClient } from '../fileUri';
 import { latestOnly } from '../latest';
-import { readOpenTabs, writeOpenTabs } from './gitOpenTabs';
+import { GitRepoTabs, isBroadRepo } from './gitRepoTabs.svelte';
 import { wipEnded } from '../wipEnd';
 import { loadErrorText } from '../loadError';
 import { touches } from '../gitLivePaths';
 import { GitLiveController } from './gitLive';
+import { GitWatch } from './gitWatch';
+import { keepIfSame, keepRows } from '../quietRead';
 import {
   ACTIVE_AUTO_FETCH_SEC, RECENT_USE_MS, autoFetchAllowed, readAutoFetchConfig, writeAutoFetchConfig,
 } from '../gitAutoFetchConfig';
@@ -21,21 +23,11 @@ import type {
   PullMode, PullReq, PullResp, PushReq, Repo, RepoStatusResp,
 } from '../api/types';
 
-/** Sub-tab inside an open repo: History ('graph'), Pull requests, Review. */
-export type GitSubTab = 'graph' | 'prs' | 'review';
-export interface ClosedRepoTab { repoId: string; index: number; sub: string; }
-
-function normSubTab(sub: string | null | undefined): string {
-  return sub == null || sub === 'history' || sub === 'focus' || sub === 'changes' ? DEFAULT_SUB : sub;
-}
-
 const FETCH_STATUS_REUSE_MS = 2000;
 const STATUS_SHARE_MS = 300;
-const DEFAULT_SUB: GitSubTab = 'graph';
 const INITIAL_AUTO_FETCH = readAutoFetchConfig();
-const isBroadRepo = (r: { path?: string | null }): boolean => Boolean(r.path) && isBroadNonProjectRootClient(r.path);
 
-class GitStore {
+class GitStore extends GitRepoTabs {
   repos: Repo[] = $state.raw([]);
   /** All repos across every workspace the caller may view — powers the
    *  workspace-INDEPENDENT Git page. Kept SEPARATE from `repos` so the always-
@@ -53,6 +45,8 @@ class GitStore {
    *  Retry and the app retries on window focus. Null when loaded. */
   reposError: string | null = $state(null);
   private loadedFor: Id | null = null;
+  /** The workspace `repos` was loaded for (null = not loaded). */
+  get reposLoadedFor(): Id | null { return this.loadedFor; }
   private detectedCwd: string | null = null;
   /** The repo the last successful {@link detectFor} made primary — a
    *  `loadRepos` that lands after it must not replace it with `repos[0]`. */
@@ -66,19 +60,14 @@ class GitStore {
   private reposLoading = false;
   private allReposLoading = false;
 
-  // ── Git page top-level repo tabs (GitKraken-style, workspace-independent) ──
-  // The set of repos the user has OPEN as tabs, the active one, and each repo's
-  // last-used sub-tab. Persisted globally so it survives reloads/restarts.
-  openRepoIds: string[] = $state.raw([]);
-  /** Most-recently-closed repo tabs (for Reopen closed tab in tab menu & ⌘K). */
-  closedRepoTabs: ClosedRepoTab[] = $state.raw([]);
-  activeRepoId: string | null = $state(null);
-  subTab: Record<string, string> = $state.raw({});
   /** True once the page has loaded the global repo list at least once. */
   allReposLoaded = $state(false);
   /** Last failed {@link loadAllRepos} (human text). While set, `allRepos` is the
    *  last KNOWN list (or empty on a first failure) — never "you have no repos". */
   allReposError: string | null = $state(null);
+  /** Ids the last full list / workspace list answered with ({@link unlistedRepoIds}). */
+  private listedAll: ReadonlySet<string> | null = null;
+  private listedHere: ReadonlySet<string> | null = null;
 
   // ── Per-repo status (single source of truth) ───────────────────────────────
   // Each open tab's branch chip (GitTabs), the active repo's toolbar (RepoView)
@@ -98,6 +87,9 @@ class GitStore {
   bumpRefs(repoId: string): void {
     this.refsRev[repoId] = (this.refsRev[repoId] ?? 0) + 1;
   }
+
+  /** Stashes, worktrees or submodules of a repo may have changed outside this view: lists showing them re-read. */
+  sideRev: Record<string, number> = $state({});
 
   /** The one `/refs` read (never throws — see `gitApi.readRefs`). */
   refs(repoId: Id): Promise<RefsRead> {
@@ -152,11 +144,12 @@ class GitStore {
       const fetched = (await api.get<Repo[]>('/git/repos')).filter((r) => !isBroadRepo(r));
       if (!t.current) return;
       const byId = new Map(fetched.map((r) => [r.id, r]));
+      this.listedAll = new Set(byId.keys());
       for (const id of this.openRepoIds) {
         const mem = this.allRepos.find((r) => r.id === id);
         if (mem && !byId.has(id) && !isBroadRepo(mem)) byId.set(id, mem);
       }
-      this.allRepos = [...byId.values()];
+      this.allRepos = keepRows(this.allRepos, [...byId.values()], (r) => r.id);
       this.allReposLoaded = true;
       this.allReposError = null;
     } catch (e) {
@@ -170,132 +163,39 @@ class GitStore {
     }
   }
 
-  /** Restore open tabs from localStorage, preserving any tabs opened in memory
-   *  before bootstrap completed and dropping missing or broad non-project ids. */
-  restoreOpenTabs(): void {
-    const live = new Set(this.allRepos.filter((r) => !isBroadRepo(r)).map((r) => r.id));
-    const persisted = readOpenTabs();
-    const seen = new Set<string>();
-    const ids = [...(persisted?.openRepoIds ?? []), ...this.openRepoIds].filter(
-      (id) => live.has(id) && !seen.has(id) && (seen.add(id), true),
-    );
-    const sub: Record<string, string> = {};
-    for (const id of ids) sub[id] = normSubTab(this.subTab[id] ?? persisted?.sub?.[id]);
-    const memActive = this.activeRepoId;
-    this.openRepoIds = ids;
-    this.subTab = sub;
-    const wanted = memActive && ids.includes(memActive) ? memActive : persisted?.activeRepoId;
-    this.activeRepoId = wanted && ids.includes(wanted) ? wanted : (ids[0] ?? null);
-    this.persistOpenTabs();
-  }
-
-  /** Open `repoId` as a tab (hydrating saved tabs first if bootstrap hasn't run). */
-  openRepoTab(repoId: string, sub?: string, atIndex?: number): void {
-    if (!this.allReposLoaded && this.openRepoIds.length === 0) {
-      const persisted = readOpenTabs();
-      if (persisted) {
-        this.openRepoIds = persisted.openRepoIds;
-        this.subTab = { ...persisted.sub };
-      }
-    }
-    if (this.closedRepoTabs.some((x) => x.repoId === repoId)) {
-      this.closedRepoTabs = this.closedRepoTabs.filter((x) => x.repoId !== repoId);
-    }
-    if (!this.openRepoIds.includes(repoId)) {
-      if (atIndex != null) {
-        const next = [...this.openRepoIds];
-        next.splice(Math.max(0, Math.min(atIndex, next.length)), 0, repoId);
-        this.openRepoIds = next;
-      } else {
-        this.openRepoIds = [...this.openRepoIds, repoId];
-      }
-    }
-    if (this.subTab[repoId] == null || sub) this.subTab = { ...this.subTab, [repoId]: normSubTab(sub) };
-    this.arrive(repoId);
-  }
-
   /** A tab became active. The status bar's branch follows it (it showed the session repo's). */
-  private arrive(repoId: string): void {
-    this.activeRepoId = repoId;
+  protected arrived(repoId: string): void {
     this.repoUsedAt[repoId] = Date.now();
-    this.persistOpenTabs();
     readOverview(repoId).then((o) => o?.status && this.setStatus(repoId, o.status, 0)).catch(() => {});
     this.fetchOnArrival();
     const repo = this.allRepos.find((r) => r.id === repoId);
     if (repo && this.primary?.id !== repoId) void this.selectPrimary(repo);
   }
 
-  /** Close a repo tab; record it for reopen and pick a sensible neighbour as the new active tab. */
-  closeRepoTab(repoId: string): void {
-    const idx = this.openRepoIds.indexOf(repoId);
-    if (idx === -1) return;
-    const prevSub = this.subTabFor(repoId);
-    this.closedRepoTabs = [
-      { repoId, index: idx, sub: prevSub },
-      ...this.closedRepoTabs.filter((x) => x.repoId !== repoId),
-    ].slice(0, 20);
-    wipEnded(repoId);
-    this.openRepoIds = this.openRepoIds.filter((id) => id !== repoId);
-    const { [repoId]: _drop, ...rest } = this.subTab;
-    this.subTab = rest;
-    if (this.activeRepoId === repoId) {
-      // Prefer the previous tab, else the next, else none.
-      this.activeRepoId =
-        this.openRepoIds[Math.min(idx, this.openRepoIds.length - 1)] ?? null;
-    }
-    this.persistOpenTabs();
+  /** Repos shown here (open tabs, the primary) that the last lists did not name: removed
+   *  elsewhere, or only left out (a folder that is gone, a duplicate row). */
+  unlistedRepoIds(): string[] {
+    const p = this.primary;
+    const listed = (id: string): boolean => Boolean(this.listedAll?.has(id) || this.listedHere?.has(id));
+    const ids = this.listedAll && !this.allReposError ? this.openRepoIds.filter((id) => !listed(id)) : [];
+    if (p && !ids.includes(p.id) && !listed(p.id) && (this.listedAll || p.workspace_id === this.loadedFor)) ids.push(p.id);
+    return ids;
   }
 
-  /** Most-recently-closed repo tab that still exists and is not currently open. */
-  get lastClosedRepoTab(): ClosedRepoTab | null {
-    for (const entry of this.closedRepoTabs) {
-      if (this.openRepoIds.includes(entry.repoId)) continue;
-      if (this.allRepos.some((r) => r.id === entry.repoId)) return entry;
-    }
-    return null;
-  }
-
-  /** Reopen the most recently closed repo tab at its previous position and sub-tab. */
-  reopenLastClosedRepoTab(): string | null {
-    const entry = this.lastClosedRepoTab;
-    if (!entry) return null;
-    this.closedRepoTabs = this.closedRepoTabs.filter((x) => x.repoId !== entry.repoId);
-    this.openRepoTab(entry.repoId, entry.sub, entry.index);
-    return entry.repoId;
-  }
-
-  /** Activate an already-open repo tab. */
-  activateRepoTab(repoId: string): void {
-    if (!this.openRepoIds.includes(repoId)) return;
-    this.arrive(repoId);
-  }
-
-  /** Move `repoId` to the position currently held by `targetIdx` (drag-reorder). */
-  reorderRepoTab(repoId: string, targetIdx: number): void {
-    const from = this.openRepoIds.indexOf(repoId);
-    if (from === -1) return;
-    const next = [...this.openRepoIds];
-    next.splice(from, 1);
-    const clamped = Math.max(0, Math.min(targetIdx, next.length));
-    next.splice(clamped, 0, repoId);
-    this.openRepoIds = next;
-    this.persistOpenTabs();
-  }
-
-  /** Set the active sub-tab for a repo (graph/prs/review). */
-  setSubTab(repoId: string, sub: string): void {
-    this.subTab = { ...this.subTab, [repoId]: normSubTab(sub) };
-    this.persistOpenTabs();
-  }
-
-  /** The currently-active sub-tab for a repo (default 'graph'; a legacy
-   *  'history' normalizes to 'graph'). */
-  subTabFor(repoId: string): string {
-    return normSubTab(this.subTab[repoId]);
-  }
-
-  private persistOpenTabs(): void {
-    writeOpenTabs({ openRepoIds: this.openRepoIds, activeRepoId: this.activeRepoId, sub: this.subTab });
+  /** A repo no longer exists in Otto: drop its rows, status and tab. */
+  dropRepo(repoId: string): void {
+    this.closeRepoTab(repoId);
+    this.closedRepoTabs = this.closedRepoTabs.filter((x) => x.repoId !== repoId);
+    this.allRepos = this.allRepos.filter((r) => r.id !== repoId);
+    this.repos = this.repos.filter((r) => r.id !== repoId);
+    const { [repoId]: _gone, ...rest } = this.statusById;
+    this.statusById = rest;
+    if (this.detectedRepoId === repoId) this.detectedRepoId = null;
+    if (this.primary?.id !== repoId) return;
+    this.primary = null;
+    this.primaryStatus = null;
+    const next = this.allRepos.find((r) => r.id === this.activeRepoId) ?? this.repos[0];
+    if (next) void this.selectPrimary(next);
   }
 
   async loadRepos(
@@ -312,11 +212,14 @@ class GitStore {
     try {
       const rawRepos = await api.get<Repo[]>(`/workspaces/${encodeURIComponent(workspaceId)}/repos`);
       if (!t.current) return;
-      const repos = rawRepos.filter((r) => !isBroadRepo(r));
+      const repos = keepRows(this.repos, rawRepos.filter((r) => !isBroadRepo(r)), (r) => r.id);
+      this.listedHere = new Set(repos.map((r) => r.id));
       this.reposError = null;
       const kept = this.primary && !isBroadRepo(this.primary) ? this.primary : null;
       if (kept && kept.workspace_id === workspaceId && (kept.id === this.detectedRepoId || repos.some((r) => r.id === kept.id))) {
-        this.repos = repos.some((r) => r.id === kept.id) ? repos : [...repos, kept];
+        const row = repos.find((r) => r.id === kept.id);
+        this.repos = row ? repos : [...repos, kept];
+        if (row) this.primary = keepIfSame(kept, row); // renamed / rebound elsewhere
         return;
       }
       this.repos = repos;
@@ -415,6 +318,7 @@ class GitStore {
     const at = readStart ?? ++this.statusSeq;
     if (at < (this.statusAt[repoId] ?? 0)) return false;
     this.statusAt[repoId] = at;
+    this.askedAt[repoId] = Date.now();
     if (repoId in this.statusErrorById) {
       const { [repoId]: _cleared, ...rest } = this.statusErrorById;
       this.statusErrorById = rest;
@@ -455,6 +359,7 @@ class GitStore {
 
   private async readStatus(repoId: string, fresh = false): Promise<void> {
     const start = ++this.statusSeq;
+    this.askedAt[repoId] = Date.now();
     try {
       const s = await gitApi.status(repoId, fresh ? { fresh: true } : undefined);
       this.setStatus(repoId, s, start);
@@ -481,22 +386,52 @@ class GitStore {
   liveChanged: Record<string, string[] | null> = $state.raw({});
   private readonly liveCtrl = new GitLiveController({
     isTracked: (repoId) => this.openRepoIds.includes(repoId) || this.primary?.id === repoId,
+    isHeld: (repoId) => this.statusById[repoId] != null,
     runRefresh: async (repoId, had, taken, movedRefs) => {
+      const modules = gitmodulesChange(this.statusById[repoId]);
       // Remote-ref-only change right after our own fetch already has fresh status.
       const skipGet = had && taken != null && taken.size === 0 && this.freshFetchStatus(repoId) != null;
       if (!skipGet) await this.refreshStatus(repoId);
       if (movedRefs && had && !skipGet) this.bumpRefs(repoId);
+      const now = gitmodulesChange(this.statusById[repoId]);
+      if ((movedRefs && had) || taken?.has('.gitmodules') || (modules !== null && now !== modules)) {
+        this.sideRev[repoId] = (this.sideRev[repoId] ?? 0) + 1;
+      }
       if (taken == null) this.indexRev[repoId] = (this.indexRev[repoId] ?? 0) + 1;
       this.liveChanged = { ...this.liveChanged, [repoId]: taken == null ? null : [...taken] };
       this.liveRev = { ...this.liveRev, [repoId]: (this.liveRev[repoId] ?? 0) + 1 };
     },
   });
 
+  /** When each repo's status was last asked for (every ask re-arms the daemon's file watcher). */
+  private askedAt: Record<string, number> = {};
+  private readonly watch = new GitWatch({
+    shown: () => [...new Set([...this.liveCtrl.subscribed(), ...(this.liveCtrl.surfaceActive ? this.trackedIds() : [])])],
+    age: (id) => (this.askedAt[id] === undefined ? Infinity : Date.now() - this.askedAt[id]),
+    read: (id) => this.refreshStatus(id),
+    missed: (ids) => this.liveCtrl.missed(ids),
+  });
+
+  /** Open tabs (the active one first) and the primary repo. */
+  private trackedIds(): string[] {
+    const ids = [this.activeRepoId, ...this.openRepoIds, this.primary?.id];
+    return [...new Set(ids.filter((id): id is string => id != null))];
+  }
+
   /** Register an active Git page surface; flushes deferred dirty repos immediately. */
-  enterLiveSurface(): () => void { return this.liveCtrl.enterSurface(); }
+  enterLiveSurface(): () => void { this.watch.start(); return this.liveCtrl.enterSurface(); }
 
   /** Subscribe a mounted view (IDE / RightPanel Git / Thread) to live status updates. */
-  subscribeRepo(repoId: string): () => void { return this.liveCtrl.subscribe(repoId); }
+  subscribeRepo(repoId: string, load = false): () => void {
+    const off = this.liveCtrl.subscribe(repoId);
+    this.watch.want(repoId, load);
+    return off;
+  }
+
+  /** Events were lost (a reconnect, a daemon restart that also lost its watchers): every held repo is owed a re-read. */
+  resyncLive(): void {
+    this.liveCtrl.missed(new Set([...this.trackedIds(), ...this.liveCtrl.subscribed(), ...Object.keys(this.statusById)]));
+  }
 
   /** True when `repoId` has deferred changes queued while hidden or off-page. */
   isLiveDirty(repoId: string): boolean { return this.liveCtrl.isDirty(repoId); }
@@ -760,6 +695,13 @@ class GitStore {
     this.wipRequest = null;
     return Date.now() - r.at <= WIP_REQUEST_TTL_MS ? r : null;
   }
+}
+
+/** `.gitmodules` as the status lists it ('' = unchanged, null = no status held): a staged edit names no path in its event. */
+function gitmodulesChange(s: RepoStatusResp | null | undefined): string | null {
+  if (!s) return null;
+  const c = s.changes.find((x) => x.path === '.gitmodules');
+  return c ? `${c.kind}${c.staged}` : '';
 }
 
 /** A pending WIP-panel request — see {@link GitStore.requestWip}. */

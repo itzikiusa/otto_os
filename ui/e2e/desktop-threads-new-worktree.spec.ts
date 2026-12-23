@@ -58,7 +58,7 @@ test.beforeEach(async ({ page }, info) => {
 
 const worktrees = (): string => git('worktree', 'list');
 
-async function pickProvider(page: Page, p: 'claude' | 'codex' | 'gemini'): Promise<void> {
+async function pickProvider(page: Page, p: 'claude' | 'codex' | 'muse'): Promise<void> {
   const stage = page.getByTestId('new-thread-stage');
   await stage.getByTestId('picker-agent').click();
   await page.getByTestId('model-picker').getByTestId(`model-picker-provider-${p}`).click();
@@ -171,7 +171,7 @@ test('a failed worktree keeps the draft with Retry; Name the branch… fixes it;
 // .env and clones node_modules/ into the new worktree; the repo's setup
 // command (Details › Open in › Worktree setup, kept on the daemon) runs
 // there before the agent starts. A failing setup keeps the message with
-// Retry and "Start without setup". Gemini (ACP) here; the step is the same
+// Retry and "Start without setup". Muse (ACP) here; the step is the same
 // for every provider (it runs before any of them starts).
 async function setSetup(command: string | null): Promise<void> {
   // Keyed by the main checkout: a worktree made from another worktree gets it too.
@@ -192,7 +192,7 @@ async function startInWorktree(page: Page, prompt: string): Promise<void> {
   await page.goto('/#/threads/new');
   const stage = page.getByTestId('new-thread-stage');
   await expect(stage).toBeVisible({ timeout: 30_000 });
-  await pickProvider(page, 'gemini');
+  await pickProvider(page, 'muse');
   await chooseNewWorktree(page);
   await stage.getByTestId('new-thread-input').fill(prompt);
   await stage.getByTestId('new-thread-send-btn').click();

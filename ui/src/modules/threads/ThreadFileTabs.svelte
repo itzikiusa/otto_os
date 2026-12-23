@@ -1,8 +1,8 @@
 <script lang="ts">
   import { announceShown } from '../../lib/announce.svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { api, authedBlobUrl, isAbortError } from '../../lib/api/client';
-  import type { FsRead } from '../../lib/api/types';
+  import type { FsRead, FsStat } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -10,9 +10,12 @@
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import { router } from '../../lib/router.svelte';
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
@@ -37,7 +40,16 @@
   let treeOpen = $state(false);
   let treeMounted = $state(false);
   let folder = $state.raw<{ path: string } | null>(null);
-  let fileRead = $state.raw<{ requested: string; tab: OpenFileTab; selection: object; data: FsRead } | null>(null);
+  /** `reader` is new when the reader is to be built again; content that changed
+   *  on disk goes into the one on screen, which keeps its scroll and selection. */
+  let fileRead = $state.raw<{ requested: string; tab: OpenFileTab; selection: object; data: FsRead; reader: object } | null>(null);
+  /** The version of the image or PDF on screen; null until it is known. The
+   *  preview fetches the bytes again when `revision` is another one. */
+  let media = $state.raw<{ path: string; version: string; revision: string } | null>(null);
+  /** The last fetch of those bytes (`ok`: some of them are on screen). */
+  let bytes = { path: '', ok: false, failed: false };
+  /** A newer version of the HTML page or PDF on screen, shown when asked for. */
+  let newer = $state.raw<{ tab: OpenFileTab; version: string; data: FsRead | null } | null>(null);
   let fileError = $state<string | null>(null);
   let fileRetry = $state(0);
 
@@ -51,6 +63,8 @@
   const kind = $derived(previewKindForPath(requested));
   const binary = $derived(kind === 'image' || kind === 'pdf');
   const preview = $derived(binary || (kind !== 'code' && !(activeTab?.source ?? !!activeTab?.line)));
+  /** Shown in a frame: new content would load it from the top, under the reader. */
+  const framed = $derived(kind === 'pdf' || (kind === 'html' && preview));
   const treeShown = $derived(!activeTab || treeOpen);
   const browsing = $derived(threads.inspectorCompact && treeShown);
 
@@ -105,15 +119,103 @@
         if (ctl.signal.aborted) return;
         const same = matchedRead?.content === data.content && matchedRead?.truncated === data.truncated
           && matchedRead?.path === data.path && matchedRead?.language === data.language;
-        fileRead = { requested: path, tab, selection, data: same ? matchedRead! : data };
+        const kept = matchedRead && (same || (preview && matchedRead.content === data.content)) ? fileRead!.reader : {};
+        newer = null;
+        fileRead = { requested: path, tab, selection, data: same ? { ...matchedRead!, version: data.version } : data, reader: kept };
       })
       .catch((e) => { if (!ctl.signal.aborted && !isAbortError(e)) fileError = loadErrorText(e); });
     return () => ctl.abort();
   });
 
-  function rawMediaSrc(path: string): Promise<string> {
+  // An agent or an editor writes the file while it is open: ask for its version
+  // now and then, and read it again when that moved.
+  const FILE_POLL_MS = 4_000;
+  const pageActive = usePageActive();
+  $effect(() => {
+    const path = requested;
+    const tab = activeTab;
+    if (!visible || !threads.inspectorVisible || !tab || !path) return;
+    const poller = pagePollWhileVisible((signal) => untrack(() => follow(path, tab, signal)), { ms: FILE_POLL_MS, immediate: binary }, pageActive);
+    return () => poller.stop();
+  });
+
+  const changed = $derived(framed && !!newer && newer.tab === activeTab
+    && newer.version !== (binary ? media?.version : matchedRead?.version));
+  function showChanged(): void {
+    const next = newer;
+    newer = null;
+    if (!next || next.tab !== activeTab) return;
+    if (next.data && fileRead) fileRead = { ...fileRead, data: next.data };
+    else if (binary) media = { path: requested, version: next.version, revision: next.version };
+    focusTab(); // the button is gone
+  }
+
+  let tries = 0; // of bytes that didn't come
+  /** False = the new bytes still don't come: the poller waits longer. */
+  async function follow(path: string, tab: OpenFileTab, signal: AbortSignal): Promise<void | false> {
+    const stat = `/fs/stat?path=${encodeURIComponent(path)}`;
+    if (binary) {
+      const shown = media?.path === path ? media : null;
+      let version = shown?.version ?? '';
+      let answered = false, retry = false;
+      try {
+        version = (await api.get<FsStat>(stat, signal)).version ?? version;
+        answered = true;
+      } finally {
+        if (signal.aborted) {
+          // another file, or none
+        } else if (!shown) {
+          media = { path, version, revision: version }; // unknown (gone, busy, an older daemon): show what can be read
+        } else if (shown.version !== version) {
+          if (!framed) media = { path, version, revision: version };
+          else if (shown.version) newer = { tab, version, data: null };
+          else media = { ...shown, version };
+        } else {
+          if (answered) newer = null; // put back as it was
+          retry = bytes.path === path && bytes.ok && bytes.failed;
+          if (retry) media = { ...shown, revision: `${version}+${++tries % 10}` }; // the new bytes didn't come: once more
+        }
+      }
+      return retry ? false : undefined;
+    }
+    if (!fileRead && !fileError) return; // the first read is on its way
+    const { version } = await api.get<FsStat>(stat, signal);
+    const known = framed && newer?.tab === tab ? newer.version : matchedRead?.version;
+    if (!version || version === known || selecting()) return;
+    const data = await api.get<FsRead>(`/fs/read?path=${encodeURIComponent(path)}`, signal);
+    if (signal.aborted || requested !== path || activeTab !== tab) return;
+    fileError = null;
+    const same = matchedRead?.content === data.content && matchedRead.truncated === data.truncated;
+    if (framed && matchedRead && !same) {
+      newer = { tab, version: data.version ?? version, data };
+      return;
+    }
+    newer = null;
+    fileRead = { requested: path, tab, selection: tabState, data, reader: matchedRead ? fileRead!.reader : {} };
+  }
+
+  /** Text is selected in the preview: wait, new content would drop it. */
+  function selecting(): boolean {
+    if (!preview) return false;
+    const s = document.getSelection();
+    return !!s && !s.isCollapsed && !!s.anchorNode && !!wrapEl?.contains(s.anchorNode);
+  }
+
+  async function rawMediaSrc(path: string): Promise<string> {
     const resolved = resolveFilePath(path);
-    return authedBlobUrl(`/fs/raw?path=${encodeURIComponent(resolved)}`);
+    // The version makes the browser cache tell one content from the next.
+    const v = resolved === media?.path && media.version ? `&v=${encodeURIComponent(media.version)}` : '';
+    const url = `/fs/raw?path=${encodeURIComponent(resolved)}${v}`;
+    if (resolved !== media?.path) return authedBlobUrl(url);
+    const ok = bytes.path === resolved && bytes.ok;
+    try {
+      const src = await authedBlobUrl(url);
+      bytes = { path: resolved, ok: true, failed: false };
+      return src;
+    } catch (e) {
+      bytes = { path: resolved, ok, failed: true };
+      throw e;
+    }
   }
 
   function focusTab(): void {
@@ -245,9 +347,12 @@
          only needs its tab and scroll offsets, not a live CodeMirror view. -->
     {#if visible || preview}
       {#key activeTab}
-        {#key binary ? tabState : preview ? matchedRead?.content : matchedRead}
+        {#key preview}{#key binary ? tabState : matchedRead && fileRead?.reader}
           <div class="tf-reader" hidden={browsing} use:fileReading={{ tab: activeTab, preview }}>
-            <LoadState what="file contents" variant="panel" loading={!binary && !matchedRead && !fileError}
+            {#if changed}
+              <Notice title="This file changed" testid="file-changed" action={{ label: 'Reload', onclick: showChanged, testid: 'file-changed-reload' }} />
+            {/if}
+            <LoadState what="file contents" variant="panel" loading={binary ? media?.path !== requested : !matchedRead && !fileError}
               error={binary ? null : fileError} empty={false} onretry={() => fileRetry++}>
               {#if matchedRead?.truncated && !matchedRead.content}
                 <EmptyState variant="panel" icon="file" title="No text preview" body="This file contains binary data." />
@@ -258,6 +363,7 @@
                 {#if preview}
                   <LazyMount lazy={FilePreview} what="the preview" variant="panel" props={{
                     path: requested, text: matchedRead?.content ?? '', root: rootPath, mediaUrl: rawMediaSrc,
+                    mediaRevision: binary ? (media?.revision ?? '') : '',
                     htmlControls: false, onOpenLink: (p: string) => threads.openFileTab(wsKey, p, { pin: true }),
                   }} />
                 {:else if matchedRead}
@@ -274,7 +380,7 @@
               {/if}
             </LoadState>
           </div>
-        {/key}
+        {/key}{/key}
       {/key}
     {/if}
   {/if}

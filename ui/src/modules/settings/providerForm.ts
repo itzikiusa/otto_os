@@ -11,6 +11,14 @@ import { joinArgs, splitArgs } from '../../lib/shellArgs.ts';
 
 export { joinArgs, quoteArg, splitArgs } from '../../lib/shellArgs.ts';
 
+const KNOWN_FAMILIES = ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi', 'muse'] as const;
+
+/** A saved family the daemon doesn't know (`gemini` was one) counts as none
+ *  there, so the form shows Auto-detect instead of an empty choice. */
+function knownFamily(family: string | null | undefined): string {
+  return (KNOWN_FAMILIES as readonly string[]).includes(family ?? '') ? family! : '';
+}
+
 export interface ProviderDef {
   cmd: string;
   args?: string[];
@@ -19,7 +27,7 @@ export interface ProviderDef {
   /** Model-flag template, `{model}` substituted at spawn (e.g. `--model {model}`).
    *  Unset = default/no model flag; `[]` = explicitly opt out of inherited model flags. */
   model_args?: string[] | null;
-  /** Canonical CLI model family (`claude`, `codex`, `agy`, `gemini`, `grok`, `opencode`, `pi`, `muse`). */
+  /** Canonical CLI model family (`claude`, `codex`, `agy`, `grok`, `opencode`, `pi`, `muse`). */
   model_family?: string | null;
   /** Group this custom provider as an account under its parent CLI family in Threads. */
   as_account?: boolean;
@@ -42,7 +50,7 @@ export function providerToForm(p: ProviderDef): ProviderFormValues {
     resumeArgs: joinArgs(p.resume_args),
     updateCmd: p.update_command ?? '',
     modelArgs: joinArgs(p.model_args),
-    ...(p.model_family !== undefined ? { modelFamily: p.model_family ?? '' } : {}),
+    ...(p.model_family !== undefined ? { modelFamily: knownFamily(p.model_family) } : {}),
     ...(p.as_account !== undefined ? { asAccount: !!p.as_account } : {}),
   };
 }
@@ -74,8 +82,6 @@ export function formToProvider(f: ProviderFormValues, prev?: ProviderDef): Provi
   }
   return def;
 }
-
-const KNOWN_FAMILIES = ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse'] as const;
 
 /** Infer the canonical CLI family for a provider form's current name/cmd/family. */
 export function inferredProviderFamily(
@@ -109,9 +115,8 @@ export function previewProvider(
   while (words.length > 1 && (words[0] === 'env' || /^[A-Za-z_]\w*=/.test(words[0]))) words.shift();
   const [cmd, ...inline] = words;
   if (!cmd) return { launch: [] };
-  const families = ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse'];
   const family = def.model_family || [cmd.split('/').pop() ?? '', name].map(v => v.toLowerCase()).flatMap(
-    value => families.filter(f => value.split(/[^a-z0-9]+/).includes(f) ||
+    value => KNOWN_FAMILIES.filter(f => value.split(/[^a-z0-9]+/).includes(f) ||
       (f.length > 2 && value.startsWith(f) && (f === 'claude' || value.endsWith('work') || /^[^a-z]/.test(value.slice(f.length))))),
   )[0];
   const modelArgs = model.trim() ? (def.model_args ?? (family ? ['--model', '{model}'] : []))
@@ -119,7 +124,7 @@ export function previewProvider(
   const args = [...inline, ...(def.args ?? [])];
   const hasSession = args.some(s => /^--(?:session-id|resume|conversation)(?:=|$)/.test(s));
   const launch = [...args];
-  const resumesById = family === 'claude' || family === 'gemini' || family === 'grok';
+  const resumesById = family === 'claude' || family === 'grok';
   if (!hasSession && (resumesById || family === 'pi')) launch.push('--session-id', '{sid}');
   // Match prepend_missing_inline in the daemon's provider registry.
   const explicit = def.resume_args;

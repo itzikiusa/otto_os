@@ -123,7 +123,7 @@ export interface DebugAndEnvHost {
   targetQuery(extra?: Record<string, string | boolean | null | undefined>): string;
   openBottomTab(tab: IdeBottomTab): void;
   openFile(path: string, opts?: { line?: number; col?: number; preview?: boolean }): Promise<void>;
-  syncAdditionalRootsFromEnv?(roots: string[]): void;
+  syncAdditionalRootsFromEnv?(roots: string[], gone?: string[]): void;
 }
 
 export function languageFromRunner(runner: string | undefined, fallback: string): string {
@@ -159,13 +159,12 @@ export function mergeRunConfigs(saved: IdeRunConfig[], detected: IdeRunConfig[])
 export async function fetchToolchains(
   host: DebugAndEnvHost,
   onEnsureJobs: () => void,
-  opts: { includeCatalog?: boolean } = {},
+  opts: { includeCatalog?: boolean; quiet?: boolean } = {}, // quiet: behind what is shown
 ): Promise<void> {
   if (!host.target.root) return;
   const key = ideTargetKey(host.target);
   const stale = (): boolean => ideTargetKey(host.target) !== key;
-  host.toolchainsLoading = true;
-  host.toolchainsError = null;
+  if (!opts.quiet) { host.toolchainsLoading = true; host.toolchainsError = null; }
   try {
     const q = host.targetQuery({ include_catalog: opts.includeCatalog ? 'true' : undefined });
     const resp = await api.long.get<{
@@ -201,9 +200,10 @@ export async function fetchToolchains(
     }
     host.detectedSdks = normalizedDetected;
     host.installJobs = resp.jobs ?? [];
+    host.toolchainsError = null;
     onEnsureJobs();
-  } catch (e) { if (!stale()) host.toolchainsError = loadErrorText(e); }
-  finally { if (!stale()) host.toolchainsLoading = false; }
+  } catch (e) { if (!stale() && !opts.quiet) host.toolchainsError = loadErrorText(e); }
+  finally { if (!stale() && !opts.quiet) host.toolchainsLoading = false; }
 }
 
 export async function registerLocalToolchain(
@@ -320,14 +320,14 @@ export function startJobsPoller(host: DebugAndEnvHost, prev: Poller | null, onDo
 
 export async function fetchEnvironments(
   host: DebugAndEnvHost,
-  opts: { mode?: 'fast' | 'full' } = {},
+  opts: { mode?: 'fast' | 'full'; quiet?: boolean } = {},
 ): Promise<void> {
   if (!host.target.root) return;
   const key = ideTargetKey(host.target);
   const stale = (): boolean => ideTargetKey(host.target) !== key;
   const isFast = opts.mode === 'fast';
-  host.envLoading = true;
-  host.envError = null;
+  const had = host.projectEnv?.additional_roots ?? []; // a folder attached during the read is not in its answer
+  if (!opts.quiet) { host.envLoading = true; host.envError = null; }
   try {
     const resp = await api.get<{
       env: IdeProjectEnvironment;
@@ -340,9 +340,14 @@ export async function fetchEnvironments(
     }>(`/ide/environments?${host.targetQuery(isFast ? { mode: 'fast' } : {})}`);
     // The project switched while this was in flight: its run configs belong to the old one.
     if (stale()) return;
+    host.envError = null;
     if (!isFast) host.envState.envFullLoaded = true;
-    host.projectEnv = resp.env; host.effectiveEnv = resp.effective_env ?? {};
-    if (resp.env?.additional_roots?.length) host.syncAdditionalRootsFromEnv?.(resp.env.additional_roots);
+    const roots = resp.env?.additional_roots ?? [];
+    const gone = had.filter((r) => !roots.includes(r)); // removed in another window
+    host.projectEnv = resp.env;
+    // A fast read leaves these out: keep what the full one found.
+    if (!isFast || Object.keys(resp.effective_env ?? {}).length) host.effectiveEnv = resp.effective_env ?? {};
+    if (roots.length || gone.length) host.syncAdditionalRootsFromEnv?.(roots, gone);
     if (!isFast || resp.python_venvs?.length) host.pythonVenvs = resp.python_venvs ?? [];
     if (!isFast || resp.accelerators?.length) host.accelerators = resp.accelerators ?? [];
     if (!isFast || resp.dotenv_files?.length) host.dotenvFiles = resp.dotenv_files ?? [];
@@ -356,8 +361,8 @@ export async function fetchEnvironments(
     host.selectedConfigId = host.selectedConfigId === GUTTER_TARGET_ID && host.envState.gutterTarget
       ? GUTTER_TARGET_ID
       : resolveLaunchSelection(loadLaunchMemory(host.target), combined, host.selectedConfigId);
-  } catch (e) { if (!stale()) host.envError = loadErrorText(e); }
-  finally { if (!stale()) host.envLoading = false; }
+  } catch (e) { if (!stale() && !opts.quiet) host.envError = loadErrorText(e); }
+  finally { if (!stale() && !opts.quiet) host.envLoading = false; }
 }
 
 export async function persistEnvironment(
@@ -639,7 +644,8 @@ export async function launchDebugSession(
   // A configuration's target is relative to its own folder (`./cmd/orders` in an added
   // project folder), the way its Run resolves it; the daemon reads relative to the root.
   const rel = cfg?.target_path;
-  const cfgProgram = rel && cfg?.cwd && !/^[/~]/.test(rel) ? `${cfg.cwd.replace(/\/+$/, '')}/${rel.replace(/^\.(?:\/|$)/, '')}`.replace(/\/+$/, '') : rel;
+  // (`unity://editor` is an address, not a path.)
+  const cfgProgram = rel && cfg?.cwd && !/^(?:[/~]|[a-z]+:\/\/)/i.test(rel) ? `${cfg.cwd.replace(/\/+$/, '')}/${rel.replace(/^\.(?:\/|$)/, '')}`.replace(/\/+$/, '') : rel;
   const program = opts.launch?.program || cfgProgram || host.activePath || host.target.root;
   const persistedConfigId = cfg && !cfg.auto_detected && !cfg.id.startsWith('auto:') ? cfg.id : undefined;
   host.debugLoading = true;

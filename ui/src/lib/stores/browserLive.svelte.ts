@@ -140,6 +140,18 @@ class BrowserLiveStore {
     }
   }
 
+  /** Settings, sessions or the installed engine changed elsewhere: read the
+   *  status again without a loading state; a failure keeps the last one. */
+  async sync(): Promise<void> {
+    if (!this.status) return;
+    const seq = ++this.loadSeq;
+    const next = await liveApi.liveStatus().catch(() => null);
+    if (seq !== this.loadSeq) return;
+    this.loading = false;
+    if (next) this.status = next;
+    if (this.engineState === 'installing') this.schedulePoll();
+  }
+
   /** Start the one-time download. Only ever called from an explicit click. */
   async install(build: BrowserChromeBuild): Promise<void> {
     if (this.starting) return;
@@ -162,6 +174,8 @@ class BrowserLiveStore {
 
   async updateSettings(patch: Partial<BrowserLiveSettings>): Promise<void> {
     const settings = await liveApi.updateLiveSettings(patch);
+    this.loadSeq++; // a read from before this save must not undo it
+    this.loading = false;
     if (this.status) this.status = { ...this.status, settings };
   }
 

@@ -28,6 +28,8 @@
   import StepErrorBanner from './StepErrorBanner.svelte';
   import StepFiles from './StepFiles.svelte';
   import StepLogView from './StepLogView.svelte';
+  import StepHumanLog from './StepHumanLog.svelte';
+  import StepSteer from './StepSteer.svelte';
   import { openReview, retryStep, skipStep } from './runActions';
   import { reviewIds } from '../reviewAgents';
   import { runReviews } from '../runReviews.svelte';
@@ -71,8 +73,10 @@
     onnext?: () => void;
     hasPrev?: boolean;
     hasNext?: boolean;
+    /** More under the run's Result (what each step did). */
+    resultExtra?: import('svelte').Snippet;
   }
-  let { run, sync, workspaceId, runState, step, childId, stepNo = null, stepCount, now, tab: asked = null, criteria = [], cardNode = null, onselectchild, onprev, onnext, hasPrev = false, hasNext = false }: Props = $props();
+  let { run, sync, workspaceId, runState, step, childId, stepNo = null, stepCount, now, tab: asked = null, criteria = [], cardNode = null, onselectchild, onprev, onnext, hasPrev = false, hasNext = false, resultExtra }: Props = $props();
   // Maximize hides the run column (the list pane); "Show Run" / ⌘B bring it back.
   const listDetail = getContext<ListDetailCtx | undefined>(LIST_DETAIL);
 
@@ -101,7 +105,8 @@
   $effect(() => {
     void stepId;
     void kid;
-    picked = want;
+    // The tab it opened on stays when the step settles (a finished step opens on Output, a watched one keeps its conversation).
+    picked = want ?? untrack(() => tabs[0]);
   });
   const tab = $derived(picked && tabs.includes(picked) ? picked : tabs[0]);
 
@@ -361,6 +366,8 @@
         </ul>
       </div>
     {/if}
+    {#if !child && node?.brief && node.status !== 'running'}<p class="brief" dir="auto" data-testid="wf-step-brief">{node.brief}</p>{/if}
+    {#if !child && node}<StepHumanLog entries={(body ?? node).human_log ?? []} />{/if}
     {#if failed}
       <StepErrorBanner title={failed.title} body={failed.body} collapseBody={failed.collapseBody} />
     {/if}
@@ -432,6 +439,7 @@
       {:else}
         <p class="none">The run has no result{run.status === 'running' || run.status === 'pending' ? ' yet' : ''}.</p>
       {/if}
+      {@render resultExtra?.()}
     {:else if tab === 'criteria'}
       {#if step?.kind === 'check'}
         {@const stepCriteria = criteria.filter((c) => 'step_id' in c && c.step_id === step.id)}
@@ -489,16 +497,21 @@
       </LoadState>
     {/if}
   </div>
+  {#if liveConversation && !child && node?.status === 'running' && run.overview?.can_steer?.includes(node.node_id)}<StepSteer runId={run.id} nodeId={node.node_id} step={step?.name ?? node.node_id} />{/if}
 </section>
 
 <style>
   .pane {
     display: flex;
     flex-direction: column;
-    flex: 1;
+    /* Never shorter than its content: what follows would draw over it. */
+    flex: 1 0 auto;
     gap: var(--sp-4);
     min-inline-size: 0;
-    min-block-size: 0;
+  }
+  .pane.conv-pane {
+    flex: 1 1 0;
+    min-block-size: 380px;
   }
   /* When the outer column locks scrolling to a live thread, bound the header so
      a long failure diagnostic cannot push the tabs or conversation out of view. */
@@ -546,6 +559,7 @@
     font-weight: 600;
   }
   .grow { flex: 1; }
+  .brief { margin: var(--sp-3) 0 0; font-size: var(--fs-m); overflow-wrap: anywhere; }
   .step-nav { display: inline-flex; align-items: center; gap: 2px; }
   .word { flex: none; font-size: var(--fs-s); color: var(--text-dim); }
   .word.danger { color: var(--danger); }

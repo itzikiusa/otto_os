@@ -99,7 +99,7 @@ test('unchanged save acknowledges only submitted text while newer typing stays d
   const response=deferred<any>();let body='';
   const state=componentFunctions(new URL('../src/modules/skills-lab/SkillEditor.svelte',import.meta.url),['save'],{
     editable:true,conflict:null,saving:false,loading:false,loadError:null,binary:false,dirty:true,name:'same',source:'library',currentFile:'SKILL.md',
-    content:'submitted',original:'old',loadGeneration:1,disposed:false,skillLabApi:{putFile:()=>response.promise},
+    content:'submitted',original:'old',fileChanged:false,loadGeneration:1,disposed:false,skillLabApi:{putFile:()=>response.promise},
     onsaved(_files:unknown,md:string){body=md;},toasts:quiet,toastError(){},sha256Hex:()=>'base',noteKeptCopies(){},
   });
   const pending=state.save();state.content='newer typing';response.resolve({files:[]});await pending;

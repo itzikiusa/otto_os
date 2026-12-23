@@ -53,12 +53,11 @@ pub const AGY_BUNDLE_ENV: &str = "OTTO_AGY_CONTEXT_DIR";
 const OPENCODE_CONFIG_FILE: &str = "opencode.json";
 
 /// Whether Otto can hand `provider`'s CLI a context file for one launch
-/// without touching the working tree. `gemini` (only a system-prompt
-/// REPLACEMENT via `GEMINI_SYSTEM_MD`, or `GEMINI.md` in the tree) has no
-/// such mechanism, nor does Muse (no system-prompt flag or setting; it reads
-/// only the tree's and the user's own rules), so a caller whose session must
-/// carry a persona refuses it instead of running without it. pi takes `--append-system-prompt
-/// <file>` and `--skill <dir>`.
+/// without touching the working tree. Muse has no such mechanism (no
+/// system-prompt flag or setting; it reads only the tree's and the user's own
+/// rules), so a caller whose session must carry a persona refuses it instead
+/// of running without it. pi takes `--append-system-prompt <file>` and
+/// `--skill <dir>`.
 pub fn delivers_context(provider: &str) -> bool {
     matches!(
         provider,
@@ -254,7 +253,7 @@ pub struct MaterializeOptions<'a> {
 /// under `ctx_root` and return both the result and the [`SpawnInjection`] the
 /// CLI needs to load that bundle. Nothing is written into `cwd`.
 ///
-/// Providers [`delivers_context`] rejects (shell, gemini, pi, …) are skipped:
+/// Providers [`delivers_context`] rejects (shell, muse, …) are skipped:
 /// empty result + empty injection.
 pub fn provision(
     library: &Library,
@@ -2058,7 +2057,7 @@ mod tests {
         for p in ["claude", "codex", "agy", "grok", "opencode", "pi"] {
             assert!(delivers_context(p), "{p}");
         }
-        for p in ["gemini", "shell", "my-cli", ""] {
+        for p in ["muse", "shell", "my-cli", ""] {
             assert!(!delivers_context(p), "{p}");
         }
         let (_l, cwd, root, lib) = setup();
@@ -2067,7 +2066,7 @@ mod tests {
             &lib,
             &WorkspaceContextConfig::default(),
             &cwd_path,
-            "gemini",
+            "muse",
             root.path(),
         );
         assert!(res.skipped);

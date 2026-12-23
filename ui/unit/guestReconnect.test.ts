@@ -48,7 +48,7 @@ test('the share page re-arms the terminal when its access re-check succeeds', as
   let reconnects = 0;
   const share = componentFunctions(new URL('../src/modules/share/SharePage.svelte', import.meta.url),
     ['recheckAccess', 'isCurrent', 'withDeadline'], {
-      token: 'guest', sessionId: 'a', viewState: 'ok', generation: 1, RECHECK_TIMEOUT_MS: 500,
+      token: 'guest', sessionId: 'a', viewState: 'ok', session: null, generation: 1, RECHECK_TIMEOUT_MS: 500,
       getSharedSession: async (id: string, token: string) => {
         assert.equal(id, 'a');
         assert.equal(token, 'guest');

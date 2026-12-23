@@ -350,7 +350,7 @@ pub fn transcript_path_in_roots(
     }
 }
 
-/// Does an agy (Antigravity Gemini CLI) conversation for `provider_session_id`
+/// Does an agy (Antigravity CLI) conversation for `provider_session_id`
 /// exist under `home`? agy stores each conversation as
 /// `~/.gemini/antigravity-cli/conversations/<id>.db` (or `.pb`). Returns
 /// `Unknown` on filesystem errors; another present format still proves `Exists`.

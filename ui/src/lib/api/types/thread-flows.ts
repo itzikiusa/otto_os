@@ -3,6 +3,7 @@
 // `thread_flow_updated`). DB `*_json` columns travel without the suffix.
 import type { Id } from './core';
 import type { SecurityFindingMeta, SecurityRunConfig, SecurityVerdict } from './security-review';
+import type { TurnTokenUsage } from './agent-runtime/events';
 import type { PromptImage } from './agent-runtime/sessions';
 
 export type FlowCategory = 'feature' | 'performance' | 'review' | 'testing' | 'debugging' | 'refactor' | 'security' | 'docs' | 'release' | 'custom';
@@ -87,6 +88,20 @@ export interface FlowPresetConfig {
   checks: FlowPresetCheck[];
   /** Security Review with live targets (the `security-audit` preset); absent = static review. */
   security?: SecurityRunConfig | null;
+  /** Otto runs command checks itself, sandboxed like a session (default false: opt-in). */
+  checks_run_by_daemon?: boolean;
+  /** quick | standard | deep (default standard); fills every budget left null. */
+  depth?: FlowDepth;
+  /** Per-role turn budgets in seconds; null = the depth's default, 0 = none. */
+  turn_budgets?: Partial<Record<'planner' | 'plan_reviewer' | 'builder' | 'verifier' | 'reviewer' | 'summary', number | null>>;
+  /** Wall-time budget in seconds; null = the depth's default, 0 = none. */
+  run_budget_secs?: number | null;
+  /** Fresh-token budget (uncached input + output); null = the depth's default, 0 = none. */
+  run_budget_tokens?: number | null;
+  /** Seconds a blocking question waits before the lead answers; null or 0 = waits for the person (default). */
+  question_auto_answer_secs?: number | null;
+  /** Checks one task may carry; null = the depth's default (2 / 4 / 8). */
+  max_checks_per_task?: number | null;
 }
 
 /** A preset's standing check: the fields a person adds to a run by hand. */
@@ -180,6 +195,16 @@ export interface FlowRunMetrics {
   heavy_lock_holder: string | null;
   heavy_lock_queue_depth: number;
   resources: FlowResourceSnapshot | null;
+  /** Seconds the run worked (waiting on a person, paused and parked time excluded). */
+  wall_secs?: number;
+  /** Times the run budget parked the run; each Resume grants one more. */
+  budget_hits?: number;
+  /** `wall_secs` at the last budget hit; the next cap is this plus one budget. */
+  budget_base_wall_secs?: number | null;
+  /** Fresh tokens at the last budget hit; the next cap is this plus one budget. */
+  budget_base_tokens?: number | null;
+  /** Agents whose turn reached its role's budget. */
+  budget_exhausted_agents?: Id[];
 }
 
 /** One before/after row (Performance Optimization flows). */
@@ -235,6 +260,89 @@ export interface ThreadFlowRun {
   review_scores?: ReviewScore[];
   /** The request's images and PDFs (absent on older daemons); bytes at `GET /thread-flows/{run_id}/attachments/{n}`. */
   attachments?: FlowAttachment[];
+  /** A stopped run's deterministic result (failed, cancelled, paused); absent on older daemons. */
+  outcome?: FlowOutcome | null;
+  /** The run's own local branch (`otto/flow-<short id>` unless the start request named one). Null for read-only runs and runs from before own branches (they worked in the checkout). */
+  branch?: string | null;
+  /** The branch the run's branch was cut from; null for a detached HEAD or an explicit commit. */
+  base_branch?: string | null;
+  /** The commit the run's branch was cut from. */
+  base_sha?: string | null;
+  /** The flow folder inside the run's own worktree; null once removed (the branch stays). */
+  worktree_path?: string | null;
+  /** One entry per repository the run has a branch in. */
+  branches?: FlowBranch[];
+  /** E.g. the checkout's uncommitted changes were not included. */
+  branch_notice?: string | null;
+}
+
+/** A repository's branch of an own-branch run. */
+export interface FlowBranch {
+  /** The repository's folder in the flow folder; '' when the flow folder is inside it. */
+  repo: string;
+  branch: string;
+  base_branch: string | null;
+  base_sha: string;
+  /** The person's checkout (the repository's root). */
+  checkout: string;
+  worktree_path: string | null;
+}
+
+/** `POST /thread-flows/{run_id}/apply`. */
+export interface FlowApplyReq {
+  dry_run?: boolean;
+  repo?: string;
+}
+
+export type FlowApplyMode = 'up_to_date' | 'fast_forward' | 'merge';
+
+export interface FlowApplyResult {
+  repo: string;
+  branch: string;
+  checkout: string;
+  checkout_branch: string | null;
+  mode: FlowApplyMode;
+  files: string[];
+  /** Why applying is refused (dry runs; a real apply answers 409). */
+  blocked: string | null;
+  applied: boolean;
+  head: string;
+}
+
+export type FlowDepth = 'quick' | 'standard' | 'deep';
+
+/** What a stopped run leaves: written from the store, no agent needed. */
+export interface FlowOutcome {
+  kind: 'failed' | 'paused' | 'cancelled' | 'budget' | 'completed';
+  reason: string;
+  next_action: string;
+  /** What Resume does; empty when the run cannot be resumed. */
+  resume: string;
+  recoverable: boolean;
+  tasks: FlowTaskOutcome[];
+  files_changed: string[];
+  checks_passed: number;
+  checks_failed: number;
+  checks_pending: number;
+  findings_open: number;
+  /** Standing, and accepted by a person as known issues. */
+  findings_accepted?: number;
+  findings_fixed: number;
+  work_paths: string[];
+  lock_waits: { label: string; secs: number }[];
+  written_by: 'deterministic' | 'agent';
+  at: string | null;
+}
+
+export interface FlowTaskOutcome {
+  task_id: Id;
+  seq: number;
+  title: string;
+  state: 'integrated' | 'built' | 'running' | 'failed' | 'not_started' | 'skipped';
+  detail: string;
+  fix_rounds_used: number;
+  fix_round_cap: number;
+  budget_exhausted: boolean;
 }
 
 /** A file the person attached to a flow's request. */
@@ -383,7 +491,7 @@ export interface FlowCheckEvidence {
   summary: string;
   command: string | null;
   exit_code: number | null;
-  /** At most 2 KiB. */
+  /** At most 2 KiB from an agent's run; 8 KiB (head and tail, redacted) from Otto's. */
   output_tail: string;
   value: number | null;
   /** Names in the evidence store; round 0 (a task's own verification) names them `folder/name`. */
@@ -392,7 +500,19 @@ export interface FlowCheckEvidence {
   at: string;
   /** An `api` check with requests: the daemon's run (absent otherwise). */
   api?: FlowApiCheckRun;
+  /** Who ran the command; rows from before Otto's runner read `agent`. */
+  run_by?: FlowCheckRunBy;
+  /** Otto's run: wall-clock seconds, lock wait excluded. */
+  duration_secs?: number | null;
+  /** Otto's run: seconds waited for the heavy-command lock. */
+  lock_wait_secs?: number | null;
+  /** Otto's run hit its time limit and was killed. */
+  timed_out?: boolean;
+  /** What Otto's sandboxed run lacked ("network access"); the person decides. */
+  blocked?: string | null;
 }
+
+export type FlowCheckRunBy = 'otto' | 'agent';
 
 export interface FlowCheckTriage {
   why: string;
@@ -455,6 +575,10 @@ export interface ThreadFlowQuestion {
   blocking: boolean;
   created_at: string;
   answered_at: string | null;
+  /** The asker's recommended answer (absent on older daemons). */
+  recommended?: string | null;
+  /** When the lead answers with `recommended` if no person has; null = waits for you. */
+  auto_answer_at?: string | null;
 }
 
 export interface ThreadFlowFinding {
@@ -505,6 +629,14 @@ export interface ThreadFlowAgent {
   last_heartbeat_at: string;
   started_at: string;
   finished_at: string | null;
+  /** The agent's newest message this turn (redacted, ≤ 400 chars). */
+  last_message?: string | null;
+  /** When the agent last produced anything (timeline change or output). */
+  last_activity_at?: string | null;
+  /** Seconds without progress; shown as "Quiet for Nm" from 240 s. */
+  quiet_secs?: number;
+  /** The settled turn's usage as its provider reported it. */
+  usage?: TurnTokenUsage | null;
 }
 
 /** `GET /thread-flows/{id}`, `POST …/start`, `POST …/control`. */
@@ -545,6 +677,10 @@ export interface StartThreadFlowReq {
   config_override?: Partial<FlowPresetConfig>;
   /** Images (PNG, JPEG, GIF, WebP) and PDFs: at most 6, 20 MiB in all. Every fresh agent thread gets them. */
   attachments?: PromptImage[];
+  /** The run's branch name (suffixed when taken); defaults to `otto/flow-<short run id>`. Ignored for read-only flows. */
+  branch?: string | null;
+  /** The commit-ish the run's branch starts from; defaults to the checkout's HEAD. */
+  base?: string | null;
 }
 
 export type FlowControlAction = 'pause' | 'resume' | 'cancel' | 'skip_step';

@@ -505,6 +505,8 @@ test('EmailSenderSetup.saveBaseUrl supersedes slow loadBaseUrl', async () => {
     fBaseUrl: 'https://new.example.com',
     savedBaseUrl: '',
     baseUrlInvalid: false,
+    baseUrlDirty: false,
+    baseUrlNewer: false,
     savingBaseUrl: false,
     domainLoading: false,
     baseUrlError: '',

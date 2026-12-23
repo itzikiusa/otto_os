@@ -28,9 +28,12 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import ResultsGrid from '../database/ResultsGrid.svelte';
+  import PickButton from './PickButton.svelte';
   import RegionPicker from './RegionPicker.svelte';
   import { athenaCostUsd, fmtAgo, fmtBytes, fmtMs, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
+  import { followAthena } from './athenaLive.svelte';
+  import { keepIfSame } from '../../lib/quietRead';
   import Tabs from '../../lib/components/Tabs.svelte';
   import { statusPollMs } from '../../lib/pollBackoff';
   import { confirmProd, isProdEnv } from '../../lib/confirmProd';
@@ -81,15 +84,13 @@
   let workgroup = $state(readKey(WG_KEY));
   let database = $state(readKey(DB_KEY));
   let editorSel = $state<{ text: string; cursor: number }>({ text: '', cursor: 0 });
-
   // Execution state.
   let qid = $state<string | null>(null);
   /** Region the running query was started in (status/cancel must follow it). */
   let qRegion = '';
   let executionGeneration = 0;
   let qstate = $state.raw<AthenaQueryState | null>(null);
-  let scanned = $state(0);
-  let execMs = $state(0);
+  let scanned = $state(0), execMs = $state(0);
   let pageState = $state.raw<AthenaPageState | null>(null);
   const currentPage = $derived(currentAthenaPage(pageState));
   const result = $derived(currentPage?.result ?? null);
@@ -129,10 +130,8 @@
   let history = $state.raw<AthenaExecution[]>([]);
   let historyLoading = $state(false);
   let historyError = $state('');
-  let historyRegion = '';
-  let historyWorkgroup = '';
-  let historyGeneration = 0;
-  let catalogGeneration = 0;
+  let historyRegion = '', historyWorkgroup = '';
+  let historyGeneration = 0, catalogGeneration = 0;
 
   async function loadCatalog(useCache = false): Promise<void> {
     const seq = ++catalogGeneration;
@@ -201,6 +200,11 @@
       historyWorkgroup = wg;
       if (tab === 'history') void loadHistory();
     });
+  });
+
+  followAthena({
+    historyShown: () => tab === 'history', history: () => loadHistory(true),
+    catalog: async () => !catalog || catLoading || aws.refreshAthenaCatalog(account.id, rq, Object.keys(openDbs).filter((d) => openDbs[d])),
   });
 
   // Persist the editor (debounced so typing never hits synchronous localStorage) + selectors.
@@ -430,8 +434,7 @@
   }
 
   async function cancel(): Promise<void> {
-    const targetId = qid;
-    const targetRegion = qRegion;
+    const targetId = qid, targetRegion = qRegion;
     if (!targetId) {
       if (submitting) {
         executionGeneration++;
@@ -449,21 +452,22 @@
     }
   }
 
-  async function loadHistory(): Promise<void> {
-    const seq = ++historyGeneration;
-    const requestedRegion = rq;
-    const requestedWorkgroup = workgroup;
-    historyLoading = true;
+  /** `quiet`: a background read; a failure keeps the rows shown. */
+  async function loadHistory(quiet = false): Promise<boolean> {
+    if (quiet && historyLoading) return true;
+    const seq = ++historyGeneration, requestedRegion = rq, requestedWorkgroup = workgroup;
+    historyLoading = !quiet;
     try {
       const rows = (await awsApi.athenaHistory(account.id, requestedWorkgroup || undefined, 50, requestedRegion || undefined)).executions;
-      if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return;
-      history = rows;
+      if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return true;
+      history = quiet ? keepIfSame(history, rows) : rows;
       historyRegion = requestedRegion;
       historyWorkgroup = requestedWorkgroup;
       historyError = '';
+      return true;
     } catch (e) {
-      if (seq !== historyGeneration || requestedRegion !== rq || requestedWorkgroup !== workgroup) return;
-      historyError = awsLoadText(e);
+      if (seq === historyGeneration && requestedRegion === rq && requestedWorkgroup === workgroup && !quiet) historyError = awsLoadText(e);
+      return false;
     } finally {
       if (seq === historyGeneration) historyLoading = false;
     }
@@ -636,16 +640,13 @@
   <section class="main">
     <div class="bar">
       <RegionPicker {account} service="athena" bind:region />
-      <label class="sel"><span class="lbl">Workgroup</span>
-        <select bind:value={workgroup} aria-label="Workgroup">
-          {#each catalog?.workgroups ?? [] as w (w.name)}<option value={w.name} disabled={w.state !== 'ENABLED'}>{workgroupLabel(w)}</option>{/each}
-        </select>
-      </label>
-      <label class="sel"><span class="lbl">Database</span>
-        <select bind:value={database} aria-label="Database">
-          {#each catalog?.databases ?? [] as d (d)}<option value={d}>{d}</option>{/each}
-        </select>
-      </label>
+      <div class="sel"><span class="lbl">Workgroup</span>
+        <PickButton label="Workgroup" value={workgroup} onpick={(v) => (workgroup = v)}
+          options={(catalog?.workgroups ?? []).map((w) => ({ value: w.name, label: workgroupLabel(w), disabled: w.state !== 'ENABLED', hint: w.state !== 'ENABLED' ? 'Turned off in AWS' : undefined }))} />
+      </div>
+      <div class="sel"><span class="lbl">Database</span>
+        <PickButton label="Database" value={database} onpick={(v) => (database = v)} options={(catalog?.databases ?? []).map((d) => ({ value: d }))} />
+      </div>
       <span class="spacer"></span>
       {#if running}
         {#if statusUnknown && qid}
@@ -773,7 +774,6 @@
   .bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); flex-wrap: wrap; background: var(--surface); }
   .sel { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-s); }
   .lbl { color: var(--text-dim); }
-  .sel select { height: 26px; max-width: 200px; border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-s); }
   .spacer { flex: 1; }
   .editor { height: 34%; min-height: 120px; max-height: 50vh; border-bottom: 1px solid var(--border); overflow: hidden; }
   .status { display: flex; align-items: center; gap: 12px; padding: 0 10px; min-height: 32px; border-bottom: 1px solid var(--border); font-size: var(--fs-s); flex-wrap: wrap; background: var(--surface); }

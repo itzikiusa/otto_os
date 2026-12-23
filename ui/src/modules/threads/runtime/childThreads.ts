@@ -12,6 +12,7 @@ import { threadCall } from './agentRows';
 import type { AgentTask, AgentTaskStatus } from './agentTasks';
 import type { RuntimeProjection } from './projection';
 import { backgroundTasks } from './backgroundTasks.ts';
+import { workingAgents } from '../../../lib/runtimeAgents.ts';
 import { latestTurn, workLabel } from './timeline';
 import { perfCount } from '../../../lib/perfCount.ts';
 
@@ -87,8 +88,8 @@ export function inWatchedFamily(
   return false;
 }
 
-/** `background`: no turn runs, but work the child's agent started does — its
- *  Stop stops that work (an interrupt would do nothing). */
+/** `background`: no turn runs, but agents the child started work — its Stop
+ *  stops them (an interrupt would do nothing). A command alone is no work. */
 export type ChildTone = 'starting' | 'working' | 'background' | 'needs-you' | 'done' | 'failed' | 'stopped';
 
 export interface ChildState {
@@ -109,11 +110,14 @@ const LABEL: Record<ChildTone, string> = {
 
 const state = (tone: ChildTone): ChildState => ({ tone, label: LABEL[tone] });
 
+const ENDED: Readonly<Record<string, ChildTone>> = { completed: 'done', failed: 'failed' };
+
 /** The child's state in one word: a waiting approval outranks work, work
  *  outranks how its last turn ended. */
 export function childState(s: RuntimeSession | null | undefined, p: RuntimeProjection | null | undefined): ChildState {
   if (!s) return state('starting');
-  if (s.status === 'closed') return state('stopped');
+  // A closed thread is not a stopped one: it says how its work ended.
+  if (s.status === 'closed') return state(ENDED[turnOutcome(s, p) ?? ''] ?? 'stopped');
   // The session list can get ahead of a previously open child's replay.
   // A cached running turn or resolved request must not override that row.
   if (p && p.lastSequence < s.last_sequence) p = null;
@@ -121,7 +125,7 @@ export function childState(s: RuntimeSession | null | undefined, p: RuntimeProje
   if (s.status === 'starting') return state('starting');
   const turn = p ? latestTurn(p) : null;
   if (s.status === 'working' || turn?.status === 'running' || turn?.status === 'pending') return state('working');
-  if (backgroundTasks(p, s).length) return state('background');
+  if (workingAgents(backgroundTasks(p, s))) return state('background');
   // No projection loaded: the row says how its last turn ended (newer daemons).
   const ended = turn?.status ?? s.last_turn_status ?? null;
   if (ended === 'failed') return state('failed');
@@ -367,8 +371,9 @@ export function subagentTally(tones: readonly ChildTone[]): { text: string; tone
 // Commands and timers are not subagents (Background tasks). The one source
 // the details card and the sidebar read (unit/threadsSubagents.test.ts).
 
-/** Limited: failed on the provider's usage limit — rolls up as Failed. */
-export type SubagentWord = 'Queued' | 'Working' | 'Needs you' | 'Done' | 'Failed' | 'Limited' | 'Stopped';
+/** Limited: failed on the provider's usage limit — rolls up as Failed. Quiet:
+ *  a terminal agent that can't report that it finished. */
+export type SubagentWord = 'Queued' | 'Working' | 'Needs you' | 'Done' | 'Quiet' | 'Failed' | 'Limited' | 'Stopped';
 
 export interface SubagentRow {
   id: string;
@@ -400,6 +405,8 @@ export interface SubagentThread {
   status: string;
   /** When its running turn started (the row's derived `meta.last_turn_started_at`). */
   startedAt?: string | null;
+  /** How its last turn ended, when known. */
+  outcome?: string | null;
 }
 
 const WORD: Record<AgentTaskStatus, SubagentWord> = {
@@ -412,7 +419,7 @@ const WORD: Record<AgentTaskStatus, SubagentWord> = {
 };
 
 /** A thread's raw status (runtime or terminal) in the subagent words. */
-export function subagentWord(status: string): SubagentWord {
+export function subagentWord(status: string, outcome?: string | null): SubagentWord {
   switch (status) {
     case 'working':
     case 'starting':
@@ -425,7 +432,7 @@ export function subagentWord(status: string): SubagentWord {
       return 'Failed';
     case 'closed':
     case 'exited':
-      return 'Stopped';
+      return outcome === 'completed' ? 'Done' : outcome === 'failed' ? 'Failed' : 'Stopped';
     default:
       return 'Done';
   }
@@ -461,7 +468,7 @@ export function subagentSection(
   for (const t of tasks.running) if (isSubagent(t)) add(row(t));
   for (const t of tasks.finished) if (isSubagent(t)) add(row(t));
   for (const d of more.delegated ?? []) {
-    add({ id: d.id, title: d.title, provider: d.provider, word: subagentWord(d.status), startedAt: d.startedAt ?? null, endedAt: null, threadId: d.id, task: null });
+    add({ id: d.id, title: d.title, provider: d.provider, word: subagentWord(d.status, d.outcome), startedAt: d.startedAt ?? null, endedAt: null, threadId: d.id, task: null });
   }
   return { parent: more.parent ?? null, running, previous };
 }

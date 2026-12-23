@@ -266,6 +266,7 @@ fn read_sync(root: &FsPath, rel: &str, restricted: bool) -> ApiResult<FsRead> {
             content: String::new(),
             language,
             truncated: true,
+            version: None,
         });
     }
     let bytes_len = bytes.len();
@@ -283,6 +284,7 @@ fn read_sync(root: &FsPath, rel: &str, restricted: bool) -> ApiResult<FsRead> {
         content,
         language,
         truncated,
+        version: None,
     })
 }
 

@@ -107,7 +107,9 @@ instead of on the kept build.
   Jenkins' own (`replay/rebuild`): the same script and parameters, passwords
   included. The API refuses all three for an agent session's credential.
 - **Load.** A running build's header and stages are re-read every 3 s (5 s
-  hidden); the strip every 15 s while visible. The log reads itself (see
+  hidden). While the page is visible the strip is re-read every 15 s, the open
+  job's builds every 30 s, and pins and the job tree every minute, so a build
+  started by a push and a new job appear by themselves. The log reads itself (see
   [The build log](#the-build-log)).
 - **Kept state.** Per connection and per window, in memory and on disk
   (entries older than 30 days are dropped; sign-out clears them): the job,
@@ -161,8 +163,8 @@ search". Code: `crates/otto-jenkins/src/facts.rs` (the cache), `history.rs`
   costs one request when nothing changed or one build is new (the job's
   newest build, read whole), plus one page when more builds are new or were
   still running. A job refreshed in the last 15 s is not asked again. Refreshes
-  happen when a job is opened, for pinned jobs on the page's 15 s status tick,
-  and in "Search all jobs". Nothing else polls.
+  happen when a job is opened, every 30 s for the open job and on the 15 s status
+  tick for pinned jobs while the page is visible, and in "Search all jobs".
 - **History opens at once.** For a job Otto has read before (in this run or
   before a restart: the cache is in otto.db), History answers from the cache
   without waiting on Jenkins (the page reads with `kept=1`; a plain read, an
@@ -614,7 +616,8 @@ side, routes and agent tools: [argocd.md](./argocd.md), contract
   refresh only re-read git and do not). Actions need CI Edit; nothing runs on
   its own.
 - **Updates** only while the page is visible: the list every 60 s, the open
-  application every 20 s (4 s while a sync runs or it is progressing).
+  application every 20 s (4 s while a sync runs or it is progressing), the open
+  Events or Logs tab every 30 s, and Diff or Manifest every 60 s.
 - **Kept state** per connection and window, across page switches, reloads and
   restarts: the application, tab, filter and chip, folded groups, folded tree
   nodes per application, the list's and tabs' scroll, the Logs pod and the
@@ -687,7 +690,9 @@ contract `docs/contracts/api.md` "GitHub Actions").
   runs on its own.
 - **Updates** only while the page is visible: the pane every 15 s, a running
   run every 5 s (the daemon revalidates with ETags, so an unchanged answer costs
-  no rate limit). A finished run is read once; a re-run seen by the pane starts
+  no rate limit), History when the pane sees one of its runs change, a
+  running run's details tab every 60 s, and the workflow list every 5 minutes,
+  or as soon as a run of an unknown workflow shows. A finished run is read once; a re-run seen by the pane starts
   following it again.
 - **Kept state** per connection and window, across page switches, reloads and
   restarts: the workflow, run, attempt and job, the tab, the filter, folded

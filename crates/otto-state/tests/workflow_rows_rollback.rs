@@ -88,6 +88,8 @@ fn full_node() -> NodeRunState {
             iteration: Some(1),
             by: "A person".into(),
             at: t(3),
+            request_id: None,
+            delivered: None,
         }],
         brief: Some("waiting for an answer".into()),
         ..Default::default()

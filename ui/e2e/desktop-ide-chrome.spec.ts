@@ -207,7 +207,9 @@ test.describe('IDE editor chrome', () => {
     await scroller.evaluate((el) => { el.scrollTop = 3000; });
     await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(2500);
     await page.evaluate(() => { location.hash = '#/agents'; });
-    await expect(page.getByTestId('ide-project-tree')).toHaveCount(0);
+    // The IDE stays mounted out of sight.
+    await expect(page.getByTestId('ide-project-tree')).toBeHidden();
+    await expect(editorContent(page)).toBeHidden();
     await page.evaluate(() => { location.hash = '#/ide'; });
     await expect(editorContent(page)).toBeVisible({ timeout: 15_000 });
     await expect.poll(() => scroller.evaluate((el) => el.scrollTop), { timeout: 5_000 }).toBeGreaterThan(2500);

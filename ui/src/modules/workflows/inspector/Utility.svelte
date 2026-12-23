@@ -4,7 +4,7 @@
   // budget_gate, human_approval and condition.
   import type { WorkflowNode } from '../../../lib/api/types';
   import { agentProviders, defaultAgentProvider } from '../../../lib/providers';
-  import { MAX_DELAY_MS } from '../editor/nodeSummary';
+  import { MAX_DELAY_MS, providerName } from '../editor/nodeSummary';
   import JsonLabel from './JsonLabel.svelte';
   import { jsonValue, paramJson, paramNum, paramStr, type SetParam } from './util';
 
@@ -68,19 +68,19 @@
     value={paramStr(node, 'provider') || defaultAgentProvider()}
     onchange={(e) => set('provider', e.currentTarget.value)}
   >
-    {#each agentProviders() as pv (pv)}<option value={pv}>{pv}</option>{/each}
+    {#each agentProviders() as pv (pv)}<option value={pv}>{providerName(pv)}</option>{/each}
   </select>
   <p class="node-hint">Errors the run if the provider budget is exceeded and enforcement is on.</p>
 {:else if node.kind === 'human_approval'}
   <label for="np-aprompt">Approval prompt</label>
-  <input dir="auto"
+  <textarea dir="auto"
     id="np-aprompt"
-    type="text"
+    rows="3"
     placeholder="Please review and approve to continue"
     value={paramStr(node, 'prompt')}
     oninput={(e) => set('prompt', e.currentTarget.value)}
-  />
-  <p class="node-hint">Pauses the run until an operator calls the resume endpoint or clicks Approve above.</p>
+  ></textarea>
+  <p class="node-hint">The run waits here until a person approves it on the run page.</p>
 {:else if node.kind === 'condition'}
   <label for="np-expr">Expression</label>
   <input dir="ltr"
@@ -90,5 +90,5 @@
     value={paramStr(node, 'expr')}
     oninput={(e) => set('expr', e.currentTarget.value)}
   />
-  <p class="node-hint">Truthy → downstream nodes run; falsy → they’re skipped.</p>
+  <p class="node-hint">When it’s true the next steps run; when it’s false they’re skipped.</p>
 {/if}

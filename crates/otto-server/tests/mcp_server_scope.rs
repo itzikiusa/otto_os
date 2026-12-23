@@ -23,6 +23,7 @@ struct Daemon {
     base: String,
     http: reqwest::Client,
     pool: DbPool,
+    secrets: std::sync::Arc<dyn otto_core::secrets::SecretStore>,
     _tmp: tempfile::TempDir,
 }
 
@@ -156,6 +157,10 @@ impl Daemon {
 }
 
 async fn boot() -> Daemon {
+    boot_with(None).await
+}
+
+async fn boot_with(secrets: Option<std::sync::Arc<dyn otto_core::secrets::SecretStore>>) -> Daemon {
     let tmp = tempfile::tempdir().unwrap();
     let opts = SqliteConnectOptions::new()
         .filename(tmp.path().join("otto.db"))
@@ -175,6 +180,10 @@ async fn boot() -> Daemon {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let mut ctx = otto_server::ServerCtx::for_tests(&pool, tmp.path()).await;
     ctx.base_url = base.clone();
+    if let Some(store) = secrets {
+        ctx.secrets = store;
+    }
+    let secrets = ctx.secrets.clone();
     let (api_extras, root_extras) = otto_server::modules::module_routers(&ctx);
     let app = otto_server::build_router(ctx, api_extras, root_extras);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -182,6 +191,7 @@ async fn boot() -> Daemon {
         base,
         http: reqwest::Client::new(),
         pool,
+        secrets,
         _tmp: tmp,
     };
     for ws in ["wa", "wb", "wc"] {
@@ -825,4 +835,88 @@ async fn an_enforced_approve_grant_lets_a_home_viewer_decide() {
         .send("POST", &vic, &path, Some(json!({"approved": true})))
         .await;
     assert_eq!(st, 200, "{body}");
+}
+
+/// In-memory secret store; `fail_puts` makes every write fail (a locked
+/// Keychain).
+#[derive(Default)]
+struct TestSecrets {
+    map: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    fail_puts: bool,
+}
+
+impl otto_core::secrets::SecretStore for TestSecrets {
+    fn put(&self, key: &str, value: &str) -> otto_core::Result<()> {
+        if self.fail_puts {
+            return Err(otto_core::Error::Internal("keychain locked".into()));
+        }
+        self.map.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+    fn get(&self, key: &str) -> otto_core::Result<Option<String>> {
+        Ok(self.map.lock().unwrap().get(key).cloned())
+    }
+    fn delete(&self, key: &str) -> otto_core::Result<()> {
+        self.map.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+/// SF-04: a Keychain failure after the row is inserted leaves nothing behind,
+/// so the same name can be added again once the store works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_whose_secret_write_fails_leaves_no_server() {
+    let store = std::sync::Arc::new(TestSecrets {
+        fail_puts: true,
+        ..Default::default()
+    });
+    let d = boot_with(Some(store)).await;
+    let p = people(&d).await;
+    let body =
+        json!({"name": "gh", "command": "true", "secret_env": {"TOKEN": "t"}, "enabled": true});
+    let (st, _) = d
+        .send("POST", &p.alice, "/workspaces/wa/mcp/servers", Some(body))
+        .await;
+    assert_ne!(st, 200, "the secret write failed");
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_servers WHERE name = 'gh'")
+        .fetch_one(d.pool.reader())
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "no half-created server is left behind");
+}
+
+/// EC-01: rotating one secret env key keeps the others; only an explicit
+/// removal deletes a stored key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotating_one_secret_keeps_the_others() {
+    let d = boot().await;
+    let p = people(&d).await;
+    let id = create_shared(
+        &d,
+        &p,
+        json!({"secret_env": {"GITHUB_TOKEN": "old", "SLACK_TOKEN": "keep", "GONE": "x"}}),
+    )
+    .await;
+    let (st, s) = d
+        .send(
+            "PATCH",
+            &p.alice,
+            &format!("/mcp/servers/{id}"),
+            Some(json!({"secret_env": {"GITHUB_TOKEN": "new"}, "remove_secret_env": ["GONE"]})),
+        )
+        .await;
+    assert_eq!(st, 200, "patch: {s}");
+    let blob = d
+        .secrets
+        .get(&otto_mcp::McpService::secret_ref(&id))
+        .unwrap()
+        .expect("secret blob");
+    let v: Value = serde_json::from_str(&blob).unwrap();
+    assert_eq!(
+        v["env"],
+        json!({"GITHUB_TOKEN": "new", "SLACK_TOKEN": "keep"})
+    );
+    let mut keys: Vec<String> = serde_json::from_value(s["secret_env_keys"].clone()).unwrap();
+    keys.sort();
+    assert_eq!(keys, vec!["GITHUB_TOKEN", "SLACK_TOKEN"]);
 }

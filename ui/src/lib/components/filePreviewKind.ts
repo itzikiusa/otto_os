@@ -1,4 +1,4 @@
-import { safeJsonParseResult } from '../safeJson.ts';
+import { safeJsonParse, safeJsonParseResult } from '../safeJson.ts';
 // Shared file preview (FilePreview.svelte): which renderer a file gets, how its
 // relative links/images resolve against the file's folder, and the rules the
 // IDE's Editor | Split | Preview control follows. Pure and import-free, so
@@ -223,4 +223,25 @@ export function headingOrdinalAtLine(md: string, line: number): number {
     }
   }
   return ordinal;
+}
+
+/** localStorage key: absolute paths of HTML files whose preview runs scripts
+ *  (the person turned them on; the path already names the workspace). */
+export const HTML_SCRIPTS_ON_KEY = 'otto.preview.htmlScriptsOn';
+/** Most remembered files; the oldest choice drops first. */
+export const HTML_SCRIPTS_ON_MAX = 500;
+
+/** The remembered "scripts on" paths; junk or corrupt storage reads as none
+ *  (default OFF). */
+export function parseHtmlScriptsOn(raw: string | null | undefined): string[] {
+  const v = safeJsonParse<unknown>(raw, null);
+  if (!Array.isArray(v)) return [];
+  const paths = v.filter((p): p is string => typeof p === 'string' && p.length > 0 && p.length < 4096);
+  return [...new Set(paths)].slice(-HTML_SCRIPTS_ON_MAX);
+}
+
+/** What to store after turning `path`'s scripts on/off: newest last, capped. */
+export function nextHtmlScriptsOn(paths: readonly string[], path: string, on: boolean): string[] {
+  const rest = paths.filter((p) => p !== path);
+  return (on ? [...rest, path] : rest).slice(-HTML_SCRIPTS_ON_MAX);
 }

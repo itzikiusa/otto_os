@@ -7,7 +7,7 @@ import { router } from '../router.svelte';
 import type { ActiveWorkflowRun, AttachedIssue, CreateSessionReq, Id, OpenAgentSessionReq, OpenAgentSessionResp, OttoEvent, Session, SessionStatus, Workspace, WorkspaceSettings, WorkspaceWithRole } from '../api/types';
 import { toasts } from '../toast.svelte';
 import { confirmer } from '../confirm.svelte';
-import { respawnChoice, type RestartChoice } from '../freshRestart';
+import { currentMeta, respawnChoice, type RestartChoice } from '../freshRestart';
 import { ui, clientId } from './ui.svelte';
 import { winKey } from '../win';
 import { lsGet, lsRemove, lsSet } from '../storage';
@@ -15,9 +15,10 @@ import { layout, type Axis } from './splitLayout.svelte';
 import { MAX_PANES, LS_PANES, keepPane, parseTabRefs, sessionRef, storeTabs, type PaneKind, type PaneRef } from './splitLayout';
 import { isEmbedded } from '../desktop';
 import { SCRATCH_WORKSPACE_ID, sessionVerbsApply } from './sessionScope';
-import type { WorkspaceBootPrefetch } from './workspaceBootPrefetch';
+import type { BootSessions, WorkspaceBootPrefetch } from './workspaceBootPrefetch';
 import { runtimeFlagged } from './runtimeAttention.svelte';
-import { applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
+import { runtimeWorking } from './runtimeWorking.svelte';
+import { agentsChange, applyStatusPatches, canDropExited, mergeWorkspaceDiscovery, patchSessionIn, recordSessionChange, replaySessionChanges, staleStatusIds, statusEnds, waitingChange, withStatusSource, type SessionChange, type SessionUpdates, type StatusPatch } from './sessionPatch';
 import { BUCKET_COLLATOR, bucketSessions, hiddenFromAgents, idChunks, inThreadsScope, isForeground, isShownKind, isThreadSurfaceSession, partitionSessionsForWorkspace, sessionRoute, shownListQuery, visibleWorkingCount } from './sessionBuckets';
 import { whenIdle } from '../lazy-component.svelte';
 import { toastError } from '../toastError';
@@ -37,14 +38,6 @@ const EXITED_BACKGROUND_GRACE_MS = 30_000;
 // window's label so two windows never clobber each other's workspace/tabs/view.
 // The main window keeps the legacy unprefixed keys.
 const LS_CURRENT = 'otto_workspace';
-
-/** Boot-time shown-list requests for the saved workspace (perf G3). */
-interface BootSessions {
-  updates: SessionUpdates;
-  key: string;
-  own: Promise<Session[]>;
-  scratch: Promise<Session[]>;
-}
 const LS_TABS = 'otto_tabs_'; // + workspace id
 // App-wide (deliberately NOT winKey-namespaced): whether the sidebar lists
 // sessions from every workspace, grouped by workspace, instead of only the
@@ -233,8 +226,8 @@ class WorkspaceStore {
   operatorPresent = $state(true);
   activeThreadId: Id | null = $state(null);
 
-  /** Sidebar filter toggle: show only sessions that need attention. */
-  needsYouFilter = $state(false);
+  /** The Agents list shows only sessions that need you, or only working ones. */
+  statusFilter: 'needs' | 'working' | null = $state(null);
 
   /** Unread-activity flags: a background (non-active) tab's session finished a
    *  stretch of work (working → idle) or raised "needs you" while the user was
@@ -355,8 +348,9 @@ class WorkspaceStore {
       if (unknown?.has(s.id)) continue; // kept only because the by-id fetch failed
       this.pendingStatus.delete(s.id);
       this.statusMap[s.id] = s.status;
-      if (!updates.has(s.id) && !s.prompt_waiting && s.status !== 'idle') this.attention.resolve(s.id);
-      else if (s.prompt_waiting !== undefined) this.attention.setPrompt(s.id, s.prompt_waiting);
+      const waits = s.prompt_waiting || s.waiting != null;
+      if (!updates.has(s.id) && !waits && s.status !== 'idle') this.attention.resolve(s.id);
+      else if (s.prompt_waiting !== undefined) this.attention.setPrompt(s.id, waits);
     }
     return next;
   }
@@ -470,7 +464,7 @@ class WorkspaceStore {
   needsYouCount: number = $derived(
     this.buckets.foregroundActive.filter((s) => this.needsYou[s.id] === true).length,
   );
-  threadsWorkingCount: number = $derived(this.buckets.threads.filter((s) => this.statusMap[s.id] === 'working').length);
+  threadsWorkingCount: number = $derived(visibleWorkingCount([this.buckets.threads], this.statusMap, this.needsYou) + runtimeWorking.count(this.needsYou));
   threadsNeedsYouCount: number = $derived(this.buckets.threads.filter((s) => this.needsYou[s.id] === true).length + runtimeFlagged(this.needsYou));
 
   /** Foreground live sessions (the scope of the badge counts) — exported for
@@ -1173,7 +1167,7 @@ class WorkspaceStore {
       const change = updates.get(session.id);
       if (token !== getToken() || change === null || (change && 'id' in change && change.archived !== archived))
         throw new SupersededSession('The session is no longer available.');
-      return change ? { ...session, ...change } : session;
+      return withStatusSource(change ? { ...session, ...change } : session, currentMeta());
     } finally {
       this.lifecycleUpdates.delete(updates);
     }
@@ -1187,7 +1181,7 @@ class WorkspaceStore {
   private rememberCreated(s: Session, fromEvent = false): void {
     this.statusMap[s.id] ??= s.status;
     const existing = this.getAnySession(s.id);
-    const row = { ...(existing ?? s), status: this.statusMap[s.id] };
+    const row = { ...(existing ?? withStatusSource(s, currentMeta())), status: this.statusMap[s.id] };
     this.recordListUpdate(s.id, row);
     if (existing || (fromEvent && !visibleOnThisDevice(row))) return;
     if (this.belongsHere(row.workspace_id)) this.sessions = [...this.sessions, row];
@@ -1927,6 +1921,12 @@ class WorkspaceStore {
     return 'save';
   }
 
+  /** Take a changed field an event names, also into a list read still on its way. */
+  private changeSession(id: Id, change: Partial<Session>): void {
+    this.recordListUpdate(id, change);
+    this.patchSession(id, (s) => ('title' in change && s.title === change.title ? s : { ...s, ...change }));
+  }
+
   /** Patch one session in whichever list holds it; a list without it (or an
    *  unchanged patch) keeps its identity, so nothing downstream re-runs. */
   private patchSession(id: Id, patch: (s: Session) => Session): void {
@@ -1978,17 +1978,16 @@ class WorkspaceStore {
   applyEvent(ev: OttoEvent): void {
     switch (ev.type) {
       case 'session_archive_changed': {
-        this.applyArchiveState(ev.session);
+        this.applyArchiveState(withStatusSource(ev.session, currentMeta()));
         break;
       }
       case 'session_attention': {
         const id = ev.session_id;
-        if (ev.reason === 'prompt_open' || ev.reason === 'prompt_closed') {
-          const waiting = ev.reason === 'prompt_open';
-          this.recordListUpdate(id, { prompt_waiting: waiting });
-          if (waiting) this.attention.setPrompt(id, true);
+        const change = waitingChange(ev);
+        if (change) {
+          this.changeSession(id, change);
+          if (change.waiting) this.attention.setPrompt(id, true);
           else this.attention.resolve(id);
-          this.patchSession(id, s => ({ ...s, prompt_waiting: waiting }));
         } else if (ev.reason === 'prompt') {
           this.markNeedsYou(id);
         } else if (this.needsYou[id] && !this.attention.isPrompting(id)) {
@@ -1996,6 +1995,9 @@ class WorkspaceStore {
         }
         break;
       }
+      case 'session_agents':
+        this.changeSession(ev.session_id, agentsChange(ev));
+        break;
       case 'session_status': {
         // Unread dot: a background tab's session just finished a stretch of
         // work (working → idle/exited) while the user was looking elsewhere.
@@ -2015,15 +2017,11 @@ class WorkspaceStore {
         // went working → idle showed "37m idle · suspending…").
         // Coalesced (R6): one `sessions` write per frame for a burst.
         const at = new Date().toISOString();
-        this.recordListUpdate(ev.session_id, {
-          status: ev.status, last_active_at: at, ...(ev.status === 'idle' ? {} : { prompt_waiting: false }),
-        });
+        this.recordListUpdate(ev.session_id, { status: ev.status, last_active_at: at, ...statusEnds(ev.status) });
         this.queueStatus(ev.session_id, { status: ev.status, at });
-        // Resolving, restarting or leaving the process ends any active prompt.
-        if (ev.status !== 'idle') {
-          if (this.attention.isPrompting(ev.session_id)) this.patchSession(ev.session_id, s => ({ ...s, prompt_waiting: false }));
-          this.attention.resolve(ev.session_id);
-        }
+        // Resolving, restarting or leaving the process ends any active prompt or question.
+        if (this.attention.isPrompting(ev.session_id) || this.sessionById.get(ev.session_id)?.working_agents || this.sessionById.get(ev.session_id)?.waits_for_command) this.patchSession(ev.session_id, s => ({ ...s, ...statusEnds(ev.status) }));
+        if (ev.status !== 'idle') this.attention.resolve(ev.session_id);
         // R11: a finished workflow STEP session (PTY suspended → reconnectable, or
         // exited) no longer needs a tab. Auto-close it to declutter — but KEEP the
         // session (closeTab never deletes; the run detail's "Open session" reopens
@@ -2057,16 +2055,12 @@ class WorkspaceStore {
       case 'session_created':
         this.rememberCreated(ev.session, true);
         break;
-      case 'session_meta_updated': {
-        this.recordListUpdate(ev.session_id, { meta: ev.meta });
-        this.patchSession(ev.session_id, (s) => ({ ...s, meta: ev.meta }));
+      case 'session_meta_updated':
+        this.changeSession(ev.session_id, { meta: ev.meta });
         break;
-      }
-      case 'session_renamed': {
-        this.recordListUpdate(ev.session_id, { title: ev.title });
-        this.patchSession(ev.session_id, (s) => (s.title === ev.title ? s : { ...s, title: ev.title }));
+      case 'session_renamed':
+        this.changeSession(ev.session_id, { title: ev.title });
         break;
-      }
       case 'session_removed':
         this.sessionRemoved(ev.session_id);
         break;

@@ -126,7 +126,7 @@ test('the completion of a snip upload cannot report a later edit as copied', asy
   const c = componentFunctions(snip, ['copyNow'], {
     savedHash: annosHash([]), uploadNeeded, annos: [{ id: 1, tool: 'text', text: 'first' }],
     copyTimer: null, copyInFlight: null, deleting: false, img: {}, copyState: 'pending',
-    flatten: async () => ({}), snipApi: { saveAnnotatedPng: () => editing.promise }, snipId: 'one',
+    flatten: async () => ({}), snipApi: { saveAnnotatedPng: () => editing.promise }, snipId: 'one', saved: { is() {} },
   });
   const copying = c.copyNow();
   c.annos = [{ id: 2, tool: 'text', text: 'second' }];

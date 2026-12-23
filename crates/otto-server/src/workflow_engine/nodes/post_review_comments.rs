@@ -39,8 +39,19 @@ impl otto_workflows::post_comments::PostHost for Host<'_> {
             .get_repo(&repo_id.into())
             .await
             .map_err(|e| e.to_string())?;
-        crate::modules::review::post::post_review_comment(self.ctx, self.user, &repo, number, c)
-            .await
+        let reviewed = match self.ctx.reviews_store.get_review(&c.review_id).await {
+            Ok(r) => crate::modules::review::post::reviewed_head(&r),
+            Err(_) => None,
+        };
+        crate::modules::review::post::post_review_comment(
+            self.ctx,
+            self.user,
+            &repo,
+            number,
+            c,
+            reviewed.as_deref(),
+        )
+        .await
     }
 }
 

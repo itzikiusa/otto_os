@@ -14,13 +14,13 @@
   noun="story" placeholder="product story id" what="product stories"
   emptyHint="No stories in this workspace yet." onchange={(v) => set('story_id', v)} />
 <label for="np-instruction">Extra instruction (optional)</label>
-<input dir="auto"
+<textarea dir="auto"
   id="np-instruction"
-  type="text"
+  rows="3"
   placeholder="Focus on…"
   value={paramStr(node, 'instruction')}
   oninput={(e) => set('instruction', e.currentTarget.value)}
-/>
+></textarea>
 {#if node.kind !== 'product_analyze'}
   <label class="np-chk">
     <input

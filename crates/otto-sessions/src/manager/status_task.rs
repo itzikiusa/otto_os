@@ -1,12 +1,15 @@
-//! PTY status and interactive prompts for one process incarnation.
+//! PTY status and what the session waits on its owner for, for one process
+//! incarnation.
 
 use super::*;
+use crate::attention::Waiting;
 
 impl SessionManager {
-    /// Last sampled screen for a live agent. Unread notices are separate:
-    /// looking at a prompt does not answer it.
-    pub(crate) fn prompt_waiting(&self, id: &Id) -> bool {
-        self.prompts.contains(id)
+    /// The approval dialog or closing question of a live agent, as of its last
+    /// status tick. Unread notices are separate: looking at a prompt or a
+    /// question does not answer it.
+    pub(crate) fn waiting(&self, id: &Id) -> Option<Waiting> {
+        self.waiting.get(id).map(|w| w.clone())
     }
 
     /// Per-session status task: every 2s classify working/idle
@@ -24,8 +27,10 @@ impl SessionManager {
         readopted: bool,
     ) {
         let (id, workspace_id) = (session.id.clone(), session.workspace_id.clone());
-        let prompts = Arc::clone(&self.prompts);
-        prompts.remove(&id);
+        let waiting_map = Arc::clone(&self.waiting);
+        waiting_map.remove(&id);
+        let agents_map = Arc::clone(&self.agents);
+        agents_map.remove(&id);
         let provider = session.provider.clone();
         if self.cli_family(&provider) == "muse" {
             if let Some(pid) = handle.pid() {
@@ -77,7 +82,8 @@ impl SessionManager {
         tokio::spawn(async move {
             let mut exit_rx = handle.on_exit();
             let mut current = SessionStatus::Running;
-            let mut prompting = false;
+            let mut waiting: Option<Waiting> = None;
+            let mut agents = child_agents::AgentsRunning::default();
             // A re-adopted handle's (back-dated) last-output clock: while it
             // still reads this, nothing new happened since the restart.
             let mut adopted_quiet_at = readopted.then(|| handle.last_output_at());
@@ -101,8 +107,9 @@ impl SessionManager {
                             }
                         }
                         let next = classifier.next(current).await;
-                        let waiting = classifier.awaiting_approval();
-                        if next != current || waiting != prompting {
+                        let next_waiting = classifier.waiting();
+                        let next_agents = classifier.agents();
+                        if next != current || next_waiting != waiting.as_ref() || next_agents != agents {
                             // A lifecycle op in flight owns the status right
                             // now: don't wait behind it (a respawn can take
                             // seconds) — retry on the next tick instead.
@@ -114,7 +121,24 @@ impl SessionManager {
                                 // Superseded: the exit arm finishes this task.
                                 continue;
                             }
+                            if next_agents != agents {
+                                agents_map.insert(id.clone(), next_agents);
+                                if next_agents.told() != agents.told() {
+                                    let _ = events.send(Event::SessionAgents {
+                                        session_id: id.clone(),
+                                        workspace_id: workspace_id.clone(),
+                                        working_agents: next_agents.shown,
+                                        waits_for_command: next_agents.command,
+                                    });
+                                }
+                                agents = next_agents;
+                            }
+                            // A client drops the open question when a session
+                            // starts to work. With its agents working it stays
+                            // open: say so again.
+                            let mut reopened = false;
                             if next != current {
+                                reopened = next == SessionStatus::Working && waiting.is_some();
                                 let quiet = adopted_quiet_at
                                     .is_some_and(|at| handle.last_output_at() == at);
                                 let wrote = if quiet {
@@ -139,21 +163,24 @@ impl SessionManager {
                                     status: next,
                                 });
                             }
-                            // A dialog can appear or disappear on an already
-                            // idle screen. Publish these edges independently of
-                            // unread notices and without stamping new activity.
-                            if waiting != prompting {
-                                prompting = waiting;
-                                if waiting {
-                                    prompts.insert(id.clone());
-                                } else {
-                                    prompts.remove(&id);
+                            // A dialog or a question can appear or disappear on
+                            // an already idle screen. Publish these edges
+                            // independently of unread notices and without
+                            // stamping new activity.
+                            if next_waiting != waiting.as_ref() || reopened {
+                                let before = std::mem::replace(&mut waiting, next_waiting.cloned());
+                                match &waiting {
+                                    Some(w) => waiting_map.insert(id.clone(), w.clone()),
+                                    None => waiting_map.remove(&id).map(|(_, w)| w),
+                                };
+                                for (reason, text) in attention_edges(before.as_ref(), waiting.as_ref()) {
+                                    let _ = events.send(Event::SessionAttention {
+                                        session_id: id.clone(),
+                                        workspace_id: workspace_id.clone(),
+                                        reason: reason.into(),
+                                        text,
+                                    });
                                 }
-                                let _ = events.send(Event::SessionAttention {
-                                    session_id: id.clone(),
-                                    workspace_id: workspace_id.clone(),
-                                    reason: if waiting { "prompt_open" } else { "prompt_closed" }.into(),
-                                });
                             }
                         }
                     }
@@ -173,7 +200,8 @@ impl SessionManager {
                         if owned {
                             // A real exit of the current process (the CLI quit,
                             // crashed, or `kill_session` killed it in place).
-                            prompts.remove(&id);
+                            waiting_map.remove(&id);
+                            agents_map.remove(&id);
                             suspend_cpu.remove(&id);
                             suspend_hold.remove(&id);
                             passive_resume.remove(&id);
@@ -218,4 +246,18 @@ impl SessionManager {
             }
         });
     }
+}
+
+/// The `session_attention` events, as `(reason, text)`, that take a client from
+/// `before` to `after`. Another question replaces the open one with a single
+/// `question_open`.
+fn attention_edges(
+    before: Option<&Waiting>,
+    after: Option<&Waiting>,
+) -> impl Iterator<Item = (&'static str, Option<String>)> {
+    let closed = before
+        .filter(|b| after.is_none_or(|a| a.kind != b.kind))
+        .map(|b| (b.reasons().1, None));
+    let opened = after.map(|a| (a.reasons().0, a.text.clone()));
+    closed.into_iter().chain(opened)
 }

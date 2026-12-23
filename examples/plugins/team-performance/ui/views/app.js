@@ -184,7 +184,7 @@
     clearTimeout(pollT);
     pollAbort?.abort();
     clearTimeout(app._projT);
-    lastStatus = null;
+    lastStatus = seenScan = seenEdits = null;
     app.scan = null;
     app.overview = null;
     app.people = {};
@@ -261,6 +261,55 @@
   }
   app.refresh = refresh;
   app.writeHash = writeHash;
+
+  /** A scan nobody started here (auto-scan, another window) finished, or someone
+   *  changed settings, goals or a ticket there (`edited`): take the new figures
+   *  with no loading state. A failed read keeps what is shown and the next look
+   *  tries again. False = nothing was read. */
+  async function followScan(edited) {
+    const generation = overviewGeneration, scope = app.scopeQ(), account = app.account;
+    let config, overview, people;
+    try {
+      [config, overview, people] = await Promise.all([
+        api('/config'),
+        api(`/overview?${scope}`).catch((e) => { if (e.status === 404) return null; throw e; }),
+        api(`/people?account=${encodeURIComponent(account)}`),
+      ]);
+    } catch {
+      return false;
+    }
+    // A refresh asked for here meanwhile has the newer answer.
+    if (generation !== overviewGeneration || scope !== app.scopeQ()) return true;
+    const figures = (o, p) => JSON.stringify([o && { ...o, scanned_at: 0, freshness: 0 }, p]);
+    // Some settings are only used here (working hours per day): no figure moves with them.
+    const changed = edited || JSON.stringify(app.config) !== JSON.stringify(config) || figures(app.overview, app.people) !== figures(overview, people.people || {});
+    app.config = config;
+    if (config.hours_per_day) TP.state.hpd = config.hours_per_day;
+    app.overview = overview;
+    app.overviewErr = null;
+    app.people = people.people || {};
+    renderFreshness();
+    if (changed) renderDue = true;
+    renderQuietly();
+    return true;
+  }
+  let renderDue = false;
+  /** Redraw for new figures once it takes nothing away: not over a form, an
+   *  open menu or dialog, or selected text. The next look tries again. */
+  function renderQuietly() {
+    if (!renderDue) return;
+    const view = $('view'), focused = document.activeElement;
+    if (!app.person && ['reports', 'settings'].includes(app.tab)) return;
+    if (document.querySelector('.modal-backdrop, .popover')) return;
+    if (view.contains(focused) && focused.matches('input, select, textarea')) return;
+    if (!window.getSelection().isCollapsed) return;
+    const id = view.contains(focused) ? focused.id : '';
+    const page = document.scrollingElement;
+    const at = [page.scrollTop, view.scrollTop];
+    render();
+    [page.scrollTop, view.scrollTop] = at;
+    if (id && $(id)) $(id).focus({ preventScroll: true });
+  }
 
   // ---- toolbar -------------------------------------------------------------
   function renderProjectLabel() {
@@ -467,6 +516,55 @@
       if (button) button.disabled = false;
     }
   }
+  /** Which scan the figures on screen are from. */
+  let seenScan = null;
+  const scanSig = (s) => [s.state, s.started_at, s.finished_at, s.last_scan, s.saved].join('|');
+  /** Which goals and ticket overrides they are from; null = take the next answer. */
+  let seenEdits = null, ownEdits = 0;
+  /** PUT a goal or an override. The page that saves it reads it again itself. */
+  app.saveEdit = async (path, body) => {
+    const mine = ++ownEdits, account = app.account;
+    seenEdits = null;
+    try {
+      const saved = await TP.put(path, body);
+      // The mark with this edit in it: one made elsewhere after it shows at the next look.
+      // Of two saves at once neither mark is sure to hold both: take the next answer.
+      seenEdits = mine === ownEdits && account === app.account ? saved.edits ?? null : null;
+      return saved;
+    } finally { ownEdits++; }
+  };
+  const scanning = (s) => ['running', 'stopping'].includes(s.state);
+  /** Between scans, look now and then for one started elsewhere. */
+  app.watchMs = 15000;
+  function watchScan() {
+    clearTimeout(pollT);
+    const generation = scanGeneration, account = app.account;
+    const current = () => generation === scanGeneration && account === app.account;
+    const look = async () => {
+      if (!current()) return;
+      const form = TP.views.settings, formSaves = form.saves, edits = ownEdits;
+      const s = document.hidden ? null : await api(`/scan/status?account=${encodeURIComponent(account)}`).catch(() => null);
+      if (!current()) return;
+      if (s && scanning(s)) return pollScan(true);
+      if (s) form.follow(s.saved, formSaves);
+      const edited = Boolean(s) && edits === ownEdits && seenEdits !== null && s.edits !== seenEdits;
+      if (s && (edited || scanSig(s) !== seenScan) && (await followScan(edited))) {
+        if (!current()) return;
+        if (edits === ownEdits) seenEdits = s.edits;
+        seenScan = scanSig(s);
+        app.scan = s;
+        lastStatus = s.state;
+        paintScan(s);
+      } else {
+        if (s && edits === ownEdits) seenEdits ??= s.edits;
+        renderQuietly();
+      }
+      if (current()) pollT = setTimeout(look, app.watchMs);
+    };
+    pollT = setTimeout(look, app.watchMs);
+  }
+  app.watchScan = watchScan;
+  /** `passive`: nobody started this scan here, so its end is quiet too. */
   function pollScan(passive) {
     clearTimeout(pollT);
     pollAbort?.abort();
@@ -476,6 +574,7 @@
     if (!passive) $('scan').disabled = true;
     const tick = async () => {
       if (!current()) return;
+      const form = TP.views.settings, formSaves = form.saves;
       let s;
       const controller = new AbortController();
       pollAbort = controller;
@@ -492,6 +591,7 @@
       } finally { clearTimeout(deadline); }
       if (!current()) return;
       lastUpdate = Date.now();
+      form.follow(s.saved, formSaves);
       app.scan = s;
       const running = ['running', 'stopping'].includes(s.state);
       $('scan').disabled = running;
@@ -502,11 +602,17 @@
       if (running) pollT = setTimeout(tick, 1000);
       else {
         renderFreshness();
+        seenScan = scanSig(s);
         if (['done', 'stopped'].includes(s.state) && (wasRunning || !passive)) {
-          if (s.state === 'done') toast('Scan complete — metrics refreshed.', 'success');
-          await refreshPeople();
-          if (current()) await refresh();
+          if (passive) {
+            if (!(await followScan())) seenScan = null; // read again at the next look
+          } else {
+            if (s.state === 'done') toast('Scan complete — metrics refreshed.', 'success');
+            await refreshPeople();
+            if (current()) await refresh();
+          }
         }
+        if (current()) watchScan();
       }
     };
     tick();
@@ -607,6 +713,7 @@
   }
 
   function render() {
+    renderDue = false;
     writeHash();
     renderTabs();
     renderCrumbs();

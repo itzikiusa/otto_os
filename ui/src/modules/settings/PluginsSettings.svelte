@@ -23,6 +23,7 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { formatSeconds } from '../../lib/metric-format';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import PluginLogDrawer from './PluginLogDrawer.svelte';
 
   type PluginAdminRow = PluginRecord & {
@@ -58,9 +59,10 @@
     }
   });
 
-  async function load(attempt = 0, seq = ++loadSeq): Promise<void> {
+  /** `quiet`: no loading state, and a failed read keeps the list. */
+  async function load({ quiet = false, attempt = 0, seq = ++loadSeq } = {}): Promise<void> {
     if (!alive) return;
-    loading = true;
+    if (!quiet) loading = true;
     try {
       const rows = await api.get<PluginAdminRow[]>('/plugin-admin');
       if (!alive || seq !== loadSeq) return;
@@ -79,14 +81,17 @@
           }, 600);
         });
         if (!alive || seq !== loadSeq) return;
-        return load(attempt + 1, seq);
+        return load({ quiet, attempt: attempt + 1, seq });
       }
-      loadError = loadErrorText(e);
+      if (!quiet) loadError = loadErrorText(e);
     } finally {
       if (alive && seq === loadSeq) loading = false;
     }
   }
   onMount(() => void load());
+  // Another admin (or window) changed a plugin, or a helper exited by itself.
+  // Under an action here the list is read when that action ends.
+  useResourceSync({ kinds: ['plugin'], refetch: () => (busy === null ? load({ quiet: !loading }) : undefined) });
 
   function errText(e: unknown): string {
     return loadErrorText(e);

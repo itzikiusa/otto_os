@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -28,7 +28,6 @@ const ACTIVE_TAIL_READ_CAP: usize = 64 * 1024;
 /// never silently skipped and `pending_tools` never loses alignment.
 const AGY_TAIL_READ_CAP: usize = 2 * 1024 * 1024;
 const MAX_ACTIVE_TAILS: usize = 32;
-const GEMINI_SNAPSHOT_CAP: u64 = 8 * 1024 * 1024;
 
 pub(crate) async fn seed_resume(
     driver: &mut dyn StructuredDriver,
@@ -81,7 +80,7 @@ pub(crate) async fn seed_resume(
                 }
             }
         }
-        SidebandSource::GeminiJson { .. } | SidebandSource::OpencodeSqlite { .. } => {
+        SidebandSource::OpencodeSqlite { .. } => {
             driver.init_sideband_resume(SidebandResumeSeed::IdleSinceMs(now_ms()));
         }
     }
@@ -136,25 +135,6 @@ async fn fetch_primary_sideband(source: &SidebandSource) -> (Option<SidebandPayl
                 SIDEBAND_READ_CAP,
             )
             .await
-        }
-        SidebandSource::GeminiJson {
-            gemini_home,
-            cwd,
-            session_id,
-            resolved_path,
-            last_stamp,
-            allow_scan,
-        } => {
-            let payload = fetch_gemini_json(
-                gemini_home,
-                cwd,
-                session_id,
-                resolved_path.as_deref(),
-                *last_stamp,
-                *allow_scan,
-            )
-            .await;
-            (payload, false)
         }
         SidebandSource::OpencodeSqlite {
             db_path,
@@ -462,118 +442,6 @@ async fn scan_grok_session_file(sessions_dir: &Path, session_id: &str) -> Option
         }
     }
     None
-}
-
-async fn fetch_gemini_json(
-    gemini_home: &Path,
-    cwd: &str,
-    session_id: &str,
-    resolved_path: Option<&Path>,
-    last_stamp: (u64, u64),
-    allow_scan: bool,
-) -> Option<SidebandPayload> {
-    let target = match resolved_path {
-        Some(p) if tokio::fs::metadata(p).await.is_ok_and(|m| m.is_file()) => p.to_path_buf(),
-        _ => {
-            if !allow_scan {
-                return None;
-            }
-            match resolve_gemini_chat_file(gemini_home, cwd, session_id).await {
-                Some(found) => found,
-                None => return Some(SidebandPayload::Unresolved),
-            }
-        }
-    };
-    let meta = tokio::fs::metadata(&target).await.ok()?;
-    if !meta.is_file() || meta.len() > GEMINI_SNAPSHOT_CAP {
-        return None;
-    }
-    let stamp = file_stamp(&meta);
-    if stamp == last_stamp {
-        return None;
-    }
-    // Read and parse the snapshot JSON in one blocking task off both the
-    // Tokio worker and the driver mutex (files can reach 8 MiB).
-    let read_path = target.clone();
-    let doc = tokio::task::spawn_blocking(move || {
-        use std::io::Read as _;
-        let file = std::fs::File::open(&read_path).ok()?;
-        let mut bytes = Vec::new();
-        file.take(GEMINI_SNAPSHOT_CAP + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if (bytes.len() as u64) > GEMINI_SNAPSHOT_CAP {
-            return None;
-        }
-        serde_json::from_slice::<Value>(&bytes).ok()
-    })
-    .await
-    .ok()
-    .flatten()?;
-    Some(SidebandPayload::GeminiJson {
-        resolved_path: target,
-        stamp,
-        doc,
-    })
-}
-
-async fn resolve_gemini_chat_file(
-    gemini_home: &Path,
-    cwd: &str,
-    session_id: &str,
-) -> Option<PathBuf> {
-    let prefix: String = session_id.chars().take(8).collect();
-    if prefix.is_empty() {
-        return None;
-    }
-    let tmp_root = gemini_home.join("tmp");
-
-    // 1. Fast path via `<gemini_home>/projects.json` mapping `cwd -> slug`.
-    if let Ok(proj_bytes) = tokio::fs::read(gemini_home.join("projects.json")).await {
-        if let Ok(proj_json) = serde_json::from_slice::<Value>(&proj_bytes) {
-            if let Some(slug) = proj_json
-                .get("projects")
-                .and_then(|p| p.get(cwd))
-                .and_then(Value::as_str)
-            {
-                if let Some(hit) =
-                    find_matching_session_in_chats(&tmp_root.join(slug).join("chats"), &prefix)
-                        .await
-                {
-                    return Some(hit);
-                }
-            }
-        }
-    }
-
-    // 2. Scan `<gemini_home>/tmp/*/chats/session-*<prefix>*.json`.
-    let mut dirs = tokio::fs::read_dir(&tmp_root).await.ok()?;
-    while let Ok(Some(entry)) = dirs.next_entry().await {
-        let chats = entry.path().join("chats");
-        if let Some(hit) = find_matching_session_in_chats(&chats, &prefix).await {
-            return Some(hit);
-        }
-    }
-    None
-}
-
-async fn find_matching_session_in_chats(chats_dir: &Path, prefix: &str) -> Option<PathBuf> {
-    let mut entries = tokio::fs::read_dir(chats_dir).await.ok()?;
-    let mut newest: Option<(u64, PathBuf)> = None;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("session-") || !name.ends_with(".json") || !name.contains(prefix) {
-            continue;
-        }
-        let path = entry.path();
-        if let Ok(meta) = entry.metadata().await {
-            let mtime = file_stamp(&meta).0;
-            if newest.as_ref().is_none_or(|(prev, _)| mtime >= *prev) {
-                newest = Some((mtime, path));
-            }
-        }
-    }
-    newest.map(|(_, p)| p)
 }
 
 async fn fetch_opencode_sqlite(

@@ -11,6 +11,7 @@ import type {
 } from '../../api/types';
 import { isSecretRef } from '../../api/types';
 import type { TestResult } from '../../api/scripts';
+import type { LostCredential } from '../../api/apiSecretShapes';
 import { newId } from '../../id';
 
 /** Request transport: classic HTTP, server-sent events, WebSocket, or gRPC. */
@@ -37,12 +38,28 @@ export interface ApiCookie {
   path: string;
 }
 
+/** The saved version a tab was loaded from: its `updated_at` and name, and
+ *  fingerprints of the rest (./revisions.ts). */
+export interface SavedBase {
+  version: string;
+  name: string;
+  auth: string;
+  body: string;
+  bodyLength: number;
+  rest: string;
+}
+
 /** The editable request the builder/panel work on (a request not yet saved). */
 export interface ApiDraft {
   /** Stable local ownership key, independent of the saved request id. */
   tabId?: string;
   /** When the draft came from a saved request, its id (for "Save" = update). */
   requestId: Id | null;
+  /** The version of it this tab came from. Absent with a `requestId`: a tab
+   *  stored before versions were remembered. */
+  base?: SavedBase;
+  /** Credentials this tab was stored without (which, not their values). */
+  lostCredentials?: LostCredential[];
   name: string;
   /** Transport kind (UI-only; HTTP executes via /execute, others stream). */
   kind: ApiRequestKind;
@@ -133,17 +150,19 @@ export function confirmNewHost(host: string, ctx: NewHostContext = {}): Promise<
   });
 }
 
+/** Auth secret members in plain words. */
+export const SECRET_LABELS: Record<string, string> = {
+  token: 'bearer token', password: 'password', value: 'API key', client_secret: 'client secret',
+  refresh_token: 'refresh token', access_token: 'access token',
+};
+
 /** Stored secrets a draft would send: Keychain-backed auth members plus
  *  secret environment variables it references (names only, never values). */
 export function draftSecrets(d: ApiDraft, env: ApiEnvironment | null): string[] {
   const out: string[] = [];
   const auth = d.auth as unknown as Record<string, unknown>;
-  const LABEL: Record<string, string> = {
-    token: 'bearer token', password: 'password', value: 'API key', client_secret: 'client secret',
-    refresh_token: 'refresh token', access_token: 'access token',
-  };
   for (const [k, v] of Object.entries(auth)) {
-    if (isSecretRef(v as ApiSecretable)) out.push(`the saved ${LABEL[k] ?? k} (Keychain)`);
+    if (isSecretRef(v as ApiSecretable)) out.push(`the saved ${SECRET_LABELS[k] ?? k} (Keychain)`);
   }
   if (env?.secret_keys.length) {
     const text = [d.url, d.body, ...d.headers.map((h) => h.value), ...d.query.map((q) => q.value),
@@ -262,6 +281,18 @@ export interface PersistedTabs {
 const DRAFT_KINDS: ApiRequestKind[] = ['http', 'sse', 'websocket', 'grpc'];
 const BODY_MODES: ApiBodyMode[] = ['none', 'json', 'raw', 'form', 'multipart', 'graphql'];
 
+function isBase(b: unknown): b is SavedBase {
+  if (typeof b !== 'object' || b === null) return false;
+  const o = b as Record<string, unknown>;
+  return ['version', 'name', 'auth', 'body', 'rest'].every((k) => typeof o[k] === 'string') && typeof o.bodyLength === 'number';
+}
+
+function isLost(l: unknown): l is LostCredential {
+  if (typeof l !== 'object' || l === null) return false;
+  const o = l as Record<string, unknown>;
+  return ['auth', 'headers', 'query'].includes(o.in as string) && typeof o.key === 'string';
+}
+
 /** Rebuild a draft from an untrusted persisted blob; null when hopeless.
  *  Lenient by design (schema drift across versions must not lose a tab), but
  *  every field the builder renders is coerced to a safe shape. */
@@ -283,6 +314,8 @@ export function sanitizeDraft(raw: unknown): ApiDraft | null {
     ...d,
     tabId: typeof d.tabId === 'string' ? d.tabId : newId(),
     requestId: typeof d.requestId === 'string' ? d.requestId : null,
+    base: typeof d.requestId === 'string' && isBase(d.base) ? d.base : undefined,
+    lostCredentials: Array.isArray(d.lostCredentials) ? d.lostCredentials.filter(isLost) : undefined,
     name: str(d.name, ''),
     kind: DRAFT_KINDS.includes(d.kind as ApiRequestKind) ? (d.kind as ApiRequestKind) : 'http',
     method: str(d.method, 'GET') || 'GET',

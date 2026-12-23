@@ -506,8 +506,8 @@ impl PiDriver {
             ),
             cached_input_tokens: sp.cached,
             cache_write_tokens: sp.written,
-            reasoning_tokens: None,
             cost_usd: (sp.cost_reported || sp.cost > 0.0).then_some(sp.cost),
+            ..Default::default()
         }));
         step.push(DriverEvent::ContextUsage(ThreadTokenUsage {
             used_tokens: input.saturating_add(n("output")),

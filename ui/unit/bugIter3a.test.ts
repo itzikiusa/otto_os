@@ -17,9 +17,9 @@ function deferred<T>() {
 
 const src = (rel: string) => new URL(`../src/${rel}`, import.meta.url);
 
-// 1. workflows/runs/StateCards.svelte — invalid started_at / duration_ms must not throw RangeError
+// 1. workflows/runs/NeedsYouStack.svelte (the failure card; was StateCards) — invalid started_at / duration_ms must not throw RangeError
 test('StateCards failure calculation falls back safely on invalid started_at or huge duration_ms', () => {
-  const sc = componentFunctions(src('modules/workflows/runs/StateCards.svelte'), ['failureEndedIso'], {});
+  const sc = componentFunctions(src('modules/workflows/runs/NeedsYouStack.svelte'), ['failureEndedIso'], {});
   assert.equal(sc.failureEndedIso('not-a-date', 1000, '2026-01-01T00:00:00.000Z'), '2026-01-01T00:00:00.000Z');
   assert.equal(sc.failureEndedIso('2026-01-01T00:00:00.000Z', 9e16, '2026-01-01T00:00:00.000Z'), '2026-01-01T00:00:00.000Z');
   assert.equal(sc.failureEndedIso('2026-01-01T00:00:00.000Z', 5000, null), '2026-01-01T00:00:05.000Z');
@@ -97,7 +97,7 @@ test('IssueAccounts.fromDateInput handles invalid dates and load drops stale res
 
 // 4. threads/flows/SecurityReviewSetup.svelte — huge/non-finite JWT exp must not throw RangeError
 test('SecurityReviewSetup.testLine survives huge or NaN JWT exp claims', () => {
-  const srs = componentFunctions(src('modules/threads/flows/SecurityReviewSetup.svelte'), ['expIso', 'testLine'], {});
+  const srs = componentFunctions(src('modules/factory/flows/SecurityReviewSetup.svelte'), ['expIso', 'testLine'], {});
   const line = srs.testLine({
     ok: true,
     status: 200,
@@ -636,7 +636,9 @@ test('panels, ClusterWorkspace, and ideSqlRun encode session and connection IDs'
   const { ideSqlRun } = loadSource(src('modules/ide/sql/ideSqlRun.svelte.ts'), {
     '../../../lib/api/client': {
       api: { post: async (u: string) => { calls.push(`POST ${u}`); return { columns: [], rows: [] }; } },
+      withDeadline: () => ({ signal: undefined, done() {} }), READ_DEADLINE_MS: 20_000,
     },
+    './ideSqlStop': { sqlStopNote: (o?: string) => ({ tone: 'info', text: String(o) }) },
     '../../../lib/id': { newId: () => '1' },
     '../../../lib/confirm.svelte': { confirmer: { ask: async () => true, choose: async () => ({ value: 'conn/1?c' }) } },
     '../../../lib/loadError': { loadErrorText: String },

@@ -18,6 +18,9 @@ class WorkflowsUiState {
   }
   /** The run the run page shows (the agent port's `currentRun`). */
   shownRun = $state.raw<WorkflowRun | null>(null);
+  /** The run the editor was opened from ("Open workflow" on a run page): its
+   *  canvas shows that run's step states first. */
+  editorFromRun = $state.raw<{ workflowId: string; runId: string } | null>(null);
 
   async generate(wsId: string | null | undefined): Promise<Workflow | null> {
     const desc = this.prompt.trim();

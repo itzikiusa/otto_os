@@ -105,6 +105,7 @@ export class ContainersController {
   pullJob = $state<ImagePullJob | null>(null);
   switchingContext = $state(false);
   detailRefreshTick = $state(0);
+  detailLiveTick = $state(0); // each background list read: re-inspect quietly
 
   private statusSeq = 0;
   private contextEpoch = 0;
@@ -226,7 +227,7 @@ export class ContainersController {
     return this.contexts.find((c) => c.reachable && !c.is_active) ?? null;
   }
 
-  private applyStatus(st: ContainersStatusResp): void {
+  applyStatus(st: ContainersStatusResp): void {
     const prevKey = this.activeContextKey;
     const nextKey = `${st.active_context}::${st.socket_path}`;
     if (prevKey && prevKey !== nextKey) {
@@ -269,6 +270,9 @@ export class ContainersController {
       return false;
     }
   }
+
+  /** Changes with every read started and engine or tab switch (`containersLive`). */
+  readMark = (): string => [this.statusSeq, this.contextEpoch, this.containersSeq, this.imagesSeq, this.volumesSeq, this.networksSeq, this.activeTab].join();
 
   async loadContainers(): Promise<void> {
     this.containersAbort?.abort();
@@ -368,7 +372,7 @@ export class ContainersController {
     }
   }
 
-  private async loadActiveInventory(): Promise<void> {
+  async loadActiveInventory(): Promise<void> {
     if (this.activeTab === 'containers') await this.loadContainers();
     else if (this.activeTab === 'images') await this.loadImages();
     else if (this.activeTab === 'volumes') await this.loadVolumes();
@@ -644,6 +648,7 @@ export class ContainersController {
   async handleSystemPrune(): Promise<void> {
     const epoch = this.contextEpoch;
     const ctxLabel = this.activeContextLabel;
+    const engineKey = this.activeContextKey;
     const ok = await confirmer.ask(
       `Remove all stopped containers, unused networks, and dangling images on ${ctxLabel}? Running containers and named volumes are kept.`,
       {
@@ -654,7 +659,7 @@ export class ContainersController {
     );
     if (!ok || epoch !== this.contextEpoch) return;
     try {
-      const res = await containersApi.systemPrune({ include_volumes: false, all_unused_images: false });
+      const res = await containersApi.systemPrune({ include_volumes: false, all_unused_images: false }, { expectedEngine: engineKey });
       if (epoch !== this.contextEpoch) return;
       const total =
         res.containers_deleted.length +

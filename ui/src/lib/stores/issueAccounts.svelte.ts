@@ -13,6 +13,7 @@ import { listIssueAccounts } from '../api/issues';
 import type { IssueAccount } from '../api/types';
 import { loadErrorText } from '../loadError';
 import { auth } from './auth.svelte';
+import { syncResource } from '../resourceSync';
 
 class IssueAccountsStore {
   list = $state.raw<IssueAccount[]>([]);
@@ -93,3 +94,14 @@ class IssueAccountsStore {
 }
 
 export const issueAccounts = new IssueAccountsStore();
+
+// An account added, edited or removed on another client (ws.md §
+// `resource_changed`) re-reads a warm cache; this window's own writes were
+// applied by `upsert` / `remove`.
+if (typeof window !== 'undefined') {
+  syncResource({
+    kinds: ['issue_account'],
+    ignoreOwn: true,
+    refetch: () => (issueAccounts.loaded ? issueAccounts.load(true).catch(() => {}) : undefined),
+  });
+}

@@ -12,7 +12,6 @@ export const KNOWN_AGENT_FAMILIES = [
   'claude',
   'codex',
   'agy',
-  'gemini',
   'grok',
   'opencode',
   'pi',
@@ -24,7 +23,6 @@ export const RUNTIME_PROVIDERS: readonly RuntimeProvider[] = [
   'claude',
   'codex',
   'agy',
-  'gemini',
   'grok',
   'opencode',
   'pi',
@@ -39,7 +37,7 @@ export function isAgentCliTool(name: string): boolean {
 
 /** Whether a TERMINAL session of `provider` takes an effort: the daemon's
  *  `/meta.provider_terminal_effort` (its CLI has an effort flag — Muse,
- *  opencode, grok, gemini don't, so a choice there would be silently
+ *  opencode, grok don't, so a choice there would be silently
  *  ignored). An older daemon without the map → `fallback`. */
 export function terminalTakesEffort(
   provider: string,
@@ -57,7 +55,6 @@ export const BUILTIN_PROVIDER_UPDATES: readonly { name: string; updateCmd: strin
   { name: 'claude', updateCmd: 'claude update' },
   { name: 'codex', updateCmd: 'codex update' },
   { name: 'agy', updateCmd: 'agy update' },
-  { name: 'gemini', updateCmd: 'npm install -g @google/gemini-cli@latest' },
   { name: 'grok', updateCmd: 'grok update' },
   { name: 'opencode', updateCmd: 'opencode upgrade' },
   { name: 'pi', updateCmd: 'pi update' },
@@ -68,14 +65,14 @@ export const BUILTIN_PROVIDER_UPDATES: readonly { name: string; updateCmd: strin
 export type ProviderFamilyMeta = Pick<MetaResp, 'provider_models'> &
   Partial<Pick<MetaResp, 'provider_families' | 'provider_account_parents' | 'providers' | 'runtime_capabilities'>>;
 
-/** Infer the canonical agent CLI family (`'claude'`, `'codex'`, `'agy'`, `'gemini'`,
+/** Infer the canonical agent CLI family (`'claude'`, `'codex'`, `'agy'`,
  *  `'grok'`, `'opencode'`, `'pi'`, `'muse'`, `'shell'`) for any built-in or custom provider slug
  *  (e.g. `'claudework'` -> `'claude'`), consulting `/meta.provider_families` first, then
  *  token-boundary matching for short names like `'pi'` (so `'pipeline'` or `'api-agent'`
  *  never false-matches `'pi'`), then `/meta.provider_models` catalog signatures. */
 export function inferProviderFamily(
   provider: string,
-  meta?: ProviderFamilyMeta | null,
+  meta?: Partial<ProviderFamilyMeta> | null,
 ): string {
   const trimmed = provider.trim();
   const p = trimmed.toLowerCase();
@@ -88,7 +85,6 @@ export function inferProviderFamily(
     p === 'claude' ||
     p === 'codex' ||
     p === 'agy' ||
-    p === 'gemini' ||
     p === 'grok' ||
     p === 'opencode' ||
     p === 'pi' ||
@@ -102,7 +98,6 @@ export function inferProviderFamily(
   }
   if (p.startsWith('claude') || p.endsWith('-claude') || p.endsWith('_claude')) return 'claude';
   if (p.startsWith('codex') || p.endsWith('-codex') || p.endsWith('_codex')) return 'codex';
-  if (p.startsWith('gemini') || p.endsWith('-gemini') || p.endsWith('_gemini')) return 'gemini';
   if (p.startsWith('grok') || p.endsWith('-grok') || p.endsWith('_grok')) return 'grok';
   if (p.startsWith('opencode') || p.endsWith('-opencode') || p.endsWith('_opencode')) return 'opencode';
   if (p.startsWith('muse-') || p.startsWith('muse_') || p.endsWith('-muse') || p.endsWith('_muse')) return 'muse';
@@ -130,9 +125,6 @@ export function inferProviderFamily(
     if (live.some((m) => m.id.startsWith('grok-'))) {
       return 'grok';
     }
-    if (live.some((m) => m.id.startsWith('gemini-'))) {
-      return 'gemini';
-    }
     if (live.some((m) => m.id.startsWith('muse-'))) {
       return 'muse';
     }
@@ -140,9 +132,9 @@ export function inferProviderFamily(
   return p;
 }
 
-/** Whether `provider` can run on Structured Runtime (`AgentRuntime`): true for all 8
+/** Whether `provider` can run on Structured Runtime (`AgentRuntime`): true for all 7
  *  built-in runtime providers AND any custom provider whose CLI family maps to one of
- *  the 8 structured runtime drivers (e.g. `'claudework'` -> `'claude'`). */
+ *  the 7 structured runtime drivers (e.g. `'claudework'` -> `'claude'`). */
 export function isRuntimeProvider(
   provider: string,
   meta?: ProviderFamilyMeta | null,
@@ -259,6 +251,17 @@ export function takesFile(caps: TakesCaps | null | undefined, f: Pick<File, 'typ
   return (!!caps?.images && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type)) || (!!caps?.files && f.type === 'application/pdf');
 }
 
+/** `Session.status_source` for a row that arrived without it; mirrors
+ *  `SessionManager::status_source` (crates/otto-sessions). */
+export function statusSourceOf(
+  s: { kind: string; provider: string },
+  meta?: Partial<ProviderFamilyMeta> | null,
+): Session['status_source'] {
+  const family = s.kind === 'agent' && s.provider ? inferProviderFamily(s.provider, meta) : '';
+  if (!family || family === SHELL_PROVIDER) return undefined;
+  return family === 'claude' || family === 'codex' ? 'turns' : 'screen';
+}
+
 /** Whether a session is a raw interactive shell PTY (not a coding-agent CLI). */
 export function isPlainShellSession(s: Session | null | undefined): boolean {
   if (!s) return false;
@@ -274,7 +277,6 @@ const PREFERRED_THREAD_HARNESSES: readonly string[] = [
   'agy',
   'opencode',
   'pi',
-  'gemini',
   'grok',
   'muse',
 ];
@@ -354,8 +356,6 @@ export function harnessLabel(provider: string): string {
       return 'OpenCode';
     case 'pi':
       return 'Pi';
-    case 'gemini':
-      return 'Gemini';
     case 'grok':
       return 'Grok';
     case 'muse':
@@ -380,8 +380,6 @@ export function providerSubtitle(provider: string): string {
       return 'OpenCode CLI';
     case 'pi':
       return 'Pi CLI';
-    case 'gemini':
-      return 'Gemini CLI';
     case 'grok':
       return 'Grok CLI';
     case 'muse':

@@ -44,6 +44,13 @@ pub struct WorkflowsRepo {
     pool: DbPool,
 }
 
+impl WorkflowsRepo {
+    /// The pool behind the repo (read-side projections beside it).
+    pub fn pool(&self) -> &DbPool {
+        &self.pool
+    }
+}
+
 /// The stored overview when it was written for the row's current `rev`.
 /// Anything that rewrote the row without refreshing it (a status write, the
 /// previous build, a raw write, an archive restore) bumped or kept `rev`

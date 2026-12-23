@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 
 use otto_core::auth::AuthUser;
+use otto_core::event::Event;
 use otto_core::Error;
 use otto_state::{NewPlugin, PluginRecord, PluginsRepo};
 
@@ -324,6 +325,9 @@ pub struct PluginManager {
     /// Serialize management transitions, including copying replacement files.
     lifecycle: tokio::sync::Mutex<()>,
     http: reqwest::Client,
+    /// Tells open windows that a sidecar went down by itself; the routes'
+    /// own writes are announced by `live_resources`. `None` in unit tests.
+    events: Option<tokio::sync::broadcast::Sender<otto_core::event::Event>>,
 }
 
 impl PluginManager {
@@ -345,7 +349,16 @@ impl PluginManager {
             generations: std::sync::atomic::AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             http: proxy_client(PROXY_CONNECT_TIMEOUT, PROXY_TIMEOUT),
+            events: None,
         }
+    }
+
+    pub fn with_events(
+        mut self,
+        events: tokio::sync::broadcast::Sender<otto_core::event::Event>,
+    ) -> Self {
+        self.events = Some(events);
+        self
     }
 
     pub fn repo(&self) -> &PluginsRepo {
@@ -519,6 +532,7 @@ impl PluginManager {
         let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
         let running = std::sync::Arc::clone(&self.running);
         let last_errors = std::sync::Arc::clone(&self.last_errors);
+        let events = self.events.clone();
         let owner = slug.to_string();
         // Publish under the lock the watcher takes: a child that dies at once
         // cannot be reaped before its entry exists (and so stay published).
@@ -541,6 +555,10 @@ impl PluginManager {
                     // Only the current spawn's death is the plugin's state.
                     if current {
                         last_errors.lock().unwrap_or_else(|e| e.into_inner()).insert(owner, cause);
+                        // No request made this change: tell open Plugins pages.
+                        if let Some(events) = events {
+                            let _ = events.send(Event::resource_cue("plugin", None, None));
+                        }
                     }
                 }
                 // A stop request, or the manager (the sender) went away.
@@ -2049,6 +2067,48 @@ mod proxy_timeout_tests {
         assert_eq!(manager.port_of("again"), Some(2));
         manager.stop("again").await;
         assert!(manager.port_of("again").is_none());
+    }
+
+    /// A crash changes the plugin list with nobody's request behind it, so the
+    /// watcher announces it: once, id-less, and never for a requested stop.
+    #[tokio::test]
+    async fn a_crash_is_announced_once_and_a_stop_is_not() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let manager = PluginManager::new(
+            PluginsRepo::new(pool),
+            tmp.path().join("plugins"),
+            tmp.path().into(),
+            "http://127.0.0.1:1".into(),
+        )
+        .with_events(tx);
+        let sh = |script: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        manager.adopt("stopped", 1, "t", sh("exec sleep 60"));
+        manager.stop("stopped").await;
+        manager.adopt("crashy", 2, "t", sh("sleep 0.2; exit 3"));
+        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the crash is announced")
+            .unwrap();
+        // What the refetch then reads: down, with the reason.
+        let (running, last_error) = manager.runtime_of("crashy");
+        assert!(!running && last_error.is_some(), "{last_error:?}");
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({"type": "resource_changed", "kind": "plugin", "op": "updated"})
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(rx.try_recv().is_err(), "announced once");
     }
 
     /// The proxy authenticates itself to the sidecar with the plugin's token.

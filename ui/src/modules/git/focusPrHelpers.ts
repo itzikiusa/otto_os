@@ -13,6 +13,16 @@ export function prCandidateRepos(allRepos: Repo[]): Repo[] {
   return allRepos.filter((r) => !!r.git_account_id && !!(r.provider ?? (r.forge && r.forge !== 'unrecognized' ? r.forge : null)));
 }
 
+/** The rows of a partly failed re-read. It says how many repositories could not
+ *  be asked, not which: one missing from the answer keeps the rows it had. */
+export function keepUnread(shown: FocusPrRow[], next: FocusPrRow[], candidates: Repo[]): FocusPrRow[] {
+  const answered = new Set(next.map((r) => r.repo.id));
+  const asked = new Set(candidates.map((r) => r.id));
+  const kept = shown.filter((r) => asked.has(r.repo.id) && !answered.has(r.repo.id));
+  const at = (r: FocusPrRow): string => r.pr.updated_at ?? '';
+  return kept.length === 0 ? next : [...next, ...kept].sort((a, b) => (at(b) > at(a) ? 1 : at(b) < at(a) ? -1 : 0));
+}
+
 /** "Opened by me": the daemon's identity match by stable forge id — the
  *  author text is a display name on Bitbucket (G-363). */
 export const minePrRows = (rows: FocusPrRow[]): FocusPrRow[] => rows.filter((r) => r.pr.is_mine === true);
@@ -48,7 +58,7 @@ export const invalidateFocusPrs = (): void => void (prCache.at = 0);
 
 // A failed lookup cannot establish that a linked repository has no open PRs.
 export function emptyPrList(linked: number, errors: number, mine: boolean): string {
-  if (!linked) return 'No repository is linked to a git account — add one in Settings → Git Accounts.';
+  if (!linked) return 'No repository is linked to a git account — add one in Settings → Git accounts.';
   if (errors >= linked) return `Couldn’t list pull requests for ${plural(linked, 'linked repository', 'linked repositories')}.`;
   const checked = plural(linked - errors, 'linked repository', 'linked repositories');
   const missing = errors ? ` Couldn’t check ${plural(errors, 'other repository', 'other repositories')}.` : '';

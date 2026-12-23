@@ -20,18 +20,25 @@ export class ApiCookies {
 
   constructor(private readonly host: CookiesHost) {}
 
-  async loadCookies(): Promise<void> {
+  /** `quiet`: a response set a cookie, or the jar was cleared, somewhere else
+   *  while the dialog is open. No loading state; a failed read keeps the rows. */
+  async loadCookies(): Promise<void>;
+  async loadCookies(quiet: true): Promise<boolean>;
+  async loadCookies(quiet = false): Promise<boolean | void> {
     const base = this.host.base();
-    if (!base) return;
+    if (!base) return true;
+    if (this.cookiesLoading) quiet = false;
     const generation = ++this.generation;
-    this.cookiesLoading = true;
+    if (!quiet) this.cookiesLoading = true;
     try {
       const rows = await api.get<ApiCookie[]>(`${base}/cookies`, undefined, { noDedupe: true });
-      if (generation !== this.generation) return;
+      if (generation !== this.generation) return true;
       this.cookies = rows;
       this.cookiesError = null;
+      return true;
     } catch (e) {
-      if (generation === this.generation) this.cookiesError = loadErrorText(e);
+      if (generation === this.generation && !quiet) this.cookiesError = loadErrorText(e);
+      return false;
     } finally {
       if (generation === this.generation) this.cookiesLoading = false;
     }

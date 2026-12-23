@@ -110,3 +110,14 @@ export function setItemStatus(md: string, lineIndex: number, status: Status): st
   lines[lineIndex] = replaced;
   return lines.join('\n');
 }
+
+export function statusLabel(s: Status): string {
+  if (s === 'done') return 'done';
+  if (s === 'in_progress') return 'in progress';
+  return 'todo';
+}
+
+export function taskCount(t: Task): string {
+  const done = t.items.filter((i) => i.status === 'done').length;
+  return `${done}/${t.items.length}`;
+}

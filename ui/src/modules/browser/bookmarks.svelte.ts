@@ -63,7 +63,19 @@ class BookmarksStore {
   private wsId = '';
   items: BrowserBookmark[] = $state.raw([]);
 
+  private listening = false;
+
+  /** Another window of this browser or app changed the list. */
+  private listen(): void {
+    if (this.listening || typeof window === 'undefined') return;
+    this.listening = true;
+    window.addEventListener('storage', (e) => {
+      if (this.wsId && (e.key === null || e.key === storageKey(this.wsId))) this.items = readStored(this.wsId);
+    });
+  }
+
   load(wsId: string): void {
+    this.listen();
     if (this.wsId === wsId) return;
     this.wsId = wsId;
     this.items = readStored(wsId);

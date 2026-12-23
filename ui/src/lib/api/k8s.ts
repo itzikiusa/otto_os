@@ -41,12 +41,14 @@ import type {
   K8sPodActionInput,
   K8sPodHttpReq,
   K8sPodHttpResp,
+  K8sPreviewKubeconfigReq,
   K8sResourceDetail,
   K8sResourceKind,
   K8sResourcesResp,
   K8sStatus,
   K8sTestResp,
   K8sTool,
+  PatchK8sClusterReq,
   Problem,
   Session,
   UpsertK8sClusterReq,
@@ -71,6 +73,8 @@ export const k8sApi = {
   status: (signal?: AbortSignal) => api.get<K8sStatus>('/k8s/status', signal),
   install: (tool: K8sTool) => api.post<K8sInstallJob>('/k8s/install', { tool }),
   discover: () => api.get<K8sDiscoverResp>('/k8s/discover'),
+  /** Contexts of a kubeconfig that is not saved yet (Edit → Replace kubeconfig…). */
+  previewKubeconfig: (body: K8sPreviewKubeconfigReq) => api.post<K8sDiscoverResp>('/k8s/discover', body),
 
   // --- clusters ---------------------------------------------------------------
   listClusters: (signal?: AbortSignal) => api.get<K8sCluster[]>('/k8s/clusters', signal),
@@ -78,7 +82,7 @@ export const k8sApi = {
   importCluster: (body: ImportK8sClusterReq) =>
     api.post<K8sCluster>('/k8s/clusters/import', body),
   getCluster: (id: string) => api.get<K8sCluster>(`/k8s/clusters/${enc(id)}`),
-  updateCluster: (id: string, body: Partial<UpsertK8sClusterReq> & K8sClusterRevision) =>
+  updateCluster: (id: string, body: PatchK8sClusterReq) =>
     api.patch<K8sCluster>(`/k8s/clusters/${enc(id)}`, body),
   refreshKubeconfig: (id: string, revision: K8sClusterRevision = {}) => api.post<K8sCluster>(`/k8s/clusters/${enc(id)}/refresh-kubeconfig`, revision),
   deleteCluster: (id: string) => api.del<void>(`/k8s/clusters/${enc(id)}`),

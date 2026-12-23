@@ -344,6 +344,9 @@
           {#if isDirty}
             <span class="ide-dirty-dot" aria-hidden="true"></span>
           {/if}
+          {#if tab.saveError}
+            <span class="ide-disk-mark ide-save-failed" title={`Not saved: ${tab.saveError}`} data-testid="ide-tab-not-saved"><Icon name="warning" size={12} /><span class="ide-save-failed-text">Not saved</span></span>
+          {/if}
           {#if ideDiskChange.has(tab.path)}
             <span class="ide-disk-mark" title="Changed on disk" data-testid="ide-tab-disk-changed"><Icon name="warning" size={12} /></span>
           {/if}
@@ -456,6 +459,7 @@
   .ide-diag-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; flex-shrink: 0; }
   .ide-diag-dot.is-err { background: var(--danger); }
   .ide-diag-dot.is-warn { background: var(--warning); }
+  .ide-save-failed { color: var(--danger); display: inline-flex; align-items: center; gap: 2px; font-size: var(--fs-xs); }
   .ide-dirty-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--accent-solid); flex-shrink: 0; }
   .ide-tabs-overflow-btn.is-overflow { inline-size: auto; padding-inline: var(--sp-2); gap: 2px; }
   .ide-tabs-count { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text-dim); }

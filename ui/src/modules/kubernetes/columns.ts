@@ -21,7 +21,7 @@ export interface Column {
 
 const extra = (k: string) => (r: K8sRow) => r.extra?.[k] ?? '';
 
-const NAME: Column = { key: 'name', label: 'Name', width: 'minmax(160px, 2fr)', value: (r) => r.name };
+const NAME: Column = { key: 'name', label: 'Name', width: 'minmax(min(260px, 45vw), 2fr)', value: (r) => r.name };
 const NS: Column = { key: 'namespace', label: 'Namespace', width: 'minmax(96px, 0.8fr)', value: (r) => r.namespace };
 const STATUS: Column = { key: 'status', label: 'Status', width: 'minmax(104px, 0.9fr)', status: true, value: (r) => r.status };
 const READY: Column = { key: 'ready', label: 'Ready', width: '58px', num: true, mono: true, value: (r) => r.ready ?? '' };

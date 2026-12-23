@@ -12,7 +12,7 @@ const component = new URL('../src/modules/threads/runtime/RuntimeThread.svelte',
 test('unsupported steering falls back quietly on ordinary sends', () => {
   const notices: string[] = [];
   const state = componentFunctions(component, ['midTurn'], {
-    running: true, draft: {}, agentName: 'Gemini', canSteer: false,
+    running: true, draft: {}, agentName: 'Muse', canSteer: false,
     threadPrefs: { midTurn: 'steer' }, midTurnDelivery,
     toasts: { info: (message: string) => notices.push(message) },
   });

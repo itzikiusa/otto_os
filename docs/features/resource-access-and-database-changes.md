@@ -9,6 +9,8 @@ Otto intersects three checks for a governed operation: the user's feature/page g
 3. Specify exact child names when access is restricted. Blank/all children includes future children. An explicit deny wins over grants from any group or user, including direct user grants. Denying a user an operation therefore reduces inherited group rights.
 4. Preview the selected user's effective access at the parent and child levels. For an existing resource in Legacy mode, review the before/after preview before enabling enforcement. Save uses the policy revision and rejects stale edits.
 
+An open **Groups & access** page follows groups, members and presets changed in another window. A form you are typing in keeps your text; if the saved version changed meanwhile, a notice offers **Show saved version**.
+
 New resources start enforced and private to their creator. Existing resources retain legacy behavior until their owner explicitly activates enforcement; this avoids changing access silently during the SQLite upgrade. Root bypasses resource rules but still follows reviewed production-change requirements. A limited administrator is an ordinary user with delegated operations, not root.
 
 Only the owner manages groups and attaches or changes native credentials. A delegated resource administrator can manage permitted operations within an explicit grantable ceiling. They cannot expand their own rights, remove existing denies, change enforcement mode or assign execution credentials. Native profile, context, command, credential and environment edits are owner-only; cosmetic configuration can be delegated.

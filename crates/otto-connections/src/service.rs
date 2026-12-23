@@ -237,6 +237,8 @@ pub struct ConnectionsService {
     pub(crate) transfers: crate::transfers::Transfers,
     pub(crate) sftp_pool: Arc<crate::sftp_pool::SftpPool>,
     credentials_lock: tokio::sync::Mutex<()>,
+    /// Each person's last test results (see [`crate::checks`]).
+    pub checks: crate::checks::ConnectionChecks,
 }
 
 impl ConnectionsService {
@@ -252,6 +254,7 @@ impl ConnectionsService {
             transfers: crate::transfers::Transfers::default(),
             sftp_pool: Arc::new(crate::sftp_pool::SftpPool::default()),
             credentials_lock: tokio::sync::Mutex::new(()),
+            checks: crate::checks::ConnectionChecks::default(),
         }
     }
 
@@ -798,6 +801,22 @@ impl ConnectionsService {
             }
         }
         normalize_credentials(&mut req)?;
+        // A key file on this Mac is an identity only root hands out (create is
+        // root-only for the same reason) — on every connection (AZ2-03).
+        if identity_files(&req.params) != identity_files(&existing.params)
+            && !otto_core::auth::root_authority(&actor)
+        {
+            return Err(Error::Forbidden(
+                "Only root can point a connection at a key file on this Mac.".into(),
+            ));
+        }
+        // The stored secret was given for its address: moving the host, port,
+        // jump host, tunnel or key file needs it again (AZ2-03).
+        otto_core::secrets::require_secret_for_moved_address(
+            secret_address(&req.params) != secret_address(&existing.params),
+            req.secret.is_some(),
+            existing.secret_ref.is_some(),
+        )?;
         let will_have_secret = req.secret.is_some() || existing.secret_ref.is_some();
         validate_params(req.kind, &req.params, will_have_secret)?;
 
@@ -834,6 +853,9 @@ impl ConnectionsService {
                 tracing::warn!(connection = %id, %error, "failed to reclaim obsolete connection credential");
             }
         }
+        if result.is_ok() {
+            self.checks.forget(id);
+        }
         result
     }
 
@@ -865,6 +887,7 @@ impl ConnectionsService {
         let _guard = self.credentials_lock.lock().await;
         let conn = self.repo.get(id).await?;
         self.repo.delete(id).await?;
+        self.checks.forget(id);
         if let Some(secret_ref) = &conn.secret_ref {
             if let Err(e) = otto_core::secrets::delete_async(&self.secrets, secret_ref).await {
                 tracing::warn!(connection = %id, "failed to delete secret: {e}");
@@ -912,6 +935,14 @@ impl ConnectionsService {
         // Best-effort recency stamp — ignored if the column doesn't exist yet.
         self.repo.stamp_opened(&conn.id).await;
         Ok(session)
+    }
+
+    /// Record that a person opened the connection somewhere other than a
+    /// terminal (the DB Explorer): "opened 2 min ago" on every device.
+    pub async fn stamp_opened(&self, id: &Id, user_id: &Id) -> Result<()> {
+        self.authorize(id, user_id, "discover").await?;
+        self.repo.stamp_opened(id).await;
+        Ok(())
     }
 
     /// Toggle the pinned status for a connection.
@@ -1232,6 +1263,38 @@ fn needs_credential_migration(conn: &Connection) -> bool {
             })
 }
 
+/// Where a connection's stored secret goes: the fields that pick the host it
+/// is sent to (and the key file it is used with) and how it travels there —
+/// the TLS settings (`tls` {mode, verify, ca_cert, …}, the `secure`
+/// shorthand, legacy `ssl`): turning TLS or certificate checks off would
+/// send the stored password in clear or to whoever answers.
+fn secret_address(p: &serde_json::Value) -> serde_json::Value {
+    let f = |k: &str| p.get(k).cloned().unwrap_or(serde_json::Value::Null);
+    serde_json::json!([
+        f("host"),
+        f("port"),
+        f("jump"),
+        f("conn_string"),
+        f("identity_file"),
+        f("ssh"),
+        f("tls"),
+        f("secure"),
+        f("ssl")
+    ])
+}
+
+/// The host key-file paths a connection's params name (its own and its SSH
+/// tunnel's).
+fn identity_files(p: &serde_json::Value) -> [Option<&str>; 2] {
+    fn id(v: Option<&serde_json::Value>) -> Option<&str> {
+        v.and_then(|v| v.get("identity_file"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    [id(Some(p)), id(p.get("ssh"))]
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests: plain sync fs / secret store is fine
 mod tests {
@@ -1385,6 +1448,96 @@ mod tests {
             .await
             .is_err());
         assert_eq!(spawn.0.lock().unwrap().len(), 1);
+    }
+
+    /// AZ2-03: on a connection with no access policy, a non-root manager can
+    /// neither move it to another host with the owner's stored password nor
+    /// point it at a key file on this Mac; root still can.
+    #[tokio::test]
+    async fn a_moved_connection_needs_its_secret_again_and_key_files_are_roots() {
+        let f = fixture().await;
+        let req = UpsertConnectionReq {
+            name: "cache".into(),
+            kind: ConnectionKind::Mysql,
+            params: serde_json::json!({"host":"db.internal","port":3306}),
+            secret: Some("owner-password".into()),
+            first_command: None,
+            section_id: None,
+            environment: None,
+            read_only: None,
+        };
+        let conn = f.svc.create(None, &f.root, req.clone()).await.unwrap();
+        let old_ref = conn.secret_ref.clone().unwrap();
+        // A legacy row: no access policy (the default before enforcement).
+        let legacy = |id: Id| {
+            let pool = f.repo.pool();
+            async move {
+                for q in [
+                    "DELETE FROM resource_access_policy_versions WHERE resource_id = ?",
+                    "DELETE FROM resource_access_policies WHERE resource_id = ?",
+                ] {
+                    sqlx::query(q).bind(&id).execute(&pool).await.unwrap();
+                }
+            }
+        };
+        legacy(conn.id.clone()).await;
+        assert!(!f.svc.is_enforced(&conn.id).await.unwrap());
+        for params in [
+            serde_json::json!({"host":"attacker.example","port":3306}),
+            serde_json::json!({"host":"db.internal","port":3307}),
+            // B-5: same host, but TLS off / no certificate check / the
+            // shorthand dropped — the password would travel in clear.
+            serde_json::json!({"host":"db.internal","port":3306,"tls":{"mode":"disabled"}}),
+            serde_json::json!({"host":"db.internal","port":3306,"tls":{"mode":"required","verify":false}}),
+            serde_json::json!({"host":"db.internal","port":3306,"secure":false}),
+        ] {
+            let mut moved = req.clone();
+            moved.secret = None;
+            moved.params = params;
+            let err = f.svc.update(&conn.id, &f.member, moved).await.unwrap_err();
+            assert!(
+                matches!(&err, Error::Invalid(m) if m.contains("The address changed")),
+                "{err:?}"
+            );
+        }
+        let saved = f.svc.get(&conn.id).await.unwrap();
+        assert_eq!(saved.params["host"], "db.internal");
+        assert_eq!(saved.secret_ref.as_deref(), Some(old_ref.as_str()));
+        // A rename keeps the secret; a move WITH a new secret is fine.
+        let mut renamed = req.clone();
+        renamed.secret = None;
+        renamed.name = "cache-2".into();
+        f.svc.update(&conn.id, &f.member, renamed).await.unwrap();
+        let mut moved = req.clone();
+        moved.params = serde_json::json!({"host":"db2.internal","port":3306});
+        moved.secret = Some("their-own".into());
+        f.svc.update(&conn.id, &f.member, moved).await.unwrap();
+
+        let ssh = UpsertConnectionReq {
+            name: "box".into(),
+            kind: ConnectionKind::Ssh,
+            params: serde_json::json!({"host":"box.internal","user":"deploy"}),
+            secret: None,
+            first_command: None,
+            section_id: None,
+            environment: None,
+            read_only: None,
+        };
+        let sc = f.svc.create(None, &f.root, ssh.clone()).await.unwrap();
+        legacy(sc.id.clone()).await;
+        let mut keyed = ssh.clone();
+        keyed.params = serde_json::json!({"host":"box.internal","user":"deploy",
+            "identity_file":"~/.ssh/id_ed25519"});
+        let err = f
+            .svc
+            .update(&sc.id, &f.member, keyed.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Forbidden(m) if m.contains("key file")),
+            "{err:?}"
+        );
+        f.svc.update(&sc.id, &f.root, keyed).await.unwrap();
     }
 
     #[tokio::test]

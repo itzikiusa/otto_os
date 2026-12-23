@@ -14,6 +14,9 @@
   import type { CanvasFormat, CanvasSceneSummary } from '../../lib/canvas/types';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { keepIfSame } from '../../lib/quietRead';
+  import { cueSource } from '../../lib/liveCues';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     storyId: string;
@@ -34,22 +37,31 @@
     ++loadSeq;
   });
 
-  async function load(targetId = storyId): Promise<void> {
+  async function load(targetId = storyId, quiet = false): Promise<void> {
+    if (quiet && loading) return;
     const seq = ++loadSeq;
-    loading = true;
+    if (!quiet) loading = true;
     try {
       const list = await api.get<CanvasSceneSummary[]>(`/product/stories/${encodeURIComponent(targetId)}/linked-canvases`);
       if (!alive || seq !== loadSeq || targetId !== storyId) return;
-      scenes = list;
+      scenes = keepIfSame(scenes, list);
       loadError = null;
     } catch (e) {
-      if (!alive || seq !== loadSeq || targetId !== storyId) return;
+      if (!alive || seq !== loadSeq || targetId !== storyId || quiet) return;
       // Keep the last good list (LoadState shows a stale bar over it).
       loadError = loadErrorText(e);
     } finally {
       if (alive && seq === loadSeq && targetId === storyId) loading = false;
     }
   }
+
+  // A board linked or removed (`product_story`), renamed, drawn on or deleted.
+  useResourceSync({
+    kinds: ['product_story'],
+    source: cueSource({ design_source_changed: (ev) => (ev.kind === 'canvas_scene' ? 'product_story' : null) }),
+    refetch: () => load(storyId, true),
+    debounceMs: 1_000,
+  });
 
   const PICKER_PAGE = 40;
   let pickerQuery = $state('');

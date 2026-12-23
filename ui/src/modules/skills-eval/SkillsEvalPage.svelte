@@ -25,6 +25,9 @@
   import { runStatus } from '../../lib/status';
   import { rel } from '../../lib/stores/now.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
+  import { mergeNewestRuns } from './runsMerge';
+  import EvalSync from './EvalSync.svelte';
+  import { keepIfSame } from '../../lib/quietRead';
   import StartEvalForm from './StartEvalForm.svelte';
   import RunDetail from './RunDetail.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -314,6 +317,8 @@
     }
   }
   let moreSeq = 0;
+  /** Runs a `deleted` event named; the next background read drops them. */
+  const deletedRuns = new Set<string>();
   async function loadList(wsId: string, background = false): Promise<void> {
     const generation = ++listGeneration;
     if (!background) {
@@ -326,13 +331,17 @@
       const page = await skillsEvalApi.listSummaries(wsId, { limit: PAGE });
       if (generation !== listGeneration || ws.currentId !== wsId) return;
       loadError = null;
-      if (background && page.next_cursor && runs.length > page.items.length) {
-        const freshIds = new Set(page.items.map((r) => r.id));
-        runs = [...page.items, ...runs.filter((r) => !freshIds.has(r.id))];
+      const merged = background ? mergeNewestRuns(runs, page, deletedRuns) : null;
+      for (const id of merged?.gone ?? []) {
+        if (id === selectedId && mode === 'detail') toasts.info('Evaluation deleted', 'The run you had open was deleted in another window.');
+        onRunGone(id);
+      }
+      if (merged?.keptOlder) {
+        runs = keepIfSame(runs, merged.runs);
       } else {
         if (typeof moreSeq === 'number') ++moreSeq;
         loadingMore = false;
-        runs = page.items;
+        runs = keepIfSame(runs, page.items);
         nextCursor = page.next_cursor;
       }
       // Default to the newest run's detail if one exists; else the start form.
@@ -503,6 +512,12 @@
     ++listGeneration;
     loadingMore = false;
     if (loading && ws.currentId) void loadList(ws.currentId, true);
+    onRunGone(id);
+  }
+
+  /** Forget a run that no longer exists (deleted here or in another window). */
+  function onRunGone(id: string): void {
+    deletedRuns.delete(id);
     runs = runs.filter((r) => r.id !== id);
     if (compareSel.has(id)) {
       const next = new Set(compareSel);
@@ -526,6 +541,7 @@
   const compareTitle = $derived(runs.length < 2 ? 'Compare runs (needs at least two)' : compareMode ? 'Leave compare mode' : 'Compare runs side by side');
 </script>
 
+{#if tab === 'runs'}<EvalSync refetch={(id) => loadList(id, true)} ondeleted={(id) => deletedRuns.add(id)} />{/if}
 <div class="se-wrap">
   <!-- The view tabs (Runs / Golden tasks / Matrix) live in the Skills Lab
        header's tab row (SkillsLabPage) — no second strip here. -->

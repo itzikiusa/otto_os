@@ -7,6 +7,8 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import { toastError } from '../../lib/toastError';
+  import { auth } from '../../lib/stores/auth.svelte';
+  import { isReaction } from './slackAsMe';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -17,6 +19,7 @@
   import AutoApproveForm from './AutoApproveForm.svelte';
   import { tick } from 'svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     isMcpAdmin: boolean;
@@ -45,6 +48,10 @@
   let formOpen = $state(false);
 
   const rules = $derived(data?.rules ?? []);
+  /** Does any rule of mine let agents act as me with this tool? Then the bot's
+   *  badge must not say that I am still asked. */
+  const asYouRule = (tool: string): boolean =>
+    rules.some((r) => r.enabled && r.target === tool && !!r.args_match?.slack_member_id && r.created_by === auth.me?.id);
   const activeCount = $derived(rules.filter((r) => r.enabled).length);
   const open = $derived(expanded ?? (!!loadError || (!viewport.isPhone && rules.length < 4)));
 
@@ -56,17 +63,23 @@
     el?.scrollIntoView({ block: 'nearest' });
   }
 
-  async function load(): Promise<void> {
+  /** `quiet`: the rules changed elsewhere — new rows in place, no loading
+   *  state, and a failed read keeps the rules shown. */
+  async function load(quiet = false): Promise<void> {
     const generation = ++loadGeneration;
-    loading = true;
-    loadError = null;
+    if (!quiet) {
+      loading = true;
+      loadError = null;
+    }
     try {
       const fresh = await mcpCpExtraApi.autoApproveRules();
       if (generation !== loadGeneration) return;
       data = fresh;
+      loadError = null;
       onrules(fresh.rules);
     } catch (e) {
       if (generation !== loadGeneration) return;
+      if (quiet && data) return;
       onrules([]);
       loadError = loadErrorText(e);
     } finally {
@@ -78,6 +91,12 @@
     void revision;
     void load();
   });
+  // Rules added, switched or removed from another window or device.
+  useResourceSync({ kinds: ['mcp_auto_approve'], refetch: () => load(true) });
+
+  /** Whoever lent their Slack account takes it back without being an MCP admin. */
+  const isOwn = (rule: McpAutoApproveRule): boolean =>
+    !!rule.args_match?.slack_member_id && !!auth.me && rule.created_by === auth.me.id;
 
   function targetLabel(rule: McpAutoApproveRule): string {
     return rule.target_kind === 'category' ? `${rule.target} writes` : `otto.${rule.target}`;
@@ -185,7 +204,7 @@
               type="checkbox"
               checked={rule.enabled}
               aria-label={`${rule.name} enabled`}
-              disabled={!isMcpAdmin || busy === rule.id}
+              disabled={!(isMcpAdmin || (rule.enabled && isOwn(rule))) || busy === rule.id}
               onchange={(event) => void setEnabled(rule, event.currentTarget.checked, event.currentTarget)}
             />
           </label>
@@ -195,11 +214,19 @@
               <span class="target mono"><Badge label={target} title={target} /></span>
               <Badge label={scope} title={scope} />
               {#if rule.args_match?.slack_member_id}
-                <Badge label="Personal account" title="Only for this Slack member, team and channel" />
-              {:else if slackBotTool(rule.target)}<Badge label="Bot only" title="This rule covers the workspace bot" />{/if}
+                <Badge label={rule.created_by === auth.me?.id ? 'Slack as you' : 'Slack as another person'}
+                  title="Covers only the person who created the rule, with Slack member {rule.args_match.slack_member_id} in {rule.args_match.team}" />
+              {:else if slackBotTool(rule.target)}
+                {@const what = isReaction(rule.target) ? 'reactions' : 'posts'}
+                <Badge label={asYouRule(rule.target) ? 'Bot only' : `Bot only, ${what} as you still ask`} title="Acting as a person needs a separate rule" />
+              {:else if rule.target_kind === 'category' && rule.target === 'Channels'}
+                <Badge label="Slack: bot only" title="Acting as a person needs a separate rule for each action" />
+              {/if}
               {#if rule.allow_irreversible}<Badge tone="bad" label="Irreversible allowed" />{/if}
               {#if rule.irreversible && !rule.allow_irreversible}<Badge label="Inactive — irreversible not confirmed" />{/if}
-              {#if rule.args_match && Object.keys(rule.args_match).length}
+              {#if rule.args_match?.slack_member_id && rule.args_match.channel === '*'}
+                <Badge label="Every channel and direct message" />
+              {:else if rule.args_match && Object.keys(rule.args_match).length}
                 {@const only = Object.entries(rule.args_match).map(([k, v]) => `${k}=${v}`).join(', ')}
                 <Badge label={`Only ${only}`} title={`Covers only calls with ${only}`} />
               {/if}
@@ -214,7 +241,7 @@
             class="icon-btn"
             aria-label={`Delete ${rule.name}`}
             title="Delete rule"
-            disabled={!isMcpAdmin || busy === rule.id}
+            disabled={!(isMcpAdmin || isOwn(rule)) || busy === rule.id}
             onclick={() => void remove(rule)}
           >
             <Icon name="trash" size={13} />

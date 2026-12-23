@@ -443,10 +443,244 @@ pub(crate) fn apply_override(
         }
         merge(&mut config, patch);
     }
-    let config = serde_json::from_value(config)
+    let mut config: FlowPresetConfig = serde_json::from_value(config)
         .map_err(|error| Error::Invalid(format!("invalid flow settings: {error}")))?;
+    shape_for_depth(&mut config);
     validate(&config)?;
     Ok(config)
+}
+
+/// One layer of flow settings over `config`; the later layer wins, key by
+/// key (objects merge, lists replace). A role the layer moves to another
+/// provider drops the model and effort picked for the old one, and one it
+/// moves to another model drops the effort (not every model has it), unless
+/// the layer names them too. A layer that chooses Quick shapes the settings below
+/// it ([`shape_for_depth`]) before its own keys apply, so a number it sets
+/// itself stands.
+pub(crate) fn apply_layer(config: &FlowPresetConfig, patch: &Value) -> Result<FlowPresetConfig> {
+    if !patch.is_object() {
+        return Err(Error::Invalid("the flow settings must be an object".into()));
+    }
+    let decode = |value: Value| -> Result<FlowPresetConfig> {
+        serde_json::from_value(value)
+            .map_err(|error| Error::Invalid(format!("invalid flow settings: {error}")))
+    };
+    let mut value = serde_json::to_value(config)?;
+    let mut patch = patch.clone();
+    if let Some(roles) = patch.get_mut("roles").and_then(Value::as_object_mut) {
+        // `null` = no pick of its own: what is below stays.
+        roles.retain(|_, picked| !picked.is_null());
+        for (role, picked) in roles {
+            let Some(picked) = picked.as_object_mut() else {
+                continue;
+            };
+            let below = &value["roles"][role.as_str()];
+            let provider = (picked.get("provider").filter(|p| !p.is_null()))
+                .is_some_and(|p| *p != below["provider"]);
+            if provider {
+                picked.entry("model").or_insert(Value::Null);
+            }
+            let model = picked.get("model").is_some_and(|m| *m != below["model"]);
+            if provider || model {
+                picked.entry("effort").or_insert(Value::Null);
+            }
+        }
+    }
+    merge(&mut value, patch.clone());
+    let mut next = decode(value)?;
+    if patch.get("depth").is_some() && next.depth == FlowDepth::Quick {
+        shape_for_depth(&mut next);
+        let mut value = serde_json::to_value(&next)?;
+        merge(&mut value, patch);
+        next = decode(value)?;
+    }
+    Ok(next)
+}
+
+/// The first key of `patch` that the settings do not have (its path), found
+/// by comparing it with the settings `applied` it became part of.
+pub(crate) fn unknown_key(patch: &Value, applied: &FlowPresetConfig) -> Result<Option<String>> {
+    fn walk(patch: &Value, known: &Value, path: &str) -> Option<String> {
+        match (patch, known) {
+            (Value::Object(patch), Value::Object(known)) => patch.iter().find_map(|(key, v)| {
+                let at = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match known.get(key) {
+                    Some(k) => walk(v, k, &at),
+                    // An unset optional field of a planned request is left out.
+                    None if v.is_null() && path.contains("requests[") => None,
+                    None => Some(at),
+                }
+            }),
+            (Value::Array(patch), Value::Array(known)) => (patch.iter().zip(known).enumerate())
+                .find_map(|(i, (p, k))| walk(p, k, &format!("{path}[{i}]"))),
+            _ => None,
+        }
+    }
+    Ok(walk(patch, &serde_json::to_value(applied)?, ""))
+}
+
+/// The budgets and caps a depth implies when the preset leaves them unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DepthDefaults {
+    pub planner: u64,
+    pub plan_reviewer: u64,
+    pub builder: u64,
+    pub verifier: u64,
+    pub reviewer: u64,
+    pub summary: u64,
+    pub run_secs: u64,
+    pub run_tokens: u64,
+    pub checks_per_task: usize,
+    pub verify_fix_rounds: u32,
+    pub review_fix_iterations: u32,
+}
+
+const MIN: u64 = 60;
+
+pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
+    match depth {
+        // One lead, no plan reviewers, the standard gate, one review pass.
+        FlowDepth::Quick => DepthDefaults {
+            planner: 10 * MIN,
+            plan_reviewer: 0,
+            builder: 15 * MIN,
+            verifier: 8 * MIN,
+            reviewer: 8 * MIN,
+            summary: 3 * MIN,
+            run_secs: 60 * MIN,
+            run_tokens: 5_000_000,
+            checks_per_task: 2,
+            verify_fix_rounds: 1,
+            review_fix_iterations: 1,
+        },
+        FlowDepth::Standard => DepthDefaults {
+            planner: 10 * MIN,
+            plan_reviewer: 5 * MIN,
+            builder: 20 * MIN,
+            verifier: 8 * MIN,
+            reviewer: 8 * MIN,
+            summary: 3 * MIN,
+            run_secs: 3 * 60 * MIN,
+            run_tokens: 20_000_000,
+            checks_per_task: 4,
+            verify_fix_rounds: 2,
+            review_fix_iterations: 2,
+        },
+        // Every reviewer and pass, each still time-boxed.
+        FlowDepth::Deep => DepthDefaults {
+            planner: 20 * MIN,
+            plan_reviewer: 15 * MIN,
+            builder: 40 * MIN,
+            verifier: 15 * MIN,
+            reviewer: 15 * MIN,
+            summary: 5 * MIN,
+            run_secs: 8 * 60 * MIN,
+            run_tokens: 60_000_000,
+            checks_per_task: 8,
+            verify_fix_rounds: 3,
+            review_fix_iterations: 3,
+        },
+    }
+}
+
+impl FlowPresetConfig {
+    /// The turn budget of `role` in seconds; 0 = none.
+    pub(crate) fn turn_budget(&self, role: AgentRole) -> u64 {
+        let d = depth_defaults(self.depth);
+        let b = &self.turn_budgets;
+        match role {
+            AgentRole::Planner | AgentRole::Scanner => b.planner.unwrap_or(d.planner),
+            AgentRole::PlanReviewer => b.plan_reviewer.unwrap_or(d.plan_reviewer),
+            AgentRole::Implementer | AgentRole::Fixer => b.builder.unwrap_or(d.builder),
+            AgentRole::Skeptic => b.verifier.unwrap_or(d.verifier),
+            AgentRole::TaskReviewer | AgentRole::LensReviewer => b.reviewer.unwrap_or(d.reviewer),
+            AgentRole::Summarizer | AgentRole::Conductor => b.summary.unwrap_or(d.summary),
+        }
+    }
+
+    /// The run's wall-time budget in seconds; 0 = none.
+    pub(crate) fn run_budget_secs(&self) -> u64 {
+        self.run_budget_secs
+            .unwrap_or(depth_defaults(self.depth).run_secs)
+    }
+
+    /// The run's fresh-token budget; 0 = none.
+    pub(crate) fn run_budget_tokens(&self) -> u64 {
+        self.run_budget_tokens
+            .unwrap_or(depth_defaults(self.depth).run_tokens)
+    }
+
+    /// Seconds before the lead answers a blocking question; `None` = never
+    /// (the default: a question waits for the person unless the run sets a
+    /// deadline or delegates its questions).
+    pub(crate) fn question_deadline_secs(&self) -> Option<u64> {
+        if self.delegate_questions_to_ai {
+            return Some(0);
+        }
+        self.question_auto_answer_secs.filter(|&secs| secs > 0)
+    }
+
+    /// Checks an agent has to judge that the plan may give one task.
+    pub(crate) fn checks_per_task(&self) -> usize {
+        self.max_checks_per_task
+            .unwrap_or(depth_defaults(self.depth).checks_per_task)
+            .max(1)
+    }
+}
+
+/// Make Quick's shape real: one lead, no plan reviewers, one fix round and
+/// one review pass. Standard and Deep keep the preset's steps; their budgets
+/// come from [`depth_defaults`].
+pub(crate) fn shape_for_depth(config: &mut FlowPresetConfig) {
+    if config.depth != FlowDepth::Quick {
+        return;
+    }
+    let d = depth_defaults(FlowDepth::Quick);
+    config.verify_fix_rounds = config.verify_fix_rounds.min(d.verify_fix_rounds);
+    config.review_fix_iterations = config.review_fix_iterations.min(d.review_fix_iterations);
+    config.extra_planners.clear();
+    for step in &mut config.steps {
+        step.multi_model = false;
+        if step.kind == PlanReview {
+            step.enabled = false;
+        }
+    }
+    let keep: Vec<String> = ["correctness", "tests"]
+        .into_iter()
+        .filter(|lens| config.review_lenses.iter().any(|l| l == lens))
+        .map(str::to_string)
+        .collect();
+    if !keep.is_empty() {
+        config.review_lenses = keep;
+    }
+}
+
+/// The Plan step and the blueprint right after it (their indexes) when Quick
+/// does both in one: only the built-in's own two steps, as they ship. A step
+/// somebody added between them or changed runs by itself.
+pub(crate) fn one_step_plan(config: &FlowPresetConfig) -> Option<(usize, usize)> {
+    let as_shipped = |at: usize, (key, title, kind, description): Step| {
+        let s = &config.steps[at];
+        s.key == key
+            && s.title == title
+            && s.kind == kind
+            && s.description == description
+            && s.budget_secs == 0
+            && !s.multi_model
+            && !s.delegate_to_ai
+    };
+    let mut on = (0..config.steps.len()).filter(|&i| config.steps[i].enabled);
+    let plan = on.find(|&i| config.steps[i].kind == Plan)?;
+    let blueprint = on.next()?;
+    (config.depth == FlowDepth::Quick
+        && config.extra_planners.is_empty()
+        && as_shipped(plan, PLAN)
+        && as_shipped(blueprint, PIPELINE[0]))
+    .then_some((plan, blueprint))
 }
 
 fn merge(base: &mut Value, patch: Value) {
@@ -625,6 +859,74 @@ mod tests {
             .take(preset.config.steps.len() - PIPELINE.len())
             .collect();
         (preset, head)
+    }
+
+    #[test]
+    fn a_layer_moves_a_role_whole_and_names_its_unknown_keys() {
+        let base = FlowPresetConfig {
+            roles: FlowRoles {
+                planner: FlowRoleAssignment {
+                    provider: Some("claude".into()),
+                    model: Some("opus".into()),
+                    effort: Some("high".into()),
+                },
+                ..FlowRoles::default()
+            },
+            ..FlowPresetConfig::default()
+        };
+        let moved = serde_json::json!({"roles":{"planner":{"provider":"codex"}}});
+        let moved = apply_layer(&base, &moved).unwrap().roles.planner;
+        assert_eq!(
+            (moved.provider.as_deref(), moved.model, moved.effort),
+            (Some("codex"), None, None)
+        );
+        let same = serde_json::json!({"roles":{"planner":{"provider":"claude","effort":"low"}}});
+        let same = apply_layer(&base, &same).unwrap().roles.planner;
+        assert_eq!(
+            (same.model.as_deref(), same.effort.as_deref()),
+            (Some("opus"), Some("low"))
+        );
+        for (patch, unknown) in [
+            (
+                serde_json::json!({"max_paralel_agents":2}),
+                "max_paralel_agents",
+            ),
+            (
+                serde_json::json!({"roles":{"planner":{"modell":"x"}}}),
+                "roles.planner.modell",
+            ),
+            (serde_json::json!({"roles":{"boss":null}}), "roles.boss"),
+            (
+                serde_json::json!({"extra_planners":[{"provider":"codex"},{"who":"x"}]}),
+                "extra_planners[1].who",
+            ),
+        ] {
+            let applied = apply_layer(&base, &patch).unwrap();
+            assert_eq!(
+                unknown_key(&patch, &applied).unwrap().as_deref(),
+                Some(unknown)
+            );
+        }
+        let fine = serde_json::json!({"turn_budgets":{"builder":60},"security":{"fix":true},
+            "checks":[{"title":"t","kind":"api","priority":"low","requests":[
+                {"name":"a","url":"{{base_url}}/","assertions":[{"kind":"status","path":null,"value":200}]}]}]});
+        let applied = apply_layer(&base, &fine).unwrap();
+        assert_eq!(unknown_key(&fine, &applied).unwrap(), None);
+    }
+
+    #[test]
+    fn choosing_quick_shapes_what_is_below_and_never_the_layers_own_numbers() {
+        let base = head("feature-implementation").0.config;
+        let quick = apply_layer(&base, &serde_json::json!({"depth":"quick"})).unwrap();
+        assert_eq!(
+            (quick.verify_fix_rounds, quick.review_fix_iterations),
+            (1, 1)
+        );
+        let own = serde_json::json!({"depth":"quick","verify_fix_rounds":7});
+        let own = apply_layer(&base, &own).unwrap();
+        assert_eq!((own.verify_fix_rounds, own.review_fix_iterations), (7, 1));
+        let later = apply_layer(&quick, &serde_json::json!({"review_fix_iterations":4})).unwrap();
+        assert_eq!(later.review_fix_iterations, 4);
     }
 
     #[test]

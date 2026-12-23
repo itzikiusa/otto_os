@@ -66,14 +66,14 @@
 </script>
 
 <div class="top">
-  <RunOrbit {entries} {runState} {word} centre={span} sub={time.sub} timeLabel={time.label} />
+  {#if !live}<RunOrbit {entries} {runState} {word} centre={span} sub={time.sub} timeLabel={time.label} />{/if}
   <div class="sentence">
     <h2 class="headline" aria-live="polite" data-testid="wf-run-headline" dir="auto">{text}</h2>
     <p class="sub" data-testid="wf-run-sub">{sub}</p>
   </div>
 </div>
 
-<StateCards {run} {runState} {sync} {nodeName} {onopenstep} {criteria} />
+<StateCards {run} {runState} {sync} {criteria} />
 
 <p class="facts">
   {#if originText}
@@ -126,7 +126,7 @@
   }
   .headline {
     margin: 0;
-    font-size: var(--fs-xl);
+    font-size: var(--fs-l);
     font-weight: 600;
     line-height: 1.3;
     overflow-wrap: anywhere;

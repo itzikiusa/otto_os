@@ -2,7 +2,7 @@
 // "Inbox rows, status words"): one vocabulary app-wide on top of lib/status.ts,
 // so a row never shows a bare dot or colour alone.
 //   Thread / session rows: Approval · Question (or Needs you) · Failed ·
-//     Limited · Working 18s · Done · Idle · Stopped.
+//     Limited · Working 18s · Done (Quiet) · Idle (Quiet) · Stopped.
 //   Resources (connections, accounts, clusters): Connected · Reachable ·
 //     Can’t connect · Needs sign-in · Not checked.
 // Each word carries one tone (the semantic tokens --warning / --danger /
@@ -28,8 +28,9 @@ export type InboxClass = 'needs' | 'failed' | 'done' | 'working' | 'rest';
 export function inboxClass(key: string | null | undefined, unread: boolean, pending = 0): InboxClass {
   if (key === 'needs-you' || pending > 0) return 'needs';
   if (key === 'failed') return 'failed';
-  // `running`: alive but idle — a thread whose agent is done while its
-  // background work runs (taskStop.ts `withBackgroundState`) stays calm, never "Working".
+  // `running`: alive but idle — a thread whose agent is done while a background
+  // command or timer runs (taskStop.ts `withBackgroundState`) stays calm. A
+  // background agent makes the thread "Working" (runtimeAgents.ts).
   if (key === 'working' || key === 'stale') return 'working';
   return unread ? 'done' : 'rest';
 }
@@ -42,13 +43,14 @@ export function waitingWord(kinds: readonly string[]): 'Approval' | 'Question' {
 
 /** The status word of a subagent row (a thread working under another one):
  *  exactly Working · Needs you · Done · Failed · Limited · Stopped (Limited:
- *  a failure on the usage limit — `limited`, the state label lib/status.ts gives it). */
-export function subagentWord(key: string | null | undefined, opts?: { limited?: boolean }): 'Working' | 'Needs you' | 'Done' | 'Failed' | 'Limited' | 'Stopped' {
+ *  a failure on the usage limit — `limited`, the state label lib/status.ts gives it),
+ *  or Quiet for Done when Otto can't tell that it finished (`quiet`, the same label). */
+export function subagentWord(key: string | null | undefined, opts?: { limited?: boolean; quiet?: boolean }): 'Working' | 'Needs you' | 'Done' | 'Quiet' | 'Failed' | 'Limited' | 'Stopped' {
   if (key === 'needs-you') return 'Needs you';
   if (key === 'working' || key === 'running' || key === 'stale') return 'Working';
   if (key === 'failed') return opts?.limited ? 'Limited' : 'Failed';
   if (key === 'stopped') return 'Stopped';
-  return 'Done';
+  return opts?.quiet ? 'Quiet' : 'Done';
 }
 
 /** "18s", "4m", "1h 5m" for a positive span. */
@@ -63,10 +65,12 @@ export function elapsed(ms: number): string {
 /** The one status word a row shows, or null (it shows the relative time).
  *  The vocabulary is fixed: Approval · Question · Failed · Limited · Done ·
  *  Working. Limited: a failed turn that hit the provider's usage limit
- *  (`limited`, from the row's state label — lib/status.ts). */
+ *  (`limited`, from the row's state label — lib/status.ts). `quiet` (from the
+ *  same label): the agent can't say it finished, so a finished-unread row
+ *  reads Quiet instead of Done. */
 export function statusWord(
   cls: InboxClass,
-  opts: { kinds?: readonly string[]; workingSince?: number | null; now?: number; limited?: boolean } = {},
+  opts: { kinds?: readonly string[]; workingSince?: number | null; now?: number; limited?: boolean; quiet?: boolean } = {},
 ): string | null {
   switch (cls) {
     case 'needs':
@@ -74,7 +78,7 @@ export function statusWord(
     case 'failed':
       return opts.limited ? 'Limited' : 'Failed';
     case 'done':
-      return 'Done';
+      return opts.quiet ? 'Quiet' : 'Done';
     case 'working':
       return opts.workingSince && opts.now ? `Working ${elapsed(opts.now - opts.workingSince)}` : 'Working';
     default:
@@ -104,8 +108,10 @@ export interface StateLike {
 /**
  * The word a session row shows on a page that is not the Threads sidebar
  * (Home, Agents): like {@link statusWord}, but a calm row still says what it
- * is — Idle, or Stopped once its process has ended — instead of a time.
- * `unread`: it finished while you looked elsewhere (Done). `kinds`: the
+ * is — Idle (Quiet when lib/status.ts says so), or Stopped once its process
+ * has ended — instead of a time.
+ * `unread`: it finished while you looked elsewhere (Done; still Quiet when
+ * Otto can't tell that it finished). `kinds`: the
  * pending requests' kinds (Approval vs Question); none known → Needs you.
  */
 export function sessionWord(
@@ -114,11 +120,12 @@ export function sessionWord(
 ): StatusWord {
   if (state.key === 'stale') return { word: state.label ?? 'Reconnecting…', tone: '' };
   const limited = state.label === 'Limited';
+  const quiet = state.label === 'Quiet';
   const cls = inboxClass(state.key, opts.unread === true, opts.kinds?.length ?? 0);
   let word: string;
   if (cls === 'needs') word = opts.kinds?.length ? waitingWord(opts.kinds) : 'Needs you';
-  else if (cls === 'rest') word = state.key === 'stopped' || state.key === 'ended' ? 'Stopped' : 'Idle';
-  else word = statusWord(cls, { workingSince: opts.workingSince, now: opts.now, limited }) ?? 'Idle';
+  else if (cls === 'rest') word = state.key === 'stopped' || state.key === 'ended' ? 'Stopped' : quiet ? 'Quiet' : 'Idle';
+  else word = statusWord(cls, { workingSince: opts.workingSince, now: opts.now, limited, quiet }) ?? 'Idle';
   return { word, tone: wordTone(word) };
 }
 

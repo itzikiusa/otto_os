@@ -81,6 +81,7 @@ test('home briefing/timeline + cadence: Intl.DateTimeFormat cached per timezone 
     {
       '../../../lib/api/types.ts': {},
       '../../../lib/workAttention.ts': { collectWork: () => [] },
+      '../../../lib/status.ts': { idleWord: () => 'Idle' },
       '../../../lib/receipts/model.ts': { describe: () => '', outcomes: {}, verbs: {} },
       '../../../lib/workspaceTasks.ts': { linkIdentity: () => '' },
       '../homeWorkflowRun.ts': { homeWorkflowRun: () => null },
@@ -258,6 +259,7 @@ test('$state.raw Slice A stores stay unproxied (issueAccounts, plugins + O(1) ge
       '../api/issues': { listIssueAccounts: async () => rawAccounts },
       '../loadError': { loadErrorText: String },
       './auth.svelte': { auth: { me: { id: 'u1' } } },
+      '../resourceSync': { syncResource() { return { stop() {}, resume() {} }; } },
     },
     { $state: trackingState },
   );

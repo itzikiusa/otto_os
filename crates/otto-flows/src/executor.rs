@@ -52,6 +52,9 @@ pub enum AgentProgress {
     Waiting(String),
     /// The wait was answered and the turn goes on.
     Resumed,
+    /// What the agent is doing right now, from its timeline items
+    /// (`otto_agent_protocol::live_line`; structured runtime only).
+    Live(otto_core::agent_runtime::LiveLine),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,6 +107,12 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
     /// Maximum open children in a group. Detached worktrees do not use a slot.
     async fn linked_capacity(&self) -> usize {
         usize::MAX
+    }
+
+    /// How people read a pick: the provider's name and the model's, if any.
+    async fn describe(&self, role: &FlowRoleAssignment) -> (String, Option<String>) {
+        let provider = role.provider.clone().unwrap_or_default();
+        (provider, role.model.clone())
     }
 
     async fn discard_root(&self, _id: &Id) {}
@@ -237,6 +246,25 @@ impl RuntimeFlowExecutor {
 impl FlowAgentExecutor for RuntimeFlowExecutor {
     async fn linked_capacity(&self) -> usize {
         self.manager.thread_max_linked_open().await
+    }
+
+    async fn describe(&self, role: &FlowRoleAssignment) -> (String, Option<String>) {
+        let slug = role.provider.clone().unwrap_or_default();
+        // A custom provider keeps the name the person gave it.
+        let name = otto_core::agent_runtime::RuntimeProvider::parse(&slug)
+            .map_or(slug.clone(), |p| {
+                otto_agent_protocol::driver::provider_name(p).into()
+            });
+        let Some(model) = &role.model else {
+            return (name, None);
+        };
+        let registry = self.manager.providers();
+        let catalog = probe_provider_models_cached(&ModelProbe::for_registry(registry)).await;
+        let label = (catalog.get(&slug).into_iter().flatten())
+            .find(|option| &option.id == model)
+            .map(|option| option.label.clone())
+            .filter(|label| !label.trim().is_empty());
+        (name, Some(label.unwrap_or_else(|| model.clone())))
     }
 
     async fn resolve(
@@ -488,7 +516,13 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                         }
                         Some(StepEvent::NeedsYou(att)) => { let _ = progress.send(AgentProgress::Waiting(att.text)); }
                         Some(StepEvent::Waiting(reason)) => { let _ = progress.send(AgentProgress::Activity(reason.text)); }
-                        Some(StepEvent::Activity(activity)) => { let _ = progress.send(AgentProgress::Activity(activity.phase)); }
+                        Some(StepEvent::Activity(activity)) => {
+                            // The live line when the runtime has one, else the bare phase.
+                            let _ = progress.send(match activity.live {
+                                Some(line) => AgentProgress::Live(line),
+                                None => AgentProgress::Activity(activity.phase),
+                            });
+                        }
                         Some(StepEvent::Working) => {
                             let _ = progress.send(AgentProgress::Activity("Working".into()));
                         }

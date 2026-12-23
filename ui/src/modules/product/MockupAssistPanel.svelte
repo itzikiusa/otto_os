@@ -15,11 +15,12 @@
   import { toastError } from '../../lib/toastError';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import MockupLivePreview from './MockupLivePreview.svelte';
+  import { product } from '../../lib/stores/product.svelte';
   import { mockupAssist } from '../../lib/stores/mockup-assist.svelte';
   import type { DesignFormat, ProductAttachment } from './types';
   import { DESIGN_FORMATS } from './types';
   import { FORMATS } from '../../lib/design/format';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
 
   interface Props {
     /** Called after a turn commits, with the committed attachment. */
@@ -31,6 +32,7 @@
   const { oncommit, onclose, embedded = false }: Props = $props();
 
   let draft = $state('');
+  $effect(() => product.keepText(() => !!draft.trim()));
 
   // Provider for the agent session — honored only when a NEW artifact is
   // created (a refine resumes the existing session). Sourced from the live
@@ -114,7 +116,7 @@
     </div>
     <label class="ma-provider" title="Agent provider (locked once the artifact exists)">
       <select bind:value={provider} aria-label="Design provider" disabled={locked || mockupAssist.busy}>
-        {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+        {#each agentProviders() as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
       </select>
     </label>
     {#if mockupAssist.busy}<span class="ma-working"><LiveWorkingDot label="Working…" /></span>{/if}
@@ -156,11 +158,11 @@
       </div>
 
       <div class="ma-composer">
-        <textarea dir="auto" aria-label="Message to the mockup assistant"
+        <textarea class="grow" dir="auto" aria-label="Message to the mockup assistant"
           bind:value={draft}
           onkeydown={onKey}
           placeholder={locked ? 'Ask for a change…' : `Describe the ${FORMATS[mockupAssist.format].label.toLowerCase()} to create…`}
-          rows="2"
+          style:--min-rows={2}
           disabled={mockupAssist.busy}
         ></textarea>
         <button

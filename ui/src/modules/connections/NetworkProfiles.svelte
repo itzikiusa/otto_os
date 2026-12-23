@@ -5,6 +5,8 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
   import type { Connection, NetworkEndpoint, NetworkProfile, NetworkProfileInput } from '../../lib/api/types';
   let { workspaceId, profiles, onsaved }: { workspaceId: string; profiles: NetworkProfile[]; onsaved: (profile: NetworkProfile) => void } = $props();
   let connections = $state.raw<Connection[]>([]);
@@ -50,6 +52,25 @@
     }).catch((e) => { if (current) connectionsError = loadErrorText(e); })
       .finally(() => { if (current) connectionsLoading = false; });
     return () => { current = false; };
+  });
+  // An SSH connection added, renamed or removed elsewhere: the choices follow.
+  // The form (the chosen connection included) stays as it is, and a failed read
+  // keeps the list.
+  async function refreshConnections(): Promise<boolean> {
+    if (connectionsLoading) return true;
+    const scope = workspaceId;
+    try {
+      const rows = await api.get<Connection[]>(`/workspaces/${encodeURIComponent(scope)}/connections`, undefined, { noDedupe: true });
+      if (scope !== workspaceId) return true;
+      connections = rows.filter((c) => c.kind === 'ssh');
+      connectionsError = null;
+      return true;
+    } catch { return false; }
+  }
+  const pageShowing = usePageActive();
+  $effect(() => {
+    const p = pageLiveQuery({ run: refreshConnections, on: ['connections_changed'], fallbackMs: 60_000, immediate: false }, pageShowing);
+    return () => p.stop();
   });
   let baseline = $state('');
   function snapshotForm(): string {
@@ -137,6 +158,7 @@
   <label>SSH connection<select aria-label="SSH connection" bind:value={sshId} disabled={busy || connectionsLoading || !!connectionsError}>
     <option value="">Choose SSH connection</option>
     {#each connections as connection (connection.id)}<option value={connection.id}>{connection.name}</option>{/each}
+    {#if sshId && !connectionsLoading && !connectionsError && !connections.some((c) => c.id === sshId)}<option value={sshId}>Removed SSH connection</option>{/if}
   </select></label>
   <LoadState what="SSH connections" loading={connectionsLoading} error={connectionsError} empty={connections.length === 0} variant="compact" onretry={() => attempt++} />
   {#if !connectionsLoading && !connectionsError && !connections.length}<p>Create an SSH connection in Connections before saving a network profile.</p>{/if}
@@ -156,7 +178,7 @@
   <p>Otto also sets OTTO_TUNNEL_&lt;NAME&gt;_HOST and _PORT. TLS server names and topology discovery may need application configuration.</p>
   {#if editing}<label class="archive"><input type="checkbox" bind:checked={archived} disabled={busy} />Archived (unavailable for new launches)</label>{/if}
   {#if error}<p class="error">{error}</p>{/if}
-  <div class="profiles"><button class="btn small primary" type="button" disabled={busy || connectionsLoading || !!connectionsError || !name.trim() || !sshId || invalidEndpoints} onclick={save}>{busy ? 'Saving…' : 'Save network profile'}</button>
+  <div class="profiles"><button class="btn small primary" type="button" disabled={busy || connectionsLoading || !!connectionsError || !name.trim() || !sshId || invalidEndpoints} title={!name.trim() ? 'Enter a profile name first' : !sshId ? 'Choose an SSH connection first' : invalidEndpoints ? 'Complete every endpoint first' : undefined} onclick={save}>{busy ? 'Saving…' : 'Save network profile'}</button>
   {#if editing}<button class="btn small" type="button" disabled={busy} onclick={() => void reloadSaved()}>Refresh saved profile</button>{/if}
   <button class="btn small" type="button" disabled={busy} onclick={() => void edit(null)}>Cancel edits</button></div>
 </div>
@@ -168,7 +190,9 @@
   fieldset { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-s); }
   legend { padding-inline: 4px; font-size: var(--fs-s); font-weight: 600; }
   .endpoint-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); gap: 8px 12px; min-width: 0; }
-  input, select { min-width: 0; width: 100%; box-sizing: border-box; padding: 6px 8px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); font-size: var(--fs-s); }
+  input, select { min-width: 0; width: 100%; box-sizing: border-box; padding: 6px 8px; color: var(--text); background: var(--surface-2); border: 1px solid var(--control-border); border-radius: var(--radius-s); font-size: var(--fs-s); }
+  /* WebKit drops a native select's padding: only `height` lines it up. */
+  select { height: 30px; }
   .profiles { display: flex; flex-wrap: wrap; gap: 8px; }
   .profiles button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .remove-endpoint { justify-self: start; }
@@ -178,5 +202,6 @@
   .error { color: var(--danger); }
   @media (max-width: 640px) {
     input, select, button { min-height: 36px; }
+    select { height: 36px; }
   }
 </style>

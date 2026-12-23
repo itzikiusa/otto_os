@@ -157,11 +157,11 @@ test('Slice A sessionOrder, sessionBuckets, refactor-core, ref-menus, ttsPresets
 
   // 1. sessionOrder
   const ordered = orderMod.applyOrder(
-    [{ id: 'a', last_active_at: '2026-01-01T00:00:00Z' }, { id: 'b', last_active_at: '2026-06-01T00:00:00Z' }],
+    [{ id: 'a', created_at: '2026-01-01T00:00:00Z' }, { id: 'b', created_at: '2026-06-01T00:00:00Z' }],
     [],
   ) as { id: string }[];
   assert.deepEqual([...ordered.map((x) => x.id)], ['b', 'a']);
-  assert.equal(applyOrder([{ id: 'a', last_active_at: '2026-01-01T00:00:00Z' }], []).length, 1);
+  assert.equal(applyOrder([{ id: 'a', created_at: '2026-01-01T00:00:00Z' }], []).length, 1);
 
   // 2. sessionBuckets
   assert.ok((bucketMod.shownListQuery(['workflow', 'channel', 'agent']) as string).includes('channel,agent,workflow'));

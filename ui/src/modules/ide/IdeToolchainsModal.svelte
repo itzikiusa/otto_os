@@ -13,7 +13,6 @@
   import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
-  import { api } from '../../lib/api/client';
   import { announceShown } from '../../lib/announce.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -25,6 +24,7 @@
     type IdeInstallJob,
     type IdeToolchainEcosystem,
   } from './ideStore.svelte';
+  import { INSTALL_NOT_CANCELABLE, installJobAction } from './installJobAction';
   import SimInstallStatusCard from '../../lib/simulators/SimInstallStatusCard.svelte';
   import IdeUnityDebuggerBox from './IdeUnityDebuggerBox.svelte';
   import { simInstaller } from '../../lib/simulators/simInstaller.svelte';
@@ -201,22 +201,6 @@
   const activeEcoSdk = $derived(
     currentEco ? (currentEco.installed.find((s) => isSdkActiveInProject(currentEco.ecosystem, s)) ?? null) : null,
   );
-
-  const cancellingJobIds = new Set<string>();
-  async function cancelInstallJob(job: IdeInstallJob): Promise<void> {
-    if (cancellingJobIds.has(job.id)) return;
-    cancellingJobIds.add(job.id);
-    try {
-      await api.post(`/ide/toolchains/jobs/${encodeURIComponent(job.id)}/cancel`, {});
-    } catch {
-      /* daemon may not expose cancel endpoint yet — dismiss running row locally */
-    } finally {
-      cancellingJobIds.delete(job.id);
-    }
-    ide.installJobs = ide.installJobs.map((j) =>
-      j.id === job.id && j.status === 'running' ? { ...j, status: 'error', error: 'Canceled by user' } : j,
-    );
-  }
 
   function retryInstallJob(job: IdeInstallJob): void {
     const comp = job.component as 'sdk' | 'lsp' | 'dap' | 'unity_dap' | 'all';
@@ -688,9 +672,9 @@
                   </div>
                   <div class="tc-job-right">
                     <span class="tc-job-pct">{job.progress_pct}%</span>
-                    {#if job.status === 'running'}
-                      <button type="button" class="btn small ghost" onclick={() => void cancelInstallJob(job)}><Icon name="x" size={12} />Cancel</button>
-                    {:else if job.status === 'error'}
+                    {#if installJobAction(job) === 'note'}
+                      <span class="tc-job-note" data-testid="tc-job-no-cancel">{INSTALL_NOT_CANCELABLE}</span>
+                    {:else if installJobAction(job) === 'retry'}
                       <button type="button" class="btn small ghost" onclick={() => retryInstallJob(job)}><Icon name="refresh" size={12} />Re-run</button>
                     {/if}
                     {#if job.log_lines.length > 0}
@@ -775,6 +759,7 @@
   .tc-job-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
   .tc-job-title, .tc-job-right { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .tc-job-pct { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim); }
+  .tc-job-note { font-size: var(--fs-xs); color: var(--text-dim); }
   .tc-prog-track { inline-size: 100%; block-size: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
   .tc-prog-fill { block-size: 100%; border-radius: 999px; background: var(--accent-solid); }
   .tc-prog-fill.is-done { background: var(--success); }

@@ -7,8 +7,6 @@
   import Badge from '../../lib/components/Badge.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import AutomateGuideButton from '../../lib/components/AutomateGuideButton.svelte';
-  import CustomizeViewButton from '../../lib/components/CustomizeViewButton.svelte';
   import type { ViewCustomization } from '../../lib/stores/pagePrefs.svelte';
   import { AUTOMATE_TASKS_TABS } from '../../lib/automateTasksTabs';
   import AutomateGuide from '../../lib/components/LazyAutomateGuide.svelte';
@@ -147,6 +145,12 @@
   const list = $derived(scheduledTasks.list);
   const linkedMissing = $derived(
     !!expandedId && !creating && !editId && listSettledWs === ws.currentId && !scheduledTasks.loadingList && !scheduledTasks.listError && !list.some((t) => t.id === expandedId),
+  );
+
+  // The task open in the form was deleted on another client (the store
+  // re-reads the list on `resource_changed`): say so, keep the typed edits.
+  const editingGone = $derived(
+    !!editId && listSettledWs === ws.currentId && !scheduledTasks.loadingList && !scheduledTasks.listError && !list.some((t) => t.id === editId),
   );
 
   // ⌘K: create, plus Run / Pause / Edit for the expanded task (or the only one)
@@ -445,12 +449,7 @@
   title={creating || editId ? (editId ? `Edit “${list.find((t) => t.id === editId)?.name ?? 'task'}”` : 'New scheduled task') : 'Scheduled Tasks'}
   formOpen={!!(creating || editId)} {formBusy} {canEdit} tasks={list} {automateView}
   onclose={() => void taskForm?.closeForm()} oncreate={startCreate} onrefresh={() => void refreshTasks()}
->
-  {#snippet tools(formOpen)}
-    <AutomateGuideButton current="scheduled-tasks" />
-    {#if !formOpen}<CustomizeViewButton {...automateView} />{/if}
-  {/snippet}
-</ScheduledTasksHeader>
+/>
 <PageBody width="readable">
 <div class="sched">
   {#snippet addWorkspace(page: boolean)}
@@ -466,6 +465,9 @@
   {/snippet}
   {#if (creating || editId) && !ws.currentId}
     {@render addWorkspace(false)}
+  {/if}
+  {#if editingGone}
+    <Notice title="This task was deleted" testid="task-deleted-elsewhere">It was deleted on another device, so saving can’t update it. Your edits stay in the form until you close it.</Notice>
   {/if}
   <TaskForm bind:this={taskForm} bind:creating bind:editId bind:busy={formBusy} />
   {#if !(creating || editId)}

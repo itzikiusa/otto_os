@@ -182,6 +182,7 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
         "--no-textconv",
         "--no-color",
         "--stat",
+        "--ignore-submodules=dirty",
         base,
         "--",
     ];
@@ -190,6 +191,7 @@ pub async fn worktree_diff(loop_: &GoalLoop, max_patch_bytes: usize) -> Result<G
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
+        "--ignore-submodules=dirty",
         base,
         "--",
     ];

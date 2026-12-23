@@ -29,6 +29,9 @@
   import type { McpCallLogRow, McpServerDetail } from '../../lib/api/types';
   import McpPill from './McpPill.svelte';
   import StatsTab from './StatsTab.svelte';
+  import { holdScroll } from '../../lib/scrollAnchor';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     servers: McpServerDetail[];
@@ -126,6 +129,55 @@
     }
   }
 
+  let grid = $state<HTMLElement>();
+  let newestRead = 0;
+  /** New calls while the tab is open (`mcp_audit`): the newest page is merged
+   *  over the rows on screen. The pages read with Load more, the window, the
+   *  filters, an open "Call details" and the scroll position stay; there is no
+   *  loading state, and a failed read keeps what is shown. */
+  async function refreshNewest(): Promise<void> {
+    if (loading) {
+      // The read on the wire may predate the call: ask once it has landed.
+      setTimeout(() => void refreshNewest(), 500);
+      return;
+    }
+    const gen = generation, read = ++newestRead;
+    try {
+      const page = await mcpCpApi.cpAudit(query(0));
+      if (gen !== generation || read !== newestRead) return;
+      const ids = new Set(page.rows.map((r) => r.id));
+      // What was read further back stays, unless more than a page of calls
+      // arrived meanwhile: joining the two would hide the hole between them.
+      const last = rows.findLastIndex((r) => ids.has(r.id));
+      const older = last >= 0 && page.has_more ? rows.slice(last + 1) : [];
+      const added = page.rows.filter((r) => !seenIds.has(r.id)).length;
+      const next = [...page.rows, ...older];
+      seenIds = new Set(next.map((r) => r.id));
+      if (older.length > 0) nextOffset += added;
+      else {
+        nextOffset = page.next_offset;
+        hasMore = page.has_more;
+      }
+      await holdScroll(grid, '.arow', () => {
+        rows = next;
+        // Reading an older window: the same rows stay in it.
+        if (windowStart > 0) windowStart = Math.max(0, Math.min(windowStart + added, next.length - MAX_RENDERED_ROWS));
+        loadError = null;
+      });
+    } catch {
+      /* keep the rows on screen; the next call or reconnect reads again */
+    }
+  }
+  const pageShowing = usePageActive();
+  // An agent at work writes a row every second or so: one read per few seconds.
+  useResourceSync({
+    kinds: ['mcp_audit'],
+    refetch: refreshNewest,
+    debounceMs: 1_000,
+    maxWaitMs: 4_000,
+    active: () => pageShowing() && view === 'log',
+  });
+
   /** The next page, appended incrementally (rows already shown are skipped by id). */
   async function loadMore(): Promise<void> {
     if (loadingMore) return;
@@ -162,11 +214,14 @@
     }
   }
 
+  // LazyMount passes the props as one object, so a new server list signals every
+  // prop. Only a new value reloads: a reload drops the pages already on screen.
+  const refresh = $derived(refreshKey);
   $effect(() => {
     // Server + decision selects apply immediately; the tool box applies on submit.
     void fServer;
     void fDecision;
-    void refreshKey;
+    void refresh;
     // untrack: load() reads the tool box, which applies on Enter / Apply —
     // tracked, every keystroke reloaded the ledger.
     untrack(() => void load());
@@ -264,7 +319,7 @@
           <EmptyState icon="note" title="No calls yet" body="Calls made by external MCP clients and by sessions through the gateway appear here." />
         {/if}
       {/snippet}
-      <div class="grid">
+      <div class="grid" bind:this={grid}>
         <div class="thead">
           <span>Time</span>
           <span>Server</span>

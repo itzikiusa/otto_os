@@ -142,6 +142,33 @@ fn deny_if_agent(action: &str) -> Result<(), MediaErr> {
     Ok(())
 }
 
+/// A provider whose request fields become an executable, argv or a local
+/// working directory (the 3D `local_cli` transport / `custom_cli` kind) runs
+/// host code as the Mac owner, unsandboxed: creating or editing one is ROOT
+/// authority, not feature admin. (Device tokens never reach these routes —
+/// the Admin route class refuses them in the feature guard.)
+fn require_root_for_host_exec(user: &User, touches_host_exec: bool) -> ApiResult<()> {
+    if touches_host_exec && !otto_core::auth::root_authority(user) {
+        if otto_core::auth::request_credential().root_withheld {
+            return Err(otto_core::auth::root_refusal().into());
+        }
+        return Err(MediaErr(Error::Forbidden(
+            "Only root can set up a local command-line provider: it runs a program on this Mac."
+                .into(),
+        )));
+    }
+    Ok(())
+}
+
+fn nonblank(s: Option<&str>) -> bool {
+    s.is_some_and(|s| !s.trim().is_empty())
+}
+
+fn is_local_cli(s: &str) -> bool {
+    let s = s.trim();
+    s.eq_ignore_ascii_case("local_cli") || s.eq_ignore_ascii_case("custom_cli")
+}
+
 async fn workspace_root_of(ctx: &dyn MediaCtx, workspace_id: &Id) -> ApiResult<PathBuf> {
     let ws = ctx.workspaces().get(workspace_id).await?;
     if ws.root_path.trim().is_empty() {
@@ -251,21 +278,51 @@ async fn list_3d_providers(
 
 async fn create_3d_provider(
     State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(_user)): Extension<AuthUser>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
     Json(req): Json<CreateMedia3dProviderReq>,
 ) -> ApiResult<Response> {
     deny_if_agent("register 3D generation providers")?;
+    require_root_for_host_exec(
+        &user,
+        is_local_cli(&req.transport)
+            || is_local_cli(&req.kind)
+            || nonblank(req.cli_binary.as_deref())
+            || req
+                .cli_args_template
+                .as_ref()
+                .is_some_and(|a| !a.is_empty())
+            || nonblank(req.cli_workdir.as_deref()),
+    )?;
     let p = ctx.media().create_3d_provider(req).await?;
     Ok((StatusCode::CREATED, Json(p)).into_response())
 }
 
 async fn update_3d_provider(
     State(ctx): State<Arc<dyn MediaCtx>>,
-    Extension(AuthUser(_user)): Extension<AuthUser>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
     Path(IdPath { id }): Path<IdPath>,
     Json(req): Json<UpdateMedia3dProviderReq>,
 ) -> ApiResult<Response> {
     deny_if_agent("modify 3D generation providers")?;
+    // The form re-sends every field: only an actual CHANGE to the transport
+    // or the command (binary / argv / working dir) needs root.
+    let cur = ctx.media().store().require_3d_provider(&id).await?;
+    let changed = |new: Option<&str>, old: Option<&str>| {
+        new.is_some_and(|n| n.trim() != old.unwrap_or("").trim())
+    };
+    require_root_for_host_exec(
+        &user,
+        req.transport
+            .as_deref()
+            .is_some_and(|t| is_local_cli(t) && !is_local_cli(&cur.transport))
+            || changed(req.cli_binary.as_deref(), cur.cli_binary.as_deref())
+            || changed(req.cli_workdir.as_deref(), cur.cli_workdir.as_deref())
+            || req.cli_args_template.as_ref().is_some_and(|a| {
+                a.iter()
+                    .map(|s| s.trim())
+                    .ne(cur.cli_args_template.iter().map(|s| s.trim()))
+            }),
+    )?;
     let p = ctx.media().update_3d_provider(&id, req).await?;
     Ok(Json(p).into_response())
 }

@@ -2576,7 +2576,7 @@
       "properties": {
         "provider": {
           "type": "string",
-          "description": "claude|codex|gemini|grok|opencode|pi|muse"
+          "description": "claude|codex|grok|opencode|pi|muse"
         },
         "prompt": {
           "type": "string"

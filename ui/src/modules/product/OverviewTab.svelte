@@ -11,6 +11,8 @@
   import { loadErrorText } from '../../lib/loadError';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
+  import { parseTags } from './productPageHelpers';
   // Story body, editable draft or Jira details, with metadata under a phone disclosure.
   import { untrack } from 'svelte';
   import StoryDetails from './StoryDetails.svelte';
@@ -27,7 +29,7 @@
   import { acquireStoryAttachments, observeNearViewport, type AttachmentUrls } from './attachmentUrls.svelte';
   import * as issues from '../../lib/api/issues';
   import type { ProductStoryVersion, ProductAttachment } from './types';
-  import { commentKey, JiraCommentDraft } from './jiraCommentDraft.svelte';
+  import { commentKey, JiraCommentDraft, usePosting } from './jiraCommentDraft.svelte';
   import { intended, reportAction } from '../../lib/receipts/send';
   import { confirmOutward } from '../../lib/confirmOutward';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -37,7 +39,7 @@
   import DraftEditor from './DraftEditor.svelte';
   import StoryDesignsLine from './StoryDesignsLine.svelte';
   import ChildrenBoard from './ChildrenBoard.svelte';
-  import { escapeHtml, unescapeHtml } from '../../lib/html';
+  import { bodyImageIds, fillBodyImages } from './bodyImages';
   import JiraIssueSection from './JiraIssueSection.svelte';
   import { JiraIssue } from './jiraIssue.svelte';
 
@@ -86,12 +88,20 @@
   // body column, mirroring Jira's own inline-edit affordances).
   let editingTitle = $state(false);
   let titleDraft = $state('');
+  let titleSaving = $state(false);
+  let titleBase = $state(''); // the saved title the editor was opened from
+  /** The title was changed elsewhere while its editor is open. */
+  const titleChanged = $derived(editingTitle && !titleSaving && !!story && story.title !== titleBase);
   /** Inline validation for the title editor — Save stays disabled while empty. */
   const titleEmpty = $derived(!titleDraft.trim());
-  let titleSaving = $state(false);
+  let descBase = $state(''); // the saved text the editor was opened from
   let editingDesc = $state(false);
   let descDraft = $state('');
   let descSaving = $state(false);
+
+  // Typed text keeps a story that was deleted elsewhere on screen (ProductSync).
+  $effect(() => product.keepText(() => (editingTitle && titleDraft !== titleBase) || (editingDesc && descDraft !== descBase) ||
+    jira.editingField !== null || !!comment.text.trim() || !!tagInput.trim()));
 
   // Collapsible sections
   let collapsed = $state<Record<string, boolean>>({
@@ -122,17 +132,12 @@
   let lastResolvedInput = $state('');
   const draftKey = $derived(commentKey(story));
   const comment = $derived(JiraCommentDraft.open(draftKey));
-  let postingComment = $state(false);
+  const posting = usePosting();
 
   let publishDialogMode = $state<'story' | 'rfc' | null>(null);
 
   let tagInput = $state('');
   let tagSaving = $state(false);
-
-  /** Parse comma-separated tags string → deduplicated, trimmed, non-empty array. */
-  function parseTags(csv: string): string[] {
-    return [...new Set(csv.split(',').map((t) => t.trim()).filter(Boolean))];
-  }
 
   /** Join tag array back to canonical csv. */
   function joinTags(tags: string[]): string {
@@ -190,7 +195,7 @@
     descDraft = '';
     ++resolveSeq;
     collapsed = { details: false, links: false, development: true, comments: false, history: true, attachments: false };
-    postingComment = false;
+    posting.on = false;
     for (const url of createdObjectUrls) URL.revokeObjectURL(url);
     createdObjectUrls = [];
     attachmentUrls = {};
@@ -227,15 +232,8 @@
   });
 
   async function resolveAttachmentTokens(html: string, seq: number): Promise<void> {
-    // Match literal markdown image syntax `![alt](attachment:<id>)` in the HTML
-    // (renderMarkdown outputs these as-is since it doesn't handle image syntax).
-    const tokenRe = /!\[([^\]]*)\]\(attachment:([A-Za-z0-9]+)\)/g;
-    const matches: Array<{ full: string; alt: string; id: string }> = [];
-    let m: RegExpExecArray | null;
-    while ((m = tokenRe.exec(html)) !== null) {
-      matches.push({ full: m[0], alt: m[1], id: m[2] });
-    }
-    if (matches.length === 0) {
+    const ids = bodyImageIds(html);
+    if (ids.length === 0) {
       resolvedBody = html;
       return;
     }
@@ -243,7 +241,7 @@
     // overlapping passes and frees a blob that lands after a story switch).
     const urls: Record<string, string> = {};
     await Promise.all(
-      matches.map(async ({ id }) => {
+      ids.map(async (id) => {
         const url = await bodyAtts.load(id);
         if (url) urls[id] = url;
         else if (bodyAtts.errors[id]) console.warn('[OverviewTab] attachment token resolution failed', id, bodyAtts.errors[id]);
@@ -252,19 +250,7 @@
     // A newer pass (or a story switch) owns resolvedBody now: never let A's
     // body replace B's description.
     if (destroyed || seq !== resolveSeq) return;
-    // Replace each markdown image token with an <img> tag using the blob URL.
-    let out = html;
-    for (const { full, alt, id } of matches) {
-      const blobUrl = urls[id];
-      if (blobUrl) {
-        // `alt` comes from already-rendered HTML (entities escaped once):
-        // decode, then escape for the attribute — escaping again showed
-        // "&amp;amp;". A replacer function keeps `$&`/`$1` in alt literal.
-        const img = `<img class="body-attachment" alt="${escapeHtml(unescapeHtml(alt))}" src="${escapeHtml(blobUrl)}">`;
-        out = out.replace(full, () => img);
-      }
-    }
-    resolvedBody = out;
+    resolvedBody = fillBodyImages(html, urls);
   }
 
   // Status, assignee and the editmeta field editor live in jira/ (the
@@ -275,7 +261,7 @@
   // ── Title (summary) edit ──────────────────────────────────────────────────
   function beginEditTitle(): void {
     if (!story) return;
-    titleDraft = story.title;
+    titleDraft = titleBase = story.title;
     editingTitle = true;
   }
   function cancelEditTitle(): void {
@@ -321,7 +307,7 @@
 
   // ── Description edit ──────────────────────────────────────────────────────
   function beginEditDesc(): void {
-    descDraft = bodyMd;
+    descDraft = descBase = bodyMd;
     editingDesc = true;
   }
   function cancelEditDesc(): void {
@@ -403,6 +389,7 @@
     }
   }
 
+  $effect(() => product.onSync(() => (versionsLoaded ? product.loadVersions() : undefined)));
   let versionSeq = 0;
   async function selectVersion(vid: string): Promise<void> {
     const seq = ++versionSeq, s = story;
@@ -463,7 +450,7 @@
       who: `Everyone with access to ${key} in Jira; watchers are notified.`,
     });
     if (!ok || !onStory(s) || draft !== comment || draft.sending || draft.text.trim() !== body) return;
-    postingComment = true;
+    posting.on = true;
     try {
       await draft.submit(() => post(() => issues.addComment(s.account_id, key, body), () => onStory(s) && draft === comment));
       if (!onStory(s) || comment !== draft) return;
@@ -472,7 +459,7 @@
     } catch (e) {
       reportAction(e, 'Couldn’t post comment');
     } finally {
-      postingComment = false;
+      posting.on = false;
     }
   }
 
@@ -557,6 +544,7 @@
           </button>
           <button class="btn small" onclick={cancelEditTitle} disabled={titleSaving}>Cancel</button>
           {#if titleEmpty}<p class="title-err" id="ov-title-err">The title can’t be empty.</p>{/if}
+          {#if titleChanged}<ChangedElsewhere change="changed" noun="title" />{/if}
         </div>
       {:else if !isDraft}
         <!-- The page header already names the story; this row is the Jira
@@ -714,6 +702,7 @@
                   aria-label="Description (Markdown)"
                   onkeydown={(e) => { if (e.key === 'Escape') { e.preventDefault(); cancelEditDesc(); } }}
                 ></textarea>
+                {#if !descSaving && bodyMd !== descBase}<ChangedElsewhere change="changed" noun="description" />{/if}
                 <div class="desc-editor-actions">
                   <button class="btn small primary" onclick={saveDesc} disabled={descSaving} title="Overwrites the live Jira description — everyone with access sees it">
                     {descSaving ? 'Saving…' : `Save to ${story.source_key}`}
@@ -766,13 +755,13 @@
                   <!-- Add comment form -->
                   <div class="add-comment-form">
                     <textarea dir="auto"
-                      class="textarea comment-textarea"
+                      class="grow textarea comment-textarea"
                       bind:value={comment.text}
-                      rows={3}
+                      style:--min-rows={3}
                       aria-label="Comment"
                       placeholder="e.g. Should the limit also cover bonus funds?"
                       spellcheck="true"
-                      disabled={postingComment}
+                      disabled={posting.on}
                     ></textarea>
                     <div class="add-comment-row">
                       <button
@@ -1327,10 +1316,10 @@
     border-radius: var(--radius-s);
     color: var(--text);
     font-size: var(--fs-s);
-    padding: 4px 8px;
+    padding: 4px 8px; block-size: 26px;
     max-width: 280px;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
 

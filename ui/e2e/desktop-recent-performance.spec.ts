@@ -14,12 +14,14 @@ test('a local recording identifies a controlled frame stall and clears without e
   }, workspace);
   let writes = 0;
   let requests = 0;
+  // Reads repeat a 503 by themselves right after start: absent until Retry.
+  let absent = true;
   page.on('request', request => {
     if (request.url().includes('/api/v1/telemetry/') && request.method() !== 'GET') writes++;
   });
   await page.route('**/usage/metrics?minutes=1', route => {
     requests++;
-    if (requests === 1) return route.fulfill({ status: 503, json: { message: 'Simulated absence' } });
+    if (absent) return route.fulfill({ status: 503, json: { message: 'Simulated absence' } });
     return route.fulfill({ json: [{ ts: new Date().toISOString(), process_cpu_pct: 12, process_rss_mb: 96 }] });
   });
   await page.goto('/#/usage/otto');
@@ -32,7 +34,10 @@ test('a local recording identifies a controlled frame stall and clears without e
   await expect(start).toBeVisible();
   expect(requests).toBe(0);
   await start.press('Enter');
-  await panel.getByRole('button', { name: 'Retry' }).click();
+  const retry = panel.getByRole('button', { name: 'Retry' });
+  await expect(retry).toBeVisible();
+  absent = false;
+  await retry.click();
   await expect(panel).toContainText('96 MB RAM');
   await page.evaluate(() => { location.hash = '#/settings'; });
   await expect(page.getByRole('navigation', { name: 'Settings' })).toBeVisible();

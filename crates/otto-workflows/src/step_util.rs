@@ -337,6 +337,8 @@ pub enum StepNote {
     Resumed {
         answer: Option<String>,
         by: Option<Id>,
+        /// The runtime request it answered (`Attention::request_id`).
+        request_id: Option<Id>,
     },
     /// A person's verification or a consumed steering note (goal.md §2.4).
     Human(HumanEntry),
@@ -449,7 +451,11 @@ pub fn record(st: &mut NodeRunState, n: StepNote) -> bool {
             mark(st, StepPhase::NeedsYou);
             true
         }
-        StepNote::Resumed { answer, by } => {
+        StepNote::Resumed {
+            answer,
+            by,
+            request_id,
+        } => {
             let asked = st.attention.take();
             if let (Some(text), Some(a)) = (answer, asked) {
                 push_human(
@@ -463,6 +469,8 @@ pub fn record(st: &mut NodeRunState, n: StepNote) -> bool {
                         iteration: None,
                         by: by.unwrap_or_default(),
                         at: chrono::Utc::now(),
+                        request_id: request_id.or(a.request_id),
+                        delivered: None,
                     },
                 );
             }
@@ -898,6 +906,8 @@ mod tests {
             iteration,
             by: "Ann".into(),
             at: chrono::Utc::now(),
+            request_id: None,
+            delivered: None,
         }
     }
 

@@ -1030,6 +1030,19 @@ impl SessionsRepo {
         Ok(())
     }
 
+    /// Which of the CLIs' own session `ids` belong to a structured thread.
+    pub async fn native_threads(&self, ids: &[String]) -> Result<Vec<String>> {
+        let ids = serde_json::json!(ids).to_string();
+        sqlx::query_scalar(
+            "SELECT native_thread_id FROM agent_runtime_sessions \
+             WHERE native_thread_id > '' AND native_thread_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(ids)
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(dberr("find structured threads"))
+    }
+
     /// Replace object-valued top-level keys without exposing a missing-key
     /// intermediate state. Both merge patches belong to one atomic UPDATE.
     pub async fn replace_meta_keys(&self, id: &Id, patch: &serde_json::Value) -> Result<()> {

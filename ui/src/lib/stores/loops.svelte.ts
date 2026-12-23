@@ -32,10 +32,17 @@ class LoopsStore {
   listWs = $state('');
   private deletedDuringRead = new Set<string>();
   private listGeneration = 0;
+  private listRead: Promise<void> = Promise.resolve();
+  /** A change was announced while the list was loading: one read after it. */
+  private afterLoad: Promise<void> | null = null;
 
-  async loadList(workspaceId: string): Promise<void> {
+  loadList(workspaceId: string): Promise<void> {
+    return (this.listRead = this.readList(workspaceId));
+  }
+
+  private async readList(workspaceId: string): Promise<void> {
     // Another workspace's loops are not "stale data" for this one.
-    if (this.listWs !== workspaceId) { this.list = []; this.listError = null; }
+    if (this.listWs !== workspaceId) { this.list = []; this.listError = null; this.afterLoad = null; }
     const generation = ++this.listGeneration;
     this.deletedDuringRead.clear();
     this.listWs = workspaceId;
@@ -50,6 +57,46 @@ class LoopsStore {
       if (this.listWs === workspaceId && generation === this.listGeneration) this.listError = loadErrorText(e);
     } finally {
       if (this.listWs === workspaceId && generation === this.listGeneration) this.loadingList = false;
+    }
+  }
+
+  /** Re-read a list already on screen (deleted or continued elsewhere): no
+   *  loading state, and a failed read keeps what is shown. Resolves once the
+   *  list is newer than the call, so "is the open loop gone?" is asked of it. */
+  async refreshList(workspaceId: string): Promise<void> {
+    if (this.listWs !== workspaceId) return;
+    if (this.loadingList) {
+      if (!this.afterLoad) {
+        const next: Promise<void> = this.listRead.then(() => {
+          if (this.afterLoad === next) this.afterLoad = null;
+          return this.refreshList(workspaceId);
+        });
+        this.afterLoad = next;
+      }
+      return this.afterLoad;
+    }
+    this.deletedDuringRead.clear();
+    const generation = ++this.listGeneration;
+    try {
+      const list = await api.bg.get<GoalLoop[]>(`/workspaces/${encodeURIComponent(workspaceId)}/goal-loops`);
+      if (this.listWs !== workspaceId || generation !== this.listGeneration) return;
+      this.list = list.filter((l) => !this.deletedDuringRead.has(l.id));
+      this.listError = null;
+    } catch {
+      /* the next cue or a reconnect reads again */
+    }
+  }
+
+  /** The open loop changed elsewhere (continued as a goal): the same quiet read. */
+  async refreshDetail(): Promise<void> {
+    const id = this.detailId;
+    if (!id || this.loadingDetail) return;
+    const t = this.detailSeq.begin();
+    try {
+      const d = await api.bg.get<GoalLoopDetail>(`/goal-loops/${encodeURIComponent(id)}?summary=true`);
+      if (t.current) { this.detail = d; this.detailError = null; }
+    } catch {
+      /* what is shown stays */
     }
   }
 
@@ -117,7 +164,7 @@ class LoopsStore {
 
   async remove(id: string): Promise<void> {
     await api.del(`/goal-loops/${encodeURIComponent(id)}`);
-    if (this.loadingList) this.deletedDuringRead.add(id);
+    this.deletedDuringRead.add(id);
     this.list = this.list.filter((l) => l.id !== id);
     if (this.detailId === id) this.closeDetail();
   }

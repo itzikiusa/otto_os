@@ -13,6 +13,8 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { pollWhileVisible } from '../../lib/poll';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
+  import { keepRows } from '../../lib/quietRead';
   import { usePageActive } from '../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { buildKcatSnippet } from './cliSnippet';
@@ -157,6 +159,27 @@
   }
 
   let loadSeq = 0;
+  /** Topics created or deleted elsewhere: the list alone, nothing cleared. */
+  async function refreshList(): Promise<boolean> {
+    if (loading) return true;
+    const seq = loadSeq;
+    const clusterId = cluster.id;
+    try {
+      const t = await api.get<TopicSummary[]>(`/brokers/clusters/${encodeURIComponent(clusterId)}/topics`);
+      if (seq !== loadSeq || cluster.id !== clusterId || loading) return true;
+      topics = keepRows(topics, t, (x) => x.name);
+      loadError = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  $effect(() => {
+    void cluster.id;
+    // A topic opened over the list: read again on the way back, if due.
+    const p = untrack(() => pagePollWhileVisible(refreshList, { ms: 30_000, immediate: false }, () => isPageActive() && !selected));
+    return () => p.stop();
+  });
   function load() {
     const seq = ++loadSeq;
     const clusterId = cluster.id;
@@ -455,16 +478,16 @@
       </button>
       {#if !cluster.read_only && topics.length}
         <button class="btn small" onclick={() => (creating = !creating)} title="New topic">
-          <Icon name="plus" size={13} /> New
+          <Icon name="plus" size={13} /> New topic
         </button>
       {/if}
     </div>
 
     {#if creating && !cluster.read_only}
       <div class="create">
-        <input dir="ltr" bind:value={newName} placeholder="orders.events" aria-label="Topic name" />
-        <label title="Partitions">Parts <input type="number" min="1" bind:value={newParts} /></label>
-        <label title="Replication factor">RF <input type="number" min="1" bind:value={newRf} /></label>
+        <input class="new-name" dir="ltr" bind:value={newName} placeholder="orders.events" aria-label="Topic name" />
+        <label>Partitions <input type="number" min="1" bind:value={newParts} /></label>
+        <label title="How many brokers keep a copy; at most the number of brokers">Replication factor <input type="number" min="1" bind:value={newRf} /></label>
         <button
           class="btn primary small"
           onclick={createTopic}
@@ -626,7 +649,7 @@
   .search {
     width: 240px;
     padding: 6px 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
@@ -641,8 +664,9 @@
     white-space: nowrap;
   }
   .toolbar select {
+    height: 28px;
     padding: 4px 6px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
@@ -670,21 +694,26 @@
   }
   .create input {
     padding: 6px 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
     font-size: var(--fs-s);
   }
+  .create .new-name {
+    flex: 0 1 320px;
+    min-width: 160px;
+  }
   .create label {
-    font-size: var(--fs-xs);
+    white-space: nowrap;
+    font-size: var(--fs-s);
     color: var(--text-dim);
     display: flex;
     gap: 4px;
     align-items: center;
   }
   .create label input {
-    width: 52px;
+    width: 64px;
   }
   /* A guaranteed height: on a short viewport (a phone in landscape) the grid
      never collapses to a sliver — the topics column overflows into the brokers

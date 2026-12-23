@@ -1681,7 +1681,7 @@
           </tbody>
         </table>
         {#if filteredConfigs.length === 0}
-          <p class="muted pad">No config entries match the current filter.</p>
+          <p class="muted pad">{detail.configs.length ? 'No config entries match the current filter.' : 'The cluster returned no config for this topic.'}</p>
         {/if}
       </div>
     {/if}
@@ -1772,7 +1772,7 @@
             dir="ltr"
             bind:this={pValueEl}
             bind:value={pValue}
-            rows="6"
+            class="grow" style:--min-rows={8} style:--max-rows={24}
             placeholder={pValueBase64 ? 'base64-encoded bytes' : '{ "hello": "world" }'}
             aria-invalid={pValueErr ? 'true' : undefined}
             oninput={() => (pValueErr = null)}
@@ -1916,8 +1916,8 @@
   .cfg-search,
   .header-key,
   .header-val {
-    padding: 4px 6px;
-    border: 1px solid var(--border);
+    padding: 4px 6px; height: 26px;
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
@@ -2154,14 +2154,14 @@
   .field select,
   .field textarea {
     padding: 6px 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
     font-size: var(--fs-m);
     font-family: inherit;
   }
-  .field textarea { font-family: var(--font-mono); resize: vertical; }
+  .field textarea { font-family: var(--font-mono); resize: vertical; } .field select { height: 30px; }
   .mono { font-family: var(--font-mono); }
   .muted { color: var(--text-dim); }
   .small { font-size: var(--fs-xs); }

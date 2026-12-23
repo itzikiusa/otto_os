@@ -26,8 +26,14 @@
   // in browser persistence; switching projects preserves each status map too.
   const drafts = new Map();
   let captureActive = () => {};
+  let followActive = () => {};
+  let saves = 0; // writes made here: a status asked for before one says nothing about the form
   TP.views.settings = {
-    capture() { captureActive(); captureActive = () => {}; },
+    capture() { captureActive(); captureActive = followActive = () => {}; },
+    get saves() { return saves; },
+    /** The sidecar's settings mark, from a status asked for when `saves` was `asked`.
+     *  A form is never replaced: it says that another window saved. */
+    follow(saved, asked) { if (asked === saves) followActive(saved); },
     render(host, { app }) {
       const first = app.selected[0] || '';
       const account = app.account;
@@ -43,7 +49,8 @@
         delete draft.acknowledgedRevision;
       }
       drafts.set(account, draft);
-      let config, peopleResp, repos, statuses;
+      const empty = () => { draft.controls = {}; draft.timeOff = {}; draft.workers = null; };
+      let config, peopleResp, repos, statuses, mark;
       let people = {};
       const workerRow = (w) => `<div class="form-grid wk-row">
               <label class="field"><span>Provider</span><select class="wk-provider">${app.providers.map((p) => `<option ${w.provider === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select></label>
@@ -54,6 +61,10 @@
         sub: 'Status-map, workweek, timezone and people edits recompute instantly from stored data — no rescan needed.',
         skeletonLines: 10,
         load: async () => {
+          // Asked first: a save in between is then noticed, not missed.
+          mark = (await api(`/scan/status?account=${encodeURIComponent(account)}`).catch(() => ({}))).saved;
+          if (!Object.keys(draft.controls).length) draft.saved = undefined;
+          draft.saved ??= mark;
           [config, peopleResp, repos, statuses] = await Promise.all([
             api('/config'),
             api(`/people?account=${encodeURIComponent(account)}`),
@@ -146,12 +157,28 @@
             <fieldset><legend>Status → phase${first ? ` (${esc(first)})` : ''}</legend>
               ${(statuses || []).length ? `<div class="form-grid">${statuses.map((st, i) => field(`${st.name}${st.category ? ` · ${st.category}` : ''}`, `<select class="st-map" id="st-${i}" data-status="${esc(st.name)}">${(config._phase_values || ['design', 'implementation', 'waiting', 'excluded']).map((p) => `<option ${(map[st.name] || st.mapped) === p ? 'selected' : ''}>${p}</option>`).join('')}</select>`)).join('')}</div>` : '<p class="dim">Couldn’t load the project’s statuses.</p>'}
             </fieldset>
-            <div class="form-actions"><button type="button" class="primary" id="save-config">Save settings</button></div>`;
+            <div class="form-actions"><button type="button" class="primary" id="save-config">Save settings</button><span class="dim small" id="saved-elsewhere" role="status"></span></div>`;
         },
         after(body, rerun) {
           if (!body.isConnected || app.account !== account) return;
           const key = (el) => el.classList.contains('st-map') ? `status:${first}:${el.dataset.status}`
             : el.classList.contains('fr-cb') ? `repo:${el.value}` : el.id;
+          const live = () => drafts.get(account) === draft && body.isConnected && Boolean(body.querySelector('#save-config'));
+          const read = () => {
+            const controls = {};
+            for (const el of body.querySelectorAll('input, select, textarea')) {
+              const k = key(el);
+              if (k) controls[k] = el.type === 'checkbox' ? el.checked : el.value;
+            }
+            return {
+              controls,
+              timeOff: Object.fromEntries(Object.entries(people).map(([id, p]) => [id, JSON.parse(JSON.stringify(p.time_off || []))])),
+              workers: [...body.querySelectorAll('.wk-row')].map((r) => ({ provider: r.querySelector('.wk-provider').value, model: r.querySelector('.wk-model').value })),
+            };
+          };
+          const kept = Object.keys(draft.controls).length > 0;
+          const loaded = JSON.stringify(read());
+          const edited = () => kept || JSON.stringify(read()) !== loaded;
           if (draft.workers) body.querySelector('#workers').innerHTML = draft.workers.map(workerRow).join('');
           for (const el of body.querySelectorAll('input, select, textarea')) {
             const k = key(el);
@@ -160,20 +187,44 @@
             else el.value = draft.controls[k];
           }
           const capture = () => {
-            if (drafts.get(account) !== draft || !body.isConnected || !body.querySelector('#save-config')) return;
+            if (!live()) return;
             const before = JSON.stringify([draft.controls, draft.timeOff, draft.workers]);
-            for (const el of body.querySelectorAll('input, select, textarea')) {
-              const k = key(el);
-              if (k) draft.controls[k] = el.type === 'checkbox' ? el.checked : el.value;
-            }
-            draft.timeOff = Object.fromEntries(Object.entries(people).map(([id, p]) => [id, JSON.parse(JSON.stringify(p.time_off || []))]));
-            draft.workers = [...body.querySelectorAll('.wk-row')].map((r) => ({ provider: r.querySelector('.wk-provider').value, model: r.querySelector('.wk-model').value }));
+            const { controls, timeOff, workers } = read();
+            Object.assign(draft.controls, controls);
+            Object.assign(draft, { timeOff, workers });
             if (before !== JSON.stringify([draft.controls, draft.timeOff, draft.workers])) draft.revision++;
           };
-          captureActive = capture;
+          /** Leaving the form: a draft is kept only for edits, so an untouched
+           *  form shows the saved settings when it comes back. */
+          const leave = () => {
+            capture();
+            if (live() && !draft.saving && !edited()) empty();
+          };
+          captureActive = leave;
+          followActive = (saved) => {
+            if (!saved || draft.saving || !live()) return;
+            draft.saved ??= saved;
+            const note = body.querySelector('#saved-elsewhere');
+            const stale = draft.saved !== saved;
+            if (stale === Boolean(note.innerHTML)) return;
+            note.innerHTML = stale
+              ? 'Settings were saved in another window. What you typed here is kept; saving replaces those changes. <button type="button" class="compact" id="show-saved">Show saved version</button>'
+              : '';
+          };
+          body.querySelector('#saved-elsewhere').onclick = async (e) => {
+            if (!e.target.closest('#show-saved')) return;
+            if (edited()) {
+              const ok = await confirmer.ask({ title: 'Discard your edits?', message: 'The form shows the saved settings again. What you typed here is lost.', confirmLabel: 'Discard edits', danger: true });
+              if (!ok) return;
+            }
+            if (!live() || draft.saving) return;
+            empty();
+            rerun();
+          };
           body.oninput = capture;
           body.onchange = capture;
           body.querySelector('#save-config').disabled = draft.saving;
+          followActive(mark);
           body.querySelector('#sum-wrap').hidden = body.querySelector('#cfg-est-mode').value !== 'consensus';
           // Deep link from another view (e.g. DORA "not available" → deploy tags).
           if (app.settingsFocus) {
@@ -227,7 +278,7 @@
               try {
                 const r = await post('/people/seed', { account, project: first });
                 toast(`${r.added} people added from Jira.`, 'success');
-                capture();
+                leave();
                 if (app.account !== account || !body.isConnected) return;
                 await app.refreshPeople();
                 rerun();
@@ -304,9 +355,12 @@
             const btn = q('#save-config');
             draft.saving = true;
             btn.disabled = true;
+            // What this form saves is not "another window".
+            const own = () => { saves++; draft.saved = undefined; };
             try {
-              if (Object.keys(pp).length) await put('/people', { account, people: pp });
+              if (Object.keys(pp).length) { await put('/people', { account, people: pp }); own(); }
               const saved = await put('/config', cfg);
+              own();
               // A completion only acknowledges the submitted revision. Newer
               // edits, even in a remounted form, remain this account's draft.
               capture();

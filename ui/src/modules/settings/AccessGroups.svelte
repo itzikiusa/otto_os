@@ -20,6 +20,8 @@
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
+  import { usePageLiveQuery } from '../../lib/pagePoll.svelte';
   let groups = $state.raw<AccessGroup[]>([]),
     roles = $state.raw<AccessRole[]>([]),
     users = $state.raw<User[]>([]);
@@ -99,6 +101,73 @@
   function load() {
     return Promise.all([loadInventory('groups'), loadInventory('presets')]);
   }
+  /** What another window did to the open item while it has typed edits. */
+  let newer = $state<Record<Inventory, '' | 'changed' | 'deleted'>>({ groups: '', presets: '' });
+  let missed = false;
+  /** Rules changed elsewhere: read the lists again with no loading state. An
+   *  untouched form follows the saved item; typed edits stay and say so. */
+  async function refresh(): Promise<boolean> {
+    if (!auth.isRoot || destroyed) return true;
+    if (busy) { missed = true; return true; } // read when the save is done
+    if (pending.groups || pending.presets) return true;
+    const [g, p, m] = [loadGeneration.groups, loadGeneration.presets, membershipGeneration];
+    const open = selected?.id;
+    try {
+      const [nextGroups, nextUsers, nextRoles, nextMembers] = await Promise.all([
+        accessApi.groups(), api.get<User[]>('/users'), accessApi.roles(),
+        // A group that is gone has no members to read; the list says so.
+        open ? accessApi.members(open).catch(() => null) : null,
+      ]);
+      if (destroyed || g !== loadGeneration.groups || p !== loadGeneration.presets) return true;
+      if (busy) { missed = true; return true; }
+      users = nextUsers;
+      refreshGroups(nextGroups);
+      refreshRoles(nextRoles);
+      if (nextMembers && m === membershipGeneration && selected?.id === open) {
+        members = nextMembers;
+        if (members.includes(memberId)) memberId = '';
+      }
+      failures.groups = failures.presets = '';
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function refreshGroups(next: AccessGroup[]) {
+    const was = selected;
+    const kept = groupDirty;
+    groups = next;
+    if (!was) return;
+    const now = next.find((x) => x.id === was.id);
+    if (!now) {
+      if (kept) { membershipGeneration++; selected = null; members = []; newer.groups = 'deleted'; }
+      else if (next[0]) void selectGroup(next[0]);
+      else newGroup();
+      return;
+    }
+    selected = now;
+    if (now.name === was.name && (now.description ?? '') === (was.description ?? '')) return;
+    if (kept) { newer.groups = 'changed'; return; }
+    name = now.name;
+    description = now.description ?? '';
+  }
+  function refreshRoles(next: AccessRole[]) {
+    const was = savedRole;
+    const kept = roleDirty;
+    roles = next;
+    if (!was) return;
+    const now = next.find((x) => x.id === was.id);
+    if (now && JSON.stringify(now) === JSON.stringify(was)) return;
+    if (!kept) editRole(now ?? next[0]);
+    else if (now) newer.presets = 'changed';
+    else { roleId = ''; newer.presets = 'deleted'; }
+  }
+  /** Drop the typed edits for what is saved now. */
+  function showSaved() {
+    if (tab === 'presets') { editRole(savedRole); return; }
+    if (selected) void selectGroup(selected);
+  }
+  usePageLiveQuery({ run: refresh, on: ['resource_access_changed'], fallbackMs: 60_000 });
   onMount(() => {
     if (auth.isRoot) void load();
   });
@@ -148,6 +217,7 @@
   async function selectGroup(group: AccessGroup) {
     const generation = ++membershipGeneration;
     selected = group;
+    newer.groups = '';
     error = '';
     name = group.name;
     description = group.description ?? '';
@@ -163,6 +233,7 @@
   function newGroup() {
     membershipGeneration++;
     error = '';
+    newer.groups = '';
     selected = null;
     name = '';
     description = '';
@@ -181,6 +252,7 @@
       if (!(typeof destroyed === 'boolean' && destroyed)) error = `Couldn’t ${what}. ${loadErrorText(e)}`;
     } finally {
       busy = false;
+      if (missed) { missed = false; void refresh(); }
     }
   }
   async function saveGroup() {
@@ -233,6 +305,7 @@
     });
   }
   function editRole(role?: AccessRole) {
+    newer.presets = '';
     roleId = role?.id ?? '';
     roleName = role?.name ?? '';
     roleDescription = role?.description ?? '';
@@ -328,15 +401,16 @@
           </ListPane>
         {/snippet}
         <div class="ag-content">
+          {#if newer.groups}<SavedElsewhere what="This group" deleted={newer.groups === 'deleted'} disabled={busy} onshow={showSaved} />{/if}
           <section class="access-groups" aria-label="Groups">
             <SectionIntro>
               Groups grant access to resources for users with page access in <strong>Settings → Users</strong>.
             </SectionIntro>
             {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>{/if}
-        <fieldset disabled={busy} class="detail">
-          <legend class="detail-title">{selected ? selected.name : 'New group'}</legend>
+        <fieldset disabled={busy} class="detail" aria-labelledby="ag-title">
+          <h3 class="detail-title" id="ag-title">{selected ? selected.name : 'New group'}</h3>
           <div class="field"><label for="ag-name">Group name</label><input dir="auto" id="ag-name" class="input" bind:value={name} maxlength="120" placeholder="Database readers" /></div>
-          <div class="field"><label for="ag-desc">Description</label><textarea dir="auto" id="ag-desc" class="input" bind:value={description} rows="2" placeholder="Read-only access to production databases"></textarea></div>
+          <div class="field"><label for="ag-desc">Description</label><textarea dir="auto" id="ag-desc" class="grow input" bind:value={description} style:--min-rows={2} placeholder="Read-only access to production databases"></textarea></div>
           <div class="actions">
             {#if selected}<button class="btn small danger" onclick={removeGroup}><Icon name="trash" size={12} /> Delete group…</button>{/if}
             <span class="grow"></span>
@@ -403,15 +477,16 @@
           </ListPane>
         {/snippet}
         <div class="ag-content">
+          {#if newer.presets}<SavedElsewhere what="This preset" deleted={newer.presets === 'deleted'} disabled={busy} onshow={showSaved} />{/if}
           <section class="access-groups" aria-label="Role presets">
             <p class="hint">
               Copy a reusable set of operations into a resource rule. Editing a preset does not change existing rules.
             </p>
             {#if error}<p class="error" use:announceShown={{ text: error, assertive: true }}><Icon name="warning" size={12} /> {error}</p>{/if}
-        <fieldset disabled={busy} class="detail">
-          <legend class="detail-title">{roleId ? roleName || 'Preset' : 'New preset'}</legend>
+        <fieldset disabled={busy} class="detail" aria-labelledby="rp-title">
+          <h3 class="detail-title" id="rp-title">{roleId ? roleName || 'Preset' : 'New preset'}</h3>
           <div class="field"><label for="rp-name">Preset name</label><input dir="auto" id="rp-name" class="input" bind:value={roleName} maxlength="120" placeholder="Read-only analyst" /></div>
-          <div class="field"><label for="rp-desc">Preset description</label><textarea dir="auto" id="rp-desc" class="input" bind:value={roleDescription} rows="2"></textarea></div>
+          <div class="field"><label for="rp-desc">Preset description</label><textarea dir="auto" id="rp-desc" class="grow input" bind:value={roleDescription} style:--min-rows={2}></textarea></div>
           <div class="field"><label for="rp-kind">Resource type</label><select
               id="rp-kind"
               class="input"
@@ -486,6 +561,7 @@
     max-width: var(--settings-col);
   }
   .count {
+    margin-inline-start: 4px;
     color: var(--text-dim);
     font-variant-numeric: tabular-nums;
   }
@@ -519,25 +595,14 @@
     border-radius: var(--radius-m);
     background: var(--surface);
   }
-  /* Floated so the legend is an ordinary flex item inside the fieldset box
-     (not drawn on its border); inline-start keeps it right in RTL. */
   .detail-title {
-    float: inline-start;
-    inline-size: 100%;
-    padding: 0;
     margin: 0;
-    margin-block-end: 2px;
     font-size: var(--fs-m);
     font-weight: 600;
-  }
-  .detail-title + * {
-    clear: both;
+    overflow-wrap: anywhere;
   }
   .detail .field {
     margin: 0;
-  }
-  textarea {
-    resize: vertical;
   }
   .actions {
     display: flex;
@@ -545,7 +610,7 @@
     align-items: flex-end;
     flex-wrap: wrap;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
     min-width: 0;
   }

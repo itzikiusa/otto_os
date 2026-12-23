@@ -18,10 +18,10 @@ test('a hidden workspace request cannot close a later dialog or change the page'
   await expect(add).toBeVisible();
   await page.getByTestId('nav-ws-switcher').click();
   await page.getByText('Add workspace…', { exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Add Workspace' });
+  const dialog = page.getByRole('dialog', { name: 'Add workspace' });
   try {
     await dialog.getByLabel('Project directory').fill(workspace.root_path);
-    await dialog.getByRole('button', { name: 'Create Workspace' }).click();
+    await dialog.getByRole('button', { name: 'Create workspace' }).click();
     await dialog.getByRole('button', { name: 'Hide', exact: true }).click();
     await expect(dialog).toBeHidden();
     await add.click();
@@ -53,10 +53,10 @@ for (const action of ['Hide', 'Escape', 'move focus', 'leave page']) {
     const add = center.getByRole('button', { name: 'Add workspace', exact: true });
     const switcher = page.getByTestId('nav-ws-switcher');
     await add.click();
-    const dialog = page.getByRole('dialog', { name: 'Add Workspace' });
+    const dialog = page.getByRole('dialog', { name: 'Add workspace' });
     try {
       await dialog.getByLabel('Project directory').fill(workspace.root_path);
-      await dialog.getByRole('button', { name: 'Create Workspace' }).press('Enter');
+      await dialog.getByRole('button', { name: 'Create workspace' }).press('Enter');
       const busy = dialog.getByRole('button', { name: 'Creating…' });
       await expect(busy).toBeDisabled();
       await expect.poll(() => creates).toBe(1);
@@ -104,9 +104,9 @@ for (const route of ['connections', 'database']) {
     await page.goto(`/#/${route}`);
     const center = page.locator('#app-content');
     await center.getByRole('button', { name: 'Add workspace', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: 'Add Workspace' });
+    const dialog = page.getByRole('dialog', { name: 'Add workspace' });
     await dialog.getByLabel('Project directory').fill(workspace.root_path);
-    await dialog.getByRole('button', { name: 'Create Workspace' }).click();
+    await dialog.getByRole('button', { name: 'Create workspace' }).click();
     await expect(dialog).toBeHidden();
     // The empty database workbench already opens the connection library.
     await expect(page).toHaveURL(/#\/connections$/);
@@ -141,7 +141,7 @@ for (const route of ['connections', 'database', 'api']) {
       const folder = process.env.OTTO_E2E_SHOTS;
       if (folder) await page.screenshot({ path: `${folder}/${info.project.name}-${route}-${width}.png`, animations: 'disabled' });
       await add.click();
-      const dialog = page.getByRole('dialog', { name: 'Add Workspace' });
+      const dialog = page.getByRole('dialog', { name: 'Add workspace' });
       await expect(dialog).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(dialog).toBeHidden();

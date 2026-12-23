@@ -13,7 +13,7 @@ const account = (key: string) => key ? 'Work' : 'Default login';
 
 test('every supported CLI names its real protocol and preserves unfamiliar levels', () => {
   assert.deepEqual(Object.keys(TRANSPORT).sort(), [...RUNTIME_PROVIDERS].sort());
-  assert.deepEqual(RUNTIME_PROVIDERS.filter(p => TRANSPORT[p] === 'ACP').sort(), ['agy', 'gemini', 'grok', 'muse', 'opencode']);
+  assert.deepEqual(RUNTIME_PROVIDERS.filter(p => TRANSPORT[p] === 'ACP').sort(), ['agy', 'grok', 'muse', 'opencode']);
   assert.equal(effortName('none'), 'Off');
   assert.equal(effortName('minimal'), 'Minimal');
   assert.equal(effortName('adaptive'), 'adaptive');
@@ -54,7 +54,7 @@ test('setup follows the latest turn until pinned and never substitutes a newer t
 });
 
 test('only the first message can confirm delivery of the recorded turn inputs', () => {
-  const input = { provider: 'gemini', access_mode: 'approval-required', plan: true, workspace_text: true,
+  const input = { provider: 'muse', access_mode: 'approval-required', plan: true, workspace_text: true,
     history_handoff: true, delegation_instructions: true };
   const turn = { id: 'first', input } as ProviderTurn;
   const item = { id: 'first:user', turn_id: 'first', type: 'user_message', status: 'pending' } as TurnItem;

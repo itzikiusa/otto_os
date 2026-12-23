@@ -5,6 +5,7 @@ import { formatDateTime, getCollator, getDateTimeFormat } from '../../../lib/int
 
 import { collectWork, type WorkNotice } from '../../../lib/workAttention.ts';
 import { describe as describeReceipt, outcomes as receiptOutcomes, verbs as receiptVerbs, type Receipt } from '../../../lib/receipts/model.ts';
+import { idleWord } from '../../../lib/status.ts';
 import { linkIdentity, type TaskLink, type WorkspaceTask } from '../../../lib/workspaceTasks.ts';
 import type { History } from '../../../lib/recentHistory.ts';
 import type {
@@ -25,13 +26,15 @@ export interface TimelineScope { user: string; workspace: string }
 export type TimelineWindow = '24h' | '7d' | '30d' | 'all';
 export type TimelineSourceKind = 'session' | 'conversation' | 'workflow' | 'git' | 'pr' | 'review' | 'task' | 'receipt' | 'notice';
 export type TimelineActorKind = 'person' | 'agent' | 'system';
-export type TimelineSourceId = 'sessions' | 'workflows' | 'git' | 'prs' | 'notices';
+export type TimelineSourceId = 'sessions' | 'workflows' | 'git' | 'prs' | 'notices' | 'receipts';
 
 export interface TimelineSourceStatus {
   id: TimelineSourceId;
   label: string;
   status: 'ok' | 'error' | 'disabled';
   detail?: string;
+  /** Something couldn't be read (an `error` can also be a note about limits). */
+  failed?: boolean;
 }
 
 export type TimelineTarget =
@@ -215,7 +218,7 @@ export function buildTimeline(input: TimelineInput): TimelineBuildResult {
       const tasks = tasksByEntity.get(`session:${s.id}`) ?? [];
       const status = s.status;
       const action = status === 'reconnectable' ? 'Can reconnect' : s.live === false || status === 'exited' ? 'Stopped' : status === 'working' ? 'Working'
-        : status === 'idle' ? 'Idle' : 'Running';
+        : status === 'idle' ? (s.waiting ? 'Needs you' : idleWord(s.status_source)) : 'Running';
       mergeEvent(map, {
         id: `session:${s.id}`,
         workspaceId: wsId,

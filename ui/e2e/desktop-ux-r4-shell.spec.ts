@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedShellSession } from './seed';
-import { expectNoHorizontalOverflow } from './helpers';
+import { expectNoHorizontalOverflow, openRightPanelTab } from './helpers';
 
 test.use({ serviceWorkers: 'block', viewport: { width: 1440, height: 900 }, contextOptions: { reducedMotion: 'reduce' } });
 let workspaceId = '', sessionId = '';
@@ -54,7 +54,7 @@ test('terminal zoom changes the readable narrow grid and reset restores automati
   } })).json();
   await ctx.dispose();
   await boot(page);
-  await page.getByRole('button', { name: 'Collapse panel', exact: true }).click();
+  await page.getByRole('button', { name: 'Side panel', exact: true, expanded: true }).click();
   await page.goto(`/#/agents/${session.id}`);
   // A narrow terminal: two panes side by side (⌘D; the in-pane Split view is
   // retired). The font controls are the zoom keys in a focused terminal (the
@@ -275,7 +275,7 @@ test('a real restarted PTY epoch replaces a held old-process selection', async (
     });
   });
   await boot(page);
-  await page.getByRole('button', { name: 'Collapse panel', exact: true }).click();
+  await page.getByRole('button', { name: 'Side panel', exact: true, expanded: true }).click();
   await page.goto(`/#/agents/${id}`);
   await expect.poll(() => epochs.length).toBeGreaterThan(0);
   await page.waitForTimeout(1500); // settle the initial geometry before selecting output
@@ -298,7 +298,7 @@ test('a real restarted PTY epoch replaces a held old-process selection', async (
 
 test('phone terminal zoom starts at the rendered readability floor', async ({ page }, info) => {
   await boot(page);
-  await page.getByRole('button', { name: 'Collapse panel', exact: true }).click();
+  await page.getByRole('button', { name: 'Side panel', exact: true, expanded: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   const size = () => page.locator('.term-host').evaluate(el => parseFloat(getComputedStyle(el.querySelector('.xterm-rows')!).fontSize));
   await expect.poll(size).toBe(15);
@@ -399,7 +399,7 @@ test('mounted Activity and Outputs watchers merge late GET snapshots with in-fli
   await expect(page.locator('.rpanel').getByText('2/2', { exact: true })).toBeVisible();
   await expect(page.locator('.rpanel').getByText('Recovered trail after WS gap', { exact: true })).toBeVisible();
 
-  await page.locator('.rstrip').getByRole('button', { name: 'Outputs', exact: true }).click();
+  await openRightPanelTab(page, 'Outputs');
   await expect.poll(() => artifactReads).toBe(1);
   send(JSON.stringify({ type: 'artifact_added', workspace_id: workspaceId, session_id: sessionId, artifact: deltaArt }));
   await expect(page.locator('.rpanel').getByRole('option').filter({ hasText: 'In-flight WS delta report' })).toBeVisible();
@@ -415,6 +415,6 @@ test('mounted Activity and Outputs watchers merge late GET snapshots with in-fli
   expect(trailReads).toBe(2);
   expect(taskReads).toBe(2);
 
-  await page.locator('.rstrip').getByRole('button', { name: 'Activity', exact: true }).click();
+  await openRightPanelTab(page, 'Activity');
   await expect.poll(() => trailReads === 3 && taskReads === 3).toBe(true);
 });

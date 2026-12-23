@@ -151,7 +151,7 @@
     if (!ok || contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed) || busyId || pruning) return;
     busyId = img.id;
     try {
-      await containersApi.removeImage(img.id, { force: img.in_use });
+      await containersApi.removeImage(img.id, { force: img.in_use, expectedEngine: startContext });
       if (contextKey !== startContext || (typeof destroyed === 'boolean' && destroyed)) return;
       toasts.success('Image removed', label);
       onrefresh();

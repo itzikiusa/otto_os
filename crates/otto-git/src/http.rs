@@ -20,8 +20,8 @@ use otto_core::api::{
     UpdateGitAccountReq, UpdatePrReq, UpdateRepoReq, WorktreeInfo,
 };
 use otto_core::auth::{authorize_owner, AuthUser, RoleChecker};
-use otto_core::domain::{GitAccount, GitProviderKind, Repo, WorkspaceRole};
-use otto_core::event::Event;
+use otto_core::domain::{GitAccount, GitProviderKind, Repo, User, WorkspaceRole};
+use otto_core::event::{Event, ResourceOp};
 use otto_core::keyed_lock::KeyedLocks;
 use otto_core::secrets::SecretStore;
 use otto_core::{new_id, Error, Id, Result};
@@ -940,8 +940,11 @@ async fn update_account(
         account.token_ref.clone()
     };
 
-    // token_expires_at: present → set; absent (None) → keep current.
-    let token_expires_at = req.token_expires_at.or(account.token_expires_at);
+    // token_expires_at: absent → keep current; `null` → clear; a value → set.
+    let token_expires_at = match req.token_expires_at {
+        None => account.token_expires_at,
+        Some(next) => next,
+    };
 
     let updated = s
         .store()
@@ -1234,8 +1237,45 @@ async fn detect_repo(
         clone_dir: None,
     };
     let mut repo = register_repo(&s, &user, &ws_id, &top, &add).await?;
+    // Announced here, not in `RESOURCE_RULES`: most detects find a known repo.
+    // A folder registered in another workspace comes back as that row.
+    if repo.workspace_id == ws_id {
+        announce_repo(&s, ResourceOp::Created, &repo.workspace_id, &repo.id);
+    }
     fill_forge(&mut repo);
     Ok(Json(repo))
+}
+
+/// A repo row the daemon itself added or removed (the routes that always write
+/// one are announced by `otto_sessions::live_resources`).
+fn announce_repo(s: &Arc<dyn GitCtx>, op: ResourceOp, workspace_id: &Id, repo_id: &Id) {
+    let _ = s.events().send(Event::ResourceChanged {
+        kind: "repo".into(),
+        op,
+        workspace_id: Some(workspace_id.clone()),
+        id: Some(repo_id.clone()),
+        user_id: None,
+        origin: None,
+    });
+}
+
+/// Register the work tree holding `path` in workspace `ws_id` (idempotent:
+/// what `POST /workspaces/{id}/repos` with a `path` does). The caller has
+/// checked that `user` may add repositories there.
+pub async fn register_local_repo(
+    s: &dyn GitCtx,
+    user: &User,
+    ws_id: &Id,
+    path: &str,
+) -> Result<Repo> {
+    let req = AddRepoReq {
+        path: Some(path.into()),
+        clone_url: None,
+        name: None,
+        git_account_id: None,
+        clone_dir: None,
+    };
+    register_repo(s, &AuthUser(user.clone()), ws_id, path, &req).await
 }
 
 async fn register_repo(
@@ -1402,6 +1442,7 @@ async fn clone_into_workspace(
     let task_url = url.to_string();
     let task_name = name.clone();
     let task_repo_id = repo.id.clone();
+    let task_ws_id = repo.workspace_id.clone();
     tokio::spawn(async move {
         // Display URL only — strip any user:pass@ a caller may have embedded so
         // it isn't echoed into the notice/log (the real URL still drives clone).
@@ -1434,8 +1475,10 @@ async fn clone_into_workspace(
                 // created on failure) — unregister it so failed attempts don't
                 // pile up as dead entries in the repo list. Files untouched;
                 // if the dest somehow exists, keep the row.
-                if tokio::fs::metadata(&dest).await.is_err() {
-                    let _ = task_state.store().delete_repo(&task_repo_id).await;
+                if tokio::fs::metadata(&dest).await.is_err()
+                    && task_state.store().delete_repo(&task_repo_id).await.is_ok()
+                {
+                    announce_repo(&task_state, ResourceOp::Deleted, &task_ws_id, &task_repo_id);
                 }
             }
         }

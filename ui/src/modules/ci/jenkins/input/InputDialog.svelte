@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../../lib/eachKeys';
   // Answering a build's input step (design ci-redesign §5, mockups 2 / phone 4).
   // What is being approved comes first, then the step's own fields, then the
   // production gate. Proceed and Abort both confirm and name the Jenkins user
@@ -197,14 +198,14 @@
                   <button type="button" class="opt" aria-pressed={values[p.name] === false} disabled={busy} onclick={() => (values[p.name] = false)}>No</button>
                 </div>
               {:else if p.kind === 'multi_select'}
-                {#each p.choices ?? [] as c (c)}
+                {#each p.choices ?? [] as c, ci (keyAt(c, ci))}
                   <label class="jk-irow">
                     <input type="checkbox" disabled={busy} checked={(values[p.name] as string[] | undefined)?.includes(c)} onchange={(e) => toggle(p.name, c, e.currentTarget.checked)} />
                     <span>{c}</span>
                   </label>
                 {/each}
               {:else if p.kind === 'radio'}
-                {#each p.choices ?? [] as c (c)}
+                {#each p.choices ?? [] as c, ci (keyAt(c, ci))}
                   <label class="jk-irow">
                     <input type="radio" name={id} value={c} disabled={busy} bind:group={values[p.name]} />
                     <span>{c}</span>
@@ -212,10 +213,10 @@
                 {/each}
               {:else if p.kind === 'choice'}
                 <select {id} class="input" disabled={busy} bind:value={values[p.name]}>
-                  {#each p.choices ?? [] as c (c)}<option value={c}>{c}</option>{/each}
+                  {#each p.choices ?? [] as c, ci (keyAt(c, ci))}<option value={c}>{c}</option>{/each}
                 </select>
               {:else if p.kind === 'text'}
-                <textarea {id} class="input mono ta" rows="4" dir="auto" disabled={busy} bind:value={values[p.name]}></textarea>
+                <textarea {id} class="input mono grow" style:--min-rows={5} dir="auto" disabled={busy} bind:value={values[p.name]}></textarea>
               {:else}
                 <input
                   {id}
@@ -289,6 +290,7 @@
     overflow-wrap: anywhere;
   }
   .field {
+    margin: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -331,10 +333,6 @@
   .ro {
     font-size: var(--fs-s);
     overflow-wrap: anywhere;
-  }
-  .ta {
-    height: auto;
-    padding-block: 4px;
   }
   .note,
   .prod {

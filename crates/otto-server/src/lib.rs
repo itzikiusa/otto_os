@@ -42,6 +42,7 @@ pub mod goals;
 pub mod host_guard;
 pub mod improve_channels;
 pub mod k8s_monitor_scheduler;
+mod live_cues;
 pub mod live_events;
 pub mod login_throttle;
 pub mod lsp;
@@ -172,7 +173,13 @@ pub fn build_router_with_assets(
     // workspace must not reach the workspace-scoped families the module routers
     // mount either (connections, db, vault, memory, swarm, …), so it has to wrap
     // the whole protected router, not just the core routes.
+    // Innermost: a 2xx write on a listed resource's route emits
+    // `resource_changed` (otto-sessions `live_resources.rs`; needs MatchedPath).
     let protected = protected
+        .route_layer(axum::middleware::from_fn_with_state(
+            ctx.events.clone(),
+            otto_sessions::live_resources::notify_resource_changes,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             ctx.clone(),
             feature_guard::feature_guard::<ServerCtx>,
@@ -278,6 +285,7 @@ fn cors_layer() -> CorsLayer {
             header::CONTENT_TYPE,
             // Agent UI control: result/progress POSTs name the window (socket) sent to.
             header::HeaderName::from_static("x-otto-ui-conn"),
+            header::HeaderName::from_static(otto_sessions::live_resources::ORIGIN_HEADER),
             // Conditional list reads (k8s resources: an unchanged list is a 304).
             header::IF_NONE_MATCH,
             header::HeaderName::from_static("traceparent"),

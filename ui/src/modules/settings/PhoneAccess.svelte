@@ -25,6 +25,8 @@
   import { setToken } from '../../lib/api/client';
   import { plural } from '../../lib/plural';
   import { copyWithToast } from '../../lib/clipboard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { usePagePoll } from '../../lib/pagePoll.svelte';
 
   let status = $state<PhoneAccessStatus | null>(null);
   let loading = $state(true);
@@ -97,6 +99,23 @@
   $effect(() => {
     void load();
   });
+
+  /** Read both again in the background: no loading state, a failed read keeps
+   *  what is shown, and a change made here meanwhile wins. */
+  async function refresh(): Promise<boolean> {
+    if (loading || devicesLoading || switching || revokingAll || busy.size) return true;
+    if (phoneDevice.isPairedPhone) return phoneDevice.refresh(); // all a phone may see here
+    const [s, d] = [loadSeq, devicesSeq];
+    const [nextStatus, nextDevices] = await Promise.allSettled([phoneApi.status(), phoneApi.devices()]);
+    if (destroyed) return true;
+    if (nextStatus.status === 'fulfilled' && s === loadSeq && !switching) { status = nextStatus.value; loadError = ''; }
+    if (nextDevices.status === 'fulfilled' && d === devicesSeq) { devices = nextDevices.value; devicesError = ''; }
+    return nextStatus.status === 'fulfilled' && nextDevices.status === 'fulfilled';
+  }
+  // A phone paired, renamed or revoked elsewhere is an event. Tailscale going
+  // up or down is not: the daemon answers from its cached `tailscale status`.
+  useResourceSync({ kinds: ['phone'], refetch: refresh });
+  usePagePoll(refresh, 30_000);
 
   async function setServing(enabled: boolean): Promise<void> {
     if (switching || !status || (typeof destroyed === 'boolean' && destroyed)) return;
@@ -254,7 +273,7 @@
         </EmptyState>
       </SettingsGroup>
     {:else}
-      <SectionIntro>1. Connect the Mac and phone to the same Tailscale network. 2. Turn on Phone access. 3. Choose Pair phone and scan the QR code.</SectionIntro>
+      <SectionIntro>Use Otto from your phone over your own Tailscale network: turn on Phone access, then pair the phone with a QR code.</SectionIntro>
 
       <LoadState what="Tailscale and pairing status" variant="compact" {loading} error={loadError} empty={!status || !!loadError} onretry={() => void load(false)} rows={3}>
         {#if status && !status.installed}
@@ -273,7 +292,7 @@
           <SettingsGroup title="Tailscale">
             <div class="kv-row"><span class="k">Status</span><span class="v">
               {#if status.logged_in}<Badge tone="ok" label="Signed in" />{:else}<Badge tone="bad" label="Not signed in" />{/if}
-              {#if status.backend_state}<span class="dim"> · {status.backend_state}</span>{/if}
+              {#if status.backend_state}<span class="dim">{' · '}{status.backend_state}</span>{/if}
             </span></div>
             {#if status.tailnet}<div class="kv-row"><span class="k">Tailnet</span><span class="v">{status.tailnet}</span></div>{/if}
             {#if status.self_name}<div class="kv-row"><span class="k">This Mac</span><span class="v mono" dir="ltr">{status.self_name}</span></div>{/if}

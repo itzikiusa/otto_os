@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // Struct layout results (IdeGoOptPanel): structs a different field order makes smaller,
   // each with its fields and a draft reorder the person reviews and applies.
   import EmptyState from '../../../lib/components/EmptyState.svelte';
@@ -78,7 +79,7 @@
         <table class="gs-fields">
           <thead><tr><th>Field</th><th>Type</th><th>Size</th><th>Align</th></tr></thead>
           <tbody>
-            {#each s.fields as f (f.name)}
+            {#each s.fields as f, fi (keyAt(f.name, fi))}
               <tr><td class="mono">{f.name}</td><td class="mono">{f.type}</td><td>{f.size}</td><td>{f.align}</td></tr>
             {/each}
           </tbody>

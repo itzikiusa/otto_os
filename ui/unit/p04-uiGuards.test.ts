@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 const src = readFileSync(new URL('../scripts/ui-guards.mjs', import.meta.url), 'utf8');
 const block = src.slice(src.indexOf('// p04-detectors:start'), src.indexOf('// p04-detectors:end'));
 const tagEndSrc = src.slice(src.indexOf('function tagEnd('), src.indexOf('\n}\n', src.indexOf('function tagEnd(')) + 3);
-const d = new Function(`${tagEndSrc}\n${block}\nreturn { detectInsertedLiveRegion, detectBusyEmptyStatus, detectBareLazyImport, detectEmptyStateError, detectCouldNotCopy, detectIndexKeyedReorder, detectIconButtonName, detectCrossModuleImport, detectGuessedChecked, detectClipboardNoNextStep, detectUnitSourceRegex, detectAnnounceInRegion, detectGuessedDerived };`)() as Record<string, (...a: string[]) => any>;
+const d = new Function(`${tagEndSrc}\n${block}\nreturn { detectInsertedLiveRegion, detectBusyEmptyStatus, detectBareLazyImport, detectEmptyStateError, detectCouldNotCopy, detectIndexKeyedReorder, detectIconButtonName, detectCrossModuleImport, detectGuessedChecked, detectClipboardNoNextStep, detectUnitSourceRegex, detectAnnounceInRegion, detectGuessedDerived, detectShortTextarea };`)() as Record<string, (...a: string[]) => any>;
 const n = (fn: string, text: string) => d[fn](text).length;
 
 test('inserted-live-region: a status inserted with its text, not an always-mounted one', () => {
@@ -143,4 +143,15 @@ test('unit-source-regex: a unit test reading .svelte source, directly or via a h
   assert.equal(n('detectUnitSourceRegex', "readFileSync(new URL('../src/lib/clipboard.ts', import.meta.url), 'utf8');"), 0, 'a .ts store is loaded, not regexed');
   assert.equal(n('detectUnitSourceRegex', "readFileSync(new URL('../src/modules/vault/vault.svelte.ts', import.meta.url), 'utf8');"), 0, 'a .svelte.ts rune store is not component source');
   assert.equal(n('detectUnitSourceRegex', "componentFunctions(new URL('../src/shell/Palette.svelte', import.meta.url), ['run'], {});"), 0, 'driving handlers is the fix'); // ui-guards: allow (fixture)
+});
+
+test('short-textarea: one or two rows that never grow', () => {
+  assert.equal(d.detectShortTextarea('<textarea class="input" rows="2" bind:value={globs}></textarea>', '').length, 1);
+  assert.equal(d.detectShortTextarea('<textarea rows={1} oninput={(e) => save(e)} />', '').length, 1, 'expression rows, an arrow in the tag');
+  assert.equal(d.detectShortTextarea('<textarea class="input grow" rows="2"></textarea>', '').length, 0, '.grow opens at --min-rows');
+  assert.equal(d.detectShortTextarea('<textarea class="input grow-1" rows="2"></textarea>', '').length, 1, 'only the .grow class');
+  assert.equal(d.detectShortTextarea('<textarea class="input" rows="4"></textarea>', '').length, 0);
+  assert.equal(d.detectShortTextarea('<textarea class="msg" rows="2"></textarea>', '.msg { field-sizing: content; }').length, 0, 'its own field-sizing');
+  assert.equal(d.detectShortTextarea('<textarea class="msg" rows="2"></textarea>', '.other { field-sizing: content; }').length, 1, 'another field’s rule');
+  assert.equal(d.detectShortTextarea('<textarea rows="1"></textarea>', '', 'el.style.height = `${el.scrollHeight}px`;').length, 0, 'sized by the component');
 });

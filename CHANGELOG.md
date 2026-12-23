@@ -7,6 +7,64 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.13
+
+- **Retrying a checkout step works.** In a workflow, **Check out PR / branch** now tries again when a repository could not be fetched or checked out, for example after a short network failure. Before, every retry skipped that repository and the run failed with "no repository to check out".
+
+#### 0.8.6-rc.12
+
+- **"Working" means working.** A session stays **Working** while its own turn runs or any agent it started is still at work, in Claude, Codex, Antigravity, Grok and OpenCode. Its notice comes once, when the last of them ends. After Esc it stops saying Working within a few seconds.
+- **Otto sees when an agent needs you.** Permission dialogs, multiple choice questions and a plain question at the end of a reply now count as **Needs you** for all five, and the tooltip quotes the question. **Stop all** leaves an agent alone that only asked something.
+- **Honest about what it can't know.** Grok, OpenCode and Antigravity don't always say when they finish, so their sessions read **Quiet**, not **Idle**.
+- **Agents stay where they are.** Rows in the Agents list no longer jump when an agent starts, stops or asks. Each row shows its workspace when you view all of them, and the counts above the list filter it.
+- **Pages update by themselves.** A change made in another window, by an agent, over the API or on disk shows up without a reload, across Git, IDE, Vault, API, MCP, Connections, databases, Kafka, Kubernetes, AWS, containers, Jenkins, Threads, Workflows, Factory, Product, Design Hall, Insights, Usage and Settings.
+- **What you type is safe.** When something you are editing is saved elsewhere, your text stays and a notice says so. Before, a page could keep showing the old version or replace what you typed.
+- **API requests are no longer overwritten.** Saving a request that changed in another window or by an agent asks whether to keep your version or load the newer one. Before, Save wrote the old text over it.
+- **OpenAPI files in YAML.** The API page imports them as well as JSON.
+- **Gemini is no longer listed as a provider.** It is a model, and Antigravity still runs it. A default that named Gemini moves on to the next provider.
+- **Fixes across the app.** Remove a repository from its tab. The SQL, Devices and Macro panels in the IDE come back after a restart. Canceled workflow runs have their own filter. Threads says when a pin failed. Product's Questions tab opens again.
+- **Plugins.** Team Performance 0.10.1 and DORA Metrics 0.2.1 follow changes made elsewhere. Update installed copies to get this.
+
+#### 0.8.6-rc.11
+
+- **Factory works with any repository.** Otto offers the repositories it finds in your home folder and in every workspace, and you can add more folders to search. Search by any words of the name, paste a path, or use **Browse…** to pick a folder. A folder outside Git works too, and the page says what that means: agents change its files directly, with no branch and no pull request.
+- **Make your own flows.** **Factory → Flows → New flow** starts from a copy of any flow. Change its steps, models, limits, checks and skills, and give it a `/word` shortcut that works in Threads.
+- **See and change how an item will run.** New work item shows the limits, the model for each role and the steps before you start. **Customize…** changes them for one item, and **Factory → Settings** holds the workspace defaults: a flow for each kind of work, depth, autonomy, base branch, and how many items and agents run at once.
+- **Manage the queue.** Waiting items can run next, be put on hold or be started by hand. An item starts once even when Otto restarts, and cleaning up old runs in Storage no longer blocks the queue.
+- **Know when a run needs you.** Otto sends a notice when a work item or a flow run needs you or fails. Factory shows a count in the sidebar, and Threads marks the run. An open work item stays up to date however you opened it.
+- **What you approve is what runs.** The plan shows each task with its files and what has to pass, and Otto runs those checks itself, the full test suite included. No check is dropped after you approve the plan. A finding you accept as a known issue shows as one in the result and in the pull request, whose text is short: why, what changed, how it was tested and what is still open.
+- **Small work finishes sooner.** **Quick** plans in one step, checks once, and writes a short summary. A command that already passed on the same files is not run again; one that failed always is.
+- **See retries and the real cost.** A task that is built again says which attempt it is on and why. Costs use the prices of the model that answered, count cached tokens once, and count a continued agent session once; before, a run could show almost double.
+- **A review does only what you asked.** Notes, the mildest findings, are shown to you and never fixed on their own. A fix is told which approved checks it must not break, and plans aim for a few checks you can read.
+- **Always a next step.** Failures are explained in plain words. A failed item offers **Continue**, a stopped one **Start over**, and work that a restart interrupted carries on by itself when that is safe.
+- **Only you answer for yourself.** An agent can no longer answer a run's questions, stop it, or open its pull request without your approval, or go past the limits of the workspace. When a provider is unavailable the queue waits and tries again, instead of failing every item.
+- **Flows moved from Threads to Factory.** Factory is now the one place to start and follow them, earlier runs included. In Threads, type `/` to hand a draft to a flow.
+- **Slack without asking, also as you.** **MCP → Tools → otto.slack_post_message → Details** has a switch for posts from the bot and one for posts from your own account. Both cover every channel and direct message. The labels now say which of the two still asks. File uploads always ask.
+- **Workflow reviews count every ruled claim.** A review no longer ends with "review incomplete — not a verdict" when the summarizer wrote a rejected claim's ID in the text instead of its own field.
+- **Room to read and type.** The globs box in **IDE → Security → Settings** and text boxes, lists and dialogs across the app show more. Text boxes grow as you type and can be resized. Long lists such as time zones, AWS regions, branches and tools can be searched. Pages fit at 120% zoom and on a phone.
+- **Go debugging says what is wrong.** When Delve is too old for your Go version, Otto says so and offers **Update Delve**, instead of only "Failed to launch".
+- **Fixes across the app.** Handing work to a goal or a scheduled task works again on pages you already opened. **Enable budget** in Usage can be clicked, the Jira comment box unlocks after you leave the page, ⌘B works in the code editor, and Insights says when a refresh failed. Links opened from Otto in a browser no longer tell the other site Otto's address.
+- **Git, IDE and phone fixes.** An open conflict screen no longer closes when a branch moves in the background. The IDE notices a file an agent changed while you were editing it, shows local variables when debugging Rust, attaches to the Unity editor, and offers Build for CMake projects. On a phone, notices no longer cover a request that waits for your answer.
+- **Updates are found among more releases.** Otto now checks the newest 30 releases, not 5, so an update is not missed when many were published close together.
+
+#### 0.8.6-rc.10
+
+- **Factory (new).** A new **Factory** page under Build takes a piece of work from request to pull request: spec, plan, build, verify, review and ship, with one Thread Flows run behind it on its own `factory/F-n` branch. The queue shows what needs you first. Each decision is one card that says what every choice does, checks say who ran them, and the pull request is always shown before it is opened. Otto never merges or deploys.
+- **Thread Flows work on their own branch.** A flow that writes code now cuts its own branch in its own folder, so switching branches or committing in your checkout no longer stops it. Each task lands as a commit, a conflict between two tasks pauses the run and names the files, and **Apply to my checkout** brings the work over only when that is clean.
+- **A stopped flow always leaves a result.** Every run that fails, pauses or is cancelled now says why it stopped, what Resume will do, the state of each task and where the work is. Stops Otto can recover from (a moved branch, a usage limit, a timed-out agent) pause the run instead of failing it. Runs have a depth (Quick, Standard or Deep) with time budgets per agent and per run; time spent waiting for you does not count.
+- **See what each agent is doing.** Flows agents and workflow steps show a live line such as "Running cargo test" or "Editing src/store.rs", their last message, and "Quiet for 5m" when nothing has happened for a while. A quiet agent is nudged once and then marked stalled; nothing is stopped behind your back.
+- **Workflow runs are easier to follow.** The run page has a Now strip with one row per running agent, **Follow live**, and one Needs-you stack where you answer a question or approve a step in place. You can message a running step. Pause names the steps it will restart, and a finished run opens on its result with one line per step. In the editor, step cards say what the step does, templates read in plain words, and the canvas can show a run's states.
+- **Lists update on your other devices.** Creating, editing or deleting something on one device now refreshes the list on the others without a reload, for 29 kinds of list including Kubernetes clusters. A banner appears when a window and the daemon it talks to are different versions.
+- **Replace a cluster's kubeconfig.** **Edit cluster** can now take a new kubeconfig for a pasted cluster, so a rotated credential no longer means deleting and re-creating it.
+- **Pages no longer go blank.** IDE → Security → **Settings** opens again (it failed when two languages shared a verifier), and the same fault is fixed in Jenkins and GitHub Actions dialogs, the Argo CD diff, Jira links, debugger variables and the query builder. A page that still fails while drawing now shows an error with Reload instead of an empty pane.
+- **Security fixes.** Mounting host folders into a container and setting up a local command-line 3D or voice provider are now root-only. Changing the address or TLS settings of a provider, connection or Kafka cluster asks for its password or key again instead of sending the stored one to the new address. Editing a Jenkins, Argo CD, Kafka or Security Review connection no longer replaces the stored secret before the save succeeds.
+- **Fewer lost edits.** Editing an MCP server keeps the secrets you did not touch. Vault docs runs keep their drafts when Otto restarts and can be resumed. A failed IDE autosave shows "Not saved" with Retry. Review comments are posted on the commit that was reviewed, not on whatever was pushed since.
+- **Git picks up saves sooner.** A `.gitignore` in a subfolder no longer hides a file of the same name at the top of the repository from Git's change watcher, which could delay a saved file showing up by a minute.
+- **HTML previews.** A page that draws with scripts now says so and offers **Scripts On**, remembered per file. Dark mode no longer shows dark text on a dark background in previews.
+- **Remote windows.** In a window connected to Otto on another Mac, downloads are saved to Downloads and links open in your browser.
+- **Disk space.** Otto removes old daemon backup copies left by earlier versions, and **Settings → Storage** now also measures agent context folders, Otto's temporary folders and loose database copies.
+- **Smaller fixes.** A Kafka "reset to timestamp" with no timestamp is refused instead of resetting to the earliest offset. Ad-hoc API requests are scrubbed of secrets in history. Quoted empty cells stay text in a CSV import. A git account's token expiry can be cleared. Deleting an image or volume is refused if the container engine changed after you confirmed. A Slack or Telegram listener that crashes restarts.
+
 #### 0.8.6-rc.9
 
 - **Editing shortcuts in agent conversations.** In Threads, Agents and the IDE agent panel, ⌘A in a conversation now selects that conversation instead of the whole window, so ⌘C copies only its messages. ⌘Z and ⇧⌘Z stay within what you typed since your last message: a sent message no longer comes back doubled, and undo no longer pulls focus out of the composer when the same conversation is open in two places.

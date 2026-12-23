@@ -57,10 +57,10 @@ test('a person-delegated subagent that finished settles without a reload', async
   const composer = thread.getByTestId('runtime-composer');
   await composer.fill('Write a one line summary @cod');
   await composer.press('Enter');
-  await composer.pressSequentially('@gem');
+  await composer.pressSequentially('@mus');
   await composer.press('Enter');
   await expect(thread.getByTestId('runtime-ask-targets')).toContainText('Codex');
-  await expect(thread.getByTestId('runtime-ask-targets')).toContainText('Gemini');
+  await expect(thread.getByTestId('runtime-ask-targets')).toContainText('Muse');
   await composer.press('Enter');
   // The subagent answered (the API says so)…
   await expect

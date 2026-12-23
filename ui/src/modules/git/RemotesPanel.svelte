@@ -18,6 +18,7 @@
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { invalidatePr } from './pr-cache';
+  import { useSideLists } from './sideLists.svelte';
 
   interface Props {
     repoId: string;
@@ -63,6 +64,19 @@
         if (!destroyed && seq === loadSeq) loading = false;
       });
   });
+
+  // `git remote …` in a terminal or another window: only the list changes; what
+  // is typed in the form, its test result and its error stay.
+  useSideLists(() => repoId, async (id) => {
+    const seq = ++loadSeq;
+    const rows = await api.bg.get<RemoteInfo[]>(`/repos/${encodeURIComponent(id)}/remotes`);
+    if (destroyed || seq !== loadSeq || repoId !== id || busy) return;
+    if (JSON.stringify(rows) !== JSON.stringify(remotes)) remotes = rows;
+    if (loadFailed) {
+      loadFailed = false;
+      error = null;
+    }
+  }, () => busy !== '' || loading);
 
   /** `label` is the success title; `verb` names the failure ("Couldn’t add the
    *  remote"). `inline`: the failure shows only under the form (G-206). */
@@ -221,7 +235,7 @@
           <label class="rp-field">Fetch URL
             <input class="rp-in" dir="ltr" placeholder="https://github.com/owner/repo.git" disabled={!!busy} bind:value={form.url} oninput={clearTest} />
           </label>
-          <button type="button" class="btn small" disabled={!!busy || !form.url.trim() || check === 'busy'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
+          <button type="button" class="btn small" disabled={!!busy || !form.url.trim() || check === 'busy'} title={form.url.trim() ? undefined : 'Enter a URL first'} onclick={testUrl}>{check === 'busy' ? 'Testing…' : 'Test'}</button>
         </div>
         {#if check && check !== 'busy'}
           {@const said = `${CHECK_TEXT[check.result] ?? 'Couldn’t connect'}${check.result !== 'reachable' && check.message ? ` — ${check.message}` : ''}`}
@@ -240,7 +254,7 @@
 
   {#snippet footer()}
     <button class="btn ghost" onclick={onclose}>Close</button>
-    <button class="btn primary" type="submit" form="rp-add-{repoId}" disabled={!!busy || !form.name.trim() || !form.url.trim()}>Add remote</button>
+    <button class="btn primary" type="submit" form="rp-add-{repoId}" disabled={!!busy || !form.name.trim() || !form.url.trim()} title={form.name.trim() && form.url.trim() ? undefined : 'Enter a name and a URL first'}>Add remote</button>
   {/snippet}
 </Modal>
 

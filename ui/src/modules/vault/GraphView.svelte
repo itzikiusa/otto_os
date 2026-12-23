@@ -187,11 +187,11 @@
   let matchCount = $state(0);
   function syncZoom(): void { zoomPct = Math.max(1, Math.round(cam.k * 100)); }
   function zoomBy(factor: number): void {
-    cam.k = Math.min(20, Math.max(0.02, cam.k * factor));
+    didFit = true; cam.k = Math.min(20, Math.max(0.02, cam.k * factor));
     syncZoom();
     invalidate();
   }
-  function resetZoom100(): void { cam.k = 1; syncZoom(); invalidate(); }
+  function resetZoom100(): void { didFit = true; cam.k = 1; syncZoom(); invalidate(); }
   function resetForces(): void { fCenter = 0.1; fRepel = 1; fLink = 1; fDist = 60; }
   function resetDisplay(): void { nodeScale = 1; linkWidth = 1; labelZoom = 1.2; }
   let dirty = false;
@@ -210,7 +210,7 @@
     dirty = false;
     draw();
   }
-  let didFit = false; // auto zoom-to-fit once, on the first tick of a payload
+  let didFit = false; // the camera follows the layout until it settles or the person moves it
   let ticks = 0;
 
   // Theme colors read from the app's tokens (lib/tokens.css) at mount and on
@@ -265,7 +265,7 @@
       // final rebuild when the sim cools, so hit tests track the layout.
       if (ticks === 1 || ticks % 12 === 0 || m.alpha < 0.004) rebuildGrid();
       if (!didFit) {
-        didFit = true;
+        didFit = m.alpha < 0.004;
         fit();
       }
       invalidate();
@@ -931,7 +931,7 @@
     }
     if (!Number.isFinite(minx)) return;
     const bw = Math.max(maxx - minx, 80), bh = Math.max(maxy - miny, 80);
-    cam.k = Math.min(4, Math.max(0.15, Math.min((cssW * 0.8) / bw, (cssH * 0.8) / bh)));
+    didFit = true; cam.k = Math.min(4, Math.max(0.15, Math.min((cssW * 0.8) / bw, (cssH * 0.8) / bh)));
     cam.x = (minx + maxx) / 2; cam.y = (miny + maxy) / 2;
     syncZoom(); invalidate();
   }
@@ -1141,7 +1141,7 @@
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
-  function onPointerDown(e: PointerEvent): void {
+  function onPointerDown(e: PointerEvent): void { didFit = true;
     if (e.button !== 0) return;
     const p = localXY(e);
     downX = p.x;
@@ -1231,7 +1231,7 @@
     e.preventDefault();
     const p = localXY(e);
     const w = toWorld(p.x, p.y); // keep this world point under the cursor
-    cam.k = Math.min(20, Math.max(0.02, cam.k * Math.exp(-e.deltaY * 0.0015)));
+    didFit = true; cam.k = Math.min(20, Math.max(0.02, cam.k * Math.exp(-e.deltaY * 0.0015)));
     cam.x = w.x - (p.x - cssW / 2) / cam.k;
     cam.y = w.y - (p.y - cssH / 2) / cam.k;
     syncZoom();

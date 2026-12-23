@@ -7,12 +7,15 @@
   import { router } from '../../../lib/router.svelte';
 
   import { loops } from '../../../lib/stores/loops.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
 
   let { workspaceId }: { workspaceId: string } = $props();
 
   $effect(() => {
     if (loops.listWs !== workspaceId) void loops.loadList(workspaceId);
   });
+  // Its histories can still be deleted, here or in another window.
+  useResourceSync({ kinds: ['goal_loop'], workspaceId: () => workspaceId, refetch: () => loops.refreshList(workspaceId) });
   const count = $derived(loops.listWs === workspaceId ? loops.list.length : 0);
 </script>
 

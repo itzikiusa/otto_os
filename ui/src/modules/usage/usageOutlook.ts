@@ -53,11 +53,13 @@ export interface BudgetRowLike {
 
 /** One line per budget at 80 % or more ("Claude budget 92 % used", "Harbor
  *  budget: over"), the fullest first — what earns a place on the first screen. */
-export function budgetHeadsUp(rows: readonly BudgetRowLike[], nameOf: (r: BudgetRowLike) => string): { text: string; over: boolean }[] {
+export function budgetHeadsUp(rows: readonly BudgetRowLike[], nameOf: (r: BudgetRowLike) => string): { id: string; text: string; over: boolean }[] {
   return rows
     .filter((r) => r.exceeded || r.used_fraction >= 0.8)
     .sort((a, b) => b.used_fraction - a.used_fraction)
-    .map((r) => ({
+    .map((r, i) => ({
+      // Stable, unique key: two budgets can share a display name.
+      id: `${i}:${r.scope}:${r.key}`,
       text: r.exceeded ? `${nameOf(r)} budget is used up` : `${nameOf(r)} budget ${Math.round(r.used_fraction * 100)} % used`,
       over: r.exceeded,
     }));

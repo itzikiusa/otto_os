@@ -20,6 +20,8 @@
   import { canEditAudio } from '../../../lib/design/audioAccess';
   import { keyboard } from '../../../lib/stores/keyboard.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
+  import { keepIfSame } from '../../../lib/quietRead';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
   import * as mapi from '../../../lib/api/media';
@@ -106,6 +108,7 @@
   // Bumped per load, so a late answer for a previous workspace/provider is dropped.
   let loadSeq = 0;
   let voiceSeq = 0;
+  let voicesRev = $state(0); // the voice list must be read again
 
   const activeProvider = $derived(providers.find((p) => p.id === providerId) ?? null);
   const supportedFormats = $derived<TtsFormat[]>(activeProvider?.supported_formats?.length ? activeProvider.supported_formats : ['wav', 'm4a', 'aiff']);
@@ -156,7 +159,7 @@
       const ps = await mapi.listTtsProviders();
       if (my !== loadSeq) return;
       if (providers.length && voiceId) { pendingPresetVoice = voiceId; presetProvider = providerId; }
-      providers = ps;
+      providers = ps; voicesRev += 1;
       if (!ps.some((p) => p.id === providerId)) {
         const ready = ps.find((p) => p.enabled && p.ready) ?? ps[0];
         // Never silently route a resumed script to a different provider.
@@ -179,6 +182,22 @@
     } finally {
       if (my === loadSeq) loadingInit = false;
     }
+  }
+
+  // Clips made or deleted, and providers set up, elsewhere. The script, the
+  // chosen voice and what is playing stay.
+  useResourceSync({ kinds: ['media_clip', 'media_provider'], refetch: sync });
+  async function sync(): Promise<void> {
+    const my = loadSeq, before = clips, limit = clipLimit, id = wsId;
+    const [ps, list] = await Promise.all([mapi.listTtsProviders(), id ? mapi.listTtsClips({ workspace_id: id, limit }) : []]);
+    if (disposed || my !== loadSeq || limit !== clipLimit || wsId !== id) return;
+    const changed = JSON.stringify(ps.find((p) => p.id === providerId)) !== JSON.stringify(activeProvider ?? undefined);
+    providers = keepIfSame(providers, ps);
+    if (changed) { if (voiceId) { pendingPresetVoice = voiceId; presetProvider = providerId; } voicesRev += 1; }
+    clips = keepIfSame(clips, mergeClips(before, clips, list));
+    hasMoreClips = list.length >= limit && limit < MAX_CLIPS;
+    if (selectedClipId && !clips.some((c) => c.id === selectedClipId)) { selectedClipId = null; clearActiveAudio(); }
+    if (!selectedClipId && clips[0]) void selectClip(clips[0]);
   }
 
   async function loadOlderClips(): Promise<void> {
@@ -245,9 +264,11 @@
     });
   });
 
+  const hasProviders = $derived(providers.length > 0);
   $effect(() => {
     const pid = providerId;
-    if (!pid || providers.length === 0) return;
+    void voicesRev;
+    if (!pid || !hasProviders) return;
     untrack(() => {
       if (!supportedFormats.includes(format)) format = supportedFormats[0] ?? 'wav';
       void loadVoices(pid);
@@ -325,16 +346,7 @@
     });
     if (!name || disposed) return;
     const id = slugifyClipName(name, `preset_${Date.now()}`);
-    const next: CharacterVoicePreset = {
-      id,
-      name,
-      role: 'Custom character voice',
-      provider_id: providerId,
-      voice_id: voiceId,
-      speed,
-      format,
-      style_notes: '',
-    };
+    const next: CharacterVoicePreset = { id, name, role: 'Custom character voice', provider_id: providerId, voice_id: voiceId, speed, format, style_notes: '' };
     const updated = [...presets.filter((p) => p.id !== id), next];
     if (!saveCharacterPresets(wsId, updated)) {
       toasts.warn('Couldn’t save the preset', 'Check the active workspace and available browser storage.');
@@ -597,19 +609,11 @@
                 {/key}
               {/if}
               {#if batchProgress}
-                <button
-                  type="button"
-                  class="btn"
-                  disabled={batchStopping}
-                  onclick={requestBatchStop}
-                  data-testid="tts-batch-stop"
-                >
+                <button type="button" class="btn" disabled={batchStopping} onclick={requestBatchStop} data-testid="tts-batch-stop">
                   {batchStopping ? 'Stopping…' : 'Stop after current line'}
                 </button>
               {/if}
-              <button
-                type="button"
-                class="btn primary"
+              <button type="button" class="btn primary"
                 disabled={!canEdit || !wsId || !scriptText.trim() || generating || loadingVoices || (!batchMode && !voiceId) || !!blockingProviderIssue}
                 onclick={() => void synthesizeOne()}
                 data-testid="tts-generate-btn"

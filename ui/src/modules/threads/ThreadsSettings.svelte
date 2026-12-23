@@ -11,6 +11,7 @@
   import { api, ApiError } from '../../lib/api/client';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { guardUnsaved } from '../../lib/leaveGuard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { threadPrefs, type SubagentOpenIn } from './runtime/threadPrefs.svelte';
@@ -59,6 +60,8 @@
   const capsValid = $derived(!maxLinkedParsed.error && !wfParallelParsed.error && !maxHopsParsed.error);
 
   $effect(() => guardUnsaved(() => capsDirty && !capsSaving, { what: 'shared Threads limits' }));
+  // Limits saved from another window or device: re-read quietly unless edited here.
+  useResourceSync({ kinds: ['settings'], refetch: () => { if (auth.isRoot && !capsDirty && !capsSaving) return loadCaps(true); } });
 
   let capsSeq = 0;
   let capsAbort: AbortController | null = null;
@@ -70,12 +73,12 @@
     capsAbort = null;
   });
 
-  async function loadCaps(): Promise<void> {
+  async function loadCaps(quiet = false): Promise<void> {
     const seq = ++capsSeq;
     capsAbort?.abort();
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     capsAbort = ctl;
-    capsLoading = true;
+    if (!quiet) capsLoading = true;
     capsError = '';
     try {
       const all = await api.get<Record<string, unknown>>('/settings', ctl?.signal);
@@ -370,6 +373,8 @@
     gap: 10px;
     max-inline-size: var(--settings-col);
   }
+  /* A toggle after a choice's help text needs the gap a section title gives. */
+  .hint-line + .toggle-block { margin-block-start: 14px; }
   .tg {
     display: flex;
     align-items: flex-start;

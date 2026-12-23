@@ -626,6 +626,8 @@ fn decision(
         iteration: parked.iteration,
         by: by.to_string(),
         at: chrono::Utc::now(),
+        request_id: None,
+        delivered: None,
     };
     Ok((parked, entry))
 }

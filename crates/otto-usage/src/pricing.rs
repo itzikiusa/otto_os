@@ -8,13 +8,18 @@
 //!   * **input** — uncached prompt tokens, at the model's base input rate.
 //!   * **output** — generated tokens, at the model's output rate.
 //!   * **cache read** — tokens served from the prompt cache, at ~0.1× input
-//!     (model-specific on the newest models: Opus 5.5 $0.20 = 0.05×, Fable 5.1
-//!     $0.25 = 0.025×).
+//!     (model-specific on the newest models: Opus 5.5 / 5.6 $0.20 = 0.05×,
+//!     Fable 5.1 / 5.2 $0.25 / $0.20 = 0.025×).
 //!   * **cache write** — tokens written to the prompt cache: 1.25× input for
 //!     the 5-minute TTL, 2× for the 1-hour TTL. Claude Code reports the split
 //!     (`usage.cache_creation.ephemeral_1h_input_tokens`) and now writes most of
 //!     its cache at 1 h; see [`estimate_cost_with_1h`]. Without a split every
 //!     write is priced at the 5-minute rate.
+//!
+//! The four classes are DISJOINT: `input` is what neither came from the cache
+//! nor went into it. A provider total that includes the cached tokens (an agent
+//! turn's `TurnTokenUsage::input_tokens`) goes through [`estimate_turn_cost`],
+//! which splits it, or those tokens are charged twice.
 //!
 //! Unknown models fall back to a conservative non-zero tier (see
 //! [`FALLBACK`]) rather than silently costing $0 — a brand-new model id must
@@ -22,13 +27,12 @@
 //! can flag estimates made against the fallback.
 
 /// Date the rate table below was last reconciled against published list prices.
-/// Bump this whenever a rate changes. (Source: Anthropic pricing, claude-api
-/// reference, cached 2026-09-25 — Fable 5/5.1 $10/$50 (cache read $1 / $0.25),
-/// Opus 5.5 $4/$20 (cache read $0.20), Opus 5 / 4.5–4.8 $5/$25, Opus 4 / 4.1
-/// $15/$75, Sonnet 5 / 5.5 $2/$10, Sonnet 4.x $3/$15, Haiku 4.5 $1/$5 per 1M;
-/// re-checked 2026-10-11 for Haiku 5.5: $0.10/$0.50 for a prompt of 100K tokens
-/// or fewer, $0.50/$2.50 above, cache reads 0.1× and 5m writes 1.25× input.)
-pub const PRICED_AS_OF: &str = "2026-10-11";
+/// Bump this whenever a rate changes. The Claude rates are the table at
+/// <https://platform.claude.com/docs/en/about-claude/pricing> (read on this
+/// date): base input, cache read and output per model; 5-minute and 1-hour
+/// cache writes are 1.25× and 2× the base input on every row. Not modelled: fast
+/// mode, US-only inference (1.1×) and batch prices, which no transcript names.
+pub const PRICED_AS_OF: &str = "2026-12-22";
 
 /// Cache-read tokens cost ~0.1× the base input rate.
 const CACHE_READ_FACTOR: f64 = 0.1;
@@ -136,9 +140,12 @@ fn lookup(model: &str) -> Option<Rates> {
 
     // ── Anthropic ──────────────────────────────────────────────────────────
     // Fable / Mythos — flagship tier. Match before "opus"/"sonnet" so the
-    // family name wins even if a vendored id strings them together. 5.1 keeps
-    // the 5.0 price but cache reads drop to $0.25 (0.025×).
+    // family name wins even if a vendored id strings them together.
+    let alias = is_alias(m);
     if m.contains("fable") || m.contains("mythos") {
+        if alias || m.contains("fable-5-2") || m.contains("mythos-5-2") {
+            return Some(Rates::with_cache_read(8.0, 40.0, 0.20));
+        }
         if m.contains("fable-5-1") || m.contains("mythos-5-1") {
             return Some(Rates::with_cache_read(10.0, 50.0, 0.25));
         }
@@ -152,16 +159,14 @@ fn lookup(model: &str) -> Option<Rates> {
         if m.contains("3-haiku") || m.contains("haiku-3") {
             return Some(Rates::new(0.25, 1.25));
         }
-        // Haiku 5.5 (the `haiku` alias since its release): two cards chosen
-        // by prompt length.
-        if m.contains("haiku-5-5") {
+        // Haiku 5.5: two cards chosen by prompt length.
+        if alias || m.contains("haiku-5-5") {
             return Some(Rates::with_long_prompt(0.10, 0.50, 100_000, 0.50, 2.50));
         }
         return Some(Rates::new(1.0, 5.0));
     }
     if m.contains("opus") {
-        // Opus 5.5: $4/$20, cache reads $0.20 (0.05×).
-        if m.contains("opus-5-5") {
+        if alias || m.contains("opus-5-6") || m.contains("opus-5-5") {
             return Some(Rates::with_cache_read(4.0, 20.0, 0.20));
         }
         // Opus 4 / 4.1 and Claude 3 Opus kept the old $15/$75 card.
@@ -171,7 +176,9 @@ fn lookup(model: &str) -> Option<Rates> {
         return Some(Rates::new(5.0, 25.0));
     }
     if m.contains("sonnet") {
-        // Sonnet 5 / 5.5: $2/$10 (cache read $0.20 = 0.1×).
+        if alias || m.contains("sonnet-5-6") || m.contains("sonnet-5-5") {
+            return Some(Rates::with_cache_read(2.0, 10.0, 0.10));
+        }
         if m.contains("sonnet-5") {
             return Some(Rates::new(2.0, 10.0));
         }
@@ -188,6 +195,14 @@ fn lookup(model: &str) -> Option<Rates> {
     }
 
     None
+}
+
+/// A family name with no version (`opus`, `sonnet[1m]`, `claude-haiku`): what a
+/// person picks. Claude Code runs the family's newest model for it, so it is
+/// priced as that one; the id a transcript names is always the better key.
+fn is_alias(m: &str) -> bool {
+    !m.trim_end_matches("[1m]")
+        .contains(|c: char| c.is_ascii_digit())
 }
 
 /// `claude-opus-4-20250514`, `claude-opus-4-1[-date]`, `claude-opus-4-0`,
@@ -269,6 +284,29 @@ pub fn estimate_cost_with_1h(
     } else {
         0.0
     }
+}
+
+/// Estimate a whole agent turn, whose input total INCLUDES what it read from and
+/// wrote to the cache (`TurnTokenUsage`'s meaning of input): each token is
+/// charged once, at its own rate. A cache figure above the total is clamped.
+pub fn estimate_turn_cost(model: &str, turn: &otto_core::agent_runtime::TurnTokenUsage) -> f64 {
+    let (fresh, read, write) = split_input(turn);
+    estimate_cost_with_1h(
+        model,
+        fresh,
+        turn.output_tokens,
+        read,
+        write,
+        turn.cache_write_1h_tokens.unwrap_or(0),
+    )
+}
+
+/// A turn's input as disjoint `(fresh, cache read, cache write)` counts.
+pub fn split_input(turn: &otto_core::agent_runtime::TurnTokenUsage) -> (u64, u64, u64) {
+    let read = turn.cached_input_tokens.unwrap_or(0).min(turn.input_tokens);
+    let rest = turn.input_tokens - read;
+    let write = turn.cache_write_tokens.unwrap_or(0).min(rest);
+    (rest - write, read, write)
 }
 
 #[cfg(test)]
@@ -379,15 +417,80 @@ mod tests {
         assert!((cost("claude-opus-5-5[1m]") - c).abs() < 1e-9);
         // Opus 5 keeps the $5/$25 card.
         assert!((cost("claude-opus-5") - (5.0 + 25.0 + 0.5 + 6.25)).abs() < 1e-9);
-        // Sonnet 5.5 / 5: $2 + $10 + $0.20 + $2.50.
-        for m in ["claude-sonnet-5-5", "claude-sonnet-5"] {
-            assert!((cost(m) - (2.0 + 10.0 + 0.2 + 2.5)).abs() < 1e-9, "{m}");
+        // Sonnet 5.5 reads its cache at $0.10, Sonnet 5 at $0.20.
+        for (m, read) in [("claude-sonnet-5-5", 0.1), ("claude-sonnet-5", 0.2)] {
+            assert!((cost(m) - (2.0 + 10.0 + read + 2.5)).abs() < 1e-9, "{m}");
         }
         // Fable 5.1: $10 + $50 + $0.25 + $12.50; Fable 5 cache read is $1.
         assert!((cost("claude-fable-5-1") - (10.0 + 50.0 + 0.25 + 12.5)).abs() < 1e-9);
         assert!((cost("claude-mythos-5-1") - cost("claude-fable-5-1")).abs() < 1e-9);
         // Haiku 4.5 (dated id) stays $1/$5.
         assert!((cost("claude-haiku-4-5-20251001") - (1.0 + 5.0 + 0.1 + 1.25)).abs() < 1e-9);
+    }
+
+    /// The published table, row by row: input, 5-minute write, 1-hour write,
+    /// cache read, output (see [`PRICED_AS_OF`]).
+    #[test]
+    fn every_current_claude_model_has_its_published_row() {
+        for (model, row) in [
+            ("claude-fable-5-2", [8.0, 10.0, 16.0, 0.20, 40.0]),
+            ("claude-mythos-5-2", [8.0, 10.0, 16.0, 0.20, 40.0]),
+            ("claude-fable-5-1", [10.0, 12.5, 20.0, 0.25, 50.0]),
+            ("claude-fable-5", [10.0, 12.5, 20.0, 1.0, 50.0]),
+            ("claude-opus-5-6", [4.0, 5.0, 8.0, 0.20, 20.0]),
+            ("claude-opus-5-5", [4.0, 5.0, 8.0, 0.20, 20.0]),
+            ("claude-opus-5", [5.0, 6.25, 10.0, 0.50, 25.0]),
+            ("claude-opus-4-7", [5.0, 6.25, 10.0, 0.50, 25.0]),
+            ("claude-sonnet-5-6", [2.0, 2.5, 4.0, 0.10, 10.0]),
+            ("claude-sonnet-5-5", [2.0, 2.5, 4.0, 0.10, 10.0]),
+            ("claude-sonnet-5", [2.0, 2.5, 4.0, 0.20, 10.0]),
+            ("claude-sonnet-4-6", [3.0, 3.75, 6.0, 0.30, 15.0]),
+            ("claude-haiku-4-5", [1.0, 1.25, 2.0, 0.10, 5.0]),
+            // Prompts over 100K tokens; the short card has its own test.
+            ("claude-haiku-5-5", [0.5, 0.625, 1.0, 0.05, 2.5]),
+            // What a person picks runs the family's newest model.
+            ("opus", [4.0, 5.0, 8.0, 0.20, 20.0]),
+            ("opus[1m]", [4.0, 5.0, 8.0, 0.20, 20.0]),
+            ("sonnet", [2.0, 2.5, 4.0, 0.10, 10.0]),
+            ("fable", [8.0, 10.0, 16.0, 0.20, 40.0]),
+            ("haiku", [0.5, 0.625, 1.0, 0.05, 2.5]),
+        ] {
+            const M: u64 = 1_000_000;
+            let got = [
+                estimate_cost(model, M, 0, 0, 0),
+                estimate_cost(model, 0, 0, 0, M),
+                estimate_cost_with_1h(model, 0, 0, 0, M, M),
+                estimate_cost(model, 0, 0, M, 0),
+                // Output alone never picks the long-prompt card.
+                estimate_cost(model, M, M, 0, 0) - estimate_cost(model, M, 0, 0, 0),
+            ];
+            for (got, want) in got.iter().zip(row) {
+                assert!((got - want).abs() < 1e-9, "{model}: {got} is not {want}");
+            }
+        }
+    }
+
+    /// Three real agent turns against what the CLI itself said they cost.
+    #[test]
+    fn a_turn_costs_what_the_cli_billed_for_it() {
+        for (input, output, read, write, billed) in [
+            (213_327, 2_945, 157_459, 55_860, 0.537_686_4),
+            (97_099, 1_261, 60_993, 36_102, 0.326_626_7),
+            (96_927, 1_321, 60_906, 36_017, 0.327_125_5),
+        ] {
+            let turn = otto_core::agent_runtime::TurnTokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: Some(read),
+                cache_write_tokens: Some(write),
+                cache_write_1h_tokens: Some(write),
+                ..Default::default()
+            };
+            for model in ["claude-opus-5-6", "opus"] {
+                let cost = estimate_turn_cost(model, &turn);
+                assert!((cost - billed).abs() < 0.001, "{model}: {cost} vs {billed}");
+            }
+        }
     }
 
     #[test]

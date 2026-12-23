@@ -43,6 +43,7 @@
   import { mcpServersSheet } from './mcpServersSheet.svelte';
   import { runtimeThreads } from './runtimeThreads.svelte';
   import { runtimeViews } from './runtimeView.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
 
   const id = $derived(mcpServersSheet.id);
   const session = $derived(id ? runtimeThreads.get(id) : undefined);
@@ -81,6 +82,16 @@
       loadingGoverned = false;
       stopView();
     };
+  });
+
+  // A server added, changed or removed elsewhere while the sheet is open.
+  useResourceSync({
+    kinds: ['mcp_server'],
+    workspaceId: () => lastWsId,
+    refetch: () => {
+      const open = id;
+      if (open && lastWsId && auth.can('mcp', 'view')) return loadGoverned(open, lastWsId);
+    },
   });
 
   const view = $derived(id ? runtimeViews.projections[id] : undefined);

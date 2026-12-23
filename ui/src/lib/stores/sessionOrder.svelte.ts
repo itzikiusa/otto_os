@@ -1,28 +1,29 @@
 // Sidebar session-order store — the runes half over the pure helpers in
-// `./sessionOrder` (re-exported here). "Recent" renders the store's list
-// unchanged; the first drag implies "Manual" and seeds the order from the list
+// `./sessionOrder` (re-exported here). "Fixed" is the default: rows keep their
+// place. The first drag implies "Manual" and seeds the order from the list
 // AS RENDERED so nothing jumps. Persisted per workspace (winKey-namespaced).
 export * from './sessionOrder';
 import { safeJsonParse } from '../safeJson';
 import { winKey } from '../win';
 import type { Id } from '../api/types';
-import { LS_SESSION_ORDER, reorder, type OrderMode } from './sessionOrder';
+import { LS_SESSION_ORDER, ORDER_MODES, reorder, type OrderMode } from './sessionOrder';
 
 class SessionOrderStore {
-  mode: OrderMode = $state('recent');
+  mode: OrderMode = $state('fixed');
   order: Id[] = $state.raw([]);
   private wsKey = 'scratch';
 
-  /** Accepts only `{ mode ∈ {'recent','manual','tokens'}, order: string[] }`; anything else → defaults. */
+  /** Accepts only `{ mode ∈ ORDER_MODES, order: string[] }`; anything else → defaults. */
   load(wsKey: string): void {
     this.wsKey = wsKey;
-    let mode: OrderMode = 'recent';
+    let mode: OrderMode = 'fixed';
     let order: Id[] = [];
     try {
       const raw = localStorage.getItem(winKey(LS_SESSION_ORDER + wsKey));
       const o = safeJsonParse<{ mode?: unknown; order?: unknown } | null>(raw, null);
-      if (o && (o.mode === 'recent' || o.mode === 'manual' || o.mode === 'tokens') && Array.isArray(o.order)) {
-        mode = o.mode;
+      const saved = ORDER_MODES.find((m) => m === o?.mode);
+      if (o && saved && Array.isArray(o.order)) {
+        mode = saved;
         order = o.order.filter((x): x is Id => typeof x === 'string');
       }
     } catch {
@@ -43,7 +44,7 @@ class SessionOrderStore {
     this.persist();
   }
 
-  /** 'manual' with an empty order seeds from `displayed`; 'recent' keeps
+  /** 'manual' with an empty order seeds from `displayed`; the others keep
    *  `order` (so switching back and forth is lossless). */
   setMode(m: OrderMode, displayed: Id[] = []): void {
     this.mode = m;
@@ -52,7 +53,7 @@ class SessionOrderStore {
   }
 
   reset(): void {
-    this.mode = 'recent';
+    this.mode = 'fixed';
     this.order = [];
     this.persist();
   }

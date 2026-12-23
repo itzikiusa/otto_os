@@ -8,8 +8,9 @@
   // the rows paint, envModel.approvalFor), and a Live column when Argo CD knows a row's application (argoLinks.ts,
   // loaded only when a row names one; a `live` prop overrides). Pick two
   // rows to compare them; the source repository's releases sit below. Read
-  // only when the tab opens (a read under a minute old is reused; else the
-  // daemon's saved answer shows at once while it refreshes) or on Refresh. Kept per connection + job (envState): the two rows compared,
+  // when the tab opens (a read under a minute old is reused; else the
+  // daemon's saved answer shows at once while it refreshes), on Refresh, and
+  // quietly every minute while the tab shows. Kept per connection + job (envState): the two rows compared,
   // the releases filter and kind, the scroll. Phone: stacked rows.
   import { onMount, tick, untrack } from 'svelte';
   import Badge from '../../../../lib/components/Badge.svelte';
@@ -17,6 +18,8 @@
   import LoadState from '../../../../lib/components/LoadState.svelte';
   import RelTime from '../../../../lib/components/RelTime.svelte';
   import { openExternal } from '../../../../lib/external';
+  import { usePageActive } from '../../../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../../../lib/pagePoll.svelte';
   import { viewport } from '../../../../lib/stores/viewport.svelte';
   import { lazyComponent } from '../../../../lib/lazy-component.svelte';
   import EnvCompareCard from './EnvCompareCard.svelte';
@@ -31,7 +34,7 @@
     job: string;
     /** The build on screen. */
     number?: number;
-    /** Its ended deploy stages: one more ending re-reads the table (no polling of its own). */
+    /** Its ended deploy stages: one more ending re-reads the table at once. */
     deploysEnded?: number;
     /** Open another build of the job (the Build column). */
     onpick?: (n: number) => void;
@@ -85,6 +88,29 @@
     const now = { number, deploysEnded };
     if (now.number === seen.number && now.deploysEnded > seen.deploysEnded) untrack(refresh);
     seen = now;
+  });
+
+  // A deploy from anywhere moves git: the open table follows once a minute,
+  // and at once when the job's link or the presets were saved elsewhere.
+  const isPageActive = usePageActive();
+  const pairAt = () => JSON.stringify(data?.rows.filter((r) => pickedSet.has(r.name)).map((r) => [r.name, r.version, r.commit?.sha]));
+  async function follow(): Promise<boolean> {
+    const [c, j, before] = [controller, job, pairAt()];
+    const ok = await envStore.refreshEnvs(c, j);
+    if (pair && c === controller && j === job && pairAt() !== before) envStore.loadCompare(c, j, pair[0], pair[1], true);
+    return ok;
+  }
+  $effect(() => {
+    void [controller, job];
+    const p = untrack(() => pagePollWhileVisible(follow, { ms: 60_000, immediate: false }, isPageActive));
+    return () => p.stop();
+  });
+  const cfgKey = $derived(cfg ? JSON.stringify([cfg.links[job], cfg.presets]) : '');
+  let cfgSeen = '';
+  $effect(() => {
+    const now = cfgKey;
+    if (cfgSeen && now !== cfgSeen) untrack(() => void follow());
+    cfgSeen = now;
   });
 
   // Who approved each row's build: after the rows paint, one read per build.

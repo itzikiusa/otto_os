@@ -77,7 +77,7 @@ test('events: reconnect / restart / periodic events peek page stores instead of 
     'personalAgentsStore.peek()?.resyncRooms()',
     // perf H1: per-event page-store handlers.
     'apiClientStore.peek()?.noteHistoryAppended(parsed.workspace_id, parsed.entry_id)',
-    'apiClientStore.peek()?.noteRunProgress(parsed.run_id, parsed.status)',
+    'apiClientStore.peek()?.noteRunProgress(parsed.run_id, parsed.status, parsed.automation_id)',
     'awsStore.peek()?.applyEvent(parsed)',
     'personalAgentsStore.peek()?.applyRunEvent(parsed)',
     'personalAgentsStore.peek()?.applyRoomEvent(parsed)',

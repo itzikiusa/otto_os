@@ -59,8 +59,9 @@ pub enum Phase {
 }
 
 /// Display status of one sub-agent / background task. Taken ONLY from the
-/// parent transcript — a child's own jsonl routinely ends `stop_reason:null`
-/// (or does not exist), so it is never a completion signal.
+/// parent transcript: a background command has no file of its own, and a new
+/// child's may not exist yet. A finished child's own jsonl does end properly;
+/// the live "Working" status reads those files (`otto_transcript::children`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubStatus {
     Running,
@@ -579,6 +580,10 @@ pub fn verdict(
 /// The step-log line for a phase (design §4, verbatim). `provider` only feeds
 /// `Booting`; the countdown phases carry their TOTAL, because they are logged
 /// once on entry (see the emission rule in `run_node_agent`).
+///
+/// PTY sessions have no structured timeline items, so this phase line is
+/// their whole "what is it doing" (`NodeActivity::live` stays `None`); the
+/// live line (`otto_agent_protocol::live_line`) is structured-runtime only.
 pub fn phase_line(p: &Phase, provider: &str) -> String {
     match p {
         Phase::Booting => format!("⏳ starting {provider} session"),

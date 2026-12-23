@@ -55,7 +55,12 @@ export type {
 
 export type IdeTargetKind = 'local' | 'ssh';
 export type IdeKeymapPreset = 'jetbrains' | 'standard' | 'vim';
-export type IdeBottomTab = 'debug' | 'run' | 'services' | 'git' | 'problems' | 'usages' | 'find' | 'terminal' | 'dbwatch' | 'devices' | 'console' | 'sql' | 'macro' | 'goopt';
+export const IDE_BOTTOM_TABS = ['debug', 'run', 'services', 'git', 'problems', 'usages', 'find', 'terminal', 'dbwatch', 'devices', 'console', 'sql', 'macro', 'goopt'] as const;
+export type IdeBottomTab = (typeof IDE_BOTTOM_TABS)[number];
+/** The dock tab saved by an earlier session; Run when there is none or this build has no such tab. */
+export function restoreBottomTab(saved: string | null): IdeBottomTab {
+  return IDE_BOTTOM_TABS.find((tab) => tab === saved) ?? 'run';
+}
 export type BottomTab = IdeBottomTab;
 export type IdeSearchMode = 'files' | 'text' | 'symbols' | 'all';
 export type IdeCollabRole = 'viewer' | 'editor';
@@ -122,6 +127,9 @@ export interface IdeOpenTab {
   /** SSH draft and undo key. Local files use their path. */
   historyKey?: string;
   path: string; name: string; content: string; savedContent: string; dirty?: boolean;
+  /** The last save of this buffer failed (not a conflict): why. Shown as "Not saved" on
+   *  the tab until a save succeeds; the buffer itself is kept. */
+  saveError?: string;
   eol?: '\r\n' | '\n';
   /** Per-line terminators of the file as last read/written, kept only when it MIXES
    *  styles (CRLF + LF, lone CR): saving then keeps each untouched line's ending. */

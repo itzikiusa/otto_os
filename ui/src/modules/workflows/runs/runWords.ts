@@ -8,12 +8,14 @@ import type {
   ActiveWorkflowRun,
   ChildThread,
   Deliverable,
+  NodeActivity,
   NodeRunState,
   RunListItem,
   RunOrigin,
   RunOverview,
   RunState,
   RunSubject,
+  TurnTokenUsage,
   WorkflowRun,
 } from '../../../lib/api/types';
 import { elapsed, type StatusWord } from '../../../lib/statusWords.ts';
@@ -39,6 +41,22 @@ function preciseDuration(ms: number): string {
   return tenths < 600 ? `${(tenths / 10).toFixed(1)}s` : stepDuration(ms);
 }
 
+/** "184k tokens", "950 tokens", "1.2M tokens"; '' when nothing was counted. */
+export function tokenWords(u: Pick<TurnTokenUsage, 'input_tokens' | 'output_tokens'> | null | undefined): string {
+  const n = Math.max(0, (u?.input_tokens ?? 0) + (u?.output_tokens ?? 0));
+  if (!n) return '';
+  if (n < 1000) return `${n} tokens`;
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k tokens`;
+  return `${(Math.round(n / 100_000) / 10).toString()}M tokens`;
+}
+
+/** "$1.20", "<$0.01"; '' when the providers said no cost. */
+export function costWords(usd: number | null | undefined): string {
+  if (!usd || !Number.isFinite(usd) || usd <= 0) return '';
+  return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
+}
+
+/** The header's one progress figure: "6/15 steps · 12m 3s · 184k tokens · $1.20". */
 export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' | 'nodes' | 'overview'>, now: number, includeDuration = true): string {
   const { overview, nodes } = run;
   // Match the daemon's counts when an older run has no overview.
@@ -46,14 +64,22 @@ export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' |
   const total = overview?.steps_total ?? counted.length;
   const done = overview?.steps_done ?? counted.filter((n) => n.status !== 'pending' && n.status !== 'running').length;
   const ms = (run.finished_at ? Date.parse(run.finished_at) : now) - Date.parse(run.started_at);
-  return `${done}/${total} steps${includeDuration && Number.isFinite(ms) ? ` · ${preciseDuration(ms)}` : ''}`;
+  const parts = [`${done}/${total} steps`];
+  if (includeDuration && Number.isFinite(ms)) parts.push(preciseDuration(ms));
+  parts.push(tokenWords(overview?.usage), costWords(overview?.usage?.cost_usd));
+  return parts.filter(Boolean).join(' · ');
 }
 
-export function stepRowTiming(node: NodeRunState, now: number): string {
+/** A row's time: the measured duration once settled; while running the
+ *  elapsed time, against the step's limit when it has one ("4m of 10m"). */
+export function stepRowTiming(node: NodeRunState, now: number, limitS?: number | null, typicalMs?: number | null): string {
   if (node.duration_ms != null) return preciseDuration(node.duration_ms);
   if (!node.started_at || node.status !== 'running') return '';
   const ms = now - Date.parse(node.started_at);
-  return Number.isFinite(ms) ? preciseDuration(ms) : '';
+  if (!Number.isFinite(ms)) return '';
+  if (limitS && limitS > 0) return `${elapsed(ms)} of ${elapsed(limitS * 1000)}`;
+  // The step's usual time (the median of the workflow's recent successful runs).
+  return typicalMs && typicalMs > 0 ? `${elapsed(ms)} of ~${elapsed(typicalMs)}` : preciseDuration(ms);
 }
 
 /** The ring centre's accessible/hover time label and the small word under the
@@ -244,7 +270,10 @@ export function headline(r: Pick<InboxRun, 'overview' | 'state' | 'currentStep' 
   switch (r.state) {
     case 'failed': return r.error ? `Failed: ${r.error.split('\n')[0]}` : 'Failed';
     case 'succeeded': return r.durationMs != null ? `Done in ${elapsed(r.durationMs)}` : 'Done';
-    case 'needs_you': return 'Needs you — an approval is waiting';
+    case 'needs_you': {
+      const k = r.overview?.attention[0]?.kind;
+      return `Needs you — ${k === 'question' ? 'a question is waiting' : k === 'usage_limit' ? 'a usage limit' : k === 'verify' ? 'a check is waiting' : 'an approval is waiting'}`;
+    }
     case 'queued': return 'Queued';
     default: return r.currentStep ?? '';
   }
@@ -381,13 +410,21 @@ export function stepWord(n: NodeRunState, opts: { now: number; run?: RunState; k
   }
 }
 
+/** What a running agent is doing, one line: the daemon's activity, else its
+ *  newest words, else the engine's phase ("Working"). Newer daemons send the
+ *  first two; an older one only the phase. */
+export function liveActivity(a: Pick<NodeActivity, 'phase'> & Partial<Pick<NodeActivity, 'live'>> | null | undefined): string {
+  const first = (s: string | null | undefined) => s?.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
+  return first(a?.live?.activity) || first(a?.live?.last_message) || a?.phase || '';
+}
+
 /** A step row's second line: what it waits on or does while live, its brief
  *  once done, the reason when skipped. */
 export function stepLine2(n: NodeRunState): string {
   if (n.status === 'running') {
     if (n.phase === 'waiting') return n.wait?.text ?? '';
     if (n.phase === 'needs_you') return n.attention?.text ?? '';
-    return n.activity?.phase ?? '';
+    return liveActivity(n.activity);
   }
   if (n.status === 'skipped' || n.status === 'success') return n.brief ?? '';
   return '';

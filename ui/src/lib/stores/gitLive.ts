@@ -4,8 +4,11 @@
 // RightPanel Git tab, nor a subscribed view (IDE / Thread) is active.
 
 import { mergeTouched, type TouchedPaths } from '../gitLivePaths';
+import { mapLimit } from '../poll';
 
 export const GIT_LIVE_DEBOUNCE_MS = 300;
+/** Repos re-read at once when many are owed one (back on Git, a reconnect). */
+const FLUSH_LIMIT = 3;
 
 /** True when the browser URL hash is currently on the Git module route. */
 export function isGitRouteActive(): boolean {
@@ -19,7 +22,10 @@ function isDocHidden(): boolean {
 }
 
 export interface GitLiveHost {
+  /** An open tab or the primary repo: any Git surface shows it. */
   isTracked(repoId: string): boolean;
+  /** A status is held: some view may show it again, so a change is owed. */
+  isHeld(repoId: string): boolean;
   runRefresh(repoId: string, hadPending: boolean, taken: TouchedPaths | undefined, movedRefs: boolean): Promise<void>;
 }
 
@@ -52,7 +58,17 @@ export class GitLiveController {
 
   /** True when a live Git surface is currently showing `repoId`. */
   isActiveFor(repoId: string): boolean {
-    return (this.subs.get(repoId) ?? 0) > 0 || this.surfaceRefs > 0 || isGitRouteActive();
+    return (this.subs.get(repoId) ?? 0) > 0 || (this.surfaceActive && this.host.isTracked(repoId));
+  }
+
+  /** True while the Git page or a Git panel is showing. */
+  get surfaceActive(): boolean {
+    return this.surfaceRefs > 0 || isGitRouteActive();
+  }
+
+  /** Repos with at least one explicit subscriber. */
+  subscribed(): string[] {
+    return [...this.subs.keys()];
   }
 
   /** Register an active Git page / Git panel surface; flushes deferred dirty repos immediately. */
@@ -85,7 +101,8 @@ export class GitLiveController {
 
   /** Record a `repo_status_changed` event: defer if hidden/off-page, else trailing-debounce. */
   applyChanged(repoId: string, paths?: string[] | null, refs?: boolean): void {
-    if (!this.host.isTracked(repoId) && (this.subs.get(repoId) ?? 0) === 0) return;
+    // Nobody shows it and nothing is held: the next view reads it anyway.
+    if (!this.host.isTracked(repoId) && !this.host.isHeld(repoId) && (this.subs.get(repoId) ?? 0) === 0) return;
     this.pending.set(repoId, mergeTouched(this.pending.get(repoId), paths));
     if (refs ?? !paths?.length) this.refs.add(repoId);
 
@@ -105,14 +122,26 @@ export class GitLiveController {
     this.scheduleDebounced(repoId);
   }
 
-  /** Flush all dirty repos that currently have an active surface. */
+  /** Events for these repos may have been missed (a reconnect, a lapsed
+   *  watcher): assume anything changed. Shown ones re-read now, in this order;
+   *  the rest when something shows them. */
+  missed(repoIds: Iterable<string>): void {
+    for (const id of repoIds) {
+      this.pending.set(id, null);
+      this.refs.add(id);
+      this.dirty.add(id);
+    }
+    if (isDocHidden()) this.armVisibilityFlush();
+    else this.flushDirty();
+  }
+
+  /** Flush all dirty repos that currently have an active surface, a few at a time. */
   flushDirty(): void {
     if (isDocHidden()) return;
-    for (const id of [...this.dirty]) {
-      if (!this.isActiveFor(id)) continue;
-      this.dirty.delete(id);
-      void this.refreshNow(id);
-    }
+    void mapLimit([...this.dirty].filter((id) => this.isActiveFor(id)), FLUSH_LIMIT, async (id) => {
+      if (isDocHidden() || !this.isActiveFor(id) || !this.dirty.delete(id)) return;
+      await this.refreshNow(id);
+    });
   }
 
   private scheduleDebounced(repoId: string): void {

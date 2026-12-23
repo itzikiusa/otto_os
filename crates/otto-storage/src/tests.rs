@@ -52,7 +52,7 @@ fn registry_ids_are_unique_and_claimed_paths_never_overlap() {
             _ => {}
         }
         assert!(
-            ["database", "usage", "files"].contains(&c.group),
+            ["database", "usage", "files", "outside"].contains(&c.group),
             "{}",
             c.id
         );
@@ -89,6 +89,8 @@ fn assemble_claims_each_table_and_path_once_and_puts_the_rest_in_other() {
         .into_iter()
         .map(|(p, b)| (p.to_string(), b))
         .collect(),
+        context: vec![],
+        temp: vec![],
     };
     let cats = assemble(&tables, &ch, &fs);
     let of = |id: &str| cats.iter().find(|c| c.id == id).unwrap();
@@ -234,6 +236,13 @@ fn partition_selection_keeps_to_the_category_and_quotes_the_drop() {
 struct Ctx {
     pool: DbPool,
     dir: std::path::PathBuf,
+    told: std::sync::atomic::AtomicUsize,
+}
+
+impl Ctx {
+    fn told(&self) -> usize {
+        self.told.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl StorageCtx for Ctx {
@@ -254,6 +263,9 @@ impl StorageCtx for Ctx {
                 .unwrap();
         })
     }
+    fn changed(&self) {
+        self.told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn ctx_at(dir: &Path) -> Ctx {
@@ -261,6 +273,7 @@ async fn ctx_at(dir: &Path) -> Ctx {
     Ctx {
         pool,
         dir: dir.to_path_buf(),
+        told: Default::default(),
     }
 }
 
@@ -395,8 +408,12 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
     let ctx = ctx_at(d).await;
     put(&d.join("tmp/old-download.zip"), "zip", 40);
     put(&d.join("logs/old.log"), "log", 40);
+    // An open page follows without anything being measured for it.
+    assert!(cached_report(&ctx).await.report.is_none());
+    let measured = report(&ctx, false).await.unwrap();
     // Default: no setting, nothing is deleted.
     run_retention(&ctx).await;
+    assert_eq!(ctx.told(), 0, "nothing was removed");
     assert!(d.join("tmp/old-download.zip").exists() && d.join("logs/old.log").exists());
 
     otto_state::SettingsRepo::new(ctx.pool.clone())
@@ -418,6 +435,30 @@ async fn automatic_retention_is_off_until_switched_on_and_then_cleans_only_that_
             .await
             .unwrap();
     assert_eq!(audited, ["caches"], "an automatic clean-up is audited");
+    assert_eq!(ctx.told(), 1, "and open pages are told once");
+    let kept = cached_report(&ctx).await.report.expect("the measurement");
+    assert_eq!(kept.computed_at, measured.computed_at, "not measured again");
+    assert!(kept.outdated && !measured.outdated);
+    let days = |r: &StorageReport, id: &str| {
+        let c = r.categories.iter().find(|c| c.id == id).unwrap();
+        c.retention_days
+    };
+    assert_eq!((days(&measured, "caches"), days(&kept, "caches")), (0, 30));
+    // Asking for the figures outright does measure again.
+    assert!(!report(&ctx, false).await.unwrap().outdated);
+}
+
+/// After a daemon restart an open page still follows the settings.
+#[tokio::test]
+async fn automatic_retention_is_told_before_anything_is_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx_at(dir.path()).await;
+    assert!(cached_report(&ctx).await.retention.is_empty());
+    let logs = category("logs").unwrap();
+    set_retention(&ctx, logs, 30, "u".into()).await.unwrap();
+    let cached = cached_report(&ctx).await;
+    assert!(cached.report.is_none(), "nothing was measured for it");
+    assert_eq!(cached.retention.get("logs"), Some(&30));
 }
 
 #[tokio::test]
@@ -668,4 +709,78 @@ fn perf_old_entries_early_exit_beats_full_walk_by_over_10x() {
             "expected >=10x speedup from old_tree early-exit, got {speedup:.1}x"
         );
     }
+}
+
+#[test]
+fn loose_copies_context_and_temp_are_their_own_size_only_categories() {
+    let fs = files::FsSizes {
+        top: vec![
+            ("otto.db".into(), 600),
+            ("otto.db-wal".into(), 6),
+            ("otto.db.backup-pre103fix".into(), 28),
+            ("otto.db.brick-backup-1783870774".into(), 36),
+            ("snips".into(), 9),
+        ],
+        paths: HashMap::new(),
+        context: vec![("codex/-Users-x · last used 64 d ago".into(), 10_000)],
+        temp: vec![("otto-slack-tools-1".into(), 4)],
+    };
+    let cats = assemble(&[], &[], &fs);
+    let of = |id: &str| cats.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(of("db-copies").bytes, 64);
+    assert_eq!(of("db-copies").parts.len(), 2);
+    assert_eq!(
+        of("files-other").bytes,
+        9,
+        "loose copies are not 'other files'"
+    );
+    assert_eq!(of("agent-context").bytes, 10_000);
+    assert_eq!(of("otto-temp").bytes, 4);
+    for id in ["db-copies", "agent-context", "otto-temp"] {
+        assert!(!of(id).cleanable, "{id} is size only");
+    }
+    assert!(!of("db-copies")
+        .parts
+        .iter()
+        .any(|p| p.label.starts_with("otto.db-")));
+}
+
+#[test]
+fn context_bundles_are_measured_per_provider_project_and_links_are_not_followed() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("big"), vec![1u8; 64 * 1024]).unwrap();
+    let bundle = root.path().join("codex/-Users-a");
+    std::fs::create_dir_all(bundle.join("codex-home")).unwrap();
+    std::fs::write(bundle.join("CONTEXT.md"), "x").unwrap();
+    std::fs::write(bundle.join(".otto-cwd"), "/Users/a").unwrap();
+    // A symlinked "project" and a link inside a bundle both point outside.
+    std::os::unix::fs::symlink(outside.path(), root.path().join("codex/-Users-link")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), bundle.join("codex-home/escape")).unwrap();
+    std::fs::write(root.path().join("stray-file"), "x").unwrap();
+
+    let now = SystemTime::now() + Duration::from_secs(3 * 86_400 + 60);
+    let got = files::measure_context(root.path(), now);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, "codex/-Users-a · last used 3 d ago");
+    assert!(
+        got[0].1 < 64 * 1024,
+        "the link target is never counted: {}",
+        got[0].1
+    );
+    assert!(files::measure_context(&root.path().join("missing"), now).is_empty());
+}
+
+#[test]
+fn only_prefixed_temp_entries_are_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("otto-slack-tools-1")).unwrap();
+    std::fs::write(dir.path().join("otto-review-r-0.json"), "{}").unwrap();
+    std::fs::create_dir(dir.path().join("someone-else")).unwrap();
+    let mut got: Vec<String> = files::measure_prefixed(dir.path(), TEMP_PREFIX)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    got.sort();
+    assert_eq!(got, ["otto-review-r-0.json", "otto-slack-tools-1"]);
 }

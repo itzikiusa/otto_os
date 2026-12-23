@@ -10,6 +10,7 @@ test('the combined inbox registers no repository in another workspace, even for 
   const { threadRepos } = loadSource(new URL('../src/modules/threads/threadRepos.svelte.ts', import.meta.url), {
     '../../lib/api/client': { api: { post: async (path: string) => { calls.push(path); return other; } } },
     '../../lib/loadError': { loadErrorText: String },
+    '../../lib/flowWorktree': { isOttoWorktree: () => false },
     '../../lib/stores/git.svelte': { git: { repos: [local], allRepos: [], ensureStatus() {} } },
     '../../lib/stores/workspace.svelte': { ws: { currentId: 'a' } },
     './threadsHelpers': { repoForCwd: (path: string, repos: typeof local[]) => repos.find(r => r.path === path) ?? null },
@@ -37,6 +38,7 @@ test('a registered ancestor cannot override a nested thread checkout, including 
       return nested;
     } } },
     '../../lib/loadError': { loadErrorText: String },
+    '../../lib/flowWorktree': { isOttoWorktree: () => false },
     '../../lib/stores/git.svelte': { git: { repos: [parent], allRepos: [], ensureStatus() {} } },
     '../../lib/stores/workspace.svelte': { ws: { currentId: 'a' } },
     './threadsHelpers': { repoForCwd: () => parent },

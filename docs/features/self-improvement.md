@@ -82,7 +82,7 @@ reserved for recent user evidence and 1,500 for assistant context, so a verbose
 answer cannot erase the correction that prompted it.
 
 Recorded user prompts, notes and skill trail entries provide bounded evidence
-for every provider, including agy/Gemini and custom CLIs. Only the latest 100
+for every provider, including Antigravity (`agy`) and custom CLIs. Only the latest 100
 eligible entries inside the look-back window are considered; raw terminal
 output is not newly logged. A prompt is omitted only when its actual text is
 already in the transcript digest. Native agy database/protobuf conversation
@@ -441,7 +441,11 @@ And one **global** (everyone-scoped) refresh event the Settings pane subscribes 
 
 `kind` is `run_finished` after a run/evolve completes, `approval_pending` when a
 new edit awaits approval. The UI routes it to `improvementBus` and refreshes,
-keeping a capped 30 s poll as a fallback. The TypeScript mirror in
+keeping a capped 30 s poll as a fallback. Settings saved in another window, and
+a suggested edit approved, rejected or rolled back there, arrive as
+`resource_changed` (`self_improvement`): the open page and Design Hall → Learned
+follow them. A form with unsaved edits keeps them and offers **Show saved
+version**. The TypeScript mirror in
 `ui/src/lib/api/types.ts` is `{ type: 'improvement_updated'; kind: string; id?:
 string | null }`.
 

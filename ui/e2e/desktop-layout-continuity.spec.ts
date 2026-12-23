@@ -163,7 +163,11 @@ async function lastItem(page: Page, query: string, count: number) {
   await page.keyboard.press('End');
   await expect(items.last()).toBeFocused();
   await expectFullyInViewport(page, items.last(), 'Final menu item');
-  expect(await menu.evaluate(el => el.scrollHeight > el.clientHeight && el.scrollTop > 0)).toBe(true);
+  // A menu with a search field keeps it in place and scrolls the list under it.
+  expect(await menu.evaluate(el => {
+    const list = el.querySelector('.ctx-options') ?? el;
+    return list.scrollHeight > list.clientHeight && list.scrollTop > 0;
+  })).toBe(true);
   const contrast = await items.last().evaluate(el => {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d')!;

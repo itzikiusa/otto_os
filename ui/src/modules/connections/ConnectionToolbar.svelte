@@ -113,7 +113,7 @@
   .conn-search-field input { font-size: var(--fs-m); }
   .conn-search-field kbd { border: 1px solid var(--border-strong); border-radius: var(--radius-s); padding-inline: var(--sp-2); }
   .segmented { flex: 1 0 auto; }
-  .segmented button { flex: 1; min-block-size: 30px; }
+  .segmented button { flex: 1 1 auto; min-block-size: 30px; }
   .views { justify-content: space-between; border-block-end: 1px solid var(--separator); }
   .sessions, .conn-search-hint button { color: var(--accent-text); }
   .sessions { flex: none; font-size: var(--fs-s); }

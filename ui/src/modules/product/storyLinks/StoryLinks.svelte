@@ -126,7 +126,7 @@
           <input class="input mono" value={current.branch} oninput={(e) => (draft = { ...current, branch: e.currentTarget.value })} data-testid="sl-draft-branch" spellcheck="false" />
         </label>
         <label class="sl-field">Prompt for an agent
-          <textarea class="input" rows="3" value={current.prompt} oninput={(e) => (draft = { ...current, prompt: e.currentTarget.value })} data-testid="sl-draft-prompt"></textarea>
+          <textarea class="grow input" style:--min-rows={4} value={current.prompt} oninput={(e) => (draft = { ...current, prompt: e.currentTarget.value })} data-testid="sl-draft-prompt"></textarea>
         </label>
         <div class="sl-actions">
           <button class="btn" data-testid="sl-copy-branch" disabled={!current.branch.trim()} onclick={() => void copy(current.branch.trim(), 'branch name')}>Copy branch name</button>

@@ -264,6 +264,10 @@ export interface UpsertApiRequestReq {
   ssh_connection_id?: Id | null;
   /** Persisted scripts / docs / settings / GraphQL variables / transport. */
   extras?: ApiRequestExtras | null;
+  /** PATCH only: the `updated_at` of the version the edit started from. When
+   *  the stored request is another version: 409, nothing written. Omitted:
+   *  saved whatever is stored. */
+  expected_updated_at?: string | null;
 }
 
 export interface UpsertApiEnvironmentReq {

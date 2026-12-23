@@ -4,7 +4,9 @@
   // views: Step / Workflow · Triggers · Instructions · Versions; ⓘ or ⌥⌘B
   // closes it; on a phone a full-width sheet over a read-only outline whose
   // Done saves the step and ✕ puts it back), one Save (⌘S, "Unsaved", the
-  // version lock) and Run… (the start form). Validation is one line above the canvas.
+  // version lock) and Run… (the start form). Validation is one line above the
+  // canvas and names its step. A live run of this workflow (or the run it was
+  // opened from) lays its step states over the cards (EditorRunBar).
   import { onDestroy, untrack } from 'svelte';
   import Badge from '../../../lib/components/Badge.svelte';
   import PageHeader from '../../../lib/components/PageHeader.svelte';
@@ -21,7 +23,6 @@
   import { loadErrorText } from '../../../lib/loadError'; import { safeJsonParseResult } from '../../../lib/safeJson';
   import { defaultAgentProvider } from '../../../lib/providers';
   import { router } from '../../../lib/router.svelte';
-  import { rel } from '../../../lib/stores/now.svelte';
   import { viewport } from '../../../lib/stores/viewport.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { toastError } from '../../../lib/toastError';
@@ -42,7 +43,7 @@
   import { deleteWorkflow, duplicateWorkflow, renameWorkflow } from '../list/workflowActions';
   import { autoLayout } from './autoLayout';
   import EditorCanvas from './EditorCanvas.svelte';
-  import { computeLocalBlockers, insertStepOnEdgeGraph, pasteNodeIntoGraph } from './editorHelpers';
+  import { computeLocalBlockers, insertStepOnEdgeGraph, mergeNewestVersions, PANELS, pasteNodeIntoGraph, type Panel } from './editorHelpers';
   import EditorInstructionsPanel from './EditorInstructionsPanel.svelte';
   import EditorProblemsBar from './EditorProblemsBar.svelte';
   import { duplicateStepNode, GraphHistory } from './graphHistory';
@@ -51,6 +52,15 @@
   import { formatWorkflowText } from './versionCompare';
   import VersionCompareModal from './VersionCompareModal.svelte';
   import { plural } from '../../../lib/plural';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { runRoutePath } from '../runRoute';
+  import { EditorRunView } from './editorRun.svelte';
+  import EditorRunBar from './EditorRunBar.svelte';
+  import EditorVersionsPanel from './EditorVersionsPanel.svelte';
+  import Notice from '../../../lib/components/Notice.svelte';
+  import { SavedElsewhere } from './savedElsewhere.svelte';
+  import { defaultsLine } from './nodeSummary';
+  import { problemText } from './problemText';
 
   interface Props {
     workflowId: string;
@@ -96,16 +106,12 @@
   /** "Open the prompt in a larger editor": one text param of the selected step. */
   let zoom = $state.raw<{ field: string; label: string } | null>(null);
   const pickers = new InspectorOptions();
+  const runView = new EditorRunView(() => workflowId, () => graph, usePageActive());
+  const openRun = (runId: string, nodeId?: string): void => router.go(runRoutePath(workflowId, runId, nodeId));
   const defaultProvider = $derived(defaultAgentProvider());
   const phone = $derived(viewport.navDrawer);
   /** Desktop / tablet: the inspector is open (ⓘ, ⌥⌘B, its ✕). */
   let inspectorOpen = $state(true);
-  const PANELS = [
-    { id: 'triggers', label: 'Triggers' },
-    { id: 'instructions', label: 'Instructions' },
-    { id: 'versions', label: 'Versions' },
-  ] as const;
-  type Panel = (typeof PANELS)[number]['id'];
   function showPanel(p: Panel | null): void {
     inspectorOpen = true;
     if (p === 'versions') void openVersions();
@@ -147,9 +153,7 @@
       if (seq === loadSeq && !ac.signal.aborted) loadError = loadErrorText(e);
     }
   }
-  onDestroy(() => {
-    loadAc?.abort();
-  });
+  onDestroy(() => loadAc?.abort());
   function apply(w: Workflow): void {
     wf = w;
     graph = structuredClone(w.graph);
@@ -169,6 +173,24 @@
     void workflowId;
     untrack(() => void load());
   });
+  function dropGoneSelection(next: WorkflowGraph): void {
+    if (selectedId && !next.nodes.some((n) => n.id === selectedId)) selectedId = null;
+    if (selectedEdgeId && !next.edges.some((e) => e.id === selectedEdgeId)) selectedEdgeId = null;
+  }
+  /** A newer save replaced the graph; the step sheet a phone was reading shows it too. */
+  function keepSelection(w: Workflow): void {
+    dropGoneSelection(w.graph);
+    if (phone && selectedId && !panel) phoneDraft = structuredClone(w.graph.nodes.find((n) => n.id === selectedId) ?? null);
+  }
+  const elsewhere = new SavedElsewhere({
+    current: () => (wf?.id === workflowId ? wf : null),
+    busy: () => saving || starting || zoom !== null || compareVersion !== null || conflictTheirs !== null,
+    unsaved: () => hasUnsaved,
+    show: (w) => { apply(w); keepSelection(w); },
+    rename: (w) => { if (wf) wf = { ...wf, name: w.name, description: w.description, updated_at: w.updated_at }; },
+    added: () => { if (panel === 'versions') void openVersions(undefined, true); },
+  });
+  elsewhere.start();
   // A production db_query gets its outward mark on the canvas.
   $effect(() => { if (wf && graphHasDbQuery(graph)) pickers.dbConnections.ensure(wf.workspace_id); });
   const instructionsDirty = $derived(!!wf && instructions !== (wf.instructions ?? ''));
@@ -185,7 +207,7 @@
   const invalid = $derived(Object.fromEntries(issues.filter((i) => i.node_id).map((i) => [i.node_id!, i.message])));
   const problems = $derived([
     ...blockers.map((b) => ({ text: b.text, nodeId: b.nodeId, warning: false })),
-    ...issues.map((i) => ({ text: i.message, nodeId: i.node_id ?? null, edgeId: i.edge_id ?? null, warning: i.class === 'warning' })),
+    ...issues.map((i) => ({ text: problemText(i, graph), nodeId: i.node_id ?? null, edgeId: i.edge_id ?? null, warning: i.class === 'warning' })),
   ]);
   const onlyWarnings = $derived(problems.every((p) => p.warning));
 
@@ -335,17 +357,12 @@
     const nodeIds = new Set(next.nodes.map((n) => n.id));
     rawDrafts = Object.fromEntries(Object.entries(rawDrafts).filter(([id]) => nodeIds.has(id)));
     graph = next;
-    if (selectedId && !nodeIds.has(selectedId)) selectedId = null;
-    if (selectedEdgeId && !next.edges.some((e) => e.id === selectedEdgeId)) selectedEdgeId = null;
+    dropGoneSelection(next);
     editSeq++;
     dirty = true;
   }
-  function undoGraph(): void {
-    restoreGraphSnapshot(history.undo($state.snapshot(graph)));
-  }
-  function redoGraph(): void {
-    restoreGraphSnapshot(history.redo($state.snapshot(graph)));
-  }
+  function undoGraph(): void { restoreGraphSnapshot(history.undo($state.snapshot(graph))); }
+  function redoGraph(): void { restoreGraphSnapshot(history.redo($state.snapshot(graph))); }
   function focusEdgeProblem(edgeId: string): void {
     const e = graph.edges.find((x) => x.id === edgeId);
     if (!e) return;
@@ -367,15 +384,10 @@
 
   /** What blocks a save on this side: invalid raw JSON, continuers that clash, skills not installed. */
   function localBlockers(target: WorkflowGraph = graph): { text: string; nodeId: string | null }[] {
-    const out = computeLocalBlockers(target, defaultProvider, (p) => {
+    return computeLocalBlockers(target, defaultProvider, (p) => {
       const rows = pickers.skills.rows(p);
       return rows ? new Set(rows.map((r) => r.name)) : null;
-    });
-    for (const [nodeId, draft] of Object.entries(rawDrafts)) {
-      const node = target.nodes.find((n) => n.id === nodeId);
-      if (node) out.unshift({ text: `${node.name || node.id}: invalid JSON (${draft.error})`, nodeId });
-    }
-    return out;
+    }, rawDrafts);
   }
   async function copyLocalDraft(): Promise<void> {
     await copyWithToast(formatWorkflowText(graph, instructions), 'Workflow draft');
@@ -475,16 +487,18 @@
   let versionsMore = $state(false), versionsSeq = 0, triggersSeq = 0;
   const VERSION_PAGE = 30;
   $effect(() => { void workflowId; versionsSeq++; triggersSeq++; });
-  async function openVersions(before?: number): Promise<void> {
+  /** `quiet`: a version was added while the list is open; older pages stay. */
+  async function openVersions(before?: number, quiet = false): Promise<void> {
     const targetId = workflowId, seq = ++versionsSeq;
-    panel = 'versions'; versionsError = null;
+    if (!quiet) { panel = 'versions'; versionsError = null; }
     try {
       const page = await listWorkflowVersions(targetId, { limit: VERSION_PAGE, beforeVersion: before });
       if (seq !== versionsSeq || workflowId !== targetId) return;
+      if (quiet && versions?.length) { versions = mergeNewestVersions(page, versions); return; }
       const seen = before !== undefined ? new Set((versions ?? []).map((v) => v.id)) : null;
       versions = seen ? [...(versions ?? []), ...page.filter((x) => !seen.has(x.id))] : page;
       versionsMore = page.length === VERSION_PAGE;
-    } catch (e) { if (seq === versionsSeq && workflowId === targetId) versionsError = loadErrorText(e); }
+    } catch (e) { if (!quiet && seq === versionsSeq && workflowId === targetId) versionsError = loadErrorText(e); }
   }
   async function loadOlderVersions(): Promise<void> {
     const cursor = versions?.at(-1)?.version;
@@ -551,6 +565,7 @@
   }
   const more = (): MenuItem[] => [
     { label: 'Runs of this workflow', icon: 'clock', action: () => onrunsof?.(workflowId) },
+    ...(runView.runId ? [] : [{ label: 'Show the last run on the canvas', icon: 'play' as const, action: () => void runView.recent(1).then((r) => { if (r[0]) void runView.show(r[0].id); else toasts.info('This workflow hasn’t run yet'); }, (e) => toastError('Couldn’t list the runs', e)) }]),
     { label: 'Optimize…', icon: 'zap', action: () => router.go(`workflows/${workflowId}/optimize`) },
     { separator: true },
     ...PANELS.map((p): MenuItem => ({ label: p.label, checked: panel === p.id && (phone || inspectorOpen), action: () => showPanel(p.id) })),
@@ -648,6 +663,7 @@
   {#snippet badge()}{#if hasUnsaved}<Badge variant="outline" label="Unsaved" />{/if}{/snippet}
   {#snippet actions()}
     {#if !phone}
+      <button type="button" class="icon-btn" data-icon="clock" data-label="Runs of this workflow" aria-label="Runs of this workflow" title="Runs of this workflow" data-testid="wf-editor-runs" onclick={() => onrunsof?.(workflowId)}><Icon name="clock" size={14} /></button>
       <button type="button" class="icon-btn" data-icon="info" data-label={inspectorOpen ? 'Hide inspector' : 'Show inspector'} aria-pressed={inspectorOpen} aria-label={inspectorOpen ? 'Hide inspector' : 'Show inspector'} title="{inspectorOpen ? 'Hide' : 'Show'} inspector (⌥⌘B)" onclick={() => (inspectorOpen = !inspectorOpen)}><Icon name="info" size={14} /></button>
       <button type="button" class="btn" data-icon="plus" data-label="Add step…" aria-haspopup="menu" disabled={!wf} onclick={stepMenu}><Icon name="plus" size={12} /> Step</button>
       <button type="button" class="btn" data-icon="check" data-label={saving ? 'Saving…' : 'Save'} disabled={!wf || saving} onclick={() => void save()}>{saving ? 'Saving…' : 'Save'}</button>
@@ -656,6 +672,10 @@
   {/snippet}
 </PageHeader>
 <PageBody fill padded={false}>
+  {#if elsewhere.offered}
+    {@const newer = elsewhere.offered}
+    <Notice title="Changed elsewhere" testid="wf-newer" action={hasUnsaved ? { label: 'Compare', onclick: () => (conflictTheirs = newer) } : { label: 'Show it', onclick: () => void elsewhere.follow() }}>Version {newer.version} of this workflow was saved from another window or device.{hasUnsaved ? ' Your unsaved edits are still here.' : ''}</Notice>
+  {/if}
   {#if !wf}
     <LoadState what="the workflow" variant="page" loading={!loadError} error={loadError} onretry={() => void load()} />
   {:else}
@@ -663,11 +683,13 @@
       {#if phone}
         <div class="ed-main ed-outline">
           <EditorProblemsBar {problems} {onlyWarnings} bind:showProblems onfocusnode={openSheet} />
+          <EditorRunBar view={runView} version={wf.version ?? 1} onopenrun={(id) => openRun(id)} />
           <PhoneOutline {graph} {triggers} {defaultProvider} onopen={openSheet} />
         </div>
       {:else}
         <div class="ed-main">
           <EditorProblemsBar {problems} {onlyWarnings} bind:showProblems onfocusnode={focusProblem} onfocusedge={focusEdgeProblem} />
+          <EditorRunBar view={runView} version={wf.version ?? 1} onopenrun={(id) => openRun(id)} />
           {#if triggersError}
             <div class="ed-trig-err">
               <LoadState what="triggers" variant="compact" error={triggersError} empty onretry={() => void reloadTriggers()} />
@@ -679,7 +701,8 @@
             onselect={(id) => { selectedId = id; if (id) { panel = null; inspectorOpen = true; } }}
             onedgeselect={(id) => { selectedEdgeId = id; if (id) { panel = null; inspectorOpen = true; } }}
             onconnect={connect} ondeletenode={deleteNode} onduplicatenode={duplicateNode} ondeleteedge={deleteEdge}
-            dbConnections={pickers.dbConnections.rows(wf.workspace_id) ?? undefined} />
+            dbConnections={pickers.dbConnections.rows(wf.workspace_id) ?? undefined}
+            overlay={runView.overlay} onopenrunstep={(nodeId) => runView.runId && openRun(runView.runId, nodeId)} />
         </div>
       {/if}
       <DetailPane
@@ -705,29 +728,8 @@
           {:else if panel === 'instructions'}
             <EditorInstructionsPanel bind:instructions />
           {:else if panel === 'versions'}
-            <LoadState what="the versions" variant="compact" loading={!versions && !versionsError} error={versionsError} onretry={() => void openVersions()}>
-              <ol class="ed-versions">
-                {#each versions ?? [] as v (v.id)}
-                  <li>
-                    <span>Version {v.version}{v.note ? ` · ${v.note}` : ''}<span class="node-hint"> · {rel(v.created_at)}</span></span>
-                    {#if v.version !== wf.version}
-                      <span class="ed-vacts">
-                        <button type="button" class="btn small ghost" onclick={() => (compareVersion = v.version)}>Compare</button>
-                        <button type="button" class="btn small ghost" disabled={saving} onclick={() => void restore(v.version)}>Restore</button>
-                      </span>
-                    {/if}
-                  </li>
-                {/each}
-              </ol>
-              {#if versionsMoreError}
-                <LoadState what="older versions" variant="compact" error={versionsMoreError} onretry={() => void loadOlderVersions()} />
-              {/if}
-              {#if versionsMore && versions?.length}
-                <button type="button" class="btn small ghost" disabled={versionsLoadingMore} onclick={() => void loadOlderVersions()}>
-                  {versionsLoadingMore ? 'Loading older…' : 'Show older'}
-                </button>
-              {/if}
-            </LoadState>
+            <EditorVersionsPanel {versions} error={versionsError} moreError={versionsMoreError} more={versionsMore} loadingMore={versionsLoadingMore} current={wf.version}
+              {saving} onretry={() => void openVersions()} onolder={() => void loadOlderVersions()} oncompare={(v) => (compareVersion = v)} onrestore={(v) => void restore(v)} />
           {:else if activeStep}
             {#if phone}
               <EditorProblemsBar {problems} {onlyWarnings} showProblems={true} />
@@ -742,9 +744,10 @@
           {:else}
             <h2 class="ed-h">{wf.name}</h2>
             {#if wf.description}<p class="ed-desc">{wf.description}</p>{/if}
-            <p class="node-hint">{graph.nodes.length} steps · version {wf.version ?? 1}{triggers.length ? ` · ${triggers.length} ${triggers.length === 1 ? 'trigger' : 'triggers'}` : ''}</p>
+            <p class="node-hint">{plural(graph.nodes.length, 'step')} · version {wf.version ?? 1}{triggers.length ? ` · ${plural(triggers.length, 'trigger')}` : ''}</p>
+            <p class="ed-desc" data-testid="wf-editor-defaults">{defaultsLine(defaultProvider)}</p>
             {#if wf.instructions}<p class="ed-desc ed-clip">{wf.instructions}</p>{/if}
-            <p class="node-hint">Select a step to change it. Instructions, Triggers and Versions are above.</p>
+            <p class="node-hint">Select a step to change it, or press Tab to reach the steps and Enter to open one. Triggers say when it runs on its own; Instructions apply to every agent step.</p>
           {/if}
         </div>
       </DetailPane>
@@ -789,9 +792,6 @@
   .ed-desc { margin: 0; font-size: var(--fs-s); color: var(--text); }
   .ed-clip { display: -webkit-box; -webkit-line-clamp: 4; line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; color: var(--text-dim); }
   .ed-instr { inline-size: 100%; font: inherit; font-size: var(--fs-m); padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); resize: vertical; }
-  .ed-versions { list-style: none; margin: 0; padding: 0; }
-  .ed-versions li { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: 6px 0; border-block-end: 1px solid var(--border); font-size: var(--fs-s); }
-  .ed-vacts { display: inline-flex; align-items: center; gap: var(--sp-1); flex: none; }
   .ed-trig-err { padding: 4px var(--sp-4); border-block-end: 1px solid var(--border); background: var(--surface); }
   .node-hint { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
 </style>

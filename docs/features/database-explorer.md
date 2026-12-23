@@ -31,7 +31,9 @@ opened, 50 rows each) for its history and merges it newest first, every row
 labelled with its connection, with a connection filter; a connection the user
 cannot read is skipped and counted. Opening a row switches to its connection
 and opens the statement in a new tab — it never runs (`HistoryAll.svelte`,
-`history-all.ts`). The main area is a tab strip —
+`history-all.ts`). Both History views follow statements run anywhere (another
+window, an agent, an import) and keep the search, the filter and the scroll
+position. The main area is a tab strip —
 **Query · Structure · Diagram · Dashboards** — over the active view; a query
 tab is edited as **SQL** or **Visual** (the switch beside Run, §6).
 The workbench **restores itself on reload** (open connection tabs, the selected
@@ -489,6 +491,15 @@ keystroke. The snapshot is held **until you refresh** (the schema tree's
 Mongo samples a collection's fields only when that collection is in context, then
 caches them.
 
+**The tree follows schema changes.** A `CREATE`, `ALTER`, `DROP` or `RENAME` run
+through Otto, by anyone, by an agent or as an approved database change, sends a
+`db_schema` cue: the branches that are open are read again and stay open, and
+the completion snapshot is dropped. A connection that is open but not on screen
+is read again when you return to it. Changes made outside Otto are found by a
+quiet look every 2 minutes, at the tree while the Tables view shows and at the
+table while the Structure view shows. Redis key lists are never rescanned by
+timer; use **Refresh**.
+
 **Bounded per keystroke.** The daemon drops items that can't match the word being
 typed (an in-order, case-insensitive character match — never stricter than the
 editor's own fuzzy filter) and returns at most **1,500** items, best score first;
@@ -551,6 +562,8 @@ history** (it holds every string typed or pasted); theirs lives in memory only.
 ring (≤ 64 KB each, deduped, IndexedDB). **⌥⌘V** in the Query view (or the copy
 icon in the editor toolbar) opens a filterable list and inserts the pick at the
 cursor as one undoable edit. Copies from a **masked** tab are never recorded.
+All windows of one browser or app share the ring: a copy in one shows in the
+others, and the on/off switch applies to all of them.
 The webview cannot read the macOS clipboard history, so other apps' copies are
 not in it. *Settings → Appearance → "Clipboard history"* turns it off (and
 clears it).

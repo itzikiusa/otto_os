@@ -6,7 +6,7 @@
 
 import { untrack } from 'svelte';
 import { api } from '../api/client';
-import type { BulkNoticeResult, Notice, NoticeAction, NoticeSeverity, NotificationSettings } from '../api/types';
+import type { BulkNoticeResult, Notice, NoticeAction, NoticeSeverity, NotificationSettings, Session } from '../api/types';
 import { toasts } from '../toast.svelte';
 import { openExternal } from '../external';
 import { ws } from './workspace.svelte';
@@ -77,12 +77,12 @@ function parseSessionBody(body: string): { title: string | null; provider: strin
   return { title: null, provider: null, detail: null };
 }
 
-function sessionStateLabel(state: SessionNoticeState, latest: Notice): string {
+function sessionStateLabel(state: SessionNoticeState, latest: Notice, source?: Session['status_source']): string {
   switch (state) {
     case 'waiting':
       return latest.severity === 'info' ? 'Waiting for your input' : 'Needs your attention';
     case 'idle':
-      return 'Idle';
+      return source === 'screen' ? 'Quiet' : 'Idle'; // the word its row shows (lib/status.ts)
     case 'exited':
       return 'Ended';
     case 'tasks_done':
@@ -96,7 +96,7 @@ function sessionStateLabel(state: SessionNoticeState, latest: Notice): string {
  *  for the session lookup, so the store can `$derived` it. */
 export function buildRows(
   notices: Notice[],
-  findSession: (id: string) => { title: string; provider: string } | undefined,
+  findSession: (id: string) => Pick<Session, 'title' | 'provider' | 'status_source'> | undefined,
 ): NoticeRow[] {
   const groups = new Map<string, Notice[]>();
   const rows: NoticeRow[] = [];
@@ -129,7 +129,7 @@ export function buildRows(
     const sk = parseSessionKey(latest.source_key)!;
     const live = findSession(sk.id);
     const parsed = parseSessionBody(latest.body);
-    const label = sessionStateLabel(sk.state, latest);
+    const label = sessionStateLabel(sk.state, latest, live?.status_source);
     const severity = group.reduce<NoticeSeverity>(
       (hi, n) => (SEV_RANK[n.severity] > SEV_RANK[hi] ? n.severity : hi),
       'info',
@@ -242,7 +242,7 @@ class NotificationStore {
       const sk = parseSessionKey(n.source_key);
       if (!sk) continue;
       const s = byId ? byId.get(sk.id) : (ws.getSession?.(sk.id) ?? undefined);
-      if (s) out += `${s.id}\u0001${s.title}\u0001${s.provider}\u0002`;
+      if (s) out += `${s.id}\u0001${s.title}\u0001${s.provider}\u0001${s.status_source}\u0002`;
     }
     return out;
   });

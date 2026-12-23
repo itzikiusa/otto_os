@@ -32,7 +32,7 @@ for (const scheme of ['light', 'dark'] as const) {
   test('workspace setup returns focus after keyboard and touch in ' + scheme, async ({ page }, info) => {
     await open(page, 'connections', scheme);
     const add = page.locator('#app-content').getByRole('button', { name: 'Add workspace', exact: true });
-    const dialog = page.getByRole('dialog', { name: 'Add Workspace' });
+    const dialog = page.getByRole('dialog', { name: 'Add workspace' });
     for (const input of ['keyboard', 'touch']) {
       if (input === 'keyboard') await add.press('Enter');
       else await add.tap();
@@ -106,7 +106,12 @@ test('an empty search temporarily replaces the API tree and announces its count'
             { id: 'product', name: 'Product', method: 'GET', url: 'https://example.invalid/item', collection_id: 'inventory' },
             { id: 'orders', name: 'Orders', method: 'GET', url: 'https://example.invalid/orders', collection_id: null },
           ]
-        : [];
+        : path.endsWith('/requests/product')
+          ? {
+              id: 'product', workspace_id: 'scratch', collection_id: 'inventory', name: 'Product', method: 'GET',
+              url: 'https://example.invalid/item', headers: [], query: [], body_mode: 'none', body: '', auth: { type: 'none' },
+            }
+          : [];
     return route.fulfill({ json });
   });
   await page.goto('/#/api');

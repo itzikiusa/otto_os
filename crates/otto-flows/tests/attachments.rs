@@ -132,6 +132,8 @@ async fn a_flow_started_with_an_image_hands_it_to_a_fresh_thread_once() {
             data_base64: PNG.into(),
             name: Some("shot.png".into()),
         }],
+        branch: None,
+        base: None,
     };
 
     // A type the agents cannot take is refused before anything starts (415).

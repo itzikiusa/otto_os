@@ -32,6 +32,7 @@
   import { ws } from '../../lib/stores/workspace.svelte';
   import ViewToolbar from './ViewToolbar.svelte';
   import MetricsPanel from './MetricsPanel.svelte';
+  import PickButton from './PickButton.svelte';
   import RegionPicker from './RegionPicker.svelte';
   import { AWS_COLLATOR, prettyJson, awsErrorText } from './util';
   import { awsLoadText } from './loadText';
@@ -419,13 +420,8 @@
   onrefresh={() => load({ awaitAttrs: true, force: true })}
 >
   <RegionPicker {account} service="sqs" bind:region />
-  <label class="sel">
-    <span class="lbl">Sort</span>
-    <select bind:value={queueSort} aria-label="Sort queues">
-      <option value="name">Name</option>
-      <option value="messages">Messages</option>
-    </select>
-  </label>
+  <PickButton label="Sort" value={queueSort} onpick={(v) => (queueSort = v as typeof queueSort)}
+    options={[{ value: 'name', label: 'Sort by name' }, { value: 'messages', label: 'Sort by messages' }]} />
 </ViewToolbar>
 
 <ListDetail
@@ -496,7 +492,7 @@
         <div class="tab-body" role="tabpanel" id="sqs-panel-{tab}" aria-labelledby="sqs-tab-{tab}">
           {#if tab === 'messages'}
             <div class="bar">
-              <label>Peek <select bind:value={peekN}>{#each [1, 2, 5, 10] as n (n)}<option value={n}>{n}</option>{/each}</select></label>
+              <label>Peek <select class="input" title="How many messages to read at once" bind:value={peekN}>{#each [1, 2, 5, 10] as n (n)}<option value={n}>{n}</option>{/each}</select></label>
               <button class="btn primary small" onclick={() => void peek()} disabled={!canReceive || peeking} title={canReceive ? undefined : 'Needs Edit on SQS'}>{peeking ? 'Peeking…' : 'Peek'}</button>
               <span class="dim">Messages stay visible (visibility timeout 0), but each peek raises their receive count — on a queue with a redrive policy, repeated peeks can move them to the dead-letter queue. Order is not guaranteed.</span>
             </div>
@@ -546,11 +542,11 @@
                   <span>Body</span>
                   <span class="mono bytes" class:over={bodyTooBig}>{SQS_INT_FMT.format(sendBytes)} / 262,144 B</span>
                 </span>
-                <textarea dir="ltr" bind:value={sendBody} rows={8} placeholder={'{"event": "…"}'} spellcheck="false" aria-invalid={bodyTooBig}></textarea>
+                <textarea dir="ltr" class="grow" style:--min-rows={8} style:--max-rows={22} bind:value={sendBody} placeholder={'{"event": "…"}'} spellcheck="false" aria-invalid={bodyTooBig}></textarea>
                 {#if bodyTooBig}<span class="err">SQS messages cannot exceed 256 KiB (262,144 UTF-8 bytes).</span>{/if}
               </label>
               <div class="row3">
-                <label class="field"><span>Delay (s)</span><input type="number" min="0" max="900" bind:value={sendDelay} aria-invalid={!validDelay} />{#if !validDelay}<span class="err">Enter a whole number from 0 to 900.</span>{/if}</label>
+                <label class="field"><span>Delay <em>(seconds, 0–900)</em></span><input type="number" min="0" max="900" bind:value={sendDelay} aria-invalid={!validDelay} />{#if !validDelay}<span class="err">Enter a whole number from 0 to 900.</span>{/if}</label>
                 {#if selected.fifo}
                   <label class="field"><span>Message group ID</span><input dir="auto" bind:value={sendGroup} required /></label>
                   <label class="field"><span>Dedup ID <em>(optional)</em></span><input dir="auto" bind:value={sendDedup} /></label>
@@ -569,7 +565,7 @@
               </div>
               <div class="bar">
                 <button class="btn small" onclick={() => (sendBody = prettyJson(sendBody))}>Pretty JSON</button>
-                <button class="btn primary small" onclick={() => void send()} disabled={!canSend || sending || !validDelay || bodyTooBig || !sendBody.trim() || (selected.fifo && !sendGroup.trim())}>{sending ? 'Sending…' : 'Send message'}</button>
+                <button class="btn primary small" onclick={() => void send()} disabled={!canSend || sending || !validDelay || bodyTooBig || !sendBody.trim() || (selected.fifo && !sendGroup.trim())} title={sending ? undefined : !canSend ? 'Needs Edit on SQS' : !sendBody.trim() ? 'Enter a message body first' : selected.fifo && !sendGroup.trim() ? 'A FIFO queue needs a message group ID' : undefined}>{sending ? 'Sending…' : 'Send message'}</button>
               </div>
             </div>
           {:else if tab === 'attributes'}
@@ -650,25 +646,6 @@
     padding: 8px;
     font-size: var(--fs-s);
     color: var(--text-dim);
-  }
-  .sel {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-s);
-  }
-  .sel .lbl {
-    color: var(--text-dim);
-  }
-  .sel select {
-    height: 26px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
-    padding: 0 4px;
   }
   .field-head {
     display: flex;
@@ -783,9 +760,10 @@
   .msg-preview, .msg-body { margin: 0; padding: 6px 10px 8px; font-family: var(--font-mono); font-size: var(--fs-s); white-space: pre-wrap; word-break: break-word; border-top: 1px solid var(--border); color: var(--text-dim); }
   .msg-body { color: var(--text); max-height: 50vh; overflow: auto; }
   .form { display: flex; flex-direction: column; gap: 10px; padding: 12px; max-width: 760px; }
-  .field { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-s); color: var(--text-dim); }
+  .form .bar { padding-inline: 0; }
+  .field { margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-s); color: var(--text-dim); }
   .field em { font-style: normal; }
-  .field input, .field textarea { border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-m); padding: 6px 8px; min-width: 0; }
+  .field input, .field textarea { border: 1px solid var(--control-border); border-radius: var(--radius-m); background: var(--bg); color: var(--text); font: inherit; font-size: var(--fs-m); padding: 6px 8px; min-width: 0; }
   .field textarea { font-family: var(--font-mono); resize: vertical; }
   .row3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
   .kv { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; }

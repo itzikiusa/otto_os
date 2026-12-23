@@ -91,7 +91,7 @@ test('openExternal blocks unsafe schemes and never invokes plugin:shell|open', a
   assert.equal(invoked.length, 0);
 
   await openExternal('https://example.com/docs');
-  assert.deepEqual(opened, [['https://example.com/docs', '_blank', 'noopener,noreferrer']]);
+  assert.deepEqual(opened, [['https://example.com/docs', '_blank']]);
 });
 
 test('desktop opens externally once and toasts a refusal without trying a blocked popup', async () => {
@@ -189,5 +189,5 @@ test('browser build preserves native modified clicks and opens an ordinary exter
   assert.equal(clickLink(events, { metaKey: true }), false);
   assert.equal(clickLink(events), true);
   stop();
-  assert.deepEqual(opened, [['https://example.test/docs', '_blank', 'noopener,noreferrer']]);
+  assert.deepEqual(opened, [['https://example.test/docs', '_blank']]);
 });

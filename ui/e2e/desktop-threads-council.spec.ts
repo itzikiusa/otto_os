@@ -109,7 +109,7 @@ test('a council is a group of threads: nested rows, side by side, synthesize and
   }, [
     { id: 'rt_s1', title: 'Cache plan · claude', provider: 'claude', last_active_at: at(9), meta: council(1) },
     { id: 'rt_s2', title: 'Cache plan · codex', provider: 'codex', parent_id: 'rt_s1', last_active_at: at(8), meta: council(2) },
-    { id: 'rt_s3', title: 'Cache plan · gemini', provider: 'gemini', parent_id: 'rt_s1', last_active_at: at(7), status: 'working', meta: council(3) },
+    { id: 'rt_s3', title: 'Cache plan · muse', provider: 'muse', parent_id: 'rt_s1', last_active_at: at(7), status: 'working', meta: council(3) },
   ]);
   await hook(page, 'say', 'rt_s1', ['Use Redis.']);
   await hook(page, 'say', 'rt_s2', ['Use Memcached.']);
@@ -198,6 +198,8 @@ test('ten repeated workers keep four readable panes and every answer reachable',
   const chips = page.getByTestId('threads-pane-strip').locator('[data-testid^="pane-chip-"]');
   await expect(panes).toHaveCount(4);
   await expect(chips).toHaveCount(10);
+  // The first pane takes the keyboard once it has loaded; move on from there.
+  await expect(panes.first().getByTestId('runtime-composer')).toBeFocused();
   // Every chip is reachable with the keyboard, including the offscreen ones.
   await chips.first().focus();
   for (let i = 1; i < 10; i++) await page.keyboard.press('Tab');

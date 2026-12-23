@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedVaultDir } from './seed';
-import { expectNoHorizontalOverflow, expectFullyInViewport, openPage } from './helpers';
+import { expectNoHorizontalOverflow, expectFullyInViewport, openPage, readerOnly } from './helpers';
 import { CANVAS_PAGE_RETIRED } from './storyDesigns';
 
 test.use({ viewport: {width:1280,height:800}, serviceWorkers: 'block' });
@@ -26,6 +26,7 @@ for (const [theme, scheme, width, rtl] of [['native','light',1440,false],['nativ
     await page.addInitScript(id=>localStorage.setItem('otto_workspace',id),browserWorkspace);
     await page.setViewportSize({width,height:900});
     await page.addInitScript(({theme,scheme,rtl}) => {localStorage.setItem('otto_theme',theme);localStorage.setItem('otto_scheme',scheme);localStorage.setItem('otto_direction',rtl?'rtl':'ltr');},{theme,scheme,rtl});
+    await readerOnly(page);
     await page.context().route('**/browser/page?url=**', route => route.fulfill({json:{url:'https://example.invalid/keyboard',title:'Keyboard reader',markdown:'A passage for keyboard annotation.\n\n```ts\nconst endpoint = "https://example.invalid/'+ 'long/'.repeat(35)+'";\n```\n\n'+ 'Readable paragraph with useful context. '.repeat(40),engine:'fixture',degraded:false}}));
     await openPage(page,'browser');
     await page.getByPlaceholder('e.g. https://example.com').fill('https://example.invalid/keyboard');

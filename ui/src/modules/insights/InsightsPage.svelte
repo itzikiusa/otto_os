@@ -59,6 +59,7 @@
     summarizeActions,
   } from './insightsListHelpers';
   import { insightsStore as s, type InsightsFilter } from './insightsStore.svelte';
+  import { useInsightsLive } from './insightsLive.svelte';
 
   // Routing
   const tab = $derived(router.parts[1] === 'health' ? 'health' : 'reports');
@@ -107,12 +108,13 @@
     mountedReports = true;
     s.mount(untrack(() => routeKey));
   });
+  useInsightsLive(() => (mountedReports ? s.follow(routeKey) : undefined));
 
   const emptySchedule = $derived(scheduleCopy(s.schedule));
   const scheduleFailures = $derived(failingSchedules(s.schedule));
   let scheduleWarnDismissed = $state(false);
 
-  function load(): Promise<void> {
+  function load(): Promise<boolean> {
     return s.load(routeKey, true, false);
   }
 
@@ -199,7 +201,7 @@
   // The list pane's ⋯: on a phone, where the list is the page and the page's
   // Run now / period select are not in the one header row, the runs live here.
   function paneMenu(): MenuItem[] {
-    const busy = s.loading || !!s.loadError || s.running || !!s.pollRunId;
+    const busy = s.runLocked;
     return [
       ...(canRun ? RUN_OPTIONS.map((o): MenuItem => ({ label: `Run report: ${o.label}`, icon: 'play', disabled: busy, action: () => void runNow(o.value) })) : []),
       ...(canRun ? [{ separator: true } as MenuItem] : []),
@@ -382,9 +384,6 @@
   function runNow(choice = s.runChoice): Promise<void> {
     return s.runNow(canRun, choice);
   }
-  function stopRun(): Promise<void> {
-    return s.stopRun();
-  }
 
   // ---------------------------------------------------------------------------
   // ⌘K
@@ -475,10 +474,10 @@
         </button>
       {:else if !detailOnly}
         {#if canRun && (s.reports.length > 0 || s.loading) && !viewport.navDrawer}
-          <button type="button" class="btn small ghost run-period" aria-haspopup="menu" disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} aria-label="Period to report on: {runLabel}" title="Period to report on" onclick={pickPeriod}>
+          <button type="button" class="btn small ghost run-period" aria-haspopup="menu" disabled={s.runLocked} aria-label="Period to report on: {runLabel}" title="Period to report on" onclick={pickPeriod}>
             {runLabel}<Icon name="chevronDown" size={12} />
           </button>
-          <button class="btn small primary" disabled={s.loading || !!s.loadError || s.running || !!s.pollRunId} onclick={() => void runNow()}>
+          <button class="btn small primary" disabled={s.runLocked} onclick={() => void runNow()}>
             <Icon name="play" size={12} />
             {s.running ? 'Starting…' : s.pollRunId ? 'Running…' : 'Run now'}
           </button>
@@ -540,7 +539,7 @@
               </span>
               <span class="dim" aria-hidden="true">{Math.floor(pollElapsed / 60)}:{String(pollElapsed % 60).padStart(2, '0')} elapsed</span>
               <button class="btn small" onclick={() => s.pollRunId && ws.navigateToSession(s.pollRunId)}><Icon name="terminal" size={12} /> View live session</button>
-              {#if canRun}<button class="btn small" disabled={s.stoppingRun} aria-busy={s.stoppingRun} onclick={() => void stopRun()}><Icon name="stop" size={12} /> {s.stoppingRun ? 'Stopping…' : 'Stop'}</button>{/if}
+              {#if canRun}<button class="btn small" disabled={s.stoppingRun} aria-busy={s.stoppingRun} onclick={() => void s.stopRun()}><Icon name="stop" size={12} /> {s.stoppingRun ? 'Stopping…' : 'Stop'}</button>{/if}
             </div>
           {/if}
         </div>

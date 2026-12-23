@@ -24,6 +24,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { copyTextOrThrow } from '../../lib/clipboard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   let tokens: ApiTokenInfo[] = $state.raw([]);
   let loading = $state(true);
@@ -92,6 +93,8 @@
   $effect(() => {
     void load();
   });
+  // A token minted or revoked from this person's other windows or devices.
+  useResourceSync({ kinds: ['api_token'], refetch: () => load() });
 
   async function load(): Promise<void> {
     const seq = ++loadSeq;

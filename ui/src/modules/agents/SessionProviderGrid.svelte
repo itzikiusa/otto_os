@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
-  import { providerReadiness, providerSubtitle } from '../../lib/providers';
+  import { harnessLabel, providerReadiness, providerSubtitle } from '../../lib/providers';
 
   interface Props {
     providers: string[];
@@ -48,7 +48,7 @@
       >
         <span class="provider-name">
           <ProviderIcon provider={p} size={14} />
-          <span>{p}</span>
+          <span>{harnessLabel(p)}</span>
           {#if p === defaultProvider}<span class="default-badge">Default</span>{/if}
         </span>
         <span class="provider-desc">

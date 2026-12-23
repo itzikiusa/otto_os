@@ -598,7 +598,7 @@ impl CodexDriver {
                 cached_input_tokens: n("cachedInputTokens"),
                 cache_write_tokens: n("cacheWriteInputTokens"),
                 reasoning_tokens: n("reasoningOutputTokens"),
-                cost_usd: None,
+                ..Default::default()
             })
         };
         let Some(last) = u.get("last") else { return };

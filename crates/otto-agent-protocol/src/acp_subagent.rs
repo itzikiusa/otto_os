@@ -1684,7 +1684,7 @@ impl AcpDriver {
         let has_open_bg_work = !self.state.bg_tasks.is_empty() || has_open_subagent;
         let poll_child_subagents = (matches!(
             self.provider,
-            RuntimeProvider::Opencode | RuntimeProvider::Grok | RuntimeProvider::Gemini
+            RuntimeProvider::Opencode | RuntimeProvider::Grok
         ) && has_open_subagent)
             || (self.provider == RuntimeProvider::Agy && has_open_bg_work);
         let primary = self.state.sideband.sideband_poll(

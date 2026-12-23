@@ -32,6 +32,8 @@ fn record(c: &Criterion, met: bool, iteration: Option<u32>) -> HumanEntry {
         iteration,
         by: "Dana".into(),
         at: Utc::now(),
+        request_id: None,
+        delivered: None,
     }
 }
 

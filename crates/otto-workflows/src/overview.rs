@@ -193,9 +193,21 @@ pub fn run_overview(
             .and_then(|o| o.subject.clone())
             .or_else(|| otto_state::workflow_run_search::subject_from_input(&run.input)),
         elapsed_ms: millis(run.started_at, end),
-        typical_ms,
+        typical_ms: typical_ms.or(prev.and_then(|o| o.typical_ms)),
         goal: crate::goal_progress::compute(run, graph, prev.and_then(|o| o.goal.as_ref())),
         hold,
+        can_steer: running
+            .iter()
+            .filter(|n| crate::reach::steerable(&run.id, &n.node_id))
+            .map(|n| n.node_id.clone())
+            .collect(),
+        pause_restarts: running
+            .iter()
+            .filter(|n| n.started_at.is_some())
+            .filter(|n| !matches!(n.phase, Some(StepPhase::Queued | StepPhase::Waiting)))
+            .map(|n| n.node_id.clone())
+            .collect(),
+        steps_typical_ms: prev.map(|o| o.steps_typical_ms.clone()).unwrap_or_default(),
     };
     overview.headline = clip(&headline(run, graph, &overview), MAX_HEADLINE);
     overview
@@ -592,6 +604,7 @@ fn add_usage(sum: &mut TurnTokenUsage, u: &TurnTokenUsage) {
         }
     };
     sum.cached_input_tokens = add(sum.cached_input_tokens, u.cached_input_tokens);
+    sum.cache_write_tokens = add(sum.cache_write_tokens, u.cache_write_tokens);
     sum.reasoning_tokens = add(sum.reasoning_tokens, u.reasoning_tokens);
     sum.cost_usd = match (sum.cost_usd, u.cost_usd) {
         (None, None) => None,

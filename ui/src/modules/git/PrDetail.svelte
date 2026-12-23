@@ -33,7 +33,7 @@
   import { notePrHead, onPrWhitespaceChange, prDiffFileLoader, prDiffHead, prDiffSummary, prIgnoreWhitespace, repoDiffFileLoader } from '../../lib/diff/diff-load';
   import PrConversation from './PrConversation.svelte';
   import { providePrCommentActions } from './pr-comment-ctx';
-  import { EMPTY_CHECKS, getCachedPrChecks, setCachedPrChecks } from './prChecksCache';
+  import { checksDue, EMPTY_CHECKS, getCachedPrChecks, setCachedPrChecks } from './prChecksCache';
   import { createCommentOps } from './pr-comment-ops';
   import { withdrawMyReview } from './pr-review-ops';
   import ReviewPanel from './ReviewPanel.svelte';
@@ -47,7 +47,7 @@
   import PrSideColumn from './PrSideColumn.svelte';
   import PrMetadata from './PrMetadata.svelte';
   import PrHeadPill from './PrHeadPill.svelte';
-  import { headMoved, headMovedLabel, newCommitCount } from './pr-head-follow';
+  import { headMoved, headMovedLabel, newCommitCount, prMoved } from './pr-head-follow';
   import { pickLabel, pickTarget, pinQuery, rememberReviewedHead, reviewedHead, sinceReviewItems, sinceReviewPick } from './pr-since-review';
   import { withComment } from './pr-comments';
   import { handleEditKeydown, isCompactPrHeaderTab, prCloseLabels, type PrTabId } from './gitUiHelpers';
@@ -238,18 +238,19 @@
     } finally { if (commitsAbort === ctl) commitsAbort = null; }
   }
 
-  let checksForKey = '', checksLoading = $state(false), checksError = $state<string | null>(null), checksSeq = 0;
+  let checksForKey = '', checksLoading = $state(false), checksError = $state<string | null>(null), checksSeq = 0, checksAt = 0;
   const forRow = (p: PrDetail): PrDetail => ({ ...p, ci_status: (checksForKey === `${repoId}#${p.number}@${p.head_sha ?? ''}` ? checks?.ci.state : null) ?? p.ci_status ?? null });
-  async function loadChecks(rid: string, num: number, fresh = false): Promise<void> {
-    const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !fresh ? getCachedPrChecks(key) : null;
-    const seq = ++checksSeq; checksError = null;
-    if (hit || (!fresh && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
-    checksLoading = true; checks = null;
+  async function loadChecks(rid: string, num: number, after: Promise<unknown> | false = false, quiet = false): Promise<void> { // after: a person asked; the `fresh` detail read to wait for, which drops the answer the daemon keeps 15 s; quiet: the poll, behind what is shown
+    const key = `${rid}#${num}@${pr?.head_sha ?? ''}`, hit = !after && !quiet ? getCachedPrChecks(key) : null;
+    const seq = ++checksSeq; checksAt = Date.now(); if (!quiet) checksError = null;
+    if (hit || (!after && !quiet && pr?.ci_status === 'none')) { checks = hit ?? EMPTY_CHECKS; checksLoading = false; if (pr) onloaded?.(forRow(pr)); return; }
+    if (!quiet) { checksLoading = true; checks = null; }
     try {
-      const c = await api.bg.get<PrChecksResp>(`/repos/${encodeURIComponent(rid)}/prs/${num}/checks${fresh ? '?fresh=true' : ''}`);
+      if (after && (await after, disposed || seq !== checksSeq)) return; // a new head asked by itself
+      const c = await api.bg.get<PrChecksResp>(`/repos/${encodeURIComponent(rid)}/prs/${num}/checks`);
       if (disposed || seq !== checksSeq || rid !== repoId || num !== number) return;
       setCachedPrChecks(key, c); checks = c; checksError = null; if (pr) onloaded?.(forRow(pr));
-    } catch (e) { if (!disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e); }
+    } catch (e) { if (!quiet && !disposed && seq === checksSeq && rid === repoId && num === number) checksError = loadErrorText(e); }
     finally { if (!disposed && seq === checksSeq) checksLoading = false; }
   }
   $effect(() => {
@@ -261,35 +262,35 @@
     untrack(() => void loadChecks(rid, num));
   });
 
-  const POLL_MS = 2 * 60_000;
   /** A fresher copy of the PR than the one on screen (head or activity moved). */
   let pending = $state.raw<PrDetail | null>(null);
   /** Said once the files followed a push (pr-head-follow.ts). */
   let headNote = $state<string | null>(null);
   $effect(() => {
     const rid = repoId; const num = number;
-    const poller = pollWhileVisible(async (signal) => {
-      if (disposed || !pr) return;
-      prDetailCache.delete(prKey(rid, num));
-      try {
-        const raw = await api.get<PrDetail>(`/repos/${encodeURIComponent(rid)}/prs/${num}`, signal);
-        if (disposed || signal.aborted || rid !== repoId || num !== number || !pr) return;
-        if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
-        const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
-        prDetailCache.set(prKey(rid, num), next);
-        onloaded?.(forRow(next));
-        if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num);
-        if (ownReviewSettled && next.state === pr.state && next.comments.length === pr.comments.length) { pr = next; pending = null; return; }
-        const moved = next.updated_at !== pr.updated_at || next.state !== pr.state || next.comments.length !== pr.comments.length;
-        pending = moved ? next : null;
-      } catch (e) {
-        if (isAbortError(e) || signal.aborted) return;
-        if (!disposed && rid === repoId && num === number && isPrUnavailableError(e)) { clearStalePrState(rid, num); prError = loadErrorText(e); }
-        return false;
-      }
-    }, { ms: POLL_MS });
+    const poller = pollWhileVisible((signal) => pollPr(rid, num, signal), { ms: 2 * 60_000 });
     const stopSync = syncPollerWithPageActive(poller, isPageActive); return () => { stopSync(); poller.stop(); };
   });
+  async function pollPr(rid: string, num: number, signal: AbortSignal): Promise<void | false> {
+    if (disposed || !pr) return;
+    prDetailCache.delete(prKey(rid, num));
+    try {
+      const raw = await api.get<PrDetail>(`/repos/${encodeURIComponent(rid)}/prs/${num}`, signal);
+      if (disposed || signal.aborted || rid !== repoId || num !== number || !pr) return;
+      if (raw.number != null && raw.number !== num) { clearStalePrState(rid, num); prError = `Received pull request #${raw.number} instead of #${num}.`; return false; }
+      const { detail: next, ownReviewSettled } = reviewReconciler.reconcileWithMeta(rid, num, raw, isMe, myName);
+      prDetailCache.set(prKey(rid, num), next);
+      onloaded?.(forRow(next));
+      if (headMoved(pr.head_sha, next.head_sha)) return void followHead(rid, num);
+      if (!checksLoading && checksDue(checks?.ci.state, checksAt, next)) void loadChecks(rid, num, false, true);
+      if (ownReviewSettled && next.state === pr.state && next.comments.length === pr.comments.length) { pr = next; pending = null; return; }
+      pending = prMoved(pr, next) ? next : null;
+    } catch (e) {
+      if (isAbortError(e) || signal.aborted) return;
+      if (!disposed && rid === repoId && num === number && isPrUnavailableError(e)) { clearStalePrState(rid, num); prError = loadErrorText(e); }
+      return false;
+    }
+  }
   async function applyPending(): Promise<boolean> {
     pending = null;
     headNote = null;
@@ -308,8 +309,7 @@
   }
   function refreshAll(): void {
     checks = null; checksError = null;
-    void applyPending(); // drops the cached detail + commits too
-    void loadChecks(repoId, number, true);
+    void loadChecks(repoId, number, applyPending()); // drops the cached detail + commits too
     toasts.info('Refreshing', `PR #${number}`);
   }
 
@@ -658,7 +658,7 @@
 
 {#snippet sideCard()}
   {#if pr && pr.number === number}
-    <PrSideColumn {pr} {checks} {checksLoading} {checksError} onrefreshchecks={() => void loadChecks(repoId, number, true)} {commits} {providerName} {repoId} where={prWhere()} onreviewerschanged={() => { invalidatePr(repoId, number); void load(repoId, number, true); }}
+    <PrSideColumn {pr} {checks} {checksLoading} {checksError} onrefreshchecks={() => void loadChecks(repoId, number, load(repoId, number, true, true))} {commits} {providerName} {repoId} where={prWhere()} onreviewerschanged={() => { invalidatePr(repoId, number); void load(repoId, number, true); }}
       ontimeline={() => selectTab('timeline')} onreview={() => selectTab('review')}
       checkingOut={busy === 'checkout'} oncheckout={() => void checkoutBranch()} onpreview={previewUrls.length > 0 ? openPreview : undefined} />
   {/if}
@@ -753,7 +753,7 @@
         <div class="prd-main read-prose">
           <section class="prd-desc card">
             {#if editMode}
-              <textarea dir="auto" class="input" rows="10" bind:value={editDesc} aria-label="Pull request description" disabled={busy === 'edit'} onkeydown={onEditKey}></textarea>
+              <textarea dir="auto" class="grow input" style:--min-rows={10} style:--max-rows={30} bind:value={editDesc} aria-label="Pull request description" disabled={busy === 'edit'} onkeydown={onEditKey}></textarea>
               <div class="row prd-compose-foot">
                 <span class="hint dim">Updates PR #{number} on {repoLabel} ({providerName}) · ⌘↵ save · Esc cancel</span>
                 <button class="btn small" disabled={busy === 'edit'} onclick={() => (editMode = false)}>Cancel</button>

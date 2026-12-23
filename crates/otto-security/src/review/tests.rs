@@ -572,6 +572,47 @@ async fn a_failed_login_is_never_retried() {
     );
 }
 
+/// R1: an edit that fails (the new name is taken) leaves the stored secret
+/// and the row as they were; a good edit retires the superseded secret.
+#[tokio::test]
+async fn a_failed_profile_edit_keeps_the_old_secret() {
+    let e = env().await;
+    let api = e.target("api", &e.fixture.api_url(), |_| {}).await;
+    let a = e
+        .login_profile(&api, "alice", ALICE, Source::Json, bearer())
+        .await;
+    e.login_profile(&api, "bob", ALICE, Source::Json, bearer())
+        .await;
+    let before = profiles::get(&e.pool, &a.id).await.unwrap().unwrap();
+    let stored = |r: String| {
+        let s = e.secrets.clone();
+        async move { otto_core::secrets::get_async(&s, &r).await.unwrap() }
+    };
+    let old_secret = stored(before.secret_ref.clone()).await;
+    assert!(old_secret.is_some());
+    let mut renamed = a.spec.clone();
+    renamed.name = "bob".into();
+    let new = Secret::Login {
+        username: "mallory".into(),
+        password: "other".into(),
+    };
+    let err = profiles::update(&e.pool, &e.secrets, &a.id, renamed, Some(new.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Conflict(_)), "{err:?}");
+    let after = profiles::get(&e.pool, &a.id).await.unwrap().unwrap();
+    assert_eq!(after.secret_ref, before.secret_ref);
+    assert_eq!(stored(after.secret_ref.clone()).await, old_secret);
+
+    profiles::update(&e.pool, &e.secrets, &a.id, a.spec.clone(), Some(new))
+        .await
+        .unwrap();
+    let saved = profiles::get(&e.pool, &a.id).await.unwrap().unwrap();
+    assert_ne!(saved.secret_ref, before.secret_ref);
+    assert_eq!(stored(before.secret_ref).await, None);
+    assert!(stored(saved.secret_ref).await.unwrap().contains("mallory"));
+}
+
 #[tokio::test]
 async fn test_login_describes_the_token_without_its_value() {
     let e = env().await;

@@ -792,3 +792,58 @@ async fn compressed_and_latin1_bodies_read_as_text() {
     let (resp, _) = send(one_shot_server(Some(reply)).await).await;
     assert_eq!(resp.body, "café");
 }
+
+#[test]
+fn adhoc_history_snapshot_scrubs_url_and_body_like_saved_path() {
+    let req: ExecuteApiReq = serde_json::from_value(json!({
+        "method": "POST",
+        "url": "https://api.example.com/v1?api_key=s3cr3t-value",
+        "body": "{\"password\":\"s3cr3t-value\"}",
+        "body_mode": "raw",
+    }))
+    .unwrap();
+    let snap = super::execute::adhoc_request_snapshot(&req, &["s3cr3t-value".to_string()]);
+    let text = snap.to_string();
+    assert!(
+        !text.contains("s3cr3t-value"),
+        "secret leaked into history: {text}"
+    );
+    assert_eq!(
+        snap["url"],
+        json!(api_secrets::scrub_str(
+            &req.url,
+            &["s3cr3t-value".to_string()]
+        ))
+    );
+}
+
+/// The History list asks for the gauge again after a send: a cached one must
+/// end soon after the first write, not live on with every further write.
+#[test]
+fn a_history_write_shortens_the_cached_storage_gauge() {
+    let left = |wid: &Id| {
+        storage_gauge_cache()
+            .lock()
+            .unwrap()
+            .get(wid)
+            .map(|(at, _)| STORAGE_GAUGE_TTL.saturating_sub(at.elapsed()))
+    };
+    let wid: Id = "ws-gauge-grew".to_string();
+    // Nothing cached: nothing to shorten.
+    note_storage_grew(&wid);
+    assert_eq!(left(&wid), None);
+
+    storage_gauge_cache()
+        .lock()
+        .unwrap()
+        .insert(wid.clone(), (Instant::now(), ApiClientStorage::default()));
+    assert!(left(&wid).unwrap() > STORAGE_GAUGE_GREW_TTL);
+    note_storage_grew(&wid);
+    let first = left(&wid).unwrap();
+    // An uptime under 50 s has no instant that far back; the entry then stays.
+    assert!(first <= STORAGE_GAUGE_GREW_TTL, "{first:?}");
+    std::thread::sleep(Duration::from_millis(20));
+    note_storage_grew(&wid);
+    assert!(left(&wid).unwrap() < first, "a second write extended it");
+    invalidate_storage_gauge(&wid);
+}

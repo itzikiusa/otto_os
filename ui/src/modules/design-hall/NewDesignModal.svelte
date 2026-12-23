@@ -141,7 +141,7 @@
   >
     <div class="field">
       <label for="dh-new-title">Title</label>
-      <input dir="auto" id="dh-new-title" class="input" bind:value={title} placeholder="Rewards landing hero" />
+      <input dir="auto" id="dh-new-title" class="input" bind:value={title} placeholder="e.g. Rewards landing hero" />
     </div>
     <div class="field">
       <span class="lbl" id="dh-new-studio">Studio</span>
@@ -218,6 +218,9 @@
     flex-direction: column;
     gap: 14px;
   }
+  .field {
+    margin-block-end: 0;
+  }
   .lbl {
     font-size: var(--fs-s);
     font-weight: 500;
@@ -230,7 +233,7 @@
   }
   .row2 {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
     gap: 12px;
   }
   @media (max-width: 640px) {

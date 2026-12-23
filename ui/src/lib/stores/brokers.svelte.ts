@@ -6,6 +6,7 @@ import type { BrokerCluster, ConnectionSection, Id, UpsertClusterReq } from '../
 import { ws } from './workspace.svelte';
 import { loadErrorText } from '../loadError';
 import { latestOnly } from '../latest';
+import { syncResource } from '../resourceSync';
 
 /** The per-cluster views, in tab order. Lives in lib/ (not the brokers
  *  module) because the agent UI commands (lib/uiCommands/brokers.ts) address
@@ -23,6 +24,8 @@ class BrokersStore {
   /** Clusters opened as tabs (Workbench-style), in tab order. */
   openIds: Id[] = $state.raw([]);
   loading = $state(false);
+  /** The open cluster was deleted on another client (calm inline notice). */
+  goneNotice = $state(false);
   /** Cause of the last failed cluster-list load (null = ok); rendered inline with Retry. */
   loadError: string | null = $state(null);
 
@@ -220,6 +223,13 @@ class BrokersStore {
     this.clusters = this.clusters.map((x) => (x.id === id ? saved : x));
   }
 
+  /** Re-read the list a cluster change elsewhere made stale — only when
+   *  this workspace's list was loaded (sections come from connectionList). */
+  reloadIfLoaded(): Promise<void> | undefined {
+    const wsId = ws.currentId;
+    return wsId && this.loadedWs === wsId ? this.load(wsId, { withSections: false }) : undefined;
+  }
+
   async refresh(): Promise<void> {
     if (ws.currentId) await this.load(ws.currentId);
   }
@@ -268,3 +278,17 @@ class BrokersStore {
 }
 
 export const brokers = new BrokersStore();
+
+// A cluster added, edited or deleted on another client (ws.md §
+// `resource_changed`); this window's own writes are applied above already.
+if (typeof window !== 'undefined') {
+  syncResource({
+    kinds: ['broker_cluster'],
+    workspaceId: () => ws.currentId,
+    refetch: () => brokers.reloadIfLoaded(),
+    ignoreOwn: true,
+    openId: () => brokers.selectedId,
+    has: (id) => brokers.clusters.some((c) => c.id === id),
+    onOpenDeleted: (id) => { brokers.goneNotice = true; brokers.close(id); },
+  });
+}

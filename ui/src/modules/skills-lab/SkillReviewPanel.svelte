@@ -11,7 +11,9 @@
   import type { LibrarySkill, BundledSkillView, ProviderSkillInfo, SkillReview } from '../../lib/api/types';
   import { skillReviewApi } from '../../lib/api/skillReview';
   import { skillLabApi } from '../../lib/api/skillLab';
-  import { skillReviewBus } from '../../lib/events.svelte';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pageLiveQuery } from '../../lib/pagePoll.svelte';
+  import { keepIfSame } from '../../lib/quietRead';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
   import { toasts } from '../../lib/toast.svelte';
@@ -26,12 +28,13 @@
   import { loadErrorText } from '../../lib/loadError';
   import LazyTerminal from '../../lib/components/LazyTerminal.svelte';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
-  import { runStatus, type BadgeTone } from '../../lib/status';
+  import { runStatus } from '../../lib/status';
+  import { areaLabel, sevTone, verdictClass } from './skillReviewLabels';
   import { severityLabel } from '../../lib/labels';
   import { fmtLocalDateTime } from '../../lib/dateFmt';
   import Badge from '../../lib/components/Badge.svelte';
   import { rel } from '../../lib/stores/now.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { sourceLabel } from './skillGroups';
 
   interface Props {
@@ -151,7 +154,7 @@
     try {
       const next = await skillReviewApi.list(workspace);
       if (disposed || generation !== listGeneration || workspace !== wsId) return;
-      reviews = next;
+      reviews = keepIfSame(reviews, next);
       listError = null;
     } catch (e) {
       if (!disposed && generation === listGeneration && workspace === wsId && (!background || reviews.length === 0)) {
@@ -197,6 +200,11 @@
         }
       }
     } catch (e) {
+      if (quiet && !deleting && generation === detailGeneration && selected?.id === id && (e as { status?: number })?.status === 404) {
+        detailGeneration++;
+        selected = null;
+        toasts.info('Review deleted', 'The review you had open was deleted in another window.');
+      }
       if (generation === detailGeneration && workspace === wsId && !quiet) {
         detailLoadingId = null;
         detailError = loadErrorText(e);
@@ -346,15 +354,18 @@
   }
 
   // --- live refresh -----------------------------------------------------------
-  let lastTick = 0;
+  // A review started, advanced or was deleted here, in another window or by an
+  // agent: refresh the list and the open review, also after a dropped socket.
+  const isPageActive = usePageActive();
   $effect(() => {
-    const t = skillReviewBus.tick;
-    if (t === lastTick) return;
-    lastTick = t;
-    if (skillReviewBus.workspaceId && skillReviewBus.workspaceId !== wsId) return;
-    // A review advanced — refresh the list in the background and, if it's the open one, the detail.
-    void loadList(true);
-    if (selected && skillReviewBus.reviewId === selected.id) void openReview(selected.id, true);
+    const live = pageLiveQuery({
+      run: async () => { await Promise.all([loadList(true), selected ? openReview(selected.id, true) : null]); },
+      on: ['skill_review_updated'],
+      match: (ev) => ev.workspace_id === wsId,
+      fallbackMs: 30_000,
+      immediate: false,
+    }, isPageActive);
+    return () => live.stop();
   });
 
   // Fallback poll while the open review is running (covers dropped sockets):
@@ -439,22 +450,6 @@
     void openReview(id);
   });
 
-  /** "spec_compliance" → "Spec compliance" (scorecard areas are snake_case ids). */
-  function areaLabel(a: string): string {
-    const t = a.replace(/_/g, ' ').trim();
-    return t.charAt(0).toUpperCase() + t.slice(1);
-  }
-
-  function verdictClass(v: string): string {
-    if (v === 'Ready') return 'verdict-ready';
-    if (v === 'Ready with fixes') return 'verdict-fixes';
-    return 'verdict-block';
-  }
-  // Review severity → the shared Badge tone + wording (lib/labels severityLabel).
-  const SEV_TONE: Record<string, BadgeTone> = { critical: 'bad', high: 'bad', medium: 'warn', low: 'info' };
-  function sevTone(sev: string): BadgeTone {
-    return SEV_TONE[sev.toLowerCase()] ?? 'neutral';
-  }
   // Spoken at the state edge through the shell's always-mounted announcer: a
   // live region inserted together with its text is not read (WebKit/VoiceOver).
   const skillsFailedText = $derived(skillsFailed.join(', '));
@@ -540,7 +535,7 @@
             <legend>Reviewer agents</legend>
             {#each agentProviders() as p (p)}
               <label class="lr-check">
-                <input type="checkbox" checked={fProviders.has(p)} onchange={() => toggleReviewer(p)} /> {p}
+                <input type="checkbox" checked={fProviders.has(p)} onchange={() => toggleReviewer(p)} /> {harnessLabel(p)}
               </label>
             {/each}
           </fieldset>
@@ -548,8 +543,8 @@
         <label class="lr-field">
           <span>Additional instructions <span class="hint-inline">optional</span></span>
           <textarea dir="auto"
-            class="input lr-textarea"
-            rows="3"
+            class="grow input lr-textarea"
+            style:--min-rows={3}
             bind:value={fInstructions}
             placeholder="Extra context for the reviewers — e.g. “check recent commits: they fix the previous review round”, known issues from earlier implementations…"
             data-testid="skill-review-instructions"
@@ -701,7 +696,7 @@
                 </p>
                 <div class="lr-fix-form">
                   <select class="input" bind:value={fixProvider} title="Fixer agent" aria-label="Fixer agent">
-                    {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+                    {#each agentProviders() as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
                   </select>
                   <input dir="auto"
                     type="text"
@@ -768,7 +763,7 @@
   .lr-detail-head > div:first-child { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .lr-detail-head h3 { margin: 0; font-size: var(--fs-l); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .lr-error { color: var(--danger); font-size: var(--fs-s); }
-  .grow { flex: 1; }
+  .grow:not(textarea) { flex: 1; }
 
   .lr-static, .lr-summary { padding: 12px 14px; }
   .lr-verdict { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }

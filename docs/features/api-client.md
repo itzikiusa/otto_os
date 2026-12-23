@@ -197,6 +197,29 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
    are not copied) and opens the sheet.
 4. Viewers are refused with a "Read-only" toast.
 
+**When the request was saved elsewhere** (another window, an agent, the REST
+API) while it is open here:
+
+- A tab without edits takes the new version by itself, also in the background,
+  after a reload, and after the connection to Otto was down.
+- A tab with edits keeps them and shows *This request was changed elsewhere*
+  with **Load newer version** (asks before it discards your edits).
+- After a reload, an edited tab never takes a credential (a header, query or auth
+  secret) from a version it was not loaded from: the value is blank and the
+  notice names it, so you can enter it again.
+- **Save** then asks: **Keep my version** replaces the newer one, **Discard my
+  edits & load newer** drops yours, **Cancel** changes nothing.
+- A rename or move elsewhere raises no question; a save here keeps the new name
+  and place.
+
+A tab counts as edited when it differs from the version it was loaded from,
+which it remembers across reloads. The daemon enforces the same rule: Save sends
+that version (`expected_updated_at`), and a request saved since answers 409 with
+nothing written. A caller that sends no version (an agent's
+`otto.api_upsert_request`, a script) saves over whatever is stored. A tab stored
+by a release that did not remember versions is asked about if it differs from
+the saved request.
+
 > **What gets saved:** A saved request persists `name`, `method`, `url`,
 > `headers`, `query`, `body_mode`, `body`, `auth`, the **SSH tunnel** choice
 > (`ssh_connection_id`), its `collection_id`/`position`, **and** an `extras`
@@ -214,9 +237,10 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
   format is auto-detected and parsed **client-side** into a new collection (with
   nested folders):
   - **Postman v2.1** (`info` + `item[]`)
-  - **OpenAPI 3 / Swagger** (`openapi`/`swagger`)
+  - **OpenAPI 3 / Swagger** (`openapi`/`swagger`), in JSON or YAML
   - **HAR** (`log.entries`)
-  Anything else throws "Unrecognized format".
+  Text that is neither JSON nor YAML is refused as "File is not valid JSON or
+  YAML"; any other document throws "Unrecognized format".
 - **Export as OpenAPI** — in a collection's row menu. Calls
   `GET …/collections/{id}/openapi` and saves the returned OpenAPI 3 JSON as
   `<name>.openapi.json`.
@@ -531,7 +555,8 @@ client, records a history entry, and returns the response.
 
 - **Headers** — full response header table (with a count on the tab).
 - **Cookies** — present when the response set cookies: name, value and
-  attributes parsed from `Set-Cookie`.
+  attributes parsed from `Set-Cookie`. An open **Cookie jar…** dialog follows
+  the jar: it reads it again after a send or a clear, from any window.
 - **Timeline** — per-phase steps: Request → Sent → Waiting (TTFB, incl. connect +
   TLS) → Redirected (if any) → Downloaded → Completed, each with timings.
 - **Tests** — present when a post-response script ran: per-test *Passed* /
@@ -595,8 +620,9 @@ recorded per-workspace.
   refresh over existing rows is a toast and keeps the rows).
 - History is bounded server-side: default **100**, max **500** entries returned.
 - **Storage gauge.** `GET …/storage` reports how much history and automation
-  run reports hold (rows and stored bytes, cached 60 s); the list's status
-  line shows the history size. Past 5,000 requests, 50 MB, or 200 runs of one
+  run reports hold (rows and stored bytes, cached 60 s, or 10 s after a send
+  is recorded); the list's status line shows the history size and follows new
+  rows about 11 s after a burst of sends while History is on screen. Past 5,000 requests, 50 MB, or 200 runs of one
   automation — with no limit set for that part — an inline notice offers
   **Keep 1,000 / Keep 5,000 / Keep 30 days / Custom…** (Editors; dismissible
   per workspace). Retention is still opt-in: a preset is applied only after a
@@ -610,7 +636,8 @@ recorded per-workspace.
   (another window, an agent's `otto.api_upsert_request`) push an
   `api_client_changed` WebSocket event. The loaded workspace patches the one
   request (`GET …/requests/{id}`) or reloads that list, coalesced over 300 ms;
-  another workspace's 60 s reuse window is expired instead.
+  another workspace's 60 s reuse window is expired instead. After the event
+  connection was down, all four lists and the open history are read again.
 - Agent executions carry `request.source = {kind:"agent", session_id}` and show an
   *Agent* chip. Use the **Agent runs only** filter to show only those rows.
 - New rows refresh live through the workspace-scoped `api_history_appended`
@@ -687,6 +714,8 @@ Use **Run once per data row (advanced)** to provide an array of objects. Each ro
 
 **Run history** lists the latest 50 reports as summaries (status, step count) with **Load older runs** pagination; selecting one loads the full report with request versions at start, row indices, status, assertions and errors. Each completed step also gets a correlated request-history row. Completed results are saved before the next request starts. **Cancel run** stops waiting on the active request and skips remaining work; a request already sent may have reached its server. After daemon restart unfinished runs become `interrupted`, retain completed steps, and are never automatically replayed. Cancellation and restarting are separate actions.
 
+The list follows runs started anywhere (another window, an agent, a workflow), including their step counts, at most about once a second; pages loaded with **Load older runs** stay. An automation saved elsewhere replaces the open one when it has no edits here; with edits, yours stay and a notice offers the saved version.
+
 Run reports are kept indefinitely by default. A workspace can opt in to
 retention with `settings.api_client.automation_runs_keep` (keep the newest N
 finished runs per automation, pruned when a run ends; a running run is never
@@ -724,7 +753,7 @@ mutations and execution require Editor.** Cross-workspace IDs 404
 | `GET /history` (`?limit&q&status&request_id&source=agent\|human`) | Viewer | → filtered `ApiHistoryEntry[]` |
 | `GET /history/{id}` | Viewer | → `ApiHistoryEntry` |
 | `DELETE /history` | Editor | → 204 |
-| `GET /storage` | Viewer | → `ApiClientStorage {history_rows, history_bytes, run_rows, step_rows, run_bytes, max_runs_per_automation}` (cached 60 s) |
+| `GET /storage` | Viewer | → `ApiClientStorage {history_rows, history_bytes, run_rows, step_rows, run_bytes, max_runs_per_automation}` (cached 60 s, 10 s after a history write) |
 | `POST /storage/prune` | Editor | → `ApiClientStorage`; applies the configured (opt-in) retention now |
 | `POST /execute` | Editor | `ExecuteApiReq` → `ApiResponse` |
 | `POST /requests/{id}/execute` | Editor | `{environment_id?, vars?, timeout_ms?, confirm?, confirm_new_host?, shape?, decode_jwt?}` → `{history_id, request_id, name, response, resolved, jwt_claims?, warnings, script_tests}`; nested `{{` vars → 400, unsafe method/new host without its confirm flag → 409, send failure → 502 |
@@ -1007,6 +1036,7 @@ scripts it did not intend to change.
 | `request timed out after 60s` | Default timeout. Raise it in **Settings → Request timeout** (ms). |
 | TLS / certificate errors | Turn off **Settings → Verify TLS certificate** for that request to accept self-signed/invalid certs. gRPC has no such toggle; it trusts the macOS trust store (an internal / corporate CA you installed) plus the bundled Mozilla roots, like REST. |
 | "Read-only" toast on Save/edit | You have **Viewer** access to this workspace; you need **Editor** to save, mutate, or execute. |
+| Save asks *Changed elsewhere* | Another window, an agent or a script saved this request after your tab loaded it. Keep your version, load theirs, or cancel and compare first (open the request in another window). |
 | Nothing loads / empty lists | No workspace is selected — the API client is workspace-scoped. |
 | My Scripts / Docs / Settings vanished after loading a saved request | They persist now (in `extras`) — requests saved before this feature landed have none stored; re-save the request once to attach them. |
 | Auth field shows "•••••• stored in Keychain" | The value was migrated to the macOS Keychain; it is used at execute time. Type into the field to replace it. |
@@ -1015,7 +1045,7 @@ scripts it did not intend to change.
 | OAuth2 "Get token" fails | Check the **Token URL** and grant; for browser authorization register the displayed loopback callback, then use Authorization Code + PKCE. Expired, declined, or changed-request flows must be restarted. |
 | Streamed log seems to drop messages | The console caps at the **last 500** messages. |
 | Big response shows a "too large"/"truncated" banner | >25 MB isn't inlined; text >512 KB is truncated for display — use **Save** for the full body. |
-| Import says "Unrecognized format" | Only Postman v2.1, OpenAPI 3/Swagger, and HAR JSON are recognized. |
+| Import says "Unrecognized format" | Only Postman v2.1 and HAR (JSON) and OpenAPI 3/Swagger (JSON or YAML) are recognized. |
 
 ---
 
@@ -1040,7 +1070,7 @@ scripts it did not intend to change.
 | Editor / response / left pane | `RequestBuilder.svelte`, `ResponseViewer.svelte` (+ `JsonTree.svelte`), `CollectionsTree.svelte`, `HistoryList.svelte`, `AutomationsView.svelte` |
 | Main-area editors / sheets | `EnvironmentsView.svelte`, `AutomationEditor.svelte`, `SaveRequestDialog.svelte`, `ImportDialog.svelte`, `GitSyncDialog.svelte`, `RetentionDialog.svelte` (compact panel: `EnvSelector.svelte`) |
 | Plain-language helpers | `ui/src/lib/api/apiVars.ts` (variable resolution, method/status tones), `ui/src/lib/api/jsonTree.ts` |
-| UI store / scripts / import / codegen | `ui/src/lib/stores/apiClient.svelte.ts` (façade over `ui/src/lib/stores/apiClient/{model,tabs.svelte,drafts.svelte,execute.svelte,curl,cookies.svelte,collectionsSync,automations.svelte}.ts`), `apiStream.svelte.ts`, `ui/src/lib/api/scripts.ts`, `importers.ts`, `codegen.ts` |
+| UI store / scripts / import / codegen | `ui/src/lib/stores/apiClient.svelte.ts` (façade over `ui/src/lib/stores/apiClient/{model,revisions,tabs.svelte,drafts.svelte,saves,execute.svelte,curl,cookies.svelte,collectionsSync,automations.svelte}.ts`), `apiStream.svelte.ts`, `ui/src/lib/api/scripts.ts`, `importers.ts`, `codegen.ts` |
 | Backend (REST handlers) | `crates/otto-server/src/routes/api_client.rs` (+ `api_client/*`: handler groups and `ctx.rs`, the `ApiClientCtx` impl for the server), `grpc.rs`, `api_stream.rs`, `api_automation_runs.rs`, `api_oauth.rs` |
 | REST execute engine | `crates/otto-apiclient/src/engine/` — environment + Keychain resolution (`env.rs`), secret ↔ host binding (`binding.rs`), cookie jars and clients (`client.rs`), SSH/SOCKS tunnels (`tunnel.rs`), send (`send.rs`, `auth.rs`, `multipart.rs`), history + retention (`history.rs`), ad-hoc and saved execute (`execute.rs`), automation steps (`steps.rs`); everything it needs from the daemon goes through the `ApiClientCtx` trait (`mod.rs`) |
 | Request / environment secrets | `crates/otto-apiclient/src/secrets.rs` (Keychain blobs, `$secret` markers, scrubbing) |

@@ -84,13 +84,3 @@ export function inboxOrder(
 export function isThreadFamilyFolded(explicit: boolean | undefined, focusedAncestor: boolean): boolean {
   return explicit === undefined ? !focusedAncestor : explicit;
 }
-
-/** Closed flow workers belong with a live root while that root is in the inbox. */
-export function linkedArchivedFlowWorkers(
-  archived: readonly Session[],
-  roots: readonly Session[],
-  parentOf: (s: Session) => string | null,
-): Session[] {
-  const ids = new Set(roots.map((root) => root.id));
-  return archived.filter((s) => s.meta?.source === 'thread_flow' && ids.has(parentOf(s) ?? ''));
-}

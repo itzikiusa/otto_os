@@ -6,6 +6,8 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import ActiveShareLinks from './ActiveShareLinks.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   // Settings → Sharing: configure a Gmail App Password sender for email-OTP shares.
   // The app password is write-only (never echoed back from the server); the form
   // always shows an empty password field so the user can update it without seeing the
@@ -75,41 +77,54 @@
     if (auth.isRoot) void loadBaseUrl();
   });
 
-  async function load(): Promise<void> {
+  // `background` (both reads): saved in another window. No loading state, a
+  // failed read says nothing, and typed text stays with a notice beside it.
+  let senderNewer = $state(false);
+  let baseUrlNewer = $state(false);
+  useResourceSync({ kinds: ['email_sender'], refetch: () => (saving || verifying ? undefined : load(true)) });
+  useResourceSync({ kinds: ['settings'], refetch: () => (auth.isRoot && !savingBaseUrl ? loadBaseUrl(true) : undefined) });
+
+  async function load(background = false): Promise<void> {
+    const quiet = background && !loading;
     const seq = ++senderSeq;
     senderAbort?.abort();
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     senderAbort = ctl;
-    loading = true;
-    loadError = '';
+    if (!quiet) { loading = true; loadError = ''; }
     try {
       const next = await api.get<EmailSenderResp>('/email-sender', ctl?.signal);
       if (destroyed || seq !== senderSeq || ctl?.signal.aborted) return;
+      const typed = quiet && (fPassword !== '' || fGmail.trim() !== (status?.gmail_address ?? ''));
+      if (typed && next.gmail_address !== status?.gmail_address) senderNewer = true;
       status = next;
+      loadError = '';
       // Pre-fill the address so the user can update the password without re-typing it.
-      if (next.gmail_address) fGmail = next.gmail_address;
+      if (next.gmail_address && !typed) fGmail = next.gmail_address;
     } catch (e) {
-      if (!destroyed && seq === senderSeq && !ctl?.signal.aborted) loadError = loadErrorText(e);
+      if (!quiet && !destroyed && seq === senderSeq && !ctl?.signal.aborted) loadError = loadErrorText(e);
     } finally {
       if (!destroyed && seq === senderSeq) loading = false;
       if (senderAbort === ctl) senderAbort = null;
     }
   }
 
-  async function loadBaseUrl(): Promise<void> {
+  async function loadBaseUrl(background = false): Promise<void> {
+    const quiet = background && !domainLoading;
     const seq = ++baseUrlSeq;
     baseUrlAbort?.abort();
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     baseUrlAbort = ctl;
-    domainLoading = true;
-    baseUrlError = '';
+    if (!quiet) { domainLoading = true; baseUrlError = ''; }
     try {
       const settings = await api.get<Record<string, unknown>>('/settings', ctl?.signal);
       if (destroyed || seq !== baseUrlSeq || ctl?.signal.aborted) return;
-      const v = settings.share_base_url;
-      fBaseUrl = savedBaseUrl = typeof v === 'string' ? v : '';
+      const v = typeof settings.share_base_url === 'string' ? settings.share_base_url : '';
+      if (!quiet || !baseUrlDirty) fBaseUrl = v;
+      else if (v !== savedBaseUrl) baseUrlNewer = true;
+      savedBaseUrl = v;
+      baseUrlError = '';
     } catch (e) {
-      if (!destroyed && seq === baseUrlSeq && !ctl?.signal.aborted) baseUrlError = loadErrorText(e);
+      if (!quiet && !destroyed && seq === baseUrlSeq && !ctl?.signal.aborted) baseUrlError = loadErrorText(e);
     } finally {
       if (!destroyed && seq === baseUrlSeq) domainLoading = false;
       if (baseUrlAbort === ctl) baseUrlAbort = null;
@@ -153,6 +168,7 @@
       await api.put('/settings', { share_base_url: v });
       if (destroyed) return;
       fBaseUrl = savedBaseUrl = v;
+      baseUrlNewer = false;
       toasts.success('Public link domain saved', v ? 'New share links use this domain.' : 'Share links use the request host again.');
     } catch (e) {
       if (!destroyed) toasts.error("Couldn’t save the public link domain", loadErrorText(e));
@@ -182,7 +198,7 @@
       status = next;
       // Clear the password field and exit edit mode — write-only; never echoed back.
       fPassword = '';
-      editingPassword = false;
+      editingPassword = senderNewer = false;
       if (next.verified) {
         toasts.success('Email sender saved', 'Gmail SMTP verified — you can now create OTP-gated share links.');
       } else {
@@ -224,6 +240,12 @@
     }
   }
 
+  function dropSenderEdits(): void {
+    editingPassword = senderNewer = false;
+    fPassword = ''; pwError = ''; gmailError = '';
+    fGmail = status?.gmail_address ?? fGmail;
+  }
+
   // ── badge helpers ─────────────────────────────────────────────────────────────
   const verifiedBadge = $derived(
     status?.verified ? 'chip ok' : status?.gmail_address ? 'chip chip-warn' : 'chip',
@@ -258,6 +280,7 @@
   <div class="section-title">Gmail sender</div>
   <LoadState variant="compact" what="the email sender" {loading} error={loadError} empty={!status} onretry={() => void load()} rows={2}>
   <div class="card s-card">
+    {#if senderNewer}<SavedElsewhere what="The Gmail sender" disabled={saving} onshow={dropSenderEdits} />{/if}
     <div class="status-row">
       <span class="status-address" class:unset={!status?.gmail_address} title={status?.gmail_address ?? undefined}>
         {status?.gmail_address ?? 'No sender configured'}
@@ -336,7 +359,7 @@
 
     <div class="form-actions">
       {#if editingPassword}
-        <button class="btn ghost" onclick={() => { editingPassword = false; fPassword = ''; pwError = ''; gmailError = ''; fGmail = status?.gmail_address ?? fGmail; }}>Cancel</button>
+        <button class="btn ghost" onclick={dropSenderEdits}>Cancel</button>
       {/if}
       <button
         class="btn primary"
@@ -359,6 +382,9 @@
         <LoadState variant="compact" what="the saved domain" error={baseUrlError} empty onretry={() => void loadBaseUrl()} />
       </div>
     {/if}
+    {#if baseUrlNewer && baseUrlDirty}
+      <SavedElsewhere what="The public link domain" disabled={savingBaseUrl} onshow={() => { fBaseUrl = savedBaseUrl; baseUrlNewer = false; }} />
+    {/if}
     <div class="field">
       <label for="es-base-url">Domain for share links</label>
       <input dir="ltr"
@@ -380,7 +406,8 @@
       {/if}
     </div>
     <div class="form-actions">
-      <button class="btn" disabled={domainLoading || savingBaseUrl || !baseUrlDirty || baseUrlInvalid || !!baseUrlError} onclick={saveBaseUrl}>
+      <button class="btn" disabled={domainLoading || savingBaseUrl || !baseUrlDirty || baseUrlInvalid || !!baseUrlError}
+        title={baseUrlInvalid ? 'Enter a full address, such as https://otto.example.com' : !baseUrlDirty ? 'No changes to save' : undefined} onclick={saveBaseUrl}>
         {savingBaseUrl ? 'Saving…' : 'Save domain'}
       </button>
     </div>

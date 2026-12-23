@@ -39,7 +39,7 @@ async function list(name: string, expose: string) {
     viewport: { isPhone: true }, gitBridge: { stashCount: {} }, myGitHandles: { load: noop, handles: new Set() },
     ListSelection: class { stop() {} prune() {} }, PrStatsLoader: class { dispose() {} },
     usePageActive: () => () => true, pollWhileVisible: () => ({ stop: noop }), syncPollerWithPageActive: () => noop,
-    window: { addEventListener: noop, removeEventListener: noop },
+    window: { addEventListener: noop, removeEventListener: noop }, useSideLists: noop,
   };
   const path = join(dir, name + '.ts');
   writeFileSync(path, `import { untrack } from 'svelte';

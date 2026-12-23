@@ -481,7 +481,7 @@ test('providers, askAgents, and personaProviders support opencode & pi and stric
 
   assert.equal(providers.harnessLabel('opencode'), 'OpenCode');
   assert.equal(providers.harnessLabel('pi'), 'Pi');
-  assert.equal(providers.harnessLabel('gemini'), 'Gemini');
+  assert.equal(providers.harnessLabel('muse'), 'Muse');
   assert.equal(providers.harnessLabel('grok'), 'Grok');
   assert.equal(providers.providerSubtitle('agy'), 'Antigravity CLI');
   assert.equal(providers.providerSubtitle('opencode'), 'OpenCode CLI');

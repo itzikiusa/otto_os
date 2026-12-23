@@ -143,6 +143,17 @@ class ThreadMeta {
 
   /** Write `patch` on thread `id`; false (rolled back, toast shown) on failure. */
   async write(id: string, patch: ThreadMetaPatch, loud = true): Promise<boolean> {
+    try {
+      await this.save(id, patch);
+      return true;
+    } catch (e) {
+      if (loud) toastError('Couldn’t save that change', e);
+      return false;
+    }
+  }
+
+  /** {@link write} for a caller that reports failures itself: rolls back and throws. */
+  async save(id: string, patch: ThreadMetaPatch): Promise<void> {
     this.overlay = { ...this.overlay, [id]: { ...this.overlay[id], ...patch } };
     try {
       if (runtimeThreads.get(id)) {
@@ -151,10 +162,6 @@ class ThreadMeta {
       } else {
         await ws.updateSessionMeta(id, { ...patch });
       }
-      return true;
-    } catch (e) {
-      if (loud) toastError('Couldn’t save that change', e);
-      return false;
     } finally {
       const cur = { ...this.overlay[id] };
       for (const k of Object.keys(patch) as Key[]) if (cur[k] === patch[k]) delete cur[k];

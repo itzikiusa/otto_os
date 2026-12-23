@@ -20,6 +20,7 @@
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
   import { normPath } from './ref-menus';
+  import { useSideLists } from './sideLists.svelte';
   import { worktreeFacts, worktreeName, worktreeRemovePlan, worktreeSummary } from './gitopsPlan';
   import { loadSeen, markSeen, reduceSeen, saveSeen } from './worktreeSeen';
 
@@ -51,23 +52,26 @@
   const hasLinkedOrStale = $derived(worktrees.length > 1 || staleCount > 0);
   const showSection = $derived(hasLinkedOrStale || loadError !== null);
 
-  async function load(id: string): Promise<void> {
+  /** `quiet`: a re-read behind the shown list — no loading state, and a failure keeps the list. */
+  async function load(id: string, quiet = false): Promise<void> {
     const seq = ++loadSeq;
     loadAbort?.abort();
     const ctl = new AbortController();
     loadAbort = ctl;
-    loading = true;
-    loadError = null;
+    if (!quiet) {
+      loading = true;
+      loadError = null;
+    }
     try {
       const list = await api.bg.get<WorktreeInfo[]>(`/repos/${encodeURIComponent(id)}/worktrees`, ctl.signal);
       if (seq !== loadSeq || ctl.signal.aborted || repoId !== id) return;
-      worktrees = list;
+      if (!quiet || JSON.stringify(list) !== JSON.stringify(worktrees)) worktrees = list;
       loadError = null;
       const seen = reduceSeen(loadSeen(id), list, list.find((w) => normPath(w.path) === currentNorm)?.path ?? '');
       saveSeen(id, seen.seen);
       unseen = seen.unseen;
     } catch (e) {
-      if (seq === loadSeq && !ctl.signal.aborted && repoId === id) loadError = loadErrorText(e);
+      if (!quiet && seq === loadSeq && !ctl.signal.aborted && repoId === id) loadError = loadErrorText(e);
     } finally {
       if (seq === loadSeq && repoId === id) loading = false;
     }
@@ -82,6 +86,10 @@
       untrack(() => void load(id));
     }
   });
+
+  // Added, removed, locked or switched in a terminal or by an agent. A quiet
+  // read never replaces a first load still running.
+  useSideLists(() => repoId, (id) => load(id, true), () => loading || busyPath !== '');
 
   function cleanupRemovedTab(removedPath: string): void {
     const norm = normPath(removedPath);

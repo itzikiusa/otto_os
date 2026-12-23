@@ -41,10 +41,46 @@ export function focusCollapsedControl(phone: boolean): (() => void) | undefined 
 // The header stays put while the report scrolls, so a panel opened from it
 // mounts above the findings on screen. Bring it to the reader. Call this only
 // for the user's own click, never for a panel restored with the page: that
-// would fight the scroll position ReportReturn restores.
+// would fight the scroll position ReportReturn restores. A panel that failed to
+// render shows its error under the same marker (SecurityPanelBoundary), which
+// can land a frame later, so wait a few frames for whichever one appears.
 export async function revealPanel(page: HTMLElement | undefined, panel: 'settings' | 'routes'): Promise<void> {
   await tick();
-  page?.querySelector(`[data-security-panel="${panel}"]`)?.scrollIntoView({ block: 'start' });
+  for (let frame = 0; page?.isConnected && frame < 10; frame += 1) {
+    const target = page.querySelector(`[data-security-panel="${panel}"]`);
+    if (target instanceof HTMLElement) { scrollToTop(target); return; }
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  }
+}
+
+// Scroll only the panel's own scroller. `scrollIntoView` also scrolls every
+// ancestor, the app shell included, and that pushes the page header (and the
+// button that opened the panel) out of the window.
+function scrollToTop(target: HTMLElement): void {
+  let scroller = target.parentElement;
+  while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+  if (!scroller) return;
+  const margin = parseFloat(getComputedStyle(target).scrollMarginBlockStart) || 0;
+  const top = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - margin;
+  scroller.scrollTo({ top: Math.max(0, top) });
+}
+
+/** The detail line for a panel that threw while rendering: what to do, then the cause's first line. */
+export function panelFailureText(error: unknown): string {
+  const cause = (error instanceof Error ? error.message : String(error ?? '')).split('\n')[0].trim();
+  return `Retry, or reload Otto if it happens again.${cause ? ` (${cause})` : ''}`;
+}
+
+/**
+ * The header's Settings button. It is pressed only while the panel is open, and
+ * it is disabled only while there are no settings to edit yet, with the reason
+ * in its tooltip. A running action does not disable it: the panel disables its
+ * own controls meanwhile, and opening it changes nothing.
+ */
+export function settingsButton(open: boolean, loaded: boolean): { disabled: boolean; expanded: boolean; title: string } {
+  return loaded
+    ? { disabled: false, expanded: open, title: open ? 'Hide scan settings' : 'Show scan settings' }
+    : { disabled: true, expanded: false, title: 'Scan settings load with the project’s security reports' };
 }
 
 export class ReportReturn {

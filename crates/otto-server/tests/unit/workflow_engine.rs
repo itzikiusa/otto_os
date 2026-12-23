@@ -817,7 +817,7 @@ fn entry(
         worktree: worktree.map(str::to_string),
         base: base.map(str::to_string),
         error: error.map(str::to_string),
-        base_branch: None,
+        ..Default::default()
     }
 }
 
@@ -1149,6 +1149,7 @@ fn activity_snapshots_are_rate_limited_and_bounded() {
         pending_tasks: 41,
         subagents: subs,
         hold_reason: None,
+        live: None,
     });
     assert_eq!(a.subagents.len(), 40);
     assert!(a.subagents.iter().all(|s| s.id.chars().count() <= 64));

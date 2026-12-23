@@ -8,6 +8,7 @@
 import { isEmbedded } from './desktop';
 import { postToHost } from './embedGuest';
 import { toastError } from './toastError';
+import { runtimeCapabilities } from './runtimeCapabilities.ts';
 
 // eslint-disable-next-line no-control-regex
 const CTRL_RE = /[\u0000-\u001f\u007f]/;
@@ -52,6 +53,20 @@ export function listenForExternalLinks(): () => void {
   return () => window.removeEventListener('click', onLinkClick);
 }
 
+/** Stop the page from sending its address until the returned call. Removing a
+ *  referrer <meta> keeps its policy, so the default is written back first. */
+function withoutReferrer(): () => void {
+  if (typeof document === 'undefined' || !document.head) return () => {};
+  const meta = document.createElement('meta');
+  meta.name = 'referrer';
+  meta.content = 'no-referrer';
+  document.head.append(meta);
+  return () => {
+    meta.content = 'strict-origin-when-cross-origin';
+    meta.remove();
+  };
+}
+
 /** Open `url` in the system browser (Rune: opener `open_url`; web: window.open).
  *  Refuses any URL outside the `http(s):` / `mailto:` allowlist. A desktop
  *  refusal is toasted: window.open can't open anything in the webview (no
@@ -66,7 +81,8 @@ export async function openExternal(url: string | null | undefined): Promise<void
     return;
   }
 
-  if ('__OTTO_DESKTOP__' in window) {
+  const caps = runtimeCapabilities();
+  if (caps.nativeBridge) {
     try {
       const { invoke } = await import('#desktop/core');
       await invoke('plugin:opener|open_url', { url: href });
@@ -77,5 +93,35 @@ export async function openExternal(url: string | null | undefined): Promise<void
   }
 
   // A synthetic `<a target=_blank>` click would run our listener recursively.
-  window.open(href, '_blank', 'noopener,noreferrer');
+  // No 'noopener' feature: with it window.open always returns null, hiding a
+  // blocked popup. Cut the opener by hand instead, and keep this page's
+  // address (a private host name) out of the other site's Referer.
+  let opened: Window | null = null;
+  const restore = withoutReferrer();
+  try {
+    opened = window.open(href, '_blank');
+  } catch {
+    opened = null;
+  } finally {
+    restore();
+  }
+  if (opened) {
+    try { opened.opener = null; } catch { /* cross-origin already */ }
+    return;
+  }
+  // A paired Otto window's shell hands the link to the system browser but
+  // window.open still returns null there; a browser simply blocked it.
+  const [{ toasts }, { copyWithToast }] = await Promise.all([import('./toast.svelte'), import('./clipboard')]);
+  const title = caps.bareWebView ? 'Opening in your browser' : 'Couldn’t open the link';
+  const body = caps.bareWebView
+    ? 'If nothing opened, copy the link and paste it into a browser.'
+    : 'The browser blocked a new window. Copy the link instead.';
+  toasts.push(caps.bareWebView ? 'info' : 'warn', title, body, 8000, {
+    action: {
+      label: 'Copy link',
+      run: async () => {
+        await copyWithToast(href, 'link');
+      },
+    },
+  });
 }

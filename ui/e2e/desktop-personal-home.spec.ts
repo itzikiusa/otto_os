@@ -172,6 +172,8 @@ test('Focus keeps one conversation with agent switching and contextual sheets â€
     const historyAction = page.getByRole('button', { name: 'History', exact: true });
     await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
     const overflow = page.getByRole('menu');
+    // Both actions can fit beside â‹¯, so wait for the menu itself before reading it.
+    await expect(overflow.getByRole('menuitem').first()).toBeFocused();
     await expect(historyAction.or(overflow.getByText('History', { exact: true }))).toBeVisible();
     const routinesOverflow = overflow.getByText('Routines', { exact: true });
     if (await routinesOverflow.isVisible()) {

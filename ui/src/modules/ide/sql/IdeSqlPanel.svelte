@@ -42,8 +42,9 @@
         <Icon name="play" size={12} /> Run again
       </button>
     </header>
+    <p class="sq-note" class:is-warn={!sq.stopping && sq.stopNote?.tone === 'warn'} hidden={!sq.stopping && !sq.stopNote} role="status" data-testid="ide-sql-stop-note">{sq.stopping ? 'Stopping…' : (sq.stopNote?.text ?? '')}</p>
     <div class="sq-body" data-testid="ide-sql-result">
-      <LazyMount lazy={ResultsGridLazy} what="the result grid" variant="panel" props={{ result: sq.result, error: sq.error, statement: sq.statement, connectionId: null, running: sq.running, startedAt: sq.startedAt, oncancel: () => sq.stop() }} />
+      <LazyMount lazy={ResultsGridLazy} what="the result grid" variant="panel" props={{ result: sq.result, error: sq.error, statement: sq.statement, connectionId: null, running: sq.running, startedAt: sq.startedAt, oncancel: () => void sq.stop() }} />
     </div>
   {:else}
     <EmptyState headingLevel={3} icon="db" title="Run SQL from the editor" body="In a .sql file, choose Run SQL statement or Run SQL file from the editor’s ⋯ menu. You pick the connection once per file." />
@@ -57,5 +58,7 @@
     flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-dim);
   }
+  .sq-note { margin: 0; padding: 4px 8px; font-size: var(--fs-xs); color: var(--text-dim); border-block-end: 1px solid var(--border); }
+  .sq-note.is-warn { color: var(--warning); background: var(--warning-soft); }
   .sq-body { display: flex; flex-direction: column; flex: 1; min-block-size: 0; }
 </style>

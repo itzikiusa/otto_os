@@ -2,9 +2,9 @@ import { request, type FullConfig } from '@playwright/test';
 import { execFileSync, execSync, spawn } from 'node:child_process';
 import { orphanHolders } from './holders.ts';
 import { checkFixturePort } from './fixture-port.ts';
-import { fixtureAgentEnv, fixtureDataParent } from './fixture-agent-env.ts';
+import { fixtureAgentEnv, fixtureDataParent, fixtureHomeFor } from './fixture-agent-env.ts';
 import { fileURLToPath } from 'node:url';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TelemetryConfig, TelemetryStatus } from '../src/lib/api/types';
@@ -80,14 +80,14 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
   // and the agent's own follow-up turn), `agent <s>` (a background subagent),
   // `slow <s>` and `silent`.
   const fakeClaude = join(fixtures, 'otto-fake-claude');
-  // The ACP agents with a stand-in here (`gemini --acp`, `agy acp`, `grok …
+  // The ACP agents with a stand-in here (`agy acp`, `grok …
   // agent stdio`, `opencode acp`, `muse acp`) get `otto-fake-agent`: echo,
   // `ask` (a permission request), `hang` (Stop), `plan`, and two slash
   // commands. It has no steer, like every ACP agent but Grok's interject.
   const fakeAcp = join(fixtures, 'otto-fake-agent');
   const fakePi = fileURLToPath(new URL('./fake-pi.mjs', import.meta.url));
   const inputFixture = fileURLToPath(new URL('./fake-provider-input.mjs', import.meta.url));
-  const ACP = ['agy', 'gemini', 'grok', 'opencode', 'muse'];
+  const ACP = ['agy', 'grok', 'opencode', 'muse'];
   // Workflow steps run on the THREAD runner — the product's runner — with
   // the fakes below acting out each step's `OTTO_FAKE:` script (test-plan §1:
   // the e2e short-circuit stays on the PTY fallback only). Set explicitly, so
@@ -107,7 +107,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
     const shim = join(fakeBin, cli);
     // Only the paired-input spec creates these throwaway checkouts. Its
     // receipt contains fixture matches, never the raw arguments or env.
-    const pairRoot = join(realpathSync(dataDir) + '-home', 'provider-input', cli);
+    const pairRoot = join(fixtureHomeFor(dataDir), 'provider-input', cli);
     const pair = `if [ "$PWD" = '${pairRoot}' ]; then exec '${process.execPath}' '${inputFixture}' '${cli}' '${join(dataDir, 'context')}' "$@"; fi\n`;
     const runtime =
       cli === 'codex' && existsSync(fakeCodex)
@@ -117,7 +117,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
           : cli === 'pi'
             ? `for a in "$@"; do [ "$a" = rpc ] && exec '${process.execPath}' '${fakePi}' "$@"; done\n`
           : ACP.includes(cli) && existsSync(fakeAcp)
-            ? `for a in "$@"; do case "$a" in --acp|acp|stdio) exec '${fakeAcp}' "$@";; esac; done\n`
+            ? `for a in "$@"; do case "$a" in acp|stdio) exec '${fakeAcp}' "$@";; esac; done\n`
             : '';
     writeFileSync(
       shim,
@@ -130,7 +130,7 @@ export default async function globalSetup(_config: FullConfig): Promise<void> {
 
   const launchAt = performance.now();
   // Outside dataDir so the IDE can use @~/ and create scratch sessions.
-  const fixtureHome = dataDir + '-home';
+  const fixtureHome = fixtureHomeFor(dataDir);
   mkdirSync(fixtureHome, { mode: 0o700 });
   const child = spawn(OTTOD, [], {
     env: {

@@ -3,27 +3,36 @@
   // `/k8s/discover` (multi-select), paste a kubeconfig, or jump to AWS/EKS;
   // (2) name (single pick), default namespace, environment → save, then a
   // best-effort connectivity test toasts per cluster. Edit = step 2 only,
-  // PATCHing the row.
-  import { untrack } from 'svelte';
+  // PATCHing the row; root can also "Replace kubeconfig…" (pasted clusters:
+  // new YAML; file clusters: another path) — the Context field then offers
+  // the NEW file's contexts. The stored kubeconfig is never shown or prefilled.
+  import { onDestroy, untrack } from 'svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import { onTabKey } from '../../lib/tabKeys';
   import { radioKey } from '../../lib/radioKey';
+  import PathField from '../../lib/components/PathField.svelte';
+  import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { router } from '../../lib/router.svelte';
   import { k8s } from '../../lib/stores/k8s.svelte';
   import { k8sApi } from '../../lib/api/k8s';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import type { Environment, K8sCluster, K8sDiscoveredContext } from '../../lib/api/types';
+  import { confirmer } from '../../lib/confirm.svelte';
+  import { plural } from '../../lib/plural';
+  import { keyAt } from '../../lib/eachKeys';
+  import type { Environment, K8sCluster, K8sDiscoveredContext, PatchK8sClusterReq } from '../../lib/api/types';
 
   interface Props {
     existing?: K8sCluster | null;
     onclose: () => void;
+    /** EKS rows: open the existing "Update kubeconfig" (refresh from AWS) flow. */
+    onrefresheks?: () => void;
   }
-  let { existing = null, onclose }: Props = $props();
+  let { existing = null, onclose, onrefresheks }: Props = $props();
 
   type Mode = 'contexts' | 'paste' | 'eks';
   const ENVS: Environment[] = ['dev', 'staging', 'prod'];
@@ -39,6 +48,8 @@
   // step 1 — contexts
   let contexts: K8sDiscoveredContext[] = $state.raw([]);
   let discovering = $state(false);
+  /** Another kubeconfig to read the contexts from; blank = the usual two places. */
+  let ctxFile = $state('');
   let discoverError = $state('');
   let ctxFilter = $state('');
   let picked = $state.raw<Set<string>>(new Set());
@@ -68,21 +79,83 @@
   const knownNsList = (): string[] => [...new Set(knownNsText.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean))];
   let env = $state<Environment>(init?.environment ?? 'dev');
 
+  // edit — replace kubeconfig (root only). Blank = keep the stored one.
+  const source = init?.source;
+  let replaceOpen = $state(false);
+  let newYaml = $state('');
+  let newPath = $state('');
+  /** Contexts of the NEW kubeconfig (`POST /k8s/discover`); null = not read. */
+  let newContexts = $state.raw<K8sDiscoveredContext[] | null>(null);
+  let newContext = $state('');
+  let previewing = $state(false);
+  let previewError = $state('');
+  const replacement = $derived(
+    !init || !auth.isRoot ? '' : source === 'imported' ? newYaml.trim() : source === 'kubeconfig' ? newPath.trim() : '',
+  );
+  const replacing = $derived(!!replacement && !(source === 'kubeconfig' && replacement === init?.kubeconfig_path));
+  const previewStatus = $derived(
+    !replacing ? '' : previewError || (previewing ? 'Reading the new kubeconfig…'
+      : newContexts?.length === 0 ? 'The new kubeconfig has no contexts.'
+      : newContexts ? `${plural(newContexts.length, 'context')} found.` : ''),
+  );
+  const replaceReady = $derived(!replacing || (!previewing && !!newContexts?.length && !!newContext));
+
+  // Read the new file's contexts shortly after the input settles; only the
+  // latest input's answer lands.
+  let previewSeq = 0;
+  let previewTimer: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => { previewSeq++; if (previewTimer) clearTimeout(previewTimer); });
+  $effect(() => {
+    const value = replacing ? replacement : '';
+    untrack(() => schedulePreview(value));
+  });
+  function schedulePreview(value: string): void {
+    if (previewTimer) clearTimeout(previewTimer);
+    const seq = ++previewSeq;
+    newContexts = null;
+    previewError = '';
+    previewing = !!value;
+    if (!value) return;
+    previewTimer = setTimeout(async () => {
+      try {
+        const r = await k8sApi.previewKubeconfig(source === 'imported' ? { kubeconfig_yaml: value } : { kubeconfig_path: value });
+        if (seq !== previewSeq) return;
+        newContexts = r.contexts;
+        // Keep the current context when the new file still has it.
+        const keep = contextName.trim();
+        newContext = r.contexts.some((c) => c.name === keep) ? keep : '';
+      } catch (e) {
+        if (seq === previewSeq) previewError = loadErrorText(e);
+      } finally {
+        if (seq === previewSeq) previewing = false;
+      }
+    }, 400);
+  }
+
   $effect(() => {
     if (existing || !auth.isRoot) return;
     untrack(() => void discover());
   });
 
+  let discoverSeq = 0;
   async function discover(): Promise<void> {
+    const seq = ++discoverSeq;
+    const file = ctxFile.trim();
     discovering = true;
     discoverError = '';
     try {
-      const r = await k8sApi.discover();
+      const r = file ? await k8sApi.previewKubeconfig({ kubeconfig_path: file }) : await k8sApi.discover();
+      if (seq !== discoverSeq) return;
       contexts = r.contexts;
+      // A pick from the previous file is no longer on screen: drop it.
+      const keys = new Set(contexts.map(ctxKey));
+      picked = new Set([...picked].filter((k) => keys.has(k)));
     } catch (e) {
+      if (seq !== discoverSeq) return;
+      contexts = [];
       discoverError = loadErrorText(e);
     } finally {
-      discovering = false;
+      if (seq === discoverSeq) discovering = false;
     }
   }
 
@@ -94,6 +167,9 @@
     picked = next;
   }
 
+  const nextHint = $derived(
+    mode === 'contexts' ? 'Pick at least one context first' : mode === 'paste' ? 'Paste a kubeconfig first' : 'EKS clusters are added from AWS',
+  );
   const canNext = $derived(
     mode === 'contexts' ? pickedList.length > 0 : mode === 'paste' ? yamlText.trim().length > 0 : false,
   );
@@ -113,7 +189,7 @@
   }
 
   const singleName = $derived(existing !== null || mode === 'paste' || pickedList.length <= 1);
-  const canSave = $derived(!busy && (singleName ? name.trim().length > 0 : true));
+  const canSave = $derived(!busy && (singleName ? name.trim().length > 0 : true) && replaceReady);
 
   async function testAndToast(c: K8sCluster): Promise<void> {
     try {
@@ -132,13 +208,34 @@
     error = '';
     try {
       if (existing) {
-        const c = await k8s.updateCluster(existing.id, {
+        const body: PatchK8sClusterReq = {
           name: name.trim(),
           known_namespaces: knownNsList(),
-          ...(auth.isRoot ? {context_name:contextName.trim() || existing.context_name,default_namespace:defaultNs.trim().toLowerCase() || null,environment:env} : {}),
-        });
-        toasts.success('Cluster updated', c.name);
+          ...(auth.isRoot ? {context_name:(replacing ? newContext : contextName.trim()) || existing.context_name,default_namespace:defaultNs.trim().toLowerCase() || null,environment:env} : {}),
+        };
+        if (replacing) {
+          const ok = await confirmer.ask(
+            'Everyone with access to this cluster will connect with the new kubeconfig. Otto keeps the cluster, its access rules and its settings.',
+            {
+              title: 'Replace kubeconfig?',
+              confirmLabel: 'Replace',
+              detail: {
+                label: existing.name,
+                text: `${source === 'imported' ? 'Pasted kubeconfig (replaces Otto’s stored copy)' : replacement}\nContext: ${newContext}`,
+                audience: 'Everyone with access to this saved cluster will use this kubeconfig.',
+              },
+            },
+          );
+          if (!ok) return;
+          // Pinned to the row this dialog opened, so a concurrent edit is never overwritten.
+          body.expected_updated_at = existing.updated_at;
+          if (source === 'imported') body.kubeconfig_yaml = newYaml;
+          else body.kubeconfig_path = replacement;
+        }
+        const c = await k8s.updateCluster(existing.id, body);
+        toasts.success(replacing ? 'Kubeconfig replaced' : 'Cluster updated', c.name);
         onclose();
+        if (replacing) void testAndToast(c);
         return;
       }
       const created: K8sCluster[] = [];
@@ -211,7 +308,14 @@
       </div>
 
       {#if mode === 'contexts'}
-        <p class="hint">Contexts found in <span class="mono">~/.kube/config</span> and <span class="mono">$KUBECONFIG</span>. Otto reads them in place and never modifies the file. Pick one or more.</p>
+        <p class="hint">Otto reads the file in place and never modifies it. Pick one or more contexts.</p>
+        <div class="field file">
+          <label for="k8s-ctx-file">Kubeconfig file</label>
+          <PathField files start="~/.kube/" bind:value={ctxFile} onpick={() => void discover()}>
+            <input dir="ltr" id="k8s-ctx-file" class="input mono" bind:value={ctxFile} onchange={() => void discover()}
+              placeholder="~/.kube/config and $KUBECONFIG" autocapitalize="off" autocorrect="off" spellcheck={false} />
+          </PathField>
+        </div>
         <div class="ctx-tools">
           <input dir="ltr" class="input" placeholder="Filter contexts…" bind:value={ctxFilter} aria-label="Filter contexts" />
           <button class="btn ghost" onclick={() => void discover()} disabled={discovering} aria-label="Rescan" title="Rescan"><Icon name="refresh" size={13} /></button>
@@ -219,9 +323,11 @@
         {#if discovering}
           <Skeleton rows={3} height={40} />
         {:else if discoverError}
-          <div class="err">{discoverError}</div>
+          <LoadState what="contexts" variant="compact" error={discoverError} empty onretry={() => void discover()} />
         {:else if !contexts.length}
-          <div class="hint">No contexts found. Paste a kubeconfig instead, or import from EKS.</div>
+          <div class="hint">{ctxFile.trim() ? 'This file has no contexts. Choose another file, or paste a kubeconfig.' : 'No contexts found. Choose another file, paste a kubeconfig, or import from EKS.'}</div>
+        {:else if !filteredContexts.length}
+          <div class="hint">No contexts match “{ctxFilter.trim()}”. <button class="btn small" onclick={() => (ctxFilter = '')}>Clear filter</button></div>
         {:else}
           <div class="ctx-list" role="group" aria-label="Kubeconfig contexts">
             {#each filteredContexts as c (ctxKey(c))}
@@ -229,9 +335,9 @@
               <label class="ctx" class:on>
                 <input type="checkbox" checked={on} onchange={() => togglePick(c)} />
                 <span class="ctx-main">
-                  <span class="ctx-name">{c.name}</span>
-                  <span class="ctx-meta mono">{c.cluster}{#if c.server}{' '}· {c.server}{/if}{#if c.namespace}{' '}· ns {c.namespace}{/if}</span>
-                  <span class="ctx-meta mono dim">{c.kubeconfig_path}</span>
+                  <span class="ctx-name" title={c.name}>{c.name}</span>
+                  <span class="ctx-meta mono" title={`${c.cluster}${c.server ? ` · ${c.server}` : ''}`}>{c.cluster}{#if c.server}{' '}· {c.server}{/if}{#if c.namespace}{' '}· ns {c.namespace}{/if}</span>
+                  <span class="ctx-meta mono dim" title={c.kubeconfig_path}>{c.kubeconfig_path}</span>
                 </span>
               </label>
             {/each}
@@ -241,7 +347,7 @@
         <p class="hint">Otto stores the pasted file under its own data dir (0600) and never touches <span class="mono">~/.kube/config</span>.</p>
         <div class="field">
           <label for="k8s-yaml">kubeconfig YAML</label>
-          <textarea dir="ltr" id="k8s-yaml" class="input mono" rows="10" bind:value={yamlText} placeholder="apiVersion: v1&#10;kind: Config&#10;…" spellcheck="false"></textarea>
+          <textarea dir="ltr" id="k8s-yaml" class="input mono grow" style:--min-rows={10} style:--max-rows={18} bind:value={yamlText} placeholder="apiVersion: v1&#10;kind: Config&#10;…" spellcheck="false"></textarea>
         </div>
         <div class="field">
           <label for="k8s-paste-ctx">Context name <span class="dim">(optional — defaults to the file’s current-context)</span></label>
@@ -272,9 +378,49 @@
         {#if existing || mode === 'contexts'}
           <div class="field">
             <label for="k8s-ctx">Context</label>
-            <input dir="ltr" id="k8s-ctx" class="input mono" bind:value={contextName} readonly={!existing || !auth.isRoot} />
-            {#if kubeconfigPath}<span class="hint mono">{kubeconfigPath}</span>{/if}
+            {#if replacing && newContexts?.length}
+              <select dir="ltr" id="k8s-ctx" class="input mono" bind:value={newContext} disabled={busy} data-testid="k8s-new-context">
+                <option value="" disabled>Choose a context from the new kubeconfig…</option>
+                {#each newContexts as c, i (keyAt(c.name, i))}
+                  <option value={c.name}>{c.name}{c.namespace ? ` · ns ${c.namespace}` : ''}</option>
+                {/each}
+              </select>
+              {#if !newContext}<span class="hint">The current context isn’t in the new kubeconfig. Choose one.</span>{/if}
+            {:else}
+              <input dir="ltr" id="k8s-ctx" class="input mono" bind:value={contextName} readonly={!existing || !auth.isRoot || replacing} />
+            {/if}
+            {#if kubeconfigPath && !replacing}<span class="hint mono">{kubeconfigPath}</span>{/if}
           </div>
+        {/if}
+        {#if existing && auth.isRoot}
+          <details class="replace" bind:open={replaceOpen} data-testid="k8s-replace-kubeconfig">
+            <summary>Replace kubeconfig…</summary>
+            <div class="replace-body">
+            {#if source === 'imported'}
+              <div class="field">
+                <label for="k8s-new-yaml">New kubeconfig YAML</label>
+                <textarea dir="ltr" id="k8s-new-yaml" class="input mono grow" style:--min-rows={8} style:--max-rows={18} bind:value={newYaml} disabled={busy}
+                  placeholder="Paste a new kubeconfig to replace the stored one" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+                <span class="hint">Leave it empty to keep the stored kubeconfig. Otto never shows the stored file.</span>
+              </div>
+            {:else if source === 'kubeconfig'}
+              <div class="field">
+                <label for="k8s-new-path">Kubeconfig file</label>
+                <PathField files start={init?.kubeconfig_path || '~/.kube/'} disabled={busy} bind:value={newPath}>
+                  <input dir="ltr" id="k8s-new-path" class="input mono" bind:value={newPath} disabled={busy}
+                    placeholder={init?.kubeconfig_path || '~/.kube/config'} autocapitalize="off" autocorrect="off" spellcheck={false} />
+                </PathField>
+                <span class="hint">A file on the computer running Otto. Leave it empty to keep the current file. Otto reads it in place and never changes it.</span>
+              </div>
+            {:else}
+              <p class="hint">Otto generates this kubeconfig from the linked AWS account, so it can’t be pasted over. Refresh it from AWS instead.</p>
+              {#if onrefresheks}
+                <button type="button" class="btn small refresh-eks" onclick={onrefresheks}>Refresh from AWS…</button>
+              {/if}
+            {/if}
+            <p class="hint preview" class:err={!!previewError} role="status">{previewStatus}</p>
+            </div>
+          </details>
         {/if}
       {/if}
       <div class="field">
@@ -282,8 +428,9 @@
         <input dir="ltr" id="k8s-ns" disabled={!auth.isRoot} class="input mono" bind:value={defaultNs} placeholder="default" autocapitalize="off" autocorrect="off" spellcheck={false} />
       </div>
       <div class="field">
-        <label for="k8s-known-ns">Namespaces <span class="dim">(comma-separated; offered in the picker even when the cluster forbids listing them — saved with the cluster)</span></label>
-        <input dir="ltr" id="k8s-known-ns" class="input mono" bind:value={knownNsText} placeholder="koala-staging, koala-jobs" autocapitalize="off" autocorrect="off" spellcheck={false} data-testid="k8s-known-ns" />
+        <label for="k8s-known-ns">Namespaces <span class="dim">(optional)</span></label>
+        <textarea dir="ltr" id="k8s-known-ns" class="input mono grow" style:--min-rows={3} bind:value={knownNsText} placeholder="koala-staging, koala-jobs" autocapitalize="off" autocorrect="off" spellcheck={false} data-testid="k8s-known-ns"></textarea>
+        <span class="hint">Separate them with commas or new lines. The namespace picker offers these even when the cluster doesn’t let you list namespaces.</span>
       </div>
       <div class="field">
         <span class="lbl">Environment</span>
@@ -316,9 +463,9 @@
     <span class="spacer"></span>
     <button class="btn" disabled={busy} onclick={onclose}>Cancel</button>
     {#if step === 1}
-      <button class="btn primary" disabled={!canNext || busy} onclick={next}>Next</button>
+      <button class="btn primary" disabled={!canNext || busy} title={canNext ? undefined : nextHint} onclick={next}>Next</button>
     {:else}
-      <button class="btn primary" disabled={!canSave} onclick={() => void save()} data-testid="k8s-wizard-save">
+      <button class="btn primary" disabled={!canSave} title={canSave || busy ? undefined : !replaceReady ? 'Choose a readable kubeconfig and context first' : 'Enter a name first'} onclick={() => void save()} data-testid="k8s-wizard-save">
         {busy ? 'Saving…' : existing ? 'Save' : 'Save & test'}
       </button>
     {/if}
@@ -342,6 +489,9 @@
   }
   .hint.danger {
     color: var(--danger);
+  }
+  .field.file {
+    margin: 0;
   }
   .ctx-tools {
     display: flex;
@@ -384,6 +534,7 @@
     min-width: 0;
   }
   .ctx-name {
+    overflow-wrap: anywhere;
     font-weight: 500;
     font-size: var(--fs-m);
   }
@@ -435,6 +586,24 @@
     background: color-mix(in srgb, var(--status-exited) 18%, transparent);
     border-color: color-mix(in srgb, var(--status-exited) 55%, transparent);
     color: var(--danger);
+  }
+  .replace summary {
+    cursor: pointer;
+    font-size: var(--fs-s);
+    color: var(--accent-text);
+    inline-size: fit-content;
+  }
+  .replace-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-block-start: 8px;
+  }
+  .refresh-eks {
+    align-self: flex-start;
+  }
+  .preview:empty {
+    display: none;
   }
   .err {
     color: var(--danger);

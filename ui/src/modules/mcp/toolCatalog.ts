@@ -3,6 +3,7 @@
 // open categories under it, a search that opens every category it matches,
 // and each tool's state in words. One flat list, so the view can window it.
 import { personalSlackTool, slackBotTool } from '../../lib/mcpApprovals.ts';
+import type { McpAutoApproveRule, McpSlackAsMeRef } from '../../lib/api/types.ts';
 
 export interface CatalogTool {
   name: string;
@@ -12,7 +13,7 @@ export interface CatalogTool {
   mutating: boolean;
   approval_exempt?: boolean;
   person_only?: boolean;
-  auto_approved_by?: { scope: string; narrowed?: boolean }[];
+  auto_approved_by?: { scope: string; narrowed?: boolean; slack_as_me?: McpSlackAsMeRef }[];
 }
 
 export type CatalogRow<T extends CatalogTool> =
@@ -63,19 +64,54 @@ export function catalogRows<T extends CatalogTool>(tools: readonly T[], open: Re
 export const toolApprovalApplies = (name: string, approvalsOn: boolean) =>
   approvalsOn || name === 'otto.update_workflow';
 
+/** One of the signed-in person's connected Slack accounts. */
+export interface SlackAccount {
+  team_id: string;
+  user_id: string;
+}
+
+/** Is this `me`'s own rule for the whole of `account` (on or off)? */
+export function asMeEverywhere(r: Pick<McpAutoApproveRule, 'scope' | 'target' | 'args_match' | 'created_by'>, tool: string, me: string, account: SlackAccount): boolean {
+  const only = r.args_match;
+  return r.scope === 'global' && r.created_by === me && r.target === tool.replace(/^otto\./, '') &&
+    only?.channel === '*' && only.team === account.team_id && only.slack_member_id === account.user_id;
+}
+
+const SOME = 'some';
+type Cover = 'all' | typeof SOME | 'none';
+
+/** How far agents may act as the signed-in person without asking. Another
+ *  person's rule covers nothing here. `accounts` null = not known yet, which
+ *  never reads as "all". */
+function coverAsMe(t: CatalogTool, accounts: readonly SlackAccount[] | null): Cover {
+  const mine = (t.auto_approved_by ?? []).flatMap((r) => (r.slack_as_me?.mine ? [r.slack_as_me] : []));
+  if (!mine.length || accounts?.length === 0) return 'none';
+  const covered = (a: SlackAccount) =>
+    mine.some((m) => m.everywhere && m.team === a.team_id && m.slack_member_id === a.user_id);
+  return accounts?.every(covered) ? 'all' : SOME;
+}
+
+/** A Slack tool has two senders with separate rules, so its state names both
+ *  unless they agree. */
+function slackState(t: CatalogTool, bot: Cover, me: Cover): string {
+  if (bot === 'all' && me === 'all') return 'Runs without asking';
+  const [As, as] = t.name.endsWith('slack_react') ? ['Reactions as you', 'reactions as you'] : ['Posts as you', 'posts as you'];
+  if (bot === 'all') return `Bot won’t ask · ${me === SOME ? 'some ' : ''}${as} still ask`;
+  if (me === 'all') return `${As} won’t ask · bot ${bot === SOME ? 'sometimes' : 'still'} asks`;
+  return bot === SOME || me === SOME ? 'Scoped Slack rules' : 'Asks first';
+}
+
 /** Rules are listed across all scopes. A grant on a single thread, workspace
  *  or argument set must never read like a global exemption. */
-export function toolState(t: CatalogTool, approvalsOn: boolean): string {
+export function toolState(t: CatalogTool, approvalsOn: boolean, accounts: readonly SlackAccount[] | null = null): string {
   if (!t.enabled) return 'Off';
   if (!t.mutating) return 'Allowed';
   if (t.person_only || personalSlackTool(t.name)) return 'Asks first';
-  const rules = t.auto_approved_by ?? [];
-  const bot = slackBotTool(t.name);
-  if (!toolApprovalApplies(t.name, approvalsOn) || t.approval_exempt || rules.some((r) => r.scope === 'global' && !r.narrowed)) {
-    return bot ? 'Bot auto-approved' : 'Runs without asking';
-  }
-  if (rules.length) return bot ? 'Scoped Slack rules' : 'Scoped rules';
-  return 'Asks first';
+  const rules = (t.auto_approved_by ?? []).filter((r) => !r.slack_as_me);
+  const free = !toolApprovalApplies(t.name, approvalsOn) || t.approval_exempt || rules.some((r) => r.scope === 'global' && !r.narrowed);
+  if (slackBotTool(t.name)) return slackState(t, free ? 'all' : rules.length ? SOME : 'none', coverAsMe(t, accounts));
+  if (free) return 'Runs without asking';
+  return rules.length ? 'Scoped rules' : 'Asks first';
 }
 
 /** An incomplete filter must block the save, never become a broader rule.

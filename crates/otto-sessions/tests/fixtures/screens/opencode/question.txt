@@ -1,0 +1,40 @@
+
+  ┃
+  ┃  Use your shell tool to run exactly this command: touch /tmp/probe/
+  ┃  opencode.txt
+  ┃
+
+     + Thought: 12ms
+
+     $ touch /tmp/probe/opencode.txt
+
+  ┃
+  ┃  Do not use any tool. Reply with one short line that asks me whether I prefer red or blue.
+  ┃
+
+     Do you prefer red or blue?
+
+     ▣  Build · DeepSeek V4.1 Flash 1214 Free · 1.7s
+
+  ┃
+  ┃  Now ask me the same thing with your interactive multiple choice question tool, if you have one.
+  ┃
+
+     + Thought: 212ms
+
+     → Asked 1 question
+
+     ▣  Build · DeepSeek V4.1 Flash 1214 Free
+
+  ┃
+  ┃  Do you prefer red or blue?
+  ┃
+  ┃  1. Red
+  ┃     Prefer red.
+  ┃  2. Blue
+  ┃     Prefer blue.
+  ┃  3. Type your own answer
+  ┃
+  ┃  ↑↓ select  enter submit  esc dismiss
+  ┃
+

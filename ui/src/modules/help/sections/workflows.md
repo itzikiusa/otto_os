@@ -12,7 +12,7 @@ A workflow is a graph of steps you build once and run many times. Each step is a
 ## Getting started
 
 1. Open **Workflows**. It opens on **Runs**: what needs you, what is running, and recent runs, each in words — what the run is doing, whose it is and what it is about.
-2. Choose the **Workflows** tab, then **New workflow**. Describe the flow ("Ask an agent to summarize the repo, then POST the summary to our webhook") and choose **Generate**, or pick a template, or choose **Start blank**. The new workflow opens in the editor.
+2. Choose the **Workflows** tab (filter by activity and sort from the menus beside the search; each row's last run says how it went and when, and opens it), then **New workflow**. Describe the flow ("Ask an agent to summarize the repo, then POST the summary to our webhook") and choose **Generate**, or pick a template, or choose **Start blank**. The new workflow opens in the editor.
 3. Choose **+ Step** to add steps; drag from a card's bottom port onto another card to connect them. Select a step to set it up in the inspector on the right, then choose **Save** (`⌘S`).
 4. Choose **Run…**, fill in the form (pull request, ticket, message…) and choose **Run**. The run opens on its own page.
 5. On the run page, select a step to see its conversation, output, log and files beside the list. A failed run leads with the failing step's own error and **Retry step**.
@@ -23,7 +23,7 @@ A workflow is a graph of steps you build once and run many times. Each step is a
 **Creating**
 - Generate a graph from a plain-language description. If generation fails you still get a runnable Start → Agent graph seeded with your description.
 - Start blank, duplicate an existing workflow, or start from a template:
-  - **Write tests for a story**, **Implement a feature from a story**, **UI test authoring**, **API acceptance test authoring** — prepare → implement → a fix/review loop → a PR opened automatically once the review passes.
+  - **Write tests for a story**, **Implement a feature from a story**, **UI test authoring**, **API acceptance test authoring** — prepare → implement → a fix/review loop → a PR opened automatically once the review passes. Each template's description says what you get and what to give when you start it (the branch, the Jira ticket or a short note).
   - **PO discovery → RFC/Jira** — discovery draft → diagram → approval → rewrite → approval → publish (dry run).
   - 3 game pipelines: **Slots game**, **Crash game (Aviator style)** and **Scratch card**.
 - Rename, duplicate or delete from a workflow's row menu in the **Workflows** tab, or from the editor's **⋯**.
@@ -58,6 +58,10 @@ A workflow is a graph of steps you build once and run many times. Each step is a
 - Edge conditions: an edge runs only when its expression is true, so a Condition step plus conditional edges gives you if/else branches. A branch not taken is skipped without failing the run.
 - A safe expression language for conditions, loops and `{{ … }}` templating (comparisons, `contains`, `in`, `len`, `lower`, `default`, `has` and more).
 - Per-step retry: attempts (up to 5 extra) and backoff, under **Advanced**.
+- Each card says what the step does (an agent step's first prompt sentence) and carries small labels: **Approval**, **Loop ×N**, **Retry ×N**, a model that differs from the workflow default, and **Continues**. The default (provider, model, effort) is said once, in the inspector's **Workflow** view.
+- Keyboard: Tab reaches the steps, arrow keys move between them, Enter opens a step's settings, Delete removes it and the port's "Connect to…" menu connects it.
+- Problems above the canvas name the step or connection they're about; select one to jump to it.
+- **Watching a run on the canvas:** while a run of the workflow is in progress (or when you open the workflow from a run), each card shows its state in that run — a glyph and a word, elapsed time, what it's doing now and **Needs you**. A card then opens its step on the run page. **Other runs** replays any recent run's states, **Open run** goes to the run, and **Edit steps** hides the states so cards select for editing again. The header's clock button opens this workflow's runs.
 - **⋯** holds **Runs of this workflow**, **Optimize…**, **Triggers**, **Instructions** (standing rules every step follows, saved and versioned with the graph), **Versions** (every save is a snapshot; **Restore** any of them, **Show older** for more), **Validate**, **Rename…**, **Duplicate** and **Delete workflow…**.
 - **Validate** and **Save** list problems in one line above the canvas: duplicate ids, missing endpoints, cycles, unknown kinds, missing required settings, skills that aren't installed and bad expressions.
 - **Optimize…** drafts a faster version from rules (steps side by side, built-in steps for patterns Otto recognises), shows the time it expects to save from this workflow's own runs, what it checked and Before | After. Nothing changes until you choose **Apply as version N…**; the old version stays in Versions.
@@ -65,7 +69,7 @@ A workflow is a graph of steps you build once and run many times. Each step is a
 
 **Running**
 - **Run…** opens a form built from the Start step's inputs (JSON is behind **Input as JSON**), shows what the run will post outside Otto and where the result goes. **Run again…** fills it from an earlier run.
-- **Runs** groups **Needs you**, **Running**, **Failed** and **Completed**. Search or filter the queue. On desktop, select a run to review it alongside the list. On a phone, tap the row to open the run.
+- **Runs** groups **Needs you**, **Running**, **Failed**, **Completed** and **Canceled**. Search or filter the queue. On desktop, select a run to review it alongside the list. On a phone, tap the row to open the run.
 - New workflow agent threads use **Full access** and can run commands and edit files without asking. Choose **Supervised** or **Auto-accept edits** in the step settings to restrict new threads. Continuing a thread keeps its permissions.
 - The run page: one sentence that says what is happening now, a ring of the steps, the facts (who, where, the PR or ticket, which version), the steps in the order they ran with parallel steps grouped and reviewers as named rows.
 - A step opens its read-only **Conversation**, **Output**, **Log** and **Files**; a review step its **Summary** (**Open review**) and **Summarizer**; a reviewer its **Findings**. Step conversations are kept for a day after a run succeeds (a week after it fails), then a summary stays.

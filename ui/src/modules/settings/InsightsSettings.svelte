@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { announce, announceShown } from '../../lib/announce.svelte';
   import { plural } from '../../lib/plural';
   import PageHeader from '../../lib/components/PageHeader.svelte';
@@ -9,12 +10,13 @@
   import SettingToggle from './SettingToggle.svelte';
   import { REPORTS, schedulePreview } from '../../lib/insightsSchedulePreview';
   import { pollWhileVisible } from '../../lib/poll';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { insightsApi } from '../../lib/api/insights';
   import type { InsightsConfig } from '../../lib/api/types';
   import { router } from '../../lib/router.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { contextApi } from '../../lib/api/context';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import ModelPicker from '../../lib/components/ModelPicker.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { insightsReadError } from '../../lib/insightsReadError';
@@ -104,6 +106,10 @@
   // kept showing it, so the reports ran on the old model.
   let queuedAgent: Partial<InsightsConfig> | null = null;
   let failedAgent: Partial<InsightsConfig> | null = $state(null);
+  /** The settings changed elsewhere while an edit here was still being saved. */
+  let recheck = $state(false);
+  /** Another report agent was saved elsewhere while this one waits for Retry. */
+  let agentChanged = $state(false);
   let agentSaveError = $state('');
   // Local model draft — the picker's free-text path fires per keystroke, so we
   // debounce the PUT instead of racing saveAgent's `saving` guard.
@@ -149,6 +155,32 @@
     }
   }
 
+  // Changed in another window or on another device: show it. A provider or
+  // model edit still on its way is left alone, and the settings are read once
+  // it is settled. One waiting for Retry stays too, on top of what is saved
+  // now, so Retry never sends an old schedule back.
+  async function followSaved(): Promise<void> {
+    const editing = (): boolean => saving || !!queuedAgent || modelSaveTimer !== null;
+    if (!cfg) return load();
+    if (editing()) { recheck = true; return; }
+    const was = cfg;
+    try {
+      const next = await insightsApi.getConfig();
+      if (destroyed) return;
+      if (editing() || cfg !== was) { recheck = true; return; }
+      if (!failedAgent) modelDraft = next.model || '';
+      else if (next.provider !== was.provider || (next.model || '') !== (was.model || '')) agentChanged = true;
+      cfg = next;
+    } catch {
+      /* what is shown stays; the next cue or a reconnect reads again */
+    }
+  }
+  $effect(() => {
+    if (!recheck || saving || modelSaveTimer !== null) return;
+    untrack(() => { recheck = false; void followSaved(); });
+  });
+  useResourceSync({ kinds: ['insights_config'], ignoreOwn: true, refetch: followSaved });
+
   // ---------------------------------------------------------------------------
   // PUT on every toggle change (optimistic + revert on failure)
   // ---------------------------------------------------------------------------
@@ -173,6 +205,7 @@
     try {
       cfg = await insightsApi.putConfig(next);
       failedAgent = null;
+      agentChanged = false;
       agentSaveError = '';
       if (!queuedAgent && !modelSaveTimer) flashSaved('agent');
     } catch (e) {
@@ -287,6 +320,9 @@
     <h2 class="section-title">Report agent {#if savedIn === 'agent'}<span class="saved">Saved</span>{/if}</h2>
     {#if agentSaveError}
       <p use:announceShown={{ text: agentSaveError, assertive: true }}>{agentSaveError} <button class="btn small" disabled={saving || !!modelSaveTimer} onclick={retryAgent}>Retry saving report agent</button><!-- ui-guards: allow — retries a failed save action, not a load --></p>
+      {#if agentChanged}
+        <p class="note" use:announceShown={'Another report agent was saved elsewhere.'}>Another report agent was saved in another window or on another device: {cfg.provider || 'default provider'}, {cfg.model || 'default model'}. Retry replaces it with the one below.</p>
+      {/if}
     {/if}
     <div class="card agent-row">
       <div class="field agent-field">
@@ -303,8 +339,8 @@
             void saveAgent({ provider: e.currentTarget.value, model: '' });
           }}
         >
-          <option value="">Default ({defaultAgentProvider()})</option>
-          {#each agentProviders() as p (p)}<option value={p}>{p}</option>{/each}
+          <option value="">Default ({harnessLabel(defaultAgentProvider())})</option>
+          {#each agentProviders() as p (p)}<option value={p}>{harnessLabel(p)}</option>{/each}
         </select>
       </div>
       <!-- Catalog-backed; hides itself when the provider has no model-flag

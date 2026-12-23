@@ -7,10 +7,10 @@ import { formatNumber } from '../../../lib/intlCache.ts';
 import type { ProviderTurn, TurnTokenUsage } from '../../../lib/api/types.ts';
 
 /** Tokens one turn used: what it read plus what it wrote (reasoning is part
- *  of output on Claude and Codex, reported separately on Gemini and
- *  OpenCode, as in otto-usage's runtime_turn_event). */
+ *  of output on Claude and Codex, reported separately on OpenCode
+ *  and Antigravity, as in otto-usage's runtime_turn_event). */
 function turnOutput(u: TurnTokenUsage, provider?: string): number {
-  const separate = provider === 'gemini' || provider === 'opencode' || provider === 'agy';
+  const separate = provider === 'opencode' || provider === 'agy';
   return separate ? u.output_tokens + (u.reasoning_tokens ?? 0) : u.output_tokens;
 }
 

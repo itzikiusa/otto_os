@@ -94,6 +94,56 @@ fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// agy: an agent it started waits for an approval. The last row counts those
+/// (`⚑ 1 needs you`), but 80 columns can cut it off. The agent's row below the
+/// composer says `Blocked`, and the request is a box right above the composer.
+fn agy_agent_waits(rows: &[String]) -> bool {
+    let up = rows.iter().rev().map(|r| r.trim());
+    let mut up = up.filter(|r| !r.is_empty()).take(24).peekable();
+    let counted = |r: &&str| {
+        let count = r.split_once("⚑ ").and_then(|(_, n)| n.chars().next());
+        count.is_some_and(|c| c.is_ascii_digit())
+    };
+    if up.peek().is_some_and(counted) {
+        return true;
+    }
+    while let Some(row) = up.next() {
+        if row.starts_with("● Agent(") && row.contains(" Blocked ·") {
+            return true;
+        }
+        if row.starts_with('>') && up.next_if(|r| is_rule(r)).is_some() {
+            let asks = |r: &str| r.starts_with('┃') && r.contains(" approve · ");
+            return up.next().is_some_and(asks);
+        }
+    }
+    false
+}
+
+/// What the last row of an agy screen says about its own turn. `None` for a row
+/// that is neither of the two footers (a menu, a dialog).
+pub fn agy_turn_runs(rows: &[String]) -> Option<bool> {
+    let footer = rows.iter().map(|r| r.trim()).rfind(|r| !r.is_empty())?;
+    if footer.starts_with("esc to cancel") {
+        return Some(true);
+    }
+    footer.starts_with("? for shortcuts").then_some(false)
+}
+
+/// Whether an agy screen shows a command of its own that still runs: the last row
+/// counts them (`1 task(s)`), and a list below the composer names them. A narrow
+/// terminal cuts the count off.
+pub fn agy_shows_command(rows: &[String]) -> bool {
+    let up = rows.iter().rev().map(|r| r.trim());
+    let mut up = up.filter(|r| !r.is_empty());
+    if up.next().is_some_and(|footer| footer.contains(" task(s)")) {
+        return true;
+    }
+    // The composer has no such rows, and nothing above it is looked at.
+    up.skip_while(|r| is_rule(r))
+        .take_while(|r| !is_rule(r))
+        .any(|r| r.starts_with("● ["))
+}
+
 /// True when the bottom of an agent PTY screen holds an interactive
 /// permission / approval / question prompt (as opposed to an idle composer).
 /// Shared by the status task (an agent blocked on approval is not working,
@@ -103,21 +153,34 @@ pub fn awaits_approval(rows: &[String]) -> bool {
     // Look for interactive *controls* together. Stop at the newer composer /
     // busy footer so a resolved dialog left in the scrollback cannot win.
     let (mut confirm, mut cancel, mut selected, mut choices) = (false, false, false, 0);
-    for line in rows
+    // Choices listed above a submit footer (the scan runs bottom-up).
+    let (mut radio_footer, mut radios) = (false, 0);
+    let (mut list_footer, mut listed) = (false, 0);
+    if agy_agent_waits(rows) {
+        return true;
+    }
+    // The yes / no answers on the three rows below the current one.
+    let mut below: [Option<Answer>; 3] = [None; 3];
+    // A rule below the current row: the lower edge of a composer, perhaps.
+    let mut rule_below = false;
+    for (i, line) in rows
         .iter()
+        .enumerate()
         .rev()
-        .map(|r| r.trim())
-        .filter(|r| !r.is_empty())
+        .map(|(i, r)| (i, strip_border(r)))
+        .filter(|(_, r)| !r.is_empty())
         .take(16)
     {
         let has = |needle| contains_ascii_icase(line.as_bytes(), needle);
-        if has(b"? for shortcuts") || has(b"esc to interrupt") || line == "›" || line == "❯" {
+        let in_rules = rule_below && i > 0 && is_rule(&rows[i - 1]);
+        if has(b"? for shortcuts") || has(b"esc to interrupt") || is_composer(line, in_rules) {
             break;
         }
+        rule_below |= is_rule(line);
         confirm |= has(b"enter to confirm") || has(b"enter to select");
         cancel |= has(b"esc to cancel") || has(b"esc to go back");
         let option = line.trim_start_matches(['❯', '›', '>', '▶']).trim_start();
-        if matches!(option.as_bytes(), [b'1'..=b'9', b'.' | b')', b' ', ..]) {
+        if is_numbered(option) {
             choices += 1;
             selected |= option != line;
         } else if option != line
@@ -128,8 +191,205 @@ pub fn awaits_approval(rows: &[String]) -> bool {
         if (confirm && cancel) || (selected && (choices >= 2 || cancel || confirm)) {
             return true;
         }
+
+        // Grok's question and approval: `1 (○) Red` rows above `Enter:submit`
+        // or `2/4:select │ Tab:next option │ …`.
+        radio_footer |= has(b"enter:submit") || has(b"tab:next option");
+        radios += usize::from(radio_footer && is_numbered_radio(option));
+        // OpenCode's question: numbered rows above `enter submit  esc dismiss`;
+        // the selected one differs only in colour, so no row has a marker.
+        list_footer |= has(b"enter submit") && has(b"esc dismiss");
+        listed += usize::from(list_footer && is_numbered(option));
+        // OpenCode's permission dialog: a row of buttons, not a sentence
+        // that names them.
+        let buttons = starts_with_ascii_icase(option, "allow once") && has(b"reject");
+        if radios >= 2 || listed >= 2 || buttons {
+            return true;
+        }
+
+        // agy's and Grok's unnumbered yes / no lists.
+        let answer = Answer::read(option, option != line);
+        if let Some(answer) = answer {
+            if below.iter().flatten().any(|b| answer.is_dialog_with(b)) {
+                return true;
+            }
+        }
+        below = [answer, below[0], below[1]];
     }
     false
+}
+
+/// Rows that are not reply text: the user's own prompt, tool calls, thinking
+/// and answered questions.
+const NOT_REPLY: [&str; 12] = [
+    ">", "❯", "┃", "●", "▸", "◆", "▣", "→", "⎿", "$ ", "+ ", "? ",
+];
+
+/// The question an idle agent's reply ends with, for the CLIs whose replies are
+/// only read from the screen (`agy`, `grok`, `opencode`): the last paragraph
+/// above the composer, when it asks something. Its rows are joined, since the
+/// CLI wraps a long line. `None` when the paragraph's first row is off screen,
+/// since it may be the user's own prompt.
+pub fn closing_question(family: &str, rows: &[String]) -> Option<String> {
+    let rows: Vec<&str> = rows.iter().map(|r| r.trim()).collect();
+    let composer = composer_top(family, &rows)?;
+    let last = rows[..composer].iter().rposition(|r| {
+        let status = match family {
+            // The turn's duration, and hints above the composer.
+            "grok" => ["Worked for ", "[Click here", "Tip:"]
+                .iter()
+                .any(|s| r.starts_with(s)),
+            // The agent, model and duration of the turn.
+            "opencode" => r.starts_with('▣'),
+            _ => false,
+        };
+        !(r.is_empty() || is_bare_rule(r) || status)
+    })?;
+    let above = rows[..last]
+        .iter()
+        .rposition(|r| r.is_empty() || is_bare_rule(r))?;
+    let paragraph = &rows[above + 1..=last];
+    if paragraph
+        .iter()
+        .any(|r| NOT_REPLY.iter().any(|mark| r.starts_with(mark)))
+    {
+        return None;
+    }
+    let text: Vec<&str> = paragraph
+        .iter()
+        .map(|r| match family {
+            "grok" => strip_clock(r),
+            _ => r,
+        })
+        .collect();
+    otto_transcript::turn::question_line(&text.join(" "))
+}
+
+/// The first row of `family`'s composer in `rows` (trimmed), typed text or not.
+fn composer_top(family: &str, rows: &[&str]) -> Option<usize> {
+    match family {
+        // `>` between two rules of one width (the rule above a prompt in the
+        // conversation is shorter).
+        "agy" => {
+            let bottom = rows.iter().rposition(|r| is_bare_rule(r))?;
+            let top = rows[..bottom].iter().rposition(|r| is_bare_rule(r))?;
+            (rows[top] == rows[bottom] && rows[top + 1].starts_with('>')).then_some(top)
+        }
+        // `│ ❯ … │` in a box.
+        "grok" => {
+            let top = rows.iter().rposition(|r| r.starts_with('╭'))?;
+            let input = rows.get(top + 1)?.trim_start_matches('│').trim_start();
+            input.starts_with('❯').then_some(top)
+        }
+        // Rows behind a `┃` border that ends in `╹▀▀▀`.
+        "opencode" => {
+            let bottom = rows.iter().rposition(|r| r.starts_with('╹'))?;
+            rows[..bottom]
+                .iter()
+                .rposition(|r| !r.starts_with('┃'))
+                .map(|above| above + 1)
+        }
+        _ => None,
+    }
+}
+
+/// A horizontal line across the screen and nothing else (see [`is_rule`]).
+fn is_bare_rule(row: &str) -> bool {
+    row.starts_with("────────") && row.chars().all(|c| c == '─')
+}
+
+/// `row` without the clock Grok prints at its right edge (`…   8:01 AM`).
+fn strip_clock(row: &str) -> &str {
+    let is_clock = |s: &str| {
+        let time = s.trim_end_matches(" AM").trim_end_matches(" PM");
+        time.contains(':') && time.chars().all(|c| c.is_ascii_digit() || c == ':')
+    };
+    match row.rsplit_once("  ") {
+        Some((text, end)) if is_clock(end.trim()) => text.trim_end(),
+        _ => row,
+    }
+}
+
+/// `row` without the left border Grok and OpenCode draw along their dialogs.
+fn strip_border(row: &str) -> &str {
+    let row = row.trim();
+    row.strip_prefix('┃').unwrap_or(row).trim()
+}
+
+/// The first row of the live composer, whether or not it holds a draft: a bare
+/// prompt, any prompt between two rules (agy, Claude, Codex; `in_rules`), or
+/// Grok's box (`│ ❯ …   │`). The prompt is `!` in shell mode. A dialog's
+/// selected row has its question above it, not a rule.
+fn is_composer(line: &str, in_rules: bool) -> bool {
+    matches!(line, "›" | "❯" | ">")
+        || (in_rules && line.starts_with(['›', '❯', '>', '!']))
+        || line
+            .strip_prefix('│')
+            .is_some_and(|inner| inner.trim_start().starts_with(['❯', '!']))
+}
+
+/// A horizontal rule; one with a label in it still starts as a line.
+fn is_rule(row: &str) -> bool {
+    row.trim_start().starts_with("───")
+}
+
+/// `1. Red` / `1) Red`.
+fn is_numbered(option: &str) -> bool {
+    matches!(option.as_bytes(), [b'1'..=b'9', b'.' | b')', b' ', ..])
+}
+
+/// `1 (○) Red`, whatever glyph marks the button's state.
+fn is_numbered_radio(option: &str) -> bool {
+    let mut chars = option.chars();
+    matches!(chars.next(), Some('1'..='9'))
+        && chars.next() == Some(' ')
+        && chars.next() == Some('(')
+        && chars.next().is_some()
+        && chars.next() == Some(')')
+}
+
+fn starts_with_ascii_icase(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+/// One row of an unnumbered yes / no list.
+#[derive(Clone, Copy)]
+struct Answer {
+    yes: bool,
+    /// The row carries the selection marker.
+    marked: bool,
+    /// The row ends in a one-letter hotkey column (`Yes, proceed      y`).
+    hotkey: bool,
+}
+
+impl Answer {
+    /// Reads `option` (a row without its marker) by its first word.
+    fn read(option: &str, marked: bool) -> Option<Self> {
+        let word = option
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        let is = |w: &str| word.eq_ignore_ascii_case(w);
+        let yes = is("yes") || is("allow") || starts_with_ascii_icase(option, "always allow");
+        if !yes && !(is("no") || is("reject") || is("deny")) {
+            return None;
+        }
+        // Two blanks set a column apart from a sentence ending in one letter.
+        let hotkey = option
+            .strip_suffix(|c: char| c.is_ascii_alphabetic())
+            .is_some_and(|rest| rest.ends_with("  "));
+        Some(Self {
+            yes,
+            marked,
+            hotkey,
+        })
+    }
+
+    /// A yes and a no make a dialog when one is selected or both have a hotkey.
+    fn is_dialog_with(&self, other: &Self) -> bool {
+        self.yes != other.yes && (self.marked || other.marked || (self.hotkey && other.hotkey))
+    }
 }
 
 /// One hash per screen row of its text with what an IDLE TUI animates masked
@@ -363,6 +623,139 @@ mod tests {
             "   2. No".to_string(),
         ];
         assert!(awaits_approval(&claude_permission));
+    }
+
+    /// Codex asks at its start when a hook is new or changed.
+    #[test]
+    fn a_codex_hooks_review_is_an_approval() {
+        let mut rows: Vec<String> = [
+            "",
+            "  Hooks need review",
+            "  2 hooks are new or changed.",
+            "  Hooks can run outside the sandbox after you trust them.",
+            "",
+            "",
+            "› 1. Review hooks",
+            "  2. Trust all and continue",
+            "  3. Continue without trusting (hooks won't run)",
+            "",
+            "  enter confirm · esc skip",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(awaits_approval(&rows));
+        // Answered: the dialog is above the composer.
+        rows.extend(["", "› ", "  ? for shortcuts"].map(String::from));
+        assert!(!awaits_approval(&rows));
+    }
+
+    /// agy shows the approval of an agent it started above the composer, and
+    /// counts it in the last row.
+    #[test]
+    fn an_agy_agent_that_waits_for_approval_is_an_approval() {
+        let rows = |footer: &str| -> Vec<String> {
+            let screen = [
+                "  STARTED",
+                "────────────────────",
+                ">",
+                "────────────────────",
+                footer,
+                "",
+            ];
+            screen.map(String::from).to_vec()
+        };
+        let waits = "? for shortcuts · 1 subagent · /agents · ⚑ 1 needs you · alt+[ agents";
+        assert!(awaits_approval(&rows(waits)));
+        let works = "? for shortcuts · 1 subagent · /agents · alt+[ agents";
+        assert!(!awaits_approval(&rows(works)));
+        // The words alone, in a reply.
+        let mut reply = rows(works);
+        reply.insert(0, "⚑ 1 needs you".into());
+        assert!(!awaits_approval(&reply));
+    }
+
+    #[test]
+    fn agys_footer_says_whether_its_turn_runs() {
+        let says =
+            |rows: &[&str]| agy_turn_runs(&rows.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        let runs = "esc to cancel                                 auto · Gemini Neon · high";
+        let rests = "? for shortcuts        auto · Gemini Neon · high · 1 task(s) · /tasks";
+        assert_eq!(says(&[rests, ">", runs, ""]), Some(true));
+        assert_eq!(says(&[runs, ">", rests]), Some(false));
+        assert_eq!(says(&[runs, "↑/↓ navigate · enter select"]), None);
+        assert_eq!(says(&[]), None);
+    }
+
+    /// Recorded: a command agy waits for or that outlived an Esc, and no command.
+    #[test]
+    fn agys_screen_shows_its_commands() {
+        let rule = "─".repeat(80);
+        let shows = |list: &[&str], footer: &str| {
+            let mut rows = vec!["● [10:00:00] text".to_string(), rule.clone()];
+            rows.extend([">".to_string(), rule.clone()]);
+            rows.extend(list.iter().map(|r| r.to_string()));
+            rows.push(footer.to_string());
+            agy_shows_command(&rows)
+        };
+        let row = "  ● [23:40:54] sleep 60 running";
+        let counted =
+            "? for shortcuts                   auto · Gemini Neon · high · 1 task(s) · /tasks";
+        let cut = "? for shortcuts                   auto · Gemini Neon · high";
+        let agent = "  ● Agent(self: Sleep Runner) · Gemini Neon  Sleep for 45 seconds · 8s";
+        assert!(shows(&[row, &rule], counted));
+        assert!(shows(&[row, &rule], cut));
+        assert!(!shows(&[], cut));
+        assert!(!shows(&[agent, &rule], cut));
+        assert!(!agy_shows_command(&[]));
+        // Esc: agy's own words ask nothing.
+        let mut rows = vec![
+            "○ Running (sleep 60) (ctrl+o to expand)".to_string(),
+            "".into(),
+        ];
+        rows.push("  ⎿  Interrupted · What should Antigravity CLI do instead?".into());
+        rows.extend([rule.clone(), ">".into(), rule.clone(), row.into(), rule]);
+        rows.push(counted.into());
+        assert!(agy_shows_command(&rows));
+        assert_eq!(closing_question("agy", &rows), None);
+        assert!(!awaits_approval(&rows));
+    }
+
+    /// 80 columns cut the footer before its count.
+    #[test]
+    fn an_agy_approval_shows_in_a_narrow_terminal() {
+        let rule = "─".repeat(80);
+        let screen = |box_: &[&str], panel: &str, footer: &str| -> Vec<String> {
+            let mut rows: Vec<String> = box_.iter().map(|r| r.to_string()).collect();
+            rows.extend([rule.clone(), ">".into(), rule.clone()]);
+            rows.extend([panel.to_string(), rule.clone(), footer.to_string()]);
+            rows
+        };
+        let asks = [
+            "  STARTED",
+            " ┃ self: run the tests needs approval for Bash",
+            " ┃ ──────────────────────────────",
+            " ┃ sleep 45",
+            " ┃",
+            " ┃ ctrl+k approve · alt+j manage",
+        ];
+        let blocked = "  ● Agent(self: run the tests) · Gemini Neon  Blocked · Bash · 7s";
+        let runs = "  ● Agent(self: run the tests) · Gemini Neon  Running command · 9s";
+        let cut = "? for shortcuts        accept-edits · Gemini Neon · high · 1 subagent · /agents";
+        let waits = |b: &[&str], p: &str, f: &str| awaits_approval(&screen(b, p, f));
+        assert!(waits(&asks, blocked, cut));
+        assert!(waits(&asks, "", cut), "the box alone");
+        assert!(waits(&["  STARTED"], blocked, cut), "the panel alone");
+        assert!(waits(&["  STARTED"], runs, "accept-edits · high · ⚑ 1 ne"));
+        // Approved: agy takes the box away and the agent runs.
+        assert!(!waits(&["  STARTED"], runs, cut));
+        // The same words in a reply above the composer.
+        let mut reply = asks.to_vec();
+        reply.extend([blocked, "  That was the dialog."]);
+        assert!(!waits(&reply, runs, cut));
+        // A draft that quotes them.
+        let mut draft = screen(&["  STARTED"], runs, cut);
+        draft[2] = "> ctrl+k approve · alt+j manage".into();
+        assert!(!awaits_approval(&draft));
     }
 
     #[test]

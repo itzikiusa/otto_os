@@ -13,6 +13,8 @@
   import { toastError } from '../../lib/toastError';
   import { browser } from '../../lib/stores/browser.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
+  import { editedRow } from '../../lib/heldRow.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import SendToSession from './SendToSession.svelte';
 
@@ -37,9 +39,23 @@
   let editText = $state('');
   let savingEdit = $state(false);
 
+  // A mark edited or deleted in another window while its note is open here:
+  // the typed text stays, with one line saying so.
+  let editInitial = '', editUrl = '';
+  const pageUrl = $derived(browser.activeTab?.url ?? '');
+  const edited = editedRow({
+    rows: () => annotations,
+    id: () => (pageUrl === editUrl ? editingId : null),
+    text: (a) => a.comment,
+    dirty: () => editText !== editInitial || savingEdit,
+    refill: (a) => { editText = editInitial = a.comment; },
+    close: () => { editingId = null; },
+  });
+
   async function startEdit(a: BrowserAnnotation): Promise<void> {
+    editUrl = pageUrl;
     editingId = a.id;
-    editText = a.comment;
+    editText = editInitial = a.comment;
     await tick();
     editAreaEl?.focus({ preventScroll: true });
   }
@@ -98,7 +114,7 @@
 
 <div class="notes-rail" bind:this={railEl}>
 
-  {#if annotations.length === 0}
+  {#if edited.rows.length === 0}
     <p class="empty">
       {#if remote}
         No marks yet. Open the page inspector from ⋯, pick an element, then choose Mark element.
@@ -110,7 +126,7 @@
     </p>
   {:else}
     <ul class="list">
-      {#each annotations as a, idx (a.id)}
+      {#each edited.rows as a, idx (a.id)}
         <li class="nr-row" data-mark-id={a.id}>
           <span class="swatch" style:background={a.color || 'var(--warning)'}></span>
           <div class="body">
@@ -126,20 +142,20 @@
             {/if}
             {#if editingId === a.id}
               <div class="edit">
-                <textarea dir="auto"
+                <textarea dir="auto" class="grow" style:--min-rows={3}
                   bind:this={editAreaEl}
                   bind:value={editText}
                   placeholder="Check this claim against the spec"
                   aria-label="Note for this mark"
-                  rows="2"
                   onkeydown={(e) => {
                     if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
                     else if (e.key === 'Enter' && !isImeComposing(e) && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveEdit(a.id); }
                   }}
                 ></textarea>
+                <ChangedElsewhere change={edited.change} noun="mark" />
                 <div class="edit-actions">
                   <button class="btn small" onclick={cancelEdit} disabled={savingEdit}>Cancel</button>
-                  <button class="btn small primary" onclick={() => saveEdit(a.id)} disabled={savingEdit} title="Save note (⌘↩)">
+                  <button class="btn small primary" onclick={() => saveEdit(a.id)} disabled={savingEdit || edited.change === 'deleted'} title="Save note (⌘↩)">
                     {savingEdit ? 'Saving…' : 'Save note'}
                   </button>
                 </div>
@@ -248,7 +264,7 @@
     box-sizing: border-box;
     background: var(--bg);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     padding: 6px 8px;
     font: inherit;

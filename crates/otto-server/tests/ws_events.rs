@@ -326,7 +326,7 @@ async fn thread_flow_runtime_new_and_reuse_have_the_expected_native_threads() {
                 "steps":[step("first"),step("second")],
             })),
             attachments: Vec::new(),
-        }).await.unwrap();
+         branch: None, base: None, }).await.unwrap();
         let id = &run.run.id;
         let completed = tokio::time::timeout(Duration::from_secs(10), async {
             loop {

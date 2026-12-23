@@ -77,16 +77,18 @@ export const COUNTDOWN_WINDOW_MS = 2 * 60 * 60 * 1000;
  * the suspend is under {@link COUNTDOWN_WINDOW_MS} away, plain "4h idle"
  * before that (the full rule stays in `title`) — or null when the sweep would
  * never suspend it (a user-started session with the manual grace off).
- * `userStarted` mirrors `is_user_started` in manager.rs.
+ * `userStarted` mirrors `is_user_started` in manager.rs. `word` is the one the
+ * session shows (lib/status.ts `idleWord`).
  */
-export function suspendHint(idleMs: number, userStarted: boolean, policy: IdleSuspendPolicy): SuspendHint | null {
+export function suspendHint(idleMs: number, userStarted: boolean, policy: IdleSuspendPolicy, word: 'Idle' | 'Quiet' = 'Idle'): SuspendHint | null {
   if (idleMs < 0) return null;
   const graceSecs = userStarted ? policy.manualGraceSecs : policy.engineGraceSecs;
   if (userStarted && graceSecs === 0) return null;
   const idleMin = Math.floor(idleMs / 60_000);
   const idleSec = Math.floor((idleMs % 60_000) / 1000);
+  const idle = word.toLowerCase();
   const idleLabel =
-    idleMin >= 90 ? `${Math.floor(idleMin / 60)}h idle` : idleMin > 0 ? `${idleMin}m idle` : `${idleSec}s idle`;
+    idleMin >= 90 ? `${Math.floor(idleMin / 60)}h ${idle}` : idleMin > 0 ? `${idleMin}m ${idle}` : `${idleSec}s ${idle}`;
   const leftMs = graceSecs * 1000 - idleMs;
   const label =
     leftMs <= 0
@@ -96,7 +98,7 @@ export function suspendHint(idleMs: number, userStarted: boolean, policy: IdleSu
         : idleLabel;
   const cap = policy.maxLiveAgentSessions;
   const title =
-    `Session is idle. Once nobody is watching it, auto-suspend frees its RAM after ${formatGrace(graceSecs)} of quiet ` +
+    `Session is ${idle}. Once nobody is watching it, auto-suspend frees its RAM after ${formatGrace(graceSecs)} of quiet ` +
     `(${userStarted ? 'sessions you start' : 'background sessions'}) while keeping it resumable.` +
     (cap > 0 ? ` With more than ${cap} live agent sessions, the least recently used idle ones may be suspended sooner.` : '');
   return { label, title };

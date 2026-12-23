@@ -80,7 +80,8 @@ Otto.app (Rune / otto-desktop)
 | `otto-skills` | Bundled, versioned skill library |
 | `otto-product` | Product Story Analysis — Jira/Confluence story workflows, the analysis/rewrite/test/plan runners, story watcher, discovery chat, refinement, attachments/annotations, design formats (host hooks via `ProductCtx` / `ProductRunHost` / `ProductStudioHost`) |
 | `otto-agent-run` | Agent-run primitives for PTY-driven CLI agents: result-file watcher + recovery (`agent_run`), transcript turn oracle, off-runtime blocking IO, the retrying fan-out runner (`fanout`, `fanout::retry`), the shared assist job (`assist`: `AssistTarget` / `run_assist_job`) and resume authority (`session_turn::resume`) |
-| `otto-agent-protocol` | Structured agent runtime, ported from T3 Code (MIT, see its `NOTICE`): agent CLIs as stdio children behind the sans-IO `StructuredDriver` trait (ACP driver for Gemini on the official `agent-client-protocol` types), the `AgentRuntime` (process plumbing, sequenced entity-upsert events, replay ring + snapshot, persisted projection, one turn at a time), the `otto-fake-agent` ACP test binary, and the `/runtime-sessions` router behind `RuntimeCtx` (impl in otto-server `modules/ctx_impls.rs`); spawns reuse `SessionManager::prepare_runtime_spawn` (the PTY safety pipeline) |
+| `otto-agent-protocol` | Structured agent runtime, ported from T3 Code (MIT, see its `NOTICE`): agent CLIs as stdio children behind the sans-IO `StructuredDriver` trait (ACP driver on the official `agent-client-protocol` types), the `AgentRuntime` (process plumbing, sequenced entity-upsert events, replay ring + snapshot, persisted projection, one turn at a time), the `otto-fake-agent` ACP test binary, and the `/runtime-sessions` router behind `RuntimeCtx` (impl in otto-server `modules/ctx_impls.rs`); spawns reuse `SessionManager::prepare_runtime_spawn` (the PTY safety pipeline) |
+| `otto-factory` | Factory (slice 1) — work items tracked spec → plan → build → verify → review → ship over one otto-flows run each: wire types, store (migration 0313), the pure state machine (`machine`: gates/state/stage), the snapshot mapping, the honest mapping points (`honest`), the service (sync from the flows broadcast, coalesced; `factory_item_updated`) and the `/factory` router behind `FactoryCtx` (host glue in `otto-server`'s `modules/ctx_impls.rs`; flows calls via `otto_flows::factory_hooks`) |
 | `otto-review` | Multi-agent code-review engine — reviewer sessions, managed summarizer + deterministic fallback, and the pure core (diff render/caps, configs/budgets, lens expansion, prompts, draft parsing); routes + ctx-bound orchestration stay in `otto-server` |
 | `otto-automation` | Scheduled Tasks (cadence, 60 s supervisor, run engine, report delivery) + Goal Loops controller, behind the `AutomationCtx` trait (otto-server's impl: `src/automation_ctx.rs`) |
 | `otto-rooms` | Session rooms domain — capability registries, room actions, recap capture/archive/engines, the session-authority sync and per-room maintenance, ICE/TURN settings — behind the `RoomsCtx` trait (otto-server's impl: `src/rooms/ctx.rs`; the handlers, WS upgrades and socket run loops stay in `otto-server`) |
@@ -159,7 +160,11 @@ file change (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.config/`) selects the whol
 workspace. Options: `--base REF` (e.g. your batch branch), `--all` (exactly
 CI), `--check` (fmt check, no rewrite), `--no-clippy`, `--no-test`, `--no-ui`,
 `--dry-run` (print the plan). `CARGO=<wrapper>` routes builds through a
-throttle wrapper.
+throttle wrapper. Order: the cheap guards (fmt, LOC ratchet, repo-guards,
+perf-guards, ~1 s) run first and fail fast; then the UI gates run in the
+background (output captured, printed whole at the end) while clippy — with
+CI's `--features otto-server/test-util` when otto-server is in scope — and the
+tests build; the script fails if either phase fails.
 
 Changes under `examples/plugins/team-performance/` also run that plugin's
 unit, server and browser suites serially. Install `ui/` dependencies and

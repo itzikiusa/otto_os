@@ -274,6 +274,10 @@ menu or **More actions → Repository**.
   graph chips, updated after fetch without having to check it out.
 - Reorder tabs by dragging, or from the keyboard: **⌥⇧←/→** on a focused tab,
   or **Move left / Move right** in the tab's right-click menu.
+- That menu also holds the repository's own actions, the same as its row on the
+  start page: **Open**, **Open pull requests**, **Hosting account**, **Copy path**
+  and **Remove from Otto…**. If a repository can't load (its folder moved or was
+  deleted), **Remove from Otto…** is also beside **Retry**.
 - A push, checkout or pull from any surface — the toolbar, the graph, Create pull
   request or an agent command — goes through the git store
   (`ui/src/lib/stores/git.svelte.ts` over the typed client `ui/src/lib/api/git.ts`),
@@ -342,6 +346,19 @@ or more than 64 paths). The WIP panel re-reads the open file's diff only when
 its path is among them, and only while the window is visible — a
 visible-but-unfocused window (the diff beside your editor) refreshes live too;
 a hidden window catches up once when it shows again.
+
+**Every list on the page follows the repository.** Stashes, worktrees,
+submodules, remotes, tags, bisect and the reflog in **Recovery** are read again,
+quietly, when something moves them in a terminal or an agent does — also in an
+open dialog, which keeps your place. The repository list and the open tabs
+follow repositories added or removed in any window and any workspace; a tab
+whose repository was removed closes with a short message. On the landing page
+the rows on screen show their state ("3 files changed") without being opened.
+The branch names on **Agents** and **Threads** rows come from the same source,
+so a `git checkout` renames them at once. All lists of a window together keep
+up to 24 repositories live, and the daemon watches 32 at a time (least recently
+used first out); past that a row shows its last known state until it is opened.
+After a lost connection, a daemon restart or a sleep, everything on screen is read again once.
 
 **Forge reads are cached.** PR list, PR detail (comments, reviews,
 discussions), PR commits and CI reads go through a per-account ETag cache: a
@@ -756,7 +773,12 @@ The sheet also carries:
 shows where its review stands — **N approvals** (green), **Changes requested**
 (red) or **Awaiting review** (amber) — read from the list call itself
 (Bitbucket `fields=+values.participants`; GitHub one GraphQL read per page;
-GitLab rows show none). From PR detail
+GitLab rows show none). While the list is on screen it is re-read every two
+minutes, and up to six rows whose checks were loaded ask for them again:
+running ones first, then failed or missing ones, and passed ones after ten
+minutes. **Refresh** asks about all of them at once. **Focus** re-reads the
+pull requests about every six minutes and your issues every two; its
+**Refresh** asks at once. From PR detail
 you can read the diff, comments (inline + general, threaded), reviewers/approvals,
 CI status, and mergeability; comment; approve; request changes; merge; or decline.
 
@@ -774,7 +796,8 @@ in parallel too).
 ### Reading a PR that keeps moving
 
 - **The files follow a push.** While a PR is open its detail is re-read every
-  couple of minutes. When the head moved (someone pushed), the file list, the
+  couple of minutes, with its checks (every time while they run or fail, every
+  ten minutes once they passed). When the head moved (someone pushed), the file list, the
   Files panel and the diff are re-read at the new head right away — before,
   they stayed on the old head until **Refresh**, while the PR list's stats and
   every file opened afterwards were already read at the new one. The header

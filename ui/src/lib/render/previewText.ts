@@ -145,12 +145,39 @@ function previewCsp(scripts: boolean, offline: boolean): string {
   return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob: https:; style-src 'unsafe-inline' https:; font-src data: https:${script}">`;
 }
 
+/** The ONE page backdrop every sandboxed HTML preview starts from: a light
+ *  scheme with an opaque page, so an unstyled page (no `background`, no
+ *  `color`) reads black-on-white in Otto's dark theme too instead of black
+ *  text on the frame's dark surface. It comes BEFORE the page, so the page's
+ *  own styles still win. */
+export const HTML_PREVIEW_BASE =
+  '<meta name="color-scheme" content="light"><style>html{color-scheme:light;background:Canvas;color:CanvasText}</style>';
+
+/** Whether an HTML document relies on scripts to draw: a `<script>` element or
+ *  an inline `on…=` handler. With scripts off such a page may look empty, so
+ *  previews say why. */
+export function htmlUsesScripts(content: string): boolean {
+  return /<script[\s>]/i.test(content) || /<[a-z][^>]*\son[a-z]+\s*=/i.test(content);
+}
+
+/** Whether an HTML document has no visible body text or media: likely blank
+ *  when its scripts don't run. Best-effort (markup stripped, not rendered). */
+export function htmlLooksEmpty(content: string): boolean {
+  if (/<(img|svg|canvas|video|picture|iframe|object|embed|input|button|table)[\s>/]/i.test(content.replace(/<script[\s\S]*?<\/script>/gi, ''))) return false;
+  const text = content
+    .replace(/<(script|style|head|template|noscript)[\s\S]*?<\/\1>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;|\s+/g, '');
+  return text.length === 0;
+}
+
 /** The `srcdoc` of a sandboxed HTML/SVG preview frame: a strict CSP meta first
- *  (a second fence behind the iframe `sandbox`), then the page as written —
- *  or, for `svg`, the markup in a minimal centred page. */
+ *  (a second fence behind the iframe `sandbox`), the shared light backdrop,
+ *  then the page as written — or, for `svg`, the markup in a minimal centred page. */
 export function buildHtmlPreviewDoc(content: string, opts: { svg?: boolean; scripts?: boolean; offline?: boolean } = {}): string {
   const csp = previewCsp(Boolean(opts.scripts), Boolean(opts.offline));
   return opts.svg
-    ? `<!doctype html><html><head>${csp}<meta name="color-scheme" content="light"><style>html,body{margin:0;height:100%;background:Canvas}body{display:flex;align-items:center;justify-content:center}svg{max-width:100%;max-height:100%}</style></head><body>${content}</body></html>`
-    : `${csp}${content}`;
+    ? `<!doctype html><html><head>${csp}${HTML_PREVIEW_BASE}<style>html,body{margin:0;height:100%;background:Canvas}body{display:flex;align-items:center;justify-content:center}svg{max-width:100%;max-height:100%}</style></head><body>${content}</body></html>`
+    : `${csp}${HTML_PREVIEW_BASE}${content}`;
 }

@@ -22,6 +22,7 @@ struct View {
 }
 extern "C" {
     fn otto_local_frames(view: *mut c_void);
+    fn otto_remote_downloads(view: *mut c_void);
 }
 fn ptr(view: &WebView) -> *mut c_void {
     objc2::rc::Retained::as_ptr(&view.webview())
@@ -343,6 +344,7 @@ pub struct WebviewBuilder {
     popup: Option<Popup>,
     load: Option<Load>,
     deny_downloads: bool,
+    downloads_from: Option<Url>,
 }
 impl WebviewBuilder {
     pub fn new(label: impl Into<String>, url: WebviewUrl) -> Self {
@@ -359,6 +361,7 @@ impl WebviewBuilder {
             popup: None,
             load: None,
             deny_downloads: false,
+            downloads_from: None,
         }
     }
     pub fn transparent(mut self, v: bool) -> Self {
@@ -402,6 +405,13 @@ impl WebviewBuilder {
     }
     pub fn deny_downloads(mut self) -> Self {
         self.deny_downloads = true;
+        self
+    }
+    /// Save downloads served by `origin` (its own http(s), blob: and data:
+    /// URLs) into ~/Downloads and reveal each finished file in Finder; every
+    /// other download is refused.
+    pub fn downloads_from(mut self, origin: Url) -> Self {
+        self.downloads_from = Some(origin);
         self
     }
     pub(super) fn install(self, parent: &Window, bounds: Option<Rect>) -> Result<Webview> {
@@ -510,10 +520,29 @@ impl WebviewBuilder {
                     ));
                     let _ = crashed.reload();
                 });
-            if self.deny_downloads {
+            let remote_downloads = self.downloads_from.is_some();
+            if let Some(origin) = self.downloads_from {
+                b = b
+                    .with_download_started_handler(move |url, path| {
+                        match crate::downloads::destination(&origin, &url, path) {
+                            Some(target) => {
+                                *path = target;
+                                true
+                            }
+                            None => false,
+                        }
+                    })
+                    .with_download_completed_handler(|_, path, ok| {
+                        crate::downloads::finished(path, ok)
+                    });
+            } else if self.deny_downloads {
                 b = b.with_download_started_handler(|_, _| false)
             }
             let inner = b.build_as_child(&*host).map_err(err)?;
+            if remote_downloads {
+                // data: downloads only from the daemon's top-level document.
+                unsafe { otto_remote_downloads(ptr(&inner)) };
+            }
             if local {
                 // Register on the Wry class before installing the local-only
                 // forwarding delegate. Paired/guest views use Wry directly.
@@ -624,6 +653,10 @@ impl WebviewWindowBuilder {
     }
     pub fn deny_downloads(mut self) -> Self {
         self.view = self.view.deny_downloads();
+        self
+    }
+    pub fn downloads_from(mut self, origin: Url) -> Self {
+        self.view = self.view.downloads_from(origin);
         self
     }
     pub fn build(self) -> Result<WebviewWindow> {

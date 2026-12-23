@@ -302,3 +302,53 @@ void otto_local_frames(void *ptr) {
     objc_setAssociatedObject(view, &framePolicyKey, policy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     view.navigationDelegate = policy;
 }
+
+// A paired (remote) Otto window saves downloads from its daemon's origin
+// (downloads.rs). A data: URL carries no origin, so it is accepted only when
+// the daemon's own top-level document starts it — never from a frame inside
+// it. Everything else stays Wry's (forwarded unchanged).
+static BOOL otto_is_data(NSURL *url) {
+    return [url.scheme.lowercaseString isEqualToString:@"data"];
+}
+@interface OttoRemoteDownloads : NSObject <WKNavigationDelegate>
+@property(weak) id<WKNavigationDelegate> downstream;
+@end
+@implementation OttoRemoteDownloads
+- (BOOL)respondsToSelector:(SEL)sel {
+    return [super respondsToSelector:sel] || [self.downstream respondsToSelector:sel];
+}
+- (id)forwardingTargetForSelector:(SEL)sel {
+    id delegate = self.downstream;
+    return [delegate respondsToSelector:sel] ? delegate : [super forwardingTargetForSelector:sel];
+}
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)action
+    decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    BOOL fromTop = action.sourceFrame.mainFrame && (!action.targetFrame || action.targetFrame.mainFrame);
+    if (otto_is_data(action.request.URL) && action.shouldPerformDownload && !fromTop) {
+        decide(WKNavigationActionPolicyCancel);
+        return;
+    }
+    id<WKNavigationDelegate> delegate = self.downstream;
+    if (delegate) [delegate webView:webView decidePolicyForNavigationAction:action decisionHandler:decide];
+    else decide(WKNavigationActionPolicyCancel);
+}
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)response
+    decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
+    if (!response.forMainFrame && otto_is_data(response.response.URL) && !response.canShowMIMEType) {
+        decide(WKNavigationResponsePolicyCancel);
+        return;
+    }
+    id<WKNavigationDelegate> delegate = self.downstream;
+    if ([delegate respondsToSelector:_cmd]) [delegate webView:webView decidePolicyForNavigationResponse:response decisionHandler:decide];
+    else decide(WKNavigationResponsePolicyAllow);
+}
+@end
+
+static char remoteDownloadsKey;
+void otto_remote_downloads(void *ptr) {
+    WKWebView *view = (__bridge WKWebView *)ptr;
+    OttoRemoteDownloads *policy = [OttoRemoteDownloads new];
+    policy.downstream = view.navigationDelegate;
+    objc_setAssociatedObject(view, &remoteDownloadsKey, policy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    view.navigationDelegate = policy;
+}

@@ -89,7 +89,7 @@ routine's times are in its timezone; omitted, that is this Mac's timezone
 The scheduler (60s tick, `crates/otto-assistant/src/personal_agents_scheduler.rs`)
 fires due schedules; the engine (`personal_agents_engine.rs`) runs each as a
 **fresh Threads thread** on the structured runtime when the agent's provider is
-one Threads drives (`claude`, `codex`, `gemini`, `grok`, `opencode`, `pi`, `muse` —
+one Threads drives (`claude`, `codex`, `agy`, `grok`, `opencode`, `pi`, `muse` —
 `personal_agent_threads.rs`): the thread is created in the agent's cwd with the
 pinned model and the run's server-owned meta (`personal_agent = <id>`,
 `run_id`, `read_only`, `browser`, `agent_mode` — the same confinement a
@@ -405,7 +405,7 @@ room.
 **Can act as me in Slack** (Autonomy tab, owner only, default off): which of
 the owner's connected Slack workspaces (Settings → Channels → *Act as me in
 Slack*) the agent may use the as-you Slack tools in — read DMs, search, post
-(asks unless you allow that account and channel in MCP) and mark unread. Stored as `slack_as_me_teams` in
+(asks unless you allow it for a channel or everywhere in MCP) and mark unread. Stored as `slack_as_me_teams` in
 the autonomy config, set via `PUT /personal-agents/{id}/slack-as-me` from a
 person's credential only (an agent can't grant itself). Without it every
 `as=user` Slack call from the agent's sessions is refused (403). The *Slack
@@ -549,8 +549,8 @@ the agent's Runs tab. A clean run ends the streak.
   `PATCH /personal-agents/routines/{id}` from an agent token) on a routine that
   ALREADY posts outside the chat is judged against its stored destination:
   any change other than a pause needs the owner's approval card.
-- **400 "gemini can't load a persona for one launch …"** — a personal agent
-  runs on Claude, Codex, agy, Grok, opencode or pi only: Gemini, Muse and custom CLIs
+- **400 "muse can't load a persona for one launch …"** — a personal agent
+  runs on Claude, Codex, agy, Grok, opencode or pi only: Muse and custom CLIs
   have no per-launch context file, so they would run without the persona. The
   editor only offers the supported providers and explains a saved other one.
 - **403 "This agent runs as its owner; only the owner or a workspace admin can

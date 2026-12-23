@@ -640,10 +640,14 @@ pub fn coerce_scalar(v: &Value) -> Value {
 /// The inference behind [`coerce_scalar`]; `None` keeps the text. Digit
 /// strings a number would change stay text: a leading zero (`007`, zip codes),
 /// a leading `+` (phone numbers) and an integer too long for i64 (ids).
+///
+/// Empty and whitespace-only text stays text: the delimited parser already
+/// turns a truly empty (unquoted) cell into `Null`, so a `String` reaching
+/// here was written as `""` / `"  "` and must round-trip as a string (M1).
 fn infer_scalar(s: &str) -> Option<Value> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Some(Value::Null);
+        return None;
     }
     if trimmed.eq_ignore_ascii_case("true") {
         return Some(Value::Bool(true));
@@ -1026,8 +1030,9 @@ mod tests {
         assert_eq!(coerce_scalar(&json!("2.5")), json!(2.5));
         assert_eq!(coerce_scalar(&json!("true")), json!(true));
         assert_eq!(coerce_scalar(&json!("FALSE")), json!(false));
-        assert_eq!(coerce_scalar(&json!("")), json!(null));
-        assert_eq!(coerce_scalar(&json!("   ")), json!(null));
+        // Empty / whitespace-only text is a value, not a missing cell (M1).
+        assert_eq!(coerce_scalar(&json!("")), json!(""));
+        assert_eq!(coerce_scalar(&json!("   ")), json!("   "));
         // Non-numeric / non-bool text stays a string.
         assert_eq!(coerce_scalar(&json!("Ada")), json!("Ada"));
         // Digit strings a number would change stay text (C-399).
@@ -1048,7 +1053,7 @@ mod tests {
         // The in-place pass applies the same rules.
         let mut rows = vec![vec![json!("007"), json!("42"), json!("")]];
         coerce_rows_in_place(&mut rows);
-        assert_eq!(rows[0], vec![json!("007"), json!(42), json!(null)]);
+        assert_eq!(rows[0], vec![json!("007"), json!(42), json!("")]);
     }
 
     #[test]
@@ -1232,6 +1237,19 @@ mod tests {
         assert_eq!(dropped, vec!["TOTAL"]);
         assert_eq!(p.columns, vec!["id", "total"]);
         assert_eq!(p.rows, vec![vec![json!("1"), json!("7")]]);
+    }
+
+    #[test]
+    fn mongo_delimited_import_keeps_quoted_empty_and_blank_strings() {
+        let mut p = parse_rows(ImportFormat::Csv, b"a,b,c,d\n\"\",\"  \",,7\n").unwrap();
+        coerce_rows_in_place(&mut p.rows);
+        assert_eq!(
+            p.rows[0],
+            vec![json!(""), json!("  "), json!(null), json!(7)]
+        );
+        let mut t = parse_rows(ImportFormat::Tsv, b"a\tb\n\t \n").unwrap();
+        coerce_rows_in_place(&mut t.rows);
+        assert_eq!(t.rows[0], vec![json!(null), json!(" ")]);
     }
 
     #[test]

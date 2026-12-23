@@ -32,6 +32,11 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import { cueSource } from '../../lib/liveCues';
+  import { keepIfSame } from '../../lib/quietRead';
+  import { usePageActive } from '../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import SkillDetail, { type DetailTab } from './SkillDetail.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -42,6 +47,7 @@
     categoryCounts,
     filterGroups,
     groupSkills,
+    changedBodies,
     namesNeedingBodies,
     sourceCounts,
     sourceLabel,
@@ -96,10 +102,13 @@
     }
   }
 
-  async function loadAll(targets: CatalogSource[] = ALL_SOURCES): Promise<void> {
-    loadError = null;
-    failedSources = failedSources.filter((s) => !targets.includes(s));
-    syncLoadStatus();
+  /** `quiet`: a refresh nobody asked for. A failed read keeps what is listed. */
+  async function loadAll(targets: CatalogSource[] = ALL_SOURCES, quiet = false): Promise<void> {
+    if (!quiet) {
+      loadError = null;
+      failedSources = failedSources.filter((s) => !targets.includes(s));
+      syncLoadStatus();
+    }
     // On a cold return, a faster bundled response must not pick its first
     // skill and overwrite a saved library or provider selection.
     const restoring = loading && !!recallSelection('skills-lab');
@@ -110,25 +119,26 @@
         if (src === 'library') {
           const v = await skillLabApi.listLibrary();
           if (seq !== sourceSeq[src]) return;
-          library = v;
-          skillsLabState.browser.library = v;
+          library = keepIfSame(library, v);
+          skillsLabState.browser.library = library;
         } else if (src === 'bundled') {
           const v = await skillLabApi.listBundled();
           if (seq !== sourceSeq[src]) return;
-          bundled = v;
-          skillsLabState.browser.bundled = v;
+          bundled = keepIfSame(bundled, v);
+          skillsLabState.browser.bundled = bundled;
         } else {
           const v = await skillLabApi.listProvider();
           if (seq !== sourceSeq[src]) return;
-          providerSkills = v;
-          skillsLabState.browser.providerSkills = v;
+          providerSkills = keepIfSame(providerSkills, v);
+          skillsLabState.browser.providerSkills = providerSkills;
         }
+        if (quiet) failedSources = failedSources.filter((s) => s !== src);
         if (!restoring) {
           skillsLabState.browser.loaded = true;
           loading = false;
         }
       } catch (e) {
-        if (seq !== sourceSeq[src]) return;
+        if (seq !== sourceSeq[src] || quiet) return;
         sourceErrorMsg = { ...sourceErrorMsg, [src]: loadErrorText(e) };
         if (!failedSources.includes(src)) failedSources = [...failedSources, src];
       } finally {
@@ -160,6 +170,28 @@
     started = true;
     void loadAll();
   });
+
+  // The library changed on another client: re-read it (this window's own writes reload above).
+  // A review's fix agent edits the skill's files itself, so its review event counts too.
+  useResourceSync({ kinds: ['skill'], source: cueSource({ skill_review_updated: 'skill' }), ignoreOwn: true, refetch: () => syncSkills(ALL_SOURCES) });
+
+  // The agents' own skill folders change on disk (a CLI, an editor, an agent)
+  // and nothing announces that: re-read them while this list is showing.
+  const isPageActive = usePageActive();
+  $effect(() => {
+    const poll = pagePollWhileVisible(() => syncSkills(['provider']), { ms: 15_000, immediate: false }, isPageActive);
+    return () => poll.stop();
+  });
+  async function syncSkills(targets: CatalogSource[]): Promise<void> {
+    if (loading || !started) return;
+    const before = providerSkills;
+    await loadAll(targets, true);
+    const stale = new Set(changedBodies(before, providerSkills).filter((k) => k in bodies));
+    if (!stale.size) return;
+    for (const k of stale) inflight.delete(k);
+    bodies = Object.fromEntries(Object.entries(bodies).filter(([k]) => !stale.has(k)));
+    skillsLabState.browser.bodies = bodies;
+  }
 
   const groups = $derived(groupSkills(library, bundled, providerSkills, bodies));
 
@@ -288,7 +320,15 @@
     skillsLabState.browser.detailTab = tab;
   });
   let phoneDetail = $state(false);
-  const selected = $derived(groups.find((g) => g.name === selName) ?? null);
+  /** The open skill as last listed: it stays while its editor holds unsaved
+   *  text, even when that copy was deleted in another window. */
+  let held: SkillGroup | null = null;
+  const selected = $derived.by(() => {
+    const now = groups.find((g) => g.name === selName) ?? null;
+    if (editorDirty && held?.name === selName && !now?.variants.some((v) => v.source === selSource)) return held;
+    return (held = now);
+  });
+  const selectedGone = $derived(!!selected && !groups.includes(selected));
   /** Phone: back from the detail to the list (the page header's ‹ Skills). */
   async function back(): Promise<void> {
     if (!(await confirmLeave())) return;
@@ -324,7 +364,7 @@
   }
   // Open on the last-viewed skill, else the first one listed.
   $effect(() => {
-    if (loading || groups.length === 0) return;
+    if (loading || groups.length === 0 || editorDirty) return;
     if (selName && groups.some((g) => g.name === selName)) return;
     const last = recallSelection('skills-lab');
     const g = (last && groups.find((x) => x.name === last)) || shown[0] || groups[0];
@@ -580,6 +620,7 @@
         <SkillDetail
           group={selected}
           source={selSource}
+          gone={selectedGone}
           {tab}
           wsId={ws.currentId ?? ''}
           libraryBody={library.find((l) => l.name === selected.name)?.body}

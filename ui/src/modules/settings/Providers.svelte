@@ -28,7 +28,7 @@
   import { providerCatalog } from './providerCatalog.svelte';
   import { harnessLabel } from '../../lib/providers';
   import { plural } from '../../lib/plural';
-  import { toastError } from '../../lib/toastError';
+  import { toastError } from '../../lib/toastError'; import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { formToProvider, joinArgs, providerToForm, type ProviderDef } from './providerForm';
   import { BUILTIN_PROVIDER_UPDATES } from '../../lib/providerRegistry';
 
@@ -39,12 +39,7 @@
     reload_sessions: boolean;
   }
 
-  const AUTO_UPDATE_DEFAULTS: CliAutoUpdate = {
-    enabled: true,
-    time_of_day: '03:00',
-    use_utc: true,
-    reload_sessions: true,
-  };
+  const AUTO_UPDATE_DEFAULTS: CliAutoUpdate = { enabled: true, time_of_day: '03:00', use_utc: true, reload_sessions: true };
 
   // Built-in providers with their default update commands (the shared registry).
   const BUILTINS = BUILTIN_PROVIDER_UPDATES;
@@ -133,9 +128,24 @@
     else loading = false;
   });
 
-  async function loadSettings(): Promise<void> {
+  // Saved from another window or device, or by the nightly CLI update: re-read
+  // quietly, the CLI versions and lists in /meta too. Under an open form or a
+  // save here the settings wait until it ends.
+  let missed = $state(false);
+  function held(): boolean { return formOpen || saving || savingAuto || savingSkip; }
+  async function follow(): Promise<void> {
+    const meta = auth.followMeta();
+    if (held()) missed = true;
+    else if (auth.isRoot) await loadSettings(true);
+    await meta;
+  }
+  useResourceSync({ kinds: ['settings'], refetch: follow });
+  $effect(() => { if (missed && !held()) { missed = false; if (auth.isRoot) void loadSettings(true); } });
+
+  async function loadSettings(background = false): Promise<void> {
+    const quiet = background && !loading;
     const seq = ++settingsLoadSeq;
-    loading = true; loadError = '';
+    if (!quiet) { loading = true; loadError = ''; }
     try {
       const next = await api.get<Record<string, unknown>>('/settings');
       if (destroyed || seq !== settingsLoadSeq) return;
@@ -147,8 +157,9 @@
       lastRun = (allSettings['cli_auto_update_last_run'] as string | undefined) ?? null;
       skipPermissions = (allSettings['agent_skip_permissions'] as boolean | undefined) ?? true;
       draftModel = (allSettings['pr_draft_model'] as string | undefined) ?? '';
+      loadError = '';
     } catch (e) {
-      if (!destroyed && seq === settingsLoadSeq) loadError = loadErrorText(e);
+      if (!destroyed && !quiet && seq === settingsLoadSeq) loadError = loadErrorText(e);
     } finally {
       if (!destroyed && seq === settingsLoadSeq) loading = false;
     }
@@ -299,10 +310,7 @@
         cli_auto_update: { ...autoUpdate },
       });
       allSettings.cli_auto_update = saved.cli_auto_update;
-      autoUpdate = {
-        ...AUTO_UPDATE_DEFAULTS,
-        ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}),
-      };
+      autoUpdate = { ...AUTO_UPDATE_DEFAULTS, ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}) };
       toasts.success(
         autoUpdate.enabled ? 'Automatic updates on' : 'Automatic updates off',
         autoUpdate.enabled ? `Daily at ${autoUpdate.time_of_day} ${autoUpdate.use_utc ? 'UTC' : 'local time'}` : undefined,
@@ -310,10 +318,7 @@
     } catch (e) {
       toasts.error('Couldn’t save automatic updates', settingsSaveErrorText(e, loadErrorText));
       // Re-read so the controls never show a schedule that isn't saved.
-      autoUpdate = {
-        ...AUTO_UPDATE_DEFAULTS,
-        ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}),
-      };
+      autoUpdate = { ...AUTO_UPDATE_DEFAULTS, ...((allSettings['cli_auto_update'] as Partial<CliAutoUpdate> | undefined) ?? {}) };
     } finally {
       savingAuto = false;
     }
@@ -402,7 +407,7 @@
     <div class="catalog-status" data-testid={`catalog-${provider}`}>
       <span>
         {harnessLabel(provider)} · {plural(entry?.models.length ?? 0, 'model')} · {entry?.fetched_at ? `Updated ${rel(entry.fetched_at)}` : 'Never refreshed'}
-        {#if entry?.stale || error}<span class="field-err"> · Stale{error ? ` · ${error}` : ''}</span>{/if}
+        {#if entry?.stale || error}<span class="field-err">{' · '}Stale{error ? ` · ${error}` : ''}</span>{/if}
       </span>
       <button type="button" class="btn small" disabled={refreshingModels !== null || catalogLoading} onclick={() => refreshModels(provider)}>
         {refreshingModels === provider ? 'Refreshing…' : entry?.stale || error ? 'Refresh this catalog' : 'Refresh models'}
@@ -451,14 +456,14 @@
           onchange={saveDefaultProvider}
           disabled={saving}
         >
-          <option value="">Auto (claude)</option>
+          <option value="">Auto (Claude Code)</option>
           {#each providers as p (p)}
-            <option value={p}>{p}</option>
+            <option value={p}>{harnessLabel(p)}</option>
           {/each}
           <!-- A saved default that's since been removed, renamed or hidden:
                without its own option the select showed “Auto” for it. -->
           {#if defaultProvider !== '' && !providers.includes(defaultProvider)}
-            <option value={defaultProvider}>{defaultProvider} (unavailable)</option>
+            <option value={defaultProvider}>{harnessLabel(defaultProvider)} (unavailable)</option>
           {/if}
         </select>
         {@render catalogHealth(selected)}
@@ -474,7 +479,7 @@
         <span class="hint">
           Only for drafting a PR title/description or a commit message from a diff — a short job that blocks the
           dialog you’re looking at, so it doesn’t inherit the agent’s model and skips MCP servers and tools. Raise
-          it if drafts come out thin.
+          it if drafts come out thin. Needs the Claude Code CLI.
         </span>
       </div>
     </SettingsGroup>

@@ -791,7 +791,22 @@ async fn patching_secret_env_preserves_omitted_secret_headers() {
     };
     let app = otto_mcp::api_router(Arc::new(context))
         .layer(axum::Extension(otto_core::auth::AuthUser(user)));
-    for env in [serde_json::json!({"NEW":"new"}), serde_json::json!({})] {
+    // Secret maps merge per key (EC-01): a set adds or rotates its own keys
+    // and keeps the rest; only an explicit removal deletes a stored key.
+    for (patch, env) in [
+        (
+            serde_json::json!({"secret_env":{"NEW":"new"}}),
+            serde_json::json!({"NEW":"new", "OLD":"old"}),
+        ),
+        (
+            serde_json::json!({"secret_env":{}}),
+            serde_json::json!({"NEW":"new", "OLD":"old"}),
+        ),
+        (
+            serde_json::json!({"remove_secret_env":["OLD"]}),
+            serde_json::json!({"NEW":"new"}),
+        ),
+    ] {
         let response = app
             .clone()
             .oneshot(
@@ -799,9 +814,7 @@ async fn patching_secret_env_preserves_omitted_secret_headers() {
                     .method("PATCH")
                     .uri(format!("/mcp/servers/{}", server.id))
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from(
-                        serde_json::json!({"secret_env":env}).to_string(),
-                    ))
+                    .body(axum::body::Body::from(patch.to_string()))
                     .unwrap(),
             )
             .await
@@ -815,7 +828,7 @@ async fn patching_secret_env_preserves_omitted_secret_headers() {
         );
         assert_eq!(
             saved["env"], env,
-            "an explicitly supplied map replaces only that map"
+            "a secret patch changes only the keys it names"
         );
         assert_eq!(
             svc.registry()

@@ -23,6 +23,7 @@
   import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import FolderPicker from '../../lib/components/FolderPicker.svelte';
   import { TableWindow } from '../../lib/tableWindow.svelte';
+  import { followFolder } from './sftpFollow.svelte';
   import { onDestroy, tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../lib/api/client';
@@ -41,6 +42,7 @@
     TRANSFER_STATUS,
     uploadWithOverwrite,
     WRITE_DENIED,
+    SORT_COLS,
     type SortCol,
   } from './sftpBrowserHelpers';
 
@@ -182,12 +184,6 @@
       goUp();
     }
   }
-  const SORT_COLS: { col: SortCol; label: string; cls: string }[] = [
-    { col: 'name', label: 'Name', cls: 'name' },
-    { col: 'size', label: 'Size', cls: 'size' },
-    { col: 'mtime', label: 'Modified', cls: 'mtime' },
-    { col: 'perms', label: 'Perms', cls: 'perms mono' },
-  ];
   function onListFocus(e: FocusEvent): void {
     if (e.target === listRowsEl && !selectedName && shownEntries.length > 0) {
       selectedName = shownEntries[0].name;
@@ -259,12 +255,14 @@
       '.sftp-row.entry',
     ),
   );
-  // A new directory (or filter) starts at the top.
+  // A new directory (or filter) starts at the top; the same one read again
+  // stays where the reader is.
   $effect(() => {
-    void view.entries;
+    void view.cwd;
     void query;
     tw.reset(listEl);
   });
+  followFolder(() => conn.id, () => !(viewing || downloadFor || uploadOpen || pathEditOpen || Object.values(busy).some(Boolean) || !targetCurrent()), () => listEl);
 
   // Initial load: resolve the last remembered dir (if any) or remote home dir.
   $effect(() => {

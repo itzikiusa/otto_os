@@ -20,7 +20,7 @@ export interface FsBrowse {
   truncated?: boolean;
 }
 
-/** `GET /fs/stat` — one path's existence and kind, without a listing. */
+/** `GET /fs/stat` — one path's existence, kind and (a file) version, without a listing. */
 export interface FsStat {
   /** Whether the path exists on disk (always `true` unless `allow_missing=1`). */
   exists?: boolean;
@@ -29,6 +29,9 @@ export interface FsStat {
   is_dir: boolean;
   /** True when the directory is itself a git repo. */
   is_git_repo: boolean;
+  /** Opaque: another value once the file was written. Files only; absent on
+   *  older daemons. */
+  version?: string | null;
 }
 
 /** `POST /fs/resolve` — batched path verification for terminal/chat links. */

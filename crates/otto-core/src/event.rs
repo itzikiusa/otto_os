@@ -10,6 +10,50 @@ use std::sync::Arc;
 /// "unknown" (`paths: None`).
 pub const REPO_CHANGED_MAX_PATHS: usize = 64;
 
+/// What a `resource_changed` write did. `deleted` = DELETE; `created` = a
+/// POST to a collection route (no object id in the path); else `updated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceOp {
+    Created,
+    Updated,
+    Deleted,
+}
+
+impl Event {
+    /// The cue for a listed object the daemon itself wrote (a job that ended,
+    /// a change a watcher brought in): the workspace's viewers re-read it.
+    /// A write through the API needs none — its route sends one.
+    pub fn resource_updated(kind: &str, workspace_id: &Id, id: &Id) -> Self {
+        Self::resource_cue(kind, Some(workspace_id.clone()), Some(id.clone()))
+    }
+
+    /// [`Event::resource_updated`] for a change that has no id to name, or no
+    /// workspace either: then it reaches everyone and must name neither.
+    pub fn resource_cue(kind: &str, workspace_id: Option<Id>, id: Option<Id>) -> Self {
+        Event::ResourceChanged {
+            kind: kind.into(),
+            op: ResourceOp::Updated,
+            workspace_id,
+            id,
+            user_id: None,
+            origin: None,
+        }
+    }
+
+    /// The same cue for one person's windows only.
+    pub fn resource_cue_for(kind: &str, owner: Id) -> Self {
+        Event::ResourceChanged {
+            kind: kind.into(),
+            op: ResourceOp::Updated,
+            workspace_id: None,
+            id: None,
+            user_id: Some(owner),
+            origin: None,
+        }
+    }
+}
+
 /// Daemon-wide event. Serialized as JSON with a `type` tag, one per WS message.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -49,15 +93,32 @@ pub enum Event {
         #[serde(default)]
         owner_id: Id,
     },
+    /// How many child agents keep a session Working after its own turn ended
+    /// (background agents, teammates and the agents those started). Sent when
+    /// the number changes; `0` when they are done, or when the session works or
+    /// waits for its own reasons. `waits_for_command`: the same for a command
+    /// of its own, which an Antigravity session goes on after.
+    SessionAgents {
+        session_id: Id,
+        workspace_id: Id,
+        working_agents: usize,
+        #[serde(default)]
+        waits_for_command: bool,
+    },
     /// An agent changed its attention state: `"turn_end"` (confirmed idle),
-    /// `"prompt"` (a permission / question notice), or `"prompt_open"` /
-    /// `"prompt_closed"` (state of a visible PTY dialog). Sent whatever the
-    /// notification settings say: it drives the SPA's "needs you" flag, while
-    /// the `session_events` setting only gates the persisted notice.
+    /// `"prompt"` (a permission / question notice), `"prompt_open"` /
+    /// `"prompt_closed"` (state of a visible PTY dialog), or
+    /// `"question_open"` / `"question_closed"` (the agent ended its turn with
+    /// a question). Sent whatever the notification settings say: it drives the
+    /// SPA's "needs you" flag, while the `session_events` setting only gates
+    /// the persisted notice.
     SessionAttention {
         session_id: Id,
         workspace_id: Id,
         reason: String,
+        /// The question (`"question_open"` only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     /// Free-form notice surfaced as a toast/notification.
     /// `level` is one of "info" | "warn" | "error".
@@ -625,6 +686,17 @@ pub enum Event {
         kind: String,
         payload: serde_json::Value,
     },
+    /// A workspace's Factory work item changed (`rev` bumped), or it was
+    /// archived (`deleted`). Clients refetch the item. Workspace scoped,
+    /// same visibility as `ThreadFlowUpdated`.
+    FactoryItemUpdated {
+        workspace_id: Id,
+        item_id: Id,
+        rev: u64,
+        /// The item's state after the change (`FactoryItemSummary.state`).
+        state: String,
+        deleted: bool,
+    },
     /// Structured agent runtime: one normalized event of a runtime session
     /// (`otto_core::agent_runtime`). High-rate (token deltas) — published on
     /// the streaming path. Session-family scoped; the owner rides the event
@@ -703,6 +775,26 @@ pub enum Event {
     /// changed. A cue only (no data): clients refetch
     /// `GET /workspaces/{id}/connections` and its sections.
     ConnectionsChanged {},
+    /// A listed object changed: a successful write on one of the routes
+    /// `otto_sessions::live_resources::RESOURCE_RULES` names for `kind`
+    /// (`workspace`, `repo`, `jenkins_controller`, …). A cue only (ids, never
+    /// names or contents): clients refetch that kind's list. `workspace_id` +
+    /// `id` only when the route is under `/workspaces/{id}/…` (then delivered
+    /// to that workspace's viewers) or `user_id` is set (the actor's own
+    /// windows); otherwise every client gets an id-less cue. `origin` echoes
+    /// the writer's `X-Otto-Origin` window token.
+    ResourceChanged {
+        kind: String,
+        op: ResourceOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_id: Option<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+    },
     /// The caller's notice list changed without a new notice (mark-read,
     /// read-all, dismiss, clear). Owner-only; clients refetch
     /// `GET /notifications` (the tray's "needs you" glyph).
@@ -711,11 +803,14 @@ pub enum Event {
     /// window has expanded (`POST /ide/fs/watch`, `otto-ide` `fs_watch.rs`):
     /// a terminal, an agent, git or any other program changed the project on
     /// disk. `dirs` are absolute, spelled as that window registered them; the
-    /// window `client_id` re-lists them. Debounced per project root; owner-only.
+    /// window `client_id` re-lists them. `files` are the files that window
+    /// shows whose content changed. Debounced per project root; owner-only.
     IdeFsChanged {
         user_id: Id,
         client_id: String,
         dirs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
     },
     /// A DB Watch (`otto-ide` `db_watch/watch.rs`) took checkpoint `seq`
     /// (`reason`: start / stop / run_end / session_end / manual). A cue only:
@@ -754,6 +849,16 @@ pub enum Event {
 }
 
 impl Event {
+    /// A [`Event::SessionAttention`] that carries no question.
+    pub fn attention(session_id: &Id, workspace_id: &Id, reason: &str) -> Self {
+        Event::SessionAttention {
+            session_id: session_id.clone(),
+            workspace_id: workspace_id.clone(),
+            reason: reason.to_string(),
+            text: None,
+        }
+    }
+
     /// High-rate variants only WebSocket clients consume (perf2/03 N6):
     /// producers publish them with `otto_server::ws_fanout::publish_stream`,
     /// which skips the internal bus and its ~13 subscribers.
@@ -777,6 +882,7 @@ impl Event {
             Event::SessionMetaUpdated { .. } => "session_meta_updated",
             Event::SessionRenamed { .. } => "session_renamed",
             Event::SessionRemoved { .. } => "session_removed",
+            Event::SessionAgents { .. } => "session_agents",
             Event::SessionAttention { .. } => "session_attention",
             Event::Notice { .. } => "notice",
             Event::Notification { .. } => "notification",
@@ -832,6 +938,7 @@ impl Event {
             Event::TranscriptLive { .. } => "transcript_live",
             Event::ArtifactAdded { .. } => "artifact_added",
             Event::ThreadFlowUpdated { .. } => "thread_flow_updated",
+            Event::FactoryItemUpdated { .. } => "factory_item_updated",
             Event::AgentRuntimeEvent { .. } => "agent_runtime_event",
             Event::K8sMonitorCycle { .. } => "k8s_monitor_cycle",
             Event::UiControlRequested { .. } => "ui_control_requested",
@@ -839,6 +946,7 @@ impl Event {
             Event::McpApprovalChanged { .. } => "mcp_approval_changed",
             Event::ResourceAccessChanged { .. } => "resource_access_changed",
             Event::ConnectionsChanged { .. } => "connections_changed",
+            Event::ResourceChanged { .. } => "resource_changed",
             Event::NotificationsChanged { .. } => "notifications_changed",
             Event::IdeFsChanged { .. } => "ide_fs_changed",
             Event::IdeDbWatchCheckpoint { .. } => "ide_db_watch_checkpoint",
@@ -936,10 +1044,17 @@ mod tests {
                 workspace_id: "w".into(),
                 owner_id: "u".into(),
             },
+            Event::SessionAgents {
+                session_id: "s".into(),
+                workspace_id: "w".into(),
+                working_agents: 2,
+                waits_for_command: false,
+            },
             Event::SessionAttention {
                 session_id: "s".into(),
                 workspace_id: "w".into(),
                 reason: "prompt".into(),
+                text: None,
             },
             Event::Notice {
                 level: "info".into(),
@@ -978,10 +1093,19 @@ mod tests {
                 user_id: "u".into(),
             },
             Event::ConnectionsChanged {},
+            Event::ResourceChanged {
+                kind: "repo".into(),
+                op: ResourceOp::Deleted,
+                workspace_id: Some("w".into()),
+                id: Some("r".into()),
+                user_id: None,
+                origin: None,
+            },
             Event::IdeFsChanged {
                 user_id: "u".into(),
                 client_id: "c".into(),
                 dirs: vec!["/p/src".into()],
+                files: vec![],
             },
             Event::IdeDbWatchCheckpoint {
                 user_id: "u".into(),

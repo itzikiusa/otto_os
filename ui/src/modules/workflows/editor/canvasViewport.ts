@@ -155,3 +155,26 @@ export function computeForbiddenTargets(
   }
   return forbidden;
 }
+
+/** Arrow-key travel between cards (a focused card, not the canvas): Up/Down
+ *  to the nearest card in the row above/below, Left/Right along the row. The
+ *  "Not connected" row is the last row. Null at an edge. */
+export function neighbourNode(
+  layout: { layers: readonly string[][]; loose: readonly string[]; pos: Record<string, { x: number; y: number }> },
+  id: string,
+  key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight',
+): string | null {
+  const rows = layout.loose.length ? [...layout.layers, layout.loose] : layout.layers;
+  const r = rows.findIndex((row) => row.includes(id));
+  if (r < 0) return null;
+  const row = rows[r];
+  const i = row.indexOf(id);
+  if (key === 'ArrowLeft') return row[i - 1] ?? null;
+  if (key === 'ArrowRight') return row[i + 1] ?? null;
+  const next = rows[key === 'ArrowUp' ? r - 1 : r + 1];
+  if (!next?.length) return null;
+  const x = layout.pos[id]?.x ?? 0;
+  let best = next[0];
+  for (const c of next) if (Math.abs((layout.pos[c]?.x ?? 0) - x) < Math.abs((layout.pos[best]?.x ?? 0) - x)) best = c;
+  return best;
+}

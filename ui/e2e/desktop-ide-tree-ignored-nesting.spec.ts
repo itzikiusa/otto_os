@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // Project tree, GoLand-style, on a seeded copy of a Go repo's shape (sinatra-common-go):
 // git-ignored files are dimmed and announced; go.sum nests under go.mod, the filter still
@@ -28,6 +29,7 @@ async function bootIde(page: Page, file?: string): Promise<void> {
   const q = `root=${encodeURIComponent(root)}${file ? `&file=${encodeURIComponent(join(root, file))}` : ''}`;
   await page.goto(`/#/ide?${q}`);
   await expect(page.locator('.shell')).toBeVisible({ timeout: 20_000 });
+  await expandTreeRoot(page, root);
 }
 
 const row = (page: Page, name: string) => page.locator(`[data-tree-key="${join(root, name)}"]`);
@@ -114,6 +116,9 @@ test.describe('Desktop IDE tree: ignored files + file nesting', () => {
   test('opening go.sum reveals it under go.mod', async ({ page }) => {
     await bootIde(page, 'go.sum');
     await expect(page.locator('.ide-tab').first()).toBeVisible({ timeout: 20_000 });
+    // The tree follows the open file only when asked to (off by default).
+    await page.getByTestId('ide-project-tree-more').click();
+    await page.getByRole('menuitemcheckbox', { name: 'Always select opened file', exact: true }).click();
     const sum = row(page, 'go.sum');
     await expect(sum).toBeVisible();
     await expect(sum).toHaveAttribute('aria-selected', 'true');

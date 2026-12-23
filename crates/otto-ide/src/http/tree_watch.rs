@@ -21,12 +21,20 @@ pub struct IdeFsWatchReq {
     pub roots: Vec<String>,
     #[serde(default)]
     pub dirs: Vec<String>,
+    /// Files an editor shows (absolute); at most [`MAX_FILES`] are followed.
+    #[serde(default)]
+    pub files: Vec<String>,
 }
+
+/// An editor shows one or two files at a time.
+const MAX_FILES: usize = 64;
 
 #[derive(Debug, Serialize)]
 pub struct IdeFsWatchResp {
     /// The requested roots that now have a live watcher.
     pub watched: Vec<String>,
+    /// The requested files whose changes are announced (`ide_fs_changed` `files`).
+    pub files: Vec<String>,
 }
 
 pub(super) async fn fs_watch(
@@ -35,7 +43,10 @@ pub(super) async fn fs_watch(
     Json(req): Json<IdeFsWatchReq>,
 ) -> ApiResult<Json<IdeFsWatchResp>> {
     let Some(events) = ctx.events().cloned() else {
-        return Ok(Json(IdeFsWatchResp { watched: vec![] }));
+        return Ok(Json(IdeFsWatchResp {
+            watched: vec![],
+            files: vec![],
+        }));
     };
     // Each root goes through lightweight local authorization + canonicalization
     // (skipping unused SDK/go.work discovery); roots the caller may not read are not watched.
@@ -53,7 +64,7 @@ pub(super) async fn fs_watch(
     }
     let is_root = otto_core::auth::root_authority(&user);
     let ide = ctx.ide().clone();
-    let watched = tokio::task::spawn_blocking(move || {
+    let leased = tokio::task::spawn_blocking(move || {
         let roots: Vec<(String, PathBuf)> = authorized_roots
             .into_iter()
             .filter_map(|raw| {
@@ -61,10 +72,14 @@ pub(super) async fn fs_watch(
                 Some((raw, canon))
             })
             .collect();
+        let files = &req.files[..req.files.len().min(MAX_FILES)];
         ide.fs_watch
-            .set_lease(&user.id, &req.client_id, roots, &req.dirs, events)
+            .set_lease(&user.id, &req.client_id, roots, &req.dirs, files, events)
     })
     .await
     .map_err(|e| otto_core::Error::Internal(format!("fs watch: {e}")))?;
-    Ok(Json(IdeFsWatchResp { watched }))
+    Ok(Json(IdeFsWatchResp {
+        watched: leased.watched,
+        files: leased.files,
+    }))
 }

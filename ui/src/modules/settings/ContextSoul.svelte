@@ -27,13 +27,15 @@
   } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import ContextPreview from '../agents/ContextPreview.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { openMemoryReview } from './memoryReview/openMemoryReview';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   // ---------------------------------------------------------------------------
   // State
@@ -62,11 +64,11 @@
 
   const wsId = $derived(ws.currentId);
 
-  // Matches otto_context::materialize::delivers_context. Gemini and Muse
-  // instead have a separate opt-in for curated background text in Threads.
+  // Matches otto_context::materialize::delivers_context. Muse
+  // instead has a separate opt-in for curated background text in Threads.
   const MATERIALIZE_PROVIDERS = ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi'] as const;
-  const threadProviders = [['gemini', 'Gemini'], ['muse', 'Muse']] as const;
-  function setThreadContext(provider: 'gemini' | 'muse', enabled: boolean) {
+  const threadProviders = [['muse', 'Muse']] as const;
+  function setThreadContext(provider: 'muse', enabled: boolean) {
     if (!cfg) return;
     const next = new Set(cfg.thread_context_providers ?? []);
     if (enabled) next.add(provider);
@@ -148,8 +150,18 @@
   $effect(() => guardUnsaved(() => dirty && !!editing, { what: 'the workspace context' }));
   let loadError = $state('');
 
+  /** The saved version as the daemon sent it, to tell whether it changed. */
+  let savedJson = '';
+  /** Saved elsewhere while this form has unsaved edits. */
+  let newer = $state.raw<WorkspaceContextConfig | null>(null);
+
   function accept(value: WorkspaceContextConfig) {
-    cfg = { ...value, goal_md: value.goal_md ?? '', memory_md: value.memory_md ?? '', decisions_md: value.decisions_md ?? '', references: value.references ?? [], artifacts: value.artifacts ?? [], context_version: value.context_version ?? 0 };
+    savedJson = JSON.stringify(value);
+    newer = null;
+    cfg = { ...value, goal_md: value.goal_md ?? '', memory_md: value.memory_md ?? '', decisions_md: value.decisions_md ?? '', references: value.references ?? [], artifacts: value.artifacts ?? [], context_version: value.context_version ?? 0,
+      // The daemon refuses a provider that isn't offered here, and an older
+      // build stored one more (gemini): the next save drops it.
+      thread_context_providers: value.thread_context_providers?.filter((p) => threadProviders.some(([id]) => id === p)) };
     references = cfg.references.join('\n');
     artifacts = cfg.artifacts.join('\n');
     allSkills = cfg.skills === null;
@@ -192,7 +204,7 @@
 
   async function load(id: string): Promise<void> {
     const request = ++generation;
-    loading = true; saving = false; cfg = null; error = ''; loadError = '';
+    loading = true; saving = false; cfg = null; error = ''; loadError = ''; newer = null;
     skillsError = ''; soulsError = '';
     skillsLoading = false; soulsLoading = false; skills = []; souls = [];
     materializing = null;
@@ -214,6 +226,26 @@
       if (request === generation && wsId === id) loading = false;
     }
   }
+
+  /** The context or the library changed elsewhere: read them again with no
+   *  loading state. An untouched form takes the saved version; unsaved edits
+   *  stay, and the newer version is offered. */
+  async function refresh(): Promise<void> {
+    const id = wsId;
+    if (!id || loading || saving) return;
+    if (!cfg) return load(id);
+    const request = generation;
+    const [cfgRes, skillsRes, soulsRes] = await Promise.allSettled([
+      contextApi.getWorkspaceContext(id), contextApi.listSkills(), contextApi.listSouls(),
+    ]);
+    if (request !== generation || wsId !== id || saving) return;
+    if (skillsRes.status === 'fulfilled') { skills = skillsRes.value; skillsError = ''; }
+    if (soulsRes.status === 'fulfilled') { souls = soulsRes.value; soulsError = ''; }
+    if (cfgRes.status === 'rejected' || JSON.stringify(cfgRes.value) === savedJson) return;
+    if (dirty && editing) newer = cfgRes.value;
+    else accept(cfgRes.value);
+  }
+  useResourceSync({ kinds: ['workspace_context', 'skill'], workspaceId: () => wsId, refetch: refresh });
 
   // ---------------------------------------------------------------------------
   // Skill selection helpers
@@ -318,8 +350,9 @@
     {/snippet}
   </PageHeader>
   <PageBody width="readable" onrefresh={wsId && !dirty && !loading && !saving ? () => load(wsId!) : undefined}>
+  {#if newer}<SavedElsewhere what="The workspace context" disabled={saving} onshow={() => { if (newer) { accept(newer); error = ''; } }} />{/if}
   <WorkspaceScope />
-  <SectionIntro>Choose the context agents receive in this workspace. Gemini and Muse have separate sharing controls for Threads.</SectionIntro>
+  <SectionIntro>Choose the context agents receive in this workspace. Muse has a separate sharing control for Threads.</SectionIntro>
 
   <div class="form-note" role="status">
     {#if wsId && cfg}
@@ -422,7 +455,7 @@
       <SettingsGroup title="Project context">
         <div class="field">
           <label for="cs-goal">Goal</label>
-          <textarea dir="auto" id="cs-goal" class="input" rows={2} bind:value={cfg.goal_md} maxlength="32000" placeholder="Ship the v2 billing API by March"></textarea>
+          <textarea dir="auto" id="cs-goal" class="grow input" style:--min-rows={3} bind:value={cfg.goal_md} maxlength="32000" placeholder="Ship the v2 billing API by March"></textarea>
           <span class="hint">What this workspace is working toward.</span>
         </div>
         <!-- Extra context -->
@@ -430,8 +463,8 @@
           <label for="cs-extra">Shared instructions</label>
           <textarea dir="auto"
             id="cs-extra"
-            class="input mono"
-            rows={6}
+            class="grow input mono"
+            style:--min-rows={6} style:--max-rows={20}
             bind:value={cfg.extra_context_md}
             spellcheck="false"
             placeholder="Always run the tests before committing."
@@ -441,23 +474,23 @@
 
         <div class="field">
           <label for="cs-shared-memory">Workspace memory</label>
-          <textarea dir="auto" id="cs-shared-memory" class="input" rows={4} bind:value={cfg.memory_md} maxlength="32000" placeholder="The staging database is read-only."></textarea>
+          <textarea dir="auto" id="cs-shared-memory" class="grow input" style:--min-rows={5} style:--max-rows={20} bind:value={cfg.memory_md} maxlength="32000" placeholder="The staging database is read-only."></textarea>
           <span class="hint">Curated facts every session should know. <button type="button" class="btn small ghost" data-testid="cs-memory-review" onclick={() => { if (ws.currentId) void openMemoryReview(ws.currentId, ws.current?.name ?? 'this workspace'); }}>Review remembered material…</button></span>
         </div>
         <div class="field">
           <label for="cs-decisions">Decisions</label>
-          <textarea dir="auto" id="cs-decisions" class="input" rows={3} bind:value={cfg.decisions_md} maxlength="32000" placeholder="Use Postgres, not MySQL — the team already runs it."></textarea>
+          <textarea dir="auto" id="cs-decisions" class="grow input" style:--min-rows={5} style:--max-rows={20} bind:value={cfg.decisions_md} maxlength="32000" placeholder="Use Postgres, not MySQL — the team already runs it."></textarea>
           <span class="hint">Agreed decisions and their reasons.</span>
         </div>
         <div class="grid2">
           <div class="field">
             <label for="cs-references">References</label>
-            <textarea dir="ltr" id="cs-references" class="input mono" rows={3} bind:value={references} spellcheck="false" placeholder="docs/architecture.md"></textarea>
+            <textarea dir="ltr" id="cs-references" class="grow input mono" style:--min-rows={5} bind:value={references} spellcheck="false" placeholder={'docs/architecture.md\nhttps://wiki.example.com/payments'}></textarea>
             <span class="hint">Documents, Vault notes or repositories — one per line. Shared as text; listing a path does not read its contents.</span>
           </div>
           <div class="field">
             <label for="cs-artifacts">Artifacts</label>
-            <textarea dir="ltr" id="cs-artifacts" class="input mono" rows={3} bind:value={artifacts} spellcheck="false" placeholder="https://example.com/design-doc"></textarea>
+            <textarea dir="ltr" id="cs-artifacts" class="grow input mono" style:--min-rows={5} bind:value={artifacts} spellcheck="false" placeholder={'https://example.com/design-doc\nreports/2026-q1.pdf'}></textarea>
             <span class="hint">Links or paths to outputs — one per line.</span>
           </div>
         </div>
@@ -535,7 +568,7 @@
           <label for="cs-preview-prov">Preview for</label>
           <select id="cs-preview-prov" class="input" bind:value={previewProvider}>
             {#each providers as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>

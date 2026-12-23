@@ -140,7 +140,7 @@ Press Return or Space on a focused session link to open it.
 ## Tips and limits
 
 - Claude Code, Codex, Grok, Antigravity and Muse can supply usage through
-  their session records. Gemini, OpenCode and Pi report usage in structured
+  their session records. OpenCode and Pi report usage in structured
   Threads when available. Otto cannot measure their terminal sessions.
 - A missing provider row can mean usage was unavailable. Check the selected
   window and session scope before assuming no tokens were used.

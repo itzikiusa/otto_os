@@ -19,7 +19,7 @@ function load(router: { module?: string; parts?: string[] }, threads: { focusedS
     '../../../lib/stores/uiControl.svelte': { uiControl: { addSource: () => {} } },
     '../threadsStore.svelte': { threads }, '../../../lib/stores/runtimeDrafts.svelte': { runtimeDrafts: { forget: () => () => {} } },
     './childThreads': { inWatchedFamily: () => false, isEngineThread: () => false },
-    '../../../lib/providers': { isRuntimeProvider: (p: string) => ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi'].includes(p), RUNTIME_PROVIDERS: ['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi'] },
+    '../../../lib/providers': { isRuntimeProvider: (p: string) => ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi'].includes(p), RUNTIME_PROVIDERS: ['claude', 'codex', 'agy', 'grok', 'opencode', 'pi'] },
   });
   return { runtimeThreads, gets, waiting };
 }

@@ -1,21 +1,26 @@
 import { getCollator } from '../intlCache.ts';
 // Sidebar session order — the PURE half (no runes, no DOM) so `node --test`
-// can exercise it and the store file can re-export it. "Recent" is the list as
-// the store hands it over (no re-sort); "Manual" applies a persisted id order.
+// can exercise it and the store file can re-export it. "Fixed" (the default) is
+// newest created first and "Recent" follows activity (both sorted by the
+// inbox); "Manual" applies a persisted id order.
 import type { Id } from '../api/types';
 
-export type OrderMode = 'recent' | 'manual' | 'tokens';
+export type OrderMode = 'fixed' | 'recent' | 'manual' | 'tokens';
+export const ORDER_MODES: readonly OrderMode[] = ['fixed', 'recent', 'manual', 'tokens'];
 export const LS_SESSION_ORDER = 'otto_session_order_'; // + ws key → { mode, order: Id[] }
+/** The ws key of the All workspaces list: opening a row there switches the
+ *  current workspace, which must not bring another order with it. */
+export const ALL_WORKSPACES_ORDER = 'all';
 export const SESSION_COLLATOR = getCollator();
 
-/** Manual order: ids NOT in `order` (new sessions) go on TOP, newest `last_active_at` first (string compare — ISO);
- *  then the known ids in `order`'s sequence. Ids in `order` with no session are ignored. */
-export function applyOrder<T extends { id: Id; last_active_at: string }>(sessions: T[], order: Id[]): T[] {
+/** Manual order: ids NOT in `order` (new sessions) go on TOP, newest created first (string compare — ISO), so
+ *  activity never moves them; then the known ids in `order`'s sequence. Ids in `order` with no session are ignored. */
+export function applyOrder<T extends { id: Id; created_at: string }>(sessions: T[], order: Id[]): T[] {
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const known = new Set(order.filter((id) => byId.has(id)));
   const fresh = sessions
     .filter((s) => !known.has(s.id))
-    .sort((a, b) => SESSION_COLLATOR.compare(b.last_active_at, a.last_active_at));
+    .sort((a, b) => SESSION_COLLATOR.compare(b.created_at, a.created_at));
   const seen = new Set<Id>();
   const rest: T[] = [];
   for (const id of order) {

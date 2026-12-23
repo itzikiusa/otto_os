@@ -747,7 +747,9 @@
   }
   .csv-cell-textarea {
     block-size: auto;
-    min-block-size: 28px;
+    field-sizing: content;
+    min-block-size: 44px;
+    max-block-size: 240px;
     padding-block: 2px;
     resize: vertical;
   }

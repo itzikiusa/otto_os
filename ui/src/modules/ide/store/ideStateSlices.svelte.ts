@@ -382,13 +382,16 @@ export function syncAdditionalRootsFromEnvState(
   host: IdeTreeTabsHost,
   envRoots: string[],
   onChanged: () => void,
+  /** Folders removed from the project elsewhere. */
+  gone: string[] = [],
 ): void {
   const primary = normalizeRootPath(host.target.root);
   const seenKeys = new Set<string>(primary ? [canonicalRootKey(primary)] : []);
+  const goneKeys = new Set(gone.map((r) => canonicalRootKey(r)));
   const merged: string[] = [];
   for (let i = 0; i < host.additionalRoots.length; i++) {
     const k = canonicalRootKey(host.additionalRoots[i]);
-    if (k && !seenKeys.has(k)) {
+    if (k && !seenKeys.has(k) && !goneKeys.has(k)) {
       seenKeys.add(k);
       merged.push(host.additionalRoots[i]);
     }
@@ -404,11 +407,17 @@ export function syncAdditionalRootsFromEnvState(
     }
   }
   if (!changed) return;
+  const left = host.additionalRoots.filter((r) => goneKeys.has(canonicalRootKey(r)));
   host.additionalRoots = merged;
   saveAdditionalRootsLocal(host.target, merged);
   // Newly discovered additional roots start collapsed; only load listings for ones already open.
   const nextExp = { ...host.expandedDirs };
   let expChanged = false;
+  if (left.length) {
+    const inLeft = (dir: string): boolean => left.some((r) => dir === r || dir.startsWith(`${r}/`));
+    for (const dir of Object.keys(nextExp)) if (inLeft(dir)) { delete nextExp[dir]; expChanged = true; }
+    host.childrenByDir = Object.fromEntries(Object.entries(host.childrenByDir).filter(([dir]) => !inLeft(dir)));
+  }
   for (let i = 0; i < merged.length; i++) {
     if (nextExp[merged[i]] === undefined) {
       nextExp[merged[i]] = false;

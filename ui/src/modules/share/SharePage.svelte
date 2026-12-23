@@ -23,6 +23,7 @@
   import { getSharedSession, getShareWhoami, verifyShareOtp, extendShare } from '../../lib/api/share';
   import { forgetStoredShareToken, getShareToken } from '../../lib/router.svelte';
   import type { Session, SessionStatus } from '../../lib/api/types';
+  import { idleWord } from '../../lib/status';
   import { ApiError } from '../../lib/api/client';
   import { ui } from '../../lib/stores/ui.svelte';
 
@@ -227,23 +228,27 @@
     }
   });
 
-  // While attached, re-check access quietly (every minute, and when the tab
+  // While attached, re-check access quietly (every 15 s, and when the tab
   // comes back into focus): an OTP window that lapsed needs a fresh code, and
   // a revoked/expired link must say so — not leave a terminal that silently
-  // stopped updating.
+  // stopped updating. The answer is the session, so a new title comes with it
+  // (a guest has no event socket to hear of one).
   let termView = $state<{ reconnect: () => void } | null>(null);
-  async function recheckAccess(signal?: AbortSignal): Promise<void> {
+  async function recheckAccess(signal?: AbortSignal): Promise<boolean> {
     const t = token;
-    if (!t || viewState !== 'ok' || signal?.aborted) return;
+    if (!t || viewState !== 'ok' || signal?.aborted) return true;
     const id = sessionId;
     const seq = generation;
     try {
       // The link answers again: a terminal whose reconnects gave up during
       // a long daemon restart picks back up on its own (S14-303).
-      await withDeadline(getSharedSession(id, t), RECHECK_TIMEOUT_MS, signal);
-      if (!signal?.aborted && isCurrent(seq, id, t) && viewState === 'ok') termView?.reconnect();
+      const now = await withDeadline(getSharedSession(id, t), RECHECK_TIMEOUT_MS, signal);
+      if (signal?.aborted || !isCurrent(seq, id, t) || viewState !== 'ok') return true;
+      termView?.reconnect();
+      session = now;
+      return true;
     } catch (e: unknown) {
-      if (signal?.aborted || !isCurrent(seq, id, t) || viewState !== 'ok') return;
+      if (signal?.aborted || !isCurrent(seq, id, t) || viewState !== 'ok') return true;
       if (e instanceof ApiError && e.status === 403 && isOtpPending(e)) {
         otpReason = 'lapsed';
         extendSent = false;
@@ -259,7 +264,7 @@
         forgetStoredShareToken(id);
         viewState = 'error';
       }
-      // A network blip keeps the terminal (it reconnects on its own).
+      return false; // a network blip keeps the terminal (it reconnects on its own)
     }
   }
   $effect(() => {
@@ -267,7 +272,7 @@
     // Pause background rechecks while the tab is hidden; run one catch-up check on return.
     const poller = pollWhileVisible(
       (signal) => recheckAccess(signal),
-      { ms: 60_000, immediate: false },
+      { ms: 15_000, immediate: false, maxBackoff: 4 },
     );
     const onFocus = (): void => poller.now({ background: true });
     window.addEventListener('focus', onFocus);
@@ -366,13 +371,13 @@
   // says Editor (enforcement is in the daemon either way).
   let isViewer = $state(true);
 
-  const statusLabel: Record<SessionStatus, string> = {
+  const statusLabel: Record<SessionStatus, string> = $derived({
     running: 'Running',
     working: 'Working',
-    idle: 'Idle',
+    idle: idleWord(session?.status_source),
     exited: 'Ended',
     reconnectable: 'Disconnected',
-  };
+  });
 
   // Allow submitting OTP form via Enter key.
   function onOtpKeydown(e: KeyboardEvent): void {
@@ -618,7 +623,7 @@
     font-family: var(--font-mono);
     letter-spacing: 0.18em; /* ui-guards: allow — one-time-code digits spaced for reading back */
     padding: 10px 12px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-m);
     background: var(--surface-2);
     color: var(--text);

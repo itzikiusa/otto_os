@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkpoint, stillCurrent, workTarget, patchTotals, reportedTests, workEvidence, workState, workerCounts, type WorkRow, type Projection } from '../src/modules/agents/workEvidence.ts';
+import { checkpoint, stillCurrent, workTarget, patchTotals, reportedTests, workEvidence, workState, workWord, workerCounts, type WorkRow, type Projection } from '../src/modules/agents/workEvidence.ts';
 import { matchesEdit } from '../src/modules/agents/editReference.ts';
 import type { ProviderTurn, RuntimeSession, Turn, TurnItem } from '../src/lib/api/types.ts';
 
@@ -28,6 +28,14 @@ test('work state prioritizes closed or stale sessions, actual work and approvals
   assert.equal(workState(structured, null), 'Unknown');
   assert.equal(workState(structured, { ...thread, id: 'other' }), 'Unknown');
   assert.equal(workState({ ...structured, session: { ...structured.session, live: false } }, thread), 'Stopped');
+});
+
+test('the work log says Quiet where the session row does, and still counts it as idle', () => {
+  const row = { session: { id: 's', status: 'idle' }, kind: 'rest', status: 'Quiet' } as WorkRow;
+  assert.equal(workState(row), 'Idle');
+  assert.equal(workWord(workState(row), row), 'Quiet');
+  assert.equal(workWord('Idle', { ...row, status: 'Idle' }), 'Idle');
+  assert.equal(workWord('Stopped', row), 'Stopped');
 });
 
 test('only a complete single-file unified diff yields exact line counts', () => {

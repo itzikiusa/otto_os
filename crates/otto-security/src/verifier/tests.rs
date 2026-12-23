@@ -2400,6 +2400,22 @@ function SafeCard(req: any) {
         .any(|f| f.path == "Card.tsx" && f.line == Some(6)));
 }
 
+/// `language` is the row key of `verifier_catalog.languages` (the IDE
+/// Security settings list it keyed by language). `module` is not a key: C
+/// and C++ share `frameworks/c_cpp`, and a UI list keyed by it threw.
+#[test]
+fn framework_catalog_language_is_unique() {
+    let summary = framework_catalog_summary();
+    let mut seen = HashSet::new();
+    for lang in &summary.languages {
+        assert!(
+            seen.insert(lang.language),
+            "duplicate catalog language {}",
+            lang.language
+        );
+    }
+}
+
 #[test]
 fn framework_catalog_summary_is_programmatic_and_covers_all_ide_languages() {
     let summary = framework_catalog_summary();

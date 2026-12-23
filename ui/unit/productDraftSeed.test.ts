@@ -36,7 +36,7 @@ test('undoing both fields during a pending save preserves the newer intent on re
   const gate=deferred<void>();
   const s=componentFunctions(file,['saveDraft','seedForm'],{
     story:{id:'a',title:'A'},source:{body_md:'first'},seeded:seed('a','A','first'),
-    isDraft:true,draftTitle:'B',draftBody:'second',draftSaving:false,
+    isDraft:true,draftTitle:'B',draftBody:'second',draftSaving:false,changedElsewhere:false,
     product:{updateDraft:()=>gate.promise},toasts:{success(){}},tick:async()=>{},
     untrack:(fn:()=>void)=>fn(),reseedDraft,
   });

@@ -66,6 +66,8 @@
     }
   }
 
+  $effect(() => product.onSync(() => (loaded ? product.loadEvents(selectedSection === 'all' ? undefined : selectedSection, true) : undefined)));
+
   /** Section id → its label ("tests" → "Tests"). */
   function sectionLabel(id: string): string {
     return SECTIONS.find((x) => x.id === id)?.label ?? id;

@@ -9,10 +9,10 @@ import { mapLimit } from '../../lib/poll';
 import { router } from '../../lib/router.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { bulkFailureText, ws } from '../../lib/stores/workspace.svelte';
-import { flowRunState } from './flows/flowRunState.svelte';
 import { asThreadSession, isRuntimeThread, runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { reviveLegacyThread } from './threadMenu';
-import { isFlowRootSession, threadParentId } from './threadOrigins';
+import { isFlowRootSession } from '../../lib/factoryRuns.ts';
+import { threadParentId } from './threadOrigins';
 import { threads } from './threadsStore.svelte';
 import { threadMeta } from './threadMeta.svelte';
 
@@ -31,9 +31,19 @@ function isThreadWorking(s: Session): boolean {
 export async function bulkPinThreads(selected: readonly Session[]): Promise<boolean> {
   if (selected.length === 0) return false;
   const allPinned = selected.every((s) => threads.isPinned(s.id));
-  await Promise.allSettled(selected.map((s) => threadMeta.write(s.id, { thread_pinned: allPinned ? null : true })));
-  toasts.info(allPinned ? `Unpinned ${plural(selected.length, 'thread')}` : `Pinned ${plural(selected.length, 'thread')}`);
-  return true;
+  const results = await Promise.all(selected.map(async (s) => {
+    try {
+      await threadMeta.save(s.id, { thread_pinned: allPinned ? null : true });
+      return null;
+    } catch (e) {
+      return { title: s.title || s.id, cause: loadErrorText(e) };
+    }
+  }));
+  const failures = results.filter((r) => r !== null);
+  const done = selected.length - failures.length;
+  if (done > 0) toasts.info(`${allPinned ? 'Unpinned' : 'Pinned'} ${plural(done, 'thread')}`);
+  if (failures.length > 0) toasts.error(`Couldn’t ${allPinned ? 'unpin' : 'pin'} threads`, bulkFailureText(failures));
+  return failures.length === 0;
 }
 
 /** Move a batch of live threads to History (agents keep running). */
@@ -45,12 +55,13 @@ export async function bulkHistoryThreads(selected: readonly Session[]): Promise<
   return moved === live.length;
 }
 
+/** The agents of the runs whose lead threads are selected. */
 async function flowAgentsForDelete(selected: readonly Session[]): Promise<{ agents: Session[]; multipleRoots: boolean; incomplete: boolean }> {
-  const roots = selected.filter((s) => isFlowRootSession(s) || flowRunState.forSession(s.id)?.rootSessionId === s.id);
+  const roots = selected.filter(isFlowRootSession);
   if (roots.length === 0) return { agents: [], multipleRoots: false, incomplete: false };
   const rootById = new Map(roots.map((s) => [s.id, s]));
   const runRoots = new Map(roots.flatMap((s) => {
-    const run = s.meta?.run_id ?? flowRunState.forSession(s.id)?.runId;
+    const run = s.meta?.run_id;
     return typeof run === 'string' ? [[run, s] as const] : [];
   }));
   const workspaces = [...new Set(roots.map((s) => s.workspace_id))];
@@ -112,12 +123,12 @@ export async function bulkDeleteThreads(selected: readonly Session[]): Promise<b
   const transcript = selected.length === 1 ? 'its transcript' : 'their transcripts';
   const message = `Delete ${count}${deleteDetails(selected)} and ${transcript}? This cannot be undone.` +
     (selected.some(isThreadWorking) || agents.some(isThreadWorking) ? ' Deleting a working thread stops its agent.' : '') +
-    (incomplete ? ' Some flow agents couldn’t be listed.' : '');
+    (incomplete ? ' Some of the run’s agents couldn’t be listed.' : '');
   if (agents.length > 0) {
     const { value, remember } = await confirmer.choose(message, {
       title,
       options: [{ label: 'Delete', value: 'delete', kind: 'danger' }],
-      checkboxLabel: `Also delete ${multipleRoots ? 'their' : 'its'} ${plural(agents.length, 'flow agent')}`,
+      checkboxLabel: `Also delete ${multipleRoots ? 'their' : 'its'} ${plural(agents.length, 'agent')}`,
     });
     if (value !== 'delete') return false;
     if (remember) selected = [...selected, ...agents];

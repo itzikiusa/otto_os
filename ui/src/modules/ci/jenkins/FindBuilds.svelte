@@ -170,7 +170,7 @@
             <button type="button" class="hit" class:active={i === active} onclick={() => onopen(h)} onmouseenter={() => (active = i)}>
               <StatusGlyph status={GLYPH[st.key]} />
               <span class="what">
-                <span class="l1"><b dir="auto">{jobLabel(h.job)}</b> #{h.number}{#if all}<span class="dim"> · {h.controller_name}</span>{/if}</span>
+                <span class="l1"><b dir="auto">{jobLabel(h.job)}</b> #{h.number}{#if all}<span class="dim">{' · '}{h.controller_name}</span>{/if}</span>
                 <span class="l2">
                   {#if versionText(h)}<span class="mono ver">{versionText(h)}</span>{/if}
                   <span class="dim">{st.label}{h.branch ? ` · ${h.branch}` : ''}</span>

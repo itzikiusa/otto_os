@@ -2,20 +2,42 @@
 // one case per family, Default spelled out for an empty model or effort.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { nodeIcon, nodeSummary, modelChip, AGENT_KINDS } from '../src/modules/workflows/editor/nodeSummary.ts';
+import { nodeIcon, nodeSummary, nodeTags, modelChip, modelTag, purposeLine, defaultsLine, AGENT_KINDS } from '../src/modules/workflows/editor/nodeSummary.ts';
 
 const n = (kind: string, params: Record<string, unknown> = {}, id = 'n', name = id) => ({ id, kind, name, x: 0, y: 0, params });
 
-test('agent steps: provider · model · effort, Default for what is empty, and the step whose thread they continue', () => {
-  assert.equal(nodeSummary(n('agent_prompt', { provider: 'claude', effort: 'high' })), 'Claude · Default · High');
-  assert.equal(nodeSummary(n('agent_prompt', {}), { defaultProvider: 'codex' }), 'Codex · Default · Default');
-  assert.equal(nodeSummary(n('agent_prompt', { provider: 'codex', model: 'gpt-5.1-codex', effort: 'xhigh' })), 'Codex · gpt-5.1-codex · Extra high');
-  const nodes = [n('agent_prompt', {}, 'co', 'Check out PR')];
-  assert.equal(nodeSummary(n('agent_prompt', { provider: 'claude', continue_from: 'co' }), { nodes }), 'Claude · Default · Default · continues Check out PR');
+test('agent steps say their purpose; the model shows only where it departs from the default', () => {
+  assert.equal(nodeSummary(n('agent_prompt', { provider: 'claude', effort: 'high', prompt: 'Write tests from the brief. Then run them.' })), 'Write tests from the brief');
+  assert.equal(nodeSummary(n('agent_prompt', {}), { defaultProvider: 'codex' }), 'No prompt yet');
+  assert.equal(nodeSummary(n('agent_prompt', { prompt: '# Review\nOTTO_FAKE: ask x' })), 'Review');
+  assert.equal(nodeSummary(n('git_pr', {})), 'Opens a pull request');
+  assert.equal(purposeLine('OTTO_FAKE: fail\n\n- Summarize the diff: keep it short'), 'Summarize the diff: keep it short');
+  assert.equal(purposeLine('x'.repeat(100)).length, 72);
   assert.equal(modelChip({}, ''), 'Default · Default · Default');
   assert.equal(nodeIcon('agent_prompt'), 'assistant');
   assert.equal(nodeIcon('git_pr'), 'assistant');
   assert.ok(!AGENT_KINDS.includes('condition'), 'a condition has no provider');
+});
+
+test('model tag: empty for the default provider, model and effort', () => {
+  assert.equal(modelTag({ provider: 'claude' }, 'claude'), '');
+  assert.equal(modelTag({}, 'claude'), '');
+  assert.equal(modelTag({ provider: 'codex' }, 'claude'), 'Codex');
+  assert.equal(modelTag({ provider: 'codex', model: 'gpt-5.1-codex', effort: 'xhigh' }, 'claude'), 'Codex · gpt-5.1-codex · Extra high');
+  assert.equal(modelTag({ effort: 'high' }, 'claude'), 'High effort');
+  assert.match(defaultsLine('claude'), /^Agent steps use Claude with its default model and effort/);
+});
+
+test('tags: approval, loop, retry, model and a continued thread, in that order', () => {
+  const ids = (node: ReturnType<typeof n> & { retry?: unknown }, ctx = {}) => nodeTags(node as never, ctx).map((t) => t.word);
+  assert.deepEqual(ids(n('human_approval', { prompt: 'Ship?' })), ['Approval']);
+  assert.deepEqual(ids(n('loop', { max_iterations: 3 })), ['Loop ×3']);
+  assert.deepEqual(ids({ ...n('agent_prompt', { provider: 'codex', prompt: 'x' }), retry: { max_attempts: 3, backoff_ms: 1000 } }, { defaultProvider: 'claude' }), ['Retry ×3', 'Codex']);
+  const nodes = [n('agent_prompt', {}, 'co', 'Check out PR')];
+  assert.deepEqual(ids(n('agent_prompt', { provider: 'claude', continue_from: 'co' }), { nodes, defaultProvider: 'claude' }), ['Continues']);
+  assert.deepEqual(ids(n('agent_prompt', { provider: 'claude' }), { defaultProvider: 'claude' }), [], 'the default says nothing');
+  assert.deepEqual(ids(n('prepare_context', { provider: 'codex' }), { defaultProvider: 'claude' }), [], 'no prompt: no agent, no model');
+  assert.deepEqual(ids({ ...n('script', { command: 'x' }), retry: { max_attempts: 1 } }), [], 'one attempt is no retry');
 });
 
 test('the trigger names how runs start and its declared inputs', () => {
@@ -65,8 +87,8 @@ test('flow and I/O steps', () => {
   assert.equal(nodeSummary(n('db_execute', {})), 'No statement yet');
   assert.equal(nodeIcon('db_execute'), 'db');
   assert.equal(nodeSummary(n('channel_notify', { channel: 'slack', message: 'Score {score}' })), 'Slack · Score {score}');
-  assert.equal(nodeSummary(n('prepare_context', {})), 'Fetches the Jira ticket', 'no prompt: no agent, no model chip');
-  assert.equal(nodeSummary(n('prepare_context', { prompt: 'Summarise', provider: 'codex' })), 'Codex · Default · Default');
+  assert.equal(nodeSummary(n('prepare_context', {})), 'Fetches the Jira ticket', 'no prompt: no agent');
+  assert.equal(nodeSummary(n('prepare_context', { prompt: 'Summarise', provider: 'codex' })), 'Summarise');
   assert.equal(nodeIcon('budget_gate'), 'gauge');
   assert.equal(nodeIcon('some_future_kind'), 'box');
 });

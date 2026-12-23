@@ -1,10 +1,12 @@
 // Thread Flows REST client (docs/contracts/api.md "Thread Flows"). Live
-// changes arrive as `thread_flow_updated` events (modules/threads/flows/
+// changes arrive as `thread_flow_updated` events (modules/factory/flows/
 // threadFlowsStore.svelte.ts); these calls are the reads and the actions.
 import { api } from './client';
 import type {
   AddFlowCheckReq,
   AnswerFlowQuestionReq,
+  FlowApplyReq,
+  FlowApplyResult,
   CreateFlowPresetReq,
   DeleteFlowPresetResp,
   FlowControlReq,
@@ -87,6 +89,10 @@ export function previewFlowPullRequest(id: string, req: FlowPullRequestReq = {})
 }
 export function createFlowPullRequest(id: string, req: FlowPullRequestReq): Promise<FlowPullRequest> {
   return api.post(`${run(id)}/pull-request`, { ...req, dry_run: false });
+}
+/** Bring an own-branch run's branch into the person's checkout (never forced). */
+export function applyFlowBranch(id: string, req: FlowApplyReq = {}): Promise<FlowApplyResult> {
+  return api.post(`${run(id)}/apply`, req);
 }
 export function reportFlowFinding(id: string, req: ReportFlowFindingReq): Promise<ThreadFlowFinding> {
   return api.post(`${run(id)}/findings`, req);

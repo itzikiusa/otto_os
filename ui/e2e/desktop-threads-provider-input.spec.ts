@@ -1,17 +1,18 @@
 import { expect, test } from '@playwright/test';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fixtureHomeFor } from './fixture-agent-env';
 import { apiCtx } from './seed';
 import type { RuntimeReplay } from '../src/lib/api/types';
 
 // The two endpoints exercise the daemon's real PTY paste/Enter path and its
 // native driver. Receipts contain only booleans from the isolated CLI fixture.
-for (const provider of ['claude', 'codex', 'pi', 'agy', 'gemini', 'grok', 'opencode', 'muse']) {
+for (const provider of ['claude', 'codex', 'pi', 'agy', 'grok', 'opencode', 'muse']) {
   test(`${provider} receives the same prompt and model in terminal and Threads`, async ({}) => {
     const slot = process.env.OTTO_E2E_SLOT ?? '0';
     const meta = join(process.cwd(), 'e2e', '.auth-' + slot, 'daemon.json');
     const { dataDir } = JSON.parse(readFileSync(meta, 'utf8')) as { dataDir: string };
-    const root = join(realpathSync(dataDir) + '-home', 'provider-input', provider);
+    const root = join(fixtureHomeFor(dataDir), 'provider-input', provider);
     mkdirSync(root, { recursive: true });
     const prompt = 'Explain “π” at the boundary.\nWhich parser handles this input?';
     const marker = 'PAIRED_CONTEXT_' + provider;

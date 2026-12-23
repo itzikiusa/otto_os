@@ -28,10 +28,13 @@
     /** The events socket is down: "working" is only the last known state, so
      *  the line says "Reconnecting…" — no spinner, no elapsed clock. */
     stale?: boolean;
+    /** Its turn is over and the agents it started work: the row's own words
+     *  ("Working: 2 agents running"), said instead of a step and a clock. */
+    agents?: string;
     /** Tooltip for the stale line (lib/status `sessionState(...).hint`). */
     staleHint?: string;
   }
-  let { mode, agentName, pending, writing = false, since = null, onterminal = null, stale = false, staleHint }: Props = $props();
+  let { mode, agentName, pending, writing = false, since = null, onterminal = null, stale = false, agents, staleHint }: Props = $props();
 
   const line = $derived(pending ? toolLine(pending) : null);
   const doing = $derived(
@@ -54,6 +57,11 @@
     <Icon name="refresh" size={12} />
     <span class="who">Reconnecting…</span>
     <span class="doing"><span class="sep" aria-hidden="true">·</span> {agentName} was working when live updates paused</span>
+  </div>
+{:else if mode === 'working' && agents}
+  <div class="live-line" data-live-status="working">
+    <span class="spinner" style:--spinner-size="11px" aria-hidden="true"></span>
+    <span class="who">{agents}</span>
   </div>
 {:else if mode === 'working'}
   <div class="live-line" data-live-status="working">

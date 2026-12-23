@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../../lib/eachKeys';
   // "Add join…": the keyboard path to the builder's column-to-column drag. A
   // small form (left table.column, right table.column, join type) that adds the
   // same edge a drag would — or marks the right table CROSS — no pointer needed.
@@ -74,7 +75,7 @@
         <label for="qb-join-lc">Left column</label>
         <select id="qb-join-lc" class="input mono" bind:value={jLeftCol} disabled={!jLeftT?.columns || jType === 'CROSS'} onchange={() => (joinError = null)}>
           {#if !jLeftT?.columns}<option value="">Loading columns…</option>{/if}
-          {#each jLeftT?.columns ?? [] as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
+          {#each jLeftT?.columns ?? [] as c, ci (keyAt(c.name, ci))}<option value={c.name}>{c.name}</option>{/each}
         </select>
       </div>
     </div>
@@ -89,7 +90,7 @@
         <label for="qb-join-rc">Right column</label>
         <select id="qb-join-rc" class="input mono" bind:value={jRightCol} disabled={!jRightT?.columns || jType === 'CROSS'} onchange={() => (joinError = null)}>
           {#if !jRightT?.columns}<option value="">Loading columns…</option>{/if}
-          {#each jRightT?.columns ?? [] as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
+          {#each jRightT?.columns ?? [] as c, ci (keyAt(c.name, ci))}<option value={c.name}>{c.name}</option>{/each}
         </select>
       </div>
     </div>

@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import { gitApi } from '../api/git';
 import type { GitAccount, GitProviderKind, PrSummary, Repo } from '../api/types';
 import { forgeLabel } from '../gitNextStep';
+import { syncResource } from '../resourceSync';
 
 const ACCOUNTS_TTL_MS = 60_000;
 const FAILED_RETRY_MS = 30_000;
@@ -70,6 +71,22 @@ class BranchPrs {
     }
   }
 
+  /** A git account was added, edited or removed (here or on another
+   *  client): re-read the forges, and re-ask every "needs an account" key. */
+  accountsChanged(): void {
+    this.forget(null, null);
+    const keys = Object.keys(this.unlinked);
+    if (!keys.length) return;
+    const next = { ...this.byKey };
+    for (const key of keys) {
+      this.genByKey.set(key, (this.genByKey.get(key) ?? 0) + 1);
+      this.inflight.delete(key);
+      delete next[key];
+    }
+    this.byKey = next;
+    this.unlinked = {};
+  }
+
   private async ensureAccountProviders(): Promise<Set<GitProviderKind>> {
     const now = Date.now();
     if (this.accountProviders && now - this.accountsFetchedAt < ACCOUNTS_TTL_MS) {
@@ -96,6 +113,35 @@ class BranchPrs {
     return task;
   }
 
+  /** Ask the forge again for `branch`, keeping the last answer until (and
+   *  unless) there is a new one. Throws when the forge can't be asked. */
+  async refresh(repo: Repo, branch: string): Promise<void> {
+    const key = `${repo.id}:${branch}`;
+    const gen = this.genByKey.get(key) ?? 0;
+    const { pr, unlinked } = await this.lookUp(repo, branch);
+    if ((this.genByKey.get(key) ?? 0) !== gen || unlinked) return;
+    this.keep(key, pr);
+  }
+
+  /** `pr` (from `branch`) was just read; merged or closed, it is no longer the
+   *  branch's open pull request. */
+  put(repo: Repo, branch: string, pr: PrSummary): void {
+    this.keep(`${repo.id}:${branch}`, pr.state === 'open' ? pr : null);
+  }
+
+  private keep(key: string, pr: PrSummary | null): void {
+    if (key in this.byKey && JSON.stringify(this.byKey[key]) === JSON.stringify(pr)) return;
+    this.failedAt.delete(key);
+    this.byKey = { ...this.byKey, [key]: pr };
+  }
+
+  private async lookUp(repo: Repo, branch: string): Promise<{ pr: PrSummary | null; unlinked: boolean }> {
+    if (!repo.provider) return { pr: null, unlinked: false };
+    if (!repo.git_account_id && !(await this.ensureAccountProviders()).has(repo.provider)) return { pr: null, unlinked: true };
+    const r = await gitApi.prs.list(repo.id, 'open', 1, 50);
+    return { pr: r.items.find((p) => p.source_branch === branch) ?? null, unlinked: false };
+  }
+
   private async load(repo: Repo, branch: string, key: string): Promise<void> {
     if (key in this.byKey || this.inflight.has(key)) return;
     const gen = this.genByKey.get(key) ?? 0;
@@ -103,20 +149,7 @@ class BranchPrs {
     let pr: PrSummary | null = null;
     let unlinked = false;
     try {
-      if (!repo.provider) {
-        pr = null;
-      } else if (!repo.git_account_id) {
-        const providers = await this.ensureAccountProviders();
-        if (providers.has(repo.provider)) {
-          const r = await gitApi.prs.list(repo.id, 'open', 1, 50);
-          pr = r.items.find((p) => p.source_branch === branch) ?? null;
-        } else {
-          unlinked = true;
-        }
-      } else {
-        const r = await gitApi.prs.list(repo.id, 'open', 1, 50);
-        pr = r.items.find((p) => p.source_branch === branch) ?? null;
-      }
+      ({ pr, unlinked } = await this.lookUp(repo, branch));
     } catch {
       if ((this.genByKey.get(key) ?? 0) !== gen) return;
       this.failedAt.set(key, Date.now());
@@ -133,3 +166,9 @@ class BranchPrs {
 }
 
 export const branchPrs = new BranchPrs();
+
+// ws.md § `resource_changed`: an account change elsewhere can turn "connect
+// an account" into a real PR lookup (and back).
+if (typeof window !== 'undefined') {
+  syncResource({ kinds: ['git_account'], refetch: () => branchPrs.accountsChanged() });
+}

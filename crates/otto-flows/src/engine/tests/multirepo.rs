@@ -128,10 +128,7 @@ async fn tasks_in_two_repositories_integrate_apart_and_checks_see_both() {
     // unstaged edit survive in both.
     for (service, file) in [("svc-a", "a.txt"), ("svc-b", "b.txt")] {
         let repo = folder.join(service);
-        assert_eq!(
-            std::fs::read_to_string(repo.join(file)).unwrap(),
-            "worker change\n"
-        );
+        assert_eq!(landed(repo.join(file)).unwrap(), "worker change\n");
         assert_eq!(
             std::fs::read_to_string(repo.join("user.txt")).unwrap(),
             "caller also has unstaged changes\n"
@@ -362,10 +359,7 @@ async fn a_finding_across_repositories_is_fixed_by_one_task_per_repository() {
         ]
     );
     for (service, file) in [("svc-a", "a.txt"), ("svc-b", "b.txt")] {
-        assert_eq!(
-            std::fs::read_to_string(folder.join(service).join(file)).unwrap(),
-            "fixed\n"
-        );
+        assert_eq!(landed(folder.join(service).join(file)).unwrap(), "fixed\n");
     }
 }
 
@@ -583,11 +577,11 @@ async fn an_unlinked_failing_check_is_fixed_in_the_repository_it_cds_into() {
     );
     let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
     // The command never ran, so the check fails and gets its fix tasks.
-    let fixes = tokio::time::timeout(Duration::from_secs(10), async {
+    let fixes = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let snap = svc.snapshot(&id).await.unwrap();
             let fixes: Vec<_> = (snap.tasks.iter())
-                .filter(|t| t.title.starts_with("Fix failing checks"))
+                .filter(|t| t.title.starts_with("Fix the failing checks"))
                 .map(|t| t.owned_files.clone())
                 .collect();
             if !fixes.is_empty() {

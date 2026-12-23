@@ -19,7 +19,7 @@ For pods in a cluster, open [Kubernetes](#/walkthroughs/kubernetes).
 ## Find other resources
 
 - Open **Images**, **Volumes** or **Networks** to inspect resources in the same context.
-- If a container seems missing, clear the filter and choose **All**. Check **More actions → Switch context** if you have another engine. Use **Refresh** to read the list again.
+- If a container seems missing, clear the filter and choose **All**. Check **More actions → Switch context** if you have another engine. The list updates by itself every few seconds; use **Refresh** to read it at once.
 - An **Offline** badge means Otto cannot reach the selected engine. If a different context is available, the page offers a switch. Check the destination before making any changes.
 
 ## Keyboard shortcuts

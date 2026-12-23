@@ -127,13 +127,14 @@ impl RunBoard {
                 approval_node_id: gate.clone(),
                 ..base.clone()
             };
-            let ov = otto_workflows::overview::run_overview(
+            let mut ov = otto_workflows::overview::run_overview(
                 &run,
                 &cx.workflow.graph,
                 None,
                 None,
                 chrono::Utc::now(),
             );
+            otto_workflows::reach::fill_typical(&cx.ctx.pool, &run.workflow_id, &mut ov).await;
             if let Some(gen) = cp_gen {
                 *self
                     .goal_checkpoints

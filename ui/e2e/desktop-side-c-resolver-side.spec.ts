@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { openRightPanelTab } from './helpers';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 
 // Desktop: the Git conflict resolver's "Conflicts" list pane (⋯ › Hide
@@ -50,7 +51,7 @@ async function seedTwoConflicts(): Promise<string> {
 
 async function openResolver(page: Page, repoId: string): Promise<void> {
   await page.goto(`/#/git/${repoId}/graph`);
-  const open = page.locator('.merge-banner .btn', { hasText: 'Resolve conflicts' });
+  const open = page.getByRole('button', { name: 'Resolve conflicts', exact: true });
   await expect(open).toBeVisible({ timeout: 25_000 });
   await page.waitForLoadState('networkidle').catch(() => {});
   // A tablet may open History on the WIP changes as a sheet over the banner:
@@ -147,7 +148,7 @@ test('Focus quick view: an inline Detail pane with one action, Esc and ⌥⌘B',
 
 test('Side panel Files tab: the open file is marked with the shared row look', async ({ page }) => {
   await page.goto('/#/home');
-  await page.locator('.rstrip').getByRole('button', { name: 'Files', exact: true }).click();
+  await openRightPanelTab(page, 'Files');
   const panel = page.locator('.rpanel');
   const readme = panel.locator('.tree-item', { hasText: 'README.md' });
   await expect(readme).toBeVisible({ timeout: 15_000 });

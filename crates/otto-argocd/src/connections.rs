@@ -199,32 +199,50 @@ pub async fn update(
                 .into(),
         ));
     }
-    let mut sref = cur.secret_ref.clone();
-    if let Some(token) = token {
-        let r = format!("argocd-{id}");
-        otto_core::secrets::put_async(ctx.secrets(), &r, &token).await?;
-        sref = Some(r);
-    }
     let color = match req.color {
         Some(c) => clean(Some(c)),
         None => cur.color.clone(),
     };
-    sqlx::query(
-        "UPDATE argocd_connections SET workspace_id = ?, name = ?, url = ?, secret_ref = ?, \
-         environment = ?, color = ?, allow_private = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(clean(req.workspace_id).or(cur.workspace_id.clone()))
-    .bind(&name)
-    .bind(&url)
-    .bind(&sref)
-    .bind(req.environment.unwrap_or(cur.environment).as_str())
-    .bind(&color)
-    .bind(allow_private as i64)
-    .bind(fmt(Utc::now()))
-    .bind(id)
-    .execute(&ctx.pool())
-    .await
-    .map_err(dberr("update argocd connection"))?;
+    let workspace_id = clean(req.workspace_id).or(cur.workspace_id.clone());
+    let environment = req.environment.unwrap_or(cur.environment);
+    // The row is written pointing at the token it goes with: a new token goes
+    // under a fresh Keychain key that replaces the old one only once the
+    // UPDATE succeeded (R8) — a failed save never pairs the old URL with it.
+    let write_row = |sref: Option<String>| {
+        let (workspace_id, name, url, color) = (&workspace_id, &name, &url, &color);
+        async move {
+            sqlx::query(
+                "UPDATE argocd_connections SET workspace_id = ?, name = ?, url = ?, secret_ref = ?, \
+                 environment = ?, color = ?, allow_private = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(workspace_id)
+            .bind(name)
+            .bind(url)
+            .bind(&sref)
+            .bind(environment.as_str())
+            .bind(color)
+            .bind(allow_private as i64)
+            .bind(fmt(Utc::now()))
+            .bind(id)
+            .execute(&ctx.pool())
+            .await
+            .map_err(dberr("update argocd connection"))
+            .map(|_| ())
+        }
+    };
+    match token {
+        Some(token) => {
+            otto_core::secrets::swap_secret(
+                ctx.secrets(),
+                &format!("argocd-{id}"),
+                cur.secret_ref.as_deref(),
+                &token,
+                |r| write_row(Some(r)),
+            )
+            .await?
+        }
+        None => write_row(cur.secret_ref.clone()).await?,
+    }
     forget(id);
     get(&ctx.pool(), id).await
 }

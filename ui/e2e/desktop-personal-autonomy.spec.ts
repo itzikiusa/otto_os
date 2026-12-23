@@ -10,23 +10,24 @@ test('autonomy: proactive budget, goals and rules save as you go; enforced rules
     rules: [] as { id: string; text: string; enforce: { kind: string; terms: string[] } | null }[],
     primary: false,
   };
-  let lastBody: Record<string, unknown> | null = null;
+  const bodies: Record<string, unknown>[] = [];
   await page.addInitScript(() => { localStorage.setItem('otto_base', location.origin); localStorage.setItem('otto_token', 'fixture'); });
   await page.route('**/api/v1/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith('/autonomy')) {
       if (route.request().method() === 'PUT') {
         const body = route.request().postDataJSON();
-        lastBody = body;
+        bodies.push(body);
+        // Partial, like the daemon: a section left out keeps its saved value.
         saved = {
-          proactive: body.proactive,
-          goals: body.goals.map((g: { id?: string; text: string; enabled?: boolean }, i: number) => ({ id: g.id ?? `g${i}`, text: g.text, enabled: g.enabled ?? true, last_run_at: null })),
-          rules: body.rules.map((r: { id?: string; text: string }, i: number) => ({
+          proactive: body.proactive ?? saved.proactive,
+          goals: !body.goals ? saved.goals : body.goals.map((g: { id?: string; text: string; enabled?: boolean }, i: number) => ({ id: g.id ?? `g${i}`, text: g.text, enabled: g.enabled ?? true, last_run_at: null })),
+          rules: !body.rules ? saved.rules : body.rules.map((r: { id?: string; text: string }, i: number) => ({
             id: r.id ?? `r${i}`,
             text: r.text,
             enforce: /ask before/i.test(r.text) && /prod/i.test(r.text) ? { kind: 'approval', terms: ['prod'] } : null,
           })),
-          primary: body.primary,
+          primary: body.primary ?? saved.primary,
         };
       }
       return route.fulfill({ json: saved });
@@ -49,7 +50,11 @@ test('autonomy: proactive budget, goals and rules save as you go; enforced rules
   await page.getByLabel('Rule', { exact: true }).fill('Ask before touching prod');
   await page.keyboard.press('Tab');
   await expect(page.getByText('Enforced: asks you before actions mentioning “prod”')).toBeVisible();
-  expect(lastBody).toMatchObject({ proactive: { enabled: true, runs_per_day: 6 }, goals: [{ text: 'Watch release CI' }] });
+  expect(saved).toMatchObject({
+    proactive: { enabled: true, runs_per_day: 6 }, goals: [{ text: 'Watch release CI' }], rules: [{ text: 'Ask before touching prod' }],
+  });
+  // Each save sends only the section that changed.
+  expect([...new Set(bodies.map((body) => Object.keys(body).join()))]).toEqual(['proactive', 'goals', 'rules']);
   await expect(page.getByText('Saved', { exact: true })).toBeVisible();
   // Read-only viewers see the settings but can't change them.
   await page.goto('/e2e/fixtures/personal-autonomy.html?viewer');

@@ -12,6 +12,7 @@
   import { loadErrorText } from '../../lib/loadError';
   import { api } from '../../lib/api/client';
   import type { CreateShareReq, CreateShareResp, ShareInfo, EmailSenderResp } from '../../lib/api/types';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { confirmOutward } from '../../lib/confirmOutward';
@@ -70,6 +71,7 @@
     void loadShares();
     void loadEmailSender();
   });
+  useResourceSync({ kinds: ['share_link'], ignoreOwn: true, refetch: () => loadShares(true) }); // made or revoked elsewhere
 
   onDestroy(() => {
     destroyed = true;
@@ -104,27 +106,28 @@
   /** Derive whether the OTP branch is active (email field has content). */
   const isOtpShare = $derived(recipientEmail.trim() !== '');
 
-  async function loadShares(): Promise<void> {
-    if (sharesLoading) return;
+  // `quiet`: behind the list — no loading state, and a failed read keeps it. During the first load it takes that load's place, state and all.
+  async function loadShares(quiet = false): Promise<void> {
+    if (sharesLoading) { if (!quiet) return; quiet = false; }
     const sid = sessionId;
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     if (ctl && typeof sharesAbort !== 'undefined') {
       sharesAbort?.abort();
       sharesAbort = ctl;
     }
-    sharesLoading = true;
+    if (!quiet) { sharesLoading = true; sharesError = null; }
     const before = new Set(shares.map(s => s.id));
-    sharesError = null;
     try {
       const resp = await api.get<{ shares: ShareInfo[] }>(`/sessions/${encodeURIComponent(sid)}/shares`, ctl?.signal);
       if (ctl?.signal.aborted || (typeof destroyed === 'boolean' && destroyed) || sessionId !== sid) return;
       // Creation and revocation can finish while the initial read is in flight.
       const created = shares.filter(s => !before.has(s.id));
       const local = new Set(created.map(s => s.id));
+      sharesError = null;
       shares = [...created, ...resp.shares.filter(s => !local.has(s.id) && !revokedIds.has(s.id))];
       if (mintedShareId && !shares.some(s => s.id === mintedShareId)) removeShare(mintedShareId);
     } catch (e) {
-      if (ctl?.signal.aborted || (typeof destroyed === 'boolean' && destroyed) || sessionId !== sid) return;
+      if (quiet || ctl?.signal.aborted || (typeof destroyed === 'boolean' && destroyed) || sessionId !== sid) return;
       // Not fatal for minting a new link, but the list says it couldn't load.
       sharesError = loadErrorText(e);
     } finally {

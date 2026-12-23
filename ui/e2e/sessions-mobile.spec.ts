@@ -436,9 +436,11 @@ test('phone: navigator + activity drawers open within the viewport', async ({ pa
     const rightDrawer = page.locator('.drawer[aria-label="Side panel"]').first();
     await expect(rightDrawer).toBeVisible();
     await expectOnScreen(page, await settledBox(rightDrawer), 'activity drawer');
-    // The same rail + content as desktop; the rail starts below the drawer's ✕.
-    await expect(rightDrawer.locator('.rstrip')).toBeVisible();
-    await expect(rightDrawer.locator('.rpanel-title')).toBeVisible();
+    // The same tab strip + content as desktop, with one tab shown and the "+" picker.
+    const shown = rightDrawer.getByTestId('rpanel-tabs').getByRole('tab', { selected: true });
+    await expect(shown).toBeVisible();
+    await expect(rightDrawer.locator(`[id="${await shown.getAttribute('aria-controls')}"]`)).toBeVisible();
+    await expectOnScreen(page, await rightDrawer.getByTestId('rpanel-add-tab').boundingBox(), 'add tab button');
     await expectNoHorizontalOverflow(page);
     await page.screenshot({ path: test.info().outputPath('side-panel-drawer.png') });
   }

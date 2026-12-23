@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 
 // A big project stays quick: ~5,000 folders and ~40,000 files, nested five deep, two folders
 // holding 2,000 entries each. Only the folders the person has open are listed; folders that
@@ -76,11 +77,11 @@ const longTasks = (page: Page) => page.evaluate(() => (window as unknown as { __
 const domRows = (page: Page) => page.getByTestId('ide-project-tree').locator('.tree-row').count();
 
 async function seedOpenFolders(page: Page): Promise<void> {
-  await page.evaluate(({ key, expanded }) => {
+  await page.evaluate(({ key, expanded, rootPath }) => {
     const map = JSON.parse(localStorage.getItem('otto.ide.projectMemory') ?? '{}');
-    map[key] = { expanded, at: Date.now() };
+    map[key] = { expanded, expandedRoots: [rootPath], at: Date.now() };
     localStorage.setItem('otto.ide.projectMemory', JSON.stringify(map));
-  }, { key: `local::${root}`, expanded: OPEN.map((p) => join(root, p)) });
+  }, { key: `local::${root}`, expanded: OPEN.map((p) => join(root, p)), rootPath: root });
 }
 
 test.describe('Desktop IDE tree: a big project', () => {
@@ -102,6 +103,7 @@ test.describe('Desktop IDE tree: a big project', () => {
     // 1. Cold open, nothing remembered.
     let t0 = Date.now();
     await page.goto(`/#/ide?root=${encodeURIComponent(root)}`);
+    await expandTreeRoot(page, root);
     await expect(rootRow(page)).toBeVisible({ timeout: 30_000 });
     out.coldOpen = { firstTreeMs: Date.now() - t0, treeCalls: probe.calls.length, longTasks: await longTasks(page) };
 
@@ -135,7 +137,7 @@ test.describe('Desktop IDE tree: a big project', () => {
 
     // 3. Leave the IDE and come back.
     await page.evaluate(() => { location.hash = '#/home'; });
-    await expect(page.getByTestId('ide-project-tree')).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.getByTestId('ide-project-tree')).toBeHidden({ timeout: 10_000 });
     t0 = Date.now();
     await page.evaluate(() => { location.hash = '#/ide'; });
     await expect(rootRow(page)).toBeVisible({ timeout: 30_000 });
@@ -162,8 +164,8 @@ test.describe('Desktop IDE tree: a big project', () => {
     expect(await domRows(page)).toBeLessThan(150);
 
     // 6. Past the big folders, the folders that came back open load as they come into view.
-    // (root + big-a + 2,000 + big-b + 2,000 rows of 26 px above pkg0)
-    await scroller.evaluate((el) => { el.scrollTop = 4_003 * 26; });
+    // (root + big-a + 2,000 + big-b + 2,000 rows above pkg0)
+    await scroller.evaluate((el) => { el.scrollTop = 4_003 * el.querySelector('.tree-row')!.getBoundingClientRect().height; });
     await expect(page.locator(`[data-tree-key="${join(root, 'pkg0/sub0/leaf0')}"]`)).toBeVisible({ timeout: 10_000 });
     await expect(page.locator(`[data-tree-key="${join(root, 'pkg0/sub0/leaf0/f0.ts')}"]`)).toBeVisible({ timeout: 10_000 });
     out.lazy = { treeCalls: probe.calls.splice(0).length };
@@ -176,6 +178,7 @@ test.describe('Desktop IDE tree: a big project', () => {
     const probe = await instrument(page);
     const t0 = Date.now();
     await page.goto(`/#/ide?root=${encodeURIComponent(repo)}`);
+    await expandTreeRoot(page, repo);
     const at = (p: string) => page.locator(`[data-tree-key="${join(repo, p)}"]`);
     await expect(at('crates')).toBeVisible({ timeout: 30_000 });
     const firstTreeMs = Date.now() - t0;

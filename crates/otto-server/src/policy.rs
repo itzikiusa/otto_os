@@ -295,7 +295,7 @@ pub fn policy_for(method: &Method, matched_path: &str) -> PolicyDecision {
             Require(Database, rw)
         }
         "sessions" => sessions_policy(p, get),
-        "thread-flows" => Require(Agents, rw),
+        "thread-flows" | "factory" => Require(Agents, rw),
         "snips" | "scratches" | "projects" | "runtime-sessions" | "providers"
         | "secret-requests" | "app" | "name-themes" => match p {
             "/providers/models" => Require(Agents, View),
@@ -497,6 +497,11 @@ fn mcp_policy(p: &str, get: bool) -> PolicyDecision {
         {
             return Require(Mcp, Admin);
         }
+        if p == "/mcp/auto-approve/{id}" && !get {
+            // The handler asks for Admin, except to take back a rule that
+            // speaks for the caller's own Slack account.
+            return Exempt;
+        }
         if is_mcp_rules_path(p) {
             return Require(Mcp, if get { View } else { Admin });
         }
@@ -524,6 +529,9 @@ fn connections_policy(p: &str, get: bool) -> PolicyDecision {
             || p.ends_with("/db/query-plan")
             || p.ends_with("/db/test");
         return Require(Database, if read { View } else { Edit });
+    }
+    if p == "/connections/checks" || p == "/connections/{id}/opened" {
+        return Require(Connections, View);
     }
     if matches!(
         p,
@@ -690,7 +698,7 @@ fn workspaces_policy(
             "/workspaces/{id}/sessions/open" => Require(Agents, Edit),
             _ => Deny,
         },
-        "thread-flows" => Require(Agents, if get { View } else { Edit }),
+        "thread-flows" | "factory" => Require(Agents, if get { View } else { Edit }),
         "security-targets" if p == "/workspaces/{wid}/security-targets" => {
             Require(Agents, if get { View } else { Edit })
         }
@@ -856,9 +864,9 @@ fn personal_agents_policy(p: &str, get: bool) -> Option<PolicyDecision> {
         | "/personal-agents/{id}/chat-session"
         | "/agent-rooms/{id}/members"
         | "/agent-rooms/{id}/members/{agent_id}" => Some(Require(ScheduledTasks, Edit)),
-        "/personal-agents/{id}/runs" | "/personal-agents/runs/{run_id}/report" => {
-            Some(Require(ScheduledTasks, View))
-        }
+        "/personal-agents/{id}/runs"
+        | "/personal-agents/runs/active"
+        | "/personal-agents/runs/{run_id}/report" => Some(Require(ScheduledTasks, View)),
         _ => None,
     }
 }
@@ -1036,7 +1044,9 @@ fn simulators_policy(p: &str, get: bool) -> Option<PolicyDecision> {
 /// Containers console (`/containers/*`): View = daemon status, contexts,
 /// lists, inspect, logs, stats; Edit = lifecycle, exec PTY, run, pull, delete,
 /// prune; Admin = switch active Docker context & start/stop/restart embedded
-/// Kiri runtime.
+/// Kiri runtime. `run` with a host bind mount / the Docker socket is host
+/// authority: the body-level gate `otto_containers::host_access` makes it
+/// root-only (never a device token) — a route template cannot see the body.
 fn containers_policy(p: &str, get: bool) -> Option<PolicyDecision> {
     use Capability::{Admin, Edit, View};
     use Feature::Containers;
@@ -1159,7 +1169,8 @@ pub fn route_class(method: &Method, matched_path: &str) -> Option<RouteClass> {
                     | "/simulators/devices/{id}"
                     | "/simulators/devices/{id}/apps/install"
                     // 3D generation + TTS provider registration/modification/testing
-                    // (can register local CLI binaries, HTTP endpoints, and Keychain keys).
+                    // (HTTP endpoints and Keychain keys; a local CLI binary/argv is
+                    // additionally ROOT-only in otto-media's handlers — AZ2-01).
                     | "/design/3d/providers"
                     | "/design/3d/providers/{id}"
                     | "/design/3d/providers/{id}/test"
@@ -2297,14 +2308,10 @@ mod tests {
             pol(Method::POST, "/api/v1/mcp/auto-approve"),
             Require(Mcp, Admin)
         );
-        assert_eq!(
-            pol(Method::PATCH, "/api/v1/mcp/auto-approve/{id}"),
-            Require(Mcp, Admin)
-        );
-        assert_eq!(
-            pol(Method::DELETE, "/api/v1/mcp/auto-approve/{id}"),
-            Require(Mcp, Admin)
-        );
+        // Admin too, in the handler: who lent their own Slack account may
+        // always take it back.
+        assert_eq!(pol(Method::PATCH, "/api/v1/mcp/auto-approve/{id}"), Exempt);
+        assert_eq!(pol(Method::DELETE, "/api/v1/mcp/auto-approve/{id}"), Exempt);
         // MCP profiles: View to read, Admin to change (like auto-approve).
         assert_eq!(pol(Method::GET, "/api/v1/mcp/profiles"), Require(Mcp, View));
         for (m, p) in [

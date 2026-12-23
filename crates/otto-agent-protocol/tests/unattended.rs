@@ -586,6 +586,42 @@ async fn a_persons_queued_message_is_its_own_turn_and_is_flagged() {
     rig.rt.shutdown().await;
 }
 
+/// A person's steer that starts a turn just as the step's turn ended: the
+/// step's next prompt (a nudge, a continue) waits it out and goes after it
+/// instead of failing with "a turn is already running".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steer_between_turns_delays_the_steps_next_turn_and_never_fails_it() {
+    let rig = Rig::new(false).await;
+    let id = rig.thread(RuntimeProvider::Claude).await;
+    rig.rt
+        .run_turn(&id, &script(&["reply first"]), opts(), |_| {})
+        .await
+        .unwrap();
+    // The thread is idle: the steer starts a turn of its own at once.
+    let mut steer = script(&["sleep 400", "reply steered"]);
+    steer.delivery = Some(otto_core::agent_runtime::PromptDelivery::Steer);
+    let sent = rig.rt.prompt_with(&id, &steer).await.unwrap();
+    assert!(sent.queued_id.is_none(), "an idle thread takes it now");
+    // A plain turn is refused while it runs…
+    let refused = rig
+        .rt
+        .run_turn(&id, &script(&["reply nudge"]), opts(), |_| {})
+        .await;
+    assert!(
+        matches!(&refused, Err(otto_core::Error::Conflict(m)) if m.contains("already running")),
+        "{refused:?}"
+    );
+    // …the step's own turn waits for it, then runs.
+    let out = rig
+        .rt
+        .run_turn_when_free(&id, &script(&["reply nudge"]), opts(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(out.ended, Ended::Settled);
+    assert!(out.answer.contains("nudge"), "{}", out.answer);
+    rig.rt.shutdown().await;
+}
+
 /// An unheld thread whose turn a restart cut off: the wait ends as a
 /// server restart at once — never as a cancel or a stall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

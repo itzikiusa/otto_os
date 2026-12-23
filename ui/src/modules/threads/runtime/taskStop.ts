@@ -80,8 +80,9 @@ export function stopSummary(r: { stopping: number; asked: number; failed: number
   return { ok: true, title: parts.join(' · ') || 'Nothing was running' };
 }
 
-/** A Threads row whose agent is idle but whose background work runs: its
- *  own calm state (the `running` dot, no pulse), never "Working". */
+/** A Threads row whose agent is idle while a background command or timer
+ *  runs: its own calm state (the `running` dot, no pulse). Background agents
+ *  make the row Working (runtimeThreadStatus.ts `asThreadSession`). */
 export function withBackgroundState<T extends { key: string; label: string; hint?: string; live?: boolean }>(st: T, backgroundTasks: number): T {
   if (st.key !== 'running' || backgroundTasks <= 0) return st;
   return { ...st, label: 'Background task running', hint: `${backgroundLine(backgroundTasks)} — the agent is idle`, live: false };

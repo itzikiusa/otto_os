@@ -739,6 +739,15 @@ describe('2. Tray repeated delivery & bounded lists', () => {
     assert.equal(groupedSeverity[0].severity, 'error');
     assert.equal(groupedSeverity[0].bucket, 2);
 
+    // An idle notice uses the word its session's row shows.
+    const idleText = (status_source?: 'turns' | 'screen') => buildRows(
+      [makeNotice({ id: 'g-quiet', created_at: '2026-09-24T11:00:00Z', severity: 'info', source_key: 'session:s9:idle' })],
+      () => ({ title: 'Worker', provider: 'agy', status_source }),
+    )[0].text;
+    assert.match(idleText('screen'), /^Quiet/);
+    assert.match(idleText('turns'), /^Idle/);
+    assert.match(idleText(), /^Idle/);
+
     // Re-delivery after dismiss re-enters at the top.
     notifications.ingest(makeNotice({ id: 'w2', created_at: '2026-09-24T10:20:00Z', read: false }));
     assert.equal(notifications.notices[0].id, 'w2');
@@ -872,6 +881,17 @@ describe('3. Missing-device cases', () => {
     await shared.phoneDevice.ensure();
     assert.equal(shared.calls(), 2);
     assert.equal(shared.phoneDevice.isPairedPhone, false);
+
+    // A rename on the Mac: refresh() reads this phone again and keeps it when the read fails.
+    let row: () => Promise<{ device: PhoneDevice | null }> = async () => ({ device: makeDevice({ id: 'dev-me', name: 'Old name' }) });
+    const renamed = loadPhoneDevice(() => row());
+    await renamed.phoneDevice.ensure();
+    row = async () => ({ device: makeDevice({ id: 'dev-me', name: 'New name' }) });
+    assert.equal(await renamed.phoneDevice.refresh(), true);
+    assert.equal(renamed.phoneDevice.device?.name, 'New name');
+    row = async () => { throw new Error('offline'); };
+    assert.equal(await renamed.phoneDevice.refresh(), false);
+    assert.equal(renamed.phoneDevice.device?.name, 'New name');
 
     // 5. Pin current source gap: reset() while ensure() is in-flight does not discard stale inflight promise.
     const staleGate = deferred<{ device: PhoneDevice | null }>();

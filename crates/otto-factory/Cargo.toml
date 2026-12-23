@@ -1,0 +1,24 @@
+[package]
+name = "otto-factory"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+libc = "0.2.191"
+otto-core.workspace = true
+otto-flows.workspace = true
+otto-git.workspace = true
+otto-state.workspace = true
+otto-usage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

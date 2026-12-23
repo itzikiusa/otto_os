@@ -5,11 +5,14 @@
   import Icon from '../../lib/components/Icon.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
   import { rel } from '../../lib/stores/now.svelte';
+  import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
+  import { onScreen } from '../../lib/onScreen';
   import type { Session } from '../../lib/api/types';
   import type { StatusWord } from '../../lib/statusWords';
 
   interface Props {
     session: Session;
+    /** A nested row passes it only when it differs from its parent's. */
     project: string | null;
     child?: boolean;
     status: StatusWord;
@@ -17,6 +20,8 @@
     /** `chat` — a structured thread; `archived` — in History. */
     kind: 'terminal' | 'chat' | 'archived';
     branch?: string | null;
+    /** The repository the branch comes from, kept live while the row is on screen. */
+    repoId?: string | null;
     selected: boolean;
     inPane: boolean;
     tip: string;
@@ -30,7 +35,11 @@
     close?: { title: string; onclose: () => void } | null;
   }
 
-  let { session: s, project, child = false, status, strong, kind, branch = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename, close = null }: Props = $props();
+  let { session: s, project, child = false, status, strong, kind, branch = null, repoId = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename, close = null }: Props = $props();
+  // A checkout in a terminal or by an agent renames the branch at once.
+  let visible = $state(false);
+  const watch = onScreen((on) => { visible = on; });
+  useRepoStatuses(() => [child || !visible ? null : repoId]);
   // A shell running an agent CLI names the agent (meta.nested_provider).
   const agent = $derived(typeof s.meta?.nested_provider === 'string' ? s.meta.nested_provider : s.provider);
   const provider = $derived(agent ? agent.charAt(0).toUpperCase() + agent.slice(1) : '');
@@ -51,6 +60,7 @@
   ondrop={drag?.ondrop}
   ondragend={drag?.onend}
   ondblclick={onrename}
+  {@attach watch}
 >
   {#if select?.on}
     <input type="checkbox" class="ai-check" checked={select.checked} onchange={select.ontoggle} aria-label="Select {s.title}" />
@@ -87,8 +97,10 @@
         <span class="ai-kind">{kind === 'chat' ? 'Chat' : kind === 'archived' ? 'Closed' : 'Terminal'}</span>
         {#if where !== project}
           <span aria-hidden="true">·</span>
-          <span class="ellipsis" dir="auto">{where}</span>
+          <span class="ai-where ellipsis" dir="auto">{where}</span>
         {/if}
+      {:else if project}
+        <span class="ai-away ellipsis" dir="auto" title="Workspace: {project}">{project}</span>
       {/if}
     {/snippet}
   </InboxRow>
@@ -121,6 +133,9 @@
     flex: none;
     white-space: nowrap;
   }
+  /* The branch or folder gives way before the workspace's name. */
+  .ai-where { flex-shrink: 1000; min-width: 0; }
+  .ai-away { flex: 0 1 auto; max-inline-size: 40%; font-size: var(--fs-xs); color: var(--text-dim); }
   @media (hover: none), (pointer: coarse) {
     .ai-check {
       inline-size: 22px;

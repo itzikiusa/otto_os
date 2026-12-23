@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keyAt } from '../../lib/eachKeys';
   import { tick, untrack } from 'svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import { announce } from '../../lib/announce.svelte';
@@ -1095,7 +1096,7 @@
                     <div class="node-loading"><Skeleton rows={3} height={16} label="columns" /></div>
                   {:else}
                     {@const pkSet = new Set(t.pk)}{@const fkSet = new Set(t.fks.flatMap((f) => f.columns))}
-                    {#each shownCols(t) as c, ci (c.name)}
+                    {#each shownCols(t) as c, ci (keyAt(c.name, ci))}
                       {@const pk = pkSet.has(c.name)}
                       {@const fk = fkSet.has(c.name)}
                       <div class="col-row" id="qb-col-{t.uid}-{ci}" class:kb={kb?.uid === t.uid && kb.col === c.name} class:join-src={kbJoin?.uid === t.uid && kbJoin.col === c.name} data-uid={t.uid} data-col={c.name} style="height:{ROW_H}px">

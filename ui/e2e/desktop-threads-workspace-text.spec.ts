@@ -52,16 +52,19 @@ test('a new ACP conversation shares workspace text once and only with selected p
       if (text.startsWith('/')) expect(input?.delegation_instructions).toBeUndefined();
       if (shared) expect(events).toContain(':workspace-context');
     };
-    const gemini = await create('gemini');
-    await setSharing(['gemini']);
-    await send(gemini, '/inspect-workspace command', false);
-    await send(gemini, 'inspect-workspace first', true);
-    await send(gemini, 'inspect-workspace followup', false);
-    await send(gemini, 'inspect-workspace fresh', true, true);
-    const muse = await create('muse');
-    await send(muse, 'inspect-workspace other', false);
+    const before = await create('muse');
+    await send(before, 'inspect-workspace off', false);
     await setSharing(['muse']);
-    await send(gemini, 'inspect-workspace revoked', false, true);
+    const muse = await create('muse');
+    await send(muse, '/inspect-workspace command', false);
+    await send(muse, 'inspect-workspace first', true);
+    await send(muse, 'inspect-workspace followup', false);
+    await send(muse, 'inspect-workspace fresh', true, true);
+    const grok = await create('grok');
+    await send(grok, 'inspect-workspace other', false);
+    await setSharing([]);
+    await send(muse, 'inspect-workspace revoked', false, true);
+    await setSharing(['muse']);
     await send(muse, 'inspect-workspace granted', true, true);
   } finally {
     for (const url of sessions) await ctx.post(`${url}/close`).catch(() => {});

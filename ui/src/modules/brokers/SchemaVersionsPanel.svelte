@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { safeJsonParseResult } from '../../lib/safeJson';
   // Schema version history + version diff panel. Shown inside SchemaTab when a
   // subject is selected. Fetches all registered versions and lets the operator
@@ -18,8 +19,10 @@
   interface Props {
     cluster: BrokerCluster;
     subject: string;
+    /** The subject's newest version: a new one is added to the list in place. */
+    latest?: number;
   }
-  let { cluster, subject }: Props = $props();
+  let { cluster, subject, latest }: Props = $props();
 
   let versions = $state.raw<SchemaVersion[]>([]);
   let loading = $state(true);
@@ -88,6 +91,20 @@
     void subject;
     loadVersions();
     return cancelLoads;
+  });
+
+  // The compared pair, the diff and a schema being typed all stay.
+  let seen = untrack(() => `${subject}\n${latest}`);
+  $effect(() => {
+    const now = `${subject}\n${latest}`;
+    const moved = now !== seen && seen.startsWith(`${subject}\n`);
+    seen = now;
+    if (!moved || untrack(() => loading)) return;
+    const gen = generation;
+    void api.get<SchemaVersion[]>(versionBase()).then(
+      (v) => { if (gen === generation && v.length) versions = v; },
+      () => {},
+    );
   });
 
   function loadVersions(): void {
@@ -215,16 +232,16 @@
       <h5>Check compatibility against latest</h5>
       <p class="muted small">Paste a candidate schema to check it against the latest registered version.</p>
       <textarea
-        class="compat-input"
+        class="compat-input grow"
+        style:--min-rows={8}
         aria-label="Candidate schema"
         dir="ltr"
         bind:value={compatSchema}
         oninput={onCompatInput}
         placeholder={'{"type":"record","name":"...","fields":[...]}'}
-        rows="5"
       ></textarea>
       <div class="compat-row">
-        <button class="btn small" onclick={checkCompat} disabled={compatLoading || !compatSchema.trim()}>
+        <button class="btn small" onclick={checkCompat} disabled={compatLoading || !compatSchema.trim()} title={compatSchema.trim() ? 'Check against the latest version' : 'Paste a schema first'}>
           {compatLoading ? 'Checking…' : 'Check'}
         </button>
         {#if activeCompatResult}
@@ -309,7 +326,7 @@
     font-family: var(--font-mono);
     font-size: var(--fs-s);
     padding: 6px 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);

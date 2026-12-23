@@ -42,7 +42,7 @@ Design decisions that shape everything below (the build contract is
 | Persistence | `k8s_clusters` table (migration `0114_k8s_clusters.sql`), repo `crates/otto-state/src/k8s_clusters.rs` |
 | Files on disk | `<data_dir>/kube/<id>.yaml` (Otto-owned kubeconfigs, 0600), `<data_dir>/bin/{kubectl,k9s}` (auto-installed binaries) |
 | REST | `/api/v1/k8s/*` — see [`docs/contracts/api.md`](../contracts/api.md) "Kubernetes console" |
-| WS events | `k8s_cluster_updated`, `k8s_install_updated` — [`docs/contracts/ws.md`](../contracts/ws.md) |
+| WS events | `k8s_cluster_updated`, `k8s_install_updated` — [`docs/contracts/ws.md`](../contracts/ws.md). Every connected window applies cluster create / edit / kubeconfig replace / delete live; after the events socket reconnects (sleep, network drop) the cluster list is re-read, and a view open on a cluster removed elsewhere returns to the list with a notice |
 | RBAC | feature `kubernetes` (View / Edit / Admin) — `crates/otto-server/src/policy.rs` |
 | Agent tools | `k8s_list_clusters`, `k8s_get_resources`, `k8s_describe`, `k8s_logs`, `k8s_top`, `k8s_action` — [`./mcp-control-plane.md`](./mcp-control-plane.md) |
 
@@ -148,8 +148,42 @@ Both actions keep the same cluster ID, display name and namespace settings.
 If the saved cluster changed while the dialog was open, Otto stops the
 update. **Load latest settings** replaces your draft with the saved values
 for review. It never retries the update automatically.
-Pasted kubeconfigs are managed separately and do not offer this action.
-**Test connection** checks reachability. **Refresh capabilities** checks the
+Pasted kubeconfigs are replaced from **Edit…** instead (below).
+**Test connection** checks reachability.
+
+### Replace the kubeconfig from Edit cluster
+
+When a provider rotates credentials (a Rancher token, a re-issued client
+certificate), open the card’s **⋯ → Edit…** and expand **Replace
+kubeconfig…** (root only). The stored kubeconfig is never shown or prefilled —
+it holds credentials.
+
+- **Pasted cluster.** Paste the new kubeconfig YAML. Leaving the box empty
+  keeps the stored file.
+- **File cluster.** Enter another kubeconfig path on the Otto host (empty keeps
+  the current file). Otto reads it in place and never changes it.
+- **EKS cluster.** The file is generated from the linked AWS account, so it
+  cannot be pasted over; **Refresh from AWS…** opens the EKS refresh above.
+
+As you type, Otto reads the NEW file’s contexts (`POST /k8s/discover` with
+`kubeconfig_yaml` or `kubeconfig_path` — nothing is written, no kubectl runs)
+and the **Context** field becomes a list of them. The current context stays
+selected when the new file still has it; otherwise you must pick one. Saving
+asks for confirmation, then sends `PATCH /k8s/clusters/{id}` with
+`kubeconfig_yaml` (or `kubeconfig_path`) pinned to the row’s `updated_at`.
+
+The daemon validates the replacement exactly like an import — 1 MiB cap, the
+exec-plugin allow-list over every user, `kubectl config view` on a private
+temp file, the context must exist — and only then renames the temp file over
+`<data_dir>/kube/<id>.yaml` (0600). A refused replace leaves the old file and
+the row untouched. The cluster ID — and everything keyed by it: access rules,
+namespaces, monitoring config, pod actions — is kept. The cached lists, the console’s list
+proxy, the probed capabilities and pod-HTTP proxies are dropped, so the
+cluster works on the new credentials at once (no daemon restart); the
+monitor’s proxy restarts because the file changed. Already-open exec / k9s
+terminals keep their running process — reopen them to use the new
+credentials. The replace is audited as `k8s.replace_kubeconfig` (never the
+YAML). **Refresh capabilities** checks the
 server version and installed add-ons. Neither changes the kubeconfig.
 
 ### Capabilities
@@ -163,7 +197,9 @@ server version and installed add-ons. Neither changes the kubeconfig.
 | `kubectl api-resources --api-group=argoproj.io -o name` | `argo_rollouts` (`rollouts.argoproj.io` present), `argocd` (`applications.argoproj.io` present) |
 
 The result is cached in the row (`capabilities`) and reused until
-`?refresh=true`. It drives which resource kinds the left rail shows (Argo
+`?refresh=true`; a probe that could not reach the API server never replaces an
+earlier good one. The open console asks again every 5 minutes while Auto-refresh
+is on, so an add-on installed meanwhile appears. It drives which resource kinds the left rail shows (Argo
 Rollouts / ArgoCD Apps only when detected) and whether CPU/MEM columns are
 fetched. `kubectl auth can-i --list` is deliberately **not** run (too slow on
 large clusters); a denied verb simply comes back as a `403`.
@@ -227,7 +263,9 @@ sends it back as `If-None-Match` and an unchanged list is a body-less 304
 that leaves the table untouched; the Age column is computed in the browser
 from each row's `created_at`, so it keeps ticking. Auto-refresh runs every 10 s below 1,000
 rows and every `max(30 s, 3 × last load time)` above, and pauses while the
-k9s terminal covers the table (one refresh when it closes).
+k9s terminal covers the table (one refresh when it closes). It also re-reads
+the namespace list every minute, stops while another page or window is in front,
+and catches up at once when you return.
 
 `health` colours the status cell: `ok`, `warn`, `bad`, `progressing`. For
 pods: `Terminating` when `deletionTimestamp` is set; a container waiting /
@@ -287,6 +325,8 @@ fallback when the row is gone):
 
 Every drawer has a **Refresh** button in its header, and re-reads its detail
 quietly about 1.5 s after an action on the object (restart, scale, sync, …).
+With Auto-refresh on, the section on screen is also re-read every 30 s and as
+soon as the object's row changes; it waits while you have text selected in it.
 Pod and workload drawers also have a **Monitor** button (opens the workload
 in the Monitor, row expanded) and an **HTTP** tab (next section, *Pod HTTP
 actions*); the pod Metrics tab ends with a **History (Monitor)** section.

@@ -48,13 +48,16 @@ for (const scheme of ['light', 'dark'] as const) test(`inbox → run → step �
   await expect(live).toHaveAttribute('data-state', 'running');
   await expect(live).toContainText(/Working/);
   if (process.env.OTTO_E2E_SHOTS) await page.screenshot({ animations: 'disabled', path: process.env.OTTO_E2E_SHOTS + '/inbox-phone-' + scheme + '.png' });
-  await expect(page.getByTestId('wf-runs-recent').locator(`[data-run-id="${done}"]`)).toBeVisible();
+  // A canceled run is not a completed one: it sits in its own fold, after Completed.
+  await expect(page.getByTestId('wf-runs-canceled').locator(`[data-run-id="${done}"]`)).toBeVisible();
+  await expect(page.getByTestId('wf-runs-canceled')).toContainText('Canceled');
+  await expect(page.getByTestId('wf-runs-recent').locator(`[data-run-id="${done}"]`)).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
 
   await live.getByRole('button').first().tap();
   await expect(page).toHaveURL(new RegExp(`#/workflows/${wf}/runs/${running}$`));
   const vh = page.viewportSize()!.height;
-  for (const id of ['wf-run-headline', 'wf-run-orbit']) {
+  for (const id of ['wf-run-headline', 'wf-now']) {
     const b = (await page.getByTestId(id).boundingBox())!;
     expect(b.y + b.height, `${id} on the first screen`).toBeLessThanOrEqual(vh);
   }

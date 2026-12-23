@@ -95,7 +95,8 @@ test('a first-timer still gets the coach once the lists answered', async ({ page
 test('a revisit shows the coach straight away, never the empty state first', async ({ page }) => {
   await firstTimer(page, 'Coach revisit WS');
   await page.evaluate(() => (location.hash = '#/settings'));
-  await expect(page.getByText(COACH)).toHaveCount(0, { timeout: 15_000 });
+  // The Agents page stays mounted, hidden, while another page shows (shell/keepAlive).
+  await expect(page.getByText(COACH)).toBeHidden({ timeout: 15_000 });
   await page.evaluate(() => {
     const w = window as unknown as { emptySeen?: boolean };
     new MutationObserver(() => {

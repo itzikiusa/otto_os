@@ -23,6 +23,10 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { savedChange } from '../../lib/heldRow';
+  import { keepIfSame } from '../../lib/quietRead';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
+  import ChangedElsewhere from '../../lib/components/ChangedElsewhere.svelte';
 
   let { workspaceId }: { workspaceId: string } = $props();
 
@@ -66,16 +70,22 @@
     };
   });
 
-  async function load(id = workspaceId): Promise<void> {
+  // Added, edited or removed in another window or by an agent.
+  useResourceSync({ kinds: ['browser_credential'], ignoreOwn: true, refetch: () => load(workspaceId, true) });
+
+  /** The sign-in in the form was saved or deleted in another window. */
+  const change = $derived(formOpen ? savedChange(creds, editing, (c) => JSON.stringify([c.username, c.allow_agent_use, c.notes])) : null);
+
+  async function load(id = workspaceId, quiet = false): Promise<void> {
     const mine = ++loadSeq;
-    loading = true;
+    if (!quiet) loading = true;
     try {
       const next = await browserApi.listCredentials(id);
       if (mine !== loadSeq || id !== workspaceId) return;
-      creds = next;
+      creds = keepIfSame(creds, next);
       loadError = '';
     } catch (e) {
-      if (mine !== loadSeq || id !== workspaceId) return;
+      if (mine !== loadSeq || id !== workspaceId || (quiet && creds.length)) return;
       loadError = loadErrorText(e);
     } finally {
       if (mine === loadSeq) loading = false;
@@ -260,6 +270,7 @@
   <Modal title={editing ? 'Edit credential' : 'Add credential'} onclose={closeForm}>
     {#snippet children()}
       <div class="form">
+        <ChangedElsewhere {change} noun="credential" />
         {#if !editing}
           <label>
             <span>Domain</span>
@@ -290,7 +301,7 @@
         </label>
         <label>
           <span>Notes</span>
-          <textarea dir="auto" bind:value={fNotes} rows="2"></textarea>
+          <textarea class="grow" style:--min-rows={3} dir="auto" bind:value={fNotes}></textarea>
         </label>
         <label class="checkbox">
           <input type="checkbox" bind:checked={fAllowAgentUse} />
@@ -307,7 +318,7 @@
     {/snippet}
     {#snippet footer()}
       <button class="btn" onclick={closeForm} disabled={saving}>Cancel</button>
-      <button class="btn primary" onclick={save} disabled={saving}>
+      <button class="btn primary" onclick={save} disabled={saving || change === 'deleted'}>
         {saving ? 'Saving…' : 'Save'}
       </button>
     {/snippet}
@@ -426,7 +437,7 @@
     box-sizing: border-box;
     background: var(--bg);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     padding: 0.4rem 0.55rem;
     font: inherit;

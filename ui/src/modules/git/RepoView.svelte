@@ -14,10 +14,12 @@
   import { plural } from '../../lib/plural';
   import Notice from '../../lib/components/Notice.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
   import { copyTextOrThrow } from '../../lib/clipboard';
   import { toasts } from '../../lib/toast.svelte';
   import { gitDensity } from './gitDensity.svelte';
   import { remoteHost } from './gitUiHelpers';
+  import { removeRepo } from './repoMenu';
   import { recentOverview } from '../../lib/api/gitOverview';
   import { prefetchFirstPage } from './graph/graphData.svelte';
   import { untrack } from 'svelte';
@@ -106,16 +108,22 @@
     });
   }
 
+  // The id alone, and nothing the two reads look at: a refreshed repo row or a
+  // moved ref (a background fetch) must not close an open resolver or drop the
+  // merge banner.
+  const repoId = $derived(repo.id);
   $effect(() => {
-    const id = repo.id;
-    resolving = false;
-    merging = false;
-    mergeOp = null;
-    mergeReq = null;
-    // Start status + first graph page in parallel immediately so slow optional
-    // overview sub-parts (worktrees/submodules/stashes) never gate first paint.
-    loadStatus(id);
-    if (untrack(() => effTab === 'graph')) prefetchFirstPage(id);
+    const id = repoId;
+    untrack(() => {
+      resolving = false;
+      merging = false;
+      mergeOp = null;
+      mergeReq = null;
+      // Start status + first graph page in parallel immediately so slow optional
+      // overview sub-parts (worktrees/submodules/stashes) never gate first paint.
+      loadStatus(id);
+      if (effTab === 'graph') prefetchFirstPage(id);
+    });
   });
 
   // Unmerged paths as the status reports them. A merge in progress ALWAYS shows
@@ -135,7 +143,7 @@
   const opKey = $derived(status?.op_in_progress ?? '');
   // G-070: a reply the daemon computed before the merge ended must not raise the banner again.
   const mergeGen = latestOnly();
-  $effect(() => readMergeState(repo.id, conflictKey));
+  $effect(() => readMergeState(repoId, conflictKey));
   function readMergeState(id: string, seen: string): void {
     const t = mergeGen.begin();
     // Nothing conflicted and no operation in progress: nothing to ask the daemon.
@@ -341,11 +349,15 @@
       <LoadState
         what={repo.name}
         variant="page"
-        error={`${statusError} If the folder moved or was deleted, remove the repository from the Git page and add it again.`}
+        error={`${statusError} If the folder moved or was deleted, remove the repository and add it again.`}
         empty
         loading={statusLoading}
         onretry={() => loadStatus(repo.id, true)}
-      />
+      >
+        {#snippet errorActions()}
+          <button type="button" class="btn danger" onclick={() => void removeRepo(repo)}><Icon name="trash" size={13} /> Remove from Otto…</button>
+        {/snippet}
+      </LoadState>
     {:else}
       <Skeleton rows={5} height={36} label="repository status" />
     {/if}

@@ -4,11 +4,14 @@
   import type { SessionStateInfo } from '../../lib/status';
   import type { StatusWord } from '../../lib/statusWords';
   import { viewport } from '../../lib/stores/viewport.svelte';
+  import PaneWorkspace from './PaneWorkspace.svelte';
 
-  let { state, word, hint, tight = false, children }: {
+  let { state, word, hint, workspaceId, tight = false, children }: {
     state: SessionStateInfo;
     word: StatusWord;
     hint?: string | null;
+    /** Named after the title while All workspaces is on. */
+    workspaceId?: string | null;
     tight?: boolean;
     children: Snippet;
   } = $props();
@@ -21,13 +24,17 @@
   {#if tight}
     <StatusDot {state} />
   {:else}
-    <span class="word {word.tone}" data-testid="pane-status" data-state={state.key} title={hint ?? state.hint ?? state.label}>{word.word}</span>
+    <div class="lead">
+      <span class="word {word.tone}" data-testid="pane-status" data-state={state.key} title={hint ?? state.hint ?? state.label}>{word.word}</span>
+      {#if viewport.navDrawer}<PaneWorkspace id={workspaceId} />{/if}
+    </div>
   {/if}
   {@render children()}
+  {#if !tight && !viewport.navDrawer}<PaneWorkspace id={workspaceId} />{/if}
 </div>
 
 <style>
-  .identity { display: contents; }
+  .identity, .lead { display: contents; }
   .word {
     flex: none;
     min-inline-size: 0;
@@ -61,8 +68,15 @@
     line-height: 1.25;
     text-align: center;
   }
-  .stacked > .word {
+  .stacked > .lead {
     order: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-3);
+    min-inline-size: 0;
+  }
+  .stacked .word {
     font-size: var(--fs-xs);
     line-height: 1.2;
   }

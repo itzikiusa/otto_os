@@ -133,7 +133,15 @@ export function formatDateTime(
   if (options === undefined && locale === undefined) {
     return (defaultDateTimeFmt ??= new Intl.DateTimeFormat(undefined, DEFAULT_DATE_TIME_OPTIONS)).format(dt);
   }
-  return getDateTimeFormat(locale, options ?? DEFAULT_DATE_TIME_OPTIONS).format(dt);
+  return getDateTimeFormat(locale, withDateTimeFields(options)).format(dt);
+}
+
+const DATE_TIME_FIELDS = ['weekday', 'era', 'year', 'month', 'day', 'dayPeriod', 'hour', 'minute', 'second', 'fractionalSecondDigits', 'dateStyle', 'timeStyle'] as const;
+/** Options that name no field (`{ timeZone }` alone) keep the date AND the
+ *  time, as `Date#toLocaleString` does; `Intl.DateTimeFormat` drops the time. */
+function withDateTimeFields(options?: Intl.DateTimeFormatOptions): Intl.DateTimeFormatOptions {
+  if (!options) return DEFAULT_DATE_TIME_OPTIONS;
+  return DATE_TIME_FIELDS.some((f) => options[f] !== undefined) ? options : { ...DEFAULT_DATE_TIME_OPTIONS, ...options };
 }
 
 /** Format a Date-only string (matching `Date#toLocaleDateString()`) via cached `Intl.DateTimeFormat`. */

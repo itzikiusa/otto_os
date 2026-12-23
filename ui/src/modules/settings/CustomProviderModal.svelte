@@ -5,7 +5,7 @@
   import { harnessLabel } from '../../lib/providers';
   import { inferredProviderFamily, previewProvider, type ProviderDef } from './providerForm';
 
-  const BUILTIN_NAMES = new Set(['claude', 'codex', 'agy', 'gemini', 'grok', 'opencode', 'pi', 'muse', 'shell']);
+  const BUILTIN_NAMES = new Set(['claude', 'codex', 'agy', 'grok', 'opencode', 'pi', 'muse', 'shell']);
 
   interface Props {
     previous?: ProviderDef;
@@ -103,7 +103,6 @@
             <option value="claude">Claude Code</option>
             <option value="codex">Codex</option>
             <option value="agy">Antigravity</option>
-            <option value="gemini">Gemini CLI</option>
             <option value="grok">Grok</option>
             <option value="opencode">OpenCode</option>
             <option value="pi">Pi</option>

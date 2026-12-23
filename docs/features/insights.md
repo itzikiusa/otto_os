@@ -6,8 +6,8 @@ and cached on disk. Each run spawns a real, headless agent session that executes
 the bundled `insights` skill for one **closed** period (the previous day, ISO
 week, or calendar month), classifies and compares the activity, and writes a
 report HTML + a markdown summary + a metrics JSON. Reports are listed and opened
-inside the app; a finished run also fires an `insight_ready` WebSocket event that
-can be relayed to Slack / Telegram.
+inside the app; a finished scheduled run also fires an `insight_ready` WebSocket
+event that can be relayed to Slack / Telegram.
 
 > Insights are **global** (not per-workspace) and **opt-in** — all three cadences
 > default OFF. Runs are **catch-up**: a scheduled report missed while the app was
@@ -209,6 +209,15 @@ to 20 attempts ≈ 1 minute) and toasts "Insights report ready" when a new repor
 appears. A scheduled run instead fires the `insight_ready` WS event (§8) when its
 period lands.
 
+An open Insights page follows everything else by itself: a run started by the
+schedule or in another window shows as running, and its report joins the list
+when it is published. It never changes the report you are reading or your
+filter. The page and **Settings → Insights** also follow the schedule when it is
+changed elsewhere; a provider or model edit that is still being saved is left
+alone. One that couldn’t be saved stays for **Retry**, which keeps the schedule
+as it is saved now; if another report agent was saved meanwhile, a line under
+the error says so.
+
 ### Caching & idempotency
 
 There is no separate cache layer — **the on-disk artifacts are the cache.** A
@@ -380,6 +389,13 @@ event is relayed to enabled Slack / Telegram integrations as
 `Insights report ready: <period>` via `otto-channels/improve_notify.rs`. Because
 insights are global, the notification has **no workspace scope** and is delivered
 to all enabled integrations.
+
+### WebSocket — `resource_changed`
+
+Open pages refresh on two id-less cues, sent to every client: `insight_report`
+(any run, manual or scheduled, started or ended, or was cancelled) and
+`insights_config` (the schedule or the report agent was saved). They carry no
+period and are never relayed to Slack / Telegram.
 
 ---
 

@@ -7,7 +7,7 @@
   import { pickFiles } from './textFiles';
   import type { StageAttachments } from './stageAttachments.svelte';
 
-  let { part, files, busy = false, onmention, onemoji, onterminal, oncontext }: {
+  let { part, files, busy = false, onmention, onemoji, onterminal, oncontext, onfactory }: {
     part: 'picker' | 'list';
     files: StageAttachments;
     busy?: boolean;
@@ -15,6 +15,7 @@
     onemoji?: () => void;
     onterminal?: () => void;
     oncontext?: () => void;
+    onfactory?: () => void;
   } = $props();
   let input = $state<HTMLInputElement | null>(null);
 
@@ -23,10 +24,12 @@
     ctxMenu.showAt(e.currentTarget as HTMLElement, [
       { label: 'File or folder', icon: 'file', hint: '@', action: onmention },
       ...(can.images || can.files ? [{ label: can.files ? (can.images ? 'Image or PDF…' : 'PDF…') : 'Image…', icon: 'image', action: () => pickFiles(input, can) }] : []),
-      { label: 'Attach text or code…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(input) },
+      { label: 'Text or code file…', icon: 'file', hint: 'up to 128 KiB', action: () => pickFiles(input) },
       ...(oncontext ? [{ label: 'Add workspace context…', icon: 'folder', action: oncontext }] : []),
       { label: 'Insert emoji…', icon: 'smile', hint: ':', action: onemoji },
-      ...(onterminal ? [{ separator: true }, { label: 'Start in terminal…', icon: 'terminal', action: onterminal }] : []),
+      ...(onfactory || onterminal ? [{ separator: true }] : []),
+      ...(onfactory ? [{ label: 'Send to Factory…', icon: 'layers', disabled: files.pending > 0, title: files.pending ? 'Wait for the attachment to finish reading' : 'Open a new work item with this draft: agents take it from spec to pull request', action: onfactory }] : []),
+      ...(onterminal ? [{ label: 'Start in terminal…', icon: 'terminal', action: onterminal }] : []),
     ]);
   }
 

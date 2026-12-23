@@ -54,9 +54,15 @@ pub struct UpdateGitAccountReq {
     pub api_base_url: Option<String>,
     /// Non-empty → rotate Keychain secret; empty/absent → keep existing.
     pub token: Option<String>,
-    /// Set the user-entered token expiry; absent (None) → keep current.
-    #[serde(default)]
-    pub token_expires_at: Option<DateTime<Utc>>,
+    /// Tri-state token expiry: absent → keep current, `null` → clear it, a
+    /// timestamp → set it (EC-04: a plain `Option` read `null` as "keep", so a
+    /// rotated, non-expiring token kept showing "expired" forever).
+    #[serde(
+        default,
+        deserialize_with = "de_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub token_expires_at: Option<Option<DateTime<Utc>>>,
 }
 
 /// `PATCH /api/v1/issue/accounts/{id}`

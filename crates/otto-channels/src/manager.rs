@@ -226,6 +226,45 @@ async fn resolve_all_tokens(
     .unwrap_or_else(|e| vec![Err(format!("token read task failed: {e}")); n])
 }
 
+/// Run a Slack / Telegram listener under [`otto_core::supervise`] (SF-07).
+/// `run` only returns on cancel, so the one way out is a panic while handling
+/// an inbound message: before, that ended the bridge for good while Settings →
+/// Channels still said "connected". Supervised, a panic restarts it with
+/// backoff, and the restart first reports `reconnecting` on the SAME health
+/// generation (a superseded generation's update is a no-op). A run whose
+/// generation was cancelled meanwhile does not come back.
+fn spawn_listener<S, F, Fut>(
+    name: &'static str,
+    cancel: Arc<AtomicBool>,
+    health: crate::health::Health,
+    state: S,
+    run: F,
+) -> JoinHandle<()>
+where
+    S: Clone + Send + 'static,
+    F: Fn(S, Arc<AtomicBool>, crate::health::Health) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let first = Arc::new(AtomicBool::new(true));
+    let run = Arc::new(run);
+    otto_core::supervise::spawn(
+        name,
+        (state, cancel, health, first),
+        move |(state, cancel, health, first)| {
+            let run = Arc::clone(&run);
+            async move {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !first.swap(false, Ordering::Relaxed) {
+                    health.reconnecting("the listener stopped unexpectedly; restarting");
+                }
+                run(state, cancel, health).await;
+            }
+        },
+    )
+}
+
 /// The `(workspace, channel)` keys of the listener-backed integrations in
 /// `integrations` (webhooks have no listener, so no health entry).
 #[cfg(test)]
@@ -514,9 +553,13 @@ impl ChannelManager {
                             pending: false,
                         },
                     );
-                    tokio::spawn(async move {
-                        crate::telegram::run(integ, token, b, c, h).await;
-                    });
+                    spawn_listener(
+                        "channels-telegram-listener",
+                        c,
+                        h,
+                        (integ, token, b),
+                        |(integ, token, b), c, h| crate::telegram::run(integ, token, b, c, h),
+                    );
                 }
                 ListenerTokens::Slack {
                     bot_token,
@@ -559,9 +602,15 @@ impl ChannelManager {
                             pending: false,
                         },
                     );
-                    tokio::spawn(async move {
-                        crate::slack::run(integ, bot_token, app_token, b, c, h).await;
-                    });
+                    spawn_listener(
+                        "channels-slack-listener",
+                        c,
+                        h,
+                        (integ, bot_token, app_token, b),
+                        |(integ, bot_token, app_token, b), c, h| {
+                            crate::slack::run(integ, bot_token, app_token, b, c, h)
+                        },
+                    );
                 }
                 // Webhooks are request-driven (the inbound HTTP route calls the
                 // bridge directly), so the supervisor spawns no listener for them.
@@ -588,6 +637,55 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use otto_core::domain::Integration;
+
+    #[tokio::test]
+    async fn a_panicking_listener_is_restarted_and_reports_reconnecting() {
+        use crate::health::{snapshot, Health, ListenerState};
+        use std::sync::atomic::AtomicU32;
+        const WS: &str = "ws_sf07_supervised";
+        let ws = WS;
+        let runs = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let h = Health::begin(ws, Channel::Telegram);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = spawn_listener(
+            "test-listener",
+            Arc::clone(&cancel),
+            h,
+            (Arc::clone(&runs), Arc::clone(&seen)),
+            |(runs, seen), cancel, h| async move {
+                let n = runs.fetch_add(1, Ordering::SeqCst);
+                seen.lock().unwrap().push(snapshot(WS)[0].state);
+                if n == 0 {
+                    h.connected();
+                    panic!("bad inbound payload");
+                }
+                // Second generation: stays up until cancelled.
+                while !cancel.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            },
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while runs.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "the listener was not restarted after a panic"
+        );
+        // The restart left the stale "connected" before running again.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![ListenerState::Connecting, ListenerState::Reconnecting]
+        );
+        cancel.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     fn integration(channel: Channel, updated_at: chrono::DateTime<Utc>) -> Integration {
         Integration {

@@ -103,7 +103,7 @@ test('ReviewPanel.poll enforces MAX_POLLS and resumePolling resets stale state',
 
 test('ReviewPanel.load resets per-PR transient state and resolves pending postConfirm', async () => {
   let resolvedWith: unknown = 'unset';
-  const s = componentFunctions(git('ReviewPanel.svelte'), ['load', 'cancelPendingPostConfirm'], {
+  const s = componentFunctions(git('ReviewPanel.svelte'), ['load', 'resetRunState', 'cancelPendingPostConfirm'], {
     reviewGeneration: 0,
     disposed: false,
     loading: false,
@@ -111,6 +111,7 @@ test('ReviewPanel.load resets per-PR transient state and resolves pending postCo
     pollCount: 15,
     pollStale: true,
     editingBody: { c1: 'unsaved' },
+    newerRun: true,
     diffExpanded: { c1: true },
     historyExpanded: { 0: true },
     actionBusy: { c1: 'edit' },
@@ -314,6 +315,7 @@ test('LocalReviewPanel drops stale loadRefs, loadExisting, poll and startReview 
     MAX_POLLS: 10,
     budgetWarned: false,
     checked: {},
+    newer: null,
     git: { refs: () => refsDef.promise },
     api: {
       get: (url: string) => (url.endsWith('/local-reviews') ? existingDef.promise : pollDef.promise),
@@ -624,7 +626,7 @@ test('FocusView.loadPrs on 177 repos: uses single /git/focus/prs aggregator, cac
 test('accountCause: a missing account or token says what is wrong, never "unreachable"', () => {
   const none = accountCause('invalid: repo has no git account: link a github account to this repo (Git → repo card → Account)');
   assert.match(none ?? '', /^No git account is linked to this repo\./);
-  assert.match(accountCause('invalid: token missing for git account acc-7', (id) => (id === 'acc-7' ? 'work GitHub' : undefined)) ?? '', /^The token for work GitHub is missing\. Add it again in Settings → Git Accounts\.$/);
+  assert.match(accountCause('invalid: token missing for git account acc-7', (id) => (id === 'acc-7' ? 'work GitHub' : undefined)) ?? '', /^The token for work GitHub is missing\. Add it again in Settings → Git accounts\.$/);
   assert.match(accountCause('invalid: token missing for git account acc-7') ?? '', /this repo’s git account/);
   assert.equal(accountCause('error sending request: connection refused'), null);
 });

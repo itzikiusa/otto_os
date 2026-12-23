@@ -5,6 +5,7 @@
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import WidgetCard from './WidgetCard.svelte';
   import { database } from '../../lib/stores/database.svelte';
@@ -196,7 +197,7 @@
       {/each}
     </select>
 
-    {#if canEdit}
+    {#if canEdit && database.dashboards.length > 0}
       <button class="btn small" onclick={newDashboard}><Icon name="plus" size={12} />New</button>
     {/if}
 
@@ -226,6 +227,12 @@
       {/if}
     {/if}
   </div>
+
+  {#if database.dash.removedDashboardName}
+    <Notice title="Dashboard deleted" ondismiss={() => (database.dash.removedDashboardName = null)} dismissLabel="Dismiss the deleted-dashboard notice">
+      “{database.dash.removedDashboardName}” was deleted on another device.
+    </Notice>
+  {/if}
 
   <LoadState
     what="dashboards"
@@ -283,7 +290,7 @@
     {/if}
     <div class="field">
       <label for="w-stmt">Statement</label>
-      <textarea dir="ltr" id="w-stmt" class="input mono" rows="4" bind:value={wStatement} spellcheck="false"></textarea>
+      <textarea dir="ltr" id="w-stmt" class="input mono grow" style:--min-rows={8} bind:value={wStatement} spellcheck="false"></textarea>
     </div>
     <div class="field">
       <span class="field-label" id="w-viz-label">Visualization</span>

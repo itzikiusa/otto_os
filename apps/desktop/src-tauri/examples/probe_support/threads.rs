@@ -23,7 +23,7 @@ pub fn verify(view: &Webview, threads: &Value) {
             "claude" => "Stream JSON",
             "codex" => "Codex app-server",
             "pi" => "Pi RPC",
-            "agy" | "gemini" | "grok" | "opencode" | "muse" => "ACP",
+            "agy" | "grok" | "opencode" | "muse" => "ACP",
             _ => panic!("unrecognized fixture {provider}"),
         };
         let message = json!(format!("Native {provider} round trip ✓"));

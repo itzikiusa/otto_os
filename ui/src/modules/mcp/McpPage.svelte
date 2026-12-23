@@ -36,6 +36,8 @@
   import type { McpApproval, McpApprovalCursor } from '../../lib/api/types';
   import { EVENT_COMPLETE_SAFETY_MS } from '../../lib/live';
   import LazyMount from '../../lib/components/LazyMount.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   // Profiles is its own section, behind a dynamic import so the editor and
   // tool-group tables don't ride on every MCP page open (bundle budget).
@@ -229,6 +231,21 @@
   });
   const reloadApprovals = (): void => approvalsQuery?.now();
 
+  // Servers added, edited or removed from another window or device
+  // (`resource_changed` kind `mcp_server`, incl. allowlist writes): re-read in
+  // the background. A removed server that was open closes with a notice.
+  let removedNotice = $state(false);
+  useResourceSync({
+    kinds: ['mcp_server'],
+    workspaceId: () => wsId,
+    refetch: async () => {
+      if (!wsId || serversWsId !== wsId) return;
+      const open = mcpUiState.selectedServerId;
+      await loadServers(true);
+      if (open && serversWsId === wsId && !servers.some((s) => s.id === open)) removedNotice = true;
+    },
+  });
+
   function patchServer(updated: McpServerDetail): void {
     servers = servers.map((server) => (server.id === updated.id ? updated : server));
     mcpUiState.patchServer(updated);
@@ -323,7 +340,7 @@
         }}><Icon name="chevronLeft" size={14} /> Settings</button>
       {/if}
     {/snippet}
-    {#snippet titleContent()}MCP<span class:sr-only={viewport.isPhone || viewport.isTablet}>{' Control Plane'}</span>{/snippet}
+    {#snippet titleContent()}MCP<span class="sr-only">{' Control Plane'}</span>{/snippet}
     {#snippet badge()}
       {#if ws.current}
         <span class="workspace-badge">
@@ -390,6 +407,9 @@
             body="MCP servers that run through Otto, and their tools, belong to a workspace."
           />
         {:else}
+          {#if removedNotice}
+            <Notice title="Server removed" ondismiss={() => (removedNotice = false)}>The server you had open was removed elsewhere.</Notice>
+          {/if}
           <LazyMount
             lazy={ServersTab}
             what="the external servers"

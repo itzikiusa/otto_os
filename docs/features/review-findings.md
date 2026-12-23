@@ -186,9 +186,8 @@ of `critical`/`high` severity. The Review panel's merge-readiness banner (see
   (the 5 values), each with a live count; a header count and a **Proof Pack**
   button (§7).
 
-The board subscribes to the `findingBus` (driven by the WS events in §8) and
-silently re-fetches when a finding under *this* review changes — the same pattern
-the Review panel uses for `review_changed`.
+The board listens to the WS events in §8 and silently re-fetches when a finding
+under *this* review changes, and once after the event socket was down.
 
 ---
 
@@ -305,8 +304,8 @@ All routes are under `/api/v1`.
 
 ### WebSocket events
 
-Workspace-scoped; emitted from `routes/{findings,proof_pack}.rs` and routed
-through the `findingBus` in `ui/src/lib/events.svelte.ts`. The board re-fetches
+Workspace-scoped; emitted from `routes/{findings,proof_pack}.rs` and delivered
+through `appLive` (`ui/src/lib/live.ts`). The board re-fetches
 `GET /reviews/{id}/findings` when the event's `review_id` matches the open board.
 
 - **`finding_updated`** — a finding's workflow `status` (or a tracked field)
@@ -423,7 +422,7 @@ Tables created/changed:
 | `seen ×N` keeps climbing but status won't change | Re-detection bumps `occurrence_count` and **never resets your `status`** by design — your triage is sticky across re-reviews. |
 | "Convert to Jira" → 400 `invalid` | No Jira account is configured. Connect one under Settings → Issue Accounts ([`./jira-confluence.md`](./jira-confluence.md)). |
 | An agent action didn't open a session | `session_id` is only returned for agent-backed actions (fix / verify / regression-test); the others are pure status moves. |
-| Board not updating live | It refetches off `finding_updated`/`finding_action_started`/`proof_pack_exported` via the `findingBus`; if the socket dropped, it re-fetches on the next match. |
+| Board not updating live | It refetches on `finding_updated`/`finding_action_started` for its review, when an agent of the review was run again, and once after the event socket was down. Check the connection state in the sidebar. |
 | Export ran but nothing in memory search | Only **verified** findings are ingested into memory. Verify the relevant findings first, then re-export. |
 | Approve/Reject not shown | They only appear once the **Require human approval** gate is set and the finding isn't already decided. |
 

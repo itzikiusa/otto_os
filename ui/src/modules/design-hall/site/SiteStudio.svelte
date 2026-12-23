@@ -617,8 +617,8 @@
         <Icon name={playMotion ? 'square' : 'play'} size={12} /> Motion
       </button>
       <span class="sep"></span>
-      <button class="icon-btn" onclick={undo} disabled={!canUndo || readonly} aria-label="Undo" title="Undo" aria-keyshortcuts="Meta+z"><Icon name="chevronLeft" size={14} /></button>
-      <button class="icon-btn" onclick={redo} disabled={!canRedo || readonly} aria-label="Redo" title="Redo" aria-keyshortcuts="Meta+Shift+z"><Icon name="chevronRight" size={14} /></button>
+      <button class="icon-btn" onclick={undo} disabled={!canUndo || readonly} aria-label="Undo" title="Undo" aria-keyshortcuts="Meta+z"><Icon name="undo" size={14} /></button>
+      <button class="icon-btn" onclick={redo} disabled={!canRedo || readonly} aria-label="Redo" title="Redo" aria-keyshortcuts="Meta+Shift+z"><Icon name="stepOver" size={14} /></button>
       {#if findings.some((f) => f.level === 'error')}
         <button class="chip bad" onclick={() => { select(null, null); showInsp(true); }} title="Open the checks in the Design panel">
           <Icon name="warning" size={12} /> {findings.filter((f) => f.level === 'error').length} to fix

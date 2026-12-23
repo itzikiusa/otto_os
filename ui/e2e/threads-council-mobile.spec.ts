@@ -37,7 +37,19 @@ test('a council on a phone: the details drawer switches seats, the parent chip g
   // A seat that already answered sits under Previous.
   if (await subs.getByTestId('details-previous').count()) await subs.getByTestId('details-previous').tap();
   await expect(subs.getByTestId('details-subagent')).toHaveCount(1);
-  await expectFullyInViewport(page, page.getByTestId('thread-details-card'), 'details card (phone)');
+  // The drawer fits the screen; on a small phone the card scrolls inside it,
+  // so its last row and its first are both a scroll away.
+  await expectFullyInViewport(page, page.getByRole('dialog', { name: 'Thread details' }), 'details drawer (phone)');
+  const card = page.getByTestId('thread-details-card');
+  for (const [row, what] of [[subs.getByTestId('details-subagent'), 'seat row'], [card.getByRole('button').first(), 'first card row']] as const) {
+    await row.scrollIntoViewIfNeeded();
+    await expectFullyInViewport(page, row, what);
+    // In view inside the scroller too, not under the header or the launcher.
+    expect(await row.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return [r.top + 2, r.bottom - 2].every((y) => el.contains(document.elementFromPoint(r.left + r.width / 2, y)));
+    }), `${what} is not covered`).toBe(true);
+  }
   await expectNoHorizontalOverflow(page);
   await page.screenshot({ path: info.outputPath('council-phone-light.png'), animations: 'disabled' });
   await page.emulateMedia({ colorScheme: 'dark' });
@@ -69,7 +81,7 @@ test('a council on a phone is not laid side by side: the ⋯ offers no grid', as
   await page.evaluate(() => {
     const m = (window as unknown as { __mockRuntime: { seed: (r: Record<string, unknown>) => string } }).__mockRuntime;
     const meta = (seat: number) => ({ council: { id: 'cnc_grid', seat, role: 'seat' }, read_only: true });
-    const seats = ['claude', 'codex', 'gemini', 'grok'];
+    const seats = ['claude', 'codex', 'muse', 'grok'];
     seats.forEach((provider, i) =>
       m.seed({
         id: `rt_g${i + 1}`,

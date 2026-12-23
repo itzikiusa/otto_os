@@ -1,8 +1,9 @@
-import { formatDateTime } from '../../lib/intlCache.ts';
+import { formatDateTime, getNumberFormat } from '../../lib/intlCache.ts';
+import { plural } from '../../lib/plural.ts';
 // Pure helpers extracted from GroupsTab.svelte (state badge class + offset
 // reset payload/label formatting + incremental lag delta application).
-import type { GroupSummary } from '../../lib/api/types';
-import type { GroupLagDeltasResp } from './types';
+import type { GroupOffset, GroupSummary } from '../../lib/api/types';
+import type { DryRunResp, GroupLagDeltasResp } from './types';
 
 export type ResetMode = 'earliest' | 'latest' | 'offset' | 'timestamp';
 
@@ -99,4 +100,19 @@ export function validateResetInput(
     return 'Offset must be a non-negative whole number';
   }
   return null;
+}
+
+/** The offsets table's rows: as sent (topic, partition) or the largest lag first. */
+export function sortOffsets(offsets: readonly GroupOffset[] | undefined, byLag: boolean): GroupOffset[] {
+  const rows = [...(offsets ?? [])];
+  return byLag ? rows.sort((a, b) => b.lag - a.lag) : rows;
+}
+
+/** What a reset does, for its confirm: the target and the previewed change. */
+export function resetSummary(target: string, preview: DryRunResp | null): string {
+  const n = getNumberFormat();
+  const change = preview
+    ? `${plural(preview.partitions.length, 'partition')} · lag ${n.format(preview.total_lag_before)} → ${n.format(preview.total_lag_after)}`
+    : 'Not previewed — use Preview to see the per-partition change first.';
+  return `Reset ${target} · ${change}`;
 }

@@ -206,7 +206,8 @@ test('picking Files or Output on a live run stays on that tab without a step in 
   const heading = header.getByRole('heading', { level: 1 });
   await expect(heading.getByRole('button', { name: 'Workflows', exact: true })).toBeVisible();
   await expect(heading.getByRole('button', { name: 'E2E Live tab stay', exact: true })).toBeVisible();
-  await expect(heading).toContainText(`Run #${run.slice(-8)}`);
+  await expect(heading).toContainText(`#${run.slice(-8)}`);
+  await expect(heading.getByTestId('wf-run-title')).toContainText('E2E Live tab stay');
   await expect(header.getByTestId('wf-run-status')).toHaveAttribute('data-status', 'running');
   await expect(header).toContainText(/1\/2 steps · \d+\.\d+s/);
   await expect(header.locator('.ph-row')).toHaveCSS('height', '46px');
@@ -218,10 +219,11 @@ test('picking Files or Output on a live run stays on that tab without a step in 
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await expect(activeStep.locator('.state-dot')).toHaveCSS('animation-name', 'none');
 
-  const orbitTime = page.getByTestId('wf-run-orbit-time');
-  await expect(orbitTime).toHaveAttribute('aria-label', /^Running for /);
-  await expect(orbitTime).toHaveAttribute('title', /^Running for /);
-  await expect(orbitTime).toContainText('elapsed');
+  // While running: no ring, one progress figure in the header; the Now strip lists the agent; Follow live is on.
+  await expect(page.getByTestId('wf-run-orbit')).toHaveCount(0);
+  await expect(page.getByTestId('wf-now').getByTestId('wf-now-agent')).toHaveCount(1);
+  await expect(page.getByTestId('wf-follow-live')).toHaveAttribute('aria-pressed', 'true');
+  if (process.env.OTTO_E2E_SHOTS) for (const colorScheme of ['light', 'dark'] as const) { await page.emulateMedia({ colorScheme }); await page.screenshot({ animations: 'disabled', path: `${process.env.OTTO_E2E_SHOTS}/live-${colorScheme}.png` }); }
 
   const filesTab = page.getByTestId('wf-step-tab-files');
   await filesTab.click();
@@ -260,6 +262,9 @@ test('a settled step\'s conversation is read-only: no Revive, Stop or limit card
   const run = await startRun(api, wf);
   await waitRun(api, run, settled);
   await openRun(page, wf, run, 'one');
+  // A finished step opens on its Output; the conversation is the next tab.
+  await expect(page.getByTestId('wf-step-tab-output')).toHaveAttribute('aria-selected', 'true');
+  await page.getByTestId('wf-step-tab-conversation').click();
   await expect(page.getByTestId('wf-step-conversation')).toBeVisible({ timeout: 20_000 });
   // The step persona's answer (fake_script.rs): the real thread, read-only once settled.
   await expect(page.getByTestId('wf-step-conversation').getByText('step done').first()).toBeVisible();
@@ -275,8 +280,10 @@ test('switching from a step whose thread is gone to a live one shows the live co
   expect(goneThread, 'the step ran on a thread').toBeTruthy();
   await page.route(`**/api/v1/runtime-sessions/${goneThread}**`, (r) => r.fulfill({ status: 404, json: { error: 'not found' } }));
   await openRun(page, wf, run, 'gone');
+  await page.getByTestId('wf-step-tab-conversation').click();
   await expect(page.getByTestId('wf-step-digest')).toBeVisible({ timeout: 20_000 });
   await stepRow(page, 'kept').click();
+  await page.getByTestId('wf-step-tab-conversation').click();
   await expect(page.getByTestId('wf-step-conversation')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId('wf-step-digest')).toHaveCount(0);
 });
@@ -425,6 +432,7 @@ test('long conversation folds like Threads, loads newest page first, and anchors
   });
 
   await openRun(page, wf, run, 'one');
+  await page.getByTestId('wf-step-tab-conversation').click(); // a finished step opens on its Output
   const conv = page.getByTestId('wf-step-conversation');
   const scroller = conv.locator('.rt-scroll');
   await expect(conv.getByText('Answer for turn 60:', { exact: false })).toBeVisible({ timeout: 20_000 });

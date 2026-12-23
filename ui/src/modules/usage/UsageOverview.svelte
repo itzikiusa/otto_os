@@ -175,7 +175,7 @@
             <Icon name="chevronDown" size={12} />
           </button>
         {/if}
-        {#each headsUp as h (h.text)}
+        {#each headsUp as h (h.id)}
           <p class="heads-up" class:over={h.over}><Icon name="warning" size={14} /> {h.text}</p>
         {/each}
       </section>
@@ -287,6 +287,9 @@
       border-inline-start: 1px solid var(--separator);
     }
     .ov-rail > * { min-inline-size: 0; }
+    /* Sticky makes the rail its own layer: a dialog opened from it (budgets,
+       unattended work, storage) would sit under the rows beside it. */
+    .ov-rail:has(:global([aria-modal='true'])) { z-index: var(--z-modal); }
   }
   .scope { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
   .scope select { inline-size: auto; max-inline-size: 100%; font-size: var(--fs-s); }

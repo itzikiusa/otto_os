@@ -57,6 +57,14 @@
   }
   let { title, icon, status, meta, selected = false, checked, depth = 0, expanded, ontoggle, tree = false, trailing, actions, disabled = false, dragover = false, menu, tip, testid, onclick }: Props = $props();
 
+  /** A cut-off title says itself on hover (an explicit `tip` wins). */
+  function tipIfClipped(e: MouseEvent & { currentTarget: HTMLButtonElement }): void {
+    if (tip) return;
+    const el = e.currentTarget.querySelector<HTMLElement>('.side-row-title');
+    if (el && el.scrollWidth > el.clientWidth) e.currentTarget.title = title;
+    else e.currentTarget.removeAttribute('title');
+  }
+
   function openMenu(e: MouseEvent): void {
     if (!menu) return;
     e.preventDefault();
@@ -82,6 +90,7 @@
     aria-expanded={expanded}
     aria-current={!tree && selected ? 'true' : undefined}
     {onclick}
+    onmouseenter={tipIfClipped}
     oncontextmenu={menu ? openMenu : undefined}
     use:rowMenu
   >

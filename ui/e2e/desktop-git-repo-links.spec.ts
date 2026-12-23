@@ -19,7 +19,7 @@ test('Pull requests on a GitHub repo with no git account: says what is wrong and
   await page.goto('/#/git/' + repo.id + '/prs');
   const err = page.getByText(/No git account is linked to this repo/);
   await expect(err).toBeVisible({ timeout: 30_000 });
-  await expect(err).toContainText('Settings → Git Accounts');
+  await expect(err).toContainText('Settings → Git accounts');
   await expect(page.getByText(/unreachable/i)).toHaveCount(0);
 });
 

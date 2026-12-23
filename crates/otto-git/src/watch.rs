@@ -10,8 +10,8 @@
 //! (local, lock-free) status.
 //!
 //! Noise is filtered before anything is sent: `.git` internals other than the
-//! index / HEAD / refs / config / stash reflog / operation markers,
-//! `node_modules`, and
+//! index / HEAD / refs / config / stash reflog / operation markers and the
+//! list of linked worktrees, `node_modules`, and
 //! paths the repo's top-level `.gitignore` files (plus `info/exclude`) ignore —
 //! a `cargo build` in `target/` must not turn into a status storm. A path the
 //! filter can't classify counts as relevant: the cost of a false positive is
@@ -104,7 +104,7 @@ struct RepoState {
     git_dir: PathBuf,
     /// A linked worktree's common git dir, where its branch refs live.
     common_dir: Option<PathBuf>,
-    ignore: RwLock<Gitignore>,
+    ignore: RwLock<IgnoreSet>,
     /// Coalesces `.gitignore` reload tasks off the notify callback thread.
     rebuilding_ignore: AtomicBool,
     events: Mutex<broadcast::Sender<Event>>,
@@ -166,7 +166,29 @@ fn is_index_only_path(git_dir: &Path, path: &Path) -> bool {
     }
 }
 
+/// Does `path`, below `dir` (a repo's own or common git dir), change what
+/// `git worktree list` answers? `worktrees/<name>` coming or going, and its
+/// `HEAD`, `locked` and `gitdir` — never its index or logs, which every
+/// `git add` in that worktree rewrites.
+fn is_worktree_list_path(dir: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut c = rel.components().map(|c| c.as_os_str());
+    if c.next().is_none_or(|f| f != "worktrees") {
+        return false;
+    }
+    match (c.next(), c.next(), c.next()) {
+        (Some(_), Some(file), None) => ["HEAD", "locked", "gitdir"].iter().any(|n| file == *n),
+        (_, None, _) => true,
+        _ => false,
+    }
+}
+
 fn is_ref_metadata_path(git_dir: &Path, path: &Path) -> bool {
+    if is_worktree_list_path(git_dir, path) {
+        return true;
+    }
     let Ok(rel) = path.strip_prefix(git_dir) else {
         return false;
     };
@@ -190,7 +212,7 @@ fn note_touched(root: &Path, git_dir: &Path, path: &Path, t: &mut Touched) {
         let mut c = rel.components().map(|c| c.as_os_str());
         let first = c.next();
         let diff_neutral = first.is_some_and(|f| {
-            ["config", "logs", "BISECT_LOG", "sequencer"]
+            ["config", "logs", "BISECT_LOG", "sequencer", "worktrees"]
                 .iter()
                 .any(|n| f == *n)
         }) || (first.is_some_and(|f| f == "refs")
@@ -481,7 +503,11 @@ impl RepoWatchers {
                 }
                 let ignore = cb_state.ignore.read().unwrap_or_else(|e| e.into_inner());
                 let common = cb_state.common_dir.as_deref();
-                let common_hit = is_common_ref_path(common, p);
+                // A linked worktree's own git dir is one of the common dir's
+                // `worktrees/`: its HEAD is this repo's HEAD, not a list row.
+                let common_hit = is_common_ref_path(common, p)
+                    || (!p.starts_with(&cb_state.git_dir)
+                        && common.is_some_and(|c| is_worktree_list_path(c, p)));
                 if common_hit || relevant(&cb_state.root, &cb_state.git_dir, p, &ignore) {
                     hit = true;
                     if common_hit || is_ref_metadata_path(&cb_state.git_dir, p) {
@@ -523,8 +549,10 @@ impl RepoWatchers {
             let _ = watcher.watch(&git_dir, RecursiveMode::NonRecursive);
         }
         // Its branch refs live in the common dir: `refs/` and `packed-refs`.
+        // So do its sibling worktrees.
         if let Some(common) = common_dir.filter(|c| !c.starts_with(&root)) {
             let _ = watcher.watch(&common.join("refs"), RecursiveMode::Recursive);
+            let _ = watcher.watch(&common.join("worktrees"), RecursiveMode::Recursive);
             let _ = watcher.watch(&common, RecursiveMode::NonRecursive);
         }
         Some(Entry {
@@ -558,11 +586,46 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The repo's ignore rules, each `.gitignore` scoped to its own directory.
+///
+/// One `GitignoreBuilder` rooted at the repo matches EVERY added glob
+/// relative to the repo root, so a nested `vendor/x/.gitignore` listing
+/// `Makefile` used to hide the root `Makefile` too: its save emitted no
+/// `RepoStatusChanged`, and the Git page kept serving the 60 s watched
+/// status memo. Git scopes a nested file to its directory, and so do we.
+pub(crate) struct IgnoreSet {
+    /// Global excludes, `info/exclude` and the top-level `.gitignore`.
+    top: Gitignore,
+    /// Nested `.gitignore` matchers, deepest directory first.
+    nested: Vec<(PathBuf, Gitignore)>,
+}
+
+impl IgnoreSet {
+    /// Git precedence: the deepest `.gitignore` that has an opinion wins.
+    fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        for (dir, gi) in &self.nested {
+            if !path.starts_with(dir) || path == dir {
+                continue;
+            }
+            let m = gi.matched_path_or_any_parents(path, is_dir);
+            if m.is_ignore() {
+                return true;
+            }
+            if m.is_whitelist() {
+                return false;
+            }
+        }
+        self.top
+            .matched_path_or_any_parents(path, is_dir)
+            .is_ignore()
+    }
+}
+
 /// Global gitignore (`core.excludesFile` / `~/.config/git/ignore`),
 /// `info/exclude`, top-level `.gitignore`, and nested `.gitignore` files up to
 /// depth 4 (skipping `.git`, `node_modules`, and `target`).
 #[allow(clippy::disallowed_methods)] // sync: runs in `touch` (spawn_blocking) and the notify thread
-fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
+fn build_ignore(root: &Path, git_dir: &Path) -> IgnoreSet {
     const MAX_DEPTH: usize = 4;
     const MAX_DIRS: usize = 1024;
     let mut b = GitignoreBuilder::new(root);
@@ -573,6 +636,7 @@ fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
     }
     let _ = b.add(git_dir.join("info").join("exclude"));
     let _ = b.add(root.join(".gitignore"));
+    let mut nested: Vec<(PathBuf, Gitignore)> = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let mut visited = 0usize;
     while let Some((dir, depth)) = stack.pop() {
@@ -599,18 +663,26 @@ fn build_ignore(root: &Path, git_dir: &Path) -> Gitignore {
             visited += 1;
             let gi = p.join(".gitignore");
             if gi.is_file() {
-                let _ = b.add(gi);
+                let mut nb = GitignoreBuilder::new(&p);
+                let _ = nb.add(gi);
+                if let Ok(m) = nb.build() {
+                    nested.push((p.clone(), m));
+                }
             }
             if depth + 1 < MAX_DEPTH && visited < MAX_DIRS {
                 stack.push((p, depth + 1));
             }
         }
     }
-    b.build().unwrap_or_else(|_| Gitignore::empty())
+    nested.sort_by_key(|(d, _)| std::cmp::Reverse(d.components().count()));
+    IgnoreSet {
+        top: b.build().unwrap_or_else(|_| Gitignore::empty()),
+        nested,
+    }
 }
 
 /// Could a change at `path` alter this repo's `git status`?
-fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> bool {
+fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &IgnoreSet) -> bool {
     if let Ok(rel) = path.strip_prefix(git_dir) {
         return match rel.components().next() {
             // The git dir itself: macOS FSEvents coalesces directory events
@@ -621,6 +693,7 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> boo
             Some(first) => {
                 GIT_DIR_RELEVANT.iter().any(|n| first.as_os_str() == *n)
                     || rel == Path::new("logs/refs/stash")
+                    || is_worktree_list_path(git_dir, path)
             }
         };
     }
@@ -640,9 +713,7 @@ fn relevant(root: &Path, git_dir: &Path, path: &Path, ignore: &Gitignore) -> boo
     // DIRECTORY itself (`target` when `target/out.o` is written), and a
     // directory-only rule (`target/`) matches it only as a directory. A path
     // that is gone stats as "not a dir" — at worst one extra status read.
-    !ignore
-        .matched_path_or_any_parents(path, path.is_dir())
-        .is_ignore()
+    !ignore.is_ignored(path, path.is_dir())
 }
 
 #[cfg(test)]
@@ -686,6 +757,15 @@ mod tests {
         assert!(rel(".git/BISECT_LOG"));
         assert!(rel(".git/sequencer/todo"));
         assert!(!rel(".git/logs/refs/heads/main"));
+        // A linked worktree added, removed, locked, moved or switched.
+        assert!(rel(".git/worktrees"));
+        assert!(rel(".git/worktrees/wt"));
+        assert!(rel(".git/worktrees/wt/HEAD"));
+        assert!(rel(".git/worktrees/wt/locked"));
+        assert!(rel(".git/worktrees/wt/gitdir"));
+        // Its own index and logs are that worktree's business.
+        assert!(!rel(".git/worktrees/wt/index"));
+        assert!(!rel(".git/worktrees/wt/logs/HEAD"));
         assert!(!rel("target/debug/app"));
         // The ignored directory itself (inotify reports it on child writes).
         assert!(!rel("target"));
@@ -728,6 +808,28 @@ mod tests {
             &root2.join("dist/app.js"),
             &ig2
         ));
+    }
+
+    #[test]
+    fn a_nested_gitignore_only_applies_below_its_own_directory() {
+        // A vendored CMake project ignoring its generated `Makefile` must not
+        // hide the repo's own root `Makefile` (or `src/Makefile`).
+        let (_d, root) = repo_with_ignore("");
+        std::fs::create_dir_all(root.join("vendor/lib/sub")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("vendor/lib/.gitignore"), "Makefile\n/gen\n").unwrap();
+        std::fs::write(root.join("vendor/lib/sub/.gitignore"), "!Makefile\n").unwrap();
+        let git_dir = root.join(".git");
+        let ig = build_ignore(&root, &git_dir);
+        let rel = |p: &str| relevant(&root, &git_dir, &root.join(p), &ig);
+
+        assert!(rel("Makefile"));
+        assert!(rel("src/Makefile"));
+        assert!(rel("gen"));
+        assert!(!rel("vendor/lib/Makefile"));
+        assert!(!rel("vendor/lib/gen"));
+        // A deeper `.gitignore` re-includes it, as git does.
+        assert!(rel("vendor/lib/sub/Makefile"));
     }
 
     #[test]
@@ -876,6 +978,73 @@ mod tests {
         git(&main, &["commit", "-q", "--allow-empty", "-m", "moved"]);
         let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
         assert_eq!(got, Some(("wt".to_string(), true)));
+    }
+
+    #[tokio::test]
+    async fn worktree_list_changes_emit_a_refs_event_and_worktree_edits_do_not() {
+        let (t, root) = real_repo(&["a.txt"]);
+        git(&root, &["branch", "b"]);
+        let base = t.path().canonicalize().unwrap();
+        let wt = base.join("wt");
+        let wt_s = wt.to_str().unwrap();
+        let other = base.join("other");
+        git(
+            &root,
+            &["worktree", "add", "-q", "-b", "o", other.to_str().unwrap()],
+        );
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"main".to_string(), &"w1".to_string(), &root, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        let steps: [&[&str]; 3] = [
+            &["worktree", "add", "-q", wt_s, "b"],
+            &["worktree", "lock", wt_s],
+            &["worktree", "remove", "-f", "-f", wt_s],
+        ];
+        for args in steps {
+            git(&root, args);
+            let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+            assert_eq!(got, Some(("main".to_string(), true)), "after git {args:?}");
+            drain(&mut rx).await;
+        }
+        // An agent staging files in its own worktree changes no list here.
+        std::fs::write(other.join("a.txt"), "2").unwrap();
+        git(&other, &["add", "a.txt"]);
+        assert_eq!(
+            next_change_refs(&mut rx, Duration::from_millis(1500)).await,
+            None
+        );
+        // Switching its branch does: the list names each worktree's branch.
+        git(&other, &["checkout", "-q", "--detach"]);
+        let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+        assert_eq!(got, Some(("main".to_string(), true)));
+    }
+
+    #[tokio::test]
+    async fn a_linked_worktree_hears_its_siblings_come_and_go() {
+        let (t, main) = real_repo(&["a.txt"]);
+        git(&main, &["branch", "c"]);
+        let base = t.path().canonicalize().unwrap();
+        let (wt, sib) = (base.join("wt"), base.join("sib"));
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "b", wt.to_str().unwrap()],
+        );
+        let (tx, mut rx) = broadcast::channel(64);
+        let w = RepoWatchers::new(tx);
+        w.touch(&"wt".to_string(), &"w1".to_string(), &wt, None);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drain(&mut rx).await;
+        for args in [
+            vec!["worktree", "add", "-q", sib.to_str().unwrap(), "c"],
+            vec!["worktree", "remove", sib.to_str().unwrap()],
+        ] {
+            git(&main, &args);
+            let got = next_change_refs(&mut rx, Duration::from_secs(2)).await;
+            assert_eq!(got, Some(("wt".to_string(), true)), "after git {args:?}");
+            drain(&mut rx).await;
+        }
     }
 
     #[tokio::test]

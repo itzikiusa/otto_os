@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Session } from '../src/lib/api/types.ts';
-import { isThreadFamilyFolded, linkedArchivedFlowWorkers } from '../src/modules/threads/threadFamilies.ts';
+import { isThreadFamilyFolded } from '../src/modules/threads/threadFamilies.ts';
 import { loadSource } from './sourceHarness.ts';
 
 const row = (id: string, meta: Record<string, unknown> = {}, archived = false, workspace_id = 'here'): Session =>
@@ -19,14 +19,6 @@ test('a focused child only opens the default fold; explicit values win', () => {
   assert.equal(isThreadFamilyFolded(false, false), false);
 });
 
-test('only archived Flow workers with an inbox root are attached', () => {
-  const unrelated = row('unrelated', { source: 'thread_flow', root_session_id: 'missing' }, true);
-  const delegated = row('delegated', { parent_session_id: root.id }, true);
-  const archives = [closed, archivedLegacy, unrelated, delegated];
-  assert.deepEqual(linkedArchivedFlowWorkers(archives, [root], origins.threadParentId), [closed, archivedLegacy]);
-  assert.deepEqual(linkedArchivedFlowWorkers(archives, [], origins.threadParentId), []);
-});
-
 function harness(known: Session[], found?: Session, accept = true) {
   const calls: string[] = [];
   const rows = new Map(known.map((s) => [s.id, s]));
@@ -35,7 +27,7 @@ function harness(known: Session[], found?: Session, accept = true) {
     focusedSessionId: 'source',
     newDraftMode: false,
     inspectorCompact: true,
-    inspectorTab: 'flow',
+    inspectorTab: 'plan',
     foldedFamilies,
     setFoldedFamily: (id: string, folded: boolean) => { foldedFamilies[id] = folded; },
     setInspectorOpen: (open: boolean) => calls.push(`inspector:${open}`),
@@ -70,44 +62,44 @@ function harness(known: Session[], found?: Session, accept = true) {
     './threadsChrome.svelte': { threadsChrome: chrome },
     './threadsStore.svelte': { threads },
   });
-  const { openFlowThread } = loadSource(new URL('../src/modules/threads/flows/flowNav.ts', import.meta.url), {
-    '../../../lib/confirm.svelte': { confirmer: { ask: async () => { calls.push('confirm'); return accept; } } },
-    '../../../lib/router.svelte': { router: { module: 'threads' } },
-    '../../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws },
-    '../../../lib/toast.svelte': { toasts: { info: (message: string) => calls.push(message) } },
-    '../../../lib/toastError': { toastError: (message: string) => calls.push(message) },
-    '../runtime/runtimeThreads.svelte': runtime,
-    '../threadMenu': { reviveLegacyThread: async (s: Session) => { calls.push(`revive:${s.id}`); return true; } },
-    '../threadReveal': reveal,
-    '../threadsChrome.svelte': { threadsChrome: chrome },
-    '../threadsStore.svelte': { threads },
+  const { openLinkedThread } = loadSource(new URL('../src/modules/threads/openLinkedThread.ts', import.meta.url), {
+    '../../lib/confirm.svelte': { confirmer: { ask: async () => { calls.push('confirm'); return accept; } } },
+    '../../lib/router.svelte': { router: { module: 'threads' } },
+    '../../lib/stores/workspace.svelte': { SCRATCH_WORKSPACE_ID: 'scratch', ws },
+    '../../lib/toast.svelte': { toasts: { info: (message: string) => calls.push(message) } },
+    '../../lib/toastError': { toastError: (message: string) => calls.push(message) },
+    './runtime/runtimeThreads.svelte': runtime,
+    './threadMenu': { reviveLegacyThread: async (s: Session) => { calls.push(`revive:${s.id}`); return true; } },
+    './threadReveal': reveal,
+    './threadsChrome.svelte': { threadsChrome: chrome },
+    './threadsStore.svelte': { threads },
   });
-  return { openFlowThread, calls, threads, chrome };
+  return { openLinkedThread, calls, threads, chrome };
 }
 
-test('Flow navigation reveals a closed runtime worker without reviving it', async () => {
-  const { openFlowThread, calls, threads, chrome } = harness([root, closed]);
-  await openFlowThread(closed.id);
+test('A linked thread’s link reveals a closed runtime worker without reviving it', async () => {
+  const { openLinkedThread, calls, threads, chrome } = harness([root, closed]);
+  await openLinkedThread(closed.id);
   assert.deepEqual(calls, ['inspector:false', 'open:closed']);
   assert.equal(threads.foldedFamilies.root, false);
   assert.equal(chrome.threadReveal?.id, closed.id);
   assert.equal(chrome.stageView, null);
 });
 
-test('Flow navigation changes workspace and confirms before reviving a legacy archive', async () => {
-  const { openFlowThread, calls } = harness([root, archivedLegacy]);
-  await openFlowThread(archivedLegacy.id);
+test('A linked thread’s link changes workspace and confirms before reviving a legacy archive', async () => {
+  const { openLinkedThread, calls } = harness([root, archivedLegacy]);
+  await openLinkedThread(archivedLegacy.id);
   assert.deepEqual(calls, ['workspace:elsewhere', 'confirm', 'revive:legacy', 'inspector:false', 'open:legacy']);
   const cancelled = harness([root, archivedLegacy], undefined, false);
-  await cancelled.openFlowThread(archivedLegacy.id);
+  await cancelled.openLinkedThread(archivedLegacy.id);
   assert.deepEqual(cancelled.calls, ['workspace:elsewhere', 'confirm']);
 });
 
-test('Flow navigation fetches an unlisted runtime and presents a clear missing-thread message', async () => {
+test('A linked thread’s link fetches an unlisted runtime and presents a clear missing-thread message', async () => {
   const loaded = harness([root], closed);
-  await loaded.openFlowThread(closed.id);
+  await loaded.openLinkedThread(closed.id);
   assert.deepEqual(loaded.calls, ['ensure:closed', 'load:closed', 'inspector:false', 'open:closed']);
   const missing = harness([root]);
-  await missing.openFlowThread('deleted');
+  await missing.openLinkedThread('deleted');
   assert.deepEqual(missing.calls, ['ensure:deleted', 'load:deleted', 'That agent’s thread was deleted']);
 });

@@ -7,6 +7,7 @@ import type { OttoEvent, ScheduledTask, ScheduledTaskPreset, ScheduledTaskRun } 
 import { loadErrorText } from '../loadError';
 import { announceModule } from '../lazyModule';
 import { latestByKey } from '../latest';
+import { syncResource } from '../resourceSync';
 
 class ScheduledTasksStore {
   list: ScheduledTask[] = $state.raw([]);
@@ -14,11 +15,15 @@ class ScheduledTasksStore {
   /** Last list-load failure (human text) — rendered inline with Retry, never as "no tasks". */
   listError = $state<string | null>(null);
   presets: ScheduledTaskPreset[] = $state.raw([]);
+  /** Why the presets didn't load (the form says so, with Retry); null = fine. */
+  presetsError = $state<string | null>(null);
   /** task_id → its recent runs (loaded on demand when a task is expanded). */
   runsByTask: Record<string, ScheduledTaskRun[]> = $state.raw({});
   /** task_id → why its run history failed to load (absent = ok). */
   runsError: Record<string, string> = $state.raw({});
   private wsId = '';
+  /** The workspace the list was loaded for ('' = never loaded). */
+  get workspaceId(): string { return this.wsId; }
   /** Per-task run-history ordering: a run's start and finish events each fire
    *  `loadRuns`; the START snapshot landing last stuck the row on "Running". */
   private runsSeq = latestByKey<string>();
@@ -58,8 +63,9 @@ class ScheduledTasksStore {
     if (this.presets.length) return;
     try {
       this.presets = await scheduledTasksApi.presets();
-    } catch {
-      this.presets = [];
+      this.presetsError = null;
+    } catch (e) {
+      this.presetsError = loadErrorText(e);
     }
   }
 
@@ -151,6 +157,15 @@ class ScheduledTasksStore {
 
   private listReload: ReturnType<typeof setTimeout> | null = null;
 
+  /** A task was created, edited or deleted on another client
+   *  (`resource_changed`, already debounced): re-read the list while a view
+   *  watches, else once on the next mount. Never loaded → nothing stale. */
+  noteListChanged(): void {
+    if (!this.wsId) return;
+    if (this.viewers === 0) this.missedList = true;
+    else void this.loadList(this.wsId);
+  }
+
   /** Live WS tick: refresh the affected task's runs — only when they were
    *  loaded (the task was expanded; expanding reloads them anyway) — and the
    *  list status, coalesced (each run fires start + finish events; backlog
@@ -176,3 +191,6 @@ export const scheduledTasks = new ScheduledTasksStore();
 // Routed by `peek()` in lib/events.svelte.ts (perf H1): let it see this store
 // however it was first imported.
 announceModule('scheduledTasks', scheduledTasks);
+if (typeof window !== 'undefined') {
+  syncResource({ kinds: ['scheduled_task'], workspaceId: () => scheduledTasks.workspaceId, refetch: () => scheduledTasks.noteListChanged() });
+}

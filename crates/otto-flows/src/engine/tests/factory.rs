@@ -738,7 +738,7 @@ async fn integrated_verifiers_have_separate_checkouts_and_publish_progress() {
             step("tasks", StepKind::TaskList),
             step("verify", StepKind::VerifyGate),
         ],
-        json!({"max_parallel_agents":6,"max_worktrees":2}),
+        json!({"max_parallel_agents":6,"max_worktrees":2,"max_checks_per_task":24}),
     );
     let start = svc.start("w".into(), "u".into(), req).await.unwrap();
     let id = &start.run.id;
@@ -856,7 +856,7 @@ async fn six_independent_writers_can_run_while_a_different_flow_owns_the_heavy_s
         assert!(end.tasks.iter().all(|t| t.status == TaskStatus::Done));
         for i in 0..6 {
             assert_eq!(
-                std::fs::read_to_string(repo.join(format!("part-{i}.txt"))).unwrap(),
+                landed(repo.join(format!("part-{i}.txt"))).unwrap(),
                 "tested\n"
             );
         }

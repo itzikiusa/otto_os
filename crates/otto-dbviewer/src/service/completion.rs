@@ -590,6 +590,22 @@ impl DbViewerService {
         Ok(())
     }
 
+    /// `statement` ran, or was stopped part-way, on this connection. If it may
+    /// have changed the schema, forget what is cached and tell open pages: a
+    /// run and an approved change both end here.
+    pub(super) async fn note_schema_change(&self, r: &Resolved, conn_id: &Id, statement: &str) {
+        if !crate::sql_class::changes_schema(r.config.engine, statement) {
+            return;
+        }
+        self.drop_cached_metadata(r, conn_id).await;
+        if let Ok(conn) = self.connections.get(conn_id).await {
+            self.changes.fire(DbChange::Schema {
+                connection_id: conn.id,
+                workspace_id: conn.workspace_id,
+            });
+        }
+    }
+
     /// Forget every cached schema view of a connection: completion snapshots,
     /// graphs, schema roots, schema children, and object details.
     pub(super) async fn drop_cached_metadata(&self, r: &Resolved, conn_id: &Id) {

@@ -177,6 +177,14 @@ export class JenkinsBuildStore {
     }
   }
 
+  /** In the background: a build whose first read failed is read again, its
+   *  error on screen until it answers. False when it failed again. */
+  async retryFailed(ctrlId: string, job: string, tab: JenkinsBuildTab, isCurrent: () => boolean, onFinished: () => void): Promise<boolean> {
+    if (!this.viewError || this.missing || this.number === null) return true;
+    await this.loadBuild(ctrlId, job, this.number, tab, true, isCurrent, onFinished);
+    return !this.viewError;
+  }
+
   async loadLive(
     ctrlId: string,
     job: string,

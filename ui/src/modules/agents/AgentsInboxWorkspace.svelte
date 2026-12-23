@@ -24,9 +24,9 @@
 
 <div class="ai-filters">
   {#if ws.current}
-    <button type="button" class="ai-ws" use:longPress aria-haspopup="menu" title="{ws.current.name}\n{ws.current.root_path}\nClick to switch workspace" aria-label="{ws.allWorkspaces ? 'All workspaces. ' : ''}Current workspace: {ws.current.name}. Switch workspace" data-testid="agents-current-ws" onclick={wsSwitcher} oncontextmenu={(e) => { e.preventDefault(); if (ws.current) ctxMenu.show(e, workspaceMenuItems(ws.current, onremoved)); }}>
+    <button type="button" class="ai-ws" use:longPress aria-haspopup="menu" title="{ws.current.name}\n{ws.current.root_path}\nClick to switch workspace" aria-label="Current workspace: {ws.current.name}. Switch workspace" data-testid="agents-current-ws" onclick={wsSwitcher} oncontextmenu={(e) => { e.preventDefault(); if (ws.current) ctxMenu.show(e, workspaceMenuItems(ws.current, onremoved)); }}>
       <Icon name="folder" size={13} />
-      <span class="ellipsis">{ws.allWorkspaces ? `All workspaces · ${ws.current.name}` : ws.current.name}</span>
+      <span class="ellipsis">{ws.current.name}</span>
       <Icon name="chevronDown" size={12} />
     </button>
     <ApprovalShortcut />

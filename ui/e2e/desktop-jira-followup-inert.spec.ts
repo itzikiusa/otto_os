@@ -97,7 +97,9 @@ async function fixture(page: Page, info: TestInfo, daemon: Awaited<ReturnType<ty
         const delayed = service.delayTaskFields && kind === 'Task';
         if (delayed) await slowFields.wait;
         try {
-          if (reply === 'unavailable') await route.fulfill({ status: 503, json: { message: 'Fields unavailable' } });
+          // A 4xx is final. The client repeats a 503 by itself just after boot,
+          // so the reads counted below would depend on how fast the page opened.
+          if (reply === 'unavailable') await route.fulfill({ status: 424, json: { message: 'Fields unavailable' } });
           else await route.fulfill({ json: reply === 'legacy' ? ['Bug', 'Task'] : reply });
         } finally {
           if (delayed) slowFieldsFinished.release();

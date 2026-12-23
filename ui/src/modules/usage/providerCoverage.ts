@@ -2,7 +2,7 @@
 //
 // Usage reads the CLIs' own records (transcripts / session stores) for Claude,
 // Codex, Grok, Antigravity and Muse — terminal sessions and Threads alike.
-// Gemini, OpenCode and Pi keep no record Otto reads, so only their Threads
+// OpenCode and Pi keep no record Otto reads, so only their Threads
 // (structured runtime) turns are counted, from the usage each turn reports.
 // Their terminal sessions are not measured at all: the page says so instead of
 // letting a missing bar read as "used nothing". Mirrors
@@ -20,10 +20,12 @@ export function terminalUnmeasured(provider: string): boolean {
 
 /** Display name for a usage row's provider slug (custom slugs stay as is). */
 export function usageProviderLabel(provider: string): string {
+  // Not a provider any more, but turns it ran are still in the history.
+  if (provider === 'gemini') return 'Gemini';
   return (KNOWN_AGENT_FAMILIES as readonly string[]).includes(provider) ? harnessLabel(provider) : provider;
 }
 
-/** "Gemini and Pi tokens count in Threads only: …" for the unmeasured
+/** "OpenCode and Pi tokens count in Threads only: …" for the unmeasured
  *  providers among `providers` (used or installed), in registry order;
  *  `null` when none. */
 export function unmeasuredTerminalNote(providers: readonly string[]): string | null {

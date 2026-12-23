@@ -50,9 +50,12 @@
   import { usePageActive } from '../../../lib/pageActive.svelte';
   const isPageActive = usePageActive();
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
+  import { useResourceSync } from '../../../lib/resourceSync.svelte';
+  import { keepIfSame } from '../../../lib/quietRead';
   import { ghaApi } from '../../../lib/api/gha';
   import type { GhaActionResult, GhaConnection } from '../../../lib/api/types';
-  import { ghaStatus, isLive, landing, landingJob, paneRows, runUrl, wfKey, type PaneRow } from './ghaModel';
+  import { ghaStatus, isLive, landing, landingJob, paneRows, runUrl, wfKey, WORKFLOWS_POLL, type PaneRow } from './ghaModel';
   import { runCancel, runRerun } from './ghaActions';
   import { getGhaViewState, NO_HISTORY_FILTER, selectGha, setGhaViewState, type GhaHistoryFilter, type GhaSel, type GhaTab, type GhaViewState } from './ghaViewState';
   import GhaPane from './GhaPane.svelte';
@@ -160,6 +163,17 @@
     }
   }
 
+  // Pinned or unpinned in another window (the cue covers a connection's pins).
+  useResourceSync({
+    kinds: ['gha_connection'],
+    refetch: async () => {
+      const id = connId;
+      await memFor(id).pinWrite;
+      if (id === connId) await loadPins(id);
+    },
+    ignoreOwn: true,
+  });
+
   const pinsRev = new Map<string, number>();
   async function loadPins(id: string): Promise<void> {
     const rev = (pinsRev.get(id) ?? 0) + 1;
@@ -198,8 +212,37 @@
       for (const r of list) if (!workflows.has(r)) void loadWorkflows(id, r);
     });
   });
-  async function loadWorkflows(id: string, repo: string): Promise<void> {
+  // A workflow file added or renamed on GitHub: the lists on screen are read
+  // again every 5 minutes (rate limited, so rarely), and a repository's at
+  // once when the pane shows a run of a workflow its list does not have.
+  $effect(() => {
+    const id = connId;
+    const p = untrack(() =>
+      pagePollWhileVisible(
+        () => Promise.all(wanted.map((r) => loadWorkflows(id, r, true))).then((ok) => ok.every(Boolean)),
+        WORKFLOWS_POLL,
+        isPageActive,
+      ),
+    );
+    return () => p.stop();
+  });
+  const askedFor = new Set<string>();
+  $effect(() => {
+    for (const { repo, waiting: w, running, recent: done } of status?.repos ?? []) {
+      const list = workflows.get(repo);
+      if (!Array.isArray(list)) continue;
+      const keyOf = (workflow: number) => `${connId}\n${repo}\n${workflow}`;
+      const unknown = [...w, ...running, ...done].find((x) => !list.some((f) => f.id === x.workflow_id) && !askedFor.has(keyOf(x.workflow_id)));
+      if (!unknown) continue;
+      askedFor.add(keyOf(unknown.workflow_id)); // a deleted workflow's old runs: asked once
+      untrack(() => void loadWorkflows(connId, repo, true));
+    }
+  });
+  /** False when the read failed. */
+  async function loadWorkflows(id: string, repo: string, quiet = false): Promise<boolean> {
     const m = memFor(id);
+    const shown = m.workflows.get(repo);
+    if (quiet && shown === 'loading') return true;
     const revs = (m.wfRev ??= new Map());
     const rev = (revs.get(repo) ?? 0) + 1;
     revs.set(repo, rev);
@@ -208,11 +251,14 @@
       m.workflows = new Map(m.workflows).set(repo, st);
       if (id === connId) workflows = m.workflows;
     };
-    put('loading');
+    if (!quiet) put('loading');
     try {
-      put(await ghaApi.workflows(id, repo));
+      const next = await ghaApi.workflows(id, repo);
+      if (!quiet || keepIfSame<unknown>(shown, next) !== shown) put(next);
+      return true;
     } catch (e) {
-      put({ error: loadErrorText(e) });
+      if (!quiet) put({ error: loadErrorText(e) });
+      return false;
     }
   }
 
@@ -473,7 +519,8 @@
             selWf={wf}
             selRun={view?.run.id ?? null}
             scroll={listScroll}
-            error={status ? statusError : ''}
+            error={statusError}
+            unread={!status}
             {rate}
             menu={paneMenu}
             {rowmenu}
@@ -503,6 +550,7 @@
             {conn}
             {view}
             runs={runs?.runs ?? []}
+            {seen}
             {job}
             open={new Set(openNodes)}
             {tab}

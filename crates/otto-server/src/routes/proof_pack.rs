@@ -14,6 +14,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use otto_core::domain::WorkspaceRole;
+use otto_core::event::Event;
 use otto_core::finding::{
     Finding, FindingStatus, ReviewProofPack, ReviewProofPackEntry, ReviewProofPackExport,
     ReviewProofPackSummary,
@@ -169,22 +170,31 @@ async fn export_proof_pack(
         }
     }
 
-    // Ingest VERIFIED findings into the memory store for durable hybrid recall
-    // (the Context-Engine recall side of the loop).
-    let verified: Vec<&Finding> = pack
-        .findings
-        .iter()
-        .map(|e| &e.finding)
-        .filter(|f| f.status == FindingStatus::Verified)
-        .collect();
-    for f in verified {
-        let mem = finding_to_memory(f);
-        if let Err(e) = ctx.memory.save(&ws, &who, vec![mem]).await {
-            tracing::warn!("proof-pack memory ingest failed: {e}");
-        }
-    }
+    remember_verified(&ctx, &ws, &who, &pack).await;
 
     Ok(Json(snapshot))
+}
+
+/// Ingest VERIFIED findings into the memory store for durable hybrid recall
+/// (the Context-Engine recall side of the loop), and tell the workspace's open
+/// lists of remembered material. This route names no workspace, so a rule in
+/// `live_resources` could only send the cue to everyone.
+async fn remember_verified(ctx: &ServerCtx, ws: &str, who: &str, pack: &ReviewProofPack) {
+    let mut saved = false;
+    for f in pack.findings.iter().map(|e| &e.finding) {
+        if f.status != FindingStatus::Verified {
+            continue;
+        }
+        match ctx.memory.save(ws, who, vec![finding_to_memory(f)]).await {
+            Ok(_) => saved = true,
+            Err(e) => tracing::warn!("proof-pack memory ingest failed: {e}"),
+        }
+    }
+    if saved {
+        let _ = ctx
+            .events
+            .send(Event::resource_cue("memory", Some(ws.into()), None));
+    }
 }
 
 /// Build a memory record from a verified finding (commit + test linked as refs).
@@ -410,6 +420,42 @@ mod tests {
         assert!(md.contains("Proof Pack — review rev"));
         assert!(md.contains("Fixed by commit: `abc`"));
         assert!(md.contains("Guarded by test: `t.rs`"));
+    }
+
+    /// The export's route names no workspace: only this cue tells an open list
+    /// of remembered material, and it reaches that workspace's viewers alone.
+    #[tokio::test]
+    async fn remembering_verified_findings_tells_their_workspace_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = crate::test_support::mem_pool().await;
+        let ctx = ServerCtx::for_tests(&pool, tmp.path()).await;
+        let user = otto_state::UsersRepo::new(pool.clone())
+            .create("reviewer", "x", "Reviewer", true)
+            .await
+            .unwrap();
+        let ws = ctx
+            .workspaces
+            .create("Shared", tmp.path().to_str().unwrap(), &user.id)
+            .await
+            .unwrap();
+        let mut rx = ctx.events.subscribe();
+        let open = pack_of(vec![finding("a", FindingStatus::Open, None, None)]);
+        remember_verified(&ctx, &ws.id, "reviewer", &open).await;
+        assert!(rx.try_recv().is_err(), "nothing was saved");
+
+        let verified = pack_of(vec![
+            finding("b", FindingStatus::Verified, Some("abc"), None),
+            finding("c", FindingStatus::Verified, None, Some("t.rs")),
+        ]);
+        remember_verified(&ctx, &ws.id, "reviewer", &verified).await;
+        assert_eq!(
+            serde_json::to_value(rx.try_recv().expect("announced")).unwrap(),
+            serde_json::json!({
+                "type": "resource_changed", "kind": "memory", "op": "updated", "workspace_id": ws.id
+            }),
+            "the workspace and nothing else"
+        );
+        assert!(rx.try_recv().is_err(), "once");
     }
 
     #[test]

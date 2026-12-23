@@ -3,7 +3,8 @@
   // + paused location, view switch, and a ⋯ for everything else), Tabbed vs
   // Split layout, one inline failure card with a next step, and a Debug
   // Console that reads like a terminal (stitched lines, evaluations in time).
-  import { onMount, untrack } from 'svelte';
+  import { getContext, onMount, untrack } from 'svelte';
+  import { useDebugSessionSync } from './store/ideLiveSync.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -174,6 +175,9 @@
     void ide.debugHub.followLive(ctl.signal);
     return () => ctl.abort();
   });
+  // A session started in another window of this project.
+  const dockVisible = getContext<(() => boolean) | undefined>('ide-dock-visible');
+  useDebugSessionSync(() => (dockVisible?.() ?? true) && !ide.collabIsGuest);
 
   $effect(() => {
     if (!dbg || dbg.state === 'terminated' || dbg.state === 'error' || ide.debugStreamActive) return;

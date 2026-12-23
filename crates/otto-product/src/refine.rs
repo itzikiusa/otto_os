@@ -302,6 +302,13 @@ async fn send_message_inner(
         })
         .await
         .map_err(ApiError)?;
+    // The turn takes minutes; other windows show the question meanwhile (the
+    // answer's cue is the route's own).
+    let _ = ctx.events().send(otto_core::event::Event::resource_updated(
+        "product_story",
+        &story.workspace_id,
+        &story.id,
+    ));
 
     // 3. Gather story bundle + bounded tail history concurrently (last
     //    `HISTORY_TURN_CAP` messages excluding the just-persisted user message).

@@ -16,6 +16,7 @@ import { ctxMenu } from '../../../lib/contextmenu.svelte';
 import { router } from '../../../lib/router.svelte';
 import { auth } from '../../../lib/stores/auth.svelte';
 import { toasts } from '../../../lib/toast.svelte';
+import { syncResource } from '../../../lib/resourceSync';
 import { ide } from '../ideStore.svelte';
 import { projectSecurity } from '../security/projectSecurity.svelte';
 import { subscribeIdeFileSaved } from '../store/ideBufferPerf';
@@ -53,6 +54,13 @@ class IdeJenkins {
       (e) => { this.controllers = []; this.listError = e instanceof ApiError && e.status === 403 ? 'forbidden' : errorText(e); },
     );
     return this.loading;
+  }
+
+  /** Re-read the controller list, only when one was read already. */
+  reloadIfLoaded(): Promise<void> | undefined {
+    if (this.controllers === null) return undefined;
+    this.loading = null;
+    return this.load();
   }
 
   /** The project's controller (its saved choice, else the only one). */
@@ -182,3 +190,8 @@ class IdeJenkins {
 export const ideJenkins = new IdeJenkins();
 export { isJenkinsfilePath };
 subscribeIdeFileSaved((path, content) => ideJenkins.saved(path, content));
+// A controller added, edited or deleted elsewhere: a list this window already
+// read is read again (the in-flight memo would otherwise keep it forever).
+if (typeof window !== 'undefined') {
+  syncResource({ kinds: ['jenkins_controller'], refetch: () => ideJenkins.reloadIfLoaded() });
+}

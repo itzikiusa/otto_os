@@ -5,7 +5,7 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { api } from '../../../lib/api/client';
   import { loadErrorText } from '../../../lib/loadError';
-  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; import type { Poller } from '../../../lib/poll'; const isPageActive = usePageActive();
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte'; import { usePageActive } from '../../../lib/pageActive.svelte'; import { useResourceSync } from '../../../lib/resourceSync.svelte'; import type { Poller } from '../../../lib/poll'; const isPageActive = usePageActive();
   import { announceShown } from '../../../lib/announce.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import { lazyComponent } from '../../../lib/lazy-component.svelte';
@@ -28,7 +28,7 @@
   import { linkReview } from './reviewLink';
   import { auth } from '../../../lib/stores/auth.svelte';
   import { ws } from '../../../lib/stores/workspace.svelte';
-  import { chooseReport, latestFileScan, projectSecurityPath, readScanDetail, scanDetailChanged } from './projectSecurityData';
+  import { chooseReport, confirmationFor, latestFileScan, projectSecurityPath, readScanDetail, scanDetailChanged } from './projectSecurityData';
   import { getSecurityUiState, setSecurityUiState, type SecurityGroupBy, type SecurityRelevanceFilter } from './projectSecurity.svelte';
   import {
     buildScannedScopeSummary, countActiveSecondaryFilters, filterFindings,
@@ -45,7 +45,11 @@
   import { reportExports } from './securityReportExport';
   import { activeDastPrompt, confirmPassivePrompt, owaspZapPrompt, scheduledActivePrompt } from './securityDastPrompts';
   import SecurityResults from './SecurityResults.svelte';
-  import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters, revealPanel } from './reportReturn';
+  import { focusCollapsedControl, GROUP_PAGE_SIZE, ReportReturn, reportQuickFilters, revealPanel, settingsButton } from './reportReturn';
+  import SecurityPanelBoundary from './SecurityPanelBoundary.svelte';
+  import { ReportCue } from './reportCue';
+  import { formKey, formSettings, settingsForm, settingsStep } from './settingsForm';
+  import IdeSavedElsewhere from '../settings/IdeSavedElsewhere.svelte';
   import SecurityFindingGroup from './SecurityFindingGroup.svelte';
   import SecurityFindingsToolbar from './SecurityFindingsToolbar.svelte';
   import SecurityReviewRules from './SecurityReviewRules.svelte';
@@ -84,7 +88,7 @@
   let loading = $state(true);
   let error = $state('');
   let acting = $state(false);
-  let showSettings = $state(initialUi.showSettings);
+  let showSettings = $state(false); // Never restored: an open panel above a restored scroll position would make the first click close it unseen.
   let showRoutes = $state(false);
   let showFilters = $state(initialUi.showFilters);
   let showSuppressed = $state(initialUi.showSuppressed);
@@ -112,6 +116,8 @@
   let timezone = $state('UTC');
   let excludes = $state('');
   let schedulePreview = $state<SecuritySchedule | null>(null);
+  let savedKey = ''; // the saved version the form started from
+  let savedElsewhere = $state(false);
   let passive = $state<ProjectPassiveAudit | null>(null);
   let passiveConfig = $state('');
   let passiveScheduled = $state(false);
@@ -210,22 +216,19 @@
   $effect(() => { void selected; selectedFingerprints.clear(); forceExpanded = null; });
 
   function resetSettings(saved: ProjectScans) {
-    const rawRootExcludes = saved.settings.root_excludes ?? {};
-    const clonedRootExcludes = Object.fromEntries(
-      Object.entries(rawRootExcludes).map(([k, v]) => [k, [...v]]),
-    );
-    settings = {
-      ...saved.settings,
-      checks: [...saved.settings.checks],
-      excludes: [...saved.settings.excludes],
-      include_tests: saved.settings.include_tests ?? true,
-      excluded_roots: [...(saved.settings.excluded_roots ?? [])],
-      root_excludes: clonedRootExcludes,
-    };
-    excludes = saved.settings.excludes.join('\n');
-    cron = saved.schedule?.cron ?? '';
-    timezone = saved.schedule?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+    const form = settingsForm(saved);
+    ({ settings, excludes, cron, timezone } = form);
     schedulePreview = saved.schedule;
+    savedKey = formKey(form);
+    savedElsewhere = false;
+  }
+  /** Settings saved in another window: an unedited form shows them, edits stay with a line above. */
+  function followSettings(saved: ProjectScans) {
+    const next = formKey(settingsForm(saved));
+    const form = settings && showSettings ? formKey({ settings, excludes, cron, timezone }) : savedKey;
+    const step = settingsStep(savedKey, form, next);
+    if (step === 'load') resetSettings(saved);
+    else savedElsewhere = step === 'moved';
   }
 
   let page = $state<HTMLDivElement>();
@@ -241,8 +244,9 @@
     return active.progress ? 1200 : 3500;
   }
 
-  async function refresh(preferred?: string, signal?: AbortSignal): Promise<void> {
-    const current = ++request;
+  /** `cued`: something changed in another window. A whole read in the background; it throws when it fails. */
+  async function refresh(preferred?: string, signal?: AbortSignal, cued = false): Promise<void> {
+    const current = ++request, whole = !signal || cued;
     editorReport.invalidate(!signal);
     if (preferred && preferred !== selected) {
       clearSnippetCache(); selected = preferred; quickFilters.change(selected, quick);
@@ -251,7 +255,7 @@
     }
     if (!detail) error = '';
     try {
-      const isActivePoll = Boolean(signal && active && overview);
+      const isActivePoll = Boolean(!whole && active && overview);
       const query = isActivePoll ? '?include_engines=false&include_dast=false' : !overview ? '?include_latest_detail=true' : '';
       const next = await api.get<ProjectScans>(`${base}${query}`, signal);
       if (!alive || current !== request) return;
@@ -262,12 +266,12 @@
         ? { ...next, engine: next.engine ?? overview.engine, opengrep: next.opengrep ?? overview.opengrep, nuclei: next.nuclei ?? overview.nuclei, gosec: next.gosec ?? overview.gosec, gitleaks: next.gitleaks ?? overview.gitleaks, govulncheck: next.govulncheck ?? overview.govulncheck, zap: next.zap ?? overview.zap }
         : next;
       if (wasActive !== !!active || hadProgress !== !!active?.progress) poller?.reschedule?.();
-      if (!settings) resetSettings(overview);
+      followSettings(overview);
       selected = choice?.id ?? '';
       quickFilters.change(selected, quick);
       if (detail && detail.scan.id !== selected) { clearSnippetCache(); detail = null; }
-      const readDetail = !signal || scanDetailChanged(detail?.scan, choice);
-      const readDiagnostics = !signal || scanDetailChanged(editorReport.last, last);
+      const readDetail = whole || scanDetailChanged(detail?.scan, choice);
+      const readDiagnostics = whole || scanDetailChanged(editorReport.last, last);
       const emb = next.latest_detail ?? null;
       const scan = !readDetail ? detail : !choice ? null : emb?.scan.id === choice.id ? emb : await readScanDetail(base, choice.id, signal);
       if (!alive || current !== request) return;
@@ -275,15 +279,21 @@
       error = ''; loading = false;
       if (readDiagnostics) await editorReport.update(base, last, scan?.scan.id === last?.id ? scan : emb, onDiagnostics, { signal });
     } catch (e) {
-      if (alive && current === request) error = loadErrorText(e);
+      if (alive && current === request) {
+        if (cued) throw e;
+        error = loadErrorText(e);
+      }
     } finally {
       if (alive && current === request) loading = false;
     }
   }
-
+  const cue = new ReportCue(() => poller?.now({ background: true }), (signal) => refresh(undefined, signal, true));
+  useResourceSync({ kinds: ['ide_security'], ignoreOwn: true, refetch: () => cue.mark() }); // scans, reviews and settings from another window
+  $effect(() => { if (!acting) cue.settled(); });
   onMount(() => {
     void refreshPassive();
     poller = pagePollWhileVisible(async (signal) => {
+      if (cue.owed && overview && !acting) return cue.take(signal);
       if (!overview || (active || overview.schedule) && !acting) await refresh(undefined, signal);
     }, { get ms() { return scanPollMs(); } }, isPageActive);
     return () => {
@@ -339,13 +349,6 @@
       await api.put<PassiveAuditTarget>(`${base}/dast`, command);
       await refreshPassive();
     });
-  }
-
-  /** The confirmation of `configId`'s saved URL; a confirmation of another configuration or URL is not shown as this one's. */
-  function confirmationFor(audit: ProjectPassiveAudit | null, configId: string) {
-    const confirmed = audit?.confirmed;
-    return confirmed && confirmed.run_config_id === configId
-      && audit.candidates.some((candidate) => candidate.run_config_id === configId && candidate.url === confirmed.url) ? confirmed : null;
   }
 
   /** Reopens the URL field for the selected run configuration, filled with its saved URL. */
@@ -507,19 +510,14 @@
   function saveSettings(event: SubmitEvent) {
     event.preventDefault();
     if (!settings) return;
-    const config: ScanSettings = {
-      ...settings,
-      excludes: excludes.split('\n').map((line) => line.trim()).filter(Boolean),
-      include_tests: settings.include_tests ?? true,
-      excluded_roots: settings.excluded_roots ?? [],
-      root_excludes: settings.root_excludes ?? {},
-    };
+    const config = formSettings({ settings, excludes });
     const schedule = cron.trim() ? { cron, timezone } : null;
     void action(async () => {
       if (schedule) await manage({ action: 'preview_schedule', schedule });
       const saved = await api.put<ScanSettings>(base, config);
-      if (overview) overview = { ...overview, settings: saved };
+      if (overview) { overview = { ...overview, settings: saved }; savedKey = formKey(settingsForm(overview)); }
       schedulePreview = await manage<SecuritySchedule | null>({ action: 'set_schedule', schedule });
+      savedKey = formKey(settingsForm({ settings: saved, schedule: schedulePreview })); // even when the refresh fails
       await refresh();
       if (!error) showSettings = false;
     });
@@ -601,9 +599,9 @@
   // header measurement briefly hides the primary action after a resize.
   $effect.pre(() => focusCollapsedControl(viewport.isPhone));
   const secondary = $derived([
-    { label: 'API Routes', inMenu: true, disabled: acting, expanded: showRoutes, action: toggleRoutes },
-    { label: 'Settings', disabled: !settings || acting, expanded: showSettings, action: toggleSettings },
-    ...(onAudit ? [{ label: 'AI Audit', inMenu: true, disabled: acting, action: onAudit }] : []),
+    { label: 'API routes', inMenu: true, disabled: acting, expanded: showRoutes, action: toggleRoutes },
+    { label: 'Settings', ...settingsButton(showSettings, !!settings), action: toggleSettings },
+    ...(onAudit ? [{ label: 'AI audit', inMenu: true, disabled: acting, action: onAudit }] : []),
     ...(passiveRunReady ? [{ label: 'Run passive audit', disabled: acting || passiveLoading || !!active, action: runPassive }] : []),
   ]);
   function toolbarMenu(): MenuItem[] {
@@ -691,7 +689,7 @@
   {#snippet actions()}
     {#if !viewport.isPhone}
       {#each secondary as item (item.label)}
-        <button type="button" class="btn small ghost" data-report-control onclick={item.action} disabled={item.disabled}
+        <button type="button" class="btn small ghost" data-report-control onclick={item.action} disabled={item.disabled} title={'title' in item ? item.title : undefined}
           aria-expanded={'expanded' in item ? item.expanded : undefined}>{item.label}</button>
       {/each}
     {/if}
@@ -716,7 +714,8 @@
         onretry={() => void editorReport.update(base, latestFileScan(overview?.scans ?? []), null, onDiagnostics, { retry: true })} />
       {#if error && detail}<p class="sec-error" use:announceShown={{ text: error, assertive: true }}>{error}</p>{/if}
 
-      {#if showSettings && settings}
+      {#if showSettings && settings}<SecurityPanelBoundary panel="settings" what="security settings" reload={() => refresh()}>
+        {#if savedElsewhere}<IdeSavedElsewhere onload={() => { if (overview) resetSettings(overview); }} />{/if}
         <SecuritySettingsPanel
           {base} bind:settings roots={projectRoots}
           bind:excludes bind:cron bind:timezone {schedulePreview}
@@ -733,11 +732,10 @@
           onRevokePassive={revokePassive} onToggleScheduledActive={(input) => void toggleScheduledActive(input)}
           onEdgeAuditDone={(scanId) => refresh(scanId)}
         />
-      {/if}
-
-      {#if showRoutes}
+      </SecurityPanelBoundary>{/if}
+      {#if showRoutes}<SecurityPanelBoundary panel="routes" what="API routes" reload={() => refresh()}>
         <SecurityRoutesPanel {base} {projectName} onOpenEndpoint={openDiscoveredEndpoint} onClose={() => { showRoutes = false; }} />
-      {/if}
+      </SecurityPanelBoundary>{/if}
       <SecurityReviewsLine roots={projectRoots} />
       {#if overview?.schedule && !showSettings}
         <p class="sec-muted">Next scan {overview.schedule.next_runs[0] ? when(overview.schedule.next_runs[0], overview.schedule.timezone) : 'unavailable'} · {overview.schedule.timezone}</p>

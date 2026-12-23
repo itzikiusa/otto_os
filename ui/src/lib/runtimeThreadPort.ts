@@ -114,6 +114,15 @@ export interface RuntimeHostCommands {
   /** Not a slash command: the background strip's tap — show every subagent
    *  and background task (Threads: Thread details' Agents & tasks). */
   showTasks?: (sessionId: string) => void;
+  /** Flow shortcuts in the `/` popup (Threads): they run in Factory, never here. */
+  factory?: {
+    /** Read the thread's workspace's flows (the first `/`). */
+    load: (sessionId: string) => void;
+    commands: (sessionId: string) => readonly ComposerSlashCommand[];
+    /** Open New work item with a draft that starts with a shortcut. `ask`: the
+     *  person sent it as a message, so they choose ('thread' = send it here). */
+    take: (sessionId: string, draft: { request: string; attachments: ComposerFile[] }, ask: boolean) => Promise<'factory' | 'thread' | null>;
+  };
 }
 
 /** Why an embed's thread can't be shown (`onunavailable`). */

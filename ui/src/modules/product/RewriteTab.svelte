@@ -22,7 +22,7 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { publishConflictMessage } from './publishConflict';
   import type { ProductStoryVersion } from './types';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
 
   // The rewrite/tests/inject run spawns an agent CLI session via the live
   // registry, so the provider must be a real registered agent (built-in or
@@ -180,17 +180,29 @@
     }
   }
 
+  /** Something changed elsewhere: a newer suggestion, or the source it is
+   *  compared with. While waiting for a rewrite the poll reads anyway. */
+  async function syncVersions(): Promise<void> {
+    if (pollTimer !== null) { await pollVersions(); return; }
+    await product.loadVersions();
+    const suggested = latestSuggested();
+    if (suggested && (suggested.id !== suggestedVersion?.id || (source && source.id !== sourceVersion?.id))) {
+      await loadVersionBodies(suggested, true);
+    }
+  }
+  $effect(() => product.onSync(syncVersions));
+
   /** Bumped per body load: only the newest load (for the still-selected
    *  story) may assign — a slow load for A never lands on B's page, and an
    *  older poll can't replace a newer suggestion. */
   let bodySeq = 0;
 
-  async function loadVersionBodies(suggested: ProductStoryVersion): Promise<void> {
+  async function loadVersionBodies(suggested: ProductStoryVersion, quiet = false): Promise<void> {
     const seq = ++bodySeq;
     const owned = product.captureSelection();
     const current = () => seq === bodySeq && owned();
     const src = source;
-    loadingBodies = true;
+    if (!quiet) loadingBodies = true;
     try {
       // Load suggested body (full).
       const fullSuggested = await product.getVersion(suggested.id);
@@ -204,7 +216,7 @@
         sourceVersion = fullSource;
       }
     } catch (e) {
-      if (!current()) return;
+      if (!current() || quiet) return;
       if (suggestedVersion) toastError('Couldn’t load version bodies', e);
       else loadError = loadErrorText(e);
     } finally {
@@ -323,7 +335,7 @@
             disabled={generating}
           >
             {#each PROVIDERS as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>

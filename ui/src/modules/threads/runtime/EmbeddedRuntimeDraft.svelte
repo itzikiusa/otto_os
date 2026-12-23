@@ -84,7 +84,7 @@
 <div class="ed" data-testid="embedded-runtime-draft">
   {#if runnable.length === 0}
     <EmptyState icon="sparkle" title="No agent can run here yet"
-      body="This needs an agent that runs a Threads conversation (Claude Code, Codex, Gemini, Grok, opencode, pi, Muse or a custom provider built on one). Install one, or set it up in Settings › Providers."
+      body="This needs an agent that runs a Threads conversation (Claude Code, Codex, Antigravity, Grok, opencode, pi, Muse or a custom provider built on one). Install one, or set it up in Settings › Providers."
       actionLabel="Open Providers" actionKind="secondary" onaction={() => router.go('settings/providers')} />
   {:else}
     <!-- Laid out like a conversation: the lead scrolls at the top, the

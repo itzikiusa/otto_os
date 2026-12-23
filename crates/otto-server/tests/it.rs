@@ -34,6 +34,10 @@ mod canvas_refs_api;
 mod database_changes_api;
 #[path = "email_sender_storage.rs"]
 mod email_sender_storage;
+#[path = "factory.rs"]
+mod factory;
+#[path = "factory_queue.rs"]
+mod factory_queue;
 #[path = "flows_api_check.rs"]
 mod flows_api_check;
 #[path = "foundation_integrity.rs"]
@@ -58,6 +62,10 @@ mod jenkins_agent_tools;
 mod k8s_backfill_budget;
 #[path = "k8s_monitor_clickhouse.rs"]
 mod k8s_monitor_clickhouse;
+#[path = "live_resources.rs"]
+mod live_resources;
+#[path = "live_work.rs"]
+mod live_work;
 #[path = "mcp_auto_approve.rs"]
 mod mcp_auto_approve;
 #[path = "mcp_db_execute.rs"]
@@ -114,6 +122,8 @@ mod share_scope_guard;
 mod simulators_api;
 #[path = "slack_as_me.rs"]
 mod slack_as_me;
+#[path = "slack_as_me_everywhere.rs"]
+mod slack_as_me_everywhere;
 #[path = "transcript_long_session.rs"]
 mod transcript_long_session;
 #[path = "ui_control.rs"]
@@ -124,6 +134,8 @@ mod wf_compat;
 mod wf_goal;
 #[path = "wf_lifecycle.rs"]
 mod wf_lifecycle;
+#[path = "wf_reach.rs"]
+mod wf_reach;
 #[path = "wf_restart.rs"]
 mod wf_restart;
 #[path = "wf_retry.rs"]

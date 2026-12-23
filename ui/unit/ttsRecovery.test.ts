@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { componentFunctions } from './componentFunctions.ts';
 import { deferred, loadSource } from './sourceHarness.ts';
+import { keepIfSame } from '../src/lib/quietRead.ts';
 import * as presetHelpers from '../src/modules/design-hall/tts/ttsPresets.ts';
 
 const url = (name:string) => new URL('../src/modules/design-hall/tts/'+name, import.meta.url);
@@ -22,10 +23,10 @@ function studio(api:Record<string,unknown> = {}, state:Record<string,unknown> = 
   const notices:string[]=[];
   const note=(msg:string)=>notices.push(msg);
   return componentFunctions(url('TtsStudioPage.svelte'), [
-    'runBatchLines','resumeBatch','synthesizeOne','requestBatchStop','loadAll','loadOlderClips',
+    'runBatchLines','resumeBatch','synthesizeOne','requestBatchStop','loadAll','loadOlderClips','sync',
     'deleteClip','clearActiveAudio','loadVoices','applyPreset','saveCurrentAsPreset','addClip',
   ], {
-    ...helpers, ...presetHelpers, mapi, notices, loadErrorText:String,
+    ...helpers, ...presetHelpers, keepIfSame, voicesRev:0, loadedClipId:null, activeAudioUrl:null, activeAudioBlob:null, audioError:null, loadingAudio:false, mapi, notices, loadErrorText:String,
     toasts:{success:note,warn:note,error:note,info:note}, toastError:note, plural:(n:number)=>String(n),
     wsId:'W', disposed:false, loadSeq:0, voiceSeq:0, audioSeq:0, audioAbort:null,
     providers:[provider], providerById:new Map([['one',provider]]), activeProvider:provider,
@@ -158,4 +159,26 @@ test('a narration draft is isolated across workspace and user switches',()=>{
   assert.equal(voiceDraft(JSON.stringify(['person','person','beta'])).initial,undefined);
   assert.equal(voiceDraft(JSON.stringify(['person','other','alpha'])).initial,undefined);
   assert.equal(voiceDraft(scope).initial.scriptText,'private');
+});
+test('a clip made elsewhere joins the list; the script, voice and playing clip stay',async()=>{
+  const s=studio({listTtsClips:async()=>[second,first]});
+  await s.sync();
+  assert.deepEqual(Array.from(s.clips,(c:any)=>c.id),['b','a']);
+  assert.equal(s.selectedClipId,'a');
+  assert.equal(s.voiceId,'wanted');
+  assert.equal(s.scriptText,script);
+  assert.equal(s.voicesRev,0,'the voices are not read again');
+  assert.equal(s.loadingInit,false);
+});
+test('a provider changed elsewhere reads its voices again and keeps the chosen one',async()=>{
+  const s=studio({listTtsProviders:async()=>[{...provider,name:'renamed'}],listTtsVoices:async()=>[{id:'other'},{id:'wanted'}]});
+  await s.sync();
+  assert.equal(s.voicesRev,1);
+  await s.loadVoices('one');
+  assert.equal(s.voiceId,'wanted');
+});
+test('a clip deleted elsewhere leaves the list',async()=>{
+  const s=studio({listTtsClips:async()=>[second]},{clips:[first,second]});
+  await s.sync();
+  assert.deepEqual(Array.from(s.clips,(c:any)=>c.id),['b']);
 });

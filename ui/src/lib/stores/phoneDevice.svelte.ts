@@ -33,6 +33,16 @@ class PhoneDeviceStore {
     return this.inflight;
   }
 
+  /** Read this phone again (renamed on the Mac). A failed read keeps it. */
+  async refresh(): Promise<boolean> {
+    try {
+      this.device = (await phoneApi.me()).device ?? null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   reset(): void {
     this.device = null;
     this.known = false;

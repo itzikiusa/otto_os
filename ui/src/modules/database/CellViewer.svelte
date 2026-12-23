@@ -373,7 +373,7 @@
     line-height: 1.55;
     background: var(--surface-2);
     color: var(--text);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     resize: none;
     white-space: pre;

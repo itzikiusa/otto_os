@@ -186,7 +186,7 @@
       </div>
       <p class="hint-line">Native uses the selected palette. Your accent, backdrop and transparency preferences stay in effect.</p>
       <div class="apply">
-        <button class="btn primary" disabled={!changed} onclick={() => apply(choice)}>Apply layout</button>
+        <button class="btn primary" disabled={!changed} title={changed ? undefined : 'This layout is already in use'} onclick={() => apply(choice)}>Apply layout</button>
         {#if changed}
           <button class="btn ghost" onclick={cancel}>Cancel</button>
         {:else if previous}

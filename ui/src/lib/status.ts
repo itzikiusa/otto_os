@@ -63,6 +63,24 @@ export interface SessionLike {
    *  (how the latest turn ended). Read by {@link sessionState}, so every
    *  surface that already derives a thread's state gets them for free. */
   meta?: Record<string, unknown> | null;
+  /** What a live PTY agent waits on its owner for (`Session.waiting`). */
+  waiting?: { kind: 'approval' | 'question'; text: string | null } | null;
+  /** How the status is known (`Session.status_source`). */
+  status_source?: StatusSource;
+  /** The agents that keep it working after its own turn ended
+   *  (`Session.working_agents`). */
+  working_agents?: number;
+  /** Its turn is over, and it goes on by itself when its own command ends
+   *  (`Session.waits_for_command`). */
+  waits_for_command?: boolean;
+}
+
+export type StatusSource = 'turns' | 'screen' | null;
+
+/** The word for an idle session. Otto can't tell that a `screen` agent has
+ *  finished, only that its terminal shows nothing new. */
+export function idleWord(source: StatusSource | undefined): 'Idle' | 'Quiet' {
+  return source === 'screen' ? 'Quiet' : 'Idle';
 }
 
 /** How the latest turn of a structured thread ended, as a state — null when
@@ -124,6 +142,26 @@ export function exitState(exitCode: number | null | undefined, resumable: boolea
   return { ...base, key: 'ended', label: 'Ended', tone: 'neutral', hint: 'This session has ended' };
 }
 
+/** Its own turn is over and it is Working only for the agents it started, or for
+ *  its own background command. It sits at its composer: it takes messages, and
+ *  there is no turn to stop. */
+export function onlyAgentsWork(session: SessionLike | null | undefined, liveStatus?: string | null): boolean {
+  return (liveStatus ?? session?.status) === 'working' && ((session?.working_agents ?? 0) > 0 || session?.waits_for_command === true);
+}
+
+/** What the session waits on its owner for. A turn that started since then
+ *  answered it; the agents of a turn that ended did not. */
+function openRequest(session: SessionLike | null | undefined, status: string): SessionLike['waiting'] {
+  return status === 'idle' || onlyAgentsWork(session, status) ? session?.waiting : null;
+}
+
+/** The agent ended its turn with a question: it needs you but runs no turn, so
+ *  an action that interrupts a turn must leave it alone. An approval dialog
+ *  holds a turn open. */
+export function asksQuestion(session: SessionLike | null | undefined, liveStatus?: string | null): boolean {
+  return openRequest(session, liveStatus ?? session?.status ?? '')?.kind === 'question';
+}
+
 /**
  * The one session state every surface shows.
  *
@@ -131,8 +169,14 @@ export function exitState(exitCode: number | null | undefined, resumable: boolea
  *   own `status`, then `idle`.
  * - `needsYou` (the sticky operator flag) wins over every LIVE state, but a
  *   session with no process left reads as suspended/ended, not "needs you".
+ * - `session.waiting` says the same for a row whose turn is over: a dialog on
+ *   its screen, or the question its last turn ended with (the hint quotes it).
+ * - `session.working_agents`: Working for the agents it started; the hint says
+ *   how many. `waits_for_command`: for its own background command.
  * - `stale`: while the events socket is down a "working"/"running" claim may
  *   be minutes old — say "Reconnecting…" and stop pulsing (patterns.md §1).
+ * - `session.status_source`: an idle agent Otto only reads from the screen is
+ *   "Quiet". The key stays `idle`: filters and counts treat it as idle.
  * - A structured thread's `meta` (see {@link SessionLike}): a pending request
  *   is needs-you; an idle thread whose last turn failed reads Failed (Usage
  *   limit / Not signed in), one stopped mid-turn reads Stopped. Working and
@@ -153,14 +197,15 @@ export function sessionState(
 
   // A pending request on the row itself is "needs you" after a reload too,
   // without the live event that raises the sticky flag.
-  if (needsYou || meta?.runtime_waiting === true) {
+  const waiting = openRequest(session, status);
+  if (needsYou || waiting || meta?.runtime_waiting === true) {
     return {
       ...base,
       key: 'needs-you',
       label: 'Needs you',
       tone: 'warning',
       live: !opts.stale,
-      hint: 'Waiting on you — input or a permission',
+      hint: waiting?.kind === 'question' && waiting.text ? `Asks: ${waiting.text}` : 'Waiting on you — input or a permission',
     };
   }
 
@@ -175,8 +220,12 @@ export function sessionState(
   }
 
   switch (status) {
-    case 'working':
-      return { ...base, key: 'working', label: 'Working', tone: 'success', live: true, hint: 'Working' };
+    case 'working': {
+      const agents = session?.working_agents ?? 0;
+      const command = session?.waits_for_command ? 'Working: its own command is running' : 'Working';
+      const hint = agents > 0 ? `Working: ${agents} ${agents === 1 ? 'agent' : 'agents'} running` : command;
+      return { ...base, key: 'working', label: 'Working', tone: 'success', live: true, hint };
+    }
     case 'running':
       return { ...base, key: 'running', label: 'Running', tone: 'info', hint: 'Running — alive, not producing output' };
     default: {
@@ -184,7 +233,9 @@ export function sessionState(
         typeof meta?.last_turn_status === 'string' ? meta.last_turn_status : null,
         typeof meta?.last_error_class === 'string' ? meta.last_error_class : null,
       );
-      return ended ?? { ...base, key: 'idle', label: 'Idle', tone: 'neutral', hint: 'Idle' };
+      const label = idleWord(session?.status_source);
+      const hint = label === 'Quiet' ? 'No new output. This agent doesn’t report when it finishes.' : label;
+      return ended ?? { ...base, key: 'idle', label, tone: 'neutral', hint };
     }
   }
 }

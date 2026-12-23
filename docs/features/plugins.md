@@ -218,7 +218,8 @@ Management is **root-only** and lives in **Settings → Plugins**
   kept** — only the registry row is dropped).
 
 The table shows each plugin's name+icon, source path, slug, version, and an
-`enabled`/`disabled` badge.
+`enabled`/`disabled` badge. A plugin installed, switched or removed in another
+window, and a service that exits by itself, show on the open page at once.
 
 ### Lifecycle
 
@@ -366,7 +367,11 @@ Per-assignee **Jira story throughput vs. git delivery** ("done" = the last merge
 to `develop`, detected via `git merge-base --is-ancestor`), plus an AI-era
 **estimation-improvement tracker** (default 10% target, met/missed +
 concurrency). Runs with just `node` — **no `npm install`**. Files:
-`server.js`, `otto-plugin.json`, `ui/index.html`.
+`server.js`, `otto-plugin.json`, `ui/index.html`. An open page looks every 15
+seconds for a scan started elsewhere (another window, auto-scan) and shows its
+figures when it ends. Settings, goals and ticket overrides saved in another
+window arrive the same way; an open Settings form keeps what you typed, says that
+another window saved, and offers the saved version.
 
 ### `dora-metrics` (Rust sidecar)
 
@@ -380,6 +385,10 @@ branch-merge classification (hotfix/release/feature → `develop`), with **agent
 bottleneck analysis** via `POST /plugin-host/agents/run`. Because `exec` is
 `cargo run`, it **compiles on first enable** (the initial enable can take a
 while). Files: `Cargo.toml`, `src/main.rs`, `otto-plugin.json`, `ui/index.html`.
+An open page follows new tags and merges, settings and repos by itself. It reads
+the git history for that, so it asks at most once a minute, less often the longer
+a read takes, and not while it is hidden. **AI analysis** runs only when you
+press it.
 
 ---
 

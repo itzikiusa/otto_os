@@ -664,6 +664,13 @@ async fn poll(
                 json!({ "pairing_id": req.pairing_id, "name": device.name }),
             ))
             .await;
+            // The token below is handed out once: telling the Mac's open page
+            // must never cost the phone its answer.
+            match DevicesRepo::new(ctx.pool()).owner_of(&device.id).await {
+                Ok(Some(owner)) => ctx.devices_changed(&owner),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("phone paired, but its owner was not told: {e}"),
+            }
             PairPollResult {
                 status: "approved".into(),
                 token: Some(token),
@@ -689,6 +696,9 @@ mod tests {
     struct Ctx {
         pool: DbPool,
         cli: Arc<FakeCli>,
+        told: Arc<StdMutex<Vec<Id>>>,
+        /// The devices table goes away right after a phone was paired.
+        lose_devices: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl PhoneCtx for Ctx {
@@ -709,10 +719,20 @@ mod tests {
                     !text.contains("poll_secret") && !text.contains("token\""),
                     "{text}"
                 );
+                let paired = entry.action == "phone.device.paired";
                 let _ = otto_state::AuditRepo::new(self.pool.clone())
                     .insert(entry)
                     .await;
+                if paired && self.lose_devices.load(std::sync::atomic::Ordering::SeqCst) {
+                    sqlx::query("ALTER TABLE phone_devices RENAME TO phone_devices_gone")
+                        .execute(&self.pool)
+                        .await
+                        .unwrap();
+                }
             })
+        }
+        fn devices_changed(&self, owner: &Id) {
+            self.told.lock().unwrap().push(owner.clone());
         }
     }
 
@@ -748,6 +768,8 @@ mod tests {
             cli: Arc::new(FakeCli::new(
                 &serve.replace("7700", &tailscale::daemon_port().to_string()),
             )),
+            told: Default::default(),
+            lose_devices: Default::default(),
         };
         (ctx, user)
     }
@@ -861,6 +883,7 @@ mod tests {
         )
         .await;
         assert_eq!(p["status"], "pending");
+        assert!(ctx.told.lock().unwrap().is_empty(), "nothing is paired yet");
         let (s, _) = call(
             &ctx,
             Some(person(&u)),
@@ -882,6 +905,8 @@ mod tests {
         .await;
         assert_eq!(p["status"], "approved");
         assert_eq!(p["next"], "threads/T1");
+        // The owner's open Phone access page is told about the new phone.
+        assert_eq!(*ctx.told.lock().unwrap(), std::slice::from_ref(&u.id));
         let token = p["token"].as_str().unwrap();
         assert_eq!(token.len(), 64);
         // The device token signs the phone in.
@@ -915,6 +940,35 @@ mod tests {
         // A replayed poll gets no second token.
         let (_, p) = call(&ctx, None, phone, "POST", "/phone/pair/poll", poll_body).await;
         assert!(p.get("token").is_none());
+    }
+
+    /// The token is minted and handed out once, so a failed owner lookup must
+    /// not turn that answer into an error.
+    #[tokio::test]
+    async fn full_pairing_survives_a_failed_owner_lookup() {
+        let (ctx, u) = setup(SERVED).await;
+        ctx.lose_devices
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mac = || (Some(person(&u)), local());
+        let phone = || Some(peer(PeerKind::Tailnet, "100.111.7.126"));
+        let (a, p) = mac();
+        let (_, created) = call(&ctx, a, p, "POST", "/phone/pairings", json!({})).await;
+        let code = json!({"code": created["code"]});
+        let (s, claimed) = call(&ctx, None, phone(), "POST", "/phone/pair/claim", code).await;
+        assert_eq!(s, StatusCode::OK, "{claimed}");
+        let approve = format!(
+            "/phone/pairings/{}/approve",
+            created["id"].as_str().unwrap()
+        );
+        let (a, p) = mac();
+        let (s, _) = call(&ctx, a, p, "POST", &approve, json!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        let poll =
+            json!({"pairing_id": claimed["pairing_id"], "poll_secret": claimed["poll_secret"]});
+        let (s, paired) = call(&ctx, None, phone(), "POST", "/phone/pair/poll", poll).await;
+        assert_eq!(s, StatusCode::OK, "{paired}");
+        assert_eq!(paired["token"].as_str().map(str::len), Some(64));
+        assert!(ctx.told.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@
       {#each review.scope_plan.lenses as lens (lens.name)}
         <li><strong>{lens.name}</strong> — {lens.reason}
           {#each review.agents.filter(a => a.lens === lens.name) as agent (agent.name)}
-            <span class="dim"> · {agent.provider}{agent.model ? ` / ${agent.model}` : ''}</span>
+            <span class="dim">{' · '}{agent.provider}{agent.model ? ` / ${agent.model}` : ''}</span>
           {/each}
         </li>
       {/each}

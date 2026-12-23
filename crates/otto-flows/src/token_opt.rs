@@ -552,6 +552,9 @@ pub(crate) fn near_duplicate(finding: &ThreadFlowFinding, report: &ReportFlowFin
         .line_start
         .zip(report.line_start)
         .is_some_and(|(a, b)| a.abs_diff(b) <= 8);
+    if same_statement(finding, report) {
+        return true;
+    }
     if report.file_path.is_empty()
         || normalized_path(&finding.file_path) != normalized_path(&report.file_path)
         || !same_symbol.unwrap_or(near_line)
@@ -567,6 +570,24 @@ pub(crate) fn near_duplicate(finding: &ThreadFlowFinding, report: &ReportFlowFin
         .count();
     let union = left.len() + right.len() - overlap;
     (!left.is_empty() && left == right) || (overlap >= 3 && overlap * 5 >= union * 4)
+}
+
+/// Two reviewers saying the same about the same line, in other words. One
+/// reviewer's two findings on a line are two findings.
+fn same_statement(finding: &ThreadFlowFinding, report: &ReportFlowFindingReq) -> bool {
+    if finding.lens == report.lens
+        || report.file_path.is_empty()
+        || finding.line_start.is_none()
+        || finding.line_start != report.line_start
+        || normalized_path(&finding.file_path) != normalized_path(&report.file_path)
+    {
+        return false;
+    }
+    let (left, right) = (title_words(&finding.title), title_words(&report.title));
+    let overlap = (left.iter())
+        .filter(|word| right.binary_search(word).is_ok())
+        .count();
+    overlap >= 4 && overlap * 5 >= left.len().min(right.len()) * 3
 }
 
 fn lens_group(lens: &str) -> &str {
@@ -591,7 +612,7 @@ fn location(symbol: Option<&str>, line: Option<u32>) -> String {
         })
 }
 
-fn title_words(title: &str) -> Vec<String> {
+pub(crate) fn title_words(title: &str) -> Vec<String> {
     let mut words: Vec<_> = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
@@ -880,7 +901,16 @@ pub(crate) async fn remove_worktree(root: &Path, target: &Path) -> Result<()> {
 /// Whether tracked files in `cwd` differ from `tree`. Untracked files (build
 /// output, caches) are ignored.
 pub(crate) async fn tracked_changed(cwd: &Path, tree: &str) -> Result<bool> {
-    let out = output(command(cwd).args(["diff", "--quiet", "--no-ext-diff", tree, "--"])).await?;
+    let out = output(command(cwd).args([
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        // Never run an agent-planted submodule's filters (otto-git DIFF_FORMAT).
+        "--ignore-submodules=dirty",
+        tree,
+        "--",
+    ]))
+    .await?;
     match out.status.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
@@ -971,7 +1001,7 @@ pub(crate) async fn apply_slice(
     for &path in &paths_changed {
         if !is_owned(path, paths) {
             return Err(Error::Conflict(format!(
-                "worktree changed unowned path '{path}'"
+                "the agent changed '{path}', which is outside the task's files"
             )));
         }
     }
@@ -1170,6 +1200,37 @@ pub(crate) fn prompt_title(prompt: &str) -> String {
         prefix.truncate(words.len());
     }
     format!("{}…", prefix.trim_end())
+}
+
+/// A hardened `git` in `cwd` whose exit status the caller reads (for
+/// commands that answer with it), given `secs` (checkouts touch every file).
+pub(crate) async fn git_output(
+    cwd: &Path,
+    args: &[&str],
+    secs: u64,
+) -> Result<std::process::Output> {
+    output_within(command(cwd).args(args), secs).await
+}
+
+/// [`git`] with a checkout's time budget.
+pub(crate) async fn git_slow(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    checked(git_output(cwd, args, CHECKOUT_SECS).await?)
+}
+
+/// Stage everything in worktree `cwd` but private artifacts (`.env`, keys,
+/// launcher files, evidence), as [`tree`] snapshots it.
+pub(crate) async fn stage_all(cwd: &Path) -> Result<()> {
+    checked(
+        output_within(
+            command(cwd)
+                .env_remove("GIT_LITERAL_PATHSPECS")
+                .args(["add", "-A", "--", "."])
+                .args(private_excludes()),
+            CHECKOUT_SECS,
+        )
+        .await?,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

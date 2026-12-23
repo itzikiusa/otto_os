@@ -123,11 +123,11 @@
         {/if}
         <span class="mono">({draftAnchor.position[0]}, {draftAnchor.position[1]}, {draftAnchor.position[2]})</span>
       </div>
-      <textarea
+      <textarea class="grow"
         dir="auto"
         bind:this={composerEl}
         bind:value={text}
-        rows="2"
+        style:--min-rows={3}
         maxlength="4000"
         placeholder="Describe what should change on this polygon or mesh…"
         aria-label="3D polygon comment"

@@ -19,6 +19,7 @@
   import { openHostedRoom } from './room-window';
   import StartRoomModal from './StartRoomModal.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import type { RoomSnapshot } from '../../lib/api/room-types';
   let settingsOpen = $state(false);
   let rooms = $state.raw<RoomSnapshot[]>([]);
@@ -69,6 +70,22 @@
     catch (e) { if (!destroyed && seq === loadSeq) error = loadErrorText(e); }
     finally { if (!destroyed && seq === loadSeq) loading = false; }
   }
+  /** A room started, joined or ended elsewhere: read again behind the list.
+   *  A failure keeps the rooms shown; the next cue or a reconnect reads again. */
+  async function refresh(): Promise<boolean | void> {
+    const seq = ++loadSeq;
+    try {
+      const next = await api.bg.get<RoomSnapshot[]>('/rooms');
+      if (destroyed || seq !== loadSeq) return;
+      rooms = next; error = ''; loading = false;
+    } catch (e) {
+      if (destroyed || seq !== loadSeq) return;
+      // It overtook the first load, whose answer is now ignored: say so.
+      if (loading) { loading = false; error = loadErrorText(e); }
+      return false;
+    }
+  }
+  useResourceSync({ kinds: ['room'], refetch: refresh });
   let review = $state<ReturnType<typeof parseRoomInvite> | null>(null);
   let invitationInput = $state<HTMLInputElement>();
   let hostLine = $state<HTMLParagraphElement>();
@@ -114,7 +131,7 @@
 </script>
 <div class="rooms-page">
   <PageHeader title="Rooms" subtitle="Work together in a session">
-    {#snippet actions()}<button class="btn small" onclick={() => router.go('rooms/recaps')}>Recap archives</button>{#if auth.isRoot}<button class="btn small" onclick={() => settingsOpen = true}>Connection settings…</button>{/if}<button class="btn small primary" onclick={() => joinOpen = true}>Join room…</button>{/snippet}
+    {#snippet actions()}<button class="btn small" onclick={() => router.go('rooms/recaps')}>Recap archives</button>{#if auth.isRoot}<button class="btn small" onclick={() => settingsOpen = true}>Connection settings…</button>{/if}<button class="btn small" class:primary={rooms.length > 0} data-keep onclick={() => joinOpen = true}>Join room…</button>{/snippet}
   </PageHeader>
   <PageBody>
     <LoadState what="rooms" variant="page" {loading} {error} empty={!rooms.length} onretry={load}>

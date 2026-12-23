@@ -17,10 +17,12 @@
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import Modal from '../../lib/components/Modal.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import {
     advancedOf,
     mergeReviewConfig,
@@ -87,6 +89,8 @@
     repo: null,
   };
   let activeLoadedBaseline: ReviewConfig | null = null;
+  /** Scopes whose saved config changed elsewhere under unsaved edits. */
+  let changedElsewhere: Record<'global' | 'repo', boolean> = $state({ global: false, repo: false });
 
   let addAgentBtnEl = $state<HTMLButtonElement | null>(null);
   let addPresetBtnEl = $state<HTMLButtonElement | null>(null);
@@ -127,11 +131,10 @@
           .filter((s) => s.category === 'review')
           .map((s) => presetFromSkill(s));
         // Per-agent presets live on the GLOBAL config regardless of scope.
-        editPresets = (cfg.custom_presets ?? []).map((p) =>
-          normalizeReviewAgent({ ...p }, fallback),
-        );
+        editPresets = presetsOf(cfg);
         // Open on the scope the repo actually reviews with.
         scopeDrafts = { global: null, repo: null };
+        changedElsewhere = { global: false, repo: false };
         configScope = binding.scope === 'global' ? 'global' : 'repo';
         selectedPresetId = binding.preset_id ?? '';
         seedEditFields(configScope === 'global' ? cfg : binding.config);
@@ -161,12 +164,69 @@
     return !sameReviewConfig(current, base, defaultAgentProvider());
   }
 
+  /** Another preset is picked than the one the repository uses. */
+  function presetPicked(): boolean {
+    return configScope === 'repo' && selectedPresetId !== (repoCfg?.preset_id ?? '');
+  }
+
+  function presetsOf(cfg: ReviewConfig): ReviewAgentCfg[] {
+    return (cfg.custom_presets ?? []).map((p) => normalizeReviewAgent({ ...p }, defaultAgentProvider()));
+  }
+  /** The last preset change made here, settled once the server has it. */
+  let presetWrite: Promise<unknown> = Promise.resolve();
+
+  /** Show the saved config of the open tab, dropping its edits. */
+  function showSaved(): void {
+    changedElsewhere[configScope] = false;
+    scopeDrafts[configScope] = null;
+    if (configScope === 'global') {
+      if (!globalCfg) return;
+      editPresets = presetsOf(globalCfg);
+      seedEditFields(globalCfg);
+    } else if (repoCfg) {
+      selectedPresetId = repoCfg.preset_id ?? '';
+      seedEditFields(repoCfg.config);
+    }
+  }
+
+  /** The saved config changed (another window, the API): an untouched tab
+   *  follows it; a tab with edits keeps them and says so. Presets are saved as
+   *  they are changed, so they always follow: a save sends the whole list. */
+  async function syncSaved(): Promise<void> {
+    if (configLoading || configSaving) return;
+    const rid = repoId;
+    const write = presetWrite;
+    await write;
+    const [cfg, presets, binding] = await Promise.all([
+      api.bg.get<ReviewConfig>('/settings/pr-review'),
+      api.bg.get<ReviewConfigPreset[]>('/settings/pr-review/presets'),
+      api.bg.get<RepoReviewConfigResp>(`/repos/${encodeURIComponent(rid)}/review-config`),
+    ]);
+    if (disposed || configLoading || configSaving || rid !== repoId) return;
+    if (write !== presetWrite) return syncSaved(); // read before a preset was saved here
+    const moved = {
+      global: JSON.stringify(cfg) !== JSON.stringify(globalCfg),
+      repo: JSON.stringify([binding.scope, binding.preset_id, binding.config]) !== JSON.stringify([repoCfg?.scope, repoCfg?.preset_id, repoCfg?.config]),
+    };
+    const edited = isCurrentScopeDirty() || presetPicked();
+    const other = configScope === 'global' ? 'repo' : 'global';
+    globalCfg = cfg;
+    namedPresets = presets;
+    repoCfg = binding;
+    if (moved.global) editPresets = presetsOf(cfg);
+    if (moved[other] && scopeDrafts[other]) changedElsewhere[other] = true;
+    if (!moved[configScope]) return;
+    if (edited) changedElsewhere[configScope] = true;
+    else showSaved();
+  }
+  useResourceSync({ kinds: ['review_config', 'settings'], ignoreOwn: true, refetch: syncSaved });
+
   function setConfigScope(scope: 'global' | 'repo'): void {
     if (scope === configScope) return;
-    scopeDrafts[configScope] = {
-      cfg: currentEditConfig(configScope === 'global'),
-      presetId: selectedPresetId,
-    };
+    // Only edits are kept: an untouched tab shows the saved config again.
+    scopeDrafts[configScope] = isCurrentScopeDirty() || presetPicked()
+      ? { cfg: currentEditConfig(configScope === 'global'), presetId: selectedPresetId }
+      : null;
     configScope = scope;
     const draft = scopeDrafts[scope];
     if (draft) {
@@ -308,8 +368,12 @@
       // Only update custom_presets on the saved global config so unsaved edits
       // to agents/summarizer in the modal aren't silently committed as a side effect.
       const cfg: ReviewConfig = { ...globalCfg, custom_presets: synced };
-      await api.put('/settings/pr-review', cfg);
-      if (!disposed) globalCfg = cfg;
+      const put = api.put('/settings/pr-review', cfg);
+      const write = (presetWrite = put.catch(() => {}));
+      await put;
+      if (disposed) return true;
+      globalCfg = cfg;
+      if (write === presetWrite) editPresets = presets; // else a later change is on its way
       return true;
     } catch (e) {
       toastError('Couldn’t persist presets', e);
@@ -456,6 +520,9 @@
           This repository
         </button>
       </div>
+      {#if changedElsewhere[configScope]}
+        <Notice title="The saved config was changed elsewhere" action={{ label: 'Use the saved one', onclick: showSaved }}>Your edits are still here. Saving replaces that change.</Notice>
+      {/if}
       {#if configScope === 'global'}
         {#if repoCfg && repoCfg.scope !== 'global'}
           <p class="dim cfg-scope-note">
@@ -524,9 +591,24 @@
           {@const agentProviders = agent.providers && agent.providers.length > 0 ? agent.providers : [agent.provider || defaultAgentProvider()]}
           <div class="cfg-agent-row card">
             <div class="cfg-agent-fields">
-              <div class="cfg-field">
-                <span class="cfg-label">Name</span>
-                <input dir="auto" aria-label="Reviewer name" class="cfg-input" bind:value={editAgents[i].name} />
+              <div class="cfg-agent-head">
+                <div class="cfg-field cfg-name">
+                  <span class="cfg-label">Name</span>
+                  <input dir="auto" aria-label="Reviewer name" class="cfg-input" bind:value={editAgents[i].name} />
+                </div>
+                <div class="cfg-agent-actions">
+                  <button
+                    class="btn small ghost cfg-save-preset"
+                    title="Save as preset"
+                    onclick={() => void saveAsPreset(i)}
+                  ><Icon name="star" size={12} /> Save as preset</button>
+                  <button
+                    class="icon-btn cfg-remove"
+                    onclick={() => void removeAgent(i)}
+                    aria-label="Remove agent {editAgents[i].name || i + 1}"
+                    title="Remove agent"
+                  ><Icon name="x" size={12} /></button>
+                </div>
               </div>
               <div class="cfg-field">
                 <span class="cfg-label">Run on (CLIs)</span>
@@ -538,28 +620,15 @@
                         checked={agentProviders.includes(p)}
                         onchange={() => toggleProvider(i, p)}
                       />
-                      {p}
+                      {harnessLabel(p)}
                     </label>
                   {/each}
                 </div>
               </div>
               <div class="cfg-field">
                 <span class="cfg-label">Lens / instructions</span>
-                <textarea dir="auto" aria-label="Reviewer lens / instructions" class="cfg-textarea" rows={3} bind:value={editAgents[i].prompt}></textarea>
+                <textarea dir="auto" aria-label="Reviewer lens / instructions" class="grow cfg-textarea" style:--min-rows={5} style:--max-rows={16} bind:value={editAgents[i].prompt}></textarea>
               </div>
-            </div>
-            <div class="cfg-agent-actions">
-              <button
-                class="btn small ghost cfg-save-preset"
-                title="Save as preset"
-                onclick={() => void saveAsPreset(i)}
-              ><Icon name="star" size={12} /> Save as preset</button>
-              <button
-                class="icon-btn cfg-remove"
-                onclick={() => void removeAgent(i)}
-                aria-label="Remove agent {editAgents[i].name || i + 1}"
-                title="Remove agent"
-              ><Icon name="x" size={12} /></button>
             </div>
           </div>
         {/each}
@@ -604,13 +673,13 @@
             <span class="cfg-label">Provider <span class="dim">(uses its default model)</span></span>
             <select aria-label="Summarizer provider" class="cfg-select" bind:value={editSummarizer.provider}>
               {#each PROVIDER_OPTIONS as p (p)}
-                <option value={p}>{p}</option>
+                <option value={p}>{harnessLabel(p)}</option>
               {/each}
             </select>
           </div>
           <div class="cfg-field">
             <span class="cfg-label">Merge / dedupe instructions</span>
-            <textarea dir="auto" aria-label="Summarizer merge / dedupe instructions" class="cfg-textarea" rows={3} bind:value={editSummarizer.prompt}></textarea>
+            <textarea dir="auto" aria-label="Summarizer merge / dedupe instructions" class="grow cfg-textarea" style:--min-rows={5} style:--max-rows={16} bind:value={editSummarizer.prompt}></textarea>
           </div>
         </div>
       </div>
@@ -678,11 +747,15 @@
   }
   .cfg-agent-fields {
     flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
-  .cfg-agent-actions { display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; align-items: flex-end; }
+  /* The card's actions share the name's row, so the long fields get its full width. */
+  .cfg-agent-head { display: flex; align-items: flex-end; gap: 8px; }
+  .cfg-name { flex: 1; min-width: 0; }
+  .cfg-agent-actions { display: flex; gap: 4px; flex-shrink: 0; align-items: center; }
   .cfg-save-preset { font-size: var(--fs-xs); padding: 2px 6px; white-space: nowrap; }
   .cfg-field { display: flex; flex-direction: column; gap: 2px; }
   .cfg-label { font-size: var(--fs-xs); color: var(--text-dim); font-weight: 500; }
@@ -712,8 +785,7 @@
     .cfg-preset-action { min-width: var(--hit-min); min-height: var(--hit-min); display: inline-flex; align-items: center; justify-content: center; }
   }
   @media (max-width: 640px) {
-    .cfg-agent-row { flex-direction: column; }
-    .cfg-agent-actions { flex-direction: row; align-items: center; align-self: stretch; }
+    .cfg-agent-head { flex-wrap: wrap; } .cfg-name { flex-basis: 100%; }
     .cfg-add-row { flex-wrap: wrap; } .cfg-add-btn { flex: 1 1 auto; } .cfg-check-label { padding: 4px 0; }
   }
 </style>

@@ -42,8 +42,9 @@ export interface K8sStatus {
   install: { kubectl: K8sInstallJob; k9s: K8sInstallJob };
 }
 
-/** One context found in `~/.kube/config` / `$KUBECONFIG` (`GET /k8s/discover`).
- *  Never carries credentials. */
+/** One context found in `~/.kube/config` / `$KUBECONFIG` (`GET /k8s/discover`),
+ *  or in an unsaved kubeconfig (`POST /k8s/discover`, where `kubeconfig_path`
+ *  is `""` for pasted YAML). Never carries credentials. */
 export interface K8sDiscoveredContext {
   name: string;
   cluster: string;
@@ -51,7 +52,12 @@ export interface K8sDiscoveredContext {
   namespace?: string | null;
   kubeconfig_path: string;
   server?: string | null;
+  /** The file's `current-context`. */
+  current?: boolean;
 }
+
+/** `POST /k8s/discover` — exactly one of the two (root only). */
+export type K8sPreviewKubeconfigReq = { kubeconfig_yaml: string } | { kubeconfig_path: string };
 
 export interface K8sDiscoverResp {
   contexts: K8sDiscoveredContext[];
@@ -111,6 +117,14 @@ export interface UpsertK8sClusterReq {
 export interface K8sClusterRevision {
   expected_updated_at?: string;
 }
+
+/** `PATCH /k8s/clusters/{id}` — every field optional. `kubeconfig_yaml`
+ *  replaces the stored file of an `imported` (pasted) cluster (root only;
+ *  blank keeps it); the stored YAML is never sent back. */
+export type PatchK8sClusterReq = Partial<UpsertK8sClusterReq> &
+  K8sClusterRevision & {
+    kubeconfig_yaml?: string;
+  };
 
 /** `POST /k8s/clusters/import` — a pasted kubeconfig Otto stores itself. */
 export interface ImportK8sClusterReq {

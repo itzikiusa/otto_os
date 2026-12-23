@@ -7,6 +7,7 @@ fn lease(roots: &[&str], dirs: &[(&str, &str)]) -> Lease {
             .iter()
             .map(|(c, s)| (PathBuf::from(c), s.to_string()))
             .collect(),
+        files: HashMap::new(),
         touched: Instant::now(),
     }
 }
@@ -82,7 +83,7 @@ fn a_flush_names_each_window_its_own_changed_folders() {
     );
 
     let changed: HashSet<PathBuf> = [PathBuf::from("/r/src")].into();
-    let mut evs = events_for(&leases, Path::new("/r"), &changed, false);
+    let mut evs = events_for(&leases, Path::new("/r"), &changed, &HashSet::new(), false);
     evs.sort_by(|x, y| dirs_of(x).0.cmp(dirs_of(y).0));
     assert_eq!(evs.len(), 2);
     assert_eq!(dirs_of(&evs[0]), ("a", &["/r/src".to_string()][..]));
@@ -90,10 +91,16 @@ fn a_flush_names_each_window_its_own_changed_folders() {
 
     // A folder nobody expanded sends nothing.
     let other: HashSet<PathBuf> = [PathBuf::from("/r/target/debug")].into();
-    assert!(events_for(&leases, Path::new("/r"), &other, false).is_empty());
+    assert!(events_for(&leases, Path::new("/r"), &other, &HashSet::new(), false).is_empty());
 
     // A rescan re-lists every expanded folder under the root, still one event per window.
-    let evs = events_for(&leases, Path::new("/r"), &HashSet::new(), true);
+    let evs = events_for(
+        &leases,
+        Path::new("/r"),
+        &HashSet::new(),
+        &HashSet::new(),
+        true,
+    );
     let a = evs.iter().find(|e| dirs_of(e).0 == "a").unwrap();
     assert_eq!(dirs_of(a).1, ["/r", "/r/doc", "/r/src"]);
 }
@@ -128,15 +135,28 @@ async fn set(
     dirs: Vec<String>,
     tx: &broadcast::Sender<Event>,
 ) -> Vec<String> {
+    set_files(reg, client, root, dirs, vec![], tx).await.watched
+}
+
+async fn set_files(
+    reg: &Arc<FsWatchRegistry>,
+    client: &str,
+    root: &Path,
+    dirs: Vec<String>,
+    files: Vec<String>,
+    tx: &broadcast::Sender<Event>,
+) -> Leased {
     let (reg, client, tx) = (reg.clone(), client.to_string(), tx.clone());
     let roots = if root.as_os_str().is_empty() {
         vec![]
     } else {
         vec![(root.to_string_lossy().into_owned(), root.to_path_buf())]
     };
-    tokio::task::spawn_blocking(move || reg.set_lease(&"u1".to_string(), &client, roots, &dirs, tx))
-        .await
-        .unwrap()
+    tokio::task::spawn_blocking(move || {
+        reg.set_lease(&"u1".to_string(), &client, roots, &dirs, &files, tx)
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -249,4 +269,139 @@ async fn broad_roots_are_never_watched() {
             .is_empty()
     );
     assert_eq!(reg.watched_roots(), 0);
+}
+
+/// The files of the next event that names any.
+async fn next_files(rx: &mut broadcast::Receiver<Event>, within: Duration) -> Option<Vec<String>> {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(Event::IdeFsChanged { files, .. })) if !files.is_empty() => return Some(files),
+            Ok(Ok(_)) => continue,
+            _ => return None,
+        }
+    }
+}
+
+async fn drain_files(rx: &mut broadcast::Receiver<Event>) {
+    while next_files(rx, Duration::from_millis(700)).await.is_some() {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shown_file_is_named_when_its_content_changes_wherever_it_lies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    for f in ["src/a.rs", "src/b.rs", "target/out.txt"] {
+        std::fs::write(root.join(f), b"one").unwrap();
+    }
+    let (a, out) = (spelled(&root, "src/a.rs"), spelled(&root, "target/out.txt"));
+    let (tx, mut rx) = broadcast::channel(256);
+    let reg = Arc::new(FsWatchRegistry::new());
+    // No folder is expanded; a file outside the project is not followed.
+    let leased = set_files(
+        &reg,
+        "w1",
+        &root,
+        vec![],
+        vec![a.clone(), out.clone(), "/etc/hosts".into()],
+        &tx,
+    )
+    .await;
+    assert_eq!(leased.files, vec![a.clone(), out.clone()]);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    drain_files(&mut rx).await;
+
+    // Written in place, and in a build folder no listing follows.
+    for (rel, name) in [("src/a.rs", &a), ("target/out.txt", &out)] {
+        std::fs::write(root.join(rel), b"two, longer").unwrap();
+        let files = next_files(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(files.as_deref(), Some(&[name.clone()][..]));
+        drain_files(&mut rx).await;
+    }
+    // Replaced by a rename, as most editors and git save.
+    std::fs::write(root.join("src/.a.tmp"), b"three").unwrap();
+    std::fs::rename(root.join("src/.a.tmp"), root.join("src/a.rs")).unwrap();
+    let files = next_files(&mut rx, Duration::from_secs(5)).await;
+    assert_eq!(files, Some(vec![a.clone()]));
+    drain_files(&mut rx).await;
+    // A file nobody shows says nothing.
+    std::fs::write(root.join("src/b.rs"), b"two").unwrap();
+    assert_eq!(next_files(&mut rx, Duration::from_millis(900)).await, None);
+    // Deleted.
+    std::fs::remove_file(root.join("src/a.rs")).unwrap();
+    let files = next_files(&mut rx, Duration::from_secs(5)).await;
+    assert_eq!(files, Some(vec![a]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_files_reach_the_language_servers_hook_without_build_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    std::fs::create_dir_all(root.join("src/deep")).unwrap();
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("src/deep/a.rs"), b"one").unwrap();
+    let (tx, _rx) = broadcast::channel(256);
+    let reg = Arc::new(FsWatchRegistry::new());
+    let seen: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let sink = seen.clone();
+    reg.on_files_changed(Arc::new(move |paths: &[PathBuf]| {
+        lock(&sink).extend_from_slice(paths);
+    }));
+    set(&reg, "w1", &root, vec![spelled(&root, "")], &tx).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    lock(&seen).clear();
+
+    // A content write in a folder nobody expanded, a new file, a new folder, build output.
+    std::fs::write(root.join("src/deep/a.rs"), b"two, longer").unwrap();
+    std::fs::write(root.join("src/deep/b.rs"), b"new").unwrap();
+    std::fs::create_dir(root.join("src/empty")).unwrap();
+    std::fs::write(root.join("target/x.o"), b"obj").unwrap();
+    let t0 = Instant::now();
+    let want = [root.join("src/deep/a.rs"), root.join("src/deep/b.rs")];
+    while !want.iter().all(|p| lock(&seen).contains(p)) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "seen {:?}",
+            lock(&seen)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let seen = lock(&seen).clone();
+    assert!(!seen.iter().any(|p| p.is_dir()), "{seen:?}");
+    assert!(
+        !seen.iter().any(|p| p.starts_with(root.join("target"))),
+        "{seen:?}"
+    );
+}
+
+/// A content write leaves the folder's own stamp alone, but its listing holds
+/// the file's size and mtime: the cached one must not outlive the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_in_place_refreshes_the_cached_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let file = root.join("main.py");
+    std::fs::write(&file, b"v1").unwrap();
+    let (tx, _rx) = broadcast::channel(256);
+    let reg = Arc::new(FsWatchRegistry::new());
+    set(&reg, "w1", &root, vec![spelled(&root, "")], &tx).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let size = || {
+        crate::target::list_local_dir_canonical_sync(&root, false, false)
+            .unwrap()
+            .iter()
+            .find(|e| e.name == "main.py")
+            .unwrap()
+            .size
+    };
+    let before = size();
+    std::fs::write(&file, b"an agent wrote this").unwrap();
+    let t0 = Instant::now();
+    while size() == before && t0.elapsed() < Duration::from_secs(8) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(size(), before, "the listing still shows the old file");
 }

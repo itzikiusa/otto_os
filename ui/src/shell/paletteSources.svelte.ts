@@ -154,6 +154,17 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
       );
     });
 
+    // ---- palette commands: Factory ----
+    // From any page; Factory registers its own fuller set while it is open.
+    $effect(() => {
+      if (deps.moduleName() === 'factory' || lightMode.active || !auth.can('agents', 'view')) return;
+      return registry.register('factory-anywhere', [
+        ...(auth.can('agents', 'edit') ? [{ id: 'factory.new', title: 'New work item…', group: 'Factory', keywords: 'factory create feature bug build agents', run: () => router.go('factory/new') }] : []),
+        { id: 'factory.flows', title: 'Show Factory flows', group: 'Factory', keywords: 'factory flow library steps models custom shortcut', run: () => router.go('factory/flows') },
+        { id: 'factory.settings', title: 'Factory settings', group: 'Factory', keywords: 'factory limits parallel models defaults repositories folders', run: () => router.go('factory/settings') },
+      ]);
+    });
+
     // ---- palette commands: mobile & tablet light version ----
     // Available on phones, tablets, and touch devices (lib/lightMode.svelte.ts).
     $effect(() => {
@@ -381,7 +392,7 @@ export function installPaletteSources(deps: PaletteDeps): () => void {
       let unreg: (() => void) | null = null;
       void loadConnectionCommands(wsId)
         .then((cmds) => {
-          if (!canceled) unreg = registry.register('connections', cmds);
+          if (!canceled) unreg = registry.register('connection-names', cmds);
         })
         .catch(() => {});
       return () => {

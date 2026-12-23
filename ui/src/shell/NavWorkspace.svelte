@@ -14,6 +14,7 @@
   import { ws } from '../lib/stores/workspace.svelte';
   import { RemovedWorkspacesChunk } from './lazyDialogs';
   import { workspaceMenuItems } from './workspaceActions';
+  import { runtimeWorking } from '../lib/stores/runtimeWorking.svelte';
   import { LS_WS_RECENT, parseRecent, switcherItems, workspaceActivity } from './workspaceSwitch';
 
   /** `compact`: the collapsed Rail's tile alone (the same menus). */
@@ -22,7 +23,11 @@
   const TILE_TOKENS = ['var(--cat-1)', 'var(--cat-2)', 'var(--cat-3)', 'var(--cat-4)', 'var(--cat-5)', 'var(--cat-6)'] as const;
 
   let removedOpen = $state(false);
-  const activity = $derived(workspaceActivity([...ws.foregroundActive, ...ws.otherWsSessions], ws.statusMap, ws.needsYou));
+  const activity = $derived(workspaceActivity(
+    [...ws.foregroundActive, ...ws.otherWsSessions, ...runtimeWorking.list(ws.needsYou).map((r) => ({ ...r, status: 'working' as const }))],
+    ws.statusMap,
+    ws.needsYou,
+  ));
   const cur = $derived((ws.currentId ? ws.workspaceById.get(ws.currentId) : null) ?? null);
 
   const elsewhereList = $derived.by(() => {

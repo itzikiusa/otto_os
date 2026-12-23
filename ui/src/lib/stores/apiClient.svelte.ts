@@ -6,7 +6,8 @@
 // The one façade the UI imports (arch-6-03). It owns the workspace's lists,
 // their loading and the publication-ownership token, and forwards to its parts
 // in ./apiClient/: `model` (types + pure helpers, re-exported below), `tabs`
-// (open tabs, persistence, per-tab response slots), `drafts` (open/save/dirty),
+// (open tabs, persistence, per-tab response slots), `drafts` (open/dirty),
+// `saves` (saving, conflicts with other people's saves),
 // `execute` (send, gRPC, GraphQL, runtime vars), `curl`, `cookies`,
 // `collectionsSync` (import, Postman, git) and `automations`. Each part takes a
 // narrow `Pick<ApiClientStore, …>` host; members marked "(part host)" are
@@ -32,8 +33,10 @@ import { readIssue, type ReadIssue } from '../readIssue';
 import { ApiAutomations } from './apiClient/automations.svelte';
 import { ApiTabs } from './apiClient/tabs.svelte';
 import { ApiDrafts } from './apiClient/drafts.svelte';
+import { ApiSaves } from './apiClient/saves';
 import { ApiExecute } from './apiClient/execute.svelte';
 import { ApiCookies } from './apiClient/cookies.svelte';
+import { ApiStorageGauge } from './apiClient/storage.svelte';
 import { ApiCollectionsSync, type PostmanSyncSummary } from './apiClient/collectionsSync';
 import { importCurl, toCurl } from './apiClient/curl';
 import { ApiHome } from './apiClient/home.svelte';
@@ -47,7 +50,16 @@ export class ApiClientStore {
   constructor() {
     const ref = new WeakRef(this);
     const offConn = appLive.onConnection((up) => { const s = ref.deref(); if (!s) offConn(); else if (!up) s.wsHistoryLive = false; });
-    const offResync = appLive.onResync(() => { const s = ref.deref(); if (!s) offResync(); else s.reconcileHistoryAfterReconnect(); });
+    const offResync = appLive.onResync(() => {
+      const s = ref.deref();
+      if (!s) {
+        offResync();
+        return;
+      }
+      s.reconcileHistoryAfterReconnect();
+      s.drafts.reloadAfterReconnect();
+      s.reloadRestAfterReconnect();
+    });
   }
 
   // Raw: both lists are replaced wholesale (map/filter/spread), and a deep
@@ -146,7 +158,7 @@ export class ApiClientStore {
     this.sshConnections = [];
     this.sshLoadedFor = null;
     this.autos.resetRuns();
-    this.storage = null; this.storageAt = null;
+    this.gauge.reset();
     this.tabSet.swapTo(wid);
   }
 
@@ -350,6 +362,16 @@ export class ApiClientStore {
       this.drafts.hydrateOpenTabs(this.workspaceOwner());
     } catch (e) { if (current()) this.refreshFailed('requests', 'requests', this.collections.length === 0 && this.requests.length === 0, e); }
   }
+  /** Events were lost: the environments and automations changed meanwhile are
+   *  read too (a list never loaded has nothing to catch up on). */
+  private reloadRestAfterReconnect(): void {
+    const wid = this.wsId();
+    if (!wid) return;
+    if (this.listsSettledFor === wid) void this.loadEnvironments();
+    const base = this.base();
+    if (base && this.automationsLoadedAt?.base === base) void this.loadAutomations({ force: true, quiet: true });
+    this.autos.runsChanged();
+  }
   async loadEnvironments(): Promise<void> {
     const current = this.listOwner('environments'), base = this.base();
     if (!base) return;
@@ -408,49 +430,12 @@ export class ApiClientStore {
     void this.historyRefresh.request(entryId);
   }
 
-  // ── Storage gauge (perf2 N2) ──────────────────────────────────────────────
-  /** What this workspace's history + automation runs occupy (History list). */
-  storage: ApiClientStorage | null = $state.raw(null);
-  private storageAt: { wid: Id; at: number } | null = null;
-  private storageSeq = 0;
-
-  /** Load the gauge (at most once a minute per workspace; the daemon caches
-   *  it too). Best-effort: no gauge just hides the line. */
-  async loadStorage(opts: { force?: boolean } = {}): Promise<void> {
-    const wid = this.wsId();
-    const base = this.base();
-    if (!wid || !base) return;
-    if (!opts.force && this.storageAt?.wid === wid && Date.now() - this.storageAt.at < RELOAD_FRESH_MS) return;
-    const seq = ++this.storageSeq;
-    this.storageAt = { wid, at: Date.now() };
-    try {
-      const s = await api.get<ApiClientStorage>(`${base}/storage`);
-      if (seq === this.storageSeq && this.wsId() === wid) this.storage = s;
-    } catch {
-      if (seq === this.storageSeq && this.wsId() === wid) this.storage = null;
-    }
-  }
-
-  /** Apply the workspace's (just saved) retention now and refresh the gauge
-   *  and the history list. Only deletes what the configured limits say. */
-  async applyRetention(): Promise<boolean> {
-    const wid = this.wsId();
-    const base = this.base();
-    if (!wid || !base) return false;
-    ++this.storageSeq;
-    try {
-      const s = await api.post<ApiClientStorage>(`${base}/storage/prune`, {});
-      if (this.wsId() !== wid) return true;
-      ++this.storageSeq;
-      this.storage = s;
-      this.storageAt = { wid, at: Date.now() };
-      void this.historyRefresh.request();
-      return true;
-    } catch (e) {
-      toasts.error('Couldn’t apply retention', loadErrorText(e));
-      return false;
-    }
-  }
+  // ── Storage gauge + retention: ./apiClient/storage.svelte.ts ─────────────
+  readonly gauge: ApiStorageGauge = new ApiStorageGauge(this);
+  get storage(): ApiClientStorage | null { return this.gauge.storage; }
+  loadStorage(opts: { force?: boolean } = {}): Promise<void> { return this.gauge.loadStorage(opts); }
+  refreshStorage(): Promise<boolean> { return this.gauge.refreshStorage(); }
+  applyRetention(): Promise<boolean> { return this.gauge.applyRetention(); }
 
   // ── Changes made elsewhere (perf2 N4 / A14) ───────────────────────────────
   private changeQueue: { kinds: Set<string>; requests: Map<Id, boolean>; wid: Id } | null = null;
@@ -459,7 +444,8 @@ export class ApiClientStore {
   bulkWrites = 0;
   private bulkWritesByWs = new Map<Id, number>();
 
-  private echoKey(wid: Id, id: Id, deleted: boolean): Id { return `${wid}\0${id}\0${deleted ? '1' : '0'}`; }
+  /** (part host) A change event of this request came in and waits to be handled. */
+  changeQueued(id: Id): boolean { return !!this.changeQueue?.requests.has(id); }
 
   private async withBulkWrites<T>(targetWid: Id | null | undefined, fn: () => Promise<T>): Promise<T> {
     const wid = targetWid ?? this.wsId();
@@ -475,12 +461,13 @@ export class ApiClientStore {
   /** A row changed in ANY workspace (the lists hold them all). */
   noteClientChanged(ev: { workspace_id: Id; kind: string; id: Id | null; deleted: boolean }): void {
     const wid = this.wsId();
+    if (ev.kind === 'request' && ev.id) this.saves.noteHeard(ev.id);
     if (!wid || this.loadedAt?.wid !== wid) {
       if (ev.kind === 'automation') this.automationsLoadedAt = null;
       return;
     }
     if ((this.bulkWritesByWs.get(wid) ?? 0) > 0 && (ev.kind === 'request' || ev.kind === 'collection')) return;
-    if (ev.kind === 'request' && ev.id && this.drafts.consumeOwnRequestEcho(this.echoKey(wid, ev.id, ev.deleted))) return;
+    if (ev.kind === 'request' && ev.id && this.saves.consumeOwnEcho(wid, ev.id, ev.deleted)) return;
     const q = this.changeQueue?.wid === wid
       ? this.changeQueue
       : (this.changeQueue = { kinds: new Set(), requests: new Map(), wid });
@@ -505,7 +492,7 @@ export class ApiClientStore {
     if (q.kinds.has('collection')) await this.loadCollections();
     if (q.kinds.has('environment')) await this.loadEnvironments();
     if (q.kinds.has('automation')) {
-      if (this.automationsLoadedAt?.base === base) await this.loadAutomations({ force: true });
+      if (this.automationsLoadedAt?.base === base) await this.loadAutomations({ force: true, quiet: true });
       else this.automationsLoadedAt = null;
     }
   }
@@ -519,6 +506,7 @@ export class ApiClientStore {
   get cookiesLoading(): boolean { return this.cookieJar.cookiesLoading; }
   get cookiesError(): string | null { return this.cookieJar.cookiesError; }
   loadCookies(): Promise<void> { return this.cookieJar.loadCookies(); }
+  refreshCookies(): Promise<boolean> { return this.cookieJar.loadCookies(true); }
   clearCookies(): Promise<void> { return this.cookieJar.clearCookies(); }
   secureAll(): Promise<void> { return this.cookieJar.secureAll(); }
 
@@ -586,27 +574,7 @@ export class ApiClientStore {
 
   // ── Requests ────────────────────────────────────────────────────────────
 
-  async saveRequest(req: UpsertApiRequestReq, id?: Id): Promise<ApiRequest | null> {
-    const current = this.workspaceOwner();
-    const wid = this.wsId();
-    const base = this.base();
-    if (!base || !wid) return null;
-    const finish = id ? this.drafts.beginWrite(id) : null;
-    try {
-      const saved = id
-        ? await api.patch<ApiRequest>(`${base}/requests/${encodeURIComponent(id)}`, req)
-        : await api.post<ApiRequest>(`${base}/requests`, req);
-      if (finish && !finish()) return null;
-      if (!current()) return saved;
-      this.drafts.recordOwnRequestWrite(this.echoKey(wid, saved.id, false));
-      this.upsertRequest(saved);
-      return saved;
-    } catch (e) {
-      if ((finish && !finish()) || !current()) return null;
-      toasts.error('Couldn’t save the request', loadErrorText(e));
-      return null;
-    }
-  }
+  saveRequest(req: UpsertApiRequestReq, id?: Id): Promise<ApiRequest | null> { return this.saves.saveRequest(req, id); }
 
   async deleteRequest(id: Id): Promise<void> {
     const current = this.workspaceOwner();
@@ -616,7 +584,7 @@ export class ApiClientStore {
     try {
       await api.del(`${base}/requests/${encodeURIComponent(id)}`);
       if (!current()) return;
-      this.drafts.recordOwnRequestWrite(this.echoKey(wid, id, true));
+      this.saves.recordOwnWrite(wid, id, true);
       this.dropRequest(id);
     } catch (e) {
       if (!current()) return;
@@ -756,19 +724,26 @@ export class ApiClientStore {
   private get automationsLoadedAt(): { base: string; at: number } | null { return this.autos.automationsLoadedAt; }
   private set automationsLoadedAt(v: { base: string; at: number } | null) { this.autos.automationsLoadedAt = v; }
 
-  loadAutomations(opts: { force?: boolean } = {}): Promise<void> { return this.autos.loadAutomations(opts); }
+  loadAutomations(opts: { force?: boolean; quiet?: boolean } = {}): Promise<void> { return this.autos.loadAutomations(opts); }
   saveAutomation(req: UpsertApiAutomationReq, id?: Id): Promise<ApiAutomation | null> { return this.autos.saveAutomation(req, id); }
   deleteAutomation(id: Id): Promise<boolean> { return this.autos.deleteAutomation(id); }
-  noteRunProgress(runId: Id, status?: string): void { this.autos.noteRunProgress(runId, status); }
+  noteRunProgress(runId: Id, status?: string, automationId?: Id): void { this.autos.noteRunProgress(runId, status, automationId); }
   getAutomationRun(id: Id): Promise<ApiAutomationRun | null> { return this.autos.getAutomationRun(id); }
   loadAutomationRuns(automationId?: Id, before?: Id): Promise<void> { return this.autos.loadAutomationRuns(automationId, before); }
   loadOlderAutomationRuns(automationId: Id, before: Id) { return this.autos.loadOlderAutomationRuns(automationId, before); }
   cancelAutomationRun(id: Id): Promise<void> { return this.autos.cancelAutomationRun(id); }
   runAutomation(id: Id, options: StartApiAutomationRunReq = {}): Promise<ApiRunResult | null> { return this.autos.runAutomation(id, options); }
 
+  // ── Saving requests + conflicts with other saves: ./apiClient/saves.ts ──
+  readonly saves: ApiSaves = new ApiSaves(this);
+  saveDraft(name: string, collectionId: Id | null): Promise<ApiRequest | null> { return this.saves.saveDraft(name, collectionId); }
+  patchRequest(id: Id, patch: { name?: string; collection_id?: Id | null }): Promise<ApiRequest | null> { return this.saves.patchRequest(id, patch); }
+  changedElsewhere(d: ApiDraft): boolean { return this.saves.changedElsewhere(d); }
+  lostCredentials(d: ApiDraft): string[] { return this.saves.lostCredentials(d); }
+  loadNewerVersion(): Promise<void> { return this.saves.loadNewerVersion(); }
+
   // ── Draft helpers + full-row cache: ./apiClient/drafts.svelte.ts ────────
   readonly drafts: ApiDrafts = new ApiDrafts(this);
-  saveDraft(name: string, collectionId: Id | null): Promise<ApiRequest | null> { return this.drafts.saveDraft(name, collectionId); }
   newDraft(collectionHint: Id | null = null): void { this.drafts.newDraft(collectionHint); }
   duplicateDraft(source?: ApiDraft): void { this.drafts.duplicateDraft(source); }
   /** (part host) Put a draft in front without losing anyone's edits. */

@@ -31,6 +31,11 @@
 5. **Pair phone** → scan the QR with the phone's camera → both screens show
    the same 6-digit code → **Approve** on the Mac. The phone is signed in.
 
+The page follows changes made in your other windows and on the phone itself: a
+phone that finishes pairing, is renamed or is removed appears without a reload.
+Tailscale's own state (signed in, serving, your devices) is read again every
+30 seconds while the page is on screen.
+
 Turning **off** removes only Otto's own serve entries (those whose `/`
 handler proxies to this daemon's port). Other `tailscale serve` configs are
 listed as "other serves" and never touched; Otto refuses to turn on over a port
@@ -75,6 +80,8 @@ cannot read shows a clear error.
   open on desktop. Open it explicitly with **Side panel**. Navigation, refresh
   and changing to a compact layout dismiss overlays; the desktop open/closed
   preference remains intact.
+- **Settings → Phone access** on the phone shows the name this phone has. Renamed
+  on the Mac, an open page follows within about 30 seconds.
 
 ## 3. Security model
 

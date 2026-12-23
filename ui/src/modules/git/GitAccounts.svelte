@@ -27,6 +27,7 @@
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   let disposed = false;
   let loadSeq = 0;
@@ -178,10 +179,13 @@
   $effect(() => {
     void load();
   });
+  // An account added, edited or removed on another client (ws.md §
+  // `resource_changed`): re-read in place, without the page spinner.
+  useResourceSync({ kinds: ['git_account'], refetch: () => load(true) });
 
-  async function load(): Promise<void> {
+  async function load(quiet = false): Promise<void> {
     const seq = ++loadSeq;
-    loading = true;
+    loading = !(quiet && accounts.length > 0);
     loadError = '';
     try {
       const next = await api.get<GitAccount[]>('/git/accounts');
@@ -272,8 +276,13 @@
         username: username.trim(),
         namespace: namespace.trim(),
         api_base_url: provider === 'gitlab' ? apiBaseUrl.trim() : '',
-        token_expires_at: fromDateInput(tokenExpiresAt),
       };
+      // Expiry is keep / clear / set: send it only when the date changed, so an
+      // untouched form keeps a server-detected expiry and an emptied date sends
+      // `null` (clear) instead of being read as "keep" (EC-04).
+      if (tokenExpiresAt !== toDateInput(editing.token_expires_at)) {
+        body.token_expires_at = fromDateInput(tokenExpiresAt);
+      }
       if (token !== '') body.token = token;
       const updated = await api.patch<GitAccount>(`/git/accounts/${encodeURIComponent(targetId)}`, body);
       if (disposed) return;
@@ -484,6 +493,7 @@
         <button
           class="btn primary"
           disabled={busy || label.trim() === '' || username.trim() === ''}
+          title={label.trim() === '' ? 'Enter a label' : username.trim() === '' ? 'Enter a username' : undefined}
           onclick={save}
         >
           {busy ? 'Saving…' : 'Save changes'}
@@ -492,6 +502,7 @@
         <button
           class="btn primary"
           disabled={busy || label.trim() === '' || username.trim() === '' || token === ''}
+          title={label.trim() === '' ? 'Enter a label' : username.trim() === '' ? 'Enter a username' : token === '' ? 'Enter a token' : undefined}
           onclick={create}
         >
           {busy ? 'Adding…' : 'Add account'}

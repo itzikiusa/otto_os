@@ -12,12 +12,11 @@ import {
   RUNTIME_PROVIDERS,
 } from '../src/lib/providerRegistry.ts';
 
-test('RUNTIME_PROVIDERS enumerates all 8 structured runtime providers from canonical registry', () => {
+test('RUNTIME_PROVIDERS enumerates all 7 structured runtime providers from canonical registry', () => {
   assert.deepEqual(RUNTIME_PROVIDERS, [
     'claude',
     'codex',
     'agy',
-    'gemini',
     'grok',
     'opencode',
     'pi',
@@ -27,6 +26,8 @@ test('RUNTIME_PROVIDERS enumerates all 8 structured runtime providers from canon
     assert.equal(isRuntimeProvider(p), true);
   }
   assert.equal(isRuntimeProvider('shell'), false);
+  // A model Antigravity runs, not a provider.
+  assert.equal(isRuntimeProvider('gemini'), false);
   // A custom Muse wrapper rides the Muse driver; its catalog (muse-*) names it.
   assert.equal(inferProviderFamily('muse-work'), 'muse');
   assert.equal(inferProviderFamily('mymuse', { provider_models: { mymuse: [{ id: 'muse-spark-1.3', label: 'Muse Spark 1.3', description: '', default_effort: null, supported_efforts: [] }] } }), 'muse');
@@ -55,7 +56,7 @@ test('model and reasoning effort selection parity includes opencode and pi', () 
   for (const p of ['claude', 'codex', 'agy', 'pi'] as const) {
     assert.equal(supportsEffortSelection(p), true, `${p} supports reasoning effort selection`);
   }
-  for (const p of ['gemini', 'grok', 'opencode', 'shell'] as const) {
+  for (const p of ['grok', 'opencode', 'shell'] as const) {
     assert.equal(supportsEffortSelection(p), false, `${p} does not expose effort selection`);
   }
 });

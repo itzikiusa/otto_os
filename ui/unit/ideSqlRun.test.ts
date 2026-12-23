@@ -38,7 +38,8 @@ function harness(opts: { pick?: string | null; typed?: 'confirmed' | 'declined' 
     runs: { confirmGuardedWrite: async () => { guardedAsks += 1; return opts.typed ?? 'declined'; } },
   };
   const { ideSqlRun, sqlConnectionIdFor } = loadSource(new URL('../src/modules/ide/sql/ideSqlRun.svelte.ts', import.meta.url), {
-    '../../../lib/api/client': { api },
+    '../../../lib/api/client': { api, withDeadline: () => ({ signal: undefined, done() {} }), READ_DEADLINE_MS: 20_000 },
+    './ideSqlStop': { sqlStopNote: (o?: string) => ({ tone: 'info', text: String(o) }) },
     '../../../lib/confirm.svelte': { confirmer: { choose: async (_m: string, o: { options: { label: string; value: string }[] }) => { asked.push({ options: o.options.map((x) => x.label) }); return { value: opts.pick === undefined ? 'dev' : opts.pick, remember: false }; } } },
     '../../../lib/loadError': { loadErrorText: (e: unknown) => String((e as Error)?.message ?? e) },
     '../../../lib/router.svelte': { router: { go() {} } },

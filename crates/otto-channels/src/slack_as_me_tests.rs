@@ -11,7 +11,7 @@ use otto_state::{
 };
 use serde_json::{json, Value};
 
-use super::caller_scope;
+use super::{caller_scope, own_account, require_own};
 use crate::slack_user_tokens::AsMe;
 
 struct World {
@@ -134,4 +134,58 @@ async fn a_plain_thread_acts_for_its_person_and_an_unknown_session_gets_nothing(
         caller_scope(&w.pool, &person).await.unwrap(),
         AsMe::All
     ));
+}
+
+/// Two connected teams for anyone who asks, like a person's Keychain index.
+struct Connected;
+
+impl otto_core::secrets::SecretStore for Connected {
+    fn put(&self, _: &str, _: &str) -> otto_core::Result<()> {
+        Ok(())
+    }
+    fn get(&self, key: &str) -> otto_core::Result<Option<String>> {
+        let team = |id: &str, name: &str, member: &str| {
+            json!({"team_id":id,"team":name,"url":"https://x.slack.com/","user_id":member,
+                   "user":"dana","added_at":""})
+        };
+        Ok((!key.contains("nobody"))
+            .then(|| json!([team("T1", "Acme", "U1"), team("T2", "Globex", "U7")]).to_string()))
+    }
+    fn delete(&self, _: &str) -> otto_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// The route guard refuses these credentials before the handler does; this
+/// is the check behind it.
+#[tokio::test]
+async fn only_the_signed_in_person_can_name_their_own_account() {
+    let w = world().await;
+    let secrets: std::sync::Arc<dyn otto_core::secrets::SecretStore> =
+        std::sync::Arc::new(Connected);
+    let person = AuthContext::automation(&w.user, "test");
+    let acme = own_account(&secrets, &person, Some("Acme")).await.unwrap();
+    assert_eq!((acme.team_id.as_str(), acme.user_id.as_str()), ("T1", "U1"));
+    let why = own_account(&secrets, &person, None).await.unwrap_err();
+    assert!(why.to_string().contains("Globex (T2)"), "{why}");
+
+    let mut managed = person.clone();
+    managed.managed_session_id = Some("s".into());
+    let mut mcp = person.clone();
+    mcp.mcp_only = true;
+    for auth in [bound(&w, "s"), managed, mcp] {
+        let why = own_account(&secrets, &auth, Some("T1")).await.unwrap_err();
+        assert!(why.to_string().contains("only a person"), "{why}");
+    }
+    // Root acting as them is not them, for a new rule or a one-channel one.
+    let mut root = person.clone();
+    root.real_user.id = "root".into();
+    let why = own_account(&secrets, &root, Some("T1")).await.unwrap_err();
+    assert!(why.to_string().contains("impersonating"), "{why}");
+    assert!(require_own(&secrets, &root, "T1", "U1").await.is_err());
+
+    // A named account must be one of theirs, member and team together.
+    assert!(require_own(&secrets, &person, "T1", "U1").await.is_ok());
+    assert!(require_own(&secrets, &person, "T1", "U7").await.is_err());
+    assert!(require_own(&secrets, &person, "T9", "U1").await.is_err());
 }

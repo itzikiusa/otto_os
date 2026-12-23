@@ -363,7 +363,7 @@
                 <Badge tone="neutral" variant="outline" label={plural(proj.folders.length, 'repo')} />
                 {#if projBranch}<span class="ws-branch-chip mono"><Icon name="branch" size={12} />{projBranch}</span>{/if}
               </span>
-              <span class="ws-item-sub" dir="ltr">{shortenHomePath(proj.primary_root)}</span>
+              <span class="ws-item-sub" dir="ltr" title={proj.primary_root}>{shortenHomePath(proj.primary_root)}</span>
             </span>
           </button>
           <button
@@ -395,7 +395,7 @@
               {root.name}
               {#if root.isPrimary}<Badge tone="neutral" variant="outline" label="Primary" />{/if}
             </span>
-            <span class="ws-item-sub" dir="ltr">{shortenHomePath(root.path)}</span>
+            <span class="ws-item-sub" dir="ltr" title={root.path}>{shortenHomePath(root.path)}</span>
           </div>
           {#if !root.isPrimary}
             <button type="button" class="btn small ghost" onclick={() => void ide.removeProjectFolder(root.path)}>
@@ -431,7 +431,7 @@
                 {w.name || ideBasename(w.root_path)}
                 {#if wsBranch}<span class="ws-branch-chip mono"><Icon name="branch" size={12} />{wsBranch}</span>{/if}
               </span>
-              <span class="ws-item-sub" dir="ltr">{shortenHomePath(w.root_path)}</span>
+              <span class="ws-item-sub" dir="ltr" title={w.root_path}>{shortenHomePath(w.root_path)}</span>
             </span>
           </button>
           {#if isRecent && !active}

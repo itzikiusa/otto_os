@@ -20,6 +20,8 @@ test('only a live, uninterrupted recipient can accept the reviewed draft', () =>
   ];
   for (const change of stale) assert.equal(sameTarget(target, { ...target, ...change }), false, JSON.stringify(change));
   assert.equal(availableTarget({ ...target, live: undefined }, 'ws'), true);
+  // An agent that only ended its turn with a question takes a message.
+  assert.equal(availableTarget({ ...target, prompt_waiting: false, waiting: { kind: 'question', text: 'Red or blue?' } }, 'ws'), true);
 });
 
 const file: FileDiff = {

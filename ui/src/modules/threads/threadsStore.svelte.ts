@@ -8,6 +8,7 @@ import { ws } from '../../lib/stores/workspace.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 import type { Session, TrailEvent } from '../../lib/api/types';
+import { needsProject, projectFolder } from './projectFolder';
 import { threadsChrome } from './threadsChrome.svelte';
 import { offerUndo } from './threadUndo';
 import { threadMeta } from './threadMeta.svelte';
@@ -139,7 +140,7 @@ class ThreadsStore {
       p.inspectorTab === 'changes' ||
       p.inspectorTab === 'side' ||
       p.inspectorTab === 'pr' ||
-      p.inspectorTab === 'browser' || p.inspectorTab === 'flow' || p.inspectorTab === 'connections'
+      p.inspectorTab === 'browser' || p.inspectorTab === 'connections'
     ) {
       this.inspectorTab = p.inspectorTab;
     }
@@ -511,6 +512,7 @@ class ThreadsStore {
   }
 
   startNewThread(opts: { workspaceId?: string | null; cwd?: string | null; draft?: string } = {}): void {
+    if (needsProject(opts.cwd)) return void projectFolder(opts.cwd).then((cwd) => this.startNewThread({ ...opts, cwd }));
     threadsChrome.stageView = null;
     this.draftText = opts.draft ?? null;
     this.draftWorkspaceId = opts.workspaceId ?? null;

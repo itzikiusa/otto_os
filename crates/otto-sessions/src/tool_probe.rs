@@ -322,6 +322,19 @@ pub fn invalidate_tools_cache() {
     }
 }
 
+/// Probe again now and replace the cached answer: a CLI on disk was just
+/// updated. Until it is done the old answer is served, so `/meta` never falls
+/// back to a provisional one, and a probe that started earlier cannot win.
+pub async fn reprobe_tools(specs: BTreeMap<String, String>) {
+    use std::sync::atomic::Ordering;
+    let this_gen = TOOLS_CACHE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let tools = run_tool_probe(&specs).await;
+    let mut slot = TOOLS_CACHE.lock().await;
+    if TOOLS_CACHE_GEN.load(Ordering::Acquire) == this_gen {
+        *slot = Some((std::time::Instant::now(), specs, tools));
+    }
+}
+
 /// What a cached probe of `age` may be used for.
 #[derive(Debug, PartialEq, Eq)]
 enum Freshness {
@@ -681,6 +694,32 @@ mod tests {
         let refreshed = probe_tools_cached(specs).await;
         assert_eq!(refreshed[0].version, None, "the refresh replaced it");
         assert_eq!(PROBE_RUNS.load(Ordering::Relaxed) - before, 1, "now fresh");
+    }
+
+    /// A CLI update must not wait for the TTL: the next read has the new version.
+    #[tokio::test]
+    async fn reprobing_tools_replaces_an_answer_that_is_still_fresh() {
+        let _serial = CACHE_TESTS.lock().await;
+        let specs = BTreeMap::from([("updated-agent".to_string(), "/bin/sh".to_string())]);
+        let old = vec![ToolStatus {
+            name: "updated-agent".into(),
+            found: true,
+            version: Some("old".into()),
+        }];
+        *TOOLS_CACHE.lock().await = Some((std::time::Instant::now(), specs.clone(), old));
+        let served = probe_tools_cached(specs.clone()).await;
+        assert_eq!(served[0].version.as_deref(), Some("old"), "still fresh");
+        reprobe_tools(specs.clone()).await;
+        let (tools, pending) = probe_tools_cached_with_status(specs).await;
+        assert!(
+            tools[0].found && !pending,
+            "a full answer, not a provisional"
+        );
+        assert_ne!(
+            tools[0].version.as_deref(),
+            Some("old"),
+            "the old answer is gone"
+        );
     }
 
     #[tokio::test]

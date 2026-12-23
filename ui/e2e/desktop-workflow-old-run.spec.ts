@@ -47,6 +47,7 @@ test('a run from before the upgrade says so, and a session that is gone offers n
   });
   await openRun(page, wf, run, 'a');
   await expect(page.getByText('Older run')).toBeVisible();
+  await page.getByTestId('wf-step-tab-conversation').click(); // a finished step opens on its Output
   // `sess_old_1` does not exist on this daemon.
   await expect(page.getByTestId('wf-step-session-gone')).toHaveText('This step ran in a terminal session that is no longer kept.');
   await expect(stepPane(page).getByRole('button', { name: 'Open in Agents' })).toHaveCount(0);
@@ -74,6 +75,7 @@ test('a deleted thread shows the kept digest, read-only', async ({ page }) => {
     await route.fulfill({ response: res, json: r });
   });
   await openRun(page, wf, run, 'a');
+  if (await page.getByTestId('wf-step-tab-output').getAttribute('aria-selected') === 'true') await page.getByTestId('wf-step-tab-conversation').click();
   await expect(page.getByTestId('wf-step-digest')).toBeVisible();
   await expect(page.getByTestId('wf-step-digest')).toContainText('The answer the run kept.');
   await expect(page.getByTestId('wf-step-conversation')).toHaveCount(0);

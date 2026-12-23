@@ -6,7 +6,7 @@
   import { harnessLabel } from '../../lib/providers';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { wordTone } from '../../lib/statusWords';
-  import { openFlowThread } from './flows/flowNav';
+  import { openLinkedThread } from './openLinkedThread';
   import { delegatedTree, externalSessionKind, nativeTaskKind } from './threadDelegation';
   import { delegatedSessions, openThreadNativeTask, threadNativeTasks } from './threadDelegation.svelte';
   import { subagentWord } from './threadInbox';
@@ -34,7 +34,7 @@
     const words = [...kids.map(({ word }) => word), ...native.tasks.map(({ word }) => word)];
     const totals = new Map<string, number>();
     for (const word of words) totals.set(word, (totals.get(word) ?? 0) + 1);
-    return ['Needs you', 'Failed', 'Limited', 'Working', 'Starting', 'Queued', 'Stopped', 'Done']
+    return ['Needs you', 'Failed', 'Limited', 'Working', 'Starting', 'Queued', 'Stopped', 'Quiet', 'Done']
       .filter((word) => totals.has(word))
       .map((word) => `${totals.get(word)} ${word.toLowerCase()}`).join(' · ');
   });
@@ -43,7 +43,7 @@
     const state = threadRowState(child);
     const cls = threadClass(child, false, state);
     if (cls !== 'needs' && runtimeThreads.get(child.id)?.status === 'starting') return 'Starting';
-    return subagentWord(cls === 'needs' ? 'needs-you' : state.key, { limited: state.label === 'Limited' });
+    return subagentWord(cls === 'needs' ? 'needs-you' : state.key, { limited: state.label === 'Limited', quiet: state.label === 'Quiet' });
   }
 
   function move(e: KeyboardEvent): void {
@@ -104,7 +104,7 @@
         {@const detail = [via && `via ${via}`, model, activity].filter(Boolean).join(' · ')}
         <li class="tsd-row">
           <button type="button" class="tsd-open" class:nested={!!via} title={`${child.title} · ${kind.title}${detail ? ' · ' + detail : ''}`} data-testid={`thread-strip-external-${child.id}`}
-            onkeydown={move} onclick={() => void openFlowThread(child.id)}>
+            onkeydown={move} onclick={() => void openLinkedThread(child.id)}>
             {@render statusDot(word)}
             <ProviderIcon provider={child.provider} size={12} />
             <span class="tsd-label">
@@ -118,7 +118,7 @@
           </button>
           {#if !viewport.isPhone}
             <button type="button" class="icon-btn tsd-split" title="Open beside" aria-label={`Open ${child.title} beside`}
-              onclick={() => void openFlowThread(child.id, { split: true })}>
+              onclick={() => void openLinkedThread(child.id, { split: true })}>
               <Icon name="split" size={13} />
             </button>
           {/if}

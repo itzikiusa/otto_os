@@ -22,7 +22,7 @@
   import Skeleton from '../lib/components/Skeleton.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import LoadState from '../lib/components/LoadState.svelte';
-  import LazyMount from '../lib/components/LazyMount.svelte'; import { lazyComponent, whenIdle } from '../lib/lazy-component.svelte';
+  import LazyMount from '../lib/components/LazyMount.svelte'; import PageErrorBoundary from '../lib/components/PageErrorBoundary.svelte'; import { lazyComponent, whenIdle } from '../lib/lazy-component.svelte';
   import {
     ContextMenuChunk, SharePageChunk,
     BroadcastModalChunk, NewSessionChunk, NewWorkspaceChunk, SlackSendChunk,
@@ -94,6 +94,7 @@
   import { shouldPrefetch } from '../lib/prefetchGate';
   import { baseUrl, getToken } from '../lib/api/client';
   import { toasts } from '../lib/toast.svelte';
+  import VersionSkewBanner from './VersionSkewBanner.svelte';
   import { now } from '../lib/stores/now.svelte';
   import { notifications } from '../lib/stores/notifications.svelte';
 
@@ -210,8 +211,7 @@
     document.documentElement.classList.toggle('otto-vibrant', vibrant);
     return () => document.documentElement.classList.remove('otto-vibrant');
   });
-  // Phone top-bar title: the registry label ("Mission Control", "Skills Lab"),
-  // a plugin's own name, never the raw route id.
+  // Phone top-bar title: the registry label or a plugin's name, never the raw route id.
   const moduleTitle = $derived(
     moduleName === 'plugin'
       ? (plugins.list.find((p) => p.slug === router.parts[1])?.name ?? 'Plugin')
@@ -994,7 +994,7 @@
     <!-- #app-content: focusAppContent() target. Hot pages stay mounted in the bounded LRU keep-alive pool; other pages swap normally. -->
     {#if !focused}{#each keepAlive.slots as slot (slot.key)}<PageSlot component={slot.component} pageKey={slot.key} active={slot.key === pageKey} />{/each}{/if}
     {#if Page && !useKeepAlive}
-      <Page />
+      <PageErrorBoundary resetKey={pageKey}><Page /></PageErrorBoundary>
     {:else if !Page && pageFailed}
       <LoadState variant="page" what="this page" error="Otto may have been updated in the background. Retry, or reload Otto to pick up the new version." empty onretry={() => void loadPage(pageKey).catch(() => {})}>
         {#snippet errorActions()}<button class="btn" onclick={() => location.reload()}>Reload Otto</button>{/snippet}
@@ -1115,7 +1115,7 @@
     </div>
   </div>
 
-  {#if auth.capabilitiesError && !auth.isRoot && !auth.capabilitiesNoticeDismissed}<LazyMount lazy={CapsBanner} what="the permissions notice" variant="compact" />{/if}
+  <VersionSkewBanner />{#if auth.capabilitiesError && !auth.isRoot && !auth.capabilitiesNoticeDismissed}<LazyMount lazy={CapsBanner} what="the permissions notice" variant="compact" />{/if}
   {#if compactShell && viewport.isPhone}
     <BottomNav />
   {/if}

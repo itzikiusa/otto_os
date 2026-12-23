@@ -437,9 +437,12 @@ export function installKeyMap(dispatch: KeyDispatcher): () => void {
           return;
         }
         // ⌘B → hide / show the page's list pane (ListDetail); nothing on a
-        // page without one, so a field's own ⌘B is untouched there.
+        // page without one, so a field's own ⌘B is untouched there. In the IDE's
+        // code editor it is Go to Definition, or Bold in Markdown (its Standard
+        // keymap's ⌘B, the explorer, was claimed by pageChords above).
         {
-          const toggle = term ? null : keyContext.listPaneToggle();
+          const inCode = !!document.activeElement?.closest('.ide-editor-area .cm-editor');
+          const toggle = term || inCode ? null : keyContext.listPaneToggle();
           if (toggle) {
             e.preventDefault();
             toggle();

@@ -11,6 +11,7 @@
   import { onDestroy, untrack } from 'svelte';
   import { router } from '../../lib/router.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { toastError } from '../../lib/toastError';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -49,6 +50,8 @@
   $effect.pre(() => {
     if (router.parts[0] === 'design') designParts = router.parts;
   });
+  // A project was created, renamed or deleted in another window or by an agent.
+  useResourceSync({ kinds: ['design_project'], active: isPageActive, refetch: () => library.refreshSoon(0) });
   const route = $derived(parseDesignRoute(designParts));
   const inCreate = $derived(designParts[1] === 'create');
   // Leaving the Design Hall: hand back the cached 3D model blobs (each pins

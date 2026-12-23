@@ -14,7 +14,7 @@
   // reappear after a tab/module switch or a full app restart. This view owns
   // an event-fed refresh (1.5 s poll while the event socket is down) and stops
   // it once nothing is active.
-  import { onMount } from 'svelte'; import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
+  import { onMount, untrack } from 'svelte'; import { pageLiveQuery } from '../../lib/pagePoll.svelte'; import { usePageActive } from '../../lib/pageActive.svelte'; const isPageActive = usePageActive();
   import Icon from '../../lib/components/Icon.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import Modal from '../../lib/components/Modal.svelte';
@@ -37,14 +37,16 @@
     retryDocsSummarizer,
     runDocsAgents,
   } from '../../lib/api/vault';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { kindLabel, runStateLabel, severityLabel } from '../../lib/labels';
   import { rel } from '../../lib/stores/now.svelte'; import { fmtLocalDateTime } from '../../lib/dateFmt';
   import Badge from '../../lib/components/Badge.svelte';
-  import type { BadgeTone } from '../../lib/status';
-  import { DOCS_TEMPLATES } from './docsTemplates';
+  import { displayState, reviewStateLabel, stTone } from './docsRunLabels';
+  import { DOCS_TEMPLATES } from './docsTemplates'; import InterruptedRunActions from './InterruptedRunActions.svelte';
+  import { followRun, isActiveRun as isActive } from './followRun';
+  import Notice from '../../lib/components/Notice.svelte';
   import { vault } from './vault.svelte';
   import type { Poller } from '../../lib/poll';
   import { liveQuery } from '../../lib/live';
@@ -156,11 +158,6 @@
 
   const providers = $derived(agentProviders());
   const run = $derived(vault.docsRun);
-  const isActive = (r: VaultDocsRun) =>
-    r.state === 'running' ||
-    r.state === 'summarizing' ||
-    r.state === 'reviewing' ||
-    r.state === 'revising';
   const active = $derived(run != null && isActive(run));
   /** Anything (selected or listed) still moving → the poll keeps ticking. */
   const anyActive = $derived((run != null && isActive(run)) || vault.docsRuns.some(isActive));
@@ -209,22 +206,6 @@
     const location = evidence.line ? `:${evidence.line}` : evidence.section ? ` · ${evidence.section}` : '';
     return `${source}${location}`;
   }
-
-  function reviewStateLabel(r: VaultDocsRun): string {
-    if (r.review.state === 'clean') return 'Review complete';
-    if (r.review.state === 'exhausted') return 'Review limit reached';
-    if (r.review.state === 'error') return 'Review failed';
-    if (r.review.state === 'cancelled') return 'Review canceled';
-    if (r.review.state === 'interrupted') return 'Review interrupted';
-    if (r.review.state === 'pending') return 'Review queued';
-    return `Review round ${Math.max(r.review.current_iteration, 1)} of ${r.review.max_iterations}`;
-  }
-
-  /** `needs_review` → “Needs review”: raw enum values never reach the screen. */
-  const displayState = (state: string): string => {
-    const t = state.replaceAll('_', ' ');
-    return t.charAt(0).toUpperCase() + t.slice(1);
-  };
 
   function reviewIterationLimit(value: number): number {
     return Number.isFinite(value) ? Math.min(10, Math.max(1, Math.round(value))) : 3;
@@ -313,6 +294,7 @@
       });
       if (!current()) return;
       vault.docsRun = started;
+      openRunGone = false;
       openTerminals = new Set();
       void vault.refreshDocsRuns();
       startPoll();
@@ -394,6 +376,7 @@
   /** Back to the form (keeps the prompt so a tweak-and-rerun is one edit). */
   function newRun(): void {
     vault.docsRun = null;
+    openRunGone = false;
     openTerminals = new Set();
   }
 
@@ -487,6 +470,7 @@
   /** Show one run (live or history) — the poll follows the selection. */
   function selectRun(r: VaultDocsRun): void {
     vault.docsRun = r;
+    openRunGone = false;
     openTerminals = new Set();
     if (isActive(r)) startPoll();
   }
@@ -518,21 +502,24 @@
     void vault.refreshDocsRuns().then(() => {
       if (!alive) return;
       if (!vault.docsRun) { const live = vault.docsRuns.find(isActive); if (live) vault.docsRun = live; }
-      const r = vault.docsRun;
-      if ((r && isActive(r)) || vault.docsRuns.some(isActive)) startPoll();
     });
-    if (vault.docsRun && isActive(vault.docsRun)) startPoll();
     return () => { alive = false; stopPoll(); };
   });
 
-  /** Run / agent / review state → the shared Badge tone. */
-  function stTone(state: string): BadgeTone {
-    if (state === 'running' || state === 'summarizing' || state === 'reviewing' || state === 'revising') return 'accent';
-    if (state === 'done' || state === 'clean' || state === 'revised') return 'ok';
-    if (state === 'done_with_findings' || state === 'exhausted') return 'warn';
-    if (state === 'error') return 'bad';
-    return 'neutral';
+  // The list moved: the open run follows its row, or closes when it was deleted elsewhere.
+  let openRunGone = $state(false);
+  async function followList(runs: VaultDocsRun[]): Promise<void> {
+    const open = vault.docsRun;
+    const now = await followRun(open, runs, getDocsRun);
+    if (now === 'same' || vault.docsRun !== open || deleting === open?.id) return;
+    openRunGone = now === 'gone';
+    vault.docsRun = now === 'gone' ? null : now;
   }
+  $effect(() => {
+    const runs = vault.docsRuns;
+    untrack(() => void followList(runs));
+  });
+  $effect(() => { if (anyActive) untrack(() => { if (!poller) startPoll(); }); });
 </script>
 
 <div class="docs-agents">
@@ -546,6 +533,9 @@
       </div>
     {/if}
 
+    {#if openRunGone && !run}
+      <Notice announce="The run you had open was deleted." ondismiss={() => (openRunGone = false)} testid="docs-run-gone">The run you had open was deleted. The notes it wrote are unchanged.</Notice>
+    {/if}
     {#if !run}
       <!-- ── form ─────────────────────────────────────────────────────────── -->
       <div class="field">
@@ -585,9 +575,9 @@
         <textarea dir="auto"
           id="da-prompt"
           bind:this={promptEl}
-          class="input da-prompt"
+          class="grow input"
           bind:value={prompt}
-          rows="4"
+          style:--min-rows={5}
           placeholder="e.g. Document the deploy pipeline: triggers, stages, rollback, and the runbook for a failed release."
         ></textarea>
       </div>
@@ -602,7 +592,7 @@
           <div class="agent-row">
             <select class="input" bind:value={agent.provider} aria-label={`Writer agent ${i + 1} provider`}>
               {#each providers as p (p)}
-                <option value={p}>{p}</option>
+                <option value={p}>{harnessLabel(p)}</option>
               {/each}
             </select>
             <input dir="ltr" class="input model" bind:value={agent.model} placeholder="Model (optional)" aria-label={`Writer agent ${i + 1} model`} />
@@ -626,7 +616,7 @@
           <label for="da-summarizer">Summarizer (consolidates the {agents.length} drafts into final notes)</label>
           <select id="da-summarizer" class="input sum-select" bind:value={sumProvider}>
             {#each providers as p (p)}
-              <option value={p}>{p}</option>
+              <option value={p}>{harnessLabel(p)}</option>
             {/each}
           </select>
         </div>
@@ -665,7 +655,7 @@
                   <div class="reviewer-main-fields">
                     <select class="input" bind:value={reviewer.provider} aria-label="Reviewer provider">
                       {#each providers as p (p)}
-                        <option value={p}>{p}</option>
+                        <option value={p}>{harnessLabel(p)}</option>
                       {/each}
                     </select>
                     <input dir="ltr"
@@ -752,7 +742,7 @@
             {cancelling ? 'Canceling…' : 'Cancel'}
           </button>
         {/if}
-        {#if run.state === 'done_with_findings'}
+        <InterruptedRunActions {run} onresumed={startPoll} />{#if run.state === 'done_with_findings'}
           <button
             class="ghost"
             title="Prefill a fix run from this run’s outstanding findings"
@@ -1223,9 +1213,6 @@
     font-weight: 500;
     color: var(--text-dim);
   }
-  .da-prompt {
-    min-height: 72px;
-  }
   .agent-row {
     display: flex;
     gap: 6px;
@@ -1386,7 +1373,7 @@
     white-space: nowrap;
     min-width: 0;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
   .ghost {

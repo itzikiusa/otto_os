@@ -86,10 +86,13 @@ test('a worker delegated by a thread is listed once — in Threads, not in Agent
   await page.goto(`/#/threads/${lead}`);
   const sidebar = page.getByTestId('threads-sidebar');
   await expect(sidebar.getByTestId(`thread-row-${lead}`)).toBeVisible({ timeout: 30_000 });
+  // A thread's workers start folded under it.
+  await expect(sidebar.getByTestId(`thread-row-${worker}`)).toHaveCount(0);
+  await sidebar.getByTestId(`thread-family-fold-${lead}`).click();
   await expect(sidebar.getByTestId(`thread-row-${worker}`)).toHaveCount(1);
 
   await page.goto('/#/agents');
-  const nav = page.locator('.navigator');
+  const nav = page.getByTestId('agents-list');
   await expect(nav.getByText('Route Classic Terminal').first()).toBeVisible({ timeout: 30_000 });
   await expect(nav.getByText('Route Delegated Worker')).toHaveCount(0);
   await expect(nav.getByText('Route Lead Thread')).toHaveCount(0);

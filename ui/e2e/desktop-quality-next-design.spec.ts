@@ -57,7 +57,9 @@ for (const appearance of [
   await syncItem.click();
   const dialog = page.getByRole('dialog', { name: 'Sync collections with Git' });
   await expect(dialog).toBeVisible();
-  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  // The sheet's × and the footer button share the name.
+  await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+  await expect(dialog).toHaveCount(0);
 });
 
 test('workspace boot failure is reported inline and Retry restores the saved workspace', async ({ page }, info) => {

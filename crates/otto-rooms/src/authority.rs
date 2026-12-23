@@ -138,14 +138,19 @@ pub fn maintain<C: RoomsCtx>(ctx: C, shared: SharedRoom) {
 
 pub(crate) fn maintain_erased(ctx: Arc<dyn RoomsCtx>, shared: SharedRoom) {
     tokio::spawn(async move {
+        let tell = ctx.owner_cue();
+        // What the owner's lobby last showed; None until the first pass.
+        let mut shown: Option<(String, usize)> = None;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
             let mut room = shared.lock().await;
             if room.ended {
-                let id = room.id.clone();
+                let (id, owner) = (room.id.clone(), room.owner.clone());
                 drop(room);
                 ctx.rooms().forget(&id).await;
+                // Told only once the list no longer has it.
+                tell(&owner, "room");
                 break;
             }
             let live = ctx
@@ -182,10 +187,25 @@ pub(crate) fn maintain_erased(ctx: Arc<dyn RoomsCtx>, shared: SharedRoom) {
             if changed || previous != room.grant_epoch {
                 room.changed();
             }
+            let now = room.lobby_row();
+            if shown.as_ref().is_some_and(|before| *before != now) {
+                tell(&room.owner, "room");
+            }
+            shown = Some(now);
         }
     });
 }
 impl Room {
+    /// What the lobby shows of a room that can change while it runs: its title
+    /// and how many people are in it.
+    fn lobby_row(&self) -> (String, usize) {
+        let people = self
+            .members
+            .values()
+            .filter(|m| m.view.admission == RoomAdmission::Admitted)
+            .count();
+        (self.title.clone(), people)
+    }
     /// One maintenance pass over the members: heartbeat timeouts disconnect,
     /// expired or long-disconnected guests leave, presenter windows close and
     /// expired marks drop. Returns `(changed, reclaim the driver)`.

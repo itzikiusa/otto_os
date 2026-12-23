@@ -12,14 +12,15 @@
   import { loadErrorText } from '../../lib/loadError';
   import { safeJsonParseResult } from '../../lib/safeJson';
   import { router } from '../../lib/router.svelte';
-  import { editableAssertion, editableExtract, editableSteps, findPartialExtractions, movedArrow, rowKey, savedSteps, type EditableStep } from './automationInput';
+  import { editableAssertion, editableExtract, editableSteps, findPartialExtractions, followSteps, movedArrow, rowKey, savedSteps, type EditableStep } from './automationInput';
   import { KIND_LABEL, NO_VALUE_OPS, OP_LABEL, RUN_STATUS } from './automationLabels';
   import { focusAfterRowRemoval, rowListOf } from '../../lib/rowFocus';
   import { announce, announceShown } from '../../lib/announce.svelte';
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import MethodTag from './MethodTag.svelte';
   import StatusChip from './StatusChip.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -47,6 +48,11 @@
   let steps: EditableStep[] = $state([]);
   let stepsEl = $state<HTMLOListElement | null>(null);
   let dirty = $state(false);
+  /** The saved steps (as JSON) the working copy started from. */
+  let basis = '';
+  let saving = $state(false);
+  /** Saved elsewhere while this copy has edits. */
+  let changedElsewhere = $state(false);
   let environmentId = $state('');
   let stopOnFailure = $state(false);
   let datasetText = $state('');
@@ -89,6 +95,8 @@
     historyRunGen++;
     loadedFor = a.id;
     steps = editableSteps(a.steps);
+    basis = JSON.stringify(a.steps);
+    changedElsewhere = false;
     dirty = false;
     historyRun = null;
     datasetText = '';
@@ -100,7 +108,24 @@
   $effect(() => {
     const a = automation;
     if (a && a.id !== loadedFor) loadInto(a);
+    else if (a && !saving) untrack(() => followSaved(a));
   });
+  /** The definition was saved in another window or by an agent: a copy without
+   *  edits takes it, an edited one is kept and says so. */
+  function followSaved(a: ApiAutomation): void {
+    const now = JSON.stringify(a.steps);
+    if (now === basis) { changedElsewhere = false; return; }
+    if (dirty) { changedElsewhere = true; return; }
+    steps = followSteps(steps, a.steps);
+    basis = now;
+    changedElsewhere = false;
+  }
+  function takeSaved(): void {
+    if (!automation) return;
+    dirty = false;
+    extractError = '';
+    followSaved(automation);
+  }
 
   // Id → request, built once per list change (a per-step `.find` re-scanned
   // every saved request for every step on every render).
@@ -218,8 +243,16 @@
     }
     const snapshot = JSON.stringify(steps);
     const clean = savedSteps(steps);
-    const saved = await apiClient.saveAutomation({ name: automation.name, steps: clean }, automation.id);
+    saving = true;
+    let saved: ApiAutomation | null = null;
+    try {
+      saved = await apiClient.saveAutomation({ name: automation.name, steps: clean }, automation.id);
+      if (saved && saved.id === loadedFor) basis = JSON.stringify(saved.steps);
+    } finally {
+      saving = false;
+    }
     if (saved) {
+      changedElsewhere = false;
       dirty = JSON.stringify(steps) !== snapshot;
       toasts.success('Automation saved', saved.name);
     }
@@ -421,7 +454,7 @@
 {:else}
   <div class="auto">
     <header class="view-head">
-      <h2>{automation.name}{#if dirty}<span class="unsaved" title="Unsaved changes"> · edited</span>{/if}</h2>
+      <h2>{automation.name}{#if dirty}<span class="unsaved" title="Unsaved changes">{' · '}edited</span>{/if}</h2>
       <div class="vh-actions">
         {#if showRun}
           {@const chipRunning = !historyRun && apiClient.running}
@@ -440,7 +473,7 @@
             {chipLabel} · {passedCount}/{showRun.steps.length}
           </button>
         {/if}
-        <button class="btn small" onclick={() => void save()} disabled={!canEdit || !dirty || apiClient.running} title="Save automation (⌘S)">Save</button>
+        <button class="btn small" onclick={() => void save()} disabled={!canEdit || !dirty || apiClient.running} title={!canEdit ? 'You have viewer access' : !dirty ? 'No unsaved changes' : 'Save automation (⌘S)'}>Save</button>
         {#if liveRunActive && liveRun}
           <button class="btn small" onclick={() => void stopRun(liveRun.id)} disabled={stopping} data-testid="automation-stop" title="Stop the active run — steps already sent stay sent"><Icon name="stop" size={12} />{stopping ? 'Stopping…' : 'Stop run'}</button>
         {/if}
@@ -451,6 +484,9 @@
       </div>
     </header>
 
+    {#if changedElsewhere && dirty}
+      <Notice title="Changed elsewhere" testid="automation-changed" action={{ label: 'Load the saved version', onclick: takeSaved }}>This automation was saved in another window or by an agent. Your edits are kept; Save replaces that version.</Notice>
+    {/if}
     <div class="auto-intro">
       <p>Runs saved requests in order. Each step can <strong>check</strong> the response and <strong>save values</strong> from it (like a token or an id) as <code>{'{{variables}}'}</code> for the steps after it. Saved values only live for the run; environments aren’t changed.</p>
       <p>Run sends {steps.length} saved {steps.length === 1 ? 'request' : 'requests'} per dataset row to their configured URLs, using <strong>{selectedEnvLabel}</strong>. These calls leave this Mac and can change data on the destination servers.</p>
@@ -471,7 +507,7 @@
     <details class="disclosure">
       <summary>Run once per data row (advanced)</summary>
       <p class="hint">A JSON array of objects. Each object runs every step once, with its keys available as <code>{'{{variables}}'}</code> on top of the environment. Values stay in memory. Up to 1 MiB and 1,000 requests per run.</p>
-      <textarea dir="ltr" class="input mono" aria-label="Dataset rows" rows="4" bind:value={datasetText} placeholder={'[{"customer_id":"cus_1"},{"customer_id":"cus_2"}]'} disabled={apiClient.running}></textarea>
+      <textarea dir="ltr" class="input mono grow" style:--min-rows={6} aria-label="Dataset rows" bind:value={datasetText} placeholder={'[{"customer_id":"cus_1"},{"customer_id":"cus_2"}]'} disabled={apiClient.running}></textarea>
       {#if datasetError}<p class="err" use:announceShown={{ text: datasetError, assertive: true }}>{datasetError}</p>{/if}
     </details>
 

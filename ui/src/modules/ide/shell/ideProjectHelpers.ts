@@ -575,7 +575,7 @@ export function detectFastRunConfigs(rootPath: string, entries: IdeFsEntry[]): I
   if (names.has('build.zig')) {
     out.push({ id: 'auto:zig_build', name: 'zig build', runner: 'zig_build', args: [], ...base }, { id: 'auto:zig_test', name: 'zig build test', runner: 'zig_test', args: [], ...base });
   }
-  if (names.has('CMakeLists.txt')) {
+  if (names.has('cmakelists.txt')) {
     out.push({ id: 'auto:cmake_build', name: 'CMake: Build', runner: 'cmake', args: ['--build', 'build'], ...base }, { id: 'auto:ctest', name: 'CTest: Run All', runner: 'ctest', args: ['--test-dir', 'build', '--output-on-failure'], ...base });
   } else if (names.has('meson.build')) {
     out.push({ id: 'auto:meson_compile', name: 'Meson: Compile', runner: 'meson', args: ['compile', '-C', 'builddir'], ...base }, { id: 'auto:meson_test', name: 'Meson: Test', runner: 'meson', args: ['test', '-C', 'builddir'], ...base });

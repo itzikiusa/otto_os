@@ -132,7 +132,8 @@ for (const destination of ['card', 'phone', 'home', 'calendar']) {
     try {
       if (destination === 'home') {
         await page.evaluate(() => { location.hash = '#/home'; });
-        await expect(input).toHaveCount(0);
+        // Git stays mounted, hidden, while Home shows (shell/keepAlive).
+        await expect(input).toBeHidden();
       } else if (destination === 'calendar') {
         await page.evaluate(() => { location.hash = '#/git/calendar/changes'; });
         await expect(input).toHaveValue('');
@@ -152,7 +153,7 @@ for (const destination of ['card', 'phone', 'home', 'calendar']) {
         await expect(notice(page)).toHaveCount(1);
         await expect(notice(page)).toBeVisible();
         await expect(notice(page)).not.toContainText('src/notes.ts');
-        await expect(inline).toHaveCount(0);
+        await expect(inline).toBeHidden();
         await taskEvidence(page, 'formatter-' + destination);
       }
       expect(writes).toEqual(['/notes/commit']);

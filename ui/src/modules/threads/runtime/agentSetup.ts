@@ -8,7 +8,7 @@ import { hasArmedSwitch } from './providerSwitch.ts';
 // name. A custom provider may use a completely different name from its CLI.
 export const TRANSPORT: Record<RuntimeProvider, string> = {
   claude: 'Stream JSON', codex: 'Codex app-server', pi: 'Pi RPC',
-  gemini: 'ACP', grok: 'ACP', agy: 'ACP', opencode: 'ACP', muse: 'ACP',
+  grok: 'ACP', agy: 'ACP', opencode: 'ACP', muse: 'ACP',
 };
 
 export function effortName(effort: string | null | undefined): string {

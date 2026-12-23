@@ -11,9 +11,13 @@
   import { copyWithToast } from '../../../lib/clipboard';
   import { openExternal } from '../../../lib/external';
   import { loadErrorText } from '../../../lib/loadError';
+  import { keepIfSame } from '../../../lib/quietRead';
+  import { usePageActive } from '../../../lib/pageActive.svelte';
+  import { pagePollWhileVisible } from '../../../lib/pagePoll.svelte';
   import { toastError } from '../../../lib/toastError';
   import { plural } from '../../../lib/plural';
   import { ghaApi } from '../../../lib/api/gha';
+  import { annotationLevel } from './ghaModel';
   import type { GhaAnnotations, GhaArtifact, GhaArtifacts, GhaChanges, GhaJob, GhaRun } from '../../../lib/api/types';
   import { formatBytes, streamArtifactDownload } from '../jenkins/artifactDownload';
   import { keepScroll } from '../argocd/keepScroll';
@@ -36,19 +40,29 @@
   let data = $state.raw<GhaAnnotations | GhaArtifacts | GhaChanges | null>(null);
   let error = $state('');
   let loading = $state(true);
-  // Read on open, again when the run, attempt or tab changes (and when a running run ends).
+  // Read on open and when the run, attempt or tab changes; quietly again as a
+  // running run's jobs finish, once a minute until it ends, and when it ends.
   const ended = $derived(run.status === 'completed');
-  const key = $derived(`${tab}|${run.repo}|${run.id}|${attempt}|${ended}`);
+  const key = $derived(`${tab}|${run.repo}|${run.id}|${attempt}`);
+  const progress = $derived(`${ended}|${jobs.filter((j) => j.status === 'completed').length}`);
   let rev = 0;
-  async function load(): Promise<void> {
+  /** False when the read failed. */
+  async function load(quiet = false): Promise<boolean> {
     const r = ++rev;
-    loading = true;
-    error = '';
+    if (!quiet) {
+      loading = true;
+      error = '';
+    }
     try {
       const next = tab === 'summary' ? await ghaApi.annotations(connection, run.repo, run.id, attempt) : tab === 'artefacts' ? await ghaApi.artifacts(connection, run.repo, run.id) : await ghaApi.changes(connection, run.repo, run.id);
-      if (r === rev) data = next;
+      if (r === rev) {
+        data = keepIfSame(data, next);
+        error = '';
+      }
+      return true;
     } catch (e) {
-      if (r === rev) error = loadErrorText(e);
+      if (r === rev && !(quiet && data)) error = loadErrorText(e);
+      return false;
     } finally {
       if (r === rev) loading = false;
     }
@@ -61,12 +75,23 @@
       void load();
     });
   });
+  let was = untrack(() => `${key}|${progress}`);
+  $effect(() => {
+    const prev = was;
+    was = `${key}|${progress}`;
+    if (prev !== was && prev.startsWith(`${key}|`)) untrack(() => void load(true));
+  });
+  const isPageActive = usePageActive();
+  $effect(() => {
+    if (ended) return;
+    const p = untrack(() => pagePollWhileVisible(() => load(true), { ms: 60_000, immediate: false }, isPageActive));
+    return () => p.stop();
+  });
 
   const notes = $derived(data && 'annotations' in data ? data : null);
   const arts = $derived(data && 'artifacts' in data ? data : null);
   const changes = $derived(data && 'commits' in data ? data : null);
   const fileUrl = (path: string, line: number) => `https://github.com/${run.repo}/blob/${run.head_sha}/${path}#L${line}`;
-  const LEVEL = { failure: { icon: 'x', tone: 'danger', word: 'Error' }, warning: { icon: 'warning', tone: 'warning', word: 'Warning' }, notice: { icon: 'info', tone: 'info', word: 'Notice' } } as const;
   const failedJobs = $derived(jobs.filter((j) => ghaStatus(j).key === 'failed'));
 
   let busy = $state.raw<Record<number, number>>({});
@@ -112,7 +137,7 @@
     {:else}
       <ul class="list" aria-label="Problems">
         {#each notes.annotations as a, i (i)}
-          {@const l = LEVEL[a.level]}
+          {@const l = annotationLevel(a.level)}
           <li class="problem">
             <button type="button" class="open" onclick={() => onjob(a.job_id)} title="Show the log of {a.job_name}" data-testid="gha-annotation">
               <span class="lv tone-{l.tone}"><Icon name={l.icon} size={12} /><span class="sr">{l.word}</span></span>

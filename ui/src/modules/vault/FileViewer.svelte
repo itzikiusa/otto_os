@@ -6,10 +6,11 @@
   // get a structured API view, JSON pretty-prints, CSV/TSV render as tables,
   // images/PDF display inline, and everything else falls back to
   // syntax-highlighted code. Content is loaded by the store (vault.openFile).
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import Icon from '../../lib/components/Icon.svelte';
+  import Notice from '../../lib/components/Notice.svelte';
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { formatBytes } from '../../lib/metric-format';
@@ -18,7 +19,8 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { renderD2 } from '../canvas/d2';
   import OpenApiView from './OpenApiView.svelte';
-  import { RICH_TEXT_MAX, vault } from './vault.svelte';
+  import { vault } from './vault.svelte';
+  import { RICH_TEXT_MAX } from './vaultFileRead';
 
   const path = $derived(vault.filePath ?? '');
   const parts = $derived(path ? path.split('/') : []);
@@ -48,11 +50,13 @@
   let d2Svg = $state<string | null>(null);
   let d2Error = $state<string | null>(null);
   let d2Seq = 0;
+  let d2Path = '';
   $effect(() => {
     const text = vault.fileText;
     const dark = ui.resolvedScheme === 'dark';
-    d2Svg = null;
-    d2Error = null;
+    // The same file saved again keeps its diagram up until the new one is drawn.
+    if (d2Path !== path || !isD2 || text == null) { d2Svg = null; d2Error = null; }
+    d2Path = path;
     if (!isD2 || isLarge || text == null) return;
     const seq = ++d2Seq;
     const id = `vault-d2-file-${seq}`;
@@ -119,6 +123,20 @@
   $effect(() => () => {
     if (bigFormatTimer) clearTimeout(bigFormatTimer);
   });
+
+  // The open file changed on disk: a pretty-printed copy is redone from the new text.
+  let prettyOf: string | null = null;
+  $effect(() => {
+    const text = vault.fileText;
+    if (bigPretty === null) { prettyOf = null; return; }
+    if (prettyOf !== null && prettyOf !== text) untrack(formatBigJson);
+    prettyOf = text;
+  });
+
+  // A new version of a page or PDF on screen waits for a click: its frame would reload and
+  // lose the reader's place. Without the frame (the source, a large file) it is shown at once.
+  const framed = $derived(isPdf ? vault.fileBlobUrl !== null : isHtml && !isLarge && !showRaw && vault.fileText !== null);
+  $effect(() => { if (vault.fileUpdate && !framed) untrack(() => vault.showFileUpdate()); });
 
   // Lazy JSON pretty-print: skip stringifying while an OpenAPI spec is rendered visually.
   const prettyJson = $derived(
@@ -257,6 +275,7 @@
         if (!r.ok) throw r.error;
         bigPretty = JSON.stringify(r.value, null, 2);
       } catch (e) {
+        bigPretty = null;
         bigPrettyError = loadErrorText(e);
       } finally {
         bigFormatting = false;
@@ -327,6 +346,10 @@
       <Icon name="info" size={13} />
       Interactivity is ON — this HTML file’s scripts run inside a sandboxed iframe (no same-origin access). Only enable for files you trust.
     </div>
+  {/if}
+
+  {#if vault.fileUpdate && framed}
+    <Notice announce="This file changed." action={{ label: 'Reload', onclick: () => vault.showFileUpdate(), testid: 'vault-file-reload' }} testid="vault-file-changed">This file changed.</Notice>
   {/if}
 
   <div class="body">

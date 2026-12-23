@@ -251,6 +251,15 @@ impl IdeEngine {
             environments.clone(),
         );
         let dap = dap::DapManager::with_environments(data_dir.clone(), environments.clone());
+        // Files a terminal, an agent or git wrote: the language servers don't watch
+        // the disk, so a file closed in the editor stayed as they first read it.
+        let fs_watch = fs_watch::FsWatchRegistry::new();
+        let pool = Arc::downgrade(&lsp_pool);
+        fs_watch.on_files_changed(Arc::new(move |paths| {
+            if let Some(pool) = pool.upgrade() {
+                pool.notify_watched_files(paths);
+            }
+        }));
         Self {
             targets,
             toolchains,
@@ -267,7 +276,7 @@ impl IdeEngine {
             lsp_pool,
             db_watch: db_watch::DbWatchRegistry::new(),
             watches: db_watch::WatchRegistry::new(),
-            fs_watch: fs_watch::FsWatchRegistry::new(),
+            fs_watch,
             netbridge: netbridge::NetBridgeManager::new(data_dir.clone()),
             notebooks: notebooks::NotebookManager::new(),
             data_dir,

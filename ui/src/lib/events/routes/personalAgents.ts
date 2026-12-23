@@ -1,6 +1,8 @@
 import { personalAgentsStore } from './stores';
 import { agentRunsWorking } from '../../stores/agentRunsWorking.svelte';
 import type { EventRoutes } from './types';
+import { syncResource } from '../../resourceSync';
+import { ws } from '../../stores/workspace.svelte';
 
 export const personalAgentsRoutes: EventRoutes = {
   // Personal Agents page refreshes the agent's runs + schedule cursors.
@@ -15,3 +17,13 @@ export const personalAgentsRoutes: EventRoutes = {
   // Agent-room feeds append the event's message (open Rooms view only).
   agent_room_message: (parsed) => personalAgentsStore.peek()?.applyRoomEvent(parsed),
 };
+
+// Agent rooms created, renamed, deleted or re-membered in another client: a
+// loaded room list re-reads (a document that never opened Rooms has none).
+if (typeof window !== 'undefined') {
+  syncResource({
+    kinds: ['agent_room'],
+    workspaceId: () => ws.currentId,
+    refetch: () => personalAgentsStore.peek()?.refreshRooms(),
+  });
+}

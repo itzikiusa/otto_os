@@ -107,7 +107,7 @@ test('an incomplete library read with a full disk hash cannot replace the file d
   const state = componentFunctions(editor, ['open', 'loadTheirs', 'save', 'keepMine'], {
     name: 'skill', source: 'library', editable: true, saving: false, disposed: false, dirty: false,
     currentFile: '', loadGeneration: 0, loadError: null, binary: false, loading: false, content: '', original: '',
-    originalHash: null, docKey: 0, conflict: null, loadErrorText: String, ApiError, sha256Hex,
+    originalHash: null, docKey: 0, conflict: null, fileChanged: false, loadErrorText: String, ApiError, sha256Hex,
     checkSkillText,
     skillLabApi: { getFile: async () => preview },
   });

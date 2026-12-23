@@ -496,13 +496,20 @@ export async function bootPolyglotIde(
   await expect(page.getByTestId('ide-project-tree')).toBeVisible({ timeout: 20_000 });
 }
 
+/** A project opens with its root collapsed; show what is in it. Name the
+ *  `path` when another project may still be on screen. */
+export async function expandTreeRoot(page: Page, path?: string): Promise<void> {
+  const root = path
+    ? page.locator(`[data-tree-key="root:${path}"]`)
+    : page.getByTestId('ide-tree-root-node').getByRole('treeitem');
+  await expect(root).toBeVisible({ timeout: 20_000 });
+  if ((await root.getAttribute('aria-expanded')) !== 'true') await root.click();
+  await expect(root).toHaveAttribute('aria-expanded', 'true');
+}
+
 export async function openPolyglotFile(page: Page, ...segments: string[]): Promise<void> {
   const tree = page.getByTestId('ide-project-tree');
-  await expect(tree).toBeVisible({ timeout: 15_000 });
-  // The IDE can restore a file while the project root is collapsed.
-  const root = tree.getByTestId('ide-tree-root-node').getByRole('treeitem');
-  await expect(root).toBeVisible();
-  if (await root.getAttribute('aria-expanded') === 'false') await root.click();
+  await expandTreeRoot(page);
   for (let i = 0; i < segments.length; i++) {
     const rel = segments.slice(0, i + 1).join('/');
     const item = tree.locator(`button.tree-item[title="${rel}"], button.tree-item[title$="/${rel}"]`).first();

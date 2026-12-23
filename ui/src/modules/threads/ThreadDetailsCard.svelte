@@ -133,6 +133,10 @@
   const revision = $derived(repo ? git.liveRev[repo.id] : undefined);
   const stats = $derived(changeStats(status ? changeCount(status) : undefined, totals, status ? changeNoun(status) : 'file'));
   const branch = $derived(status?.branch || null);
+  function openBranches(): void {
+    const id = repo?.id;
+    if (repo && branchEl) void openBranchMenu(branchEl, repo, () => repo?.id === id);
+  }
   const forge = $derived(forgeLabel(repo));
   const pr = $derived(threadPrs.prFor(repo, branch));
   const action = $derived(
@@ -206,7 +210,7 @@
       delegated: [
         ...ws.sessions.filter((x) => !x.archived && delegatedParentId(x) === threadId),
         ...all.filter((x) => x.parent_id === threadId && councilOf(x)),
-      ].map((x) => ({ id: x.id, title: x.title, provider: x.provider, status: ws.statusMap[x.id] ?? x.status, startedAt: ((x.meta as Record<string, unknown> | null | undefined)?.last_turn_started_at as string | undefined) ?? null })),
+      ].map((x) => ({ id: x.id, title: x.title, provider: x.provider, status: ws.statusMap[x.id] ?? x.status, startedAt: ((x.meta as Record<string, unknown> | null | undefined)?.last_turn_started_at as string | undefined) ?? null, outcome: runtimeThreads.get(x.id)?.last_turn_status ?? null })),
     };
     const key = JSON.stringify(value);
     if (lastRelatives?.key === key) return lastRelatives.value;
@@ -246,7 +250,7 @@
     return value;
   });
   /** The header tallies like the timeline row, most urgent first ("1 needs you · 1 working"). */
-  const WORD_TONE: Record<SubagentWord, ChildTone> = { Queued: 'starting', Working: 'working', 'Needs you': 'needs-you', Done: 'done', Failed: 'failed', Limited: 'failed', Stopped: 'stopped' };
+  const WORD_TONE: Record<SubagentWord, ChildTone> = { Queued: 'starting', Working: 'working', 'Needs you': 'needs-you', Done: 'done', Quiet: 'stopped', Failed: 'failed', Limited: 'failed', Stopped: 'stopped' };
   /** "Subagents · 1 needs you · 1 working"; compared threads are counted as
    *  models, not subagents ("Compared with 2 models"). */
   function subagentsCap(s: { running: SubagentRow[]; previous: SubagentRow[] }): string {
@@ -439,10 +443,9 @@
   <div class="dc-group">
     {#if repo}
       <div class="dc-line">
-        <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch" data-testid="details-branch" onclick={() => { const id = repo.id; if (branchEl) void openBranchMenu(branchEl, repo, () => repo?.id === id); }}>
+        <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch: {branch ?? 'detached HEAD'}" data-testid="details-branch" onclick={openBranches}>
           <Icon name="branch" size={14} />
           <span class="dc-label mono" dir="ltr">{branch ?? 'Detached HEAD'}</span>
-          <Icon name="chevronDown" size={12} />
         </button>
         {#if branch}
           <button
@@ -455,6 +458,8 @@
             <Icon name="copy" size={12} />
           </button>
         {/if}
+        <!-- The row's own ▾, in one column with Open in ▾ and Commit ▾; the row button is the one the keyboard reaches. -->
+        <button type="button" class="icon-btn dc-more" tabindex="-1" aria-hidden="true" aria-label="Switch branch" title="Switch branch" onclick={openBranches}><Icon name="chevronDown" size={12} /></button>
       </div>
       {#if action.kind !== 'none' && !agents}
       <div class="dc-line">
@@ -488,7 +493,7 @@
         {/if}
       </button>
     {:else}
-      <p class="dc-note">{!project ? 'Pick a project folder' : threadRepos.error(project, workspaceId) ? 'Couldn’t verify the checkout' : repoChecked ? 'Not a git repository' : 'Looking for a git repository…'}</p>
+      <p class="dc-note">{!project ? 'Pick a project folder' : threadRepos.ottoFolder(project, workspaceId) ? 'Otto’s own folder for a run' : threadRepos.error(project, workspaceId) ? 'Couldn’t verify the checkout' : repoChecked ? 'Not a git repository' : 'Looking for a git repository…'}</p>
     {/if}
     {#if limitRow !== null}
       <div class="dc-row dc-static" data-testid="details-limit">

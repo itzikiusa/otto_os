@@ -293,7 +293,7 @@ async fn two_targets_every_agent_declining_otto_confirms_the_idor_and_keeps_no_s
             },
         })),
         attachments: vec![],
-    };
+     branch: None, base: None, };
     let run = svc
         .start_by(ws.id.clone(), user.id.clone(), req, true)
         .await

@@ -5,9 +5,11 @@
 
 mod appkit_guard;
 mod bar;
+mod bin_prune;
 mod browser;
 mod browser_file;
 mod clipboard;
+mod downloads;
 mod fs_atomic;
 mod host_rooms;
 mod keep_awake;

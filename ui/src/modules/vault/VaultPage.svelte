@@ -11,7 +11,7 @@
   import Badge from '../../lib/components/Badge.svelte';
   import Notice from '../../lib/components/Notice.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import CustomizeViewButton, { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
+  import { customizeViewItems } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
   import { vaultView } from './vaultView';
   import { openDailyNote } from './dailyNote';
@@ -35,6 +35,7 @@
   import { router } from '../../lib/router.svelte';
   import { registry } from '../../lib/commands.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import FileTree from './FileTree.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -202,9 +203,9 @@
         { label: 'Graph view', icon: 'share', checked: vault.centerMode === 'graph', action: toggleGraph },
         { label: 'Docs agent', icon: 'zap', checked: vault.centerMode === 'docs-agents', action: toggleDocsAgents },
         { label: 'Quick switcher', icon: 'search', hint: '⌘O', action: () => (vault.switcherOpen = true) },
-        { label: 'Customize view', icon: 'sliders', action: () => ctxMenu.showAt(null, customizeViewItems(vaultView), { align: 'end' }) },
         { separator: true },
       ] satisfies MenuItem[] : []),
+      { label: 'Customize view', icon: 'sliders', children: customizeViewItems(vaultView) },
       { label: 'Edit history', icon: 'clock', action: () => void vault.openHistory() },
       { label: 'Trash and restore', icon: 'trash', action: () => void vault.openTrash() },
       { label: 'Rebuild search index', icon: 'refresh', hint: searchIndex ? searchIndexChip(searchIndex) : undefined, title: searchIndex ? searchIndexNotice(searchIndex) : undefined, action: () => void rebuildSearchIndex() },
@@ -393,6 +394,24 @@
     const id = ws.current?.id ?? '';
     if (id && id !== lastWs) { lastWs = id; void vault.load(); }
   });
+  // A vault added, renamed or removed on another client: re-read the list
+  // (`load(true)` keeps the open view; a removed open vault moves to another
+  // and says so — the note's local draft is the store's to keep).
+  let goneVault = $state('');
+  useResourceSync({
+    kinds: ['vault'],
+    workspaceId: () => ws.current?.id,
+    refetch: () => (lastWs ? vault.load(true) : undefined),
+    openId: () => (vault.current ? String(vault.current.id) : null),
+    onOpenDeleted: () => { goneVault = vault.current?.name ?? ''; },
+  });
+  // A docs or refine run started, stopped or cleared elsewhere (another window,
+  // MCP): the header chip and the runs list. The store polls an active run itself.
+  useResourceSync({
+    kinds: ['vault_docs_run'],
+    workspaceId: () => ws.current?.id,
+    refetch: () => vault.refreshDocsRuns(),
+  });
   $effect(() => {
     const parts = router.parts;
     if (vault.vaults.length && parseVaultDeepLink(parts)) untrack(() => {
@@ -448,10 +467,12 @@
             title={tool.label} aria-label={tool.label} data-icon={tool.icon} onclick={tool.action}><Icon name={tool.icon} size={14} /></button>
         {/each}
       {/if}
-      <CustomizeViewButton {...vaultView} />
     {/snippet}
   </PageHeader>
 
+  {#if goneVault}
+    <Notice title={`“${goneVault}” was removed`} testid="vault-removed" ondismiss={() => (goneVault = '')} dismissLabel="Dismiss the removed-vault notice">It was removed from Otto on another device. Its files on disk are unchanged.</Notice>
+  {/if}
   {#if !vault.current && vault.loadError}
     <LoadState what="vaults" variant="page" loading={vault.loading} error={vault.loadError} empty onretry={() => void vault.load()} />
   {:else if !vault.current && vault.loading}

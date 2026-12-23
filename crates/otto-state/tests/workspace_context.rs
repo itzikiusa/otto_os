@@ -23,7 +23,8 @@ async fn sharing_curated_text_requires_current_revision_and_supported_targets() 
     let (repo, id) = fixture().await;
     for invalid in [
         json!({"thread_context_providers":["muse"]}),
-        json!({"context_version":0,"thread_context_providers":["gemini-work"]}),
+        json!({"context_version":0,"thread_context_providers":["muse-work"]}),
+        json!({"context_version":0,"thread_context_providers":["gemini"]}),
         json!({"context_version":0,"thread_context_providers":["muse","muse"]}),
     ] {
         assert!(matches!(
@@ -31,7 +32,7 @@ async fn sharing_curated_text_requires_current_revision_and_supported_targets() 
             Err(Error::Invalid(_))
         ));
     }
-    let grant = patch(json!({"context_version":0,"thread_context_providers":["gemini"]}));
+    let grant = patch(json!({"context_version":0,"thread_context_providers":["muse"]}));
     repo.update_context(&id, &grant).await.unwrap();
     let saved = repo
         .update_context(&id, &patch(json!({"include_memory":true})))
@@ -39,7 +40,7 @@ async fn sharing_curated_text_requires_current_revision_and_supported_targets() 
         .unwrap();
     assert_eq!(
         saved.settings["context"]["thread_context_providers"],
-        json!(["gemini"])
+        json!(["muse"])
     );
     let revoke = patch(json!({"context_version":2,"thread_context_providers":[]}));
     let saved = repo.update_context(&id, &revoke).await.unwrap();

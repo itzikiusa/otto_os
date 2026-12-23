@@ -66,7 +66,7 @@ impl RuntimeHost for TestHost {
     }
 
     fn builtin_context_target(&self, slug: &str) -> bool {
-        self.settings.get("context").is_some() && matches!(slug, "gemini" | "muse")
+        self.settings.get("context").is_some() && slug == "muse"
     }
 
     async fn workspace(&self, id: &Id) -> Result<Workspace> {
@@ -198,7 +198,6 @@ fn drivers() -> Arc<dyn DriverFactory> {
                 Box::new(CodexDriver::with_program(fake_bin!("otto-fake-codex")))
             }
             RuntimeProvider::Agy => Box::new(AcpDriver::agy(&fake_bin!("otto-fake-agent"))),
-            RuntimeProvider::Gemini => Box::new(AcpDriver::gemini(&fake_bin!("otto-fake-agent"))),
             // A signed-out ACP agent.
             RuntimeProvider::Grok => Box::new(AcpDriver::new(
                 p,
@@ -257,7 +256,7 @@ fn runtime(pool: &DbPool, host: &Arc<TestHost>, config: RuntimeConfig) -> AgentR
 }
 
 async fn create(rt: &AgentRuntime, cwd: &str) -> RuntimeSession {
-    create_as(rt, cwd, RuntimeProvider::Gemini).await
+    create_as(rt, cwd, RuntimeProvider::Muse).await
 }
 
 async fn create_as(rt: &AgentRuntime, cwd: &str, provider: RuntimeProvider) -> RuntimeSession {
@@ -613,7 +612,7 @@ async fn refused_spawn_fails_the_create_and_leaves_no_row() {
             &"u1".into(),
             &"w1".into(),
             CreateRuntimeSessionReq {
-                provider: Some(RuntimeProvider::Gemini),
+                provider: Some(RuntimeProvider::Muse),
                 ..CreateRuntimeSessionReq::default()
             },
         )
@@ -704,6 +703,44 @@ async fn snapshot_past_replay_limits_and_recovery_after_a_restart() {
     host2.wait(is_terminal).await;
     assert!(host2.all()[0].sequence > snapshot_sequence);
     rt2.close(&s.id).await.unwrap();
+}
+
+/// Boot recovery settles every other thread when one names a provider this
+/// build doesn't have (`gemini` was one).
+#[tokio::test]
+async fn a_thread_on_a_removed_provider_does_not_stop_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let pool = pool().await;
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    let mut threads = Vec::new();
+    for n in 1..=3 {
+        let s = create_as(&rt, cwd, RuntimeProvider::Muse).await;
+        rt.prompt(&s.id, "ask").await.unwrap();
+        host.wait_n(is_type("runtime_request.updated"), n).await;
+        rt.flush(&s.id).await;
+        threads.push(s.id);
+    }
+    rt.shutdown().await;
+    // The middle one, so a stop at it would leave a later thread open.
+    threads.sort();
+    let gone = threads.remove(1);
+    sqlx::query("UPDATE agent_runtime_sessions SET provider = 'gemini' WHERE id = ?")
+        .bind(&gone)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let rt2 = runtime(&pool, &TestHost::new(cwd, false), RuntimeConfig::default());
+    assert_eq!(rt2.recover().await.unwrap(), 2);
+    for id in &threads {
+        let RuntimeReplay::Snapshot { snapshot, .. } = rt2.replay(id, 0).await.unwrap() else {
+            panic!("a fresh daemon has no ring: snapshot")
+        };
+        assert_eq!(snapshot.turns[0].status, ProviderTurnStatus::Interrupted);
+    }
+    assert!(rt2.get(&gone).await.is_err());
 }
 
 // ---- per-turn model / effort / images ----------------------------------
@@ -815,7 +852,8 @@ async fn acp_model_switch_respawns_and_resumes_and_unsupported_input_is_refused(
     let pool = pool().await;
     let host = TestHost::new(dir.path().to_str().unwrap(), false);
     let rt = runtime(&pool, &host, RuntimeConfig::default());
-    let s = create(&rt, dir.path().to_str().unwrap()).await;
+    // No model or effort config option (the plain ACP flavour).
+    let s = create_as(&rt, dir.path().to_str().unwrap(), RuntimeProvider::Opencode).await;
     rt.prompt(&s.id, "hi").await.unwrap();
     host.wait(is_terminal).await;
     let native = rt.get(&s.id).await.unwrap().native_thread_id;
@@ -852,10 +890,10 @@ async fn acp_model_switch_respawns_and_resumes_and_unsupported_input_is_refused(
         ..RuntimePromptReq::of("think")
     };
     match rt.prompt_with(&s.id, &image).await {
-        Err(Error::Invalid(m)) => assert!(m.starts_with("gemini does not"), "{m}"),
+        Err(Error::Invalid(m)) => assert!(m.starts_with("opencode does not"), "{m}"),
         other => panic!("{other:?}"),
     }
-    // An effort gemini cannot take runs the turn at its default (a notice
+    // An effort the agent cannot take runs the turn at its default (a notice
     // says so) and is not stored as the thread's effort.
     rt.prompt_with(&s.id, &effort).await.unwrap();
     host.wait_n(is_terminal, 4).await;
@@ -1401,7 +1439,7 @@ async fn access_mode_sticks_and_switches_live_or_by_respawn() {
     let pool = pool().await;
     let host = TestHost::new(dir.path().to_str().unwrap(), false);
     let rt = runtime(&pool, &host, RuntimeConfig::default());
-    let s = create(&rt, dir.path().to_str().unwrap()).await;
+    let s = create_as(&rt, dir.path().to_str().unwrap(), RuntimeProvider::Agy).await;
     assert_eq!(s.access_mode, RuntimeAccessMode::ApprovalRequired);
     let mode = |m| RuntimePromptReq {
         access_mode: m,
@@ -1413,24 +1451,25 @@ async fn access_mode_sticks_and_switches_live_or_by_respawn() {
         .await
         .unwrap();
     host.wait(is_terminal).await;
-    assert_eq!(last_assistant_text(&host), "mode: autoEdit");
+    assert_eq!(last_assistant_text(&host), "mode: accept-edits");
     assert_eq!(host.prepared.lock().unwrap().len(), 1, "switched live");
     // It sticks.
     rt.prompt_with(&s.id, &mode(None)).await.unwrap();
     host.wait_n(is_terminal, 2).await;
-    assert_eq!(last_assistant_text(&host), "mode: autoEdit");
-    // Not advertised: a respawn in the new mode that loads the session.
+    assert_eq!(last_assistant_text(&host), "mode: accept-edits");
+    // A launch flag: a respawn in the new mode that loads the session.
+    let native = rt.get(&s.id).await.unwrap().native_thread_id;
     rt.prompt_with(&s.id, &mode(Some(RuntimeAccessMode::FullAccess)))
         .await
         .unwrap();
     host.wait_n(is_terminal, 3).await;
-    assert_eq!(last_assistant_text(&host), "mode: yolo");
+    assert_eq!(rt.get(&s.id).await.unwrap().native_thread_id, native);
     let spawns = host.prepared.lock().unwrap().clone();
     assert_eq!(spawns.len(), 2);
     assert!(spawns[1]
         .args
-        .windows(2)
-        .any(|w| w == ["--approval-mode", "yolo"]));
+        .iter()
+        .any(|a| a == "--dangerously-skip-permissions"));
     assert_eq!(
         rt.get(&s.id).await.unwrap().access_mode,
         RuntimeAccessMode::FullAccess
@@ -1472,8 +1511,8 @@ async fn attachments_are_stored_served_and_refused_where_unsupported() {
             })
             .unwrap()
     };
-    // Gemini (the fake) takes embedded PDFs but no images.
-    let g = create(&rt, dir.path().to_str().unwrap()).await;
+    // The fake ACP agent takes embedded PDFs but no images.
+    let g = create_as(&rt, dir.path().to_str().unwrap(), RuntimeProvider::Opencode).await;
     let with_pdf = RuntimePromptReq {
         files: vec![pdf.clone()],
         ..RuntimePromptReq::of("read")
@@ -1593,7 +1632,7 @@ async fn daemon_threads_carry_meta_and_report_their_latest_reply() {
             &"u1".into(),
             &"w1".into(),
             CreateRuntimeSessionReq {
-                provider: Some(RuntimeProvider::Gemini),
+                provider: Some(RuntimeProvider::Muse),
                 cwd: Some(cwd.into()),
                 meta: Some(serde_json::json!({"personal_agent": "main", "read_only": true})),
                 ..CreateRuntimeSessionReq::default()
@@ -1618,7 +1657,7 @@ async fn daemon_threads_carry_meta_and_report_their_latest_reply() {
         .open_peer(
             &lead.id,
             OpenPeerReq {
-                provider: RuntimeProvider::Gemini,
+                provider: RuntimeProvider::Muse,
                 prompt: None,
                 title: Some("Agent: Specialist".into()),
                 model: None,
@@ -1636,7 +1675,7 @@ async fn daemon_threads_carry_meta_and_report_their_latest_reply() {
     assert_eq!(meta["read_only"], true, "never wider than the opener");
     // A request body can never carry meta (daemon-only).
     let parsed: CreateRuntimeSessionReq = serde_json::from_value(
-        serde_json::json!({"provider": "gemini", "meta": {"read_only": false}}),
+        serde_json::json!({"provider": "muse", "meta": {"read_only": false}}),
     )
     .unwrap();
     assert!(parsed.meta.is_none());
@@ -1657,7 +1696,7 @@ async fn family_stop_ends_a_subagents_turn_without_waking_the_parent() {
         .open_peer(
             &lead.id,
             OpenPeerReq {
-                provider: RuntimeProvider::Gemini,
+                provider: RuntimeProvider::Muse,
                 prompt: Some("hang".into()),
                 title: Some("worker".into()),
                 model: None,
@@ -1705,7 +1744,7 @@ async fn linked_threads_open_message_and_read_within_their_group() {
         .open_peer(
             &lead.id,
             OpenPeerReq {
-                provider: RuntimeProvider::Gemini,
+                provider: RuntimeProvider::Muse,
                 prompt: Some("you are my worker".into()),
                 title: Some("worker".into()),
                 model: None,
@@ -1871,7 +1910,7 @@ async fn a_subagents_question_goes_to_the_parent_agent_and_its_approval_does_not
 
     // An approval is the person's: the lead's agent hears nothing of it.
     let mut needs = worker_req("needs approval", Some("ask"));
-    needs.provider = RuntimeProvider::Gemini;
+    needs.provider = RuntimeProvider::Muse;
     let gated = rt.open_peer(&lead.id, needs).await.unwrap();
     host.wait(|e| {
         e.session_id == gated.id
@@ -1903,7 +1942,7 @@ async fn a_person_delegates_and_the_answer_returns_to_the_threads_agent() {
             AskChildReq {
                 prompt: "Which index helps?".into(),
                 targets: vec![AskChildTarget {
-                    provider: RuntimeProvider::Gemini,
+                    provider: RuntimeProvider::Muse,
                     provider_slug: None,
                     model: None,
                     effort: None,
@@ -1956,7 +1995,7 @@ async fn a_person_asks_other_agents_from_a_thread() {
             AskChildReq {
                 to_me_only: true,
                 prompt: "check it".into(),
-                targets: vec![target(RuntimeProvider::Gemini)],
+                targets: vec![target(RuntimeProvider::Muse)],
                 access_mode: Some(RuntimeAccessMode::FullAccess),
                 ..AskChildReq::default()
             },
@@ -1972,7 +2011,7 @@ async fn a_person_asks_other_agents_from_a_thread() {
                 to_me_only: true,
                 prompt: "Why does CI fail?".into(),
                 targets: vec![
-                    target(RuntimeProvider::Gemini),
+                    target(RuntimeProvider::Muse),
                     target(RuntimeProvider::Opencode),
                 ],
                 ..AskChildReq::default()
@@ -2026,7 +2065,7 @@ async fn a_person_asks_other_agents_from_a_thread() {
             AskChildReq {
                 to_me_only: true,
                 prompt: " ".into(),
-                targets: vec![target(RuntimeProvider::Gemini)],
+                targets: vec![target(RuntimeProvider::Muse)],
                 ..AskChildReq::default()
             },
         )
@@ -2039,7 +2078,7 @@ async fn a_person_asks_other_agents_from_a_thread() {
             AskChildReq {
                 to_me_only: true,
                 prompt: "x".into(),
-                targets: (0..5).map(|_| target(RuntimeProvider::Gemini)).collect(),
+                targets: (0..5).map(|_| target(RuntimeProvider::Muse)).collect(),
                 ..AskChildReq::default()
             },
         )
@@ -2325,7 +2364,7 @@ async fn a_queued_message_survives_a_daemon_restart() {
 
 fn worker_req(title: &str, prompt: Option<&str>) -> otto_core::agent_runtime::OpenPeerReq {
     otto_core::agent_runtime::OpenPeerReq {
-        provider: RuntimeProvider::Gemini,
+        provider: RuntimeProvider::Muse,
         prompt: prompt.map(str::to_string),
         title: Some(title.into()),
         model: None,
@@ -2614,7 +2653,7 @@ async fn a_child_interrupted_by_restart_reports_to_its_parent() {
     assert_eq!(
         got,
         vec![format!(
-            "Gemini was interrupted when Otto restarted: Half way there {marker}"
+            "Muse was interrupted when Otto restarted: Half way there {marker}"
         )]
     );
     let q = queue_texts(&host2, &lead.id).expect("a reply was queued");
@@ -2743,7 +2782,7 @@ async fn an_agent_removes_a_subagent_it_opened_once_it_answered() {
     let kept = &meta["removed_children"][0];
     assert_eq!(kept["id"], worker.id.as_str());
     assert_eq!(kept["title"], "worker");
-    assert_eq!(kept["provider"], "gemini");
+    assert_eq!(kept["provider"], "muse");
     assert_eq!(kept["status"], "completed");
     assert_eq!(kept["usage"]["input_tokens"], 7);
     assert_eq!(kept["usage"]["output_tokens"], 3);
@@ -3460,14 +3499,14 @@ async fn rejected_fresh_prompt_preserves_old_native_identity_without_a_boundary(
     let pool = pool().await;
     let host = TestHost::new(cwd, false);
     let rt = runtime(&pool, &host, RuntimeConfig::default());
-    let s = create_as(&rt, cwd, RuntimeProvider::Gemini).await;
+    let s = create_as(&rt, cwd, RuntimeProvider::Opencode).await;
     rt.prompt(&s.id, "before").await.unwrap();
     host.wait(is_terminal).await;
     let old = rt.get(&s.id).await.unwrap().native_thread_id;
     let rejected = RuntimePromptReq {
         text: "unsupported image".into(),
         fresh_context: true,
-        // The fake Gemini takes no images.
+        // The fake ACP agent takes no images.
         images: vec![PromptImage {
             name: None,
             mime: "image/png".into(),
@@ -3866,7 +3905,7 @@ async fn embedded_threads_are_found_by_origin_and_auto_close_only_when_idle() {
     let rt = runtime(&pool, &host, RuntimeConfig::default());
     let embedded = |origin_id: &str| {
         serde_json::from_value::<CreateRuntimeSessionBody>(serde_json::json!({
-            "provider": "gemini",
+            "provider": "muse",
             "cwd": cwd,
             "source": "pr-agent",
             "origin": {"kind": "pr", "id": origin_id, "label": "Fix the parser"},
@@ -3953,7 +3992,7 @@ async fn embedded_threads_are_found_by_origin_and_auto_close_only_when_idle() {
         .open_peer(
             &asking.id,
             OpenPeerReq {
-                provider: RuntimeProvider::Gemini,
+                provider: RuntimeProvider::Muse,
                 prompt: None,
                 title: None,
                 model: None,
@@ -4025,8 +4064,8 @@ async fn council_seats_form_one_read_only_group_and_the_judge_reads_every_answer
             council_req(
                 "which cache?",
                 vec![
-                    seat(RuntimeProvider::Gemini, None),
-                    seat(RuntimeProvider::Gemini, None),
+                    seat(RuntimeProvider::Muse, None),
+                    seat(RuntimeProvider::Muse, None),
                     seat(RuntimeProvider::Codex, Some("low")),
                 ],
             ),
@@ -4050,7 +4089,7 @@ async fn council_seats_form_one_read_only_group_and_the_judge_reads_every_answer
         }
     }
     // Two seats of one provider differ by number; model / effort when picked.
-    assert_eq!(seats[1].title, "which cache? · 2 · Gemini");
+    assert_eq!(seats[1].title, "which cache? · 2 · Muse");
     assert_eq!(seats[2].title, "which cache? · 3 · Codex Low");
     let c3 = seats[2].council().unwrap();
     assert_eq!(
@@ -4070,7 +4109,7 @@ async fn council_seats_form_one_read_only_group_and_the_judge_reads_every_answer
     );
 
     let judge = rt
-        .synthesize_council(&seats[2].id, gemini_judge())
+        .synthesize_council(&seats[2].id, muse_judge())
         .await
         .unwrap();
     assert_eq!(judge.parent_id.as_ref(), Some(&root.id));
@@ -4090,7 +4129,7 @@ async fn council_seats_form_one_read_only_group_and_the_judge_reads_every_answer
     for want in [
         "## The question",
         "which cache?",
-        "## Answer 1 — gemini",
+        "## Answer 1 — muse",
         "## Answer 3 — codex",
         "disagree",
     ] {
@@ -4099,7 +4138,7 @@ async fn council_seats_form_one_read_only_group_and_the_judge_reads_every_answer
     // A thread outside any council has nothing to synthesize.
     let plain = create(&rt, cwd).await;
     assert!(matches!(
-        rt.synthesize_council(&plain.id, gemini_judge()).await,
+        rt.synthesize_council(&plain.id, muse_judge()).await,
         Err(Error::Invalid(_))
     ));
 }
@@ -4119,7 +4158,7 @@ async fn council_ten_live_workers_then_one_separate_judge() {
     let req = serde_json::from_value(serde_json::json!({
         "prompt": "ask",
         "seats": (0..10).map(|i| serde_json::json!({
-            "provider":"gemini", "account_id": format!("login-{i}"),
+            "provider":"muse", "account_id": format!("login-{i}"),
         })).collect::<Vec<_>>(),
     }))
     .unwrap();
@@ -4144,7 +4183,7 @@ async fn council_ten_live_workers_then_one_separate_judge() {
     }
     assert!(!host.all().iter().any(is_terminal));
     assert!(matches!(
-        rt.synthesize_council(&seats[0].id, gemini_judge()).await,
+        rt.synthesize_council(&seats[0].id, muse_judge()).await,
         Err(Error::Conflict(_))
     ));
     // One worker is interrupted and another refused. Neither can erase
@@ -4176,8 +4215,8 @@ async fn council_ten_live_workers_then_one_separate_judge() {
         );
     }
     let (a, b) = tokio::join!(
-        next.synthesize_council(&seats[4].id, gemini_judge()),
-        next.synthesize_council(&seats[7].id, gemini_judge())
+        next.synthesize_council(&seats[4].id, muse_judge()),
+        next.synthesize_council(&seats[7].id, muse_judge())
     );
     assert!(matches!(
         (&a, &b),
@@ -4213,7 +4252,7 @@ async fn council_obeys_the_configured_linked_cap_before_spawning() {
         .store(1, std::sync::atomic::Ordering::Relaxed);
     let rt = runtime(&db, &host, RuntimeConfig::default());
     let (u, w): (Id, Id) = ("u1".into(), "w1".into());
-    let req = |n| council_req("q", vec![seat(RuntimeProvider::Gemini, None); n]);
+    let req = |n| council_req("q", vec![seat(RuntimeProvider::Muse, None); n]);
     assert!(
         matches!(rt.create_council(&u, &w, req(3)).await, Err(Error::Conflict(reason)) if reason.contains("Settings"))
     );
@@ -4224,7 +4263,7 @@ async fn council_obeys_the_configured_linked_cap_before_spawning() {
         assert!(!rt.latest_reply(&s.id, WAIT).await.unwrap().busy);
     }
     assert!(
-        matches!(rt.synthesize_council(&seats[0].id, gemini_judge()).await, Err(Error::Conflict(reason)) if reason.contains("linked threads"))
+        matches!(rt.synthesize_council(&seats[0].id, muse_judge()).await, Err(Error::Conflict(reason)) if reason.contains("linked threads"))
     );
     rt.shutdown().await;
 }
@@ -4240,7 +4279,7 @@ async fn concurrent_peers_cannot_both_take_the_last_linked_slot() {
     let rt = runtime(&db, &host, RuntimeConfig::default());
     let parent = create(&rt, dir.path().to_str().unwrap()).await;
     let req = OpenPeerReq {
-        provider: RuntimeProvider::Gemini,
+        provider: RuntimeProvider::Muse,
         prompt: None,
         title: None,
         model: None,
@@ -4308,7 +4347,7 @@ async fn council_is_created_all_or_none() {
     let host = TestHost::new(cwd, false);
     let rt = runtime(&pool, &host, RuntimeConfig::default());
     let (u, w): (Id, Id) = ("u1".into(), "w1".into());
-    let g = || seat(RuntimeProvider::Gemini, None);
+    let g = || seat(RuntimeProvider::Muse, None);
     for bad in [
         council_req("q", vec![g()]),
         council_req("q", vec![g(); 11]),
@@ -4351,7 +4390,7 @@ async fn synthesis_waits_for_every_seat_and_respects_the_group_cap() {
     let pool = pool().await;
     let host = TestHost::new(cwd, false);
     let rt = runtime(&pool, &host, RuntimeConfig::default());
-    let g = || seat(RuntimeProvider::Gemini, None);
+    let g = || seat(RuntimeProvider::Muse, None);
     let seats = rt
         .create_council(
             &"u1".into(),
@@ -4361,7 +4400,7 @@ async fn synthesis_waits_for_every_seat_and_respects_the_group_cap() {
         .await
         .unwrap();
     let busy = rt
-        .synthesize_council(&seats[0].id, gemini_judge())
+        .synthesize_council(&seats[0].id, muse_judge())
         .await
         .expect_err("seats are still in their turn");
     assert!(
@@ -4386,7 +4425,7 @@ async fn synthesis_waits_for_every_seat_and_respects_the_group_cap() {
             rt.open_peer(
                 &seats[0].id,
                 OpenPeerReq {
-                    provider: RuntimeProvider::Gemini,
+                    provider: RuntimeProvider::Muse,
                     prompt: None,
                     title: Some(format!("extra {i}")),
                     model: None,
@@ -4400,7 +4439,7 @@ async fn synthesis_waits_for_every_seat_and_respects_the_group_cap() {
         );
     }
     let full = rt
-        .synthesize_council(&seats[1].id, gemini_judge())
+        .synthesize_council(&seats[1].id, muse_judge())
         .await
         .expect_err("the group is full");
     assert!(
@@ -4409,16 +4448,16 @@ async fn synthesis_waits_for_every_seat_and_respects_the_group_cap() {
     );
     rt.close(&extra[0].id).await.unwrap();
     let j = rt
-        .synthesize_council(&seats[1].id, gemini_judge())
+        .synthesize_council(&seats[1].id, muse_judge())
         .await
         .unwrap();
     let verdict = rt.latest_reply(&j.id, WAIT).await.unwrap();
     assert!(verdict.text.contains("working"), "{}", verdict.text);
 }
 
-fn gemini_judge() -> otto_core::agent_runtime::SynthesizeCouncilReq {
+fn muse_judge() -> otto_core::agent_runtime::SynthesizeCouncilReq {
     otto_core::agent_runtime::SynthesizeCouncilReq {
-        provider: RuntimeProvider::Gemini,
+        provider: RuntimeProvider::Muse,
         provider_slug: None,
         model: None,
         effort: None,
@@ -4435,7 +4474,7 @@ async fn the_judge_reads_each_seat_s_latest_exchange() {
     let pool = pool().await;
     let host = TestHost::new(cwd, false);
     let rt = runtime(&pool, &host, RuntimeConfig::default());
-    let g = || seat(RuntimeProvider::Gemini, None);
+    let g = || seat(RuntimeProvider::Muse, None);
     let seats = rt
         .create_council(
             &"u1".into(),
@@ -4455,14 +4494,14 @@ async fn the_judge_reads_each_seat_s_latest_exchange() {
         .text
         .contains("only you"));
     let judge = rt
-        .synthesize_council(&seats[0].id, gemini_judge())
+        .synthesize_council(&seats[0].id, muse_judge())
         .await
         .unwrap();
     assert_eq!(judge.title, "which cache? · compared");
     let verdict = rt.latest_reply(&judge.id, WAIT).await.unwrap();
     for want in [
-        "## Answer 1 — gemini\n\nAsked: which cache?",
-        "## Answer 2 — gemini\n\nAsked: only you",
+        "## Answer 1 — muse\n\nAsked: which cache?",
+        "## Answer 2 — muse\n\nAsked: only you",
     ] {
         assert!(verdict.text.contains(want), "{want}: {}", verdict.text);
     }
@@ -5342,6 +5381,10 @@ async fn unattended_activity_reports_streaming_without_subagents() {
     };
     assert!(activity.subagents.is_empty());
     assert!(activity.last_progress_at.is_some());
+    // The live line rides the heartbeat (an ACP agent streaming its reply).
+    let live = activity.live.as_ref().expect("a live line");
+    assert_eq!(live.activity, "Writing a reply", "{live:?}");
+    assert!(live.last_activity_at.is_some());
     cancel.cancel();
     assert_eq!(
         wait.await.unwrap().ended,
@@ -5665,7 +5708,7 @@ async fn the_agents_own_commands_title_and_cost_reach_the_thread() {
 
     // ACP: `available_commands_update`, `usage_update` (context + cost) and
     // `session_info_update` (the title, adopted while it is a placeholder).
-    let g = create_titled(&rt, cwd, RuntimeProvider::Gemini).await;
+    let g = create_titled(&rt, cwd, RuntimeProvider::Muse).await;
     rt.prompt(&g.id, "usage").await.unwrap();
     host.wait(is_terminal).await;
     assert_eq!(commands(&host), ["compact", "review"]);
@@ -5752,6 +5795,38 @@ async fn the_agents_own_commands_title_and_cost_reach_the_thread() {
     assert_eq!(costs.len(), 2);
     assert!(costs.iter().all(|c| (c - 0.0125).abs() < 1e-9), "{costs:?}");
     rt.close(&k.id).await.unwrap();
+}
+
+/// A resumed Claude goes on from the session's running total: the turn after
+/// an app restart costs its own share, not everything so far.
+#[tokio::test]
+async fn a_turn_after_a_restart_does_not_cost_the_whole_session_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let pool = pool().await;
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    let s = create_as(&rt, cwd, RuntimeProvider::Claude).await;
+    rt.prompt(&s.id, "cost 0.5").await.unwrap();
+    host.wait(is_terminal).await;
+    rt.flush(&s.id).await;
+    rt.shutdown().await;
+
+    let host = TestHost::new(cwd, false);
+    let rt = runtime(&pool, &host, RuntimeConfig::default());
+    rt.recover().await.unwrap();
+    rt.prompt(&s.id, "cost 0.75").await.unwrap();
+    host.wait(is_terminal).await;
+    let mut turns = host.all().into_iter().filter_map(|e| match e.body {
+        RuntimeEventBody::ProviderTurnUpdated { provider_turn } => provider_turn.turn_token_usage,
+        _ => None,
+    });
+    let last = turns.next_back().expect("the turn's usage");
+    assert_eq!(
+        (last.cost_usd, last.session_cost_usd),
+        (Some(0.25), Some(0.75))
+    );
+    rt.close(&s.id).await.unwrap();
 }
 
 #[tokio::test]
@@ -5850,7 +5925,7 @@ async fn idle_agent_processes_are_released_and_the_next_prompt_resumes() {
             &"w1".into(),
             CreateRuntimeSessionReq {
                 title_auto: false,
-                provider: Some(RuntimeProvider::Gemini),
+                provider: Some(RuntimeProvider::Muse),
                 cwd: Some(cwd.into()),
                 title: None,
                 model: None,
@@ -6129,9 +6204,9 @@ async fn usage_of_a_settled_acp_turn_is_recorded_once_and_claude_turns_are_left_
     let rt = runtime(&pool, &host, RuntimeConfig::default());
     rt.set_usage_engine(usage.clone());
 
-    // An ACP (gemini) turn whose prompt response carries a draft `usage`:
+    // An ACP (opencode) turn whose prompt response carries a draft `usage`:
     // 5 fresh + 2 cached in, 3 out + 1 thinking.
-    let g = create_as(&rt, cwd, RuntimeProvider::Gemini).await;
+    let g = create_as(&rt, cwd, RuntimeProvider::Opencode).await;
     rt.prompt(&g.id, "model").await.unwrap();
     host.wait(is_terminal).await;
     let turn = host
@@ -6157,7 +6232,7 @@ async fn usage_of_a_settled_acp_turn_is_recorded_once_and_claude_turns_are_left_
         (
             g.id.as_str(),
             "w1",
-            "gemini",
+            "opencode",
             otto_usage::RUNTIME_TURN_ORIGIN
         )
     );
@@ -6450,7 +6525,7 @@ async fn after_a_provider_switch_subagents_stay_linked_and_the_rules_are_sent_ag
     host.teaches
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let rt = runtime(&pool, &host, RuntimeConfig::default());
-    let s = create_as(&rt, cwd, RuntimeProvider::Gemini).await;
+    let s = create_as(&rt, cwd, RuntimeProvider::Muse).await;
     let kid = rt
         .open_peer(&s.id, worker_req("worker", Some("look")))
         .await
@@ -6459,7 +6534,7 @@ async fn after_a_provider_switch_subagents_stay_linked_and_the_rules_are_sent_ag
     // The subagent's reply wakes this thread: let that turn end.
     tokio::time::sleep(Duration::from_millis(500)).await;
     rt.latest_reply(&s.id, WAIT).await.unwrap();
-    // Gemini → Codex: the first Codex turn carries the rules…
+    // Muse → Codex: the first Codex turn carries the rules…
     let t = rt
         .prompt_with(&s.id, &switch_to("rules?", "codex"))
         .await
@@ -6539,7 +6614,7 @@ async fn an_account_switch_hands_the_history_over_same_and_cross_provider() {
     // Unsupported provider rejects a non-empty account_id.
     let bad = RuntimePromptReq {
         text: "nope".into(),
-        provider: Some("gemini".into()),
+        provider: Some("muse".into()),
         account_id: Some("acct-x".into()),
         ..Default::default()
     };
@@ -6602,9 +6677,9 @@ async fn a_provider_switch_hands_the_history_over_in_both_directions() {
         .any(|i| i.turn_id.as_ref() == Some(&t2.turn_id)
             && matches!(&i.kind, TurnItemKind::UserMessage { text, .. } if text == "second")));
 
-    // Codex → Gemini (ACP), then back to Claude: each a fresh conversation.
+    // Codex → Muse (ACP), then back to Claude: each a fresh conversation.
     let t3 = rt
-        .prompt_with(&s.id, &switch_to("third", "gemini"))
+        .prompt_with(&s.id, &switch_to("third", "muse"))
         .await
         .unwrap();
     host.wait_n(is_terminal, 3).await;
@@ -6613,10 +6688,7 @@ async fn a_provider_switch_hands_the_history_over_in_both_directions() {
         a3.contains("[Context handoff from Codex]") && a3.contains("Person: second"),
         "{a3}"
     );
-    assert_eq!(
-        rt.get(&s.id).await.unwrap().provider,
-        RuntimeProvider::Gemini
-    );
+    assert_eq!(rt.get(&s.id).await.unwrap().provider, RuntimeProvider::Muse);
     let t4 = rt
         .prompt_with(&s.id, &switch_to("fourth", "claude"))
         .await
@@ -6624,7 +6696,7 @@ async fn a_provider_switch_hands_the_history_over_in_both_directions() {
     host.wait_n(is_terminal, 4).await;
     let a4 = answer_of(&host, &t4.turn_id);
     assert!(
-        a4.contains("[Context handoff from Gemini]") && a4.contains("Person: first"),
+        a4.contains("[Context handoff from Muse]") && a4.contains("Person: first"),
         "{a4}"
     );
     let back = rt.get(&s.id).await.unwrap();
@@ -6646,8 +6718,8 @@ async fn a_provider_switch_hands_the_history_over_in_both_directions() {
         pairs,
         [
             ("claude", "codex", 1),
-            ("codex", "gemini", 2),
-            ("gemini", "claude", 3)
+            ("codex", "muse", 2),
+            ("muse", "claude", 3)
         ]
     );
     // Persisted: a restart runs the thread on the provider it switched to.
@@ -6738,10 +6810,7 @@ async fn a_switch_waits_for_pending_work_and_says_so() {
         Err(Error::Conflict(m)) => assert!(m.contains("switching provider"), "{m}"),
         other => panic!("{other:?}"),
     }
-    assert_eq!(
-        rt.get(&s.id).await.unwrap().provider,
-        RuntimeProvider::Gemini
-    );
+    assert_eq!(rt.get(&s.id).await.unwrap().provider, RuntimeProvider::Muse);
     rt.close(&s.id).await.unwrap();
 }
 
@@ -6761,7 +6830,6 @@ async fn every_structured_provider_takes_and_gives_a_handoff() {
         ("agy", "Antigravity"),
         ("muse", "Muse"),
         ("opencode", "OpenCode"),
-        ("gemini", "Gemini"),
         ("claude", "Claude Code"),
     ];
     for (n, (slug, name)) in chain.into_iter().enumerate() {
@@ -6980,7 +7048,7 @@ async fn a_subagents_elicitation_is_for_the_person_not_the_parent_agent() {
     let rt = runtime(&pool, &host, RuntimeConfig::default());
     let lead = create(&rt, cwd).await;
     let mut asks = worker_req("signs in", Some("elicit-url https://example.com/login"));
-    asks.provider = RuntimeProvider::Gemini;
+    asks.provider = RuntimeProvider::Muse;
     let kid = rt.open_peer(&lead.id, asks).await.unwrap();
     let req = host
         .wait(|e| {

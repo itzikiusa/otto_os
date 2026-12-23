@@ -95,16 +95,32 @@ export function loadSource(
       if (!(name in imports) && name === './runtimeThreadStatus') {
         return loadSource(new URL('../src/modules/threads/runtime/runtimeThreadStatus.ts', import.meta.url), imports, globals, options, cache);
       }
+      if (!(name in imports) && name === './sessionStatus') {
+        return loadSource(new URL('../src/modules/threads/runtime/sessionStatus.ts', import.meta.url), {}, globals);
+      }
       if (!(name in imports) && name === './queuedDrafts') {
         return loadSource(new URL('../src/modules/threads/runtime/queuedDrafts.ts', import.meta.url), {}, globals);
       }
       if (path.pathname.endsWith('/runtime/runtimeThreads.svelte.ts') && !(name in imports) && name === './threadPrefs.svelte') {
         return loadSource(new URL('./threadPrefs.svelte.ts', path), imports, globals, { relative: true }, cache);
       }
+      // What the window can do (lib/runtimeCapabilities.ts) is pure TS and
+      // reads only the test's globals: download/link helpers run the real one.
+      if (!(name in imports) && (name === './runtimeCapabilities' || name === './runtimeCapabilities.ts' || name === '../runtimeCapabilities' || name === '$lib/runtimeCapabilities')) {
+        return loadSource(new URL('../src/lib/runtimeCapabilities.ts', import.meta.url), {}, globals);
+      }
       // The shared stale-response guard (lib/latest.ts) is pure TS: stores
       // that adopt it run the REAL helper unless a test overrides it.
       if (!(name in imports) && (name === '../latest' || name === './latest' || name === '../../lib/latest')) {
         return loadSource(new URL('../src/lib/latest.ts', import.meta.url), {}, globals);
+      }
+      // Factory's words for the engine's names (lib/flowWords.ts) are pure TS.
+      if (!(name in imports) && /\/lib\/flowWords(?:\.ts)?$/.test(name)) {
+        return loadSource(new URL('../src/lib/flowWords.ts', import.meta.url), {}, globals);
+      }
+      // The API client's write-origin token (lib/api/origin.ts) is pure TS.
+      if (!(name in imports) && name === './origin' && path.pathname.endsWith('/lib/api/client.ts')) {
+        return loadSource(new URL('../src/lib/api/origin.ts', import.meta.url), {}, globals);
       }
       // The "needs you" raise/lower rules (lib/attention.ts) are pure TS too.
       if (!(name in imports) && name === '../attention') {
@@ -116,9 +132,12 @@ export function loadSource(
           './api/lane': { inLane() { throw new Error('Unexpected lane call'); }, tagSignal() {} },
         }, globals);
       }
+      if (!(name in imports) && name === './productHelpers') {
+        return loadSource(new URL('../src/lib/stores/productHelpers.ts', import.meta.url), {}, globals);
+      }
       // Pure, dependency-free shared helpers (load-error copy, the HTML
       // escaper, the byte formatter, the git auto-fetch policy, Intl/RegExp/JSON/download helpers) run for real unless a test overrides them.
-      const pure = /(?:^|\/)(daemonReads|loadError|html|metric-format|plural|gitAutoFetchConfig|gitNextStep|personalAgentBadges|providerRegistry|freshRestart|fileUri|goBuildTags|intlCache|safeJson|regexCache|downloadBlob)(?:\.ts)?$/.exec(name);
+      const pure = /(?:^|\/)(daemonReads|loadError|html|metric-format|plural|gitAutoFetchConfig|gitNextStep|personalAgentBadges|providerRegistry|runtimeAgents|factoryRuns|quietRefresh|freshRestart|fileUri|goBuildTags|intlCache|safeJson|regexCache|downloadBlob|heldRow|quietRead)(?:\.ts)?$/.exec(name);
       if (!(name in imports) && pure) {
         return loadSource(new URL(`../src/lib/${pure[1]}.ts`, import.meta.url), {}, globals);
       }
@@ -127,6 +146,17 @@ export function loadSource(
         const key = file && srcKey(file);
         if (key && key in imports) return imports[key];
         if (file) return loadSource(file, imports, globals, options, cache);
+      }
+      // The working structured threads (stores/runtimeWorking): none, unless a
+      // test stubs or loads the store itself.
+      if (!(name in imports) && /(?:^|\/)runtimeWorking\.svelte$/.test(name)) {
+        return { runtimeWorking: { list: () => [], count: () => 0, applyEvent() {} } };
+      }
+      // Cross-client list sync (lib/resourceSync.ts) registers at module load:
+      // a store under test gets an inert registration unless a test stubs it.
+      if (!(name in imports) && /(?:^|\/)resourceSync(?:\.svelte)?$/.test(name)) {
+        const inert = () => ({ stop() {}, resume() {} });
+        return { syncResource: inert, useResourceSync: inert, cueMatches: () => false, LONG_HIDDEN_MS: 300_000 };
       }
       if (!(name in imports) && name === 'svelte') {
         return { untrack: <T>(fn: () => T) => fn(), tick: () => Promise.resolve() };

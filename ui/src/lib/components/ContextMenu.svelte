@@ -764,6 +764,8 @@
     .ctx-menu { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; max-inline-size: min(300px, var(--ctx-max-width)); }
   }
   .ctx-menu.ctx-wide { max-inline-size: min(360px, var(--ctx-max-width)); }
+  /* Searchable menus list branches and repositories, whose names differ at the end. */
+  .ctx-menu.ctx-filterable { max-inline-size: min(440px, var(--ctx-max-width)); }
   @media (pointer: coarse) {
     .ctx-keys { display: none; }
     .ctx-item { min-height: 44px; padding-block: 6px; padding-inline: 10px 12px; }
@@ -776,7 +778,8 @@
   .ctx-sep { height: 1px; background: var(--border); margin: 4px; flex-shrink: 0; }
   /* Keep the search field in place while the options list itself scrolls.
      This also keeps the accessible menu rectangle inside the viewport. */
-  .ctx-options { display: flex; flex-direction: column; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; }
+  /* Grid: WebKit leaves a block's or a flex column's rows 10px too wide once the scrollbar shows. */
+  .ctx-options { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; }
   .ctx-search { position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; margin: -4px -4px 4px; padding: 8px 12px; background: var(--surface); border-bottom: 1px solid var(--border); color: var(--text-dim); flex-shrink: 0; }
   .ctx-search-input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); font-size: var(--fs-m); outline: none; }
   .ctx-search-clear { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; flex-shrink: 0; }

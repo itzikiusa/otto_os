@@ -376,12 +376,12 @@
         bind:this={field} bind:value={address} oninput={() => { if (!errorOrigin) error = ''; }}
         aria-invalid={!!addressError} aria-describedby={addressError ? 'remote-error' : 'remote-help'} />
       {#if canPair}
-        <button class="btn primary" type="submit" disabled={!address.trim() || !!opening}>{paired ? 'Open paired Otto' : serve ? 'Open in Otto…' : 'Pair and open…'}</button>
+        <button class="btn primary" type="submit" disabled={!address.trim() || !!opening} title={address.trim() ? undefined : 'Enter an address first'}>{paired ? 'Open paired Otto' : serve ? 'Open in Otto…' : 'Pair and open…'}</button>
         {#if !paired}
           <button class="btn" type="button" disabled={!address.trim() || !!opening} onclick={() => { errorOrigin = ''; void connect(address); }}>Browser…</button>
         {/if}
       {:else}
-        <button class="btn primary" type="submit" disabled={!address.trim()}>{onclose ? 'Open in browser' : 'Review address…'}</button>
+        <button class="btn primary" type="submit" disabled={!address.trim()} title={address.trim() ? undefined : 'Enter an address first'}>{onclose ? 'Open in browser' : 'Review address…'}</button>
       {/if}
     </div>
     {#if suggestion}

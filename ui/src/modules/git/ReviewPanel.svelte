@@ -1,7 +1,7 @@
 <script lang="ts">
   import { registry } from '../../lib/commands.svelte';
   import { plural } from '../../lib/plural'; import { fmtLocalDateTime } from '../../lib/dateFmt';
-  // AI review panel: start review agents, refresh via WS reviewBus (no poll),
+  // AI review panel: start review agents, refresh on events (no poll),
   // approve/decline individual draft comments. Supports live per-agent progress
   // cards, a configure-agents modal, and a merge-readiness panel.
   import { onDestroy, tick, untrack } from 'svelte';
@@ -12,7 +12,7 @@
   import { alreadyOnPr } from './reviewPost';
   import type {
     Review, ReviewComment,
-    RepoReviewConfigResp, StartReviewReq, FileDiff, DiffLine, MergeReadiness, ReviewTriage, EditReviewCommentReq, PrDetail,
+    StartReviewReq, FileDiff, DiffLine, MergeReadiness, ReviewTriage, EditReviewCommentReq, PrDetail,
   } from '../../lib/api/types';
   import { postAllPlan, triageIndex, type PostAllPlan } from './reviewTriage';
   import { askDismissal, fetchTriage } from './reviewTriageApi';
@@ -32,6 +32,7 @@
   import JiraIssuePicker from '../agents/JiraIssuePicker.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { git } from '../../lib/stores/git.svelte';
+  import { confirmer } from '../../lib/confirm.svelte';
   import { confirmOutward } from '../../lib/confirmOutward';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import ReviewAgents from './ReviewAgents.svelte';
@@ -42,11 +43,11 @@
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { runStatus } from '../../lib/status';
   import FindingsBoard from './FindingsBoard.svelte';
-  import { reviewBus } from '../../lib/events.svelte';
+  import { useRepoReviewConfig, useReviewLive } from './reviewLive.svelte'; import Notice from '../../lib/components/Notice.svelte'; import { announceShown } from '../../lib/announce.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte'; import { watchPageActive } from '../../lib/pagePoll.svelte'; const isPageActive = usePageActive();
   import { appLive } from '../../lib/live';
   import { snippetLinesFor } from './reviewSnippetIndex';
-  import { collectSnippetPaths, sameReviewPayload } from './reviewPanelHelpers';
+  import { collectSnippetPaths, reviewDrafter, sameReviewPayload } from './reviewPanelHelpers';
   import { handleEditKeydown, repoReviewConfigBadge, shouldCollapseReviewInputs } from './gitUiHelpers';
   import { copyWithToast } from '../../lib/clipboard';
   import { prFilesBridge, prFilesKey } from './prFilesBridge.svelte';
@@ -65,9 +66,26 @@
   let lastAdopted: Review | null = null;
   function adoptReview(r: Review): boolean {
     if (review !== null && review === lastAdopted && sameReviewPayload(lastAdopted, r)) return false;
+    if (review !== null && review.id !== r.id && !openNewRun()) return false;
     lastAdopted = r;
     review = r;
     history = history.length > 0 ? [r, ...history.slice(1)] : [r];
+    return true;
+  }
+  /** A run started elsewhere, waiting for an open edit to be saved or cancelled. */
+  let newerRun = $state(false);
+  /** A comment of the shown run is open for editing. */
+  function isEditing(): boolean { return review?.comments.some((c) => c.id in editingBody) ?? false; }
+  /** Make room for a run started in another window or by an agent: the shown
+   *  run moves to "Past reviews". False while an edit is open. */
+  function openNewRun(): boolean {
+    newerRun = isEditing();
+    if (newerRun) return false;
+    editingBody = {};
+    resetRunState();
+    history = [review!, ...history];
+    void api.get<Review[]>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/reviews`)
+      .then((runs) => { if (!disposed && runs[0]?.id === review?.id) history = [review!, ...runs.slice(1)]; }).catch(() => {});
     return true;
   }
   let loading = $state(true);
@@ -110,14 +128,14 @@
   const triageIx = $derived(triageIndex(triage));
 
   function pollDelay(count: number): number {
-    // While the event socket is up, `review_changed` (reviewBus, below)
+    // While the event socket is up, `review_changed` (useReviewLive, below)
     // drives the refetches; this chain is only a 30 s safety net then.
     if (appLive.connected()) return 30_000;
     if (count < 5) return 2000;
     if (count < 15) return 5000;
     return 10000;
   }
-  let historyExpanded: Record<number, boolean> = $state.raw({});
+  let historyExpanded: Record<string, boolean> = $state.raw({});
   // A child <ReviewAgents> retried one agent: adopt the refreshed review and
   // resume polling so we keep tracking the re-run.
   function onAgentRetried(r: Review): void {
@@ -133,6 +151,8 @@
   let actionBusy: Record<string, 'approve' | 'decline' | 'edit'> = $state({});
   /** Comment id → the body being edited (a person's edit of the agent draft). */
   let editingBody: Record<string, string> = $state({});
+  /** Comment id → its text when the edit began, to notice a change elsewhere. */
+  const editFrom: Record<string, string> = {};
 
   let showJiraPicker = $state(false);
   // The currently attached issue (persists across re-runs within this component)
@@ -146,7 +166,7 @@
   let rerunOptionsOpen = $state(false);
 
   let showConfig = $state(false);
-  let repoCfg: RepoReviewConfigResp | null = $state.raw(null);
+  const repoCfg = useRepoReviewConfig(() => repoId);
 
   // Diff state for per-comment snippets: ONLY the files that carry a comment,
   // fetched per file through the PR diff cache shared with the Files tab
@@ -178,28 +198,15 @@
     };
   });
 
-  // Subscribe to the reviewBus WS events. When a review_changed arrives for
-  // the current PR's open review, immediately re-fetch the review (and, on
-  // terminal status, also fetch findings + merge-readiness). This replaces the
-  // fixed-interval poll for the running state as the primary progress channel.
-  $effect(() => {
-    // Access reviewBus.tick reactively so this re-runs on every tick.
-    const _tick = reviewBus.tick;
-    const evReviewId = reviewBus.reviewId;
-    const evStatus = reviewBus.status;
-    if (!evReviewId) return;
-    // Only react when the event matches our open review or when this PR just
-    // started a review (review may be null during the first tick). Read `review`
-    // WITHOUT subscribing: refreshFromBus reassigns `review` (a fresh object on
-    // every fetch), and if this effect tracked that read the write would
-    // re-invalidate the effect and re-fire the fetch forever — a self-feeding
-    // loop that hammered the endpoint and re-rendered the whole done-state panel
-    // (findings + proof packs) until a hard reload. We only want to re-run on a
-    // new reviewBus tick, never on our own review writes.
-    const cur = untrack(() => review);
-    if (cur && cur.id !== evReviewId) return;
-    void refreshFromBus(evReviewId, evStatus);
+  // Progress, runs started elsewhere, drafts and findings changed elsewhere.
+  // Held while an action is in flight, so an older answer never undoes it.
+  const live = useReviewLive({
+    scope: () => `${repoId}#${prNumber}`,
+    current: () => review?.id ?? null,
+    reread: refreshFromEvent,
+    busy: () => postingAll || postConfirm !== null || starting || cancelling || Object.keys(actionBusy).length > 0,
   });
+  $effect(() => { if (newerRun && !editingAny) { newerRun = false; untrack(() => live.again()); } });
 
   async function fetchLatestReview(generation: number): Promise<Review | null> {
     if (reviewFetchInflight) return reviewFetchInflight;
@@ -215,26 +222,32 @@
     return p;
   }
 
-  /** Re-fetch the review when the WS bus fires. */
-  async function refreshFromBus(evReviewId: string, evStatus: string): Promise<void> {
+  /** Re-read the newest run quietly; its id tells `useReviewLive` what is ours. */
+  async function refreshFromEvent(): Promise<string[] | null> {
     const generation = reviewGeneration;
+    let r: Review | null;
     try {
-      const r = await fetchLatestReview(generation);
-      if (!r) return;
-      adoptReview(r);
-      pollStale = false;
-      // Kill the fallback poll if the review is now terminal.
-      if (r.status !== 'running') {
-        if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
-        pollCount = 0;
-        if (r.status === 'done') {
-          void loadDiff(repoId, prNumber);
-          void loadFindingsAndReadiness(r.id);
-        }
-      }
-    } catch {
-      // If the fetch fails, fall through to the fallback poll.
+      r = await fetchLatestReview(generation);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return [];
+      throw e; // the fallback poll or the next event tries again
     }
+    if (!r || loading) return null;
+    loadError = null;
+    adoptReview(r);
+    pollStale = false;
+    if (r.status === 'running') {
+      schedulePoll();
+    } else {
+      // Kill the fallback poll if the review is now terminal.
+      if (pollTimer !== null) { clearTimeout(pollTimer); pollTimer = null; }
+      pollCount = 0;
+      if (r.status === 'done' && review?.id === r.id) {
+        void loadDiff(repoId, prNumber);
+        void loadFindingsAndReadiness(r.id);
+      }
+    }
+    return [r.id];
   }
 
   /** Load the merge readiness and the comment triage for a completed review. */
@@ -243,7 +256,7 @@
     const request = ++readinessRequest;
     const current = () => !disposed && generation === reviewGeneration && request === readinessRequest && review?.id === reviewId;
     // Only show the loading state on the FIRST load. This function is called on
-    // every `review_changed` bus event (refreshFromBus); flipping the loading
+    // every `review_changed` bus event (refreshFromEvent); flipping the loading
     // flag on each background refetch made the merge-readiness box flicker
     // "Loading…" ↔ value. On refetches we keep the current value visible and
     // swap it in silently when the new data arrives.
@@ -271,17 +284,12 @@
     const generation = ++reviewGeneration;
     loading = true;
     loadError = null;
-    pollCount = 0;
-    pollStale = false;
-    editingBody = {};
+    editingBody = {}; newerRun = false;
     diffExpanded = {};
     historyExpanded = {};
     actionBusy = {};
     cancelPendingPostConfirm();
-    resetSnippets();
-    mergeReadiness = null;
-    readinessError = null;
-    triage = null;
+    resetRunState();
     try {
       const runs = await api.get<Review[]>(`/repos/${encodeURIComponent(rid)}/prs/${num}/reviews`);
       if (disposed || generation !== reviewGeneration) return;
@@ -309,6 +317,16 @@
     } finally {
       if (!disposed && generation === reviewGeneration) loading = false;
     }
+  }
+
+  /** Forget what belongs to one run: its poll, snippets, readiness and triage. */
+  function resetRunState(): void {
+    pollCount = 0;
+    pollStale = false;
+    resetSnippets();
+    mergeReadiness = null;
+    readinessError = null;
+    triage = null;
   }
 
   function resetSnippets(): void {
@@ -428,16 +446,16 @@
 
   async function startReview(): Promise<void> {
     if (starting) return;
+    const shown = review;
+    if (shown?.comments.some((c) => c.id in editingBody && editingBody[c.id] !== c.body)) {
+      if (!(await confirmer.ask('The new run replaces this one, so the comment text you typed would be lost.', { title: 'Discard your unsaved edits?', confirmLabel: 'Discard and run', danger: true }))) return;
+      if (starting || disposed || review?.id !== shown.id) return;
+    }
     const generation = ++reviewGeneration;
     if (pollTimer !== null) clearTimeout(pollTimer);
     starting = true;
     rerunOptionsOpen = false;
-    pollCount = 0;
-    pollStale = false;
-    resetSnippets();
-    mergeReadiness = null;
-    readinessError = null;
-    triage = null;
+    resetRunState();
     try {
       const body: StartReviewReq = {};
       if (attachedIssue) {
@@ -449,9 +467,9 @@
       const newRun = await api.post<Review>(`/repos/${encodeURIComponent(repoId)}/prs/${prNumber}/review`, body);
       if (disposed || generation !== reviewGeneration) return;
       // Prepend new run; keep old runs in history
-      review = newRun;
+      review = newRun; editingBody = {};
       history = [newRun, ...history];
-      // Start the fallback poll; the WS reviewBus will replace it when events arrive.
+      // Start the fallback poll; events replace it as they arrive.
       if (review.status === 'running') schedulePoll();
     } catch (e) {
       toastError('Couldn’t start review', e);
@@ -461,7 +479,7 @@
   }
 
   /** Cancel the in-flight review: tears down the agent sessions server-side and
-   *  marks the run cancelled. The WS reviewBus then refreshes this panel. */
+   *  marks the run cancelled. Its events then refresh this panel. */
   async function cancelReview(): Promise<void> {
     if (cancelling || !review || review.status !== 'running') return;
     reviewGeneration++;
@@ -594,7 +612,7 @@
 
   let postingAll = $state(false);
   /** Any draft with an open (unsaved) edit — bulk post would send stale text. */
-  const editingAny = $derived(Object.keys(editingBody).length > 0);
+  const editingAny = $derived(isEditing());
   /** Drafts, plus approved comments the provider refused (re-post is safe:
    *  the daemon claims `posted` atomically and never re-posts a posted one). */
   function isPostable(c: ReviewComment): boolean {
@@ -709,21 +727,8 @@
 
   // --- Config modal ---
 
-  // Load the repo's binding once (and on repo change) so the panel can badge
-  // an active override next to the Configure buttons.
-  $effect(() => {
-    const rid = repoId;
-    let live = true;
-    repoCfg = null;
-    void api
-      .get<RepoReviewConfigResp>(`/repos/${encodeURIComponent(rid)}/review-config`)
-      .then((r) => { if (live && !disposed && rid === repoId) repoCfg = r; })
-      .catch(() => {});
-    return () => { live = false; };
-  });
-
   /** Short badge text for an active repo override ('' = none). */
-  const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg));
+  const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg.value));
 
   function openConfig(): void {
     showConfig = true;
@@ -762,22 +767,13 @@
   });
   const postableCount = $derived(postPlan.send.length + postPlan.unverified.length);
   const totalCount = $derived.by(() => review?.comments?.length ?? 0);
-  /** Who drafted the comments: the summarizer (last agent row) plus the lenses
-   *  it merged. Null for reviews without agent rows. */
-  const draftedBy = $derived.by(() => {
-    const ag = review?.agents ?? [];
-    if (ag.length === 0) return null;
-    const summ = ag[ag.length - 1];
-    const reviewers = ag.length > 1 ? ag.slice(0, -1) : ag;
-    const lenses = [...new Set(reviewers.map((a) => a.lens ?? a.name).filter((n) => n.trim() !== ''))];
-    return { provider: summ.provider, model: summ.model, lenses };
-  });
+  const draftedBy = $derived(reviewDrafter(review));
 
   /** Format an ISO timestamp as "X ago" */
   // The shared, self-ticking relative time (lib/stores/now) — no local formatter.
   const timeAgo = (iso: string): string => rel(iso);
 
-  function toggleHistoryRun(idx: number): void {
+  function toggleHistoryRun(idx: string): void {
     historyExpanded = { ...historyExpanded, [idx]: !historyExpanded[idx] };
   }
   $effect(() => registry.register(`pr-review:${repoId}:${prNumber}`, loading || loadError ? [] : [
@@ -802,8 +798,8 @@
       </div>
       <div class="rp-context-row">
         <textarea dir="auto" aria-label="Review focus"
-          class="rp-context-input"
-          rows={2}
+          class="grow rp-context-input"
+          style:--min-rows={3}
           placeholder="What should the reviewers focus on? (optional)"
           bind:value={reviewContext}
         ></textarea>
@@ -823,6 +819,7 @@
 {/snippet}
 
 <div class="rp">
+  {#if newerRun}<Notice title="A newer review was started">It opens here when you save or cancel your edit.</Notice>{/if}
   {#if loading}
     <Skeleton rows={4} height={36} label="the review" />
   {:else if loadError}
@@ -1003,7 +1000,7 @@
                     disabled={!!actionBusy[c.id] || postingAll}
                     data-testid="rp-edit-comment"
                     title="Edit the drafted text before posting"
-                    onclick={() => (editingBody = { ...editingBody, [c.id]: c.body })}
+                    onclick={() => { editFrom[c.id] = c.body; editingBody = { ...editingBody, [c.id]: c.body }; }}
                   >
                     Edit
                   </button>
@@ -1045,17 +1042,19 @@
                 {/if}
               {/if}
             </div>
-            {#if c.state === 'draft' && c.id in editingBody}
+            {#if c.id in editingBody}
               <textarea dir="auto"
-                class="rp-edit-body"
-                rows={5}
+                class="grow rp-edit-body"
+                style:--min-rows={6} style:--max-rows={20}
                 aria-label="Comment text"
                 data-testid="rp-edit-body"
                 onkeydown={(e) => onEditKey(e, c)}
                 bind:value={editingBody[c.id]}
               ></textarea>
+              {#if c.state !== 'draft'}<p class="dim" use:announceShown={'This comment is no longer a draft'}>This comment is no longer a draft, so your text can’t be saved here.</p>
+              {:else if c.body !== editFrom[c.id] && !actionBusy[c.id]}<p class="dim" use:announceShown={'This comment was changed elsewhere'}>This comment was changed elsewhere. Saving replaces that with your text.</p>{/if}
               <div class="rp-edit-actions">
-                <button class="btn small" disabled={!!actionBusy[c.id]} title="Save edit (⌘↵)" onclick={() => void saveEdit(c)}>
+                <button class="btn small" disabled={!!actionBusy[c.id] || c.state !== 'draft'} title="Save edit (⌘↵)" onclick={() => void saveEdit(c)}>
                   {actionBusy[c.id] === 'edit' ? 'Saving…' : 'Save'}
                 </button>
                 <button class="btn small ghost" disabled={!!actionBusy[c.id]} title="Cancel edit (Esc)" onclick={() => stopEditing(c.id)}>
@@ -1105,23 +1104,23 @@
 
   <!-- Past reviews history (runs index 1+) -->
   {#if history.length > 1}
-    {@const headerOpen = !!historyExpanded['_header' as unknown as number]}
+    {@const headerOpen = !!historyExpanded['_header']}
     <div class="rp-history">
       <button
         class="rp-history-toggle"
-        onclick={() => { historyExpanded = { ...historyExpanded, ['_header' as unknown as number]: !headerOpen }; }}
+        onclick={() => { historyExpanded = { ...historyExpanded, ['_header']: !headerOpen }; }}
         aria-expanded={headerOpen}
       >
         <Icon name={headerOpen ? 'chevronDown' : 'chevronRight'} size={12} /> Past reviews ({history.length - 1})
       </button>
       {#if headerOpen}
         <div class="rp-history-list">
-          {#each history.slice(1, 1 + historyLimit) as run, i (run.id)}
-            {@const isOpen = !!historyExpanded[i]}
+          {#each history.slice(1, 1 + historyLimit) as run (run.id)}
+            {@const isOpen = !!historyExpanded[run.id]}
             <div class="rp-history-run card">
               <button
                 class="rp-history-run-header"
-                onclick={() => toggleHistoryRun(i)}
+                onclick={() => toggleHistoryRun(run.id)}
                 aria-expanded={isOpen}
               >
                 <span class="dim" style="font-size: var(--fs-xs)">{timeAgo(run.created_at)}</span>
@@ -1182,7 +1181,7 @@
 
 <!-- Configure agents modal -->
 {#if showConfig}
-  <ReviewConfigModal {repoId} onclose={closeConfig} onupdated={(rc) => (repoCfg = rc)} />
+  <ReviewConfigModal {repoId} onclose={closeConfig} onupdated={(rc) => (repoCfg.value = rc)} />
 {/if}
 
 {#if postConfirm}
@@ -1434,7 +1433,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .grow {
+  .grow:not(textarea) {
     flex: 1;
   }
 

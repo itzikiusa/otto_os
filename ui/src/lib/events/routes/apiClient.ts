@@ -11,7 +11,7 @@ export const apiClientRoutes: EventRoutes = {
   api_history_appended: (parsed) => apiClientStore.peek()?.noteHistoryAppended(parsed.workspace_id, parsed.entry_id),
   // A running automation finished a step: fetch its delta now instead of
   // waiting for the fallback poll.
-  api_run_progress: (parsed) => apiClientStore.peek()?.noteRunProgress(parsed.run_id, parsed.status),
+  api_run_progress: (parsed) => apiClientStore.peek()?.noteRunProgress(parsed.run_id, parsed.status, parsed.automation_id),
   // Requests / collections / envs / automations changed (maybe by an agent):
   // keep the API store's 60 s reuse window honest. A store that never loaded
   // has nothing stale — don't load the chunk for it.

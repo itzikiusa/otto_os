@@ -310,10 +310,50 @@ async fn a_new_address_needs_the_token_again() {
     .await
     .unwrap();
     assert_eq!(r.status(), 200);
-    let saved = otto_core::secrets::get_async(&ctx.secrets, &format!("jenkins-{id}"))
+    let sref = || async {
+        sqlx::query_scalar::<_, String>("SELECT secret_ref FROM jenkins_controllers WHERE id = ?")
+            .bind(&id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap()
+    };
+    let first_ref = sref().await;
+    let saved = otto_core::secrets::get_async(&ctx.secrets, &first_ref)
         .await
         .unwrap();
     assert_eq!(saved.as_deref(), Some("second-token"));
+
+    // R8: a failed UPDATE after a new token leaves the row AND its token as
+    // they were (the old URL is never paired with the new token).
+    sqlx::query(
+        "CREATE TRIGGER fail_upd BEFORE UPDATE ON jenkins_controllers BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let r = patch(json!({"url": "https://other.example.com/", "token": "third-token"}))
+        .await
+        .unwrap();
+    assert!(!r.status().is_success());
+    assert_eq!(sref().await, first_ref);
+    let kept = otto_core::secrets::get_async(&ctx.secrets, &first_ref)
+        .await
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some("second-token"));
+    sqlx::query("DROP TRIGGER fail_upd")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    // A successful token change retires the superseded key.
+    let r = patch(json!({"token": "fourth-token"})).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_ne!(sref().await, first_ref);
+    assert_eq!(
+        otto_core::secrets::get_async(&ctx.secrets, &first_ref)
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 const GH: &str = "ghp_1234567890abcdef1234567890abcdef1234";

@@ -40,6 +40,18 @@ test('sessionState: needs-you is amber and wins over live states only', () => {
   assert.equal(sessionState(agent, 'reconnectable', true).key, 'suspended');
 });
 
+test('sessionState: a closing question is needs-you and says what is asked', () => {
+  const waiting = { kind: 'question', text: 'Red or blue?' } as const;
+  assert.equal(sessionState({ status: 'idle', waiting }).key, 'needs-you');
+  assert.equal(sessionState({ status: 'idle', waiting }).hint, 'Asks: Red or blue?');
+  assert.equal(sessionState({ status: 'idle', waiting }, 'idle', true).hint, 'Asks: Red or blue?');
+  assert.equal(sessionState({ status: 'idle', waiting: { kind: 'approval', text: null } }).hint, 'Waiting on you — input or a permission');
+  assert.equal(sessionState({ status: 'working', waiting: null }).key, 'working');
+  // The row's question is about its idle screen: newer work and a gone process win.
+  assert.equal(sessionState({ status: 'idle', waiting }, 'working').key, 'working');
+  assert.equal(sessionState({ ...agent, waiting }, 'reconnectable').key, 'suspended');
+});
+
 test('sessionState: resumable exits are suspended, never amber; plain exits end', () => {
   const sus = sessionState(agent, 'exited');
   assert.equal(sus.key, 'suspended');
@@ -137,4 +149,21 @@ test('restartSummaryText reports kept vs suspended sessions, or nothing', () => 
   assert.equal(restartSummaryText({ kept_running: 0, suspended: 1 }), '1 session suspended — it resumes when you open it');
   assert.equal(restartSummaryText({ kept_running: 0, suspended: 0 }), null);
   assert.equal(restartSummaryText(null), null);
+});
+
+test('sessionState: an idle agent whose status is only read from the screen says Quiet', () => {
+  assert.equal(sessionState({ status: 'idle', status_source: 'turns' }).label, 'Idle');
+  assert.equal(sessionState({ status: 'idle', status_source: 'screen' }).label, 'Quiet');
+  assert.equal(sessionState({ status: 'idle', status_source: 'screen' }).hint, 'No new output. This agent doesn’t report when it finishes.');
+  assert.equal(sessionState({ status: 'idle' }).label, 'Idle'); // older daemon
+  // Filters, counts and specs go by the key.
+  assert.equal(sessionState({ status: 'idle', status_source: 'screen' }).key, 'idle');
+});
+
+test('sessionState: only a calm row says Quiet', () => {
+  const screen = { ...agent, status_source: 'screen' } as const;
+  assert.equal(sessionState({ ...screen, waiting: { kind: 'question', text: 'Which port?' } }, 'idle').label, 'Needs you');
+  assert.equal(sessionState(screen, 'idle', true).label, 'Needs you');
+  assert.equal(sessionState(screen, 'working').label, 'Working');
+  assert.equal(sessionState(screen, 'reconnectable').label, 'Suspended');
 });

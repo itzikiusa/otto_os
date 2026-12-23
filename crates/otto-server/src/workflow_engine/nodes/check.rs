@@ -162,6 +162,7 @@ pub(in crate::workflow_engine) async fn execute(
         note(StepNote::Resumed {
             answer: None,
             by: None,
+            request_id: None,
         });
         records.push(entry);
         d = criteria::decide(raw.as_ref(), &cp.criteria, &decided, &records, iteration);

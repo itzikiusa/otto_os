@@ -1,6 +1,6 @@
 // Reactive controller for E-08 (Inline AI Review Overlay in PrDetail's Code tab).
 // Loads active review draft comments + persisted findings for one PR, refreshes
-// on WS reviewBus ticks, and wires Edit / Post to PR… / Decline-Dismiss / Ask
+// on events (`useReviewLive`), and wires Edit / Post to PR… / Decline-Dismiss / Ask
 // Agent to Fix without inflating PrDetail.svelte.
 import { untrack } from 'svelte';
 import {
@@ -14,10 +14,10 @@ import {
 import type { Finding, Review, ReviewComment } from '../../lib/api/types';
 import { confirmer } from '../../lib/confirm.svelte';
 import { confirmOutward } from '../../lib/confirmOutward';
-import { reviewBus } from '../../lib/events.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { toastError } from '../../lib/toastError';
 import { prAgentBridge } from './pr-agent-bridge.svelte';
+import { useReviewLive } from './reviewLive.svelte';
 import { askDismissal } from './reviewTriageApi';
 import type { AiOverlayItem, DiffAiOverlayData } from './diffAiOverlay';
 
@@ -36,25 +36,63 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
   let findings = $state.raw<Finding[]>([]);
   let seq = 0;
 
-  async function load(rid: string, num: number): Promise<void> {
+  /** Drafts being edited in a card right now: they stay until that ends. */
+  const editing = new Set<string>();
+  /** Those posted, declined or removed elsewhere meanwhile. */
+  let closed = $state.raw<ReadonlySet<string>>(new Set());
+  /** A newer finished run waits for the open editors. */
+  let newer = $state(false);
+
+  /** Read the newest run; null when another read or PR took over. */
+  async function read(rid: string, num: number): Promise<string[] | null> {
     const mySeq = ++seq;
+    let r: Review;
     try {
-      const r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/prs/${num}/review`);
-      if (mySeq !== seq) return;
-      reviewId = r.id;
-      comments = r.comments ?? [];
-      const fs = await listFindings(r.id).catch(() => [] as Finding[]);
-      if (mySeq !== seq) return;
-      findings = fs;
+      r = await api.get<Review>(`/repos/${encodeURIComponent(rid)}/prs/${num}/review`);
     } catch (e) {
-      if (mySeq !== seq) return;
-      if (e instanceof ApiError && e.status === 404) {
-        reviewId = null;
-        comments = [];
-        findings = [];
-      }
+      if (mySeq !== seq || !(e instanceof ApiError && e.status === 404)) return null;
+      reviewId = null;
+      comments = [];
+      findings = [];
+      return [];
     }
+    if (mySeq !== seq) return null;
+    // A run someone just started has no drafts yet: keep the last ones until it
+    // ends, and never take a card away while its text is being edited.
+    if (reviewId !== null && r.id !== reviewId && (r.status === 'running' || editing.size > 0)) {
+      newer = r.status !== 'running';
+      return [r.id];
+    }
+    const fs = await listFindings(r.id).catch(() => null);
+    if (mySeq !== seq) return null;
+    const next = r.comments ?? [];
+    newer = false;
+    comments = withEdited(next);
+    findings = fs ?? (reviewId === r.id ? findings : []);
+    reviewId = r.id;
+    return [r.id];
   }
+
+  /** `next`, with an edited draft that was posted, declined or removed
+   *  meanwhile still shown as the draft it was. */
+  function withEdited(next: ReviewComment[]): ReviewComment[] {
+    const kept = comments.filter((c) => editing.has(c.id) && next.find((n) => n.id === c.id)?.state !== 'draft');
+    const ids = new Set(kept.map((c) => c.id));
+    closed = ids;
+    if (kept.length === 0) return next;
+    return [...next.filter((c) => !ids.has(c.id)), ...kept];
+  }
+
+  function onEditing(id: string, on: boolean): void {
+    if (on) editing.add(id);
+    else if (editing.delete(id) && editing.size === 0) live.again();
+  }
+
+  const live = useReviewLive({
+    scope: () => `${host.repoId()}#${host.prNumber()}`,
+    current: () => reviewId,
+    reread: () => read(host.repoId(), host.prNumber()),
+  });
 
   $effect(() => {
     const rid = host.repoId();
@@ -63,17 +101,11 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
       reviewId = null;
       comments = [];
       findings = [];
-      void load(rid, num);
+      editing.clear();
+      closed = new Set();
+      newer = false;
+      void read(rid, num);
     });
-  });
-
-  $effect(() => {
-    const _tick = reviewBus.tick;
-    const evId = reviewBus.reviewId;
-    if (!evId) return;
-    const cur = untrack(() => reviewId);
-    if (cur && cur !== evId) return;
-    void load(untrack(host.repoId), untrack(host.prNumber));
   });
 
   async function onEditComment(c: ReviewComment, body: string): Promise<boolean> {
@@ -194,6 +226,8 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
     comments,
     findings,
     onEditComment,
+    onEditing,
+    editNotice: (id) => (closed.has(id) ? 'closed' : newer ? 'newer' : null),
     onPostComment,
     onDismissItem,
     onFixItem,
@@ -204,7 +238,7 @@ export function createPrAiOverlay(host: PrAiOverlayHost): { readonly data: DiffA
       return data;
     },
     refresh() {
-      void load(host.repoId(), host.prNumber());
+      void read(host.repoId(), host.prNumber());
     },
   };
 }

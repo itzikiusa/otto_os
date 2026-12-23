@@ -5,6 +5,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import type { NetworkProfile } from '../../lib/api/types';
   import NetworkProfiles from './NetworkProfiles.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   let { workspaceId, value = '', onchange, onprofilesaved, editable = false, disabled = false }: {
     workspaceId: string; value?: string; onchange: (id: string) => void; onprofilesaved?: (profile: NetworkProfile) => void; editable?: boolean; disabled?: boolean;
   } = $props();
@@ -20,6 +21,16 @@
     void api.get<NetworkProfile[]>(`/workspaces/${encodeURIComponent(scope)}/network-profiles`).then((rows) => { if (alive) profiles = rows; })
       .catch((e) => { if (alive) error = loadErrorText(e); }).finally(() => { if (alive) loading = false; });
     return () => { alive = false; };
+  });
+  // Changed on another window or device: re-read quietly (Manage stays open).
+  useResourceSync({
+    kinds: ['network_profile'],
+    workspaceId: () => workspaceId,
+    refetch: () => {
+      const scope = workspaceId;
+      return api.get<NetworkProfile[]>(`/workspaces/${encodeURIComponent(scope)}/network-profiles`)
+        .then((rows) => { if (scope === workspaceId) profiles = rows; }).catch(() => {});
+    },
   });
   function saved(profile: NetworkProfile) {
     profiles = [...profiles.filter((p) => p.id !== profile.id), profile];
@@ -43,5 +54,6 @@
 <style>
   .network-picker { display: grid; gap: 6px; min-width: 0; margin-block: 10px; }
   label { display: grid; gap: 4px; font-size: var(--fs-s); }
-  select, button { min-width: 0; max-width: 100%; padding: 6px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); }
+  select { height: 30px; }
+  select, button { min-width: 0; max-width: 100%; padding: 6px; color: var(--text); background: var(--surface-2); border: 1px solid var(--control-border); border-radius: var(--radius-s); }
 </style>

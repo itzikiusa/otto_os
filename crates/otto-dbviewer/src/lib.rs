@@ -48,7 +48,7 @@ pub use resource_cache::Lifecycle;
 pub use service::ide_watch::{
     SavedWatchTarget, WatchEndpoint, WatchExecOutcome, WatchExecReq, WatchOp,
 };
-pub use service::DbViewerService;
+pub use service::{DbChange, DbViewerService};
 pub use split::{split_statements, SqlDialect, StatementSpan};
 pub use types::{
     Capabilities, Column, ColumnDef, CompletionContext, CompletionItem, CompletionKind,

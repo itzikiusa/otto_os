@@ -385,6 +385,33 @@ async fn a_failed_lens_is_isolated_and_the_summarizer_consolidates_the_others() 
     );
 }
 
+/// A window that reads the story when the event arrives must see the new
+/// stage, and the event goes out once.
+#[tokio::test]
+async fn the_analysis_event_is_sent_once_and_after_every_write() {
+    let f = fixture().await;
+    let mut events = f.host.events.subscribe();
+    let (repo, story) = (f.host.repo.clone(), f.story.clone());
+    let seen = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Ok(ev) = events.recv().await {
+            if let Event::ProductChanged { section, .. } = ev {
+                let stage = repo.get_story(&story).await.unwrap().stage;
+                let logged = repo.list_events(&story, Some("analysis")).await.unwrap();
+                seen.push((section, stage, logged.len()));
+            }
+        }
+        seen
+    });
+    f.analyze(&["lens-a"], "sum-ok").await;
+    drop(f);
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(5), seen)
+        .await
+        .expect("the bus closes with the host")
+        .unwrap();
+    assert_eq!(seen, [("analysis".to_string(), "analyzed".to_string(), 1)]);
+}
+
 #[tokio::test]
 async fn a_failed_summarizer_falls_back_to_the_merged_lens_questions() {
     let f = fixture().await;

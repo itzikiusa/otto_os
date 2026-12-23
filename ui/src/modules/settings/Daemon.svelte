@@ -17,9 +17,11 @@
   import { loadErrorText } from '../../lib/loadError';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
+  import { harnessLabel } from '../../lib/providers';
   import SettingToggle from './SettingToggle.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import { guardUnsaved } from '../../lib/leaveGuard';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import { DEFAULT_MANUAL_GRACE_SECS, formatGrace, policyFromSettings } from '../../lib/idleSuspend';
   import { idleSuspend } from '../../lib/stores/idleSuspend.svelte';
   import {
@@ -148,6 +150,8 @@
   });
   // An un-Saved listener/sandbox change would be dropped silently on leave.
   $effect(() => guardUnsaved(() => dirty, { what: 'the daemon settings' }));
+  // Saved from another window or device: re-read quietly — never over un-Saved edits.
+  useResourceSync({ kinds: ['settings'], refetch: () => { if (!dirty && !saving) return load(true); } });
 
   let loadSeq = 0;
   let confirming = false;
@@ -157,10 +161,10 @@
     loadSeq++;
   });
 
-  async function load(): Promise<void> {
+  async function load(quiet = false): Promise<void> {
     const seq = typeof loadSeq === 'number' ? ++loadSeq : 0;
     const stale = () => (typeof destroyed === 'boolean' && destroyed) || (typeof loadSeq === 'number' && seq !== loadSeq);
-    loading = true;
+    if (!quiet) loading = true;
     loadError = '';
     try {
       const next = await api.get<Record<string, unknown>>('/settings');
@@ -379,6 +383,7 @@
           aria-invalid={!!portError}
           aria-describedby={portError ? 'dm-port-err' : undefined}
         />
+        <span class="hint">{enabled ? '1024–65535. Default 7701.' : 'Turn on the network listener to change its port (default 7701).'}</span>
         {#if portError}<span class="hint port-error" id="dm-port-err" use:announceShown={{ text: portError, assertive: true }}>{portError}</span>{/if}
       </div>
     </SettingsGroup>
@@ -405,6 +410,7 @@
           <option value="loopback">Loopback only</option>
           <option value="none">No network</option>
         </select>
+        {#if !sandboxEnabled}<span class="hint">Applies once the sandbox is on.</span>{/if}
         {#if sandboxEnabled && sandboxNetwork !== 'full'}
           <p class="warn-note"><Icon name="warning" size={12} /> <span>Without full network access, agent CLIs can’t reach their model API. Use this only for offline shells.</span></p>
         {/if}
@@ -419,7 +425,7 @@
             </p>
             {#each exemptOptions as p (p)}
               <SettingToggle
-                label={p}
+                label={harnessLabel(p)}
                 checked={sandboxExemptSet.has(p)}
                 disabled={!sandboxEnabled}
                 title={sandboxEnabled ? undefined : 'Turn on the sandbox to choose which providers it skips'}
@@ -497,9 +503,9 @@
       <div>
         <div class="log-line">
           <span class="dim">Files</span>
-          <span class="mono path" dir="ltr">ottod.log.YYYY-MM-DD</span>
+          <span class="mono path" dir="ltr">ottod.log.YYYY-MM-DD · ottod.stderr.log</span>
         </div>
-        <p class="hint-line">Otto keeps a file for each day. Open the log viewer to copy the folder this daemon uses.</p>
+        <p class="hint-line">Otto keeps a file for each day; crashes and startup refusals (such as another daemon holding the lock) go to ottod.stderr.log. Open the log viewer to copy the folder this daemon uses.</p>
       </div>
       <div class="log-actions">
         <button class="btn small" use:restoreLogs onclick={(e) => openLogs(e.currentTarget)}>Open log viewer</button>

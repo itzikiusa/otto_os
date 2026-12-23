@@ -825,7 +825,7 @@ mod persona_tests {
             assert!(isolated_program(root, other).is_none());
         }
         assert_eq!(
-            isolated_program(std::path::Path::new(""), "gemini").as_deref(),
+            isolated_program(std::path::Path::new(""), "muse").as_deref(),
             Some("/dev/null/invalid-otto-e2e-agent")
         );
     }

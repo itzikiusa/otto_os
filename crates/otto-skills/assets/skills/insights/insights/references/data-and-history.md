@@ -38,8 +38,8 @@ directory is laid out so trend comparison stays cheap no matter how long history
   only**: message counts, session durations, tool counts, hour histogram, response times.
   The report must say so for codex — never fabricate narrative.
 
-### agy / gemini — PLUGGABLE adapter (path NOT confirmed)
-- The transcript path for agy/gemini is **not confirmed in this codebase**, so the collector
+### Antigravity (`agy`) — PLUGGABLE adapter (path NOT confirmed)
+- The transcript path for agy is **not confirmed in this codebase**, so the collector
   does **not** hardcode one. `collect_agy()` *probes* a list of candidate dirs
   (`AGY_CANDIDATE_DIRS` in the script): `~/.agy/sessions`,
   `~/.gemini/antigravity-cli/sessions`, `~/.gemini/sessions`, `~/.gemini/tmp`.

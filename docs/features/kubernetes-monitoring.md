@@ -303,7 +303,9 @@ first event.
   pod's memory and request-rate series) with **Open in Monitor**.
 - **Insights**: the latest report of the workspace's **Kubernetes watchdog**
   agent (below) with run history, Run now, and the verdict badge.
-- **Settings**: everything in Setup, plus **Keep request path labels** (off by
+- **Settings** (settings saved in another window appear by themselves; if you
+  have unsaved edits they stay, with a notice and **Load saved settings**):
+  everything in Setup, plus **Keep request path labels** (off by
   default) — retains per-route `path` + `method` on the request / latency
   counters (never on histogram buckets) so the Fleet dashboard's Requests tab
   can drill down to a route. It multiplies request rows per pod by the number

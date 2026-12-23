@@ -129,10 +129,8 @@
     gap: 6px;
   }
   .we-field label {
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    font-size: var(--fs-s);
+    font-weight: 500;
     color: var(--text-dim);
   }
   .we-hint {

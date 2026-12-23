@@ -13,6 +13,7 @@
   import SectionIntro from './SectionIntro.svelte';
   import WorkspaceScope from './WorkspaceScope.svelte';
   import SettingToggle from './SettingToggle.svelte';
+  import SavedElsewhere from '../../lib/components/SavedElsewhere.svelte';
   import SettingsGroup from './SettingsGroup.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   // Self-Improvement settings page: per-workspace scheduled self-reflection.
@@ -30,8 +31,9 @@
   import SelfImprovementBulk from './SelfImprovementBulk.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { agentProviders, defaultAgentProvider } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel } from '../../lib/providers';
   import { improvementBus } from '../../lib/events.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import EmptyState from '../../lib/components/EmptyState.svelte';
@@ -66,6 +68,7 @@
   let savedKey = $state('');
   let cfgWs: string | null = null;
   let configRevision = 0;
+  let newer: SelfImprovementConfig | null = $state.raw(null); // saved in another window under unsaved edits
   function formKey(c: SelfImprovementConfig, allow: string): string {
     return JSON.stringify([
       c.enabled,
@@ -132,6 +135,8 @@
   const POLL_INTERVAL_MS = 30_000;
   const POLL_MAX_TICKS = 20; // stop polling after 10 minutes of inactivity
 
+  // Settings saved, or an edit decided, in another window.
+  useResourceSync({ kinds: ['self_improvement'], workspaceId: () => wsId, ignoreOwn: true, refetch: () => (wsId ? load(wsId) : undefined) });
 
   $effect(() => {
     // Subscribe to improvementBus: re-load whenever the bus fires.
@@ -161,9 +166,10 @@
   function adopt(id: string, fresh: SelfImprovementConfig): void {
     cfg = fresh;
     cfgWs = id;
-    allowlistText = fresh.skill_allowlist.join(', ');
+    allowlistText = fresh.skill_allowlist.join('\n');
     savedKey = formKey(fresh, allowlistText);
     savedEnabled = fresh.enabled;
+    newer = null;
   }
 
   // Generation guard: a slow load for workspace A landing after a switch to B
@@ -207,7 +213,10 @@
       }
       const fresh = config.value;
       if (!cfg || cfgWs !== id || !dirty) adopt(id, fresh);
-      else cfg = { ...cfg, last_run_at: fresh.last_run_at, next_run_at: fresh.next_run_at };
+      else {
+        cfg = { ...cfg, last_run_at: fresh.last_run_at, next_run_at: fresh.next_run_at };
+        newer = formKey(fresh, fresh.skill_allowlist.join('\n')) === savedKey ? null : fresh;
+      }
       loadError = '';
     } finally {
       if (t.current) loading = false;
@@ -228,7 +237,7 @@
         cadence_minutes: cfg.cadence_minutes,
         lookback_hours: cfg.lookback_hours,
         skill_allowlist: allowlistText
-          .split(',')
+          .split(/[\n,]/)
           .map((s) => s.trim())
           .filter(Boolean),
         autonomy: cfg.autonomy as Autonomy,
@@ -427,7 +436,7 @@
   <WorkspaceScope />
   <SectionIntro>Otto reviews recent sessions to improve this workspace’s memory and skills.</SectionIntro>
 
-  <div role="status">
+  <div class="si-status" role="status">
     {#if wsId}
       Scheduled improvements · {loadError ? 'Unknown' : !cfg ? 'Checking…' : savedEnabled ? 'Enabled' : 'Disabled'}
     {/if}
@@ -497,6 +506,7 @@
     {:else if dirty}
       <p class="form-note unsaved">Unsaved changes — Save to apply them.</p>
     {/if}
+    {#if newer}<SavedElsewhere what="Self-improvement" disabled={saving} onshow={() => { if (wsId && newer) adopt(wsId, newer); }} />{/if}
     <!-- Evolve result — shown after an Evolve now completes. -->
     {#if evolveResult !== null}
       <div class="evolve-badge" class:no-change={evolveResult.length === 0} use:announceShown={evolveResult.length === 0 ? 'Evolve finished — no skill changes this session.' : `Evolve finished — ${plural(evolveResult.length, 'skill')} updated.`}>
@@ -543,6 +553,7 @@
             disabled={!cfg.enabled}
             title={cfg.enabled ? undefined : 'Turn on the schedule to change how often it runs'}
           />
+          <span class="hint">{!cfg.enabled ? 'Turn on the schedule to change this.' : cfg.cadence_minutes >= 120 ? `About every ${Math.round(cfg.cadence_minutes / 60)} hours.` : '1 or more; 1440 is once a day.'}</span>
         </div>
         <div class="field">
           <label for="si-lookback">Look back (hours)</label>
@@ -563,16 +574,17 @@
       </div>
       <div class="field">
         <label for="si-allow">Skill allow-list</label>
-        <input dir="auto"
+        <textarea dir="ltr"
           id="si-allow"
-          class="input"
+          class="grow input mono"
+          style:--min-rows={4}
           bind:value={allowlistText}
           spellcheck="false"
           autocomplete="off"
-          placeholder="support-triage-router, code-review"
-        />
+          placeholder={'support-triage-router\ncode-review'}
+        ></textarea>
         <span class="hint">
-          Comma-separated skill names. Only these skills may be auto-edited; skill edits outside the
+          Skill names, one per line. Only these skills may be auto-edited; skill edits outside the
           list always queue for approval. Memory edits follow the autonomy policy directly.
         </span>
       </div>
@@ -592,13 +604,13 @@
               title={on && cfg.providers.length === 1 ? 'At least one provider is required' : undefined}
               onclick={() => toggleProvider(p)}
             >
-              {#if on}<Icon name="check" size={12} />{/if}<span class="mono">{p}</span>
+              {#if on}<Icon name="check" size={12} />{/if}<span>{harnessLabel(p)}</span>
             </button>
           {/each}
         </div>
         <span class="hint">
           Choose at least one provider. Each reviews sessions separately with its default model.
-          Evolve now and Live evolve use the first one you selected ({cfg.providers[0] || 'claude'}).
+          Evolve now and Live evolve use the first one you selected ({harnessLabel(cfg.providers[0] || 'claude')}).
         </span>
       </div>
       <SettingToggle
@@ -641,6 +653,7 @@
 </div>
 
 <style>
+  .si-status:not(:empty) { margin-block-end: var(--sp-6); font-size: var(--fs-s); }
   .schedule-form { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
   .form-note {
     margin: 0 0 12px;

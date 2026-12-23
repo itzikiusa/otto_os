@@ -171,8 +171,9 @@ for (const scheme of ['light', 'dark'] as const) {
     await expect(notice).toHaveCount(0);
     await expect(page.getByTestId('nav-account')).toHaveAccessibleName(/Account.*Root.*root/);
     await expect(page.getByTestId('nav-quick-jump')).toHaveAccessibleName(/Quick jump/);
-    await expect(page.getByTestId('nav-ws-switcher')).toHaveAccessibleName(/otto.*switch workspace/);
-    await expect(page.getByTestId('floating-bar').locator('.dock')).toHaveAccessibleName('Ask Otto');
+    // The compact rail stays mounted, hidden, beside the open sidebar.
+    await expect(page.getByTestId('nav-ws-switcher').filter({ visible: true })).toHaveAccessibleName(/otto.*switch workspace/);
+    await expect(page.locator('.statusbar .dock')).toHaveAccessibleName('Ask Otto');
     await density(page).scrollIntoViewIfNeeded();
     await audit(page, info, 'appearance');
     const filter = page.getByLabel('Filter settings', { exact: true });

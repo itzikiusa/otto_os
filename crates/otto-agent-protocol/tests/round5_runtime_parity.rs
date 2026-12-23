@@ -153,9 +153,7 @@ fn fake_drivers() -> Arc<dyn DriverFactory> {
             RuntimeProvider::Codex => Some(Box::new(CodexDriver::with_program(fake_bin!(
                 "otto-fake-codex"
             )))),
-            RuntimeProvider::Gemini => {
-                Some(Box::new(AcpDriver::gemini(&fake_bin!("otto-fake-agent"))))
-            }
+            RuntimeProvider::Muse => Some(Box::new(AcpDriver::muse(&fake_bin!("otto-fake-agent")))),
             _ => None,
         }
     })

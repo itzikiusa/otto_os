@@ -526,7 +526,7 @@ impl DbViewerService {
             }
             e.public_message()
         });
-        let _ = self
+        if self
             .repo
             .add_history(
                 conn_id,
@@ -538,7 +538,11 @@ impl DbViewerService {
                 err_msg.as_deref(),
                 Some("import"),
             )
-            .await;
+            .await
+            .is_ok()
+        {
+            self.changes.fire(super::live::DbChange::History);
+        }
         result.map(|rows| ImportCounts {
             rows,
             batches: 1,
@@ -733,7 +737,7 @@ impl DbViewerService {
                         }
                         e.public_message()
                     });
-                    let _ = self
+                    if self
                         .repo
                         .add_history(
                             conn_id,
@@ -748,7 +752,11 @@ impl DbViewerService {
                             err_msg.as_deref(),
                             Some("import"),
                         )
-                        .await;
+                        .await
+                        .is_ok()
+                    {
+                        self.changes.fire(super::live::DbChange::History);
+                    }
                 }
                 match failure {
                     Some(e) => Err(e),
@@ -790,7 +798,7 @@ impl DbViewerService {
                 ));
                 let (inserted, batches) = race_import_cancel(cancel.as_ref(), fut).await?;
                 // Best-effort history entry (one row for the whole import).
-                let _ = self
+                if self
                     .repo
                     .add_history(
                         conn_id,
@@ -802,7 +810,11 @@ impl DbViewerService {
                         None,
                         Some("import"),
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                {
+                    self.changes.fire(super::live::DbChange::History);
+                }
                 Ok(ImportCounts {
                     rows: inserted,
                     batches,

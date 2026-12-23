@@ -54,8 +54,11 @@
     return low;
   }
 
+  // The id, not the row: a poll replaces the row object, and that must not
+  // clear a filter being typed.
+  const containerId = $derived(container.id);
   $effect(() => {
-    void container.id;
+    void containerId;
     showLabels = false;
     envQuery = '';
   });

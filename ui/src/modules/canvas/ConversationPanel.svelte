@@ -17,7 +17,7 @@
   import LoadState from '../../lib/components/LoadState.svelte';
   import { canvas } from '../../lib/stores/canvas.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { agentProviders } from '../../lib/providers';
+  import { agentProviders, harnessLabel } from '../../lib/providers';
   import { toasts } from '../../lib/toast.svelte';
   import { interruptSession } from '../../lib/api/interrupt';
   import type { CanvasSceneVersion } from '../../lib/canvas/types';
@@ -239,7 +239,7 @@
         title="Which agent draws this canvas"
       >
         {#each providers as p (p)}
-          <option value={p}>{p}</option>
+          <option value={p}>{harnessLabel(p)}</option>
         {/each}
       </select>
     {/if}
@@ -290,12 +290,12 @@
         <button type="button" class="btn small ghost" onclick={() => (replacedDraftBackup = null)}>Dismiss</button>
       </div>
     {/if}
-    <textarea dir="auto"
+    <textarea class="grow" dir="auto"
       bind:value={draft}
       onkeydown={onKey}
       aria-label="Ask the canvas assistant"
       placeholder={providerError ? 'Resolve the agent switch above before asking…' : 'Ask for a diagram or a change…'}
-      rows="2"
+      style:--min-rows={2}
       disabled={busy || savingProvider || !!providerError}
     ></textarea>
     <button class="send" onclick={askSend} disabled={busy || savingProvider || !!providerError || !draft.trim()} aria-label="Send" title="Send" aria-keyshortcuts="Enter">

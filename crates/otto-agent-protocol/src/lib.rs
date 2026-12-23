@@ -14,7 +14,7 @@
 //! Design ported from T3 Code (MIT, Copyright (c) 2026 T3 Tools Inc.); see
 //! the design doc for the file-by-file mapping. Drivers: [`claude`] (the
 //! Agent SDK's stream-json control protocol against `claude`), [`codex`]
-//! (`codex app-server`) and [`acp`] (Gemini `gemini --acp`, Grok `grok …
+//! (`codex app-server`) and [`acp`] (Grok `grok …
 //! agent stdio`, Antigravity `agy acp`, opencode `opencode acp`).
 
 pub mod acp;
@@ -38,6 +38,7 @@ pub mod fakes {
 pub mod holder;
 pub mod host;
 mod http;
+pub mod live_line;
 mod native_work;
 pub mod pi;
 pub mod process;
@@ -97,7 +98,7 @@ pub fn api_router(ctx: Arc<dyn RuntimeCtx>) -> Router {
 
 /// The production driver set — the providers T3 Code drives over a
 /// structured protocol: Claude (Agent SDK transport), Codex (app-server),
-/// Gemini, Grok, Antigravity (`agy acp`), opencode and Muse (ACP), pi (its
+/// Grok, Antigravity (`agy acp`), opencode and Muse (ACP), pi (its
 /// RPC mode). A missing CLI fails the spawn, not the create.
 pub fn default_drivers() -> Arc<dyn DriverFactory> {
     use otto_core::agent_runtime::RuntimeProvider;
@@ -106,7 +107,6 @@ pub fn default_drivers() -> Arc<dyn DriverFactory> {
             Some(match provider {
                 RuntimeProvider::Claude => Box::new(claude::ClaudeDriver::new()),
                 RuntimeProvider::Codex => Box::new(codex::CodexDriver::with_program("codex")),
-                RuntimeProvider::Gemini => Box::new(acp::AcpDriver::gemini("gemini")),
                 RuntimeProvider::Grok => Box::new(acp::AcpDriver::grok()),
                 RuntimeProvider::Agy => Box::new(acp::AcpDriver::agy("agy")),
                 RuntimeProvider::Opencode => Box::new(acp::AcpDriver::opencode()),

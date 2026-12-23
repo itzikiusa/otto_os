@@ -3,7 +3,7 @@
 //! A "restart" = `shutdown_for_restart()` (or, for a crash, dropping the whole
 //! tokio runtime) and a NEW `AgentRuntime` on the same DB whose
 //! `recover_and_adopt()` adopts the holders. Every provider family:
-//! Claude (stream-json), Codex (app-server), ACP (Gemini and Antigravity
+//! Claude (stream-json), Codex (app-server), ACP (Muse and Antigravity
 //! flavours over `otto-fake-agent`).
 
 use std::path::Path;
@@ -191,7 +191,7 @@ fn drivers() -> Arc<dyn DriverFactory> {
                     ..Default::default()
                 },
             )),
-            _ => Box::new(AcpDriver::gemini(&fake_bin!("otto-fake-agent"))),
+            _ => Box::new(AcpDriver::muse(&fake_bin!("otto-fake-agent"))),
         })
     })
 }
@@ -339,7 +339,7 @@ fn expected(n: usize) -> String {
 const PROVIDERS: [RuntimeProvider; 4] = [
     RuntimeProvider::Claude,
     RuntimeProvider::Codex,
-    RuntimeProvider::Gemini,
+    RuntimeProvider::Muse,
     RuntimeProvider::Agy,
 ];
 
@@ -707,7 +707,7 @@ async fn an_unadoptable_holder_falls_back_to_resume() {
     let pool = pool().await;
     let host = d.host();
     let rt = runtime(&pool, &host);
-    let s = create(&rt, d.cwd(), RuntimeProvider::Gemini).await;
+    let s = create(&rt, d.cwd(), RuntimeProvider::Muse).await;
     rt.prompt(&s.id, "stream:40:40").await.unwrap();
     host.wait(streamed("c2 ")).await;
     rt.shutdown_for_restart().await;
@@ -779,7 +779,7 @@ async fn a_restart_mid_switch_does_not_adopt_the_new_agent() {
     let (rt_sw, sid) = (rt.clone(), s.id.clone());
     let switch = tokio::spawn(async move {
         let req = RuntimePromptReq {
-            provider: Some("gemini".into()),
+            provider: Some("muse".into()),
             ..RuntimePromptReq::of("go")
         };
         rt_sw.prompt_with(&sid, &req).await

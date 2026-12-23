@@ -301,7 +301,7 @@ registerUiCommands('api', {
     });
     if (!ok) throw new UiCommandError('cancelled_by_user', 'The user declined to save the request.');
     const saved = await apiClient.saveDraft(name, collectionId);
-    if (!saved) throw new UiCommandError('failed', 'Saving the request failed (see the toast in Otto).');
+    if (!saved) throw new UiCommandError('failed', 'The request was not saved (see Otto).');
     return { request_id: saved.id, name: saved.name, collection_id: saved.collection_id };
   },
 });

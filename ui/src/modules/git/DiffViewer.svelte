@@ -1119,7 +1119,7 @@
 
   {#snippet composerBox()}
     <div class="composer">
-      <textarea dir="auto" aria-label="Line comment" class="input" rows="2" bind:value={composerText} onfocus={revealComposer} use:focusFirstField
+      <textarea dir="auto" aria-label="Line comment" class="grow input" style:--min-rows={3} style:--max-rows={14} bind:value={composerText} onfocus={revealComposer} use:focusFirstField
         onkeydown={(e) => onComposerKeydown(e, composerBusy, () => patchVs({ composer: null }), () => void submitComment())}
         placeholder="Comment on {vs.composer?.side === 'old' ? 'old ' : ''}line {vs.composer?.line}… (⌘↵ to post, Esc to close)"></textarea>
       <div class="composer-actions">
@@ -1145,7 +1145,7 @@
 
   {#snippet aiCards(items: readonly AiOverlayItem[])}
     <div class="ai-overlay-slot" data-find-skip>
-      {#each items as item (item.key)}<DiffAiFindingCard {item} onEditComment={aiOverlay?.onEditComment} onPostComment={aiOverlay?.onPostComment} onDismissItem={aiOverlay?.onDismissItem} onFixItem={aiOverlay?.onFixItem} />{/each}
+      {#each items as item (item.key)}<DiffAiFindingCard {item} onEditComment={aiOverlay?.onEditComment} onEditing={aiOverlay?.onEditing} editNotice={aiOverlay?.editNotice} onPostComment={aiOverlay?.onPostComment} onDismissItem={aiOverlay?.onDismissItem} onFixItem={aiOverlay?.onFixItem} />{/each}
     </div>
   {/snippet}
 

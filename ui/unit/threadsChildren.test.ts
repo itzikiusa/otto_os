@@ -32,8 +32,8 @@ const cmd = (id: string, turnId: string, input: string): TurnItem =>
   ({ id, turn_id: turnId, ordinal: 1, status: 'running', title: null, started_at: at(1), completed_at: null, updated_at: at(1), type: 'command_execution', input }) as TurnItem;
 
 test('the daemon’s notice marker names the children and what happened', () => {
-  assert.deepEqual(JSON.parse(JSON.stringify(ct.threadNoticeOf('You asked Codex, Gemini: Why? [otto-thread:a1,b2:started]'))), {
-    text: 'You asked Codex, Gemini: Why?',
+  assert.deepEqual(JSON.parse(JSON.stringify(ct.threadNoticeOf('You asked Codex, Muse: Why? [otto-thread:a1,b2:started]'))), {
+    text: 'You asked Codex, Muse: Why?',
     ids: ['a1', 'b2'],
     event: 'started',
   });
@@ -52,6 +52,10 @@ test('a child’s state: needs-you outranks work, work outranks how it ended', (
   const p = emptyProjection();
   assert.equal(ct.childState(null, null).tone, 'starting');
   assert.equal(ct.childState(row({ status: 'closed' }), p).tone, 'stopped');
+  // Closed after it finished: its work is done, not stopped.
+  assert.equal(ct.childState(row({ status: 'closed', last_turn_status: 'completed' }), null).label, 'Done');
+  assert.equal(ct.childState(row({ status: 'closed', last_turn_status: 'failed' }), null).label, 'Failed');
+  assert.equal(ct.childState(row({ status: 'closed', last_turn_status: 'interrupted' }), null).label, 'Stopped');
   assert.equal(ct.childState(row({ status: 'awaiting_permission' }), p).label, 'Needs you');
   assert.equal(ct.childState(row({ status: 'working' }), p).tone, 'working');
   assert.equal(ct.childState(row(), { ...p, turns: [turn('t1', 1, 'failed', 0, 5)] }).tone, 'failed');
@@ -123,7 +127,7 @@ test('picked agents: no duplicates, at most four', () => {
   let list = aa.addTarget([], { provider: 'codex' });
   list = aa.addTarget(list, { provider: 'codex' });
   assert.equal(list.length, 1);
-  for (const p of ['claude', 'gemini', 'grok', 'pi'] as const) list = aa.addTarget(list, { provider: p });
+  for (const p of ['claude', 'muse', 'grok', 'pi'] as const) list = aa.addTarget(list, { provider: p });
   assert.equal(list.length, aa.ASK_MAX_TARGETS);
 });
 

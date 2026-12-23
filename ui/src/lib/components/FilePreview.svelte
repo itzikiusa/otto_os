@@ -39,6 +39,9 @@
     /** A URL for a file's bytes (images, PDF, Markdown images). A `blob:` URL it
      *  returns is owned (revoked) by the preview. Null → bytes aren't reachable. */
     mediaUrl?: ((absPath: string) => string | Promise<string>) | null;
+    /** Changes when the file's bytes did: the new ones replace what is shown
+     *  once they are here (no loading state in between). */
+    mediaRevision?: string;
     /** Why `mediaUrl` is null (shown instead of the image), e.g. a remote project. */
     mediaUnavailable?: string;
     /** A relative Markdown link to another file was followed. */
@@ -54,6 +57,7 @@
     text = '',
     root = null,
     mediaUrl = null,
+    mediaRevision = '',
     mediaUnavailable = 'This file’s bytes can’t be fetched here.',
     onOpenLink = null,
     headingOrdinal = null,
@@ -73,7 +77,7 @@
   );
   const json = $derived(k === 'json' && !jsonPaused ? parseJsonWithPos(text) : null);
 
-  // Bytes for image / PDF, fetched once per path (latest-wins).
+  // Bytes for image / PDF, fetched once per path and revision (latest-wins).
   let media = $state<{ url: string | null; error: string | null; loading: boolean }>({ url: null, error: null, loading: false });
   let attempt = $state(0);
   let owned: string | null = null;
@@ -82,13 +86,23 @@
     owned = null;
   }
   onDestroy(release);
+  let shownPath: string | null = null;
+  // By value: a host that rebuilds its props object has not changed the file.
+  const mediaPath = $derived(path);
+  const mediaLoad = $derived(mediaUrl);
+  const mediaRev = $derived(mediaRevision);
 
   $effect(() => {
     void attempt;
+    void mediaRev;
     const kk = k;
-    const p = path;
-    const load = mediaUrl;
-    release();
+    const p = mediaPath;
+    const load = mediaLoad;
+    const refresh = binary && !!load && shownPath === p;
+    if (!refresh) {
+      release();
+      shownPath = null;
+    }
     if (kk !== 'image' && kk !== 'pdf') {
       media = { url: null, error: null, loading: false };
       return;
@@ -97,7 +111,7 @@
       media = { url: null, error: mediaUnavailable, loading: false };
       return;
     }
-    media = { url: null, error: null, loading: true };
+    if (!refresh) media = { url: null, error: null, loading: true };
     let live = true;
     void Promise.resolve()
       .then(() => load(p))
@@ -117,11 +131,13 @@
           if (url.startsWith('blob:')) URL.revokeObjectURL(url);
           return;
         }
+        release();
         if (url.startsWith('blob:')) owned = url;
+        shownPath = p;
         media = { url, error: null, loading: false };
       })
       .catch((e: unknown) => {
-        if (live) media = { url: null, error: loadErrorText(e), loading: false };
+        if (live && !refresh) media = { url: null, error: loadErrorText(e), loading: false };
       });
     return () => {
       live = false;

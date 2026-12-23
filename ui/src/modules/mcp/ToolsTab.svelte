@@ -8,6 +8,7 @@
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Switch from '../../lib/components/Switch.svelte';
@@ -26,10 +27,12 @@
   import McpPill from './McpPill.svelte';
   import ToolReviewBadge from './ToolReviewBadge.svelte';
   import { homeMember } from './serverScope';
+  import { searchTools } from './toolSearch';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { router } from '../../lib/router.svelte';
   import { mcpUiState } from './mcpUiState.svelte';
+  import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
     wsId: string;
@@ -53,20 +56,7 @@
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
   let busyTool = $state<Record<string, boolean>>({});
-  const toolHayCache = new WeakMap<McpToolView, string>();
-  function toolHay(t: McpToolView): string {
-    let hay = toolHayCache.get(t);
-    if (hay === undefined) {
-      hay = `${t.name}\0${t.title ?? ''}\0${t.description ?? ''}\0${t.risk_label}`.toLowerCase();
-      toolHayCache.set(t, hay);
-    }
-    return hay;
-  }
-  const filteredTools = $derived.by(() => {
-    const q = toolQuery.trim().toLowerCase();
-    if (!q) return tools;
-    return tools.filter((t) => toolHay(t).includes(q));
-  });
+  const filteredTools = $derived(searchTools(tools, toolQuery));
   const lw = new ListWindow('.trow', { min: 60, overscan: 12, rowH: 56 });
   const win = $derived(lw.range(filteredTools.length));
   $effect(() => {
@@ -110,6 +100,35 @@
     void revision;
     void loadTools();
   });
+
+  /** The server or its tools changed elsewhere (another window, a phone, an
+   *  automatic re-discovery): new rows in place. The search, the tester draft
+   *  and its result stay, and a failed read keeps the rows. */
+  async function refreshTools(): Promise<void> {
+    const id = selectedServerId;
+    if (!id || (typeof destroyed === 'boolean' && destroyed)) return;
+    if (loading) {
+      // The read on the wire may predate the change: ask once it has landed.
+      setTimeout(() => void refreshTools(), 500);
+      return;
+    }
+    const generation = toolsGeneration;
+    const before = tools;
+    try {
+      const rows = await mcpCpApi.cpTools(id);
+      if (generation !== toolsGeneration || id !== selectedServerId) return;
+      // A switch was flipped here meanwhile: this answer may predate it.
+      if (tools !== before || Object.keys(busyTool).length > 0) {
+        setTimeout(() => void refreshTools(), 1_000);
+        return;
+      }
+      tools = rows;
+      loadError = null;
+    } catch {
+      /* keep the rows on screen */
+    }
+  }
+  useResourceSync({ kinds: ['mcp_server'], workspaceId: () => wsId, refetch: refreshTools, ignoreOwn: true });
 
   function replaceTool(t: McpToolView): void {
     tools = tools.map((x) => (x.id === t.id ? t : x));
@@ -289,6 +308,18 @@
       running = false;
     }
   }
+
+  function pickTestTool(e: MouseEvent): void {
+    ctxMenu.showAt(
+      e.currentTarget as HTMLElement,
+      tools.map((t) => ({
+        label: t.name,
+        checked: t.name === testToolName,
+        action: () => { testToolName = t.name; clearTestResult(); },
+      })),
+      { filter: tools.length > 8, filterPlaceholder: 'Find a tool…', wide: true },
+    );
+  }
 </script>
 
 <div class="tools" class:embedded>
@@ -441,26 +472,24 @@
       </div>
       <div class="tester-body">
         <div class="tcontrols">
-          <label class="picker">
+          <div class="picker">
             <span>Tool</span>
-            <select bind:value={testToolName} onchange={clearTestResult}>
-              {#each tools as t (t.id)}
-                <option value={t.name}>{t.name}</option>
-              {/each}
-            </select>
-          </label>
+            <button type="button" class="btn small pick mono" aria-haspopup="menu" aria-label="Tool to test: {testToolName}" title={testToolName} onclick={pickTestTool}>
+              <span class="pick-text">{testToolName || 'Choose a tool…'}</span> <Icon name="chevronDown" size={12} />
+            </button>
+          </div>
           <label class="check">
             <input type="checkbox" bind:checked={dryRun} onchange={clearTestResult} />
             <span>Dry run (preview only)</span>
           </label>
           <span class="grow"></span>
-          <button class="btn primary small" onclick={() => void run()} disabled={running || !testToolName || !can('invoke',testToolName)}>
+          <button class="btn primary small" onclick={() => void run()} disabled={running || !testToolName || !can('invoke',testToolName)} title={testToolName && !can('invoke',testToolName) ? 'You need Invoke access on this server' : undefined}>
             {running ? 'Running…' : 'Run'}
           </button>
         </div>
         <label class="field">
           <span>Arguments (JSON)</span>
-          <textarea dir="ltr" bind:value={argsText} oninput={clearTestResult} rows="4" class="mono" spellcheck="false"></textarea>
+          <textarea dir="ltr" bind:value={argsText} oninput={clearTestResult} class="mono grow" style:--min-rows={6} spellcheck="false"></textarea>
         </label>
         {#if argError}<p class="warn">{argError}</p>{/if}
 
@@ -521,7 +550,7 @@
     max-width: 100%;
     height: 28px;
     padding: 0 8px;
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     background: var(--bg);
     color: var(--text);
@@ -592,11 +621,22 @@
   select,
   textarea {
     background: var(--bg);
-    border: 1px solid var(--border);
+    border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 4px 8px;
     font-size: var(--fs-m);
+  }
+  select {
+    height: 28px;
+  }
+  .pick {
+    max-width: min(420px, 100%);
+  }
+  .pick-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .tester {
     margin: 14px;

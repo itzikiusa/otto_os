@@ -3,6 +3,7 @@
 // body as lossy UTF-8 text (`ApiResponse.body`), so a PDF / zip / protobuf
 // would otherwise render as a screen of U+FFFD and control characters.
 
+import { HTML_PREVIEW_BASE } from '../../lib/render/previewText.ts';
 import { formatBytes } from '../../lib/metric-format.ts';
 
 /** Measure the actual text prefix. Live, history, gRPC and diff previews have
@@ -40,4 +41,11 @@ export function looksBinary(contentType: string | null | undefined, body: string
     if (c === 0xfffd || (c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d && c !== 0x0c)) bad++;
   }
   return bad / sample.length > BINARY_RATIO;
+}
+
+/** The HTML Preview tab's `srcdoc` (a `sandbox=""` frame): the shared light
+ *  backdrop first, so an unstyled page (error pages, fragments) stays
+ *  readable in Otto's dark theme; the page's own styles still win. */
+export function responseHtmlDoc(body: string): string {
+  return `${HTML_PREVIEW_BASE}${body}`;
 }

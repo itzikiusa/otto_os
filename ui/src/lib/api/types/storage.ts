@@ -1,7 +1,8 @@
 // Settings → Storage (GET /admin/storage, POST /admin/storage/{id}/clean,
 // PUT /admin/storage/{id}/retention). Mirrors crates/otto-server/src/storage/mod.rs.
 
-export type StorageGroup = 'database' | 'usage' | 'files';
+/** `outside` = Otto's folders outside its data folder (size only). */
+export type StorageGroup = 'database' | 'usage' | 'files' | 'outside';
 
 export interface StoragePart {
   label: string;
@@ -29,6 +30,16 @@ export interface StorageReport {
   usage_store_bytes: number;
   usage_store_note: string | null;
   categories: StorageCategory[];
+  /** Data was cleaned up since: the sizes are from before that. */
+  outdated: boolean;
+}
+
+/** `GET /admin/storage?cached=true`: what a page can follow without a measurement. */
+export interface StorageCached {
+  /** Category id → days of automatic clean-up; 0 or absent = off. */
+  retention: Record<string, number>;
+  /** The last measurement, however old; `null` when there is none or one is running. */
+  report: StorageReport | null;
 }
 
 export interface StorageCleanReq {

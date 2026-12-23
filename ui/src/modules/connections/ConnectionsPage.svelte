@@ -23,6 +23,7 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import { restoreSearchPreview, searchOptionId, scrollSearchRowIntoView } from './connectionSelection';
   import ConnectionRow from './ConnectionRow.svelte';
+  import { followRecent } from './recentOrder.svelte';
   import WindowedRows from '../../lib/components/WindowedRows.svelte';
   import type { ConnectionPrompt } from './connectionPrompts';
   import { createListDensity } from '../../lib/stores/listDensity.svelte';
@@ -136,7 +137,7 @@
   const hasQuery = $derived(q.trim().length > 0);
   let view = $state<LibraryView>('library');
   let order = $state.raw<DirectoryOrder | null>(null);
-  let recent = $state.raw<string[]>([]);
+  const recent = followRecent({ active: () => view === 'recent' && isPageActive(), items: () => allItems, list: () => listEl });
   let sessionsOpen = $state(false);
   const openIds = $derived(sessions.open);
   const itemIndex = $derived.by(() => {
@@ -156,13 +157,13 @@
     if (view === 'pinned') rows = rows.filter(pins.isPinned);
     if (environment) rows = rows.filter(i => i.environment === environment);
     if (view === 'recent') {
-      const ids = new Set(recent);
+      const ids = new Set(recent.ids);
       rows = rows.filter(i => ids.has(i.id));
     }
     const ranked = rankItems(rows, { q, kind, section }, connectionList.sections, sessions.connected);
     if (view !== 'recent' || hasQuery) return ranked;
     const byId = new Map(ranked.map(i => [i.id, i]));
-    return recent.flatMap(id => byId.get(id) ?? []);
+    return recent.ids.flatMap(id => byId.get(id) ?? []);
   });
   const groups = $derived(directoryGroups(results, connectionList.sections, view, narrowed, hasQuery, order));
   let collapsed = $state.raw<string[]>([]);
@@ -173,7 +174,7 @@
   function changeView(next: LibraryView): void {
     const body = library?.closest('.page-body');
     positions.set(view, { order, selected: activeSearchId, top: body?.scrollTop ?? 0 });
-    if (next === 'recent') recent = recentIds(allItems);
+    if (next === 'recent') recent.take(recentIds(allItems));
     const saved = positions.get(next);
     view = next;
     order = saved?.order ?? null;
@@ -373,6 +374,7 @@
     // second pointer event while the workbench module is still mounting.
     if (window.location.hash.startsWith('#/database/')) return;
     opening(item.id);
+    recent.opened(item.id);
     connectionList.stampOpened(item.id);
     router.go(`database/${item.id}`);
   }
@@ -394,7 +396,7 @@
       sftpFor = accessFor = null;
       importOpen = false;
       q = environment = '';
-      sessionsOpen = false; collapsed = []; positions.clear(); view = 'library'; order = null; recent = [];
+      sessionsOpen = false; collapsed = []; positions.clear(); view = 'library'; order = null; recent.take([]);
       section = detailsId = activeSearchId = null;
       libraryPosition = null;
     }),
@@ -444,7 +446,7 @@
       { label: 'Kafka cluster…', icon: engineGlyph('kafka'), action: () => (clusterForm = { cluster: null }) },
       { separator: true },
       { label: 'New section…', icon: 'folder', action: () => void showPrompt({ action: 'create' }) },
-    ]);
+    ], { wide: true });
   }
 
   $effect(() =>

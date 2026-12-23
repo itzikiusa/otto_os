@@ -22,7 +22,7 @@
     HandoverTarget,
     HandoverBriefResp,
   } from '../../lib/api/types';
-  import { agentProviders, defaultAgentProvider, providerReadiness, providerSubtitle } from '../../lib/providers';
+  import { agentProviders, defaultAgentProvider, harnessLabel, providerReadiness, providerSubtitle } from '../../lib/providers';
 
   interface Props {
     sessionId: string;
@@ -240,7 +240,7 @@
             >
               <span class="provider-name">
                 <ProviderIcon provider={p} size={14} />
-                {p}
+                {harnessLabel(p)}
                 {#if p === source?.provider}<Badge label="Same" />{/if}
                 {#if !avail}<Badge label="Not found" />{/if}
               </span>
@@ -275,9 +275,9 @@
       <label for="ho-focus">What should the agent focus on? <span class="dim">(optional)</span></label>
       <textarea dir="auto"
         id="ho-focus"
-        class="input handover-text"
+        class="grow input handover-text"
         bind:value={focus}
-        rows="3"
+        style:--min-rows={4}
         placeholder="e.g. The auth refactor is done — focus on wiring the new endpoint into the UI; don’t touch the DB layer."
       ></textarea>
     </div>

@@ -63,7 +63,7 @@ test('retrying one failed catalogue source keeps pending results from the others
 });
 
 function detail() {
-  return componentFunctions(url('SkillDetail'), ['load', 'copyToLibrary', 'compare'], {
+  return componentFunctions(url('SkillDetail'), ['load', 'readCopy', 'copyToLibrary', 'compare'], {
     group: { name: 'new', reference: 'library', category: 'development' }, variant: { source: 'codex' },
     selectionKey: 'codex:new', busy: false, disposed: false, loading: false, loadGeneration: 0,
     loadError: null, hasLibrary: false, files: [{ path: 'previous.md' }], body: 'earlier skill',

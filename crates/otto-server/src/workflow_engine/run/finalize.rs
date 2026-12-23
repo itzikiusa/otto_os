@@ -263,6 +263,7 @@ pub(in crate::workflow_engine) async fn store_overview(
         chrono::Utc::now(),
     );
     ov.rev = rev;
+    otto_workflows::reach::fill_typical(repo.pool(), &run.workflow_id, &mut ov).await;
     let _ = repo.set_overview(run_id, rev, &ov).await;
     Some(ov)
 }

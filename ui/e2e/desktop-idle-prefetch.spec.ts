@@ -166,6 +166,9 @@ for (const edit of [false, true]) {
       localStorage.setItem('otto_bar_pref', 'hidden');
       localStorage.setItem('otto_firstrun_dismissed', '1');
     }, workspace);
+    // Right after boot a read repeats a dropped connection by itself: keep it
+    // down until Retry, and count only what Retry asks for.
+    let interrupted = true;
     let attempts = 0;
     const downloads: string[] = [];
     page.on('request', request => {
@@ -178,7 +181,8 @@ for (const edit of [false, true]) {
     const held = new Promise<void>(resolve => { release = resolve; });
     const dashboards = '**/workspaces/' + workspace + '/db/dashboards';
     await page.route(dashboards, async route => {
-      if (++attempts === 1) return route.abort();
+      if (interrupted) return route.abort();
+      attempts++;
       await held;
       await route.fulfill({ json: edit ? [{ id: 'example' }] : [] });
     });
@@ -189,8 +193,9 @@ for (const edit of [false, true]) {
       await retry.scrollIntoViewIfNeeded();
       await expectFullyInViewport(page, retry);
       if (!edit) await taskEvidence(page, 'widget-retry', true);
+      interrupted = false;
       await retry.click();
-      await expect.poll(() => attempts).toBe(2);
+      await expect.poll(() => attempts).toBe(1);
       const layout = () => page.evaluate(() => localStorage.getItem('otto_home_views'));
       if (edit) {
         await page.locator('.quick').getByRole('button', { name: 'Agents', exact: true }).click();
@@ -206,7 +211,7 @@ for (const edit of [false, true]) {
         await expect(page.locator('.home [data-kind="sessions"]')).toBeVisible();
         expect(await layout()).toEqual(before);
       }
-      expect(attempts).toBe(2);
+      expect(attempts).toBe(1);
       expect(downloads).toEqual([]);
       expect(failures).toEqual([]);
     } finally {

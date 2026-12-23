@@ -411,7 +411,12 @@ secret environment variable values stored in the macOS Keychain via
   `gradle`, `cargo_test`, `cargo_run`, `zig_build`, `zig_run`, `zig_test`, `cmake`, `ctest`, `cpp_run`, `make`, `meson`, `unreal`, `dotnet_build`, `dotnet_run`, `dotnet_test`, `node`, `npm`, `vitest`, `jest`, `playwright`, `karma`, `pytest`,
   `python`, `shell`, `compound`, `custom`), launched in the **Run** bottom dock
   (`POST /ide/runs`) with live output and structured test-result trees, or
-  stopped via `POST /ide/runs/{run_id}/stop`.
+  stopped via `POST /ide/runs/{run_id}/stop`. The panel's run picker also lists the
+  project's runs started in another window or on another device; choosing one shows
+  its output here. Nothing opens by itself.
+- Environments, run configurations, toolchains, plugins and scans changed in another
+  window show here without a reload (`resource_changed`). A form with unsaved edits
+  keeps them and offers **Load saved version**.
 - **Stop, then Stop again to kill.** Stop sends SIGTERM to a local run's whole
   process group and gives the program 30 s to shut down (a Go service can take
   ~15 s to drain); meanwhile the run says **Stopping…** and the Stop button turns
@@ -433,7 +438,8 @@ secret environment variable values stored in the macOS Keychain via
   output in the Run panel, a debugging one its debug session. ⋯ has **Save
   configuration** for a detected one (it then stays in the list) and **Edit
   configurations…**. Run states come from one `GET /ide/runs/events` stream
-  while the list is on screen (no polling). Filter, selection, scroll and
+  while the list is on screen (no polling; it reconnects by itself after a drop).
+  Filter, selection, scroll and
   collapsed groups are kept per project (local storage, the 40 most recent
   projects). On a phone each row has one action (Run, or Stop/Kill) plus ⋯.
   Saved configurations live in the daemon's database per project
@@ -587,7 +593,17 @@ reload and a restart (re-attached when the debugger opens); each session's
 selected thread and frame are the daemon's. One person can have 8 live sessions:
 a ninth start says "8 debug sessions are already running: stop one to start
 another". An agent debugging through the IDE drives its own session even while
-you look at another.
+you look at another. A session you started in another window is listed here too, and
+shown when no other session is; it opens files in this window's editor only once you
+drive it from here: select it, step or continue it, or change a breakpoint while it is
+shown. It then gets this window's breakpoints, and the ones it already had appear here.
+
+**Rust** builds that Debug starts ask cargo for full debug info
+(`CARGO_PROFILE_DEV_DEBUG=2`, `CARGO_PROFILE_TEST_DEBUG=2`), so local variables
+show even where a cargo config or manifest says `debug = "line-tables-only"`.
+Run and your own builds keep that setting; a value you set for either variable
+in the project's environment wins. The first Debug after changing it compiles
+the dependencies once more.
 
 **Attach to process…** (the launch-target menu's footer, the phone ⋯ › Run
 target, or ⌘K; offered to the root user on a local project only) debugs a
@@ -846,9 +862,10 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   A split view of one file syncs it once (the first view owns `didChange`).
   Diagnostics for files no editor shows (background tabs, files the server
   checks on its own) still land in **Problems**. The IDE's own writes (save,
-  rename, Replace in Path, file moves) and git checkout / pull / stash send
-  `workspace/didChangeWatchedFiles`, so gopls and pyright see closed files
-  change. A dependency opened by `⌘B` (Go module cache, GOROOT, `site-packages`)
+  rename, Replace in Path, file moves), git checkout / pull / stash and any
+  change another program makes in a local project open in the IDE (build output
+  left out) send `workspace/didChangeWatchedFiles`, so gopls and pyright see
+  closed files change. A dependency opened by `⌘B` (Go module cache, GOROOT, `site-packages`)
   is served by the workspace's server, not a new one per module.
 - **ESLint:** a JavaScript / TypeScript file in a package whose `package.json`
   lists `eslint` also gets `vscode-eslint-language-server` (shipped by the
@@ -935,7 +952,8 @@ Combines live LSP multiplexing with zero-roundtrip editor intelligence:
   apply/revert arrows and an editable right-hand buffer, backed by a content-addressed
   daemon Local History journal that snapshots every save, refactor, and
   deletion so deleted files can be restored with 1 click from folder **Local
-  History (`Deleted`)**.
+  History (`Deleted`)**. An open Local History adds snapshots taken elsewhere every
+  few seconds; the snapshot and filter you chose stay.
 - **Rust: Clippy on save, Expand macro recursively.** Settings › Languages &
   Frameworks › Rust › **Check with Clippy on save** makes rust-analyzer's check
   on save run `cargo clippy` instead of `cargo check` (its `check.command`);
@@ -1018,7 +1036,7 @@ conversation with your draft intact.
 `IdeAgentPanel.svelte` and `IdeInlinePromptBar.svelte` share the **exact same
 Otto Threads pool** as `#/threads` (`threadsSessionStore`), uniting structured
 runtime sessions (`/api/v1/workspaces/{id}/runtime-sessions` across `claude`,
-`codex`, `gemini`, `agy`, `grok`, `opencode`, `pi` and `muse`) with 1:1 attachment and
+`codex`, `agy`, `grok`, `opencode`, `pi` and `muse`) with 1:1 attachment and
 composer capability parity, the shared `ModelPicker`, and the thread switcher:
 
 - **6-source context marking (`ideAgentController.svelte.ts`):**
@@ -1049,7 +1067,11 @@ composer capability parity, the shared `ModelPicker`, and the thread switcher:
   `IdeInlinePromptBar`, and all six IDE modals are lazy-loaded via
   `lazyComponent` + `<LazyMount>`; runtime event subscriptions mount only while
   the Agent dock or inline bar is open, and debugger polling runs strictly while
-  an active non-terminal session exists (`0` background `/api/` requests at idle).
+  an active non-terminal session exists. A file on screen without
+  unsaved edits follows the disk through the project's file watcher
+  (`POST /ide/fs/watch` `files`), so it costs no request until it changes. Only a file the
+  watcher can't follow (Remote SSH, outside the project) is asked about, every 5 s (30 s
+  over SSH) while the page is visible, with a read that answers `304` and no body.
 - **Virtualization & keystroke path:** `IdeProjectTree` windows visible rows
   past `150` entries (`< 140` DOM rows on 2,500+ file trees); `ideBufferPerf.ts`
   stores live keystrokes in a non-reactive `Map` (`250ms` debounced sync +
