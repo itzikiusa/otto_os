@@ -288,16 +288,24 @@ struct Lines<'a> {
 }
 
 impl Lines<'_> {
-    /// Whether `quote` starts within lines `from..=to` of the file.
-    fn hold(&mut self, path: &str, from: usize, to: usize, quote: &str) -> bool {
+    /// A cited path within the run's folder.
+    fn within(&self, path: &str) -> Option<String> {
         let rel = (self.roots.iter())
             .find_map(|root| Path::new(path).strip_prefix(root).ok()?.to_str())
             .unwrap_or(path)
-            .trim_start_matches("./")
-            .to_string();
-        if !owned_path(&rel) {
+            .trim_start_matches("./");
+        owned_path(rel).then(|| rel.to_string())
+    }
+
+    fn has(&self, path: &str) -> bool {
+        (self.within(path)).is_some_and(|rel| source_file(self.roots[0], &rel).is_some())
+    }
+
+    /// Whether `quote` starts within lines `from..=to` of the file.
+    fn hold(&mut self, path: &str, from: usize, to: usize, quote: &str) -> bool {
+        let Some(rel) = self.within(path) else {
             return false;
-        }
+        };
         let root = self.roots[0];
         let lines = self.files.entry(rel.clone()).or_insert_with(|| {
             let mut bytes = Vec::new();
@@ -682,7 +690,7 @@ impl Stage<'_> {
         let mut section = Section {
             collector: who.key.into(),
             conflicts: (report.conflicts.iter())
-                .map(|c| c.as_str().map_or_else(|| c.to_string(), str::to_string))
+                .map(|c| c.as_str().map_or_else(|| c.to_string(), squeezed))
                 .collect(),
             ..Section::default()
         };
@@ -702,7 +710,9 @@ impl Stage<'_> {
                     })
                     .collect();
                 let holds = (!holds.is_empty()).then(|| holds.join(", "));
-                (f, holds)
+                // A time or a port in a query's proof reads like a file's line.
+                let files = tokens(&f.proof).any(|t| cited(t).is_some_and(|(p, ..)| lines.has(p)));
+                (f, holds, files)
             };
             (report.answers.into_iter())
                 .map(|a| {
@@ -720,10 +730,8 @@ impl Stage<'_> {
             let number = q.as_u64().or_else(|| q.as_str()?.trim().parse().ok());
             let index = number.map_or(at, |n| (n as usize).saturating_sub(1));
             let mut kept = Vec::new();
-            for (mut fact, holds) in facts {
+            for (mut fact, holds, files) in facts {
                 let quote = quoted(&fact.quote);
-                let files =
-                    tokens(&fact.proof).any(|t| cited(t).is_some_and(|(p, ..)| !p.contains("//")));
                 let commits: Vec<String> = (tokens(&fact.proof))
                     .filter(|t| commit_hash(t))
                     .map(str::to_string)
@@ -749,8 +757,9 @@ impl Stage<'_> {
                     section.dropped += 1;
                     continue;
                 }
-                fact.fact = clip(fact.fact.trim(), 600).to_string();
-                fact.proof = clip(fact.proof.trim(), 600).to_string();
+                // One line each: copied text cannot end the sheet.
+                fact.fact = clip(&squeezed(&fact.fact), 600).to_string();
+                fact.proof = clip(&squeezed(&fact.proof), 600).to_string();
                 fact.quote = clip(&quote, 300).to_string();
                 kept.push(fact);
             }
@@ -763,7 +772,7 @@ impl Stage<'_> {
                 facts: kept,
                 not_found: not_found
                     .iter()
-                    .map(|n| clip(n.trim(), 400).to_string())
+                    .map(|n| clip(&squeezed(n), 400).to_string())
                     .collect(),
             });
         }
@@ -776,13 +785,13 @@ impl Stage<'_> {
 
 /// Take secrets out of what a collector returned, before it is stored.
 pub(super) fn scrub(report: &mut Report) {
-    let clean = |text: &mut String| *text = otto_core::redact::redact_text(text).value;
+    // The named shapes too: a value written beside its key.
+    let clean = |text: &mut String| *text = otto_core::redact::redact_data_text(text).value;
     clean(&mut report.summary);
     for answer in &mut report.answers {
         answer.not_found.iter_mut().for_each(clean);
         for fact in &mut answer.facts {
-            // The named shapes too: a value written beside its key.
-            fact.quote = otto_core::redact::redact_data_text(&fact.quote).value;
+            clean(&mut fact.quote);
             clean(&mut fact.fact);
             clean(&mut fact.proof);
         }

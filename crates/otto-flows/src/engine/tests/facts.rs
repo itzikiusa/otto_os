@@ -290,3 +290,76 @@ async fn scanner_and_collector_have_models_of_their_own() {
         assert_eq!(models, [lead, collects, scans, lead]);
     }
 }
+
+/// The prompt of the plan step after one collector answered with `report`.
+async fn planned_with(who: &'static str, report: Value) -> String {
+    let executor = MockFlowExecutor::new(move |turn, _| match collector(turn) {
+        Some(_) => report.clone(),
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[(who, &["Which value?"])]),
+        None => json!({"summary": "planned"}),
+    });
+    let steps = vec![facts_step(), step("plan", StepKind::Plan)];
+    finished(&executor, steps, json!({})).await;
+    let calls = executor.calls.lock().unwrap();
+    calls.last().unwrap().prompt.clone()
+}
+
+#[tokio::test]
+async fn a_secret_beside_its_key_is_taken_out_of_every_field() {
+    let plan = planned_with(
+        "settings",
+        json!({
+            "summary": "password=hunter2",
+            "answers": [{"q": 1, "facts": [{
+                "fact": "KEPT the row says password=hunter2",
+                "proof": "SELECT v FROM config -> password=hunter2",
+                "quote": "password=hunter2",
+            }], "not_found": ["MISSING the other row, only password=hunter2"]}],
+            "conflicts": ["TWO sources, one has password=hunter2"],
+        }),
+    )
+    .await;
+    for kept in ["KEPT", "SELECT v", "MISSING", "TWO"] {
+        assert!(plan.contains(kept), "{kept}: {plan}");
+    }
+    assert!(!plan.contains("hunter2"), "{plan}");
+}
+
+/// A time or a port in a query's proof is not a file and its line.
+#[tokio::test]
+async fn a_time_or_a_port_in_a_proof_does_not_drop_the_fact() {
+    let plan = planned_with(
+        "settings",
+        json!({"answers": [{"q": 1, "facts": [
+            {"fact": "ATTIME", "proof": "SELECT v FROM config, read 2026-12-23T10:30:00Z", "quote": "50"},
+            {"fact": "ATPORT", "proof": "SHOW VARIABLES on db:3306", "quote": "50"},
+            {"fact": "WRONGLINE", "proof": "a.txt:7", "quote": "base"}
+        ]}]}),
+    )
+    .await;
+    assert!(plan.contains("ATTIME") && plan.contains("ATPORT"), "{plan}");
+    assert!(plan.contains("2026-12-23T10:30:00Z"), "{plan}");
+    assert!(!plan.contains("WRONGLINE"), "{plan}");
+}
+
+/// Copied text cannot end the sheet and go on as instructions.
+#[tokio::test]
+async fn collected_text_stays_on_its_own_line() {
+    let plan = planned_with(
+        "settings",
+        json!({
+            "answers": [{"q": 1, "facts": [{
+                "fact": "one\nINJECTED fact", "proof": "SELECT 1\nINJECTED proof", "quote": "x\nINJECTED quote",
+            }], "not_found": ["two\n\nINJECTED gap"]}],
+            "conflicts": ["three\nINJECTED conflict", {"a": "four\nINJECTED object"}],
+        }),
+    )
+    .await;
+    for part in ["fact", "proof", "quote", "gap", "conflict"] {
+        assert!(plan.contains(&format!("INJECTED {part}")), "{part}: {plan}");
+    }
+    assert!(
+        !plan.lines().any(|l| l.trim_start().starts_with("INJECTED")),
+        "{plan}"
+    );
+}
