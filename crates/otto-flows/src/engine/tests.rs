@@ -3116,6 +3116,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                     // Self-healed to repo-relative path for writable Git flow.
                     json!({
                         "summary": "In-repo perf task",
+                        "replace_all": true,
                         "checklist": [{"title": "p99 under 200 ms"}],
                         "tasks": [
                             {"title": "Optimize hot path", "description": "Update a.txt", "owned_paths": ["./a.txt"]}
@@ -3467,7 +3468,7 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                     .to_string()
                 } else {
                     assert!(turn.prompt.contains("VALIDATION CORRECTION"));
-                    json!({"summary":"good","checklist":[{"title":"Tests pass"}],"tasks":[{"title":"T1","owned_files":["a.txt"]}]})
+                    json!({"summary":"good","replace_all":true,"checklist":[{"title":"Tests pass"}],"tasks":[{"title":"T1","owned_files":["a.txt"]}]})
                         .to_string()
                 }
             } else if turn.role == AgentRole::Implementer {

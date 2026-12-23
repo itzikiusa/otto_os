@@ -18,6 +18,8 @@ use crate::token_opt::{
 };
 use crate::types::*;
 
+/// The blueprint this step accepted, with its planner's thread and words.
+const ACCEPTED: &str = "accepted-blueprint";
 pub(crate) const MAX_TASK_FIXES: u32 = 2;
 /// How a worker reports a skill check that fails for errors it did not make.
 const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that shows its errors on its own from your folder, and return it as command, exactly as you ran it, with passed false: Otto compares it with the commit your task started from, and only errors you added count. Never fix or hide errors that were there before in files that are not yours.";
@@ -199,12 +201,21 @@ impl Stage<'_> {
         // wrong: the fallback if the repair returns invalid ones.
         let mut rejected: Option<(Blueprint, String, bool)> = None;
         let mut session = None;
-        for call_key in ["task-list", "task-list-repair"] {
+        // Everything asked about an accepted plan belongs to that plan: a
+        // stopped run goes on with it instead of asking for another.
+        if let Some(saved) = self.kept(ACCEPTED).await? {
+            (accepted, session, planned) = serde_json::from_value(saved)?;
+        }
+        let first = accepted.is_none();
+        for call_key in ["task-list", "task-list-repair"]
+            .into_iter()
+            .filter(|_| first)
+        {
             let prompt = match &rejected {
                 None => base_prompt.clone(),
                 Some((draft, problems, _)) => {
                     let why = format!(
-                        "your blueprint for this run was checked and parts of it were rejected: {problems}"
+                        "your blueprint for this run was checked and parts of it were rejected: {problems}. Only when nothing of it can stay, return replace_all: true with the complete new tasks and checklist"
                     );
                     self.repair_prompt(draft, &why).await?
                 }
@@ -256,6 +267,10 @@ impl Stage<'_> {
             }
         }
         let valid = |tasks| valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos);
+        if first && accepted.is_some() {
+            self.mark(ACCEPTED, json!((&accepted, &session, &planned)))
+                .await?;
+        }
         let accepted = accepted.unwrap_or_default();
         let closed = Box::pin(self.close_gaps(accepted, session, &snap, valid));
         let Some((accepted, gaps)) = closed.await? else {
@@ -270,20 +285,7 @@ impl Stage<'_> {
             ..
         } = accepted;
         let stages = stages.unwrap_or_default();
-        if self.run.config.explore_on_miss
-            && !checklist.iter().any(|c| {
-                self.check(c.clone(), Vec::new(), 0)
-                    .is_some_and(|c| c.kind == CheckKind::Metric)
-            })
-        {
-            // A Resume or Retry asks again instead of replaying this plan.
-            for key in ["task-list", "task-list-repair"] {
-                self.mark(key, Value::Null).await?;
-            }
-            return Err(Error::Invalid(
-                "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
-            ));
-        }
+        self.need_target(&checklist).await?;
         let Some((checklist, extra_links)) = self.coverage(&tasks, checklist, &preset_rule).await?
         else {
             return Ok(None);
@@ -705,6 +707,26 @@ impl Stage<'_> {
         .filter(|c| crate::service::check_fields(c, true).is_ok())
     }
 
+    /// A Moonshot explores toward a metric check. Without one the plan goes,
+    /// with everything asked about it, so a Resume or Retry asks for another.
+    async fn need_target(&self, checklist: &[CheckDraft]) -> Result<()> {
+        let metric = |c: &CheckDraft| {
+            self.check(c.clone(), Vec::new(), 0)
+                .is_some_and(|c| c.kind == CheckKind::Metric)
+        };
+        if !self.run.config.explore_on_miss || checklist.iter().any(metric) {
+            return Ok(());
+        }
+        let plan = ["task-list", "task-list-repair", ACCEPTED];
+        for key in plan.into_iter().chain(super::gaps::TURNS) {
+            self.mark(key, Value::Null).await?;
+        }
+        self.forget_facts().await?;
+        Err(Error::Invalid(
+            "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
+        ))
+    }
+
     /// The plan reviewer's assignment, else the planner's.
     pub(super) fn plan_reviewer(&self) -> FlowRoleAssignment {
         let roles = &self.run.config.roles;
@@ -798,7 +820,7 @@ impl Stage<'_> {
     }
 
     /// Why the blueprint's checklist needs a repair turn, if it does.
-    fn checklist_problem(&self, checklist: &[CheckDraft]) -> Option<String> {
+    pub(super) fn checklist_problem(&self, checklist: &[CheckDraft]) -> Option<String> {
         let titled: Vec<_> = checklist
             .iter()
             .filter(|c| !c.title.trim().is_empty())

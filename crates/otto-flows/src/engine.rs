@@ -117,12 +117,13 @@ pub(crate) struct Report {
     /// A blueprint: what it depends on without knowing it.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) unknowns: Vec<gaps::Unknown>,
+    /// Its correction: `tasks` and `checklist` are the whole new lists.
+    pub(crate) replace_all: Option<bool>,
     /// The confirmed findings it leaves alone, and those of them whose
-    /// reason the plan reviewer refuses.
+    /// reason the plan reviewer refuses; none = it did not judge them.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) left_out: Vec<gaps::LeftOut>,
-    #[serde(deserialize_with = "null_as_default")]
-    pub(crate) refused: Vec<gaps::Refused>,
+    pub(crate) refused: Option<Vec<gaps::Refused>>,
 }
 
 /// A blueprint task: the task plus what its worker should know.

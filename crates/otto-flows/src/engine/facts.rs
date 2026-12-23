@@ -121,6 +121,30 @@ pub(crate) struct Fact {
     pub(crate) quote: String,
 }
 
+/// What a settings fact says when production sets nothing.
+const NOT_SET: [&str; 9] = [
+    "default applies",
+    "absent",
+    "not set",
+    "unset",
+    "not configured",
+    "not overridden",
+    "not present",
+    "no value",
+    "no row",
+];
+
+impl Fact {
+    /// Whether a settings fact gives a value read from production: not one a
+    /// file holds, and not that there is none.
+    fn production_value(&self) -> bool {
+        let text = self.fact.to_lowercase();
+        !self.quote.trim().is_empty()
+            && !tokens(&self.proof).any(|t| cited(t).is_some())
+            && !NOT_SET.iter().any(|words| text.contains(words))
+    }
+}
+
 /// A collector's answer to one question.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -190,6 +214,30 @@ impl Section {
 }
 
 impl Sheet {
+    /// Add what a second look found to its collector's section, whose room in
+    /// a prompt it shares. The same answers again change nothing.
+    fn join(&mut self, new: Section) {
+        let Some(old) = (self.sections.iter_mut()).find(|s| s.collector == new.collector) else {
+            self.sections.push(new);
+            return;
+        };
+        let known = |a: &SheetAnswer| old.answers.iter().any(|o| o.question == a.question);
+        if !new.answers.iter().all(known) {
+            old.dropped += new.dropped;
+        }
+        if new.facts() > 0 {
+            old.missing = None;
+        }
+        old.answers
+            .retain(|o| new.answers.iter().all(|a| a.question != o.question));
+        old.answers.extend(new.answers);
+        for conflict in new.conflicts {
+            if !old.conflicts.contains(&conflict) {
+                old.conflicts.push(conflict);
+            }
+        }
+    }
+
     /// The sheet as a prompt part; empty when no collector was asked.
     fn render(&self) -> String {
         if self.sections.is_empty() {
@@ -474,8 +522,10 @@ impl Stage<'_> {
             return Ok(None);
         };
         let sheet: Sheet = serde_json::from_value(saved)?;
-        let settings = |s: &Section| s.collector == "settings" && s.facts() > 0;
-        Ok(Some(sheet.sections.iter().any(settings)))
+        let mut settings = (sheet.sections.iter())
+            .filter(|s| s.collector == "settings")
+            .flat_map(|s| s.answers.iter().flat_map(|a| &a.facts));
+        Ok(Some(settings.any(Fact::production_value)))
     }
 
     /// What a turn that measures, or plans how to, does about them.
@@ -498,6 +548,15 @@ impl Stage<'_> {
     /// Whether the run has its facts collected.
     pub(super) fn collects_facts(&self) -> bool {
         (self.run.config.steps.iter()).any(|s| s.enabled && s.key == FACTS_STEP)
+    }
+
+    /// Forget the answers the collectors gave in this step.
+    pub(super) async fn forget_facts(&self) -> Result<()> {
+        for who in &COLLECTORS {
+            self.mark(&format!("{COLLECTOR}{}", who.key), Value::Null)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Ask the collectors once more, `asks` being the questions for each.
@@ -536,7 +595,9 @@ impl Stage<'_> {
             }
         }
         if !answers.is_empty() {
-            sheet.sections.extend(found);
+            for section in found {
+                sheet.join(section);
+            }
             self.service
                 .store
                 .change(&self.run.id, |snap, out| {

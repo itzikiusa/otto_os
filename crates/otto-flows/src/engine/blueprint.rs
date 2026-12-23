@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use otto_core::Result;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::gaps::{LeftOut, Unknown};
@@ -13,7 +13,8 @@ use super::{CheckDraft, PlannedTask, PresetLink, Report, Stage, StageChoices};
 use crate::token_opt::context_file;
 
 /// A blueprint as the planner wrote it.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub(super) struct Blueprint {
     pub(super) tasks: Vec<PlannedTask>,
     pub(super) checklist: Vec<CheckDraft>,
@@ -22,6 +23,8 @@ pub(super) struct Blueprint {
     pub(super) preset_checks: Vec<PresetLink>,
     pub(super) unknowns: Vec<Unknown>,
     pub(super) left_out: Vec<LeftOut>,
+    /// A correction that says it holds the whole new lists.
+    pub(super) replace_all: bool,
 }
 
 impl Blueprint {
@@ -34,28 +37,35 @@ impl Blueprint {
             preset_checks: report.preset_checks,
             unknowns: report.unknowns,
             left_out: report.left_out,
+            replace_all: report.replace_all == Some(true),
         }
     }
 
     /// This blueprint with `fix` in it. An entry of `fix` that names what it
-    /// replaces changes only the fields it gives; a list where none does is
-    /// the whole new list, unless the other list is missing.
+    /// replaces, or has its title, changes only the fields it gives; any other
+    /// is added. Nothing goes unless `fix` drops it or says it is the whole.
     pub(super) fn repaired(mut self, fix: Self) -> Result<Self> {
-        let (no_tasks, no_checks) = (fix.tasks.is_empty(), fix.checklist.is_empty());
         let dropped: Vec<usize> = (fix.tasks.iter().filter(|t| t.drop))
             .filter_map(|t| slot(t.replaces.as_ref()))
             .collect();
+        if fix.replace_all {
+            // An empty list is one it does not give.
+            if !fix.tasks.is_empty() {
+                self.tasks.clear();
+            }
+            if !fix.checklist.is_empty() {
+                self.checklist.clear();
+            }
+        }
         patch(
             &mut self.tasks,
             fix.tasks,
-            no_checks,
             |t| (t.replaces.as_ref(), &t.task.title),
             |_, _| {},
         )?;
         patch(
             &mut self.checklist,
             fix.checklist,
-            no_tasks,
             |c| (c.replaces.as_ref(), &c.title),
             |check, fix| {
                 // Another kind of check does not keep the old one's means.
@@ -137,17 +147,9 @@ fn overlay<T: Serialize + DeserializeOwned>(old: &T, fix: &T) -> Result<T> {
 fn patch<T: Serialize + DeserializeOwned>(
     list: &mut Vec<T>,
     fixes: Vec<T>,
-    partial: bool,
     names: impl Fn(&T) -> (Option<&Value>, &String),
     settle: impl Fn(&mut T, &T),
 ) -> Result<()> {
-    if fixes.is_empty() {
-        return Ok(());
-    }
-    if !partial && !fixes.iter().any(|f| names(f).0.is_some()) {
-        *list = fixes;
-        return Ok(());
-    }
     let known = list.len();
     for fix in fixes {
         let (replaces, title) = names(&fix);
@@ -194,7 +196,7 @@ impl Stage<'_> {
             "PLANNING ONLY — DO NOT edit, create, or delete any files. VALIDATION CORRECTION: {why}.\n\
              Repair only those parts. Everything you do not return stays as you wrote it, so do not plan again or repeat it. Return ONLY one JSON object: \
              {{tasks: [{{replaces: the 0-based index of the task, and only the fields that change}}], checklist: [{{replaces: the 0-based index of the check, and only the fields that change}}]}}. \
-             An entry without replaces is added, with all its fields; {{replaces, drop: true}} removes a task, whose work then belongs in another. A task's checks are indexes into the checklist, which keep their places. A check whose kind changes gives its command, metric or requests again.\n\
+             An entry without replaces is added, with all its fields, and never stands for the old list; {{replaces, drop: true}} removes a task, whose work then belongs in another. A task's checks are indexes into the checklist, which keep their places. A check whose kind changes gives its command, metric or requests again.\n\
              Task titles are non-empty, {paths}, no two tasks own overlapping files or subtrees, and the checklist has at least one check with a title. {path_rule}\nTasks: {tasks}\nChecklist: {checks}"
         ))
     }
@@ -270,11 +272,17 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_new_blueprint_still_replaces_the_old_one() {
-        let whole =
+    fn an_entry_that_replaces_nothing_is_added_unless_its_title_is_known() {
+        let more =
             json!({"tasks": [{"title": "T", "owned_files": ["t"]}], "checklist": [{"title": "K"}]});
+        let done = first().repaired(blueprint(more)).unwrap();
+        assert_eq!(
+            titles(&done),
+            (vec!["A", "B", "C", "T"], vec!["Lint", "Tests", "Docs", "K"])
+        );
+        let whole = json!({"replace_all": true, "tasks": [{"title": "T", "owned_files": ["t"]}]});
         let done = first().repaired(blueprint(whole)).unwrap();
-        assert_eq!(titles(&done), (vec!["T"], vec!["K"]));
+        assert_eq!(titles(&done), (vec!["T"], vec!["Lint", "Tests", "Docs"]));
         // Named by title, without the index and without the tasks.
         let short = json!({"checklist": [{"title": "Tests", "command": "test"}]});
         let done = first().repaired(blueprint(short)).unwrap();

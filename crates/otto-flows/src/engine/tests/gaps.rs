@@ -118,6 +118,7 @@ async fn an_unknown_nobody_can_look_up_is_a_risk() {
 /// A scan with four confirmed findings, then `plan` for the blueprint and
 /// `change` for its repair; `judge`: what the plan reviewer refuses.
 async fn planned_over_findings(
+    then: &[StepKind],
     plan: impl Fn(&dyn Fn(&str) -> String) -> Value + Send + Sync + 'static,
     judge: impl Fn(&str, usize) -> Value + Send + Sync + 'static,
     change: impl Fn(&dyn Fn(&str) -> String) -> Value + Send + Sync + 'static,
@@ -147,7 +148,7 @@ async fn planned_over_findings(
                     json!({"title": title, "severity": severity, "file_path": "a.txt", "line_start": 1,
                     "claim": format!("{title} costs {line} ms; production value unknown: x{line}"), "evidence": "a.txt"})
                 };
-                json!({"findings": [lead("Done", 1, "high"), lead("Loud", 2, "critical"), lead("Quiet", 3, "low")]})
+                json!({"findings": [lead("Done", 1, "high"), lead("Loud", 2, "critical"), lead("Quiet", 3, "minor")]})
             }
             AgentRole::Skeptic => {
                 let rows = extract_skeptic_findings(&turn.prompt);
@@ -156,17 +157,26 @@ async fn planned_over_findings(
                     let text = |key: &str| r[key].as_str().unwrap().to_string();
                     ids.insert(text("title"), text("id"));
                 }
-                json!({"verifications": rows.iter().map(|r| json!({"id": r["id"], "status": "verified", "note": "a.txt:1"})).collect::<Vec<_>>()})
+                let verdict = |r: &Value| match r["status"] == "fixed" {
+                    true => "reverified",
+                    false => "verified",
+                };
+                json!({"verifications": rows.iter().map(|r| json!({"id": r["id"], "status": verdict(r), "note": "a.txt:1"})).collect::<Vec<_>>()})
+            }
+            AgentRole::LensReviewer => json!({"summary": "read", "findings": []}),
+            AgentRole::Fixer => {
+                std::fs::write(turn.cwd.join("a.txt"), format!("{}\n", turn.label)).unwrap();
+                json!({"summary": "fixed"})
             }
             _ => json!({"summary": "done"}),
         }
     });
-    let steps = vec![
+    let mut steps = vec![
         step("perf_scan", StepKind::Scan),
         step("tasks", StepKind::TaskList),
-        step("verify_findings", StepKind::VerifyFindings),
-        step("summary", StepKind::FinalSummary),
     ];
+    let then = (then.iter()).map(|kind| step(json!(kind).as_str().unwrap(), *kind));
+    steps.extend(then.chain([step("summary", StepKind::FinalSummary)]));
     let (svc, _, fs) = setup(executor.clone()).await;
     let repo = fs.path().join("repo");
     fixture_repo(&repo).await;
@@ -186,7 +196,13 @@ fn fixing(id: &str) -> Value {
 #[tokio::test]
 async fn a_serious_finding_without_task_or_reason_goes_back_to_the_planner() {
     let (done, executor) = planned_over_findings(
-        |id| blueprint(json!({"tasks": fixing(&id("Done"))})),
+        &[StepKind::VerifyFindings],
+        |id| {
+            let mut tasks = fixing(&id("Done"));
+            // Naming a finding is not fixing it.
+            tasks[0]["notes"] = json!(format!("does not fix {}", id("Loud")));
+            blueprint(json!({ "tasks": tasks }))
+        },
         |prompt, _| {
             assert!(prompt.contains("another team owns it"));
             json!({"refused": []})
@@ -213,6 +229,7 @@ async fn a_serious_finding_without_task_or_reason_goes_back_to_the_planner() {
 #[tokio::test]
 async fn a_refused_reason_is_asked_again_once_and_then_told() {
     let (done, executor) = planned_over_findings(
+        &[StepKind::VerifyFindings],
         |id| {
             blueprint(json!({"tasks": fixing(&id("Done")),
                 "left_out": [{"finding": id("Loud"), "reason": "later", "gain": null}]}))
@@ -237,6 +254,7 @@ async fn a_refused_reason_is_asked_again_once_and_then_told() {
 #[tokio::test]
 async fn a_plan_that_fixes_every_serious_finding_is_not_asked_again() {
     let (_, executor) = planned_over_findings(
+        &[StepKind::VerifyFindings],
         |id| {
             let mut tasks = fixing(&id("Done"));
             tasks[0]["findings"] = json!([id("Done"), id("Loud")]);
@@ -247,4 +265,230 @@ async fn a_plan_that_fixes_every_serious_finding_is_not_asked_again() {
     )
     .await;
     assert_eq!(count_of(&executor, IS_CHANGE), 0);
+}
+
+/// A plan of five tasks and ten checks.
+fn wide() -> (Vec<Value>, Vec<Value>) {
+    let task = |n| json!({"title": format!("T{n}"), "description": "d", "owned_files": [format!("t{n}.txt")], "checks": [n]});
+    let check = |n| json!({"title": format!("C{n}"), "kind": "inspect"});
+    ((0..5).map(task).collect(), (0..10).map(check).collect())
+}
+
+fn added(findings: Value) -> (Value, Value) {
+    (
+        json!({"title": "New", "description": "d", "owned_files": ["new.txt"], "checks": [10], "findings": findings}),
+        json!({"title": "New holds", "kind": "inspect"}),
+    )
+}
+
+#[tokio::test]
+async fn what_a_correction_adds_leaves_the_rest_of_the_plan() {
+    let executor = MockFlowExecutor::new(|turn, _| {
+        let (tasks, mut checks) = wide();
+        let (task, check) = added(json!([]));
+        if turn.prompt.contains(IS_CHANGE) {
+            let same = json!({"title": "C9", "kind": "inspect"});
+            return json!({"tasks": [task], "checklist": [same, check]});
+        }
+        checks[9]["kind"] = json!("api");
+        match turn.prompt.contains(IS_PLAN) {
+            true => blueprint(json!({"tasks": tasks, "checklist": checks})),
+            false => json!({"summary": "done"}),
+        }
+    });
+    let done = finished(&executor, steps()[1..].to_vec()).await;
+    assert_eq!(count_of(&executor, IS_CHANGE), 1);
+    assert_eq!((done.tasks.len(), done.checks.len()), (6, 11));
+}
+
+#[tokio::test]
+async fn a_task_added_for_a_finding_leaves_the_rest_of_the_plan() {
+    let (done, _) = planned_over_findings(
+        &[StepKind::VerifyFindings],
+        |id| {
+            let (mut tasks, checks) = wide();
+            tasks[0]["findings"] = json!([id("Done")]);
+            blueprint(json!({"tasks": tasks, "checklist": checks}))
+        },
+        |_, _| unreachable!(),
+        |id| {
+            let (task, check) = added(json!([id("Loud")]));
+            json!({"tasks": [task], "checklist": [check]})
+        },
+    )
+    .await;
+    assert_eq!((done.tasks.len(), done.checks.len()), (6, 11));
+    assert_eq!(done.checks[10].task_ids, [done.tasks[5].id.clone()]);
+}
+
+/// A change that cannot be used leaves the plan as it was. What was found is
+/// told as its question: the summary can become a pull request's text.
+#[tokio::test]
+async fn a_fact_the_plan_did_not_take_in_is_told_as_its_question() {
+    let executor = MockFlowExecutor::new(|turn, _| {
+        if turn.prompt.contains("# Collector: production settings") {
+            return json!({"answers": [{"q": 1, "facts": [{"fact": "save.limit is 5150", "proof": "SELECT v FROM c", "quote": "5150"}]}]});
+        }
+        if turn.prompt.contains("FACT QUESTIONS") {
+            return json!({"collect": []});
+        }
+        if turn.prompt.contains(IS_CHANGE) {
+            // A check that Otto could not run.
+            return json!({"tasks": [{"replaces": 0, "title": "Cap it at 5150"}],
+                "checklist": [{"title": "Fast", "kind": "metric"}]});
+        }
+        match turn.prompt.contains(IS_PLAN) {
+            true => blueprint(json!({"unknowns": [
+                {"what": "The save limit", "needed_by": "Cap it", "collector": "settings", "question": "save.limit in production?"}]})),
+            false => json!({"summary": "done"}),
+        }
+    });
+    let done = finished(&executor, steps()).await;
+    assert_eq!(done.tasks[0].title, "Cap it");
+    let end = done.run.summary_markdown.unwrap();
+    assert!(end.contains("- save.limit in production?"), "{end}");
+    assert!(!end.contains("5150") && !end.contains("nobody"), "{end}");
+}
+
+#[tokio::test]
+async fn every_unknown_is_told() {
+    let executor = MockFlowExecutor::new(|turn, _| {
+        let unknowns: Vec<_> = (0..30)
+            .map(|n| json!({"what": format!("Value {n}.")}))
+            .collect();
+        match turn.prompt.contains(IS_PLAN) {
+            true => blueprint(json!({ "unknowns": unknowns })),
+            false => json!({"summary": "done"}),
+        }
+    });
+    let done = finished(&executor, steps()[1..].to_vec()).await;
+    let end = done.run.summary_markdown.unwrap();
+    assert!(
+        end.contains("- Value 23.") && end.contains("- Value 29."),
+        "{end}"
+    );
+}
+
+/// Stopped while the plan's gaps are closed, a run goes on with that plan:
+/// the answers it already has belong to it.
+#[tokio::test]
+async fn a_stop_while_closing_the_gaps_keeps_the_plan_they_are_for() {
+    let (plans, changes) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let executor = OutputExecutor::new(move |turn, n| {
+        let said = |value: Value| turn_output(turn, n, value.to_string());
+        let task = |title: &str| json!({"title": title, "description": "d", "owned_files": [format!("{title}.txt")], "checks": [0]});
+        if turn.prompt.contains("FACT QUESTIONS") {
+            return said(json!({"collect": [{"collector": "settings", "questions": ["first?"]}]}));
+        }
+        if turn.prompt.contains("# Collector: production settings") {
+            return said(
+                json!({"answers": [{"q": 1, "facts": [{"fact": "it is 50", "proof": "SELECT v FROM c", "quote": "50"}]}]}),
+            );
+        }
+        if turn.prompt.contains("parts of it were rejected") {
+            return said(json!({"checklist": [{"replaces": 0, "kind": "inspect"}]}));
+        }
+        if turn.prompt.contains(IS_CHANGE) {
+            if changes.fetch_add(1, Ordering::SeqCst) == 0 {
+                return AgentOutput {
+                    error: Some("You've hit your usage limit".into()),
+                    error_class: Some("usage_limit".into()),
+                    ..turn_output(turn, n, "")
+                };
+            }
+            return said(json!({"tasks": [{"replaces": 1, "title": "B at 50"}]}));
+        }
+        if turn.prompt.contains(IS_PLAN) {
+            let tasks = match plans.fetch_add(1, Ordering::SeqCst) {
+                0 => [task("A"), task("B")],
+                _ => [task("Y"), task("Z")],
+            };
+            return said(blueprint(json!({"tasks": tasks,
+                "checklist": [{"title": "Runs", "kind": "api"}],
+                "unknowns": [{"what": "The limit", "collector": "settings", "question": "limit?"}]})));
+        }
+        said(json!({"summary": "done"}))
+    });
+    let (svc, _, fs) = setup(executor).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let req = request(&repo, steps()[..2].to_vec(), json!({}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    until(&svc, &id, RunStatus::Paused).await;
+    super::planner_repos::resume(&svc, &id).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let titles: Vec<_> = done.tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["A", "B at 50"]);
+    // The second look joined its collector's section, once.
+    let sheet = svc.store.checkpoint(&id, crate::engine::facts::SHEET);
+    let sheet = sheet.await.unwrap().unwrap();
+    let sections = sheet["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 1, "{sheet}");
+    let asked: Vec<_> = (sections[0]["answers"].as_array().unwrap().iter())
+        .map(|a| a["question"].as_str().unwrap())
+        .collect();
+    assert_eq!(asked, ["first?", "limit?"]);
+}
+
+/// What an accepted reason leaves out is not fixed after all, and nobody is
+/// asked about it. Without a verdict, or with a no, it is fixed, and then the
+/// summary does not call it left out.
+#[tokio::test]
+async fn only_an_accepted_reason_keeps_a_finding_from_the_fix_rounds() {
+    let entry = |id: String| json!({"finding": id, "reason": "another team owns it"});
+    for (judged, fixed) in [("accepted", false), ("cut", true), ("refused", true)] {
+        let (done, _) = planned_over_findings(
+            &[StepKind::FixLoop],
+            move |id| {
+                blueprint(json!({"tasks": fixing(&id("Done")),
+                    "left_out": [entry(id("Loud")), entry(id("Quiet"))]}))
+            },
+            move |prompt, _| {
+                let ids = prompt.split("\"finding\":\"").skip(1);
+                let no = |rest: &str| json!({"finding": rest.split('"').next(), "why": "vague"});
+                match judged {
+                    "accepted" => json!({"refused": []}),
+                    "refused" => json!({"refused": ids.map(no).collect::<Vec<_>>()}),
+                    _ => json!({"summary": "The plan review reached its budget"}),
+                }
+            },
+            |_| json!({"tasks": []}),
+        )
+        .await;
+        let of = |title: &str| done.findings.iter().find(|f| f.title == title).unwrap();
+        for title in ["Loud", "Quiet"] {
+            let status = match fixed {
+                true => FindingStatus::Reverified,
+                false => FindingStatus::Verified,
+            };
+            assert_eq!(of(title).status, status, "{judged}: {title}");
+            let told = format!("- {title}: another team owns it");
+            let end = done.run.summary_markdown.as_deref().unwrap();
+            assert_eq!(end.contains(&told), !fixed, "{judged}: {end}");
+        }
+        assert_eq!(of("Done").status, FindingStatus::Reverified);
+        assert!(done.questions.is_empty(), "{:?}", done.questions);
+    }
+}
+
+#[tokio::test]
+async fn a_reason_nobody_judged_is_told_as_such() {
+    let (done, executor) = planned_over_findings(
+        &[StepKind::VerifyFindings],
+        |id| {
+            blueprint(json!({"tasks": fixing(&id("Done")),
+                "left_out": [{"finding": id("Loud"), "reason": "another team owns it"}]}))
+        },
+        |_, _| json!({"summary": "The plan review reached its budget"}),
+        |_| unreachable!(),
+    )
+    .await;
+    assert_eq!(count_of(&executor, IS_CHANGE), 0);
+    let told = "another team owns it The plan reviewer did not judge this.";
+    for text in [
+        done.steps[1].output_summary.as_deref().unwrap(),
+        done.run.summary_markdown.as_deref().unwrap(),
+    ] {
+        assert!(text.contains(told), "{text}");
+    }
 }
