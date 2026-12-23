@@ -11,9 +11,9 @@ use otto_core::{
     Error, Id, Result,
     agent_runtime::{
         ApprovalDecision, Attention, AttentionKind, AttentionVia, CreateRuntimeSessionReq,
-        OTTO_READS_META_KEY, OpenPeerReq, PROVIDER_SLUG_META_KEY, PromptFile, PromptImage,
-        RuntimeEventBody, RuntimeReplay, RuntimeSessionStatus, TurnItem, TurnItemKind,
-        TurnItemStatus, TurnTokenUsage,
+        FACT_COLLECTOR_META_KEY, OTTO_READS_META_KEY, OpenPeerReq, PROVIDER_SLUG_META_KEY,
+        PromptFile, PromptImage, RuntimeEventBody, RuntimeReplay, RuntimeSessionStatus, TurnItem,
+        TurnItemKind, TurnItemStatus, TurnTokenUsage,
     },
     cancel_signal::CancelSignal,
     event::Event,
@@ -47,6 +47,8 @@ pub struct FlowTurn {
     /// A read-only turn that gets Otto's governed tools, for reads only; the
     /// other read-only turns get none.
     pub otto_tools: bool,
+    /// A fact collector's turn: it answers from the folder, not from the web.
+    pub collects: bool,
     /// The git dirs of the repositories checked out in folders of `cwd`,
     /// which the agent sandbox lets the turn commit to. Empty when `cwd` is
     /// inside a repository itself.
@@ -280,6 +282,9 @@ impl RuntimeFlowExecutor {
         let mut meta = self.meta(&t.run, slug, t.read_only);
         if t.otto_tools {
             meta[OTTO_READS_META_KEY] = Value::Bool(true);
+        }
+        if t.collects {
+            meta[FACT_COLLECTOR_META_KEY] = Value::Bool(true);
         }
         meta
     }
@@ -519,6 +524,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                     && session.cwd == t.cwd.to_string_lossy()
                     && session.meta_flag("read_only") == t.read_only
                     && session.meta_flag(OTTO_READS_META_KEY) == t.otto_tools
+                    && session.meta_flag(FACT_COLLECTOR_META_KEY) == t.collects
                     && session
                         .meta
                         .as_ref()

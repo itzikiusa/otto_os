@@ -513,11 +513,13 @@ async fn an_otto_reads_thread_gets_the_otto_server_only() {
         assert!(denied.contains(tool), "{denied}");
     }
 
-    for reads in [true, false] {
+    for (reads, collects) in [(true, true), (false, true), (false, false)] {
         let mut codex = spec("codex", &["app-server"]);
+        let mut thread = of("codex", reads);
+        thread.meta["fact_collector"] = json!(collects);
         mgr.prepare_runtime_spawn(
             &ws,
-            &of("codex", reads),
+            &thread,
             &mut codex,
             Vec::new(),
             RuntimeMcpDelivery::Launcher,
@@ -525,7 +527,9 @@ async fn an_otto_reads_thread_gets_the_otto_server_only() {
         .await
         .unwrap();
         let has = |part: &str| codex.args.iter().any(|a| a.contains(part));
-        assert!(has("mcp_servers={}") && has(r#"web_search="disabled""#));
+        assert!(has("mcp_servers={}"));
+        // Only a flow's fact collector loses Codex's web index too.
+        assert_eq!(has(r#"web_search="disabled""#), collects);
         assert!(
             !has("mcp_servers.otto") && !has("theirs"),
             "{reads}: {:?}",

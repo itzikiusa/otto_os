@@ -1456,6 +1456,11 @@ pub const PROVIDER_SLUG_META_KEY: &str = "provider_slug";
 /// route outside a fact collector's fixed list.
 pub const OTTO_READS_META_KEY: &str = "otto_reads";
 
+/// Server-owned session meta: a flow's fact collector. It answers from the
+/// folder it is given, so Codex gets no web search for it, not even in its
+/// cached index.
+pub const FACT_COLLECTOR_META_KEY: &str = "fact_collector";
+
 impl RuntimeSession {
     /// A boolean flag in [`Self::meta`] (`read_only`, …); absent = false.
     pub fn meta_flag(&self, key: &str) -> bool {

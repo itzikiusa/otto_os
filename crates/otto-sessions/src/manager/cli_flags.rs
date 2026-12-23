@@ -271,11 +271,15 @@ pub(super) fn read_only_args(provider: &str, meta: &serde_json::Value) -> Vec<St
             args
         }
         "codex" => {
-            // Without `--search` Codex still searches its cached web index.
-            let mut args = vec!["-c", r#"web_search="disabled""#];
+            let mut args = Vec::new();
             if untrusted {
                 // No project docs, and none of the user's own MCP servers either.
                 args.extend(["-c", "project_doc_max_bytes=0", "-c", "mcp_servers={}"]);
+            }
+            let collects = otto_core::agent_runtime::FACT_COLLECTOR_META_KEY;
+            if meta.get(collects).and_then(|v| v.as_bool()) == Some(true) {
+                // Without `--search` Codex still searches its cached web index.
+                args.extend(["-c", r#"web_search="disabled""#]);
             }
             args.into_iter().map(String::from).collect()
         }
