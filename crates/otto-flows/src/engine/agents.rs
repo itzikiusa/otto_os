@@ -1164,6 +1164,18 @@ impl Stage<'_> {
             }
             }
         };
+        // An answer that came as the turn ended still counts.
+        while let Ok(event) = rx.try_recv() {
+            if let AgentProgress::Answered {
+                request,
+                allowed,
+                by,
+            } = event
+            {
+                self.permission_answered(agent, &request, allowed, by.as_deref())
+                    .await;
+            }
+        }
         // A decision nobody waits for any more ends with its turn.
         decider_cancel.cancel();
         drop(to_decide);
