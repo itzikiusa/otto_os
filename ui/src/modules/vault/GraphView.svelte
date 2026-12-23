@@ -1396,8 +1396,8 @@
     <div class="panel-body">
       <input
         dir="ltr"
-        class="filter"
-        type="text"
+        class="input"
+        type="search"
         placeholder="Filter titles… (Enter fits matches)"
         aria-label="Filter titles"
         bind:value={filter}
@@ -1451,8 +1451,8 @@
       {/if}
       <div class="typeahead">
         <input dir="auto"
-          class="filter"
-          type="text"
+          class="input"
+          type="search"
           placeholder="Anchor on a note…"
           aria-label="Anchor on a note"
           bind:value={anchorQuery}
@@ -1477,7 +1477,7 @@
           {/if}
         </div>
         {#if serviceFacets.length > 8}
-          <input dir="auto" class="filter" type="text" placeholder="Find service…" aria-label="Find service" bind:value={svcQuery} />
+          <input dir="auto" class="input" type="search" placeholder="Find service…" aria-label="Find service" bind:value={svcQuery} />
         {/if}
         <div class="facets">
           {#each svcShown as f (f.label)}
@@ -1526,7 +1526,7 @@
           {/if}
         </div>
         {#if tagFacets.length > 8}
-          <input dir="auto" class="filter" type="text" placeholder="Find tag…" aria-label="Find tag" bind:value={tagQuery} />
+          <input dir="auto" class="input" type="search" placeholder="Find tag…" aria-label="Find tag" bind:value={tagQuery} />
         {/if}
         <div class="facets">
           {#each tagShown as f (f.label)}
@@ -1645,9 +1645,7 @@
   .match-bar { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); color: var(--text-dim); padding-block: 2px; }
   .graph-error-bar { position: absolute; top: 8px; inset-inline-start: 10px; max-width: calc(100% - 20px); z-index: 3; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-m); box-shadow: var(--shadow-card); }
   .panel-body { padding-block: 10px 12px; padding-inline: 16px; font-size: var(--fs-xs); display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-  .panel-body > * { flex-shrink: 0; }
-  .filter { width: 100%; padding: 4px 6px; font-size: var(--fs-xs); background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-s); color: var(--text); }
-  .sec { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim); position: sticky; top: 0; z-index: 1; padding-block: 2px; background: var(--surface); }
+  .panel-body > * { flex-shrink: 0; }  .sec { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: var(--fs-xs); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-dim); position: sticky; top: 0; z-index: 1; padding-block: 2px; background: var(--surface); }
   .sec.sub { margin-top: 8px; opacity: 0.85; }
   .link { padding: 0; border: none; background: none; color: var(--accent-text); font-size: var(--fs-xs); letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer; }
   .hint { color: var(--text-dim); font-size: var(--fs-xs); line-height: 1.35; }

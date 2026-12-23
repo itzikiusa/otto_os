@@ -1,15 +1,15 @@
 <script lang="ts">
-  import { VAULT_INT_FMT } from './graphTruncation'; import { formatNumber } from '../../lib/intlCache';
-  // The note pane: breadcrumb + edit⇄split⇄read toggle, CodeMirror markdown
-  // editor (autosave + wikilink completion + md-assist bar) and sanitized
-  // reading view (wikilink nav, interactive checklists, lightbox zoom, note
-  // embeds, diagrams, callouts, heading/code copy).
+  // The note: CodeMirror markdown editor (autosave + wikilink completion +
+  // md-assist bar) and sanitized reading view (wikilink nav, interactive
+  // checklists, lightbox zoom, note embeds, diagrams, callouts, heading/code
+  // copy). Reading, the facts line sits under the title, the notes that link
+  // here close the page and the outline stands in the margin. Its toolbar is
+  // the row above (NoteBar), which switches the view through `switchMode`.
   import { onDestroy, untrack } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import type { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
-  import { buildHistoryMenuItems, cacheNoteHtml, getCachedNoteHtml, hasCachedNoteHtml, runVaultCompletions } from './noteViewHelpers';
+  import { cacheNoteHtml, getCachedNoteHtml, hasCachedNoteHtml, runVaultCompletions } from './noteViewHelpers';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Lightbox from '../../lib/components/Lightbox.svelte';
@@ -20,21 +20,27 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import { copyWithToast } from '../../lib/clipboard';
   import { loadErrorText } from '../../lib/loadError';
   import { passages } from './passages.svelte';
   import { scrollBehavior } from '../../lib/motion';
   import { renderNote, resolverFrom, slugifyHeading, stripFrontmatter } from '../../lib/render/markdown';
   import { plainPreview, rendersOffThread } from './noteRenderPlan';
   import { renderNoteOffThread } from './noteRenderAsync';
-  import StructuredNote from './StructuredNote.svelte';
+  import { drawnTitle, hasFacts, noteFacts, splitAfterTitle } from './noteFacts';
+  import { noteCard } from './noteCard.svelte';
+  import { openNoteKey } from './noteMenus';
+  import NoteFactsLine from './NoteFactsLine.svelte';
+  import NoteFoot from './NoteFoot.svelte';
   import LinkPreview from './LinkPreview.svelte';
   import AttachmentBar from './AttachmentBar.svelte';
   const VaultMarkdownBarLazy = lazyComponent(() => import('./VaultMarkdownBar.svelte'));
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const NoteConflictModal = lazyComponent(() => import('./NoteConflictModal.svelte'));
+  const StructuredLazy = lazyComponent(() => import('./StructuredNote.svelte'));
+  const LiveContextLazy = lazyComponent(() => import('./LiveContext.svelte'));
+  const BacklinksLazy = lazyComponent(() => import('./NoteBacklinks.svelte'));
+  const MarginLazy = lazyComponent(() => import('./NoteMargin.svelte'));
   import { fileTarget } from './attachmentUpload';
   import { linkPreview } from './previewStore.svelte';
   import { structuredModel } from './structuredNote';
@@ -48,7 +54,6 @@
     hydrateDiagrams,
     hydrateNoteEmbeds,
     hydrateNoteImages,
-    readingStats,
     restoreNoteScrollRatio,
     toggleMarkdownTask,
     trackActiveHeading,
@@ -57,34 +62,21 @@
   import { shouldIgnoreVaultShortcut } from './vaultShortcuts';
   import { ottoRefMarkedExtension, parseOttoRef, upgradeOttoRefsInDom } from './ottoRefs';
   import { hydrateOttoTransclusions } from './ottoTransclusions';
-  import CreateStoryFromNoteButton from './CreateStoryFromNoteButton.svelte';
   import './ottoRefs.css';
   const ottoRefExt = ottoRefMarkedExtension();
 
   interface Props {
     refineShown: boolean;
     ontogglerefine: () => void;
-    onbacklinks: () => void;
+    /** Every outgoing link, in Details. */
+    onalllinks: () => void;
   }
-  let { refineShown, ontogglerefine, onbacklinks }: Props = $props();
+  let { refineShown, ontogglerefine, onalllinks }: Props = $props();
 
   const noAssetUrl = (): null => null;
   function hydrateImages(root: ParentNode): () => void {
     return vault.current ? hydrateNoteImages(root, vault.wsId, vault.current.id) : () => {};
   }
-
-  // -- brief "Saved" confirmation ----------------------------------------------
-  let savedFlash = $state(false);
-  let savedFlashTimer: ReturnType<typeof setTimeout> | null = null;
-  $effect(() => {
-    const ts = vault.lastSavedAt;
-    if (!ts) return;
-    untrack(() => {
-      savedFlash = true;
-      if (savedFlashTimer) clearTimeout(savedFlashTimer);
-      savedFlashTimer = setTimeout(() => { savedFlash = false; savedFlashTimer = null; }, 2200);
-    });
-  });
 
   // -- disk conflict compare modal ---------------------------------------------
   let compareOpen = $state(false);
@@ -156,7 +148,6 @@
   onDestroy(() => {
     splitRenderSeq++;
     if (splitTimer) clearTimeout(splitTimer);
-    if (savedFlashTimer) clearTimeout(savedFlashTimer);
     if (compTimer) clearTimeout(compTimer);
     compAbort?.abort(); revokeLightbox();
   });
@@ -265,7 +256,7 @@
   });
 
   $effect(() => {
-    void rendered;
+    void body;
     const host = readEl;
     const path = vault.notePath ?? '';
     if (!host) return;
@@ -324,7 +315,7 @@
 
   $effect(() => {
     const match = vault.pendingMatch;
-    void rendered;
+    void body;
     const finalReady = isFinalRender;
     const mode = vault.viewMode;
     if (!match || match.path !== vault.notePath) return;
@@ -495,7 +486,7 @@
   }
 
   $effect(() => {
-    void rendered;
+    void body;
     const host = readEl;
     if (!host || !vault.current) return;
     const wsId = vault.wsId, vaultId = vault.current.id, currentPath = vault.notePath ?? '';
@@ -504,7 +495,7 @@
 
   // -- diagram blocks: lazy-import mermaid / D2 only when diagrams exist --------
   $effect(() => {
-    void rendered;
+    void body;
     const dark = ui.resolvedScheme === 'dark';
     const host = readEl;
     if (!host) return;
@@ -535,7 +526,7 @@
   }
 
   let pendingScroll = $state.raw<{ key: string; mode: VaultNoteViewMode; ratio: number } | null>(null);
-  function switchMode(next: VaultNoteViewMode): void {
+  export function switchMode(next: VaultNoteViewMode): void {
     const prev = vault.viewMode;
     if (prev === next) return;
     const source = prev === 'split' && next === 'read' ? 'read' : prev;
@@ -562,88 +553,20 @@
     }
   }
 
-  function openHistoryMenu(e: MouseEvent, dir: 'back' | 'forward'): void {
-    e.preventDefault();
-    const stack = dir === 'back' ? vault.backStack : vault.forwardStack;
-    if (stack.length === 0) return;
-    const items = buildHistoryMenuItems(stack, (i) => void (dir === 'back' ? vault.navigateBackTo(i) : vault.navigateForwardTo(i)));
-    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'start' });
-  }
-
-  function copyNoteWikilink(): void {
-    if (!vault.notePath) return;
-    const link = `[[${vault.notePath.replace(/\.md$/i, '')}]]`;
-    void copyWithToast(link, 'wikilink');
-  }
-
-  function openCrumbMenu(e: MouseEvent): void {
-    if (!vault.notePath) return;
-    e.preventDefault();
-    const path = vault.notePath;
-    ctxMenu.show(e, [
-      { label: 'Copy wikilink', icon: 'link', action: () => void copyWithToast(`[[${path.replace(/\.md$/i, '')}]]`, 'wikilink') },
-      { label: 'Copy path', icon: 'copy', action: () => void copyWithToast(path, 'path') },
-      { label: 'Reveal in files', icon: 'folder', action: () => void vault.revealInTree(path) },
-    ]);
-  }
-
-  const crumb = $derived((vault.notePath ?? '').split('/'));
-  const noteText = $derived(vault.editing ? vault.draft : (vault.note?.raw ?? ''));
-  const stats = $derived(readingStats(noteText));
-  const vaultCounts = $derived(`${VAULT_INT_FMT.format(vault.status?.notes ?? vault.current?.notes ?? 0)} notes · ${VAULT_INT_FMT.format(vault.status?.links ?? vault.current?.links ?? 0)} links`);
-  const unresolved = $derived(vault.status?.unresolved ?? 0);
-  const statsTitle = $derived(`${VAULT_INT_FMT.format(stats.words)} words · ~${stats.minutes} min read · ${VAULT_INT_FMT.format(noteText.length)} chars · ${vaultCounts}${unresolved ? ` · ${VAULT_INT_FMT.format(unresolved)} unresolved` : ''}`);
-  const STRUCTURED_KEY = 'otto.vault.structuredView';
-  let structuredOn = $state((() => { try { return localStorage.getItem(STRUCTURED_KEY) !== 'off'; } catch { return true; } })());
-  const structured = $derived(vault.note && vault.viewMode === 'read' ? structuredModel(vault.note) : null);
-  function toggleStructured(): void {
-    structuredOn = !structuredOn;
-    try { localStorage.setItem(STRUCTURED_KEY, structuredOn ? 'on' : 'off'); } catch { /* private window */ }
-  }
-  const plainNoteTags = $derived(
-    vault.note && (!structured || !structuredOn) ? vault.note.meta.tags : [],
-  );
-  function openMoreNoteActions(e: MouseEvent): void {
-    const items: MenuItem[] = [
-      ...(structured ? [{ label: structuredOn ? 'Hide structured panels' : 'Show structured panels', icon: 'layout' as const, action: toggleStructured }] : []),
-      { label: 'Backlinks', icon: 'link', hint: VAULT_INT_FMT.format(vault.backlinksTotal), action: onbacklinks },
-      { label: 'Note edit history', icon: 'clock', action: () => void vault.openHistory(vault.notePath ?? '') },
-      { label: refineShown ? 'Hide Refine with Otto' : 'Refine with Otto', icon: 'sparkle', action: ontogglerefine },
-    ];
-    ctxMenu.showAt(e.currentTarget as HTMLElement, items, { align: 'end' });
-  }
+  // -- the reading page around the note's text -------------------------------------
+  const reading = $derived(vault.viewMode === 'read');
+  const structured = $derived(vault.note && reading ? structuredModel(vault.note) : null);
+  const facts = $derived(vault.note && reading ? noteFacts(vault.note.meta, structured) : null);
+  const cardOpen = $derived(!!structured && noteCard.isOpen(openNoteKey()));
+  // Reading, the title is cut from the text so the facts line can follow it.
+  const ownTitle = $derived(vault.note && reading ? drawnTitle(vault.note.meta) : '');
+  const body = $derived(reading && !ownTitle ? splitAfterTitle(rendered) : { title: '', rest: rendered });
 </script>
 
 <svelte:window onkeydown={onKeydown} />
 
 {#if vault.note}
   <div class="note-view">
-    <header>
-      <div class="nav-group">
-        <button type="button" class="icon-btn nav-action" aria-label="Back" title="Back (⌘[ · right-click for history)" disabled={!vault.canGoBack} onclick={() => void vault.navigateBack()} oncontextmenu={(e) => openHistoryMenu(e, 'back')} data-testid="vault-nav-back"><Icon name="chevronLeft" size={13} /></button>
-        <button type="button" class="icon-btn nav-action" aria-label="Forward" title="Forward (⌘] · right-click for history)" disabled={!vault.canGoForward} onclick={() => void vault.navigateForward()} oncontextmenu={(e) => openHistoryMenu(e, 'forward')} data-testid="vault-nav-forward"><Icon name="chevronRight" size={13} /></button>
-      </div>
-      <nav class="crumbs" aria-label="Note path" title={vault.notePath ?? ''} oncontextmenu={openCrumbMenu}>
-        {#each crumb as part, i (i)}
-          {#if i < crumb.length - 1}<button type="button" class="c dim crumb-btn" title="Reveal folder in files" onclick={() => void vault.revealInTree(crumb.slice(0, i + 1).join('/'))}>{part}</button><span class="sep">/</span>{:else}<button type="button" class="c crumb-btn" title="Reveal note in files (right-click to copy wikilink)" onclick={() => vault.notePath && void vault.revealInTree(vault.notePath)}>{part.replace(/\.md$/i, '')}</button>{/if}
-        {/each}
-        <button type="button" class="icon-btn nav-action" aria-label="Copy wikilink" title={`Copy [[${(vault.notePath ?? '').replace(/\.md$/i, '')}]]`} onclick={copyNoteWikilink}><Icon name="link" size={12} /></button>
-      </nav>
-      <div class="actions">
-        <span class="read-stats num" title={statsTitle}>{stats.label}<span class="char-count">{' · '}{formatNumber(noteText.length)} chars</span></span>
-        {#if vault.saving}<span class="save-state" use:announceShown={'Saving…'}>Saving…</span>
-        {:else if vault.dirty && !vault.saveError}<button type="button" class="btn small ghost" title="Save now (⌘S)" onclick={() => void vault.saveNow()}>Unsaved</button>
-        {:else if savedFlash && !vault.saveError}<span class="save-state ok">Saved</span>{/if}
-        {#if vault.current && vault.notePath}<CreateStoryFromNoteButton vaultId={vault.current.id} notePath={vault.notePath} raw={vault.draft} metaTitle={vault.note.meta.title} />{/if}
-        <button type="button" class="icon-btn nav-action" title="More note actions" aria-label="More note actions" aria-haspopup="menu" onclick={openMoreNoteActions}><Icon name="more" size={14} /></button>
-        <div class="segmented view-seg" role="group" aria-label="Note view mode" data-testid="vault-view-mode">
-          <button type="button" class:active={vault.viewMode === 'edit'} aria-pressed={vault.viewMode === 'edit'} title="Edit (⌘E)" onclick={() => switchMode('edit')}>Edit</button>
-          <button type="button" class:active={vault.viewMode === 'split'} aria-pressed={vault.viewMode === 'split'} title="Split edit and preview" onclick={() => switchMode('split')}>Split</button>
-          <button type="button" class:active={vault.viewMode === 'read'} aria-pressed={vault.viewMode === 'read'} title="Read (⌘E)" onclick={() => switchMode('read')}>Read</button>
-        </div>
-      </div>
-    </header>
-
     {#if vault.saveError && !vault.conflict && !vault.saving}
       <LoadState what="the note" errorTitle="Couldn’t save the note" variant="compact" error={vault.saveError} empty onretry={() => void vault.saveNow()} />
     {/if}
@@ -670,18 +593,37 @@
         <PaneDivider bind:width={splitEditorW} storageKey="otto.vault.splitW" label="Resize editor and preview" min={260} max={splitMax} defaultWidth={520} />
       {/if}
       {#if vault.viewMode === 'read' || vault.viewMode === 'split'}
-        <div class="read md-body" bind:this={readEl} {@attach attachReadSurface}>
-          {#if structured && structuredOn && vault.note}<StructuredNote model={structured} note={vault.note} />{/if}
-          {#if plainNoteTags.length > 0}
-            <div class="fm-tags" aria-label="Note tags">{#each plainNoteTags as t (t)}<button type="button" class="tag-action" onclick={() => vault.searchTag(t)}><Badge tone="accent" label={`#${t}`} /></button>{/each}</div>
-          {/if}
-          {#if renderTimedOut !== null && renderTimedOut === renderKey}
-            <div class="render-timeout" use:announceShown={'Rendering this note timed out; showing plain text.'}><span>Rendering this note timed out · showing plain text.</span><button type="button" class="btn small" onclick={retryRender}>Render again</button></div>
-          {/if}
-          {@html rendered}
+        <div class="read" bind:this={readEl} {@attach attachReadSurface}>
+          <div class="page">
+            <article class="md-body" class:titled={!!ownTitle}>
+              {#if ownTitle}<h1 dir="auto" data-note-chrome>{ownTitle}</h1>{/if}
+              {@html body.title}
+              {#if facts && hasFacts(facts)}<NoteFactsLine {facts} {cardOpen} oncard={() => noteCard.flip(openNoteKey())} />{/if}
+              {#if structured && vault.note}
+                {#if cardOpen}<LazyMount lazy={StructuredLazy} what="the full card" variant="compact" props={{ model: structured, note: vault.note }} />{/if}
+                <!-- Quiet while the card is closed: a placeholder here would push the text down and back. -->
+                <div data-note-chrome><LazyMount lazy={LiveContextLazy} what="live context" quiet={!cardOpen} variant="compact" props={{ hints: structured.hints, wsId: vault.wsId, quiet: !cardOpen }} /></div>
+              {/if}
+              {#if !reading && vault.note.meta.tags.length > 0}
+                <div class="fm-tags" aria-label="Note tags">{#each [...new Set(vault.note.meta.tags)] as t (t)}<button type="button" class="tag-action" onclick={() => vault.searchTag(t)}><Badge tone="accent" label={`#${t}`} /></button>{/each}</div>
+              {/if}
+              {#if renderTimedOut !== null && renderTimedOut === renderKey}
+                <div class="render-timeout" use:announceShown={'Rendering this note timed out; showing plain text.'}><span>Rendering this note timed out · showing plain text.</span><button type="button" class="btn small" onclick={retryRender}>Render again</button></div>
+              {/if}
+              {@html body.rest}
+              {#if reading}
+                <div data-note-chrome><LazyMount lazy={BacklinksLazy} what="the notes that link here" variant="compact" /></div>
+                <NoteFoot />
+              {/if}
+            </article>
+            {#if reading}
+              <aside class="margin" data-note-chrome aria-label="Beside the note"><LazyMount lazy={MarginLazy} what="the outline" variant="compact" props={{ refineShown, onrefine: ontogglerefine, onalllinks }} /></aside>
+            {/if}
+          </div>
         </div>
       {/if}
     </div>
+    {#if !reading}<NoteFoot bar />{/if}
     <LinkPreview />
   </div>
 {/if}
@@ -690,28 +632,6 @@
 
 <style>
   .note-view { display: flex; flex-direction: column; min-height: 0; height: 100%; }
-  header { display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-block-end: 1px solid var(--separator); background: var(--surface); gap: 8px; flex-wrap: wrap; container-type: inline-size; }
-  .nav-group { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
-  .crumbs { display: flex; align-items: center; gap: 4px; min-width: 110px; flex: 1; font-size: var(--fs-s); overflow: hidden; white-space: nowrap; }
-  .c { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .c.dim { flex-shrink: 100; min-width: 1.5em; }
-  .crumb-btn { background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: start; }
-  .crumb-btn:not(.dim) { font-size: var(--fs-xl); font-weight: 600; }
-  .crumb-btn:hover { color: var(--accent-text); text-decoration: underline; }
-  .sep, .actions { flex-shrink: 0; }
-  .c.dim, .sep { color: var(--text-dim); }
-  .actions { display: flex; align-items: center; gap: 8px; }
-  .read-stats { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
-  .save-state { font-size: var(--fs-xs); color: var(--text-dim); }
-  .save-state.ok { color: var(--success); }
-  @container (max-width: 640px) { .char-count { display: none; } }
-  @container (max-width: 400px) { .read-stats { display: none; } }
-  @media (pointer: coarse), (max-width: 640px) {
-    .nav-action { min-block-size: var(--hit-min); min-inline-size: var(--hit-min); }
-  }
-  .view-seg { flex-shrink: 0; }
-  .view-seg > button[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-text); }
-  .read :global(h1) { font-size: var(--fs-xl); font-weight: 600; }
   .conflict {
     display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 14px 0; padding: 8px 12px;
     border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent); background: var(--warning-soft);
@@ -719,23 +639,33 @@
   }
   .note-body { flex: 1; min-height: 0; display: flex; container-type: inline-size; }
   .note-body.split > .editor-wrap { flex: 0 0 auto; max-width: 75%; }
-  .note-body.split > .read { flex: 1 1 0; max-width: none; margin: 0; }
+  .note-body.split > .read { flex: 1 1 0; }
+  .note-body.split .page { padding: 12px 14px 36px; }
   .note-body.split.narrow { flex-direction: column; }
   .note-body.split.narrow > .editor-wrap { width: 100%; max-width: 100%; flex: 1 1 50%; border-block-end: 1px solid var(--border); }
-  .note-body.split.narrow > .read { flex: 1 1 50%; padding: 12px 14px 36px; }
+  .note-body.split.narrow > .read { flex: 1 1 50%; }
   @container (max-width: 600px) {
     .note-body.split { flex-direction: column; }
     .note-body.split > .editor-wrap { width: 100% !important; max-width: 100%; flex: 1 1 50%; border-block-end: 1px solid var(--border); }
-    .note-body.split > .read { flex: 1 1 50%; padding: 12px 14px 36px; }
+    .note-body.split > .read { flex: 1 1 50%; }
     .note-body.split > :global(.pane-divider) { display: none; }
   }
   .editor-wrap { flex: 1; min-height: 0; min-width: 0; display: flex; }
   .editor-wrap.hidden-pane { display: none; }
   .editor-wrap > :global(*) { flex: 1; min-width: 0; }
-  .read {
-    flex: 1; min-height: 0; min-width: 0; overflow-y: auto; padding: 18px 24px 60px;
-    --read-col: 72ch; max-inline-size: calc(var(--read-col) + 48px); inline-size: 100%; margin-inline: auto; line-height: 1.6;
-  }
+  .read { flex: 1; min-height: 0; min-width: 0; overflow-y: auto; }
+  .page { display: flex; justify-content: center; gap: 40px; padding: 32px 32px 40px; }
+  article { flex: 0 1 560px; min-inline-size: 0; font-size: var(--fs-l); line-height: 1.65; }
+  .note-body.split article { flex: 1 1 auto; max-inline-size: 72ch; }
+  .margin { flex: 0 0 150px; min-inline-size: 0; align-self: flex-start; position: sticky; inset-block-start: 32px; max-block-size: calc(100vh - 200px); overflow-y: auto; }
+  @container (max-width: 760px) { .margin { display: none; } }
+  @container (max-width: 480px) { .page { padding: 16px 16px 32px; } }
+  .read :global(h1) { font-size: var(--fs-hero); font-weight: 600; line-height: 1.2; letter-spacing: -0.01em; }
+  .read :global(h2) { font-size: var(--fs-xl); margin: 24px 0 6px; }
+  /* Under the note's own title, its top headings are sections. */
+  .titled > :global(h1:not([data-note-chrome])) { font-size: var(--fs-xl); letter-spacing: normal; margin: 24px 0 6px; }
+  .read :global(h3) { font-size: var(--fs-l); font-weight: 600; margin: 20px 0 6px; }
+  .read :global(div.note-embed h1), .read :global(div.note-embed h2) { font-size: var(--fs-l); }
   .fm-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
   .tag-action { min-inline-size: 0; padding: 0; border: 0; background: none; cursor: pointer; }
   .tag-action:hover { filter: brightness(1.08); }
@@ -747,7 +677,7 @@
   .read :global(pre.note-plain) { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-s); color: var(--text-dim); background: none; margin: 0; }
   .read :global(a.internal-link) { color: var(--accent-text); cursor: pointer; text-decoration: none; border-bottom: 1px solid transparent; }
   .read :global(a.internal-link:hover) { border-bottom-color: currentColor; }
-  .read :global(a.internal-link.unresolved) { border-bottom: 1px dashed currentColor; }
+  .read :global(a.internal-link.unresolved) { color: var(--danger); border-bottom: 1px dashed currentColor; }
   .read :global(span.tag) { background: var(--accent-soft); color: var(--accent-text); border-radius: 999px; padding: 1px 8px; font-size: var(--fs-xs); cursor: pointer; }
   .read :global(input[type='checkbox'][data-vault-task-idx]) { cursor: pointer; accent-color: var(--accent-solid); }
   .read :global(.h-copy-btn) {
