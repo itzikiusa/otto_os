@@ -3545,12 +3545,25 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | POST /workspaces/{wid}/api-client/collections | ws editor | `UpsertApiCollectionReq` | `ApiCollection`. 400 when `parent_id` does not exist; 403 without `ws editor` in the parent's workspace (the new folder is filed there) |
 | PATCH /workspaces/{wid}/api-client/collections/{id} | ws editor | `UpsertApiCollectionReq` | `ApiCollection`. When `parent_id` changes: 400 if it does not exist (403 without `ws editor` in its workspace), is the collection itself, or is one of its descendants (a cycle); an unchanged `parent_id` is not re-checked |
 | DELETE /workspaces/{wid}/api-client/collections/{id} | ws editor | — | 204 |
-| GET /workspaces/{wid}/api-client/collections/{id}/openapi | ws viewer | — | export the collection as OpenAPI |
+| GET /workspaces/{wid}/api-client/collections/{id}/openapi | ws viewer | — | export the collection as OpenAPI. One read from a repository answers its whole stored document: an operation nobody edited exactly as stored, the person's edits written in, a route that left the code `deprecated`, requests the person added in the plain form |
+| GET /workspaces/{wid}/api-client/repo/collections | ws viewer | — | `RepoLink[]` — the collections read from a repository, in every workspace the caller reads |
+| GET /workspaces/{wid}/api-client/repo/jobs | ws viewer | — | `RepoJob[]` — the CALLER's readings of repositories, newest first, without `review`. Kept in daemon memory (finished ones ≤ 4 h, ≤ 12 per person); a restart forgets them and nothing was made |
+| POST /workspaces/{wid}/api-client/repo/jobs | ws editor | `{repo_id}`, `{path}` or `{collection_id}` (exactly one) | `RepoJob` at once; the reading runs in the background. See **API from a repository** for who may read which folder. 409 with 4 unfinished readings; the same folder already being read answers that job |
+| GET /workspaces/{wid}/api-client/repo/jobs/{id} | the person who started it | — | `RepoJob`, with `review` once `stage` is `ready`; 404 when it is over or somebody else's |
+| DELETE /workspaces/{wid}/api-client/repo/jobs/{id} | the person who started it | — | 204. Cancels a running reading (the reader stops at the next file) or forgets a finished one; 409 while its result is being saved |
+| POST /workspaces/{wid}/api-client/repo/jobs/{id}/apply | ws editor, person only (403 for an agent) | `{name?, environment?: {id?, name?}, base_url?, keys?}` | `RepoApplyResp`. Makes the collection, or updates the one the reading was started for (`keys`: only these changes), all of it or nothing. 409 when it is not ready, already being saved, or a request it changes was saved meanwhile (nothing is written) |
+| GET /workspaces/{wid}/api-client/collections/{id}/repo | ws viewer | — | `RepoCollection`; 404 for a collection that was not read from a repository |
+| POST /workspaces/{wid}/api-client/collections/{id}/repo/gaps | ws editor + Agents Edit, person only (403 for an agent) | `{provider?}` | 202; starts one agent session that looks for what the reader could not tell. 409 while one runs, 400 when nothing is unknown |
+| DELETE /workspaces/{wid}/api-client/collections/{id}/repo/gaps | ws editor, person only (403 for an agent) | — | 204; stops the running agent, or throws its draft away |
+| POST /workspaces/{wid}/api-client/collections/{id}/repo/gaps/accept | ws editor, person only (403 for an agent) | `{ids?}` (absent: every proposal that fits the code) | `{accepted}`. All of it or nothing: 409 when a request it changes was saved meanwhile, and the draft stays |
+| GET /workspaces/{wid}/api-client/collections/{id}/repo/try?environment_id= | ws editor | — | `RepoTryPlan` — the environment, the `origin` (`scheme://host[:port]`), whether it is production (`refused`) or nobody can tell (`unsure`), and per request whether it would be sent. Sends nothing |
+| POST /workspaces/{wid}/api-client/collections/{id}/repo/try | ws editor, person only (403 for an agent) | `{environment_id, origin, request_ids, confirm_new_host?, confirm_unknown?}` (1–20 ids) | `RepoTryResult[]`. Sends GET only, to `origin` only. 403 for a production environment or host; 409 when the environment no longer leads to `origin`, and 409 `needs_confirm=maybe_production` when the plan is `unsure` and `confirm_unknown` is not true |
+| POST /workspaces/{wid}/api-client/import-openapi | ws editor | `{text}` (JSON or YAML, OpenAPI 3.x or Swagger 2, ≤ 24 MiB) | `ImportedCollection` for the page's import; saves nothing. Shared schemas and parameters (`$ref`) are followed, bodies get an example; 400 with the reason when it cannot be read |
 | GET /workspaces/{wid}/api-client/requests | ws viewer | — | `Request[]` |
-| GET /workspaces/{wid}/api-client/requests/summaries?collection_id= | ws viewer | — | `ApiOverviewRequest[]` (`{id, name, method, url, collection_id, auth_type, has_ssh, agent_authored, updated_at, position}`), same order as `/requests`; `position` is the row's sort position in its collection, so the UI tree builds from this projection alone and fetches `GET …/requests/{id}` only when a request is opened — a scalar projection: never the body, headers, query, auth values, scripts, docs or multipart files. `/overview` reads it too |
+| GET /workspaces/{wid}/api-client/requests/summaries?collection_id= | ws viewer | — | `ApiOverviewRequest[]` (`{id, name, method, url, collection_id, auth_type, has_ssh, has_k8s, agent_authored, updated_at, position}`), same order as `/requests`; `position` is the row's sort position in its collection, so the UI tree builds from this projection alone and fetches `GET …/requests/{id}` only when a request is opened — a scalar projection: never the body, headers, query, auth values, scripts, docs or multipart files. `/overview` reads it too |
 | POST /workspaces/{wid}/api-client/requests | ws editor | `UpsertApiRequestReq` | `ApiRequest`. 400 when `collection_id` does not exist; 403 without `ws editor` in that collection's workspace (the request is filed there) |
 | GET /workspaces/{wid}/api-client/requests/{id}?shape=full\|agent | ws viewer | — | Request. `full` is the unchanged default; `agent` masks auth/header/query secrets and caps the body at 64 KiB |
-| PATCH /workspaces/{wid}/api-client/requests/{id} | ws editor | `UpsertApiRequestReq` | `ApiRequest`. A changed `collection_id` that does not exist is 400 (403 without `ws editor` in its workspace; the request moves to that workspace). `expected_updated_at?` is the `updated_at` of the version the edit started from: 409 when the stored request is another version, nothing written (body, name, place, Keychain secrets), and the 409 says nothing about the stored one; omitted, the save replaces whatever is stored. Create/Update carry the persisted extras: `pre_request_script?`, `post_response_script?`, `settings?` (`{timeout_ms?, follow_redirects?, tls_verify?}`), `docs?`, `graphql_variables?` |
+| PATCH /workspaces/{wid}/api-client/requests/{id} | ws editor | `UpsertApiRequestReq` | `ApiRequest`. A changed `collection_id` that does not exist is 400 (403 without `ws editor` in its workspace; the request moves to that workspace). `expected_updated_at?` is the `updated_at` of the version the edit started from: 409 when the stored request is another version, nothing written (body, name, place, Keychain secrets), and the 409 says nothing about the stored one; omitted, the save replaces whatever is stored. Create/Update carry the persisted extras: `pre_request_script?`, `post_response_script?`, `settings?` (`{timeout_ms?, follow_redirects?, tls_verify?, send_direct?}`), `docs?`, `graphql_variables?` |
 | POST /workspaces/{wid}/api-client/requests/{id}/execute | ws editor | `RunSavedRequestReq` | `RunSavedRequestResp`. GraphQL variables must be blank/absent or a JSON object; malformed/non-object JSON returns 400 before scripts or sending. 400: `vars override '<k>' must not contain '{{' (no nested substitution)`. 409: `needs_confirm=method: <METHOD> '<name>' → <url> is not a safe method; re-send with confirm:true` or `needs_confirm=new_host: host '<host>' is not used by any human-authored request or run in this workspace; re-send with confirm_new_host:true`, or the **Secret host binding** 409 (`needs_confirm=new_host: a stored secret would be sent to host '<host>' …`) when — after `vars` overrides and the pre-request script — a stored secret would leave its bound host (agents can never confirm that one). Network/send failure is 502 and still writes history |
 | DELETE /workspaces/{wid}/api-client/requests/{id} | ws editor | — | 204 |
 | GET /workspaces/{wid}/api-client/environments | ws viewer | — | `Environment[]` |
@@ -3570,6 +3583,14 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | POST /workspaces/{wid}/api-client/oauth2/token | ws editor | OAuth2TokenReq | fetched OAuth2 token. Same 409 `needs_confirm=new_host` when a `$secret` marker's saved `token_url` host differs from the requested one; `confirm_new_host:true` (person only). 30 s budget, redirects are NOT followed (a 307/308 would resend the client secret), the body read is capped at 256 KiB, and an error without `error`/`error_description` quotes at most 300 chars of the body. Honours the workspace `allow_local` opt-in like `execute`; either way the token endpoint is resolved and vetted once and dialled pinned, and cloud-metadata addresses and Otto's own daemon port are refused (400, `SSRF guard`) |
 | GET /workspaces/{wid}/api-client/cookies | ws editor | — | the CALLER's cookie jar in this workspace (jars are per (workspace, user) — never shared across workspaces or users; automation runs use their actor's jar; values are live credentials — editor-gated) |
 | DELETE /workspaces/{wid}/api-client/cookies | ws editor | — | clear the caller's jar in this workspace |
+| GET /workspaces/{wid}/api-client/message-connections | ws viewer | — | `MessageConnections` — every connection a message can go to: Kafka clusters (Database View), AWS accounts, and the RabbitMQ and ActiveMQ connections of every workspace the caller edits. A list that can't be read is named in `problems`, the others are still there |
+| POST /workspaces/{wid}/api-client/message-connections | ws editor, person only (403 for an agent) | `UpsertMessageConnectionReq` (`kind`: `rabbitmq` or `activemq`) | 201 `MessageConnection` |
+| PATCH /workspaces/{wid}/api-client/message-connections/{id} | ws editor in its workspace, person only (403 for an agent) | `UpsertMessageConnectionReq` (the whole form) | `MessageConnection`. An absent `password` / `client_key` keeps the stored one, `""` clears it; 400 when the address changes and the stored password is not given again |
+| DELETE /workspaces/{wid}/api-client/message-connections/{id} | ws editor in its workspace, person only (403 for an agent) | — | 204; its Keychain item goes with it |
+| POST /workspaces/{wid}/api-client/message-connections/{id}/duplicate | ws editor in its workspace, person only (403 for an agent) | — | 201 `MessageConnection`, with a secret of its own |
+| POST /workspaces/{wid}/api-client/message-connections/test | ws viewer; a `draft`: ws editor, person only | `{kind, id?, draft?, confirm_target?}` | `{ok, message, latency_ms}` — connects and signs in, sends nothing. With `id` and `draft`, secrets left out of the form are the saved ones |
+| GET /workspaces/{wid}/api-client/message-destinations/{kind}/{id}?region= | ws viewer + the broker's own read access | — | `{listed, destinations: [{value, label, fifo?}]}` — Kafka topics or SQS queues; `listed: false` for RabbitMQ and ActiveMQ, whose protocols have no list |
+| POST /workspaces/{wid}/api-client/messages/send | ws editor + the broker's own write access | `SendMessageReq` | `SendMessageResp`; see **Messages**. 409 `needs_confirm=production`, `needs_confirm=new_host` or `needs_confirm=k8s_prod`; 502 when no connection could be opened (nothing was sent) |
 | GET /workspaces/{wid}/api-client/automations | ws viewer | — | `ApiAutomation[]` |
 | POST /workspaces/{wid}/api-client/automations | ws editor | `UpsertApiAutomationReq` | `ApiAutomation` |
 | PATCH /workspaces/{wid}/api-client/automations/{id} | ws editor | `UpsertApiAutomationReq` | `ApiAutomation` |
@@ -3585,6 +3606,132 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | GET /ws/api-client/stream?workspace_id= *(root path, outside /api/v1)* | ws editor + API Client Edit | WS upgrade; bearer via `Sec-WebSocket-Protocol: otto-bearer, <token>` (echoed) only — `?token=` → 401 | relay; scoped/share and MCP-only tokens rejected |
 | POST /workspaces/{wid}/api-client/postman/sync | ws editor | `{api_key?, remember?}` | fetch EVERY collection + environment from the user's Postman account (api.getpostman.com) → `{collections: PostmanV21[], environments: PostmanEnv[], failed: [{name,error}], remembered}`. `api_key` optional when a prior sync stored one (`remember: true` → Keychain, ref `apiclient-postman`; only persisted after the key proved valid). Caps at 200 items per kind (Postman rate limits). The UI imports the returned docs through its normal import pipeline. |
 | POST /api-client/import-curl | member | `{curl}` | parsed Request from a curl command. Understands attached short flags (`-XPOST`, `-HName:v`, `-uuser:pw`), `-F`/`--form`/`--form-string` (→ `body_mode:"multipart"`, a `[{key,type,value,filename}]` row array; `name=@path` becomes a `file` row with only the file name), `--json` (body + JSON Content-Type/Accept), `--data-urlencode` (encoded like curl), `-A`/`-e`/`-b name=v` (User-Agent/Referer/Cookie headers), `-I` (HEAD), `--oauth2-bearer` (bearer auth); value-taking flags it doesn't model (`--cacert`, `--resolve`, `-c`, …) consume their value |
+
+**Messages.** A request whose `extras.transport` is `"message"` is delivered to
+a broker instead of a URL (crate `otto-messaging`). It is a request like the
+others — saved, listed, exported, run by `…/requests/{id}/execute` and as an
+automation step; an older build shows it as a request it can't send.
+
+- **What is stored.** `method` is `KAFKA` | `SQS` | `RABBITMQ` | `ACTIVEMQ`, `url`
+  is `<kind>://<connection id>/<destination>`, `body` the body, and
+  `extras.message` the `MessageSettings`: `{target, body_format:
+  "json"|"text"|"base64", headers: [{key, value, enabled, type?}], count, key,
+  partition, group_id, dedup_id, delay_seconds, persistent, mandatory, priority,
+  ttl_ms, correlation_id, reply_to, message_type, content_type, message_id,
+  jms_type: "text"|"bytes"}`. All but `target` are optional.
+- **`target`** (`MessageTarget`): `{kind: "kafka", cluster_id, topic}` | `{kind:
+  "sqs", account_id, region, queue_url}` | `{kind: "rabbitmq", connection_id,
+  exchange, routing_key}` (an empty exchange: the routing key names a queue) |
+  `{kind: "activemq", connection_id, destination_kind: "queue"|"topic",
+  destination}`. A connection id is never a `{{variable}}`; every other text is.
+- **`SendMessageReq`** `{message: MessageSettings, body, environment_id?, vars?,
+  request_id?, name?, confirm?, confirm_new_host?, confirm_target?}`. `count` (1–100)
+  copies go one after the other; `{{$index}}` is the copy's number from 1. 400
+  before anything is sent for a variable without a value, a body that is not
+  what `body_format` says, or a field the broker refuses.
+- **`SendMessageResp`** `{ok, kind, connection_id, connection, environment,
+  destination, count, confirmed, deliveries, problem?, duration_ms,
+  history_id?}`; `deliveries: [{index, outcome, detail?, partition?, offset?,
+  message_id?, confirm?, receipt?, duration_ms}]`. `outcome`: `confirmed`,
+  `returned` (RabbitMQ found no queue for it), `rejected`, `unknown` (no answer
+  after it was handed over) or `not_sent`. `ok` only when every copy was
+  confirmed. Sending stops at the first copy that was not, and nothing is ever
+  sent twice (Kafka: one attempt inside the client library too, answered within
+  30 s; the Message Brokers produce keeps its retries); a client that goes away
+  stops it after the copy it is at.
+- **Who may send.** Kafka: Database Edit and the cluster's own rules; SQS: the
+  account's `sqs_send`. A production connection, and a read-only Kafka cluster,
+  answers 409 `needs_confirm=production` with the connection, the destination and
+  the count until a person sends `confirm: true`; an agent gets 403, whatever it
+  sends. A Keychain variable goes to a connection only when a saved message
+  already uses it (`needs_confirm=new_host`).
+- **`MessageConnection`** `{kind, id, name, environment, read_only, summary,
+  region?, settings?}`; `settings` only for the connections kept here:
+  `{workspace_id, flavour?: "classic"|"artemis", hosts, port, vhost, username,
+  has_password, tls, ca_pem, client_cert_pem, has_client_key, ssh_connection_id,
+  k8s_route}`. `hosts` is `host[:port]`, comma-separated, tried in order;
+  `ssh_connection_id` and `k8s_route` exclude each other. Private addresses need
+  the workspace's `settings.api_client.allow_local`, or one of those two.
+- **Saved execute and automations.** `…/requests/{id}/execute` needs
+  `confirm: true`, which for a person covers a production connection too. The
+  response's body is the `SendMessageResp`, its status 200 when every copy was
+  confirmed, else 502. A run with a production message started by a person
+  answers 409 `needs_confirm=message` until `confirm_messages` holds the
+  connection ids; an agent's step to one fails.
+
+**API from a repository.** Reads a repository's code (crate `otto-apispec`)
+and makes one collection of it: folders, parameters, logins, example bodies, an
+environment and the full OpenAPI document. Nothing is called while a collection
+is built or updated.
+
+- **Who may read which folder.** `repo_id`: `ws viewer` in the repository's
+  workspace + Git View. `path` (absolute or `~/…`): a known repository's folder
+  by the same rule, any other folder with Agents Edit (root always); an agent
+  gets repositories only. The real folder must not be, hold or lie in a place
+  that keeps secrets (a home folder, `~/.ssh`, Otto's data): 403.
+- **`RepoJob`** `{id, workspace_id, name, root_path, repo_id, collection_id,
+  stage: "opening"|"docs"|"reading"|"checking"|"ready"|"failed"|"cancelled",
+  percent, files_done, files_total, started_at, elapsed_ms, error, review}`.
+  `percent` is the share of source files read, a number only while `reading`.
+  Each step and each new percentage sends `resource_changed` kind `api_repo`
+  with the job's id. The reader is a process of its own (`ottod repo-reader`):
+  cancelling, or stopping the daemon, ends it at once. If it crashes, takes over
+  10 minutes, or needs too much memory or room for its result, the job is
+  `failed` with `Couldn't read this repository: …` and nothing else changes.
+- **`review`** `{branch, commit, dirty, report, counts, operations: RepoOpRow[],
+  variables: [{name, secret, value}], changes}`. `report`: `{spec_file, docs:
+  {vault, path}|null, docs_error, files_scanned, truncated, needs_look: [{file,
+  line, text, reason}], only_in_spec, only_in_code, spec_errors, example_errors,
+  secrets_hidden}`. `docs` names the Vault document (`<repo>/api-openapi.yaml`,
+  used when the caller has Product View) that filled gaps. `counts` puts each
+  operation once under its weakest part: `{repo_spec, code, docs, agent, unknown}`.
+- **`RepoOpRow`** `{key: "METHOD /path/{param}", method, path, name, folder, file,
+  line, request, response, auth, body, returns, state, request_id, edited,
+  last_change}`; routes that differ only in host or path pattern end their key in
+  it (`GET /offers [www.a.example]`), and `path` leaves it out;
+  `request`/`response`/`auth` say where that part was read
+  (`repo_spec`|`code`|`docs`|`agent`|`unknown`); `state`: `checked`,
+  `body_unknown`, `response_unknown`, `login_unknown`, `not_in_code` or `removed`;
+  `edited` lists what the person changed (`name`, `address`, `parameters`,
+  `headers`, `body`, `login`, `notes`).
+- **Making it.** Addresses are `{{<repo>_url}}/…`; logins are variables
+  (`<repo>_token`, `<repo>_user` + `<repo>_password`, `<repo>_api_key`). A picked
+  environment gets only the variables it lacks; a secret one is added by name,
+  its value is the person's to fill. Example values that look like secrets are
+  replaced before anything is stored (`secrets_hidden` counts them).
+- **Saving** (making, updating, accepting a draft) writes the Keychain entries
+  first and then every row in one database transaction. An error puts the
+  Keychain back and leaves the database as it was.
+- **Updating** (`collection_id`). `changes: [{key, kind: "added"|"changed"|
+  "removed"|"deleted_by_you", name, file, line, updates, keeps}]` is what applying
+  does: `updates` follow the code, `keeps` are the person's edits and stay. A
+  removed route is flagged and its request stays; no request is ever deleted.
+  `deleted_by_you` is applied only when named in `keys`; anything not named is
+  offered again next time.
+- **`RepoCollection`** `{collection_id, workspace_id, collection_name, name,
+  repo_id, root_path, branch, commit, commit_now, updated_at, environment_id,
+  environment_name, missing_vars, report, counts, operations, gaps}`;
+  `commit_now` differs from `commit` when the folder has moved on.
+- **`gaps`** `{status: "off"|"running"|"draft"|"failed", open, session_id,
+  provider, error, proposals: [{id, key, part, value, type_name, evidence,
+  problems}]}`. The agent reads the repository and writes one file in its own
+  scratch folder. Each proposal is checked: the cited lines exist, its type is
+  the one the code has, every field name occurs in the cited files, and the
+  document stays valid. One with `problems` cannot be accepted. An accepted part
+  is marked `agent` until the code itself says more.
+- **Trying** goes through the same guarded saved execute as
+  `POST …/requests/{id}/execute` (history, secret host binding: a result with
+  `needs_confirm` was not sent and needs `confirm_new_host`), held to the
+  approved `origin`: the request is checked against it as it is sent, and no
+  redirect is followed, whatever the request's own setting says. A redirect
+  answers `redirects_to` (its host, never the rest of the address). A name or
+  host with a production word is refused. When neither has a word that says it is
+  not production (staging, dev, test, qa, uat, sandbox, …; the host may be
+  loopback), or one says both, the plan is `unsure` and a person has to confirm.
+  Requests with a pre-request script, a Kubernetes route, a `Host` or
+  method-override header, another origin, or a variable without a value are
+  skipped with the reason; an environment with a Kubernetes route is
+  refused like production. `fits` says whether a JSON answer matches the document.
 
 Saved execution and automation steps treat script variables as a complete snapshot: `pm.environment.unset` removes a chained variable, and a failed script does not publish its variable changes. GraphQL automation steps reject malformed/non-object variables before scripts or sending (blank/absent means `{}`).
 
@@ -3607,8 +3754,8 @@ follow_redirects?, tls_verify?}?, grpc:{proto,method}?}`. The UI owns the inner 
 validates only that it is a JSON object ≤ 256 KiB (else 400). `NULL`/absent = never set.
 Automation runs honour `extras`: pre/post scripts execute server-side with the same `pm` API
 as the interactive runner, `settings` map onto the per-request execution options, and
-`graphql_variables` are combined with the query body. Non-`http` transports are not runnable
-in automations (the step reports an error). The OpenAPI export serializes `docs_md` (operation
+`graphql_variables` are combined with the query body. A message is delivered (see **Messages**);
+the other non-`http` transports are not runnable in automations (the step reports an error). The OpenAPI export serializes `docs_md` (operation
 `description`), `settings` (`x-otto-settings`) and `graphql_variables`
 (`x-otto-graphql-variables`); scripts map to Postman `prerequest`/`test` events in the
 git-sync export.
@@ -3691,7 +3838,40 @@ resolution or tunnel failure is reported as a `502` and recorded in history. A t
 client can't be built for (a proxy URL reqwest rejects) fails the send the same
 way — it never falls back to a direct, unguarded egress.
 
-**Automation execution.** `StartApiAutomationRunReq = {environment_id?:Id, stop_on_failure?:bool=false, dataset?:object[]=[]}`. The chosen environment (or active at start), automation steps and saved request definitions are pinned. Each dataset row starts from the same environment and overlays its own variables; extraction chains only within a row. Empty automations, datasets over 1 MiB, and runs over 1000 total step executions return 400. Missing/foreign requests or environments reject start. Non-HTTP steps fail explicitly.
+**Kubernetes route (port-forward).** `K8sRoute = {cluster_id, namespace, kind:
+"service"|"pod"|"deployment"|"statefulset", name, port}`. `UpsertApiRequestReq` /
+`ApiRequest`, `UpsertApiEnvironmentReq` / `ApiEnvironment`, `ExecuteApiReq`,
+`GrpcInvokeReq` and `GrpcReflectReq` accept `k8s_route` (nullable). On a request it
+excludes `ssh_connection_id` (400). Order: the request's own `k8s_route` or
+`ssh_connection_id`, else the environment's `k8s_route`, else directly;
+`send_direct: true` (saved as `extras.settings.send_direct`) skips the environment's.
+On an environment PATCH an omitted `k8s_route` keeps the stored one and `null` removes it.
+- The daemon runs one `kubectl port-forward` per target, shared by all senders, closed
+  10 min after its last use, on daemon stop and when the cluster is changed or removed, and
+  opened again when its pod went away (at most 24 at once, else 409).
+- The URL is sent as typed: Host header, TLS name and cookies are the URL's; only the
+  connection goes to the forwarded port. The private-address check does not apply to that
+  one leased address; a cloud-metadata host in the URL stays refused.
+- A redirect to the same scheme, host and port is followed; any other comes back
+  unfollowed with a Trace note.
+- Access is that of a pod HTTP call on `/k8s`: Kubernetes Edit, the cluster's policy and
+  namespace limits (403), and a `k8s.port_forward` audit line per send. On a cluster marked
+  `prod`, a send that may change something (any method but GET / HEAD / OPTIONS, sensitive
+  paths, WebSocket, a gRPC call) answers 409 `needs_confirm=k8s_prod: …; re-send with
+  confirm_target "<name>"` until a person sends `confirm_target` = the target's name. An
+  agent credential, an automation step and `…/requests/{id}/execute` have no way to confirm; the last two say to
+  send the request from the API page.
+- Never a fallback to a direct send: a route that can't be opened fails with its cause (no
+  permission to port-forward, no ready pod, no such port, nothing listening, kubectl missing,
+  expired login).
+- The history snapshot carries `k8s_route` and `sent_through` ("cluster · service/orders:8080
+  in shop"), an OpenAPI export `x-otto-sent-through` on the operation, and a Postman export
+  `_otto.sent_through` on the item. Imports do not read them back.
+- `otto.api_execute` / `otto.api_run_automation` of a request that takes a route also need
+  `otto.k8s_pod_http` to be enabled and allowed for the caller, and are auto-approved only
+  when that call would be.
+
+**Automation execution.** `StartApiAutomationRunReq = {environment_id?:Id, stop_on_failure?:bool=false, dataset?:object[]=[], confirm_messages?:Id[]=[]}` (`confirm_messages`: see **Messages**). The chosen environment (or active at start), automation steps and saved request definitions are pinned. Each dataset row starts from the same environment and overlays its own variables; extraction chains only within a row. Empty automations, datasets over 1 MiB, and runs over 1000 total step executions return 400. Missing/foreign requests or environments reject start. A step is an HTTP request or a message; SSE, WebSocket and gRPC steps fail explicitly.
 
 `ApiAutomationRun = {id,workspace_id,automation_id,environment_id,created_by,status,created_at,finished_at,stop_on_failure,dataset_rows,snapshot,report:{automation_id,steps,passed},result_rows,result_ids,error}`. Status is `running|passed|failed|cancelled|interrupted`; `result_rows` parallels `report.steps` with zero-based dataset row indices; `result_ids` supplies stable step execution IDs in the same order. Snapshot contains ordered redacted request ids/names/method/URL/updated_at/assertions/extract metadata. Dataset values and credentials are not persisted. Each result is saved before the next request starts, with a correlated history row (`request.source="automation_run"`, `automation_run_id`, `automation_id`, `request_id`, `dataset_row`). Cancel drops the in-flight wait and skips remaining steps; already-sent requests may have reached the upstream. Startup marks unfinished runs interrupted without replaying them.
 
@@ -3707,7 +3887,7 @@ including chunked responses, and flags larger bodies as truncated. A
 
 **Form and history replay semantics.** URL-encoded form bodies are decoded into key/value pairs, substituted, then encoded exactly once (duplicates preserved). Multipart JSON containers are parsed before text-field substitution; malformed containers, invalid file base64, and `missing_content:true` file rows fail instead of silently sending altered content. History omits file base64, retains filename/decoded byte size, adds `missing_content:true`, and marks `request_truncated:true`. A history body over 64 KiB is also marked truncated. The editor blocks sending/saving missing files until reselection and truncated bodies until replacement. Legacy file rows with a retained `size` but empty `value` are treated as unavailable too. Metadata-only automation history is not a complete request snapshot: it remains non-runnable, with an explicit action to open the **current** saved request when available, without claiming it reproduces the past run. Interactive scripts can read captured plain environment values plus runtime overrides; only explicit script writes are committed to runtime scope. Keychain environment values remain daemon-only.
 
-**Streaming open frame.** Send `{action:"open",kind:"sse"|"websocket",request:ExecuteApiReq}`; follow with `{action:"send",data}` for WebSocket or `{action:"close"}`. SSE uses shared HTTP environment/runtime variables, query, Keychain auth, body, timeout, redirect, TLS and SSH settings; its `timeout_ms` bounds only the wait for the response head — the event stream itself stays open until either side closes it. Events are framed on raw bytes, so a UTF-8 character split across network chunks arrives intact. SSH requires governed connection `shell` authorization for the initiating actor. WebSocket supports GET/query/headers/auth/connection timeout; bodies, SSH, and disabling TLS verification produce explicit errors; no redirects. Scripts are HTTP-only. Daemon messages remain `open|event|message|error|closed`; SSE buffered events and WS frames/messages are capped at 1 MiB. UI keeps at most 1000 messages / 4 MiB, clips each message at 64 KiB, and reports dropped messages.
+**Streaming open frame.** Send `{action:"open",kind:"sse"|"websocket",request:ExecuteApiReq}`; follow with `{action:"send",data}` for WebSocket or `{action:"close"}`. SSE uses shared HTTP environment/runtime variables, query, Keychain auth, body, timeout, redirect, TLS, SSH and Kubernetes-route settings; its `timeout_ms` bounds only the wait for the response head — the event stream itself stays open until either side closes it. Events are framed on raw bytes, so a UTF-8 character split across network chunks arrives intact. SSH requires governed connection `shell` authorization for the initiating actor. WebSocket supports GET/query/headers/auth/connection timeout and a Kubernetes route; bodies, SSH, and disabling TLS verification produce explicit errors; no redirects. Scripts are HTTP-only. Daemon messages remain `open|event|message|error|closed`; SSE buffered events and WS frames/messages are capped at 1 MiB. UI keeps at most 1000 messages / 4 MiB, clips each message at 64 KiB, and reports dropped messages.
 
 **Execution details.** `timeout_ms` covers connect → last body byte (`0`/absent = the 60 s default; a timeout error names the limit that applied). Enabled header rows with the same name are ALL sent, in order. Response header values are decoded as lossy UTF-8 (a non-ASCII value is never blanked).
 

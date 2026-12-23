@@ -173,7 +173,8 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
 - **Collections actions → New collection…** is available to editors.
 - **Row menu** (`⋯` on hover, or right-click) on a collection/folder: **New
   request here** (opens a tab the save sheet files into that folder), **New
-  folder…**, **Export as OpenAPI**, **Rename…**, **Delete…** — deleting removes
+  folder…**, **Export as OpenAPI**, for one read from a repository **Compare with
+  the code** and **Update from repo…**, **Rename…**, **Delete…** — deleting removes
   descendant folders too; **requests inside become ungrouped, not deleted**
   (confirmed both client-side and server-side). On a request: **Open**,
   **Delete…**.
@@ -221,8 +222,8 @@ by a release that did not remember versions is asked about if it differs from
 the saved request.
 
 > **What gets saved:** A saved request persists `name`, `method`, `url`,
-> `headers`, `query`, `body_mode`, `body`, `auth`, the **SSH tunnel** choice
-> (`ssh_connection_id`), its `collection_id`/`position`, **and** an `extras`
+> `headers`, `query`, `body_mode`, `body`, `auth`, the **Send through** choice
+> (`ssh_connection_id` or `k8s_route`), its `collection_id`/`position`, **and** an `extras`
 > object carrying **Scripts, Docs, Settings (timeout/redirects/TLS), GraphQL
 > variables and the transport kind** — reloading or loading the request fresh
 > from a collection restores all of them, including gRPC `.proto` and selected method. Secret auth members are stored as Keychain `$secret` markers,
@@ -230,12 +231,15 @@ the saved request.
 
 ### Import / export
 
-- **Import…** (header) — one sheet with three ways in: a pasted **curl
-  command** (opens as a new unsaved tab), a **File** (Editor only), or a
-  **Postman account** (every collection and environment via the Postman API).
+- **Import…** (header) — one sheet with four ways in: a pasted **curl
+  command** (opens as a new unsaved tab), a **File** (Editor only), a
+  **Postman account** (every collection and environment via the Postman API), or a
+  **Repository** (see [API from a repository](#api-from-a-repository)).
   The file picker accepts `.json/.har/.yaml/.yml`. The
-  format is auto-detected and parsed **client-side** into a new collection (with
-  nested folders):
+  format is auto-detected and becomes a new collection (with nested folders).
+  Postman and HAR are parsed client-side; the daemon reads OpenAPI
+  (`POST …/import-openapi`), follows shared schemas and parameters (`$ref`),
+  converts Swagger 2 and gives bodies an example:
   - **Postman v2.1** (`info` + `item[]`)
   - **OpenAPI 3 / Swagger** (`openapi`/`swagger`), in JSON or YAML
   - **HAR** (`log.entries`)
@@ -243,7 +247,8 @@ the saved request.
   YAML"; any other document throws "Unrecognized format".
 - **Export as OpenAPI** — in a collection's row menu. Calls
   `GET …/collections/{id}/openapi` and saves the returned OpenAPI 3 JSON as
-  `<name>.openapi.json`.
+  `<name>.openapi.json`. A collection read from a repository exports its whole
+  stored document, with your edits in it.
 - **Sync with Git…** (header, Editor only) — pull/push Postman collection
   files to/from a git repo connected to the workspace. The sheet states which
   repository and branch the commit goes to and that secrets export as `***`:
@@ -254,6 +259,64 @@ the saved request.
     `<name>.postman_collection.json` file and commits via
     `POST /repos/{id}/api-collections/push` (optional target branch → open a PR
     from the Git tab afterwards).
+
+### API from a repository
+
+Reads the code of a repository and makes one collection with folders,
+parameters, logins, example bodies, an environment and a full OpenAPI document.
+Start it from **Import… → Repository**, **Collections actions → Add a
+repository…** or the empty start page. No request is sent while it is read,
+built or updated.
+
+1. **Pick** a repository Otto knows, or a folder on the computer Otto runs on.
+   A repository needs access to its workspace and Git; any other folder needs
+   the right to run agents. A home folder or a place that keeps secrets is
+   refused.
+2. **Read.** Otto starts from the repository's own OpenAPI file if there is one,
+   and reads routes, bodies, responses and logins from the code. Well-known
+   frameworks in Go, Java, Kotlin, JavaScript, TypeScript, Python, C#, PHP, Ruby
+   and Rust are read. If a Vault you can read holds
+   `<repo>/api-openapi.yaml`, it fills gaps and the review says so. You can close
+   the dialog: the reading goes on in the daemon and a toast says when it is
+   done. It shows how many of the files are read. **Stop reading** stops it at
+   once. A daemon restart forgets a reading. The reading runs in a process of its
+   own with limits on time and memory: if a repository makes it crash or hang,
+   that reading fails with the reason, and Otto, your sessions and the collection
+   you already have are not affected.
+3. **Review.** Every route with the file and line it was read from (a click opens
+   the IDE there), what came from the spec, the code or the documentation, and
+   what **Needs a look**. That includes routes the documentation has and the code
+   does not; they are not added to the collection. Nothing is saved yet.
+4. **Create collection.** Addresses are `{{<repo>_url}}/…` and logins are
+   variables of the environment you name or pick. Secret variables are added by
+   name only; you type the value in the environment. Example values that look
+   like secrets are left out. If saving fails, nothing is left behind.
+
+The collection shows a branch icon. **Compare with the code** in its row menu
+(or `#/api/repo/<collectionId>`) opens its page:
+
+- how many requests are checked against the code, whether the spec is valid and
+  its examples fit, and which variables still need a value;
+- tabs **Needs a look**, **Changed** and **All**; **OpenAPI file** to view, copy
+  or save the document;
+- **Update from repo** reads the folder again and lists what would change before
+  it does anything. Only generated parts follow the code: what you edited stays,
+  a route that left the code is flagged, and no request is ever deleted. Untick a
+  line to leave it for next time. All ticked lines are saved together or not at
+  all: if somebody saves one of the requests meanwhile, Otto says so and you
+  apply again;
+- **Fill gaps…** (only when something is unknown) starts one agent session that
+  looks for it. Off until you start it. Its proposals are a draft, each checked
+  against the types in the code, and stay marked after you accept them. What you
+  accept is saved together or not at all;
+- **Try…** sends the collection's GET requests to an environment you pick. It
+  names the environment and host and asks first. It never leaves that address: a
+  redirect is shown (*redirects to login.example.com, not followed*), even when
+  the request itself follows redirects. An environment or host that looks like
+  production is refused, and so is one that sends through a Kubernetes cluster.
+  When neither the name nor the host says it is something else (staging, dev,
+  test, local…), Otto says it can't tell whether this is production and needs
+  one more tick from you.
 
 ---
 
@@ -279,7 +342,7 @@ you back to your saved requests.
 
 ### Transport kind
 
-A selector chooses the transport: **HTTP · SSE · WebSocket · gRPC**. The tab
+A selector chooses the transport: **HTTP · SSE · WebSocket · gRPC · Message**. The tab
 strip and URL bar change with it:
 
 | Kind | Method shown | Tabs available | How it runs |
@@ -287,7 +350,8 @@ strip and URL bar change with it:
 | **HTTP** | yes | Params, Headers, Body, Auth, Scripts, Docs, Settings | `POST …/execute` |
 | **SSE** | yes | (same as HTTP) | Streaming relay over `ws://…/ws/api-client/stream` |
 | **WebSocket** | no | Params, Headers, Auth, Settings | Streaming relay (same socket) |
-| **gRPC** | no | Message, Metadata | `POST …/grpc/invoke` |
+| **gRPC** | no | Message, Metadata, Settings (Send through only) | `POST …/grpc/invoke` |
+| **Message** | the broker | Message, Headers / Attributes / Properties, Options (not for Kafka), Docs | `POST …/messages/send`, see [Messages](#messages) |
 
 Tabs show what they hold (`Params 2`, `Body JSON`, `Auth Bearer`) and open
 with a one-line explanation of what the tab does. ←/→ move between them.
@@ -428,7 +492,7 @@ operation `description` / Postman request description.
 - **Verify TLS certificate** (default on; turning it off accepts self-signed /
   invalid certs for that request). Saved with the request
   (`extras.settings`) and honoured by automation runs.
-- **SSH tunnel** (HTTP only) — pick one of the workspace's `ssh`-kind
+- **Send through → SSH tunnel** (HTTP and SSE) — pick one of the workspace's `ssh`-kind
   connections to route the request through a **SOCKS5-over-SSH** proxy, so it
   egresses from the bastion's IP. Use this for upstreams that **IP-whitelist**
   callers. The picker lists your SSH connections (add bastions in the
@@ -440,6 +504,100 @@ operation `description` / Postman request description.
   other Settings, this choice **is persisted on the saved request**. The SSRF
   guard still applies — the target is a public, IP-restricted host, not a
   private one only reachable through the bastion.
+- **Send through → Kubernetes** (HTTP, GraphQL, SSE, WebSocket, gRPC) — see
+  [Through a Kubernetes cluster](#through-a-kubernetes-cluster).
+
+#### Through a Kubernetes cluster
+
+**Send through → Kubernetes: port-forward** sends the request into a cluster from
+the **Kubernetes** page, without exposing the service. Pick the cluster, the
+namespace, the target (a service, pod, deployment or stateful set) and the port
+from live, searchable lists. A URL such as
+`http://orders.shop.svc.cluster.local:8080` fills in the namespace, service and
+port. Until all four are chosen the page says how the request goes instead.
+
+- **The URL stays what you typed.** Its host is still the Host header and the
+  name the TLS certificate is checked for; only the connection goes to the
+  forwarded port. So an ingress controller works as a target too: keep the
+  public URL and forward to the controller's service.
+- **A default per environment** — Environments → *Send requests through*. One
+  collection then works on staging and on another cluster by switching the
+  environment. The request's own choice wins, and *Directly from this Mac*
+  overrides the environment for one request.
+- **Access** is the Kubernetes page's: Edit access to Kubernetes, the cluster's
+  policy and its namespace limits. Every send writes an audit line. This also
+  holds on clusters without a policy, so somebody who may only view Kubernetes
+  can't send through one.
+- **Production clusters** ask you to type the target's name before a request that
+  may change something: any method but GET, HEAD and OPTIONS (so also a GraphQL
+  POST), a WebSocket and a gRPC call. An automation can't confirm this, so such a
+  step fails and says so.
+- **Redirects** to another scheme, host or port are not followed: they would leave
+  the cluster.
+- The forward is shared by all requests to the same target, closes after 10 idle
+  minutes and opens again when its pod is replaced.
+- History shows *through staging · service/orders:8080 in shop*, and OpenAPI and
+  Postman exports carry the same note. A copied cURL command or generated code
+  can't carry the route; the page says so.
+
+### Messages
+
+A message is a request that goes to a broker: **Kafka**, **SQS**, **RabbitMQ** or
+**ActiveMQ** (Classic and Artemis). Start one from the method menu → **Message**,
+the empty start page, or ⌘K **New message**. It is saved in a collection and has
+tabs, variables, history, versions, drafts, search, duplicate and export like any
+request. An OpenAPI export leaves messages out; the Postman export
+keeps them. Reading messages is not part of it; use the Message Brokers and AWS
+pages for that.
+
+**Where it goes.** The request bar holds the broker, the connection and the
+destination. Kafka topics and SQS queues come from live lists. RabbitMQ and
+ActiveMQ give no list over the protocols used here: type the name, or pick one
+that a saved message on that connection already uses.
+
+| Broker | Destination | What it has of its own |
+|---|---|---|
+| Kafka | topic | key, partition (empty: from the key), headers |
+| SQS | queue URL, region under **Options** | group and deduplication ID (FIFO), delay up to 900 s, attributes as String, Number or Binary |
+| RabbitMQ | exchange and routing key, or an empty exchange and a queue | persistent, **Must reach a queue** (mandatory), content type, expiry, priority, message and correlation ID, reply to, type |
+| ActiveMQ | queue or topic | TextMessage or BytesMessage, persistent, priority 0–9, time to live, correlation ID, reply to, JMS type |
+
+The body is JSON, text or base64 (sent as bytes; not for SQS). **Copies** sends
+1 to 100, one after the other; `{{$index}}` is the number of the copy, from 1. A
+message with a variable that has no value isn't sent.
+
+**Connections.** ⌘K **Message connections…**, or the connection button. Kafka
+uses the clusters of **Message Brokers** and SQS the accounts of **AWS**; they are
+listed there and edited on their own pages. RabbitMQ and ActiveMQ connections are
+kept here, as many as you like: name, environment, hosts (tried in order), port,
+virtual host, user, password, TLS with a CA and a client certificate, and the way
+to the broker (directly, an SSH tunnel, or a Kubernetes port-forward). ActiveMQ is
+reached over **STOMP** (61613, with TLS 61614), so that port must be on. The
+password and the client key go to the Keychain; changing the address asks for the
+password again. **Test** connects and signs in, and sends nothing. A saved-state
+archive carries these connections without their secrets, so a restored one asks for
+its password.
+
+**What comes back.** One line per copy with what the broker confirmed: partition
+and offset (Kafka), message ID (SQS), publisher confirm (RabbitMQ) or receipt
+(ActiveMQ), and the time.
+
+- *Returned*: RabbitMQ has no queue for it. That is an error, not a success.
+- *Refused*: the broker said no, with its reason.
+- *Unknown*: the connection broke, or no clear answer came, after the message was
+  handed over. Otto never sends it again by itself; look at the consumer before
+  you do. For Kafka the client library's own resending is off too, unlike a
+  produce on the Message Brokers page, and the answer has 30 seconds.
+- *Not sent*: nothing left this Mac.
+
+Sending stops at the first copy that isn't confirmed.
+
+**Before it leaves.** A production connection, and a read-only Kafka cluster, ask
+before every send and name the connection, the destination and the count. A
+Keychain variable going to a connection that no saved message uses yet asks too.
+The access rules of Message Brokers and AWS apply. In an automation a message is a
+step like a request; a run that would deliver to production asks once, before the
+first step.
 
 ### gRPC panel
 
@@ -478,6 +636,9 @@ every reachable workspace. Exactly one can be **active** at a time, app-wide.
 - **Secret** (lock toggle) — the value moves to the Keychain on save and renders
   masked afterwards; making a stored secret plain asks first (the stored value
   is deleted unless retyped).
+- **Send requests through** — a Kubernetes route every request of the environment
+  takes unless it has its own (see
+  [Through a Kubernetes cluster](#through-a-kubernetes-cluster)).
 - **⋯ → Secure plaintext secrets…** — the one-pass Keychain sweep (see
   [§11](#11-security)), with a confirmation that says what moves.
 
@@ -708,7 +869,7 @@ Extracted variables are local to the run; saved environment values are not modif
 > Automations replay the request's **stored** fields — including its persisted
 > **Scripts** (pre/post run server-side; `pm.test` results appear alongside the
 > step's assertions and affect its pass/fail), **Settings** and **GraphQL
-> variables**. Runs accept an explicit environment id or use the active environment at start. Non-HTTP transports (SSE/WS/gRPC) are not runnable in automations.
+> variables**. Runs accept an explicit environment id or use the active environment at start. Messages run as steps too: the status is 200 when every copy was confirmed, else 502, and checks read the result as JSON (`$.confirmed`, `$.deliveries[0].offset`). SSE, WebSocket and gRPC are not runnable in automations.
 
 Use **Run once per data row (advanced)** to provide an array of objects. Each row overlays the selected environment independently; extracted variables chain only within that row. Dataset values stay in memory. Runs accept at most 1 MiB of dataset JSON and 1000 total step executions.
 
@@ -738,6 +899,12 @@ mutations and execution require Editor.** Cross-workspace IDs 404
 | `PATCH /collections/{id}` | Editor | `UpsertApiCollectionReq` → `Collection` |
 | `DELETE /collections/{id}` | Editor | → 204 (orphans its requests) |
 | `GET /collections/{id}/openapi` | Viewer | → OpenAPI 3 JSON |
+| `POST /import-openapi` | Editor | `{text}` → a draft collection; saves nothing |
+| `GET·POST /repo/jobs`, `GET·DELETE /repo/jobs/{id}` | Viewer / Editor to start | readings of repositories (your own) |
+| `POST /repo/jobs/{id}/apply` | Editor, person only | makes or updates the collection |
+| `GET /repo/collections`, `GET /collections/{id}/repo` | Viewer | → `RepoLink[]`, `RepoCollection` |
+| `POST·DELETE /collections/{id}/repo/gaps`, `POST …/gaps/accept` | Editor, person only | the “Fill gaps” agent and its draft |
+| `GET·POST /collections/{id}/repo/try` | Editor (send: person only) | the plan, then GET requests only |
 | `GET /overview` (`?q&collection_id&kind=all\|requests\|environments\|automations`) | Viewer | → `ApiOverview {collections, requests, environments, automations}`; request metadata and masked environment variables only |
 | `GET /requests` (`?collection_id`) | Viewer | → `Request[]` |
 | `GET /requests/summaries` (`?collection_id`) | Viewer | → `ApiOverviewRequest[]` — id, name, method, url, collection, auth type, SSH flag, agent stamp, updated_at; no body/headers/scripts/docs |
@@ -757,6 +924,9 @@ mutations and execution require Editor.** Cross-workspace IDs 404
 | `POST /storage/prune` | Editor | → `ApiClientStorage`; applies the configured (opt-in) retention now |
 | `POST /execute` | Editor | `ExecuteApiReq` → `ApiResponse` |
 | `POST /requests/{id}/execute` | Editor | `{environment_id?, vars?, timeout_ms?, confirm?, confirm_new_host?, shape?, decode_jwt?}` → `{history_id, request_id, name, response, resolved, jwt_claims?, warnings, script_tests}`; nested `{{` vars → 400, unsafe method/new host without its confirm flag → 409, send failure → 502 |
+| `GET·POST /message-connections`, `PATCH·DELETE /message-connections/{id}`, `POST …/{id}/duplicate`, `POST …/test` | Viewer / Editor, person only to change | the brokers messages go to |
+| `GET /message-destinations/{kind}/{id}` | Viewer | → topics or queues, where the broker lists them |
+| `POST /messages/send` | Editor | `SendMessageReq` → `SendMessageResp`; production without `confirm` → 409, no connection → 502 |
 | `POST /grpc/describe` | Editor | `{proto}` → service/method descriptors |
 | `POST /grpc/invoke` | Editor | `{url, proto, method, body, headers}` → `ApiResponse` |
 | `POST /grpc/reflect` | Editor | `{url, headers}` → service listing |
@@ -783,11 +953,11 @@ survives reloads without any of it entering these server shapes.)
 
 ```
 ApiRequest      { id, workspace_id, collection_id?, name, method, url,
-                  headers[], query[], body_mode, body, auth, ssh_connection_id?,
+                  headers[], query[], body_mode, body, auth, ssh_connection_id?, k8s_route?,
                   position, created_at, updated_at }
 UpsertApiRequestReq { collection_id?, name, method, url, headers, query,
-                  body_mode, body, auth, ssh_connection_id? }  // ← exactly these are saved
-ApiEnvironment  { id, workspace_id, name, variables{key:value}, is_active, created_at }
+                  body_mode, body, auth, ssh_connection_id?, k8s_route? }  // ← exactly these are saved
+ApiEnvironment  { id, workspace_id, name, variables{key:value}, k8s_route?, is_active, created_at }
 ApiHistoryEntry { id, workspace_id, method, url, status?, duration_ms?,
                   request(snapshot), response(snapshot), executed_at }
 ApiResponse     { status, status_text, headers[], body, body_base64,
@@ -818,8 +988,11 @@ ApiResponse     { status, status_text, headers[], body, body_base64,
   daemon), including sending WS messages live.
 - Call **gRPC** **unary** and **server-streaming** methods, from an uploaded
   `.proto` or via **server reflection**.
+- Deliver **messages** to Kafka, SQS, RabbitMQ and ActiveMQ and see what the broker
+  confirmed (see [Messages](#messages)).
 - Organize requests into nested **collections/folders**; **import** Postman v2.1 /
-  OpenAPI 3 / HAR; **export** a collection to OpenAPI; **sync** collections
+  OpenAPI 3 / HAR; read an **API from a repository** and keep it up to date;
+  **export** a collection to OpenAPI; **sync** collections
   with git as Postman files.
 - Parameterize with **environments** + `{{var}}` + dynamic `{{$guid}}` etc.;
   set **session/runtime variables** by hand or from scripts.
@@ -846,6 +1019,7 @@ ApiResponse     { status, status_text, headers[], body, body_base64,
   allowed; `file:`, `data:`, etc. are rejected.
 - **Send a `binary` (single-file) body** — there is no binary body mode (use
   **Multipart** with one **File** row).
+- **Read messages from a broker**, or list RabbitMQ and ActiveMQ queues.
 - **Call client-streaming or bidirectional gRPC** — only unary and
   server-streaming are supported.
 - **Treat scripts as a sandbox** — interactive runs execute in a dedicated
@@ -1030,6 +1204,12 @@ scripts it did not intend to change.
 |---|---|
 | `blocked address … (SSRF guard)` / *blocked by the private-address guard* | The URL (or a DNS result, or a redirect target) is an internal/loopback/private/link-local/CGNAT address. Blocked by default; a workspace admin can use **Allow private addresses…** for local development servers. A redirect toward one comes back unfollowed with a Trace note. A message saying *always blocked* is a cloud-metadata address or Otto's own daemon port: allowing private addresses does not lift it. |
 | *DNS lookup failed* / *connection refused* / *TLS certificate problem: …* | Send failures name their cause from the underlying error: the name didn't resolve, nothing listens on that host and port, or the server's certificate was rejected (with the reason — unknown authority, expired, wrong host name). |
+| *this cluster login may not port-forward in …* | The kubeconfig's user lacks `create` on `pods/portforward` in that namespace. Ask for it, or pick a namespace where you have it. |
+| *no ready pod behind service …* / *nothing listens on port …* | The target has no running pod, or the port is wrong or the app is still starting. Pick another port under **Send through**, or look at the pods on the Kubernetes page. |
+| *needs_confirm=k8s_prod* in an automation or a script | The step would change something on a production cluster. Only a person can confirm that, from the API page. |
+| *the broker closed the connection at sign-in* (ActiveMQ) | The port is not the STOMP one, or it expects TLS. Use the STOMP connector's port (61613, with TLS 61614), not 61616. |
+| *It isn't known whether the message arrived* | The connection broke after the message was handed over. Check the consumer or the queue before sending again. |
+| *needs_confirm=production* or a 403 for an agent's message | Only a person can confirm a message to production, from the API page. |
 | `needs_confirm=new_host` naming *its bound host* | A stored secret would go to a host other than the one it is bound to (an agent may have edited the request's url). Send it yourself and confirm, or put the url back. |
 | *the pre-request script computes with secret '…'* | Daemon-side scripts see `{{NAME}}` placeholders, not secret values; put `{{NAME}}` in the request itself (signing with a stored secret is not supported). |
 | `blocked url scheme: …` / `url has no host` | Only `http(s)/ws(s)/grpc(s)` with a host are allowed. No `file:`/`data:`. |
@@ -1072,6 +1252,7 @@ scripts it did not intend to change.
 | Plain-language helpers | `ui/src/lib/api/apiVars.ts` (variable resolution, method/status tones), `ui/src/lib/api/jsonTree.ts` |
 | UI store / scripts / import / codegen | `ui/src/lib/stores/apiClient.svelte.ts` (façade over `ui/src/lib/stores/apiClient/{model,revisions,tabs.svelte,drafts.svelte,saves,execute.svelte,curl,cookies.svelte,collectionsSync,automations.svelte}.ts`), `apiStream.svelte.ts`, `ui/src/lib/api/scripts.ts`, `importers.ts`, `codegen.ts` |
 | Backend (REST handlers) | `crates/otto-server/src/routes/api_client.rs` (+ `api_client/*`: handler groups and `ctx.rs`, the `ApiClientCtx` impl for the server), `grpc.rs`, `api_stream.rs`, `api_automation_runs.rs`, `api_oauth.rs` |
+| API from a repository | `crates/otto-apirepo` (jobs, review, update, gaps, trying), `crates/otto-apispec` (the reader), `ui/src/modules/api/repo/` |
 | REST execute engine | `crates/otto-apiclient/src/engine/` — environment + Keychain resolution (`env.rs`), secret ↔ host binding (`binding.rs`), cookie jars and clients (`client.rs`), SSH/SOCKS tunnels (`tunnel.rs`), send (`send.rs`, `auth.rs`, `multipart.rs`), history + retention (`history.rs`), ad-hoc and saved execute (`execute.rs`), automation steps (`steps.rs`); everything it needs from the daemon goes through the `ApiClientCtx` trait (`mod.rs`) |
 | Request / environment secrets | `crates/otto-apiclient/src/secrets.rs` (Keychain blobs, `$secret` markers, scrubbing) |
 | Engines (gRPC, automation scripts) | `crates/otto-apiclient/src/grpc.rs` (tonic/protox/prost-reflect), `crates/otto-apiclient/src/scripts.rs` (boa_engine `pm` runtime) — `routes/grpc.rs` is the thin auth wrapper |
