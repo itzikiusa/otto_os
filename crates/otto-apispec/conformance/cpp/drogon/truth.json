@@ -85,6 +85,51 @@
    }
   },
   {
+   "method": "GET",
+   "path": "/alloys-raw/{path}",
+   "raw_path": "/alloys-raw/([a-z]+)",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "pattern": "[a-z]+",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
    "method": "ANY",
    "path": "/any-status",
    "raw_path": "/any-status",
@@ -423,6 +468,37 @@
    }
   },
   {
+   "method": "GET",
+   "path": "/ingots/{path}",
+   "raw_path": "/ingots/([0-9]+)",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "pattern": "[0-9]+",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
    "method": "DELETE",
    "path": "/moulds/{1}",
    "raw_path": "/moulds/{1}",
@@ -632,19 +708,6 @@
  ],
  "runtime_only": [
   {
-   "method": "GET",
-   "path": "/alloys-raw/([a-z]+)",
-   "raw_path": "/alloys-raw/([a-z]+)",
-   "kind": "regex",
-   "parameters": [],
-   "other_parameters": "unknown",
-   "request_schema": "unknown",
-   "auth": "unknown",
-   "responses": "unknown",
-   "file": "src/controllers/api_v1_Alloys.h",
-   "line": 23
-  },
-  {
    "method": "POST",
    "path": "/from-env/hook",
    "raw_path": "/from-env/hook",
@@ -662,19 +725,6 @@
    },
    "file": "src/routes.cc",
    "line": 43
-  },
-  {
-   "method": "GET",
-   "path": "/ingots/([0-9]+)",
-   "raw_path": "/ingots/([0-9]+)",
-   "kind": "regex",
-   "parameters": [],
-   "other_parameters": "unknown",
-   "request_schema": "unknown",
-   "auth": "unknown",
-   "responses": "unknown",
-   "file": "src/routes.cc",
-   "line": 37
   }
  ],
  "implicit": []

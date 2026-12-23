@@ -49,8 +49,7 @@ fn path(d: Dialect, toks: &[Tok], sep: &str, depth: u8) -> (Ty, usize) {
         i += 1;
         let mut at = i;
         // The turbofish form of the same.
-        if toks.get(at).is_some_and(|t| t.is("::")) && toks.get(at + 1).is_some_and(|t| t.is("<"))
-        {
+        if toks.get(at).is_some_and(|t| t.is("::")) && toks.get(at + 1).is_some_and(|t| t.is("<")) {
             at += 1;
         }
         if toks.get(at).is_some_and(|t| t.is("<")) {
@@ -118,9 +117,11 @@ fn tuple(d: Dialect, group: &Tok, depth: u8) -> Ty {
 fn rust(toks: &[Tok], depth: u8) -> (Ty, usize) {
     let mut i = 0;
     while let Some(t) = toks.get(i) {
-        let skipped = ["&", "&&", "*", "mut", "dyn", "impl", "const", "for", "'", "?"]
-            .iter()
-            .any(|w| t.is(w))
+        let skipped = [
+            "&", "&&", "*", "mut", "dyn", "impl", "const", "for", "'", "?",
+        ]
+        .iter()
+        .any(|w| t.is(w))
             || t.id().is_some_and(|w| w.starts_with('\''));
         if !skipped {
             break;
@@ -177,7 +178,11 @@ fn rust(toks: &[Tok], depth: u8) -> (Ty, usize) {
     }
     while toks.get(i).is_some_and(|t| t.is("+")) {
         i += 1;
-        if toks.get(i).and_then(Tok::id).is_some_and(|w| w.starts_with('\'')) {
+        if toks
+            .get(i)
+            .and_then(Tok::id)
+            .is_some_and(|w| w.starts_with('\''))
+        {
             i += 1;
         } else {
             i += read(Dialect::Rust, &toks[i.min(toks.len())..], depth + 1).1;
@@ -187,12 +192,26 @@ fn rust(toks: &[Tok], depth: u8) -> (Ty, usize) {
 }
 
 const CPP_WORDS: &[&str] = &[
-    "const", "static", "constexpr", "inline", "struct", "class", "enum", "typename", "volatile",
-    "mutable", "virtual", "explicit", "extern", "friend", "thread_local", "register", "consteval",
+    "const",
+    "static",
+    "constexpr",
+    "inline",
+    "struct",
+    "class",
+    "enum",
+    "typename",
+    "volatile",
+    "mutable",
+    "virtual",
+    "explicit",
+    "extern",
+    "friend",
+    "thread_local",
+    "register",
+    "consteval",
 ];
 const CPP_BASIC: &[&str] = &[
-    "unsigned", "signed", "long", "short", "int", "char", "double", "float", "auto", "bool",
-    "void",
+    "unsigned", "signed", "long", "short", "int", "char", "double", "float", "auto", "bool", "void",
 ];
 
 fn cpp(toks: &[Tok], depth: u8) -> (Ty, usize) {
@@ -259,7 +278,15 @@ fn swift(toks: &[Tok], depth: u8) -> (Ty, usize) {
     loop {
         let words = skip_words(
             &toks[i.min(toks.len())..],
-            &["inout", "some", "any", "borrowing", "consuming", "sending", "isolated"],
+            &[
+                "inout",
+                "some",
+                "any",
+                "borrowing",
+                "consuming",
+                "sending",
+                "isolated",
+            ],
         );
         i += words;
         if toks.get(i).is_some_and(|t| t.is("@")) {
@@ -320,7 +347,16 @@ fn swift(toks: &[Tok], depth: u8) -> (Ty, usize) {
 fn dart(toks: &[Tok], depth: u8) -> (Ty, usize) {
     let mut i = skip_words(
         toks,
-        &["final", "const", "late", "static", "required", "covariant", "external", "abstract"],
+        &[
+            "final",
+            "const",
+            "late",
+            "static",
+            "required",
+            "covariant",
+            "external",
+            "abstract",
+        ],
     );
     let Some(t) = toks.get(i) else {
         return (Ty::default(), 0);
@@ -472,13 +508,15 @@ pub(crate) fn name_and_type(d: Dialect, toks: &[Tok]) -> (Vec<Rc<str>>, Option<R
         }
         Dialect::Cpp => {
             let (of, len) = read(d, toks, 0);
-            let name = toks.get(len).filter(|t| t.k == K::Id).map(|t| Rc::clone(&t.s));
+            let name = toks
+                .get(len)
+                .filter(|t| t.k == K::Id)
+                .map(|t| Rc::clone(&t.s));
             (name.into_iter().collect(), None, of)
         }
         Dialect::Dart => {
-            let own = toks.len() > 2
-                && (toks[0].is("this") || toks[0].is("super"))
-                && toks[1].is(".");
+            let own =
+                toks.len() > 2 && (toks[0].is("this") || toks[0].is("super")) && toks[1].is(".");
             if own {
                 return (vec![Rc::clone(&toks[2].s)], Some(Rc::from("this")), none);
             }
@@ -501,7 +539,10 @@ pub(crate) fn name_and_type(d: Dialect, toks: &[Tok]) -> (Vec<Rc<str>>, Option<R
             }
         }
         Dialect::Php => {
-            let mods = skip_words(toks, &["public", "private", "protected", "readonly", "static"]);
+            let mods = skip_words(
+                toks,
+                &["public", "private", "protected", "readonly", "static"],
+            );
             let of = ty(d, &toks[mods..]);
             let name = toks
                 .iter()
@@ -525,16 +566,32 @@ mod tests {
     #[test]
     fn types_of_every_language() {
         for (d, src, want) in [
-            (Dialect::Rust, "&'a mut Vec<Option<u32>>", "Vec<Option<u32>>"),
-            (Dialect::Rust, "web::Json<(u32, String)>", "web.Json<()<u32,String>>"),
+            (
+                Dialect::Rust,
+                "&'a mut Vec<Option<u32>>",
+                "Vec<Option<u32>>",
+            ),
+            (
+                Dialect::Rust,
+                "web::Json<(u32, String)>",
+                "web.Json<()<u32,String>>",
+            ),
             (Dialect::Rust, "[u8; 4]", "[]<u8>"),
             (Dialect::Rust, "impl Fn(u8) -> bool + Send", "fn<u8,bool>"),
             (Dialect::Cpp, "const std::vector<User>&", "std.vector<User>"),
             (Dialect::Cpp, "unsigned long long", "long"),
             (Dialect::Cpp, "const char *", "string"),
             (Dialect::Swift, "[String: [Int]]?", "?<{}<String,[]<Int>>>"),
-            (Dialect::Swift, "(User?, Error?) -> Void", "fn<?<User>,?<Error>,Void>"),
-            (Dialect::Dart, "Future<List<User?>>", "Future<List<?<User>>>"),
+            (
+                Dialect::Swift,
+                "(User?, Error?) -> Void",
+                "fn<?<User>,?<Error>,Void>",
+            ),
+            (
+                Dialect::Dart,
+                "Future<List<User?>>",
+                "Future<List<?<User>>>",
+            ),
             (Dialect::Zig, "!?[]const u8", "!<?<string>>"),
             (Dialect::Zig, "[]const User", "[]<User>"),
             (Dialect::Zig, "std.ArrayList(User)", "std.ArrayList<User>"),
@@ -548,13 +605,25 @@ mod tests {
     #[test]
     fn parameters_of_every_language() {
         for (d, src, name, label, of) in [
-            (Dialect::Rust, "Path(id): Path<u32>", "id", None, "Path<u32>"),
+            (
+                Dialect::Rust,
+                "Path(id): Path<u32>",
+                "id",
+                None,
+                "Path<u32>",
+            ),
             (Dialect::Cpp, "const User& user", "user", None, "User"),
             (Dialect::Swift, "for id: Int", "id", Some("for"), "Int"),
             (Dialect::Dart, "String name", "name", None, "String"),
             (Dialect::Dart, "this.name", "name", Some("this"), ""),
             (Dialect::Zig, "req: *Request", "req", None, "Request"),
-            (Dialect::Php, "private readonly Foo $foo", "$foo", Some("own"), "Foo"),
+            (
+                Dialect::Php,
+                "private readonly Foo $foo",
+                "$foo",
+                Some("own"),
+                "Foo",
+            ),
         ] {
             let (names, got, ty) = name_and_type(d, &lex_part(d, src, 1));
             assert_eq!(names.last().map(|n| &**n), Some(name), "{src}");

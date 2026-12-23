@@ -331,6 +331,9 @@ fn bind(
             "bind",
             "The path of this route is worked out at run time.",
         );
+        for child in hosts_in(right, APP) {
+            w.nodes[child].origin = Origin::Orphan;
+        }
         return Some(Val::Unknown);
     };
     if let Some(method) = method_of(right).filter(|_| matches!(right, Val::Sym(_))) {

@@ -50,14 +50,30 @@ impl Py {
     }
 
     pub fn keep_app(&self, flat: &Flat) {
-        let near = flat.chain.iter().rev().find(|r| r.is_app && flat.root.framework == "aiohttp");
+        let near = flat
+            .chain
+            .iter()
+            .rev()
+            .find(|r| r.is_app && flat.root.framework == "aiohttp");
         let app = Val::Router(Rc::clone(near.unwrap_or(&flat.root)));
-        let framework = flat.chain.last().map_or(flat.root.framework, |r| r.framework);
+        let framework = flat
+            .chain
+            .last()
+            .map_or(flat.root.framework, |r| r.framework);
         let names: Vec<String> = match framework {
             "sanic" | "tornado" => Vec::new(),
-            _ => self.hosts_of(flat, framework).iter().flatten().flat_map(|h| names_of(h)).collect(),
+            _ => self
+                .hosts_of(flat, framework)
+                .iter()
+                .flatten()
+                .flat_map(|h| names_of(h))
+                .collect(),
         };
-        let names = names.into_iter().filter(|n| n != "server_name").map(Val::str).collect();
+        let names = names
+            .into_iter()
+            .filter(|n| n != "server_name")
+            .map(Val::str)
+            .collect();
         let mut shared = self.shared.borrow_mut();
         shared.insert("local:%app".to_owned(), app);
         shared.insert("local:%host_names".to_owned(), Val::list(names));
@@ -68,7 +84,12 @@ impl Py {
 
     /// Parts of the host a handler gets like those of the path.
     pub fn host_given(&self) -> Vec<(String, Val)> {
-        let names = self.shared.borrow().get("local:%host_names").map(|n| n.items()).unwrap_or_default();
+        let names = self
+            .shared
+            .borrow()
+            .get("local:%host_names")
+            .map(|n| n.items())
+            .unwrap_or_default();
         let given: Vec<(String, Val)> = names
             .iter()
             .filter_map(|n| Some((n.as_str()?, Val::shaped(string_schema()))))
@@ -87,24 +108,32 @@ impl Py {
     /// inside WSGIContainer(..) or WSGIMiddleware(..).
     pub fn raw_app(&self, val: &Val) -> Option<Val> {
         let inner = val.as_call().and_then(|(_, args, _)| args.first().cloned());
-        [Some(val.clone()), inner].into_iter().flatten().find_map(|one| {
-            let (func, own) = match &one {
-                Val::Func(func) => (Rc::clone(func), usize::from(func.owner.is_some())),
-                Val::Inst(inst) => (inst.class.find_method("__call__")?, 1),
-                _ => return None,
-            };
-            let names: Vec<String> = self.params_of(&func.nd).into_iter().skip(own).map(|p| p.name).collect();
-            let has = |word: &str| names.iter().any(|n| n.trim_start_matches('_') == word);
-            let kind = match names.len() {
-                2 if has("start_response") => "wsgi",
-                3 if has("scope") && has("send") => "asgi",
-                _ => return None,
-            };
-            Some(Val::map(vec![
-                ("%raw_app".to_owned(), Val::str(kind)),
-                ("%app".to_owned(), one.clone()),
-            ]))
-        })
+        [Some(val.clone()), inner]
+            .into_iter()
+            .flatten()
+            .find_map(|one| {
+                let (func, own) = match &one {
+                    Val::Func(func) => (Rc::clone(func), usize::from(func.owner.is_some())),
+                    Val::Inst(inst) => (inst.class.find_method("__call__")?, 1),
+                    _ => return None,
+                };
+                let names: Vec<String> = self
+                    .params_of(&func.nd)
+                    .into_iter()
+                    .skip(own)
+                    .map(|p| p.name)
+                    .collect();
+                let has = |word: &str| names.iter().any(|n| n.trim_start_matches('_') == word);
+                let kind = match names.len() {
+                    2 if has("start_response") => "wsgi",
+                    3 if has("scope") && has("send") => "asgi",
+                    _ => return None,
+                };
+                Some(Val::map(vec![
+                    ("%raw_app".to_owned(), Val::str(kind)),
+                    ("%app".to_owned(), one.clone()),
+                ]))
+            })
     }
 
     pub fn run_raw(&self, kind: &str, app: &Val) {
@@ -112,7 +141,10 @@ impl Py {
             self.call_val(app, self.asgi_given(), None);
             return;
         }
-        let given = Given::of(vec![Val::http(Http::Request("wsgi")), Val::ext("%wsgi", &["start_response"])]);
+        let given = Given::of(vec![
+            Val::http(Http::Request("wsgi")),
+            Val::ext("%wsgi", &["start_response"]),
+        ]);
         let body = self.call_val(app, given, None);
         let first = body.items().first().map(|b| self.written_json(b));
         self.note(|r| {
@@ -127,7 +159,12 @@ impl Py {
 
     /// Handlers that only talk over a socket, and where they are registered.
     pub fn sockets(&self) -> Vec<(Val, (String, u32))> {
-        let kept = self.shared.borrow().get("%sockets").map(|s| s.items()).unwrap_or_default();
+        let kept = self
+            .shared
+            .borrow()
+            .get("%sockets")
+            .map(|s| s.items())
+            .unwrap_or_default();
         kept.iter()
             .filter_map(|one| {
                 let parts = one.items();
@@ -151,7 +188,8 @@ impl Py {
         let props = inst.props.borrow().clone();
         // One such object may be inside another.
         let inner = props.iter().find_map(|(_, v)| {
-            self.as_router(v).or_else(|| self.wrapped_app(v)?.as_router())
+            self.as_router(v)
+                .or_else(|| self.wrapped_app(v)?.as_router())
         })?;
         self.add_use(&inner, val.clone());
         Some(Val::Router(inner))
@@ -163,7 +201,11 @@ impl Py {
         let headers = given.args.get(1).map(|h| h.items()).unwrap_or_default();
         let mime = super::replies::mime_among(&headers);
         let schema = mime.as_ref().map(|m| {
-            if m.ends_with("json") { unknown_schema() } else { string_schema() }
+            if m.ends_with("json") {
+                unknown_schema()
+            } else {
+                string_schema()
+            }
         });
         self.note(|r| r.reply(status, mime, schema));
     }
@@ -175,20 +217,29 @@ impl Py {
             .entry("startup".to_owned())
             .or_insert_with(|| Val::list(Vec::new()));
         if let Val::List(items) = list {
-            items.borrow_mut().push(Val::list(vec![func.clone(), app.clone()]));
+            items
+                .borrow_mut()
+                .push(Val::list(vec![func.clone(), app.clone()]));
         }
     }
 
     pub fn start_apps(&self) {
         let waiting = self.shared.borrow_mut().remove("startup");
         for one in waiting.map(|w| w.items()).unwrap_or_default() {
-            let [Val::Func(func), app] = one.items().as_slice().to_owned().try_into().unwrap_or([Val::Nothing, Val::Nothing])
+            let [Val::Func(func), app] = one
+                .items()
+                .as_slice()
+                .to_owned()
+                .try_into()
+                .unwrap_or([Val::Nothing, Val::Nothing])
             else {
                 continue;
             };
             let takes = self.params_of(&func.nd).len();
             let args = if takes == 0 { Vec::new() } else { vec![app] };
-            self.call_func(&func, Given::of(args), None, None);
+            self.entry(&func.nd, || {
+                self.call_func(&func, Given::of(args), None, None)
+            });
         }
     }
 
@@ -200,13 +251,18 @@ impl Py {
         let (of, what) = owner.as_member()?;
         let router = of.as_router()?;
         let item = given.args.get(usize::from(name == "insert"))?;
-        let items = if name == "extend" { item.items() } else { vec![item.clone()] };
+        let items = if name == "extend" {
+            item.items()
+        } else {
+            vec![item.clone()]
+        };
         match (router.framework, what) {
             ("starlette" | "fastapi", "routes") => {
                 for one in &items {
                     self.add_entry(&router, one);
                 }
             }
+            ("litestar", _) => self.litestar_grow(&router, what, &items),
             ("aiohttp", "on_startup" | "cleanup_ctx") => {
                 for one in &items {
                     self.at_start(one, of);
@@ -224,13 +280,19 @@ impl Py {
         let mut inside = false;
         for (at, router) in flat.chain.iter().enumerate().rev() {
             // Its routes went over to the application around it.
-            let gone = at > 0 && flat.mounts.get(at - 1).is_some_and(|m| {
-                m.options.as_ref().is_some_and(|o| o.entry("%moved").is_some())
-            });
+            let gone = at > 0
+                && flat.mounts.get(at - 1).is_some_and(|m| {
+                    m.options
+                        .as_ref()
+                        .is_some_and(|o| o.entry("%moved").is_some())
+                });
             if gone {
                 continue;
             }
-            let own = router.prop("%failures").map(|l| l.items()).unwrap_or_default();
+            let own = router
+                .prop("%failures")
+                .map(|l| l.items())
+                .unwrap_or_default();
             for pair in own {
                 if let [what, handler] = pair.items().as_slice() {
                     // An application answers for the web errors of its own routes;
@@ -255,8 +317,14 @@ impl Py {
         let kids = nd.kids();
         if (2..=4).contains(&kids.len()) {
             // The value is kept too, so that its address stays its own.
-            let line = Val::list(vec![made.clone(), Val::str(&nd.f.rel), Val::Int(i64::from(nd.line()))]);
-            self.shared.borrow_mut().insert(format!("tuple:{}", made.address()), line);
+            let line = Val::list(vec![
+                made.clone(),
+                Val::str(&nd.f.rel),
+                Val::Int(i64::from(nd.line())),
+            ]);
+            self.shared
+                .borrow_mut()
+                .insert(format!("tuple:{}", made.address()), line);
         }
     }
 
@@ -264,8 +332,16 @@ impl Py {
         if !matches!(made, Val::List(_)) {
             return None;
         }
-        let kept = self.shared.borrow().get(&format!("tuple:{}", made.address())).cloned()?.items();
-        Some((kept.get(1)?.as_str()?, u32::try_from(kept.get(2)?.as_int()?).ok()?))
+        let kept = self
+            .shared
+            .borrow()
+            .get(&format!("tuple:{}", made.address()))
+            .cloned()?
+            .items();
+        Some((
+            kept.get(1)?.as_str()?,
+            u32::try_from(kept.get(2)?.as_int()?).ok()?,
+        ))
     }
 
     /// An object that is an ASGI application itself, with its __call__.
@@ -275,8 +351,14 @@ impl Py {
             return None;
         }
         let func = class.find_method("__call__")?;
-        let names: Vec<String> = self.params_of(&func.nd).into_iter().map(|p| p.name).collect();
-        let raw = names.len() == 4 && names.iter().any(|n| n == "scope") && names.iter().any(|n| n == "send");
+        let names: Vec<String> = self
+            .params_of(&func.nd)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let raw = names.len() == 4
+            && names.iter().any(|n| n == "scope")
+            && names.iter().any(|n| n == "send");
         let owner = match val {
             Val::Inst(_) => val.clone(),
             _ => self.stand_in(&class),
@@ -301,15 +383,23 @@ impl Py {
                 r.parts = true;
                 r.body_whole = false;
             });
-            self.shared.borrow_mut().insert("local:%part".to_owned(), Val::str(&name));
+            self.shared
+                .borrow_mut()
+                .insert("local:%part".to_owned(), Val::str(&name));
         }
     }
 
     /// What is taken from a part tells whether it is a file.
     pub fn part_use(&self, word: &str) -> Val {
-        let now = self.shared.borrow().get("local:%part").and_then(Val::as_str);
+        let now = self
+            .shared
+            .borrow()
+            .get("local:%part")
+            .and_then(Val::as_str);
         let (kind, surely) = match word {
-            "filename" | "secure_filename" | "read_chunk" | "stream" | "file" | "iter_chunked" => (Some(binary()), true),
+            "filename" | "secure_filename" | "read_chunk" | "stream" | "file" | "iter_chunked" => {
+                (Some(binary()), true)
+            }
             "read" | "data" | "get_data" => (Some(binary()), false),
             "text" | "get_text" => (Some(string_schema()), false),
             _ => (None, false),
@@ -317,7 +407,9 @@ impl Py {
         if let (Some(name), Some(kind)) = (&now, kind) {
             self.note(|r| {
                 let open = r.reads.iter().any(|x| {
-                    x.slot == Slot::Form && x.name == *name && (surely || is_unknown_schema(&x.schema))
+                    x.slot == Slot::Form
+                        && x.name == *name
+                        && (surely || is_unknown_schema(&x.schema))
                 });
                 if open {
                     r.refine(Slot::Form, name, kind);
@@ -325,7 +417,9 @@ impl Py {
             });
         }
         match word {
-            "filename" | "secure_filename" | "text" | "get_text" | "content_type" => Val::shaped(string_schema()),
+            "filename" | "secure_filename" | "text" | "get_text" | "content_type" => {
+                Val::shaped(string_schema())
+            }
             "read" | "data" | "get_data" | "read_chunk" => Val::shaped(binary()),
             _ => Val::opaque(None),
         }
@@ -333,8 +427,14 @@ impl Py {
 
     /// A field of a form that is used the way only files are.
     pub fn file_by_use(&self, slot: Slot, key: &str, word: &str) {
-        let holds_files = matches!(self.family.get(), "starlette" | "fastapi" | "litestar" | "aiohttp");
-        let as_file = matches!(word, "filename" | "content_type" | "file" | "read" | "seek" | "size");
+        let holds_files = matches!(
+            self.family.get(),
+            "starlette" | "fastapi" | "litestar" | "aiohttp"
+        );
+        let as_file = matches!(
+            word,
+            "filename" | "content_type" | "file" | "read" | "seek" | "size"
+        );
         if slot == Slot::Form && holds_files && as_file {
             self.note(|r| r.refine(slot, key, binary()));
         }
@@ -342,7 +442,11 @@ impl Py {
 
     /// Whether this is the content type of the request, also (.. or "").
     pub fn is_content_type(&self, val: &Val) -> bool {
-        let kept = self.shared.borrow().get("local:%content_type").map(Val::address);
+        let kept = self
+            .shared
+            .borrow()
+            .get("local:%content_type")
+            .map(Val::address);
         kept.is_some_and(|k| match val {
             Val::OneOf(all) => all.iter().any(|v| v.address() == k),
             _ => val.address() == k,
@@ -354,7 +458,12 @@ impl Py {
         if !self.is_content_type(one) {
             return;
         }
-        let mut names = self.shared.borrow().get("local:%mimes").map(|m| m.items()).unwrap_or_default();
+        let mut names = self
+            .shared
+            .borrow()
+            .get("local:%mimes")
+            .map(|m| m.items())
+            .unwrap_or_default();
         names.extend(other.items().into_iter().filter(|o| o.as_str().is_some()));
         self.shared
             .borrow_mut()
@@ -364,7 +473,13 @@ impl Py {
     /// The one kind of body a handler lets through is the kind it takes.
     pub fn settle_mime(&self, record: &mut Record) {
         let mut names: Vec<String> = Vec::new();
-        for name in self.shared.borrow().get("local:%mimes").map(|m| m.items()).unwrap_or_default() {
+        for name in self
+            .shared
+            .borrow()
+            .get("local:%mimes")
+            .map(|m| m.items())
+            .unwrap_or_default()
+        {
             let name = name.as_str().unwrap_or_default();
             if !names.contains(&name) {
                 names.push(name);
@@ -374,7 +489,12 @@ impl Py {
         let is_json = |n: &String| n.ends_with("json");
         if names.len() == 2 && names.iter().any(is_form) && names.iter().any(is_json) {
             // Either of the two is taken.
-            let more: Vec<_> = record.reads.iter().filter(|r| r.slot == Slot::Body).cloned().collect();
+            let more: Vec<_> = record
+                .reads
+                .iter()
+                .filter(|r| r.slot == Slot::Body)
+                .cloned()
+                .collect();
             record.reads.extend(more.into_iter().map(|mut read| {
                 read.slot = Slot::Form;
                 read
@@ -406,8 +526,21 @@ impl Py {
     /// initialize() gets the third part of the route.
     pub fn tornado_made(&self, owner: &Val, class: &Rc<Class>, options: Option<&Val>) {
         if let Some(func) = class.find_method("initialize") {
-            let named = options.and_then(|o| o.entry("%init")).map(|i| i.entries()).unwrap_or_default();
-            self.apart(|| self.call_func(&func, Given { args: Vec::new(), named }, Some(owner.clone()), None));
+            let named = options
+                .and_then(|o| o.entry("%init"))
+                .map(|i| i.entries())
+                .unwrap_or_default();
+            self.apart(|| {
+                self.call_func(
+                    &func,
+                    Given {
+                        args: Vec::new(),
+                        named,
+                    },
+                    Some(owner.clone()),
+                    None,
+                )
+            });
         }
     }
 
@@ -426,7 +559,12 @@ impl Py {
         let Some(func) = class.find_method("write_error") else {
             return plain;
         };
-        if self.shared.borrow_mut().insert("local:%failing".to_owned(), Val::Null).is_some() {
+        if self
+            .shared
+            .borrow_mut()
+            .insert("local:%failing".to_owned(), Val::Null)
+            .is_some()
+        {
             return plain;
         }
         let given = Given {
@@ -438,7 +576,11 @@ impl Py {
             self.call_func(&func, given, Some(owner.clone()), None);
         });
         self.shared.borrow_mut().remove("local:%failing");
-        let made = record.replies.into_iter().rev().find(|r| r.schema.is_some());
+        let made = record
+            .replies
+            .into_iter()
+            .rev()
+            .find(|r| r.schema.is_some());
         made.map_or(plain, |r| (r.mime, r.schema))
     }
 
@@ -467,14 +609,19 @@ impl Py {
 
     /// @tornado.web.authenticated
     pub fn tornado_login(&self, way: &mut Way) {
-        let found = self.tornado_owner().map(|(o, c)| self.tornado_user(&o, &c)).unwrap_or_default();
+        let found = self
+            .tornado_owner()
+            .map(|(o, c)| self.tornado_user(&o, &c))
+            .unwrap_or_default();
         if found.is_empty() {
             way.need_user();
         } else {
             way.add(any(&found, false));
         }
         if matches!(self.method_now().as_deref(), Some("GET" | "HEAD")) {
-            let page = self.own_app().and_then(|a| a.as_router()?.option("login_url"));
+            let page = self
+                .own_app()
+                .and_then(|a| a.as_router()?.option("login_url"));
             if page.is_some() {
                 way.record.reply(Some(302), None, None);
             }
@@ -505,8 +652,15 @@ impl Py {
                 continue;
             }
             let skip = skip.map(|s| s.items()).unwrap_or_default();
-            for plugin in router.prop("%plugins").map(|p| p.items()).unwrap_or_default() {
-                let name = self.class_of(&plugin).and_then(|c| c.find_fixed("name")).and_then(|n| n.as_str());
+            for plugin in router
+                .prop("%plugins")
+                .map(|p| p.items())
+                .unwrap_or_default()
+            {
+                let name = self
+                    .class_of(&plugin)
+                    .and_then(|c| c.find_fixed("name"))
+                    .and_then(|n| n.as_str());
                 let left_out = skip.iter().any(|s| {
                     s.address() == plugin.address()
                         || s.as_str().is_some() && s.as_str() == name
@@ -530,12 +684,18 @@ impl Py {
         };
         let own = ["path", "method", "callback", "name", "apply", "skip"];
         let config = options.map(|o| o.entries()).unwrap_or_default();
-        let config = config.into_iter().filter(|(k, _)| !own.contains(&k.as_str())).collect();
+        let config = config
+            .into_iter()
+            .filter(|(k, _)| !own.contains(&k.as_str()))
+            .collect();
         let route = Val::map(vec![
             ("%row".to_owned(), Val::Bool(true)),
             ("config".to_owned(), Val::map(config)),
             ("callback".to_owned(), Val::http(Http::Next)),
-            ("method".to_owned(), self.method_now().map_or(Val::Nothing, Val::str)),
+            (
+                "method".to_owned(),
+                self.method_now().map_or(Val::Nothing, Val::str),
+            ),
         ]);
         let made = self.apart(|| {
             let given = Given::of(vec![Val::http(Http::Next), route]);
@@ -556,6 +716,7 @@ impl Py {
         }
         let (of, args, _) = prefix.as_call()?;
         let (pkg, name) = of.ext_name()?;
-        (matches!(pkg, "re" | "regex") && last(&name) == "compile").then(|| args.first()?.as_str())?
+        (matches!(pkg, "re" | "regex") && last(&name) == "compile")
+            .then(|| args.first()?.as_str())?
     }
 }

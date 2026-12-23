@@ -13,11 +13,30 @@ use crate::langs::lines::FoundRoute;
 
 /// Words without which no line of a file can be a route.
 const TOKENS: &[&str] = &[
-    "route", "Route", "@", "add_", "path(", "url(", "URLSpec(", "web.", "Handler", ".register(",
+    "route",
+    "Route",
+    "@",
+    "add_",
+    "path(",
+    "url(",
+    "URLSpec(",
+    "web.",
+    "Handler",
+    ".register(",
 ];
 
 /// Names in decorators such as @router.get(PATH) that need no visible path.
-const ROUTERS: &[&str] = &["app", "api", "bp", "blp", "blueprint", "ns", "namespace", "routes", "web"];
+const ROUTERS: &[&str] = &[
+    "app",
+    "api",
+    "bp",
+    "blp",
+    "blueprint",
+    "ns",
+    "namespace",
+    "routes",
+    "web",
+];
 
 pub(crate) fn has_route_token(text: &str) -> bool {
     TOKENS.iter().any(|t| text.contains(t))
@@ -75,7 +94,10 @@ impl Look<'_> {
     fn call(&self, call: &Nd) -> Option<(String, String)> {
         let (object, name) = callee(call)?;
         let last = object.rsplit('.').next().unwrap_or(&object);
-        let args = call.field("arguments").map(|a| a.kids()).unwrap_or_default();
+        let args = call
+            .field("arguments")
+            .map(|a| a.kids())
+            .unwrap_or_default();
         let place: Vec<&Nd> = args.iter().filter(|a| !a.is("keyword_argument")).collect();
         let parent = call.parent();
         let on_top = parent.as_ref().is_some_and(|p| p.is("decorator"));
@@ -95,16 +117,22 @@ impl Look<'_> {
             "add_url_rule" | "add_api_route" | "add_get" | "add_post" | "add_put" | "add_patch"
             | "add_delete" => args.len() > 1,
             "path" | "re_path" | "url" => {
-                self.text.contains("django") && in_list(call) && place.get(1).is_some_and(|v| !leads_on(v))
+                self.text.contains("django")
+                    && in_list(call)
+                    && place.get(1).is_some_and(|v| !leads_on(v))
             }
             "URLSpec" => self.text.contains("tornado") && in_list(call),
             "Route" | "APIRoute" => {
-                ["starlette", "fastapi"].iter().any(|w| self.text.contains(w))
+                ["starlette", "fastapi"]
+                    .iter()
+                    .any(|w| self.text.contains(w))
                     && place.len() > 1
                     && in_list(call)
             }
             "register" => {
-                self.text.contains("rest_framework") && place.len() > 1 && last.to_lowercase().contains("router")
+                self.text.contains("rest_framework")
+                    && place.len() > 1
+                    && last.to_lowercase().contains("router")
             }
             "http_get" | "http_post" | "http_put" | "http_patch" | "http_delete" => on_top,
             "route" | "api_route" => {
@@ -133,7 +161,10 @@ impl Look<'_> {
 
 fn is_router(name: &str) -> bool {
     let low = name.to_lowercase();
-    ROUTERS.contains(&low.as_str()) || low.contains("router") || low.ends_with("_bp") || low.ends_with("_app")
+    ROUTERS.contains(&low.as_str())
+        || low.contains("router")
+        || low.ends_with("_bp")
+        || low.ends_with("_app")
 }
 
 /// An entry of a list, written there or added to it.
@@ -143,7 +174,9 @@ fn in_list(call: &Nd) -> bool {
         "argument_list" => p
             .parent()
             .and_then(|c| callee(&c))
-            .is_some_and(|(_, name)| matches!(name.as_str(), "append" | "insert" | "i18n_patterns")),
+            .is_some_and(|(_, name)| {
+                matches!(name.as_str(), "append" | "insert" | "i18n_patterns")
+            }),
         _ => false,
     })
 }
@@ -151,7 +184,9 @@ fn in_list(call: &Nd) -> bool {
 /// include(...), api.urls and admin.site.urls stand for other lists.
 fn leads_on(view: &Nd) -> bool {
     let text = view.text();
-    text.starts_with("include(") || text.ends_with(".urls") || matches!(view.kind(), "list" | "tuple")
+    text.starts_with("include(")
+        || text.ends_with(".urls")
+        || matches!(view.kind(), "list" | "tuple")
 }
 
 fn path_text(nd: &Nd) -> String {
@@ -170,8 +205,10 @@ fn handler_entry(item: &Nd) -> Option<String> {
     }
     let text = path_text(path);
     let name = handler.text().rsplit('.').next().unwrap_or_default();
-    let class = name.chars().next().is_some_and(char::is_uppercase) && name.chars().any(char::is_lowercase);
-    (text.trim_start_matches('^').starts_with('/') && class && !name.contains("Socket")).then_some(text)
+    let class =
+        name.chars().next().is_some_and(char::is_uppercase) && name.chars().any(char::is_lowercase);
+    (text.trim_start_matches('^').starts_with('/') && class && !name.contains("Socket"))
+        .then_some(text)
 }
 
 fn names_of(root: &Nd) -> BTreeSet<String> {
@@ -253,7 +290,10 @@ urlpatterns = [
 somewhere = path("d/", views.d)
 "#,
         );
-        assert_eq!(django, vec![(5, "ANY a/".to_owned()), (7, "ANY c/".to_owned())]);
+        assert_eq!(
+            django,
+            vec![(5, "ANY a/".to_owned()), (7, "ANY c/".to_owned())]
+        );
         let tornado = lines(
             r#"from tornado.web import Application
 app = Application([

@@ -114,11 +114,28 @@ pub(super) fn lex(src: &str, paths: bool) -> Lexed {
 pub(super) struct Cursor {
     lexed: Lexed,
     pub at: usize,
+    deep: u32,
 }
 
 impl Cursor {
     pub fn new(lexed: Lexed) -> Self {
-        Self { lexed, at: 0 }
+        Self {
+            lexed,
+            at: 0,
+            deep: 0,
+        }
+    }
+
+    /// Read something that may hold more of its own kind. What nests deeper
+    /// than any type does is not read.
+    pub fn inside<T>(&mut self, read: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.deep >= 100 {
+            return None;
+        }
+        self.deep += 1;
+        let out = read(self);
+        self.deep -= 1;
+        out
     }
 
     pub fn peek(&self) -> Option<&Tok> {

@@ -8,6 +8,7 @@ mod beego;
 mod calls;
 mod contexts;
 mod ctx;
+mod entries;
 mod eval;
 mod exec;
 mod gozero;
@@ -21,6 +22,9 @@ mod proto;
 mod restful;
 mod routes;
 mod schema;
+#[cfg(test)]
+mod shapes;
+mod static_types;
 mod stdlib;
 mod swag;
 #[cfg(test)]
@@ -87,6 +91,8 @@ struct GoMod {
     replaces: Vec<(String, String, String)>,
 }
 
+type KnownFields = Rc<Vec<(types::Field, bool)>>;
+
 pub(crate) struct GoRepo {
     root: PathBuf,
     mods: Vec<GoMod>,
@@ -94,6 +100,11 @@ pub(crate) struct GoRepo {
     cache: Option<PathBuf>,
     pkgs: RefCell<HashMap<String, Option<Rc<Pkg>>>>,
     methods_by_name: RefCell<Option<HashMap<String, Vec<Rc<FnDecl>>>>>,
+    /// Fields by struct body, and what a named type is by package and name.
+    fields: RefCell<HashMap<(usize, u32), KnownFields>>,
+    shapes: RefCell<HashMap<String, HashMap<String, types::Ty>>>,
+    /// The names a function declares, by function.
+    locals: RefCell<HashMap<(usize, u32), static_types::Locals>>,
     /// Only routes are wanted: stay inside the repository and do not load every
     /// package to find which type implements an interface.
     pub light: bool,
@@ -102,6 +113,8 @@ pub(crate) struct GoRepo {
     pub substituted: RefCell<BTreeMap<String, (String, String)>>,
     /// A dependency the repository names could not be found on this computer.
     pub missing: RefCell<BTreeMap<String, String>>,
+    /// Whether a library names a framework, by package.
+    with_framework: RefCell<HashMap<String, bool>>,
 }
 
 impl GoRepo {
@@ -145,12 +158,100 @@ impl GoRepo {
             cache: module_cache(),
             pkgs: RefCell::new(HashMap::new()),
             methods_by_name: RefCell::new(None),
+            fields: RefCell::default(),
+            locals: RefCell::default(),
+            shapes: RefCell::default(),
             light,
             substituted: RefCell::new(BTreeMap::new()),
             missing: RefCell::new(BTreeMap::new()),
+            with_framework: RefCell::default(),
         }
     }
 
+    /// Whether a package of a library names a framework, by a look at its text.
+    /// Most do not, and are then never parsed.
+    fn library_names_framework(&self, import: &str) -> bool {
+        if let Some(known) = self.with_framework.borrow().get(import) {
+            return *known;
+        }
+        let before = (
+            self.missing.borrow().clone(),
+            self.substituted.borrow().clone(),
+        );
+        let dir = self.dependency_dir(import);
+        // Only looking is no need for it.
+        self.missing.replace(before.0);
+        self.substituted.replace(before.1);
+        let walk = |dir: PathBuf| {
+            let mut walk = WalkBuilder::new(dir);
+            let walk = walk.max_depth(Some(1)).standard_filters(false);
+            walk.follow_links(false).build().flatten()
+        };
+        let names = dir.into_iter().flat_map(walk).any(|entry| {
+            let path = entry.path();
+            let code = path.extension().is_some_and(|e| e == "go");
+            let small = entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() < MAX_PACKAGE_BYTES);
+            let text = (code && small).then(|| std::fs::read_to_string(path).ok());
+            text.flatten().is_some_and(|text| {
+                let head = text.split("\nfunc ").next().unwrap_or(&text);
+                let mut imports = head.lines().filter_map(|l| l.split('"').nth(1));
+                imports.any(stdlib::is_framework) || text.contains("http.ServeMux")
+            })
+        });
+        let mut known = self.with_framework.borrow_mut();
+        known.insert(import.to_owned(), names);
+        names
+    }
+
+    /// File and line where a `go.mod` names a module, with its version.
+    pub fn required_at(&self, module: &str) -> Option<(String, u32, String)> {
+        self.mods.iter().find_map(|m| {
+            let rel = match m.dir.as_str() {
+                "" => "go.mod".to_owned(),
+                dir => format!("{dir}/go.mod"),
+            };
+            let text = std::fs::read_to_string(self.root.join(&rel)).ok()?;
+            let named = |l: &str| l.split_whitespace().any(|word| word == module);
+            let at = text.lines().position(named)?;
+            let version = m.requires.iter().find(|(name, _)| name == module);
+            let version = version.map(|(_, v)| v.clone()).unwrap_or_default();
+            Some((rel, at as u32 + 1, version))
+        })
+    }
+
+    /// A framework this repository uses: the module of it that a `go.mod` names.
+    pub fn framework_module(&self) -> Option<&str> {
+        let named = self.mods.iter().flat_map(|m| m.requires.iter());
+        let mut names = named.map(|(name, _)| name.as_str());
+        names.find(|name| stdlib::is_framework_module(name))
+    }
+
+    /// File and line where the repository starts a server of the standard library.
+    pub fn plain_server(&self) -> Option<(String, u32)> {
+        let starts = |l: &str| l.contains("http.ListenAndServe") || l.contains("http.Server{");
+        self.dirs.values().flatten().find_map(|source| {
+            let text = self.source_text(source)?;
+            let at = text.lines().position(starts)?;
+            Some((source.rel.clone(), at as u32 + 1))
+        })
+    }
+
+    /// Look for every library that the repository imports, so that `missing`
+    /// has those that are not on this computer.
+    pub fn look_for_libraries(&self) {
+        let mut paths: std::collections::BTreeSet<String> = Default::default();
+        for source in self.dirs.values().flatten() {
+            let text = self.source_text(source).unwrap_or_default();
+            let head = text.split("\nfunc ").next().unwrap_or(&text);
+            let quoted = head.lines().filter_map(|l| l.split('"').nth(1));
+            paths.extend(quoted.filter(|p| p.contains('.')).map(str::to_owned));
+        }
+        for path in paths.iter().filter(|p| !self.is_own(p)) {
+            self.dependency_dir(path);
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.dirs.is_empty()
     }
@@ -400,9 +501,24 @@ impl GoRepo {
         found
     }
 
+    /// The imports of a file. They stand at its top, so nothing is searched for
+    /// them inside the functions, which can be long.
+    pub(crate) fn imports(file: &Rc<SrcFile>) -> Vec<Nd> {
+        let code = |k: &Nd| k.kind().ends_with("_declaration") && !k.is("import_declaration");
+        let top = ast::root(file).kids().into_iter().filter(|k| !code(k));
+        top.flat_map(|k| k.all("import_spec")).collect()
+    }
+
+    /// The import path in front of `kit.New`. Only a plain name can stand for a
+    /// package, and the text of a long chain of calls is not looked at.
+    pub(crate) fn package_of(&self, selector: &Nd) -> Option<String> {
+        let operand = selector.field("operand").filter(|o| o.is("identifier"))?;
+        self.qualifier(&selector.f, operand.text())
+    }
+
     fn find_qualifier(&self, file: &Rc<SrcFile>, qualifier: &str) -> Option<String> {
         let mut plain = Vec::new();
-        for spec in ast::root(file).all("import_spec") {
+        for spec in Self::imports(file) {
             let Some(path) = spec.field("path").and_then(|p| ast::string_value(&p)) else {
                 continue;
             };
@@ -667,8 +783,14 @@ fn index_package(path: &str, files: Vec<Rc<SrcFile>>) -> Pkg {
                 }
                 "function_declaration" => {
                     let name = decl.field_text("name");
+                    // A package can have many of these.
+                    let key = if name == "init" {
+                        format!("init {}", pkg.funcs.len())
+                    } else {
+                        name.clone()
+                    };
                     pkg.funcs.insert(
-                        name.clone(),
+                        key,
                         Rc::new(FnDecl {
                             nd: decl,
                             name,

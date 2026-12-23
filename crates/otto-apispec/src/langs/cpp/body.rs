@@ -8,10 +8,10 @@ use std::rc::Rc;
 use serde_json::{json, Value};
 
 use super::host::values;
+use crate::langs::tokens::lex::{lex_part, Dialect};
 use crate::langs::tokens::out::{
     binary, mime_of_file, text, Basic, Step, BYTES, FORM, HTML, JSON, MULTIPART, TEXT,
 };
-use crate::langs::tokens::lex::{lex_part, Dialect};
 use crate::langs::tokens::parse::expr;
 use crate::langs::tokens::scan::{called, literal_json, Body, Scan, BODY};
 use crate::langs::tokens::syn::{walk_all, Arg, Ex, Func, Toks, Ty, E, X};
@@ -19,9 +19,22 @@ use crate::model::{self, Place, Request};
 
 /// Types a function has among its parameters when it works on a request.
 const CARRIERS: &[&str] = &[
-    "request", "response", "Request", "Response", "HttpRequest", "HttpResponse", "HttpRequestPtr",
-    "HttpResponsePtr", "HTTPServerRequest", "HTTPServerResponse", "http_request", "http_response",
-    "ResponseWriter", "request_handle_t", "OutgoingResponse", "IncomingRequest",
+    "request",
+    "response",
+    "Request",
+    "Response",
+    "HttpRequest",
+    "HttpResponse",
+    "HttpRequestPtr",
+    "HttpResponsePtr",
+    "HTTPServerRequest",
+    "HTTPServerResponse",
+    "http_request",
+    "http_response",
+    "ResponseWriter",
+    "request_handle_t",
+    "OutgoingResponse",
+    "IncomingRequest",
 ];
 
 #[derive(Default)]
@@ -40,13 +53,16 @@ fn uploaded(s: &Scan<'_, '_>, key: &str) -> bool {
     let from = |x: &X| {
         let x = s.origin(x);
         called(&x).is_some_and(|(_, name, _, args)| {
-            name == "GetFormDataArg" && args.first().and_then(|a| s.text(&a.v)).as_deref() == Some(key)
+            name == "GetFormDataArg"
+                && args.first().and_then(|a| s.text(&a.v)).as_deref() == Some(key)
         })
     };
     let mut named = false;
     let (mut used, mut measured) = (0, 0);
     walk_all(&s.code(), &mut |x| {
-        let E::Dot(Some(on), name, _) = &x.e else { return };
+        let E::Dot(Some(on), name, _) = &x.e else {
+            return;
+        };
         match &**name {
             "filename" | "content_type" => named |= from(on),
             "value" if from(on) => used += 1,
@@ -81,7 +97,12 @@ fn last_of(x: &X) -> String {
 /// `CT_TEXT_HTML`, `kApplicationJson` and written types as a media type.
 fn mime_of(s: &Scan<'_, '_>, x: &X) -> Option<String> {
     if let Some(t) = s.text(x) {
-        let plain = t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let plain = t
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         return plain.contains('/').then_some(plain);
     }
     // `MIME(Application, Json)`
@@ -121,7 +142,8 @@ pub(super) fn read_as(name: &str, gens: &[Ty]) -> Option<Ty> {
         "asInt64" | "asUInt64" | "GetInt64" | "asLargestInt" => "long",
         "asDouble" | "d" | "asFloat" | "GetDouble" | "as_double" => "double",
         "asBool" | "b" | "GetBool" | "as_bool" => "bool",
-        "get" | "As" | "as" | "getValue" | "optValue" | "convert" | "extract" | "get_ptr" | "getOptional" => {
+        "get" | "As" | "as" | "getValue" | "optValue" | "convert" | "extract" | "get_ptr"
+        | "getOptional" => {
             return gens.first().cloned();
         }
         _ => return None,
@@ -138,8 +160,12 @@ fn raw_body(x: &X) -> bool {
                 let on = on.path().unwrap_or_default().to_ascii_lowercase();
                 let on = on.rsplit('.').next().unwrap_or("");
                 let request = on.starts_with("req") || on == "r" || on.starts_with("http_req");
-                (&**name == "body" || &**name == "getBody" || &**name == "bodyView"
-                    || &**name == "RequestBody" || &**name == "stream" || &**name == "extract_string")
+                (&**name == "body"
+                    || &**name == "getBody"
+                    || &**name == "bodyView"
+                    || &**name == "RequestBody"
+                    || &**name == "stream"
+                    || &**name == "extract_string")
                     && (request || &**name == "RequestBody")
             }
             _ => false,
@@ -153,10 +179,12 @@ impl CppBody {
         self.names.iter().any(|n| n == name)
     }
 
-    fn from_request(&self, s: &mut Scan<'_, '_>, name: &str, ty: Option<&Ty>, required: bool) {
+    fn asked(&self, s: &mut Scan<'_, '_>, name: &str, ty: Option<&Ty>, required: bool) {
         // The fields of a form are asked for like those of the query.
         let sent = !s.methods.is_empty()
-            && s.methods.iter().all(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"));
+            && s.methods
+                .iter()
+                .all(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"));
         let form = s.fw == "cpp-httplib" || self.form;
         if form && sent && !self.is_path(name) {
             s.field(FORM, name, text());
@@ -212,7 +240,9 @@ impl CppBody {
                 if let Some(schema) = self.echo(s, x) {
                     return schema;
                 }
-                let Some(step) = s.step(args) else { return schema };
+                let Some(step) = s.step(args) else {
+                    return schema;
+                };
                 let on = self.json_at(s, base, depth + 1);
                 held(&on, &step)
             }
@@ -245,11 +275,18 @@ impl CppBody {
                 let name = last_of(x);
                 match &f.e {
                     E::Dot(Some(base), ..)
-                        if args.is_empty() && matches!(
-                            &*name,
-                            "dump" | "toStyledString" | "serialize" | "str" | "c_str" | "get"
-                                | "ExtractValue" | "to_string"
-                        ) =>
+                        if args.is_empty()
+                            && matches!(
+                                &*name,
+                                "dump"
+                                    | "toStyledString"
+                                    | "serialize"
+                                    | "str"
+                                    | "c_str"
+                                    | "get"
+                                    | "ExtractValue"
+                                    | "to_string"
+                            ) =>
                     {
                         return self.json_at(s, base, depth + 1);
                     }
@@ -264,7 +301,11 @@ impl CppBody {
                 }
                 if matches!(
                     &*name,
-                    "mmm" | "make_metamap" | "url_parameters" | "get_parameters" | "post_parameters"
+                    "mmm"
+                        | "make_metamap"
+                        | "url_parameters"
+                        | "get_parameters"
+                        | "post_parameters"
                 ) {
                     let all = self.symbols(s, args);
                     if !all.is_empty() {
@@ -288,9 +329,25 @@ impl CppBody {
                 }
                 let holds = matches!(
                     &*name,
-                    "json" | "wvalue" | "Value" | "value" | "object" | "array" | "move" | "serialize"
-                        | "writeString" | "write" | "dump" | "ToString" | "ToStableString"
-                        | "json_encode" | "stringify" | "MakeObject" | "to_json" | "number" | "forward"
+                    "json"
+                        | "wvalue"
+                        | "Value"
+                        | "value"
+                        | "object"
+                        | "array"
+                        | "move"
+                        | "serialize"
+                        | "writeString"
+                        | "write"
+                        | "dump"
+                        | "ToString"
+                        | "ToStableString"
+                        | "json_encode"
+                        | "stringify"
+                        | "MakeObject"
+                        | "to_json"
+                        | "number"
+                        | "forward"
                         | "make_optional"
                 );
                 let list = name == "MakeArray" || name == "array";
@@ -299,7 +356,12 @@ impl CppBody {
                     let pairs: Vec<X> = all
                         .chunks(2)
                         .filter(|c| c.len() == 2)
-                        .map(|c| Rc::new(Ex { e: E::List(c.to_vec()), line: x.line }))
+                        .map(|c| {
+                            Rc::new(Ex {
+                                e: E::List(c.to_vec()),
+                                line: x.line,
+                            })
+                        })
                         .collect();
                     return self.pairs(s, &pairs, depth);
                 }
@@ -431,15 +493,17 @@ impl CppBody {
         let key = args.first().and_then(|a| s.text(&a.v));
         let list = |ty: &str| Ty::new("vector", vec![Ty::new(ty, Vec::new())]);
         match (name, &key) {
-            ("get" | "pop", Some(k)) if who == "url_params" => self.from_request(s, k, None, false),
+            ("get" | "pop", Some(k)) if who == "url_params" => self.asked(s, k, None, false),
             ("get_list", Some(k)) if who == "url_params" => {
-                self.from_request(s, k, Some(&list("string")), false);
+                self.asked(s, k, Some(&list("string")), false);
             }
             ("get" | "get_list" | "has" | "find" | "at", Some(k)) if self.is_form(s, on) => {
                 s.field(FORM, k, text());
             }
             // `request.headers().tryGet<Http::Header::Authorization>()`
-            ("get" | "tryGet" | "has", None) if gens.first().is_some_and(|t| t.path.contains("Header")) => {
+            ("get" | "tryGet" | "has", None)
+                if gens.first().is_some_and(|t| t.path.contains("Header")) =>
+            {
                 let name = dashed(&gens[0].name);
                 s.param(Place::Header, &name, None, false);
             }
@@ -453,14 +517,22 @@ impl CppBody {
             }
             ("extract_string" | "extract_utf8string", _) => s.take(TEXT, text()),
             (
-                "getParameter" | "getQueryParameter" | "getOptionalParameter" | "GetArg" | "get_param_value" | "HasArg"
+                "getParameter"
+                | "getQueryParameter"
+                | "getOptionalParameter"
+                | "GetArg"
+                | "get_param_value"
+                | "get_query_parameter"
+                | "HasArg"
                 | "has_param",
                 Some(k),
-            ) => self.from_request(s, k, gens.first(), false),
+            ) => self.asked(s, k, gens.first(), false),
             ("GetArgVector" | "get_param_values", Some(k)) => {
-                self.from_request(s, k, Some(&list("string")), false);
+                self.asked(s, k, Some(&list("string")), false);
             }
-            ("GetPathArg" | "getPathVariable", Some(k)) => s.param(Place::Path, k, None, true),
+            ("GetPathArg" | "getPathVariable" | "get_path_parameter", Some(k)) => {
+                s.param(Place::Path, k, None, true)
+            }
             ("at", Some(k)) if who == "path_params" => s.param(Place::Path, k, None, true),
             ("param" | "hasParam", Some(k)) if s.fw == "pistache" => {
                 let k = k.trim_start_matches(':');
@@ -594,7 +666,9 @@ impl CppBody {
         }
         if let Some(way) = self.way_into(s, x, 0).filter(|w| !w.is_empty()) {
             // `body.value("size", 1)`
-            let usual = args.get(1).filter(|_| matches!(name, "value" | "optValue" | "get"));
+            let usual = args
+                .get(1)
+                .filter(|_| matches!(name, "value" | "optValue" | "get"));
             let schema = usual.map(|a| self.json(s, &a.v));
             let schema = schema.or_else(|| sent_as(name));
             s.inside(JSON, &way, schema.unwrap_or_else(model::unknown_schema));
@@ -640,16 +714,37 @@ impl CppBody {
                     // The same value held in another way.
                     let same = matches!(
                         &**name,
-                        "get" | "value" | "extract" | "as_array" | "as_object" | "items" | "GetArray"
-                            | "GetObject" | "lo" | "begin"
+                        "get"
+                            | "value"
+                            | "extract"
+                            | "as_array"
+                            | "as_object"
+                            | "items"
+                            | "GetArray"
+                            | "GetObject"
+                            | "lo"
+                            | "begin"
                     );
                     return same.then(|| self.way_into(s, base, depth + 1)).flatten();
                 };
                 let keyed = matches!(
                     &**name,
-                    "at" | "value" | "get" | "contains" | "has" | "isMember" | "HasMember" | "HasKey"
-                        | "getValue" | "optValue" | "has_field" | "find" | "getArray" | "getObject"
-                        | "count" | "isArray" | "isObject"
+                    "at" | "value"
+                        | "get"
+                        | "contains"
+                        | "has"
+                        | "isMember"
+                        | "HasMember"
+                        | "HasKey"
+                        | "getValue"
+                        | "optValue"
+                        | "has_field"
+                        | "find"
+                        | "getArray"
+                        | "getObject"
+                        | "count"
+                        | "isArray"
+                        | "isObject"
                 );
                 if !keyed {
                     return None;
@@ -673,7 +768,9 @@ impl CppBody {
         let told = args.iter().find_map(|a| mime_of(s, &a.v));
         told.unwrap_or_else(|| {
             let name = args.iter().find_map(|a| s.text(&a.v));
-            name.and_then(|n| mime_of_file(&n)).unwrap_or("*/*").to_owned()
+            name.and_then(|n| mime_of_file(&n))
+                .unwrap_or("*/*")
+                .to_owned()
         })
     }
 
@@ -688,12 +785,17 @@ impl CppBody {
     }
 
     fn is_query(&self, s: &Scan<'_, '_>, on: Option<&X>) -> bool {
-        !self.is_form(s, on) && on.is_some_and(|on| {
-            matches!(
-                &*last_of(&s.origin(on)),
-                "parse_query" | "split_query" | "getQueryParameters" | "getParameters" | "parameters"
-            )
-        })
+        !self.is_form(s, on)
+            && on.is_some_and(|on| {
+                matches!(
+                    &*last_of(&s.origin(on)),
+                    "parse_query"
+                        | "split_query"
+                        | "getQueryParameters"
+                        | "getParameters"
+                        | "parameters"
+                )
+            })
     }
 
     /// What is put into the response. Gives whether the call was one of these.
@@ -722,7 +824,8 @@ impl CppBody {
             "newHttpViewResponse" => s.fresh(&[], Some(HTML), Some(text())),
             // Written to what `response.send()` gave.
             "stringify" | "condense" if s.fw == "poco" => {
-                let value = on.filter(|o| !last_of(o).starts_with("Stringifier") && last_of(o) != "JSON");
+                let value =
+                    on.filter(|o| !last_of(o).starts_with("Stringifier") && last_of(o) != "JSON");
                 if let Some(x) = value.or(arg(0)) {
                     let schema = self.json(s, x);
                     self.amend(s, schema);
@@ -749,14 +852,18 @@ impl CppBody {
                 let status = codes(s, 0);
                 s.set_status(&status);
             }
-            "setContentTypeCode" | "setContentTypeString" | "setContentType" | "SetContentType"
-            | "setMime" | "setContentTypeCodeAndCustomString" => {
+            "setContentTypeCode"
+            | "setContentTypeString"
+            | "setContentType"
+            | "SetContentType"
+            | "setMime"
+            | "setContentTypeCodeAndCustomString" => {
                 if let Some(mime) = arg(0).and_then(|x| mime_of(s, x)) {
                     s.set_mime(&mime);
                 }
             }
-            "append_header" | "set_header" | "add_header" | "putHeader" | "addHeader" | "SetHeader"
-            | "insertHeader" | "putHeader_Unsafe" => self.header(s, args),
+            "append_header" | "set_header" | "add_header" | "putHeader" | "addHeader"
+            | "SetHeader" | "insertHeader" | "putHeader_Unsafe" => self.header(s, args),
             "add" if on.is_some_and(|o| last_of(o) == "headers") => {
                 if let Some(mime) = arg(0).and_then(|x| mime_of(s, x)) {
                     s.set_mime(&mime);
@@ -801,6 +908,7 @@ impl CppBody {
             }
             "done" if s.fw == "restinio" => s.send(),
             "reply" => self.reply(s, args),
+            "close" if s.fw == "restbed" && !args.is_empty() => self.reply(s, args),
             "write_json" => {
                 let all = self.symbols(s, args);
                 let schema = if all.is_empty() {
@@ -856,7 +964,9 @@ impl CppBody {
             _ => String::new(),
         };
         let code = match name {
-            "HttpError" | "Error" if s.fw == "oat++" => args.first().and_then(|a| s.statuses(&a.v).first().copied()),
+            "HttpError" | "Error" if s.fw == "oat++" => {
+                args.first().and_then(|a| s.statuses(&a.v).first().copied())
+            }
             _ if path.contains("http_error.") => crate::langs::tokens::out::status_code(name),
             _ if s.fw != "userver" => None,
             "ClientError" | "RequestParseError" => Some(400),
@@ -864,7 +974,9 @@ impl CppBody {
             "Unauthorized" => Some(401),
             "InternalServerError" => Some(500),
             "ConflictError" => Some(409),
-            "CustomHandlerException" => args.first().and_then(|a| s.statuses(&a.v).first().copied()),
+            "CustomHandlerException" => {
+                args.first().and_then(|a| s.statuses(&a.v).first().copied())
+            }
             _ => None,
         };
         match code {
@@ -935,7 +1047,11 @@ impl CppBody {
     fn amend(&self, s: &mut Scan<'_, '_>, schema: Value) {
         for draft in s.drafts.clone() {
             let mime = draft.mime.as_deref().unwrap_or(JSON);
-            s.answer(draft.status.unwrap_or(200), Some(mime), Some(schema.clone()));
+            s.answer(
+                draft.status.unwrap_or(200),
+                Some(mime),
+                Some(schema.clone()),
+            );
         }
     }
 
@@ -948,9 +1064,7 @@ impl CppBody {
             return;
         }
         let mime = args.get(2).and_then(|a| mime_of(s, &a.v));
-        let schema = args
-            .get(1)
-            .map(|a| self.written(s, &a.v, mime.as_deref()));
+        let schema = args.get(1).map(|a| self.written(s, &a.v, mime.as_deref()));
         for code in status {
             s.answer(code, mime.as_deref(), schema.clone());
         }
@@ -967,9 +1081,7 @@ impl CppBody {
             "send" if !status.is_empty() => {
                 let set = s.drafts.first().and_then(|d| d.mime.clone());
                 let mime = args.get(2).and_then(|a| mime_of(s, &a.v)).or(set);
-                let schema = args
-                    .get(1)
-                    .map(|a| self.written(s, &a.v, mime.as_deref()));
+                let schema = args.get(1).map(|a| self.written(s, &a.v, mime.as_deref()));
                 for code in status {
                     s.answer(code, mime.as_deref(), schema.clone());
                 }
@@ -1031,12 +1143,17 @@ fn open(schema: &Value) -> bool {
 
 /// Whether a type takes a body of several parts to pieces.
 fn reads_parts(ty: &Ty) -> bool {
-    ty.is(&["MultiPartParser"]) || ty.is(&["message", "message_view"]) && ty.path.contains("multipart")
+    ty.is(&["MultiPartParser"])
+        || ty.is(&["message", "message_view"]) && ty.path.contains("multipart")
 }
 
 /// The object of these fields.
 fn object(all: Vec<(String, Value, bool)>) -> Value {
-    let must = all.iter().filter(|(.., must)| *must).map(|(k, ..)| k.clone()).collect();
+    let must = all
+        .iter()
+        .filter(|(.., must)| *must)
+        .map(|(k, ..)| k.clone())
+        .collect();
     model::object_schema(all.into_iter().map(|(k, v, _)| (k, v)).collect(), must)
 }
 
@@ -1055,10 +1172,18 @@ fn makes_response(x: &X) -> bool {
     called(x).is_some_and(|(_, name, ..)| {
         matches!(
             name,
-            "response" | "newHttpJsonResponse" | "newHttpResponse" | "newHttpViewResponse"
-                | "newFileResponse" | "newRedirectionResponse" | "newNotFoundResponse"
-                | "newCustomHttpResponse" | "newStreamResponse" | "createResponse"
-                | "createDtoResponse" | "http_response"
+            "response"
+                | "newHttpJsonResponse"
+                | "newHttpResponse"
+                | "newHttpViewResponse"
+                | "newFileResponse"
+                | "newRedirectionResponse"
+                | "newNotFoundResponse"
+                | "newCustomHttpResponse"
+                | "newStreamResponse"
+                | "createResponse"
+                | "createDtoResponse"
+                | "http_response"
         )
     })
 }
@@ -1216,10 +1341,10 @@ impl Body for CppBody {
             }
             "then" => false,
             "load" => path.contains("json"),
-            "parse" | "Parse" | "FromString" | "parseFromStream" | "json_decode" | "from_string"
-            | "readFromString" | "decode" => args.iter().any(|a| {
-                raw_body(&a.v) || raw_body(&s.origin(&a.v))
-            }),
+            "parse" | "Parse" | "FromString" | "parseFromStream" | "json_decode"
+            | "from_string" | "readFromString" | "decode" => args
+                .iter()
+                .any(|a| raw_body(&a.v) || raw_body(&s.origin(&a.v))),
             _ => false,
         };
         known.then_some(JSON)
@@ -1258,8 +1383,14 @@ pub(super) fn arm_methods(pat: &Toks) -> Vec<String> {
         .filter_map(|t| {
             let last = t.s.rsplit('_').find(|p| !p.is_empty())?;
             // `kPost`
-            let short = last.strip_prefix('k').filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase()));
-            let last = short.unwrap_or(if label { last.trim_start_matches('k') } else { last });
+            let short = last
+                .strip_prefix('k')
+                .filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase()));
+            let last = short.unwrap_or(if label {
+                last.trim_start_matches('k')
+            } else {
+                last
+            });
             method_name(last)
         })
         .collect()

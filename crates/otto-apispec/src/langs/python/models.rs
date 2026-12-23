@@ -6,7 +6,7 @@ use std::rc::Rc;
 use serde_json::{json, Value};
 
 use super::interp::{Given, Py};
-use super::types::{called, generic_of, last, literal, named, with_text, DataKind, FieldOf};
+use super::types::{called, generic_of, last, literal, named, with_text, DataKind, FieldOf, Held};
 use crate::ast::Nd;
 use crate::langs::script::record::{nullable, string_schema};
 use crate::langs::script::value::{Class, Http, Slot, Val};
@@ -52,10 +52,16 @@ impl Py {
         let (_, args, _) = val.as_call()?;
         let (mut schema, mut needed) = match pkg.as_str() {
             "colander" => return self.colander_node(val),
-            "marshmallow" | "flask_marshmallow" | "webargs" | "marshmallow_enum"
-            | "marshmallow_sqlalchemy" | "flask_smorest" | "apiflask" => {
-                (self.marshmallow_field(&word, val, args)?, flag(val, &["required"]))
-            }
+            "marshmallow"
+            | "flask_marshmallow"
+            | "webargs"
+            | "marshmallow_enum"
+            | "marshmallow_sqlalchemy"
+            | "flask_smorest"
+            | "apiflask" => (
+                self.marshmallow_field(&word, val, args)?,
+                flag(val, &["required"]),
+            ),
             "rest_framework" | "rest_framework_gis" | "phonenumber_field" | "drf_extra_fields" => {
                 let schema = self.serializer_field(&word, val, args)?;
                 let free = named(val, "required").and_then(|r| r.as_bool()) == Some(false)
@@ -68,24 +74,32 @@ impl Py {
                 let auto = flag(val, &["auto_now", "auto_now_add"]) || word.ends_with("AutoField");
                 let free = auto
                     || flag(val, &["blank", "null"])
-                    || ["default", "db_default"].iter().any(|k| named(val, k).is_some());
-                let schema = if auto
-                    || named(val, "editable").and_then(|e| e.as_bool()) == Some(false)
-                {
+                    || ["default", "db_default"]
+                        .iter()
+                        .any(|k| named(val, k).is_some());
+                let schema =
+                    if auto || named(val, "editable").and_then(|e| e.as_bool()) == Some(false) {
+                        marked(schema, "readOnly")
+                    } else {
+                        schema
+                    };
+                (schema, !free)
+            }
+            "flask_restful" | "flask_restx" | "flask_restplus" => (
+                self.restful_field(&word, val, args)?,
+                flag(val, &["required"]),
+            ),
+            "tortoise" | "peewee" | "playhouse" => {
+                let schema = self.small_model_field(&word, val, args)?;
+                let key = super::columns::is_key(val);
+                let schema = if key && word != "UUIDField" {
                     marked(schema, "readOnly")
                 } else {
                     schema
                 };
-                (schema, !free)
-            }
-            "flask_restful" | "flask_restx" | "flask_restplus" => {
-                (self.restful_field(&word, val, args)?, flag(val, &["required"]))
-            }
-            "tortoise" | "peewee" | "playhouse" => {
-                let schema = self.small_model_field(&word, val, args)?;
-                let key = super::columns::is_key(val);
-                let schema = if key && word != "UUIDField" { marked(schema, "readOnly") } else { schema };
-                let free = key || flag(val, &["null", "auto_now", "auto_now_add"]) || named(val, "default").is_some();
+                let free = key
+                    || flag(val, &["null", "auto_now", "auto_now_add"])
+                    || named(val, "default").is_some();
                 (schema, !free)
             }
             _ => return None,
@@ -212,7 +226,9 @@ impl Py {
         }
         if val.origin().is_some() && val.as_call().is_none() {
             let made = Val::call(val.clone(), Vec::new(), Vec::new(), None);
-            return self.field_schema(&made).map_or_else(unknown_schema, |f| f.0);
+            return self
+                .field_schema(&made)
+                .map_or_else(unknown_schema, |f| f.0);
         }
         if val.entry("%fields").is_some() || matches!(val, Val::Map(_)) {
             return self.table_of_fields(val);
@@ -225,7 +241,8 @@ impl Py {
             Val::Class(class) if self.data_kind(class).is_some() => self.class_schema(class),
             Val::Class(class) => {
                 let made = self.instance(class, Given::default(), None);
-                self.field_schema(&made).map_or_else(unknown_schema, |f| f.0)
+                self.field_schema(&made)
+                    .map_or_else(unknown_schema, |f| f.0)
             }
             _ => unknown_schema(),
         }
@@ -388,7 +405,10 @@ impl Py {
         };
         let read_only = matches!(
             word,
-            "SerializerMethodField" | "ReadOnlyField" | "StringRelatedField" | "HyperlinkedIdentityField"
+            "SerializerMethodField"
+                | "ReadOnlyField"
+                | "StringRelatedField"
+                | "HyperlinkedIdentityField"
         );
         let one = if flag(val, &["many"]) {
             json!({"type": "array", "items": one})
@@ -452,16 +472,19 @@ impl Py {
             "EmailField" => json!({"type": "string", "format": "email"}),
             "URLField" | "FileField" | "ImageField" => json!({"type": "string", "format": "uri"}),
             "UUIDField" => json!({"type": "string", "format": "uuid"}),
-            "AutoField" | "BigAutoField" | "SmallAutoField" | "IntegerField" | "BigIntegerField"
-            | "SmallIntegerField" => json!({"type": "integer"}),
+            "AutoField" | "BigAutoField" | "SmallAutoField" | "IntegerField"
+            | "BigIntegerField" | "SmallIntegerField" => json!({"type": "integer"}),
             "PositiveIntegerField" | "PositiveSmallIntegerField" | "PositiveBigIntegerField" => {
                 json!({"type": "integer", "minimum": 0})
             }
             "FloatField" => json!({"type": "number"}),
             "DecimalField" => json!({"type": "string", "format": "decimal"}),
             "BooleanField" | "NullBooleanField" => json!({"type": "boolean"}),
-            "DateTimeField" | "CreationDateTimeField" | "ModificationDateTimeField"
-            | "AutoCreatedField" | "AutoLastModifiedField" => {
+            "DateTimeField"
+            | "CreationDateTimeField"
+            | "ModificationDateTimeField"
+            | "AutoCreatedField"
+            | "AutoLastModifiedField" => {
                 json!({"type": "string", "format": "date-time"})
             }
             "DateField" => json!({"type": "string", "format": "date"}),
@@ -511,7 +534,10 @@ impl Py {
             for (_, val) in owner.statics.borrow().iter() {
                 if super::columns::is_key(val) {
                     if let Some((_, word)) = called(val) {
-                        let args = val.as_call().map(|(_, a, _)| a.to_vec()).unwrap_or_default();
+                        let args = val
+                            .as_call()
+                            .map(|(_, a, _)| a.to_vec())
+                            .unwrap_or_default();
                         if let Some(schema) = self.small_model_field(&word, val, &args) {
                             return schema;
                         }
@@ -547,14 +573,22 @@ impl Py {
                 }
             }
             "Raw" | "ClassName" | "Polymorph" => unknown_schema(),
-            "Wildcard" => json!({"type": "object", "additionalProperties": self.inner_field(first.as_ref())}),
+            "Wildcard" => {
+                json!({"type": "object", "additionalProperties": self.inner_field(first.as_ref())})
+            }
             _ => return None,
         };
-        if let Some(items) = named(val, "enum").and_then(|e| e.to_json()).filter(Value::is_array) {
+        if let Some(items) = named(val, "enum")
+            .and_then(|e| e.to_json())
+            .filter(Value::is_array)
+        {
             schema["enum"] = items;
         }
         for (key, place) in [("min", "minimum"), ("max", "maximum")] {
-            if let Some(n) = named(val, key).and_then(|v| v.to_json()).filter(Value::is_number) {
+            if let Some(n) = named(val, key)
+                .and_then(|v| v.to_json())
+                .filter(Value::is_number)
+            {
                 schema[place] = n;
             }
         }
@@ -570,7 +604,9 @@ impl Py {
         if !matches!(fields, Val::Map(_)) {
             return match val {
                 Val::Map(_) => unknown_schema(),
-                other => self.nested_schema(Some(other).filter(|v| !matches!(v, Val::Nothing | Val::Sym(_)))),
+                other => self.nested_schema(
+                    Some(other).filter(|v| !matches!(v, Val::Nothing | Val::Sym(_))),
+                ),
             };
         }
         let rest = fields.entries().iter().any(|(_, f)| match f {
@@ -583,7 +619,9 @@ impl Py {
                 if key.starts_with('%') {
                     continue;
                 }
-                let key = named(&field, "data_key").and_then(|k| k.as_str()).unwrap_or(key);
+                let key = named(&field, "data_key")
+                    .and_then(|k| k.as_str())
+                    .unwrap_or(key);
                 let (schema, must) = match &field {
                     Val::Map(_) => (self.table_of_fields(&field), false),
                     other => match self.field_schema(other) {
@@ -600,8 +638,15 @@ impl Py {
             if rest {
                 out = self.one_sided(out);
             }
-            let needed = out.iter().filter(|f| f.required).map(|f| f.name.clone()).collect();
-            object_schema(out.into_iter().map(|f| (f.name, f.schema)).collect(), needed)
+            let needed = out
+                .iter()
+                .filter(|f| f.required)
+                .map(|f| f.name.clone())
+                .collect();
+            object_schema(
+                out.into_iter().map(|f| (f.name, f.schema)).collect(),
+                needed,
+            )
         };
         let Some(mut name) = val.entry("%name").and_then(|n| n.as_str()) else {
             return build();
@@ -610,7 +655,10 @@ impl Py {
             name.push_str("Request");
         }
         let identity = format!("python:model:{name}:{}", fields.address());
-        let (label, new) = self.components.borrow_mut().claim(&identity, &name, "model");
+        let (label, new) = self
+            .components
+            .borrow_mut()
+            .claim(&identity, &name, "model");
         if new {
             let schema = build();
             self.components.borrow_mut().fill(&label, schema);
@@ -630,7 +678,7 @@ impl Py {
             props.retain(|k, _| keep(k));
         }
         if let Some(list) = whole.get_mut("required").and_then(Value::as_array_mut) {
-            list.retain(|n| n.as_str().is_some_and(&keep));
+            list.retain(|n| n.as_str().is_some_and(keep));
             if list.is_empty() {
                 if let Some(map) = whole.as_object_mut() {
                     map.remove("required");
@@ -653,7 +701,10 @@ impl Py {
             Some(Val::Class(model)) => Some(model),
             _ => None,
         };
-        let auto = class.outside_bases().iter().any(|(_, n)| n.contains("Auto"))
+        let auto = class
+            .outside_bases()
+            .iter()
+            .any(|(_, n)| n.contains("Auto"))
             || setting("fields").is_some();
         if let (Some(model), true) = (&model, auto) {
             for field in self.fields_of_class(model) {
@@ -678,7 +729,9 @@ impl Py {
                 let Some((schema, required)) = found else {
                     continue;
                 };
-                let label = named(val, "data_key").and_then(|k| k.as_str()).unwrap_or_else(|| name.clone());
+                let label = named(val, "data_key")
+                    .and_then(|k| k.as_str())
+                    .unwrap_or_else(|| name.clone());
                 let field = FieldOf {
                     name: label,
                     schema,
@@ -697,7 +750,8 @@ impl Py {
                     .filter(|(_, n)| n == "Method")
                     .and_then(|_| val.as_call()?.1.first()?.as_str())
                     .and_then(|m| class.find_method(&m));
-                if let (Some(func), Some(slot)) = (method, out.iter_mut().find(|(n, _)| n == name)) {
+                if let (Some(func), Some(slot)) = (method, out.iter_mut().find(|(n, _)| n == name))
+                {
                     slot.1.schema = marked(self.returned_type(&func), "readOnly");
                 }
             }
@@ -744,12 +798,20 @@ impl Py {
                         .and_then(|m| m.as_str())
                         .unwrap_or_else(|| format!("get_{name}"));
                     if let Some(func) = class.find_method(&method) {
-                        schema = marked(self.method_type(class, &func, owner_model.as_ref()), "readOnly");
+                        schema = marked(
+                            self.method_type(class, &func, owner_model.as_ref()),
+                            "readOnly",
+                        );
                     }
                 }
                 if called(val).is_some_and(|(_, n)| n == "ReadOnlyField") {
-                    let source = named(val, "source").and_then(|s| s.as_str()).unwrap_or_else(|| name.clone());
-                    if let Some(found) = owner_model.as_ref().and_then(|m| self.source_type(m, &source)) {
+                    let source = named(val, "source")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_else(|| name.clone());
+                    if let Some(found) = owner_model
+                        .as_ref()
+                        .and_then(|m| self.source_type(m, &source))
+                    {
                         schema = marked(found, "readOnly");
                     }
                 }
@@ -779,8 +841,14 @@ impl Py {
         let listed = names("fields");
         let without = names("exclude");
         let all = listed.is_empty() || listed.iter().any(|n| n == "__all__");
-        let linked = class.outside_bases().iter().any(|(_, n)| last(n) == "HyperlinkedModelSerializer");
-        let depth = meta.find_fixed("depth").and_then(|d| d.as_int()).unwrap_or(0);
+        let linked = class
+            .outside_bases()
+            .iter()
+            .any(|(_, n)| last(n) == "HyperlinkedModelSerializer");
+        let depth = meta
+            .find_fixed("depth")
+            .and_then(|d| d.as_int())
+            .unwrap_or(0);
         let mut columns: Vec<FieldOf> = self
             .fields_of_class(&model)
             .into_iter()
@@ -789,17 +857,24 @@ impl Py {
         if linked {
             // The address of the row stands where its number would.
             columns.retain(|f| !all || f.name != "id");
-            columns.insert(0, FieldOf {
-                name: "url".to_owned(),
-                schema: json!({"type": "string", "format": "uri", "readOnly": true}),
-                required: false,
-            });
+            columns.insert(
+                0,
+                FieldOf {
+                    name: "url".to_owned(),
+                    schema: json!({"type": "string", "format": "uri", "readOnly": true}),
+                    required: false,
+                },
+            );
         }
         let own: Vec<String> = declared.iter().map(|(n, _)| n.clone()).collect();
         let mut out: Vec<FieldOf> = Vec::new();
         let order: Vec<String> = if all {
             let mut order: Vec<String> = Vec::new();
-            for name in columns.iter().map(|f| &f.name).chain(declared.iter().map(|(n, _)| n)) {
+            for name in columns
+                .iter()
+                .map(|f| &f.name)
+                .chain(declared.iter().map(|(n, _)| n))
+            {
                 if !order.contains(name) && !without.contains(name) {
                     order.push(name.clone());
                 }
@@ -870,7 +945,12 @@ impl Py {
             } else if more.entry("default").is_some() {
                 field.required = false;
             }
-            let limits = Val::call(Val::ext("rest_framework", &["serializers", "Field"]), Vec::new(), more.entries(), None);
+            let limits = Val::call(
+                Val::ext("rest_framework", &["serializers", "Field"]),
+                Vec::new(),
+                more.entries(),
+                None,
+            );
             self.constrain(&mut field.schema, &limits);
         }
         out
@@ -904,18 +984,46 @@ impl Py {
             );
         }
         // What django.contrib.auth declares.
-        if class.outside_bases().iter().any(|(_, n)| n.ends_with("AbstractUser")) {
+        if class
+            .outside_bases()
+            .iter()
+            .any(|(_, n)| n.ends_with("AbstractUser"))
+        {
             for (name, schema, required) in [
-                ("username", json!({"type": "string", "maxLength": 150}), true),
-                ("first_name", json!({"type": "string", "maxLength": 150}), false),
-                ("last_name", json!({"type": "string", "maxLength": 150}), false),
+                (
+                    "username",
+                    json!({"type": "string", "maxLength": 150}),
+                    true,
+                ),
+                (
+                    "first_name",
+                    json!({"type": "string", "maxLength": 150}),
+                    false,
+                ),
+                (
+                    "last_name",
+                    json!({"type": "string", "maxLength": 150}),
+                    false,
+                ),
                 ("email", json!({"type": "string", "format": "email"}), false),
-                ("password", json!({"type": "string", "maxLength": 128}), true),
+                (
+                    "password",
+                    json!({"type": "string", "maxLength": 128}),
+                    true,
+                ),
                 ("is_staff", json!({"type": "boolean"}), false),
                 ("is_active", json!({"type": "boolean"}), false),
                 ("is_superuser", json!({"type": "boolean"}), false),
-                ("date_joined", json!({"type": "string", "format": "date-time"}), false),
-                ("last_login", json!({"type": "string", "format": "date-time", "nullable": true}), false),
+                (
+                    "date_joined",
+                    json!({"type": "string", "format": "date-time"}),
+                    false,
+                ),
+                (
+                    "last_login",
+                    json!({"type": "string", "format": "date-time", "nullable": true}),
+                    false,
+                ),
             ] {
                 if !out.iter().any(|f| f.name == name) {
                     out.push(FieldOf {
@@ -952,14 +1060,18 @@ impl Py {
             }
             "Float" | "Numeric" | "REAL" | "DECIMAL" | "Double" => json!({"type": "number"}),
             "Boolean" | "BOOLEAN" => json!({"type": "boolean"}),
-            "DateTime" | "TIMESTAMP" | "DATETIME" => json!({"type": "string", "format": "date-time"}),
+            "DateTime" | "TIMESTAMP" | "DATETIME" => {
+                json!({"type": "string", "format": "date-time"})
+            }
             "Date" | "DATE" => json!({"type": "string", "format": "date"}),
             "Time" => json!({"type": "string", "format": "time"}),
             "Interval" => json!({"type": "string", "format": "duration"}),
             "UUID" | "Uuid" => json!({"type": "string", "format": "uuid"}),
             "JSON" | "JSONB" => unknown_schema(),
             "ARRAY" => {
-                let item = first.and_then(|f| self.column_type(&f)).unwrap_or_else(unknown_schema);
+                let item = first
+                    .and_then(|f| self.column_type(&f))
+                    .unwrap_or_else(unknown_schema);
                 json!({"type": "array", "items": item})
             }
             "Enum" => match first {
@@ -992,7 +1104,10 @@ impl Py {
                 if let Some((_, ty, _, _)) = notes.iter().find(|(n, ..)| *n == name) {
                     let ty = self.eval(ty, &scope);
                     let inner = generic_of(&ty)
-                        .filter(|(b, _)| b.ext_name().is_some_and(|(_, n)| last(&n).ends_with("Mapped")))
+                        .filter(|(b, _)| {
+                            b.ext_name()
+                                .is_some_and(|(_, n)| last(&n).ends_with("Mapped"))
+                        })
                         .and_then(|(_, a)| a.first().cloned());
                     let Some(inner) = inner else { continue };
                     if word == "relationship" {
@@ -1011,7 +1126,10 @@ impl Py {
                     }
                     continue;
                 }
-                let args = val.as_call().map(|(_, a, _)| a.to_vec()).unwrap_or_default();
+                let args = val
+                    .as_call()
+                    .map(|(_, a, _)| a.to_vec())
+                    .unwrap_or_default();
                 let mut found = args.iter().find_map(|a| self.column_type(a));
                 if found.is_none() {
                     found = named(&val, "type_").and_then(|t| self.column_type(&t));
@@ -1025,7 +1143,9 @@ impl Py {
                     schema = nullable(schema);
                 }
                 let free = flag(&val, &["primary_key"])
-                    || ["default", "server_default"].iter().any(|k| named(&val, k).is_some())
+                    || ["default", "server_default"]
+                        .iter()
+                        .any(|k| named(&val, k).is_some())
                     || schema.get("nullable").is_some();
                 out.retain(|f| f.name != name);
                 out.push(FieldOf {
@@ -1049,7 +1169,10 @@ impl Py {
         if fields.is_empty() {
             return unknown_schema();
         }
-        object_schema(fields.into_iter().map(|f| (f.name, f.schema)).collect(), Vec::new())
+        object_schema(
+            fields.into_iter().map(|f| (f.name, f.schema)).collect(),
+            Vec::new(),
+        )
     }
 
     // ----- Objects -----
@@ -1080,7 +1203,10 @@ impl Py {
                 if let Some(val) = class.find_fixed(name) {
                     if let Some((_, word)) = called(&val) {
                         let to = named(&val, "to").or_else(|| val.as_call()?.1.first().cloned());
-                        if matches!(word.as_str(), "ForeignKey" | "OneToOneField" | "ForeignKeyField") {
+                        if matches!(
+                            word.as_str(),
+                            "ForeignKey" | "OneToOneField" | "ForeignKeyField"
+                        ) {
                             return self.related(to.as_ref()).map(|c| self.row(&c));
                         }
                         if word == "ManyToManyField" {
@@ -1104,7 +1230,11 @@ impl Py {
             Some(DataKind::Enum) => {
                 return match name {
                     "value" => {
-                        let vals: Vec<Val> = self.enum_values(class).into_iter().map(|(_, v)| v).collect();
+                        let vals: Vec<Val> = self
+                            .enum_values(class)
+                            .into_iter()
+                            .map(|(_, v)| v)
+                            .collect();
                         Some(Val::shaped(literal(&vals)))
                     }
                     "name" => Some(Val::shaped(string_schema())),
@@ -1115,23 +1245,58 @@ impl Py {
             None if self.is_form(class) => return self.form_get(owner, class, name),
             None => return self.view_get(owner, class, name),
         }
-        let field = self
+        let plain = self.settled_classes() && self.binds.borrow().iter().all(Vec::is_empty);
+        let of = Rc::as_ptr(class) as usize;
+        let key = plain.then(|| {
+            (
+                (
+                    of,
+                    self.outgoing.get(),
+                    self.taking.get(),
+                    self.family.get(),
+                ),
+                name.to_owned(),
+            )
+        });
+        let known = key
+            .as_ref()
+            .and_then(|k| self.held.borrow().get(k).cloned());
+        let held = known.unwrap_or_else(|| {
+            let held = self.held_by(class, name);
+            if let Some(key) = key.filter(|_| self.sizes.get() > 0) {
+                self.held.borrow_mut().insert(key, held.clone());
+            }
+            held
+        });
+        match held {
+            Held::Nothing => None,
+            Held::Value(val) => Some(val),
+            Held::Row(class) => Some(self.row(&class)),
+        }
+    }
+
+    fn held_by(&self, class: &Rc<Class>, name: &str) -> Held {
+        let Some(field) = self
             .fields_of_class(class)
             .into_iter()
-            .find(|f| f.name == name)?;
+            .find(|f| f.name == name)
+        else {
+            return Held::Nothing;
+        };
         // A model inside a model keeps its class, for its methods.
         for near in class.line_up() {
-            if let Some((_, ty, _, _)) = self.annotated(&near).into_iter().find(|(n, ..)| n == name) {
+            if let Some((_, ty, _, _)) = self.annotated(&near).into_iter().find(|(n, ..)| n == name)
+            {
                 let scope = self.class_scope(&near);
                 let ty = self.eval(&ty, &scope);
-                if let Val::Class(inner) = &ty {
-                    if self.data_kind(inner).is_some() {
-                        return Some(self.row(inner));
+                if let Val::Class(inner) = ty {
+                    if self.data_kind(&inner).is_some() {
+                        return Held::Row(inner);
                     }
                 }
             }
         }
-        Some(Val::shaped(field.schema))
+        Held::Value(Val::shaped(field.schema))
     }
 
     fn relation(&self, class: &Rc<Class>, name: &str, val: &Val) -> Option<Val> {
@@ -1139,7 +1304,8 @@ impl Py {
         let mut many = named(val, "uselist").and_then(|u| u.as_bool());
         let mut target = self.related(to.as_ref());
         for near in class.line_up() {
-            if let Some((_, ty, _, _)) = self.annotated(&near).into_iter().find(|(n, ..)| n == name) {
+            if let Some((_, ty, _, _)) = self.annotated(&near).into_iter().find(|(n, ..)| n == name)
+            {
                 let scope = self.class_scope(&near);
                 let ty = self.eval(&ty, &scope);
                 let mut inner = generic_of(&ty).and_then(|(_, a)| a.first().cloned());
@@ -1166,12 +1332,17 @@ impl Py {
 
     pub fn class_get(&self, class: &Rc<Class>, name: &str) -> Option<Val> {
         match self.data_kind(class)? {
-            DataKind::DjangoModel if name == "objects" || name.ends_with("_objects") => Some(query(class)),
+            DataKind::DjangoModel if name == "objects" || name.ends_with("_objects") => {
+                Some(query(class))
+            }
             DataKind::Table if name == "query" => Some(query(class)),
             DataKind::Enum if name == "choices" => Some(Val::Class(Rc::clone(class))),
-            DataKind::Enum if name == "values" => {
-                Some(Val::list(self.enum_values(class).into_iter().map(|(_, v)| v).collect()))
-            }
+            DataKind::Enum if name == "values" => Some(Val::list(
+                self.enum_values(class)
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .collect(),
+            )),
             DataKind::Enum if name == "__members__" => Some(Val::map(self.enum_values(class))),
             _ => None,
         }
@@ -1192,7 +1363,14 @@ impl Py {
     }
 
     /// Methods of an object that its class does not define itself.
-    pub fn object_method(&self, owner: &Val, class: &Rc<Class>, name: &str, given: Given, at: Option<&Nd>) -> Val {
+    pub fn object_method(
+        &self,
+        owner: &Val,
+        class: &Rc<Class>,
+        name: &str,
+        given: Given,
+        at: Option<&Nd>,
+    ) -> Val {
         let Some(kind) = self.data_kind(class) else {
             if self.is_form(class) {
                 return self.form_method(owner, class, name, at);
@@ -1259,14 +1437,20 @@ impl Py {
             }
             (DataKind::Serializer, "is_valid") => {
                 // The object, and then what came with the request
-                let data = owner.entry("data").or_else(|| owner.entry("%base")?.as_call()?.1.get(1).cloned());
+                let data = owner
+                    .entry("data")
+                    .or_else(|| owner.entry("%base")?.as_call()?.1.get(1).cloned());
                 if let Some(data) = data {
                     self.takes_serializer(owner, &data);
                 }
                 if given.get(0, "raise_exception").and_then(|v| v.as_bool()) == Some(true) {
                     let many = owner.entry("many").and_then(|m| m.as_bool()) == Some(true);
                     self.note(|r| {
-                        r.reply(Some(400), Some("application/json".to_owned()), Some(super::drf::invalid(many)));
+                        r.reply(
+                            Some(400),
+                            Some("application/json".to_owned()),
+                            Some(super::drf::invalid(many)),
+                        );
                     });
                 }
                 super::eval::boolean()
@@ -1275,8 +1459,13 @@ impl Py {
                 Some(model) => self.row(&model),
                 None => Val::opaque(at),
             },
-            (DataKind::DjangoModel | DataKind::Table, "save" | "delete" | "refresh_from_db" | "full_clean") => Val::Null,
-            (DataKind::DjangoModel, _) if name.starts_with("get_") && name.ends_with("_display") => {
+            (
+                DataKind::DjangoModel | DataKind::Table,
+                "save" | "delete" | "refresh_from_db" | "full_clean",
+            ) => Val::Null,
+            (DataKind::DjangoModel, _)
+                if name.starts_with("get_") && name.ends_with("_display") =>
+            {
                 Val::shaped(string_schema())
             }
             (DataKind::DjangoModel, _) if name.ends_with("_set") => Val::opaque(at),
@@ -1350,7 +1539,11 @@ impl Py {
         let needed: Vec<String> = whole
             .get("required")
             .and_then(Value::as_array)
-            .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .map(|l| {
+                l.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default();
         for (name, schema) in whole
             .get("properties")
@@ -1363,7 +1556,11 @@ impl Py {
             }
             self.note(|r| {
                 r.read(slot, name, schema.clone(), needed.contains(name));
-                if let Some(read) = r.reads.iter_mut().find(|x| x.slot == slot && x.name == *name) {
+                if let Some(read) = r
+                    .reads
+                    .iter_mut()
+                    .find(|x| x.slot == slot && x.name == *name)
+                {
                     read.description = schema
                         .get("description")
                         .and_then(Value::as_str)
@@ -1373,15 +1570,31 @@ impl Py {
         }
     }
 
-    pub fn class_method(&self, class: &Rc<Class>, name: &str, given: Given, at: Option<&Nd>) -> Val {
+    pub fn class_method(
+        &self,
+        class: &Rc<Class>,
+        name: &str,
+        given: Given,
+        at: Option<&Nd>,
+    ) -> Val {
         let Some(kind) = self.data_kind(class) else {
             return self.view_class_method(class, name, given, at);
         };
         match (kind, name) {
+            // @define on a class of views
+            (DataKind::Data, "as_view" | "register" | "as_asgi") => {
+                self.view_class_method(class, name, given, at)
+            }
             (
                 DataKind::Pydantic,
-                "model_validate" | "parse_obj" | "from_orm" | "validate" | "model_validate_json"
-                | "parse_raw" | "model_construct" | "construct",
+                "model_validate"
+                | "parse_obj"
+                | "from_orm"
+                | "validate"
+                | "model_validate_json"
+                | "parse_raw"
+                | "model_construct"
+                | "construct",
             ) => {
                 if let Some(data) = given.args.first() {
                     let body = data
@@ -1391,25 +1604,32 @@ impl Py {
                 }
                 self.row(class)
             }
-            (DataKind::Pydantic | DataKind::Table, "get" | "find_one" | "get_or_404" | "first_or_404" | "get_or_none") => {
-                self.row(class)
-            }
-            (DataKind::Pydantic | DataKind::Table, "find" | "find_all" | "all" | "filter" | "where" | "select") => query(class),
+            (
+                DataKind::Pydantic | DataKind::Table,
+                "get" | "find_one" | "get_or_404" | "first_or_404" | "get_or_none",
+            ) => self.row(class),
+            (
+                DataKind::Pydantic | DataKind::Table,
+                "find" | "find_all" | "all" | "filter" | "where" | "select",
+            ) => query(class),
             // Ship.filter(...) of Tortoise, Dock.select() of Peewee
             (DataKind::DjangoModel, "get_by_id" | "get" | "create" | "get_or_none") => {
                 self.outside(&given);
                 let row = self.row(class);
-                if name == "get_or_none" { Val::one_of(vec![row, Val::Null]) } else { row }
+                if name == "get_or_none" {
+                    Val::one_of(vec![row, Val::Null])
+                } else {
+                    row
+                }
             }
-            (DataKind::DjangoModel, "all" | "filter" | "exclude" | "select" | "first" | "annotate" | "exists"
-                | "get_or_create" | "update_or_create" | "raw") =>
-            {
-                self.query_call(&query(class), name, given, at)
-            }
-            (DataKind::Marshmallow, "from_dict") => given
-                .args
-                .first()
-                .map_or(Val::Nothing, |m| Val::map(vec![("%fields".to_owned(), m.clone())])),
+            (
+                DataKind::DjangoModel,
+                "all" | "filter" | "exclude" | "select" | "first" | "annotate" | "exists"
+                | "get_or_create" | "update_or_create" | "raw",
+            ) => self.query_call(&query(class), name, given, at),
+            (DataKind::Marshmallow, "from_dict") => given.args.first().map_or(Val::Nothing, |m| {
+                Val::map(vec![("%fields".to_owned(), m.clone())])
+            }),
             _ => {
                 self.outside(&given);
                 Val::opaque(at)
@@ -1436,9 +1656,17 @@ impl Py {
                 if matches!(name, "first_or_404" | "get_or_404" | "one_or_404") {
                     self.not_found();
                 }
-                if matches!(name, "first" | "last" | "one_or_none" | "scalar_one_or_none" | "scalar"
-                    | "afirst" | "alast" | "find_one")
-                {
+                if matches!(
+                    name,
+                    "first"
+                        | "last"
+                        | "one_or_none"
+                        | "scalar_one_or_none"
+                        | "scalar"
+                        | "afirst"
+                        | "alast"
+                        | "find_one"
+                ) {
                     return Val::one_of(vec![row, Val::Null]);
                 }
                 row
@@ -1498,7 +1726,14 @@ impl Py {
             .find(|a| a.entry("%query").is_some())
             .cloned();
         if let Some(found) = query_given {
-            if let Some(done) = self.columns_call(&found, if name == "scalars" || name == "scalar" { name } else { "all" }) {
+            if let Some(done) = self.columns_call(
+                &found,
+                if name == "scalars" || name == "scalar" {
+                    name
+                } else {
+                    "all"
+                },
+            ) {
                 return Some(done);
             }
             let Some(Val::Class(class)) = found.entry("%query") else {
@@ -1517,14 +1752,18 @@ impl Py {
         let Some(Val::Class(class)) = given.args.first() else {
             return None;
         };
-        if !matches!(self.data_kind(class), Some(DataKind::Table | DataKind::DjangoModel | DataKind::Pydantic)) {
+        if !matches!(
+            self.data_kind(class),
+            Some(DataKind::Table | DataKind::DjangoModel | DataKind::Pydantic)
+        ) {
             return None;
         }
         match name {
             "query" | "select" | "scalars" | "exec" => Some(query(class)),
             "get" => Some(Val::one_of(vec![self.row(class), Val::Null])),
             "get_one" => Some(self.row(class)),
-            "get_or_404" | "first_or_404" | "one_or_404" | "get_object_or_404" | "aget_object_or_404" => {
+            "get_or_404" | "first_or_404" | "one_or_404" | "get_object_or_404"
+            | "aget_object_or_404" => {
                 self.not_found();
                 Some(self.row(class))
             }
@@ -1563,8 +1802,23 @@ fn lacking(schema: &mut Value, table: &Val) {
     };
     for (name, field) in table.entries() {
         let kept = named(&field, "default").is_some_and(|d| !matches!(d, Val::Null));
-        let word = called(&field).map(|(_, w)| w).or_else(|| field.ext_name().map(|(_, n)| last(&n).to_owned()));
-        let plain = matches!(word.as_deref(), Some("String" | "Float" | "Boolean" | "DateTime" | "Fixed" | "Price" | "Arbitrary" | "Raw" | "List"));
+        let word = called(&field)
+            .map(|(_, w)| w)
+            .or_else(|| field.ext_name().map(|(_, n)| last(&n).to_owned()));
+        let plain = matches!(
+            word.as_deref(),
+            Some(
+                "String"
+                    | "Float"
+                    | "Boolean"
+                    | "DateTime"
+                    | "Fixed"
+                    | "Price"
+                    | "Arbitrary"
+                    | "Raw"
+                    | "List"
+            )
+        );
         if let (Some(prop), true, false) = (props.get_mut(&name), plain, kept) {
             prop["nullable"] = json!(true);
         }

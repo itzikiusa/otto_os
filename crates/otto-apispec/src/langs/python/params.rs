@@ -89,7 +89,10 @@ impl Py {
                 return parts.iter().all(|p| self.is_single(p));
             }
         }
-        if let (Some(parts), None) = (whole.get("allOf").and_then(Value::as_array), whole.get("type")) {
+        if let (Some(parts), None) = (
+            whole.get("allOf").and_then(Value::as_array),
+            whole.get("type"),
+        ) {
             return parts.iter().all(|p| self.is_single(p));
         }
         !matches!(
@@ -146,11 +149,27 @@ impl Py {
         let text = mark
             .and_then(|m| named(m, "description"))
             .and_then(|d| d.as_str());
-        self.read_with_text(slot, &field.name, field.schema.clone(), field.required, text);
+        self.read_with_text(
+            slot,
+            &field.name,
+            field.schema.clone(),
+            field.required,
+            text,
+        );
     }
 
-    fn read_with_text(&self, slot: Slot, name: &str, mut schema: Value, required: bool, text: Option<String>) {
-        let own = schema.get("description").and_then(Value::as_str).map(str::to_owned);
+    fn read_with_text(
+        &self,
+        slot: Slot,
+        name: &str,
+        mut schema: Value,
+        required: bool,
+        text: Option<String>,
+    ) {
+        let own = schema
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         if let (Some(_), Some(map)) = (&own, schema.as_object_mut()) {
             if !map.contains_key("$ref") {
                 map.remove("description");
@@ -158,7 +177,11 @@ impl Py {
         }
         self.note(|r| {
             r.read(slot, name, schema, required);
-            if let Some(read) = r.reads.iter_mut().find(|x| x.slot == slot && x.name == *name) {
+            if let Some(read) = r
+                .reads
+                .iter_mut()
+                .find(|x| x.slot == slot && x.name == *name)
+            {
                 read.description = read.description.take().or(text).or(own);
             }
         });
@@ -188,10 +211,14 @@ impl Py {
             if param.kind != Kind::Plain {
                 continue;
             }
-            let ty = param.ty.as_ref().map_or(Val::Nothing, |t| self.eval(t, &scope));
+            let ty = param
+                .ty
+                .as_ref()
+                .map_or(Val::Nothing, |t| self.eval(t, &scope));
             let ty = self.meant(&ty, &scope);
             let default = param.default.as_ref().map(|d| self.eval(d, &scope));
-            let val = self.fastapi_param(&param.name, &ty, default, &scope, path, declared, way, info);
+            let val =
+                self.fastapi_param(&param.name, &ty, default, &scope, path, declared, way, info);
             out.named.push((param.name, val));
         }
         out
@@ -231,11 +258,16 @@ impl Py {
         }
         let is = |mark: &Val, words: &[&str]| {
             mark_word(mark).is_some_and(|(p, n)| {
-                matches!(p.as_str(), "fastapi" | "fastapi_utils" | "fastapi_injector") && words.contains(&n.as_str())
+                matches!(p.as_str(), "fastapi" | "fastapi_utils" | "fastapi_injector")
+                    && words.contains(&n.as_str())
             })
         };
         // The last one counts.
-        if let Some(dep) = marks.iter().rev().find(|m| is(m, &["Depends", "Security", "Injected"])) {
+        if let Some(dep) = marks
+            .iter()
+            .rev()
+            .find(|m| is(m, &["Depends", "Security", "Injected"]))
+        {
             let target = dep
                 .as_call()
                 .and_then(|(_, args, _)| args.first().cloned())
@@ -269,7 +301,9 @@ impl Py {
         let upload = self.is_upload(ty);
         let in_path = names_of(path).iter().any(|n| *n == field.name || n == name);
         let slot = match &mark {
-            Some(mark) => mark_word(mark).and_then(|(_, w)| slot_named(&w)).unwrap_or(Slot::Query),
+            Some(mark) => mark_word(mark)
+                .and_then(|(_, w)| slot_named(&w))
+                .unwrap_or(Slot::Query),
             None if in_path => Slot::Path,
             None if upload => Slot::Form,
             None if self.is_single(&field.schema) => Slot::Query,
@@ -283,13 +317,22 @@ impl Py {
         } else {
             self.value_of_type(&inner, scope)
         };
-        let file = upload || mark.as_ref().and_then(mark_word).is_some_and(|(_, w)| w == "File");
+        let file = upload
+            || mark
+                .as_ref()
+                .and_then(mark_word)
+                .is_some_and(|(_, w)| w == "File");
         match slot {
             Slot::Body => {
                 let mark = mark.as_ref();
                 declared.bodies.push(BodyPart {
-                    embed: mark.and_then(|m| named(m, "embed")).and_then(|e| e.as_bool()) == Some(true),
-                    mime: mark.and_then(|m| named(m, "media_type")).and_then(|m| m.as_str()),
+                    embed: mark
+                        .and_then(|m| named(m, "embed"))
+                        .and_then(|e| e.as_bool())
+                        == Some(true),
+                    mime: mark
+                        .and_then(|m| named(m, "media_type"))
+                        .and_then(|m| m.as_str()),
                     name: field.name,
                     schema: field.schema,
                     required: field.required,
@@ -344,7 +387,14 @@ impl Py {
     }
 
     /// Run a dependency: its own parameters belong to the operation as well.
-    pub fn depend(&self, target: &Val, path: &str, declared: &mut Declared, way: &mut Way, info: &mut Info) -> Val {
+    pub fn depend(
+        &self,
+        target: &Val,
+        path: &str,
+        declared: &mut Declared,
+        way: &mut Way,
+        info: &mut Info,
+    ) -> Val {
         let key = match target {
             Val::Func(func) => format!(
                 "{:?}:{}",
@@ -374,15 +424,28 @@ impl Py {
 
     /// The same arguments as they are for a caller without credentials.
     fn without_login(&self, given: &Given) -> Option<Given> {
-        let maybe = self.shared.borrow().get("local:%maybe").map(|m| m.items())?;
+        let maybe = self
+            .shared
+            .borrow()
+            .get("local:%maybe")
+            .map(|m| m.items())?;
         let lacks = |v: &Val| maybe.iter().any(|m| same_value(m, v));
-        if !given.args.iter().chain(given.named.iter().map(|(_, v)| v)).any(lacks) {
+        if !given
+            .args
+            .iter()
+            .chain(given.named.iter().map(|(_, v)| v))
+            .any(lacks)
+        {
             return None;
         }
         let swap = |v: &Val| if lacks(v) { Val::Null } else { v.clone() };
         Some(Given {
             args: given.args.iter().map(swap).collect(),
-            named: given.named.iter().map(|(n, v)| (n.clone(), swap(v))).collect(),
+            named: given
+                .named
+                .iter()
+                .map(|(n, v)| (n.clone(), swap(v)))
+                .collect(),
         })
     }
 
@@ -418,7 +481,14 @@ impl Py {
         (record, done)
     }
 
-    fn run_dependency(&self, target: &Val, path: &str, declared: &mut Declared, way: &mut Way, info: &mut Info) -> Val {
+    fn run_dependency(
+        &self,
+        target: &Val,
+        path: &str,
+        declared: &mut Declared,
+        way: &mut Way,
+        info: &mut Info,
+    ) -> Val {
         match target {
             Val::Func(func) => {
                 let (record, done) = self.dependency_called(func, path, declared, way, info);
@@ -435,7 +505,8 @@ impl Py {
                     let Val::Func(init) = bound else {
                         return Val::opaque(None);
                     };
-                    let (given, own) = self.own_reads(|| self.fastapi_given(&init, path, declared, way, info));
+                    let (given, own) =
+                        self.own_reads(|| self.fastapi_given(&init, path, declared, way, info));
                     let mut made = Val::Nothing;
                     let record = self.sub_record(|| {
                         self.note(|r| r.reads = own);
@@ -452,7 +523,8 @@ impl Py {
                 let security = base.as_ref().and_then(|b| self.fastapi_security(b, way));
                 if let Some(func) = inst.class.find_method("__call__") {
                     if let Val::Func(func) = super::interp::bound(&func, target) {
-                        let (record, done) = self.dependency_called(&func, path, declared, way, info);
+                        let (record, done) =
+                            self.dependency_called(&func, path, declared, way, info);
                         value = done;
                         way.follow(record, &inst.class.name, true);
                     }
@@ -498,7 +570,14 @@ impl Py {
     }
 
     /// A class as a dependency takes its fields as parameters.
-    fn class_params(&self, class: &Rc<Class>, path: &str, declared: &mut Declared, way: &mut Way, info: &mut Info) -> Val {
+    fn class_params(
+        &self,
+        class: &Rc<Class>,
+        path: &str,
+        declared: &mut Declared,
+        way: &mut Way,
+        info: &mut Info,
+    ) -> Val {
         let mut line = class.line_up();
         line.reverse();
         let mut props = Vec::new();
@@ -512,7 +591,8 @@ impl Py {
                 let ty = self.meant(&ty, &scope);
                 let default = default.map(|d| self.eval(&d, &scope));
                 // Field(...) says the same here as Query(...).
-                let val = self.fastapi_param(&name, &ty, default, &scope, path, declared, way, info);
+                let val =
+                    self.fastapi_param(&name, &ty, default, &scope, path, declared, way, info);
                 props.push((name, val));
             }
         }
@@ -536,7 +616,10 @@ impl Py {
         };
         let scheme = match word.as_str() {
             "HTTPBasic" => Scheme::Basic,
-            "HTTPBearer" | "OAuth2" | "OAuth2PasswordBearer" | "OAuth2AuthorizationCodeBearer"
+            "HTTPBearer"
+            | "OAuth2"
+            | "OAuth2PasswordBearer"
+            | "OAuth2AuthorizationCodeBearer"
             | "OpenIdConnect" => Scheme::Bearer,
             "HTTPDigest" => Scheme::Header("Authorization".to_owned()),
             "APIKeyHeader" => Scheme::Header(name()?),
@@ -565,7 +648,9 @@ impl Py {
         let given = self.fastapi_security(val, &mut way)?;
         let needed = way.auth.is_some();
         let schemes: Vec<Scheme> = match way.auth {
-            Some(crate::model::Auth::Schemes { any_of, .. }) => any_of.into_iter().flatten().collect(),
+            Some(crate::model::Auth::Schemes { any_of, .. }) => {
+                any_of.into_iter().flatten().collect()
+            }
             _ => way.offered,
         };
         self.note(|r| {
@@ -587,9 +672,14 @@ impl Py {
             } else {
                 "application/x-www-form-urlencoded"
             };
-            let needed: Vec<String> = fields.iter().filter(|f| f.required).map(|f| f.name.clone()).collect();
+            let needed: Vec<String> = fields
+                .iter()
+                .filter(|f| f.required)
+                .map(|f| f.name.clone())
+                .collect();
             let some = !needed.is_empty();
-            let mut props: Vec<(String, Value)> = fields.into_iter().map(|f| (f.name, f.schema)).collect();
+            let mut props: Vec<(String, Value)> =
+                fields.into_iter().map(|f| (f.name, f.schema)).collect();
             props.extend(bodies.into_iter().map(|b| (b.name, b.schema)));
             let schema = object_schema(props, needed);
             self.note(|r| {
@@ -609,8 +699,15 @@ impl Py {
         let schema = if bodies.len() == 1 && !bodies[0].embed {
             bodies[0].schema.clone()
         } else {
-            let needed = bodies.iter().filter(|b| b.required).map(|b| b.name.clone()).collect();
-            object_schema(bodies.into_iter().map(|b| (b.name, b.schema)).collect(), needed)
+            let needed = bodies
+                .iter()
+                .filter(|b| b.required)
+                .map(|b| b.name.clone())
+                .collect();
+            object_schema(
+                bodies.into_iter().map(|b| (b.name, b.schema)).collect(),
+                needed,
+            )
         };
         self.note(|r| {
             r.body(&mime, schema);
@@ -621,7 +718,11 @@ impl Py {
     /// The answer FastAPI gives when the request does not fit.
     pub fn validation_reply(&self) -> Reply {
         let mut components = self.components.borrow_mut();
-        let (inner, new) = components.claim("python:fastapi:ValidationError", "ValidationError", "fastapi");
+        let (inner, new) = components.claim(
+            "python:fastapi:ValidationError",
+            "ValidationError",
+            "fastapi",
+        );
         if new {
             let schema = json!({
                 "type": "object",
@@ -642,7 +743,11 @@ impl Py {
             }
             components.fill(&inner, schema);
         }
-        let (outer, new) = components.claim("python:fastapi:HTTPValidationError", "HTTPValidationError", "fastapi");
+        let (outer, new) = components.claim(
+            "python:fastapi:HTTPValidationError",
+            "HTTPValidationError",
+            "fastapi",
+        );
         if new {
             let schema = json!({
                 "type": "object",
@@ -679,13 +784,25 @@ fn oauth_form(target: &Val, declared: &mut Declared) -> Option<Val> {
     };
     let grant = json!({"type": "string", "pattern": "^password$"});
     let fields = [
-        ("grant_type", if strict { grant } else { maybe(grant) }, strict),
+        (
+            "grant_type",
+            if strict { grant } else { maybe(grant) },
+            strict,
+        ),
         ("username", text.clone(), true),
         // The strict form does not say that these two are passwords.
-        ("password", if strict { text.clone() } else { secret.clone() }, true),
+        (
+            "password",
+            if strict { text.clone() } else { secret.clone() },
+            true,
+        ),
         ("scope", json!({"type": "string", "default": ""}), false),
         ("client_id", maybe(text.clone()), false),
-        ("client_secret", maybe(if strict { text.clone() } else { secret }), false),
+        (
+            "client_secret",
+            maybe(if strict { text.clone() } else { secret }),
+            false,
+        ),
     ];
     declared.checked = true;
     let mut props = vec![
@@ -739,14 +856,20 @@ pub(super) fn make_binary(schema: &mut Value) {
 
 /// Whether a value stands for "nothing was given".
 pub(super) fn is_unset(val: &Val) -> bool {
-    val.is_nothing() || is_ellipsis(val) || val.ext_name().is_some_and(|(_, n)| last(&n) == "NOT_SET")
+    val.is_nothing()
+        || is_ellipsis(val)
+        || val.ext_name().is_some_and(|(_, n)| last(&n) == "NOT_SET")
 }
 
 /// Whether two values are the one a dependency gave.
 fn same_value(one: &Val, other: &Val) -> bool {
     match (one, other) {
         (Val::OneOf(all), Val::OneOf(others)) => {
-            all.len() == others.len() && all.iter().zip(others.iter()).all(|(a, b)| same_value(a, b) || a.display() == b.display())
+            all.len() == others.len()
+                && all
+                    .iter()
+                    .zip(others.iter())
+                    .all(|(a, b)| same_value(a, b) || a.display() == b.display())
         }
         _ if one.address() != 0 => one.address() == other.address(),
         _ => one.as_http().is_some() && one.as_http() == other.as_http(),

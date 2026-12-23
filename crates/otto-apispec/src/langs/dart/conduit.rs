@@ -10,7 +10,7 @@ use crate::langs::tokens::eval::{Guard, Hit};
 use crate::langs::tokens::lex::{show, Tok};
 use crate::langs::tokens::out::{
     add_body, add_field, add_param, add_reply, combine, empty, file_reply, param, placeholders,
-    reply, template, text, unread, Login, Sink, Style, FORM, JSON,
+    reply, template, text, unread, Login, Sink, Style, FORM, HTML, JSON,
 };
 use crate::langs::tokens::syn::{Func, Prm, Ty};
 use crate::langs::tokens::value::V;
@@ -60,11 +60,7 @@ pub(super) fn operations(sink: &mut Sink<'_>, hit: &Hit, path: &str) {
     let mut guards = hit.guards.clone();
     guards.extend(all.into_iter().map(guard));
     let paths = expand(path);
-    let one = Linked {
-        hit,
-        guards,
-        paths,
-    };
+    let one = Linked { hit, guards, paths };
     match &last {
         V::Fun(f, _) => one.function(sink, f),
         V::Obj(o) if sink.p.is_a(&o.ty, &["ResourceController"]) => one.resource(sink, &o.ty),
@@ -78,6 +74,7 @@ pub(super) fn operations(sink: &mut Sink<'_>, hit: &Hit, path: &str) {
                 Some("ManagedObjectController") => one.managed(sink, &of),
                 Some("FileController") => one.files(sink),
                 Some("AuthController") => one.tokens(sink),
+                Some("AuthRedirectController") => one.asks(sink),
                 name => one.unread(sink, name.unwrap_or("")),
             }
         }
@@ -226,7 +223,10 @@ impl Linked<'_> {
         let scope = vec![error(), ("scope".to_owned(), text())];
         add_reply(&mut op.replies, reply(400, JSON, plain.clone()));
         add_reply(&mut op.replies, reply(401, JSON, plain));
-        add_reply(&mut op.replies, reply(403, JSON, model::object_schema(scope, Vec::new())));
+        add_reply(
+            &mut op.replies,
+            reply(403, JSON, model::object_schema(scope, Vec::new())),
+        );
     }
 
     /// The routes of `ManagedObjectController<T>`.
@@ -248,7 +248,10 @@ impl Linked<'_> {
                 }
                 if !single && *method == "GET" {
                     let whole = serde_json::json!({"type": "integer"});
-                    add_param(&mut op.params, param(Place::Query, "count", whole.clone(), false));
+                    add_param(
+                        &mut op.params,
+                        param(Place::Query, "count", whole.clone(), false),
+                    );
                     add_param(&mut op.params, param(Place::Query, "offset", whole, false));
                     for name in ["pageBy", "pageAfter", "pagePrior", "sortBy"] {
                         add_param(&mut op.params, param(Place::Query, name, text(), false));
@@ -277,12 +280,47 @@ impl Linked<'_> {
         }
     }
 
+    /// The library's controller that shows a login page and sends back a code.
+    fn asks(&self, sink: &mut Sink<'_>) {
+        for path in &self.paths {
+            let mut page = self.op(sink, path);
+            page.handler = "AuthRedirectController".to_owned();
+            for (name, required) in [
+                ("client_id", true),
+                ("response_type", true),
+                ("state", false),
+                ("scope", false),
+            ] {
+                add_param(
+                    &mut page.params,
+                    param(Place::Query, name, text(), required),
+                );
+            }
+            page.auth = combine(Vec::new());
+            let mut sent = page.clone();
+            page.replies = vec![reply(200, HTML, text()), empty(400), empty(405)];
+            sink.add(&page, &["GET".to_owned()]);
+            for name in ["username", "password"] {
+                add_field(&mut sent.request, FORM, name, text());
+            }
+            sent.replies = vec![empty(302), empty(400)];
+            sink.add(&sent, &["POST".to_owned()]);
+        }
+    }
+
     /// The library's controller that gives tokens.
     fn tokens(&self, sink: &mut Sink<'_>) {
         for path in &self.paths {
             let mut op = self.op(sink, path);
             op.handler = "AuthController".to_owned();
-            for name in ["username", "password", "refresh_token", "code", "grant_type", "scope"] {
+            for name in [
+                "username",
+                "password",
+                "refresh_token",
+                "code",
+                "grant_type",
+                "scope",
+            ] {
                 add_field(&mut op.request, FORM, name, text());
             }
             let number = serde_json::json!({"type": "integer"});
@@ -361,7 +399,9 @@ fn bound(sink: &mut Sink<'_>, ty: &Ty, file: u32, depth: u8) -> Value {
     if let (true, Some(of)) = (plain.is(&["List"]), plain.args.first()) {
         return json!({"type": "array", "items": bound(sink, of, file, depth)});
     }
-    let own = p.decl(&plain.name, file).filter(|d| p.is_a(&d.name, &["Serializable"]));
+    let own = p
+        .decl(&plain.name, file)
+        .filter(|d| p.is_a(&d.name, &["Serializable"]));
     match own {
         Some(d) if depth < 8 && !d.fields.is_empty() => {
             let public = d.fields.iter().filter(|f| !f.name.starts_with('_'));

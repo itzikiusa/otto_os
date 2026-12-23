@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 use super::ir::*;
 use super::program::{Program, Scope};
+use super::room::{cut_in, too_deep};
 use super::text::{camel, kebab, snake};
 use crate::model::{
     any_of, is_unknown_schema, object_schema, reference, unknown_schema, Components, Op, Request,
@@ -26,6 +27,9 @@ pub(crate) struct Schemas<'p> {
     /// How a .NET program writes the names of properties.
     pub names: Cell<Option<Naming>>,
 }
+
+/// Types with arguments inside each other that are written out.
+const MAX_TYPE_DEPTH: usize = 10;
 
 /// Types that only wrap the value that is sent.
 const WRAPPERS: &[&str] = &[
@@ -403,6 +407,14 @@ impl<'p> Schemas<'p> {
     }
 
     fn class(&self, class: &Rc<Class>, ty: &Type) -> Value {
+        // `class Tree<T> { Tree<List<T>> below; }` has a type inside for ever.
+        if type_depth(ty) > MAX_TYPE_DEPTH {
+            cut_in(&class.file, class.line);
+            return unknown_schema();
+        }
+        if too_deep(&class.file, class.line) {
+            return unknown_schema();
+        }
         // A Kotlin value class is written as the value it holds.
         if class.is("value") {
             if let Some((field, scope)) = class.fields.first().zip(self.prog.scope_of(class)) {
@@ -539,7 +551,7 @@ impl<'p> Schemas<'p> {
             };
             outside |= at.kind != Kind::Interface
                 && at.parents.iter().any(|p| {
-                    self.prog.find_class(&p.name, &scope).is_none()
+                    self.prog.parent_class(at, p, &scope).is_none()
                         && !is_plain_parent(p.simple(), at)
                 });
             let bound = Program::bind(at, bound_ty);
@@ -1065,6 +1077,13 @@ pub(crate) fn constrained(mut schema: Value, annos: &[&Anno], doc: Option<&str>)
             .or_insert_with(|| json!(doc));
     }
     schema
+}
+
+/// How many types with arguments stand inside each other.
+fn type_depth(ty: &Type) -> usize {
+    let fields = ty.fields.iter().map(|(_, t)| t);
+    let inner = ty.args.iter().chain(fields).map(type_depth).max();
+    inner.map_or(0, |n| n + 1)
 }
 
 fn short(ty: &Type) -> String {

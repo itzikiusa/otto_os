@@ -47,7 +47,7 @@ impl Config {
             let wanted = match name.rsplit('.').next().unwrap_or("") {
                 "properties" => matches!(
                     stem,
-                    "application" | "bootstrap" | "microprofile-config" | "jooby"
+                    "application" | "bootstrap" | "microprofile-config" | "jooby" | "koin"
                 ),
                 "conf" => matches!(stem, "application" | "reference"),
                 "json" => matches!(stem, "appsettings" | "host"),

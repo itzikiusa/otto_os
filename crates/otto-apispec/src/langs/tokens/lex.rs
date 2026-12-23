@@ -188,7 +188,7 @@ pub(crate) fn lex_part(d: Dialect, src: &str, line: u32) -> Vec<Tok> {
 
 fn lex_inside(d: Dialect, src: &str, line: u32, level: usize) -> Vec<Tok> {
     if level > MAX_NEST {
-        return Vec::new();
+        return vec![cut(line)];
     }
     let mut lx = Lx::new(d, src, line);
     lx.level = level;
@@ -199,6 +199,32 @@ fn lex_inside(d: Dialect, src: &str, line: u32, level: usize) -> Vec<Tok> {
 /// Groups inside groups that are kept. Everything after this reads tokens by
 /// recursion, so what lies deeper is left out here, once for all of them.
 const MAX_NEST: usize = 200;
+
+/// Stands for what was left out.
+const CUT: &str = "\0cut";
+
+pub(super) fn cut(line: u32) -> Tok {
+    Tok {
+        k: K::P,
+        s: Rc::from(CUT),
+        sub: None,
+        line,
+        nl: false,
+        sp: false,
+        doc: None,
+    }
+}
+
+/// Where something was left out for the first time.
+pub(super) fn first_cut(toks: &[Tok]) -> Option<u32> {
+    toks.iter().find_map(|t| {
+        if t.is(CUT) {
+            Some(t.line)
+        } else {
+            first_cut(t.kids())
+        }
+    })
+}
 
 struct Open {
     c: u8,
@@ -310,10 +336,7 @@ impl<'a> Lx<'a> {
         while self.stack.len() > 1 {
             self.pop();
         }
-        self.stack
-            .pop()
-            .map(|o| o.toks)
-            .unwrap_or_default()
+        self.stack.pop().map(|o| o.toks).unwrap_or_default()
     }
 
     /// Everything before the first PHP tag is markup.
@@ -377,10 +400,12 @@ impl<'a> Lx<'a> {
         if self.stack.len() < 2 {
             return;
         }
-        let Some(mut open) = self.stack.pop() else { return };
+        let Some(mut open) = self.stack.pop() else {
+            return;
+        };
         self.waiting[kind(open.c)] -= 1;
-        if self.level + self.stack.len() > MAX_NEST {
-            open.toks.clear();
+        if self.level + self.stack.len() >= MAX_NEST {
+            open.toks = vec![cut(open.line)];
         }
         let s = match open.c {
             b'(' => "(",
@@ -468,7 +493,8 @@ impl<'a> Lx<'a> {
         if (text.starts_with("/**") || text.starts_with("/*!")) && text.len() > 5 {
             let inner = text[3..].trim_end_matches("*/");
             for line in inner.lines() {
-                self.doc.push_str(line.trim().trim_start_matches('*').trim());
+                self.doc
+                    .push_str(line.trim().trim_start_matches('*').trim());
                 self.doc.push('\n');
             }
         }
@@ -554,9 +580,7 @@ impl<'a> Lx<'a> {
     fn special_word(&self, c: u8) -> bool {
         match self.d {
             Dialect::Php => c == b'$' || (c == b'\\' && word_start(self.at(1))),
-            Dialect::Dart | Dialect::Swift => {
-                c == b'$' || (c == b'`' && self.d == Dialect::Swift)
-            }
+            Dialect::Dart | Dialect::Swift => c == b'$' || (c == b'`' && self.d == Dialect::Swift),
             Dialect::Zig => c == b'@' && (word_start(self.at(1)) || self.at(1) == b'"'),
             _ => false,
         }
@@ -985,18 +1009,28 @@ mod tests {
 
     #[test]
     fn rust_lifetimes_chars_and_raw_strings() {
-        let toks = lex(Dialect::Rust, "fn f<'a>(x: &'a str) { let c = 'x'; r#\"/a\"b\"# }").toks;
+        let toks = lex(
+            Dialect::Rust,
+            "fn f<'a>(x: &'a str) { let c = 'x'; r#\"/a\"b\"# }",
+        )
+        .toks;
         let body = toks.last().map(|t| t.kids().to_vec()).unwrap_or_default();
         assert_eq!(body.last().and_then(Tok::text), Some("/a\"b"));
         assert!(toks.iter().any(|t| t.is("'a")));
-        assert_eq!(flat(Dialect::Rust, "b'\\n' '\\'' 'é'"), "\"\n\" \"'\" \"é\"");
+        assert_eq!(
+            flat(Dialect::Rust, "b'\\n' '\\'' 'é'"),
+            "\"\n\" \"'\" \"é\""
+        );
     }
 
     #[test]
     fn a_hundred_thousand_brackets_are_read_and_the_deepest_left_out() {
         const DEEP: usize = 100_000;
         fn depth(toks: &[Tok]) -> usize {
-            toks.iter().map(|t| usize::from(t.k == K::G) + depth(t.kids())).max().unwrap_or(0)
+            toks.iter()
+                .map(|t| usize::from(t.k == K::G) + depth(t.kids()))
+                .max()
+                .unwrap_or(0)
         }
         for d in [
             Dialect::Rust,
@@ -1028,7 +1062,11 @@ mod tests {
 
     #[test]
     fn documentation_is_kept_with_the_next_token() {
-        let toks = lex(Dialect::Rust, "/// Lists.\n/// All.\n#[get(\"/\")]\nfn a() {}").toks;
+        let toks = lex(
+            Dialect::Rust,
+            "/// Lists.\n/// All.\n#[get(\"/\")]\nfn a() {}",
+        )
+        .toks;
         assert_eq!(toks[0].doc.as_deref(), Some("Lists.\nAll."));
     }
 

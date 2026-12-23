@@ -6,7 +6,7 @@ use super::interp::Js;
 use crate::ast::Nd;
 use crate::langs::script::record::{scalar_schema, string_schema};
 use crate::langs::script::value::{Http, Slot, SymKind, Ty, Val};
-use crate::model::{is_unknown_schema, unknown_schema, Scheme, Reply};
+use crate::model::{is_unknown_schema, unknown_schema, Reply, Scheme};
 
 const JSON: &str = "application/json";
 const FORM: &str = "application/x-www-form-urlencoded";
@@ -107,7 +107,11 @@ impl Js {
         }
         let shared = self.shared.borrow();
         let text = |key: &str| shared.get(key).and_then(Val::as_str).unwrap_or_default();
-        let (file, path, family) = (text("local:%file"), text("local:%path"), text("local:%family"));
+        let (file, path, family) = (
+            text("local:%file"),
+            text("local:%path"),
+            text("local:%family"),
+        );
         let rest = match family.as_str() {
             "adonis" => name == "*" || name == "wildcard",
             _ if file.contains(&format!("[...{name}]")) => {
@@ -141,7 +145,8 @@ impl Js {
                 return None;
             }
             // A handler of several routes: this one does not have it.
-            let known = names.iter().any(|n| n == name) || name == "*" || name.parse::<u32>().is_ok();
+            let known =
+                names.iter().any(|n| n == name) || name == "*" || name.parse::<u32>().is_ok();
             return (some || !known).then_some(Val::Nothing);
         }
         let marked = |what: &str| {
@@ -176,9 +181,9 @@ impl Js {
     /// Text that is taken apart as JSON: the text of the body, or what was put
     /// together from its pieces.
     pub fn text_is_json(&self, text: Option<&Val>) -> bool {
-        let whole = text.and_then(Val::as_call).is_some_and(|(of, _, _)| {
-            of.ext_name().is_some_and(|(pkg, _)| pkg == "%body")
-        });
+        let whole = text
+            .and_then(Val::as_call)
+            .is_some_and(|(of, _, _)| of.ext_name().is_some_and(|(pkg, _)| pkg == "%body"));
         if whole {
             self.note(|r| r.bodies.retain(|b| b.mime != "text/plain"));
             return true;
@@ -254,7 +259,12 @@ impl Js {
         let Some(props) = whole.get("properties").and_then(Value::as_object) else {
             // Several forms: every parameter of any of them.
             for key in ["anyOf", "allOf", "oneOf"] {
-                for part in whole.get(key).and_then(Value::as_array).into_iter().flatten() {
+                for part in whole
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     self.check_part(what, part.clone(), required);
                 }
             }
@@ -268,7 +278,9 @@ impl Js {
                 r.refine(slot, name, schema.clone());
                 if let (Some(text), Some(read)) = (
                     text,
-                    r.reads.iter_mut().find(|x| x.slot == slot && x.name == *name),
+                    r.reads
+                        .iter_mut()
+                        .find(|x| x.slot == slot && x.name == *name),
                 ) {
                     read.description = Some(text.to_owned());
                 }
@@ -385,11 +397,7 @@ impl Js {
             self.declare_named(&parts);
             return;
         }
-        for (i, part) in [
-            (0, Http::Params),
-            (2, Http::Body),
-            (3, Http::Query),
-        ] {
+        for (i, part) in [(0, Http::Params), (2, Http::Body), (3, Http::Query)] {
             if let Some(arg) = args.get(i) {
                 self.declare_part(&Val::http(part), &written(arg));
             }
@@ -449,7 +457,9 @@ impl Js {
         if is_user_word(name) {
             self.note(|r| r.user_set = true);
         }
-        self.shared.borrow_mut().insert(format!("local:{name}"), val);
+        self.shared
+            .borrow_mut()
+            .insert(format!("local:{name}"), val);
     }
 
     /// Something other code put on the request before.
@@ -461,7 +471,12 @@ impl Js {
                 _ => Val::http(Http::User),
             };
         }
-        let own = || self.shared.borrow().get(&format!("own:request:{name}")).cloned();
+        let own = || {
+            self.shared
+                .borrow()
+                .get(&format!("own:request:{name}"))
+                .cloned()
+        };
         self.local(name)
             .or_else(|| own().filter(|v| !v.is_nothing() && !matches!(v, Val::Null)))
             .unwrap_or_else(|| Val::opaque(at))
@@ -469,7 +484,11 @@ impl Js {
 
     /// Files below pages/api of Next.js get the parts of the path with the query.
     fn path_in_query(&self, name: &str) -> bool {
-        let file = self.shared.borrow().get("local:%file").and_then(Val::as_str);
+        let file = self
+            .shared
+            .borrow()
+            .get("local:%file")
+            .and_then(Val::as_str);
         file.is_some_and(|f| f.contains("pages/api/") && f.contains('['))
             && self.path_names().iter().any(|n| n == name)
     }
@@ -546,7 +565,10 @@ impl Js {
                 "url" | "href" | "URL" => Val::http(Http::Url),
                 "route" if *family == "svelte" => {
                     let id = self.shared.borrow().get("svelte:route").cloned();
-                    Val::map(vec![("id".to_owned(), id.unwrap_or_else(|| Val::opaque(at)))])
+                    Val::map(vec![(
+                        "id".to_owned(),
+                        id.unwrap_or_else(|| Val::opaque(at)),
+                    )])
                 }
                 "session" => {
                     self.note(|r| r.session = true);
@@ -594,7 +616,12 @@ impl Js {
                     return Val::http(Http::Form);
                 }
                 self.note(|r| {
-                    r.read(Slot::Form, name, json!({"type": "string", "format": "binary"}), false);
+                    r.read(
+                        Slot::Form,
+                        name,
+                        json!({"type": "string", "format": "binary"}),
+                        false,
+                    );
                 });
                 Val::http(Http::Field(Slot::Form, name.to_owned()))
             }
@@ -674,10 +701,8 @@ impl Js {
             Http::Request(_) | Http::Context(_) => {
                 self.set_local(name.trim_start_matches("state."), val);
             }
-            Http::Session => {
-                if is_user_word(name) {
-                    self.note(|r| r.user_set = true);
-                }
+            Http::Session if is_user_word(name) => {
+                self.note(|r| r.user_set = true);
             }
             _ => {}
         }
@@ -764,7 +789,11 @@ impl Js {
             schema = Some(expected);
         }
         let mime = set_mime.or_else(|| mime.map(str::to_owned)).or(own);
-        let status = if open { None } else { Some(status.unwrap_or(200)) };
+        let status = if open {
+            None
+        } else {
+            Some(status.unwrap_or(200))
+        };
         self.note(|r| {
             r.reply(status, mime.filter(|_| schema.is_some()), schema);
         });
@@ -778,7 +807,11 @@ impl Js {
             _ => None,
         };
         if let Some(side) = own {
-            let own = self.shared.borrow().get(&format!("own:{side}:{name}")).cloned();
+            let own = self
+                .shared
+                .borrow()
+                .get(&format!("own:{side}:{name}"))
+                .cloned();
             if let Some(Val::Func(func)) = own {
                 return self.call_func(&func, args, Some(Val::http(what.clone())), at);
             }
@@ -924,7 +957,11 @@ impl Js {
             }
             let start = text[..at].rfind(|c: char| !named(c)).map_or(0, |i| i + 1);
             let name = &text[start..at];
-            let name = if text[..start].ends_with('\\') { &name[1.min(name.len())..] } else { name };
+            let name = if text[..start].ends_with('\\') {
+                &name[1.min(name.len())..]
+            } else {
+                name
+            };
             if !name.is_empty() {
                 self.field(Slot::Cookie, name);
             }
@@ -935,7 +972,10 @@ impl Js {
     fn pair_method(&self, name: &str, args: &[Val]) -> Val {
         match name {
             "trim" | "trimStart" | "trimEnd" => Val::http(Http::CookiePair),
-            "split" => Val::list(vec![Val::http(Http::CookieName), Val::http(Http::CookieValue)]),
+            "split" => Val::list(vec![
+                Val::http(Http::CookieName),
+                Val::http(Http::CookieValue),
+            ]),
             "startsWith" | "includes" | "match" | "indexOf" => {
                 match args.first() {
                     Some(Val::Regex(rule)) => self.cookie_in(rule),
@@ -953,7 +993,14 @@ impl Js {
     }
 
     /// Methods of one value: they can tell which login a header carries.
-    fn field_method(&self, slot: Slot, key: &str, name: &str, args: &[Val], at: Option<&Nd>) -> Val {
+    fn field_method(
+        &self,
+        slot: Slot,
+        key: &str,
+        name: &str,
+        args: &[Val],
+        at: Option<&Nd>,
+    ) -> Val {
         if slot == Slot::Header && key.eq_ignore_ascii_case("cookie") {
             match (name, args.first()) {
                 ("split", _) => return Val::list(vec![Val::http(Http::CookiePair)]),
@@ -961,7 +1008,9 @@ impl Js {
                     self.cookie_in(rule);
                     return Val::opaque(at);
                 }
-                ("includes" | "indexOf" | "startsWith", Some(Val::Str(text))) => self.cookie_in(text),
+                ("includes" | "indexOf" | "startsWith", Some(Val::Str(text))) => {
+                    self.cookie_in(text)
+                }
                 _ => {}
             }
         }
@@ -987,12 +1036,24 @@ impl Js {
         }
         if matches!(
             name,
-            "trim" | "toLowerCase" | "toUpperCase" | "startsWith" | "endsWith" | "split" | "replace"
-                | "match" | "trimStart" | "trimEnd" | "substring" | "charAt"
+            "trim"
+                | "toLowerCase"
+                | "toUpperCase"
+                | "startsWith"
+                | "endsWith"
+                | "split"
+                | "replace"
+                | "match"
+                | "trimStart"
+                | "trimEnd"
+                | "substring"
+                | "charAt"
         ) {
             self.refine_unknown(slot, key, string_schema());
         }
-        if slot == Slot::Form && matches!(name, "arrayBuffer" | "stream" | "text" | "bytes" | "slice") {
+        if slot == Slot::Form
+            && matches!(name, "arrayBuffer" | "stream" | "text" | "bytes" | "slice")
+        {
             self.a_file(slot, key);
         }
         if matches!(name, "map" | "forEach" | "some" | "every" | "reduce") {
@@ -1104,11 +1165,22 @@ impl Js {
                         .borrow_mut()
                         .insert("local:%multipart".to_owned(), Val::Bool(true));
                     let mut file = vec![("size".to_owned(), Js::whole_number())];
-                    for word in ["clientName", "extname", "type", "subtype", "fieldName", "tmpPath"] {
+                    for word in [
+                        "clientName",
+                        "extname",
+                        "type",
+                        "subtype",
+                        "fieldName",
+                        "tmpPath",
+                    ] {
                         file.push((word.to_owned(), Val::shaped(string_schema())));
                     }
                     let file = Val::map(file);
-                    return if name == "files" { Val::list(vec![file]) } else { file };
+                    return if name == "files" {
+                        Val::list(vec![file])
+                    } else {
+                        file
+                    };
                 }
                 Val::opaque(at)
             }
@@ -1219,9 +1291,7 @@ impl Js {
                 }
             }
             if let Some(required) = whole.get_mut("required").and_then(Value::as_array_mut) {
-                required.retain(|r| {
-                    !matches!(r.as_str(), Some("params" | "headers" | "cookies"))
-                });
+                required.retain(|r| !matches!(r.as_str(), Some("params" | "headers" | "cookies")));
             }
         }
         let empty = whole
@@ -1264,7 +1334,9 @@ impl Js {
             ("koa", "redirect") => {
                 self.sent_to(first);
                 let set = self.records.borrow().last().and_then(|r| {
-                    r.open.and_then(|at| r.replies.get(at)).and_then(|r| r.status)
+                    r.open
+                        .and_then(|at| r.replies.get(at))
+                        .and_then(|r| r.status)
                 });
                 let status = set.filter(|s| (300..400).contains(s));
                 self.redirected(Some(status.unwrap_or(302)));
@@ -1303,13 +1375,18 @@ impl Js {
                         self.set_status(&status);
                     }
                 }
-                let headers = args.get(2).or_else(|| args.get(1)?.entry("headers").as_ref().map(|_| &args[1]));
+                let headers = args
+                    .get(2)
+                    .or_else(|| args.get(1)?.entry("headers").as_ref().map(|_| &args[1]));
                 let own = headers.and_then(|h| {
-                    h.entry("headers").unwrap_or_else(|| h.clone()).entries().into_iter().find_map(
-                        |(key, val)| {
-                            key.eq_ignore_ascii_case("content-type").then(|| val.as_str())?
-                        },
-                    )
+                    h.entry("headers")
+                        .unwrap_or_else(|| h.clone())
+                        .entries()
+                        .into_iter()
+                        .find_map(|(key, val)| {
+                            key.eq_ignore_ascii_case("content-type")
+                                .then(|| val.as_str())?
+                        })
                 });
                 let mime = match name {
                     _ if own.is_some() => own.as_deref(),
@@ -1319,7 +1396,11 @@ impl Js {
                     _ if first.is_some_and(|f| self.sent(f).0.as_deref() == Some("text/plain")) => {
                         Some("text/plain")
                     }
-                    _ if first.is_none_or(Val::is_nothing) || first.is_some_and(|f| matches!(f, Val::Null)) => None,
+                    _ if first.is_none_or(Val::is_nothing)
+                        || first.is_some_and(|f| matches!(f, Val::Null)) =>
+                    {
+                        None
+                    }
                     _ => Some(self.bare_mime(at)),
                 };
                 self.answer(first, mime);
@@ -1500,7 +1581,8 @@ impl Js {
                 if name == "end" {
                     body = body.or(written.as_ref());
                 }
-                let is_text = body.is_some_and(|b| matches!(self.sent(b).0.as_deref(), Some("text/plain")));
+                let is_text =
+                    body.is_some_and(|b| matches!(self.sent(b).0.as_deref(), Some("text/plain")));
                 let mime = match name {
                     "json" | "jsonp" => Some(JSON),
                     "html" => Some("text/html"),
@@ -1550,8 +1632,7 @@ impl Js {
             }
             "format" => {
                 if let Some(Val::Map(map)) = first {
-                    let all: Vec<Val> =
-                        map.items.borrow().iter().map(|(_, v)| v.clone()).collect();
+                    let all: Vec<Val> = map.items.borrow().iter().map(|(_, v)| v.clone()).collect();
                     self.outside(&all);
                 }
                 me()
@@ -1835,7 +1916,11 @@ impl Js {
     pub fn failed_by(&self, status: i64, err: Option<&Val>) {
         let family = self.family_now();
         let nest = err.and_then(|e| self.nest_error(e));
-        let kind = if nest.is_some() { "nest" } else { family.as_str() };
+        let kind = if nest.is_some() {
+            "nest"
+        } else {
+            family.as_str()
+        };
         if let Some(own) = self.own_answer("errors", kind, status, err) {
             self.own_replies(own, status);
             return;
@@ -1859,24 +1944,35 @@ impl Js {
             "koa" | "hono" => (Some("text/plain"), text),
             "hapi" => (
                 Some(JSON),
-                made(&[("statusCode", "integer"), ("error", "string"), ("message", "string")]),
+                made(&[
+                    ("statusCode", "integer"),
+                    ("error", "string"),
+                    ("message", "string"),
+                ]),
             ),
             "fastify" => (
                 Some(JSON),
-                made(&[("statusCode", "integer"), ("error", "string"), ("message", "string")]),
+                made(&[
+                    ("statusCode", "integer"),
+                    ("error", "string"),
+                    ("message", "string"),
+                ]),
             ),
-            "restify" => (Some(JSON), made(&[("code", "string"), ("message", "string")])),
-            "nitro" => (
+            "restify" => (
                 Some(JSON),
-                {
-                    // Nitro also says which address it was.
-                    let mut body =
-                        made(&[("statusCode", "integer"), ("statusMessage", "string"), ("message", "string")]);
-                    body["properties"]["url"] = string_schema();
-                    body["properties"]["error"] = json!({"type": "boolean"});
-                    body
-                },
+                made(&[("code", "string"), ("message", "string")]),
             ),
+            "nitro" => (Some(JSON), {
+                // Nitro also says which address it was.
+                let mut body = made(&[
+                    ("statusCode", "integer"),
+                    ("statusMessage", "string"),
+                    ("message", "string"),
+                ]);
+                body["properties"]["url"] = string_schema();
+                body["properties"]["error"] = json!({"type": "boolean"});
+                body
+            }),
             "svelte" => {
                 // A page for browsers, by what the caller accepts.
                 self.note(|r| r.reply(Some(status), Some("text/html".to_owned()), Some(text)));
@@ -1925,13 +2021,11 @@ impl Js {
 /// What an uploaded file says about itself.
 pub(super) fn file_word(name: &str) -> Option<Val> {
     Some(match name {
-        "name" | "originalname" | "filename" | "originalFilename" | "mimetype" | "type" | "path"
-        | "destination" | "filepath" | "encoding" | "fieldname" | "newFilename" | "key" | "location"
-        | "clientName" | "extname" => Val::shaped(string_schema()),
+        "name" | "originalname" | "filename" | "originalFilename" | "mimetype" | "type"
+        | "path" | "destination" | "filepath" | "encoding" | "fieldname" | "newFilename"
+        | "key" | "location" | "clientName" | "extname" => Val::shaped(string_schema()),
         "size" | "bytes" | "length" | "lastModified" => Js::whole_number(),
-        "buffer" | "stream" | "data" => {
-            Val::shaped(json!({"type": "string", "format": "binary"}))
-        }
+        "buffer" | "stream" | "data" => Val::shaped(json!({"type": "string", "format": "binary"})),
         _ => return None,
     })
 }
@@ -1978,9 +2072,24 @@ pub(super) fn is_user_word(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     matches!(
         low.as_str(),
-        "user" | "auth" | "account" | "currentuser" | "session" | "jwt" | "jwtpayload" | "token"
-            | "claims" | "principal" | "userid" | "authuser" | "authinfo" | "viewer" | "identity"
-            | "credentials" | "decoded" | "admin"
+        "user"
+            | "auth"
+            | "account"
+            | "currentuser"
+            | "session"
+            | "jwt"
+            | "jwtpayload"
+            | "token"
+            | "claims"
+            | "principal"
+            | "userid"
+            | "authuser"
+            | "authinfo"
+            | "viewer"
+            | "identity"
+            | "credentials"
+            | "decoded"
+            | "admin"
     )
 }
 
@@ -2039,19 +2148,30 @@ pub(super) fn is_error_library(pkg: &str, name: &str) -> bool {
     let last = name.rsplit('.').next().unwrap_or(name);
     match pkg {
         "@nestjs/common" => last.ends_with("Exception"),
-        "http-errors" | "@hapi/boom" | "boom" | "restify-errors" | "@tsed/exceptions"
-        | "@feathersjs/errors" | "http-errors-enhanced" | "hono/http-exception" => true,
+        "http-errors"
+        | "@hapi/boom"
+        | "boom"
+        | "restify-errors"
+        | "@tsed/exceptions"
+        | "@feathersjs/errors"
+        | "http-errors-enhanced"
+        | "hono/http-exception" => true,
         "h3" | "nitropack" | "nuxt" | "#imports" => matches!(last, "createError" | "HTTPError"),
         "@sveltejs/kit" => matches!(last, "error" | "redirect"),
         "next/navigation" => {
-            matches!(last, "notFound" | "redirect" | "permanentRedirect" | "forbidden" | "unauthorized")
+            matches!(
+                last,
+                "notFound" | "redirect" | "permanentRedirect" | "forbidden" | "unauthorized"
+            )
         }
         "elysia" => last.ends_with("Error"),
         "routing-controllers" | "@loopback/rest" => {
             last.ends_with("Error") || name.contains("HttpErrors")
         }
         "@fastify/sensible" => true,
-        "@adonisjs/core" | "@adonisjs/core/exceptions" => last.contains("rror") || last.contains("Exception"),
+        "@adonisjs/core" | "@adonisjs/core/exceptions" => {
+            last.contains("rror") || last.contains("Exception")
+        }
         _ => false,
     }
 }
@@ -2109,7 +2229,10 @@ pub(super) fn status_word(word: &str) -> Option<i64> {
         "locked" => 423,
         "faileddependency" => 424,
         "toomanyrequests" => 429,
-        "internalservererror" | "internal" | "internalerror" | "badimplementation"
+        "internalservererror"
+        | "internal"
+        | "internalerror"
+        | "badimplementation"
         | "internalserver" => 500,
         "notimplemented" => 501,
         "badgateway" => 502,

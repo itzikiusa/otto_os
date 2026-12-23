@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::ctx::{tag_value, BodyUse, ParamUse, Rec, ReplyBody, ReplyUse, Style};
 use super::eval::{component, Env, Interp};
-use super::routes::{join, router_val, verb, Stated};
+use super::routes::{join, router_val, verb, Kind, Reg, Stated};
 use super::types::{named, Binds, Ty};
 use super::value::{RouterVal, Val, K};
 use super::GoRepo;
@@ -41,6 +41,11 @@ impl Interp<'_> {
         if self.rec.is_some() {
             return None;
         }
+        if pkg.ends_with("/autopatch") {
+            let (api, _) = super::routes::inner_router(args.first()?, 0)?;
+            self.huma_patches(api.app);
+            return Some(Val::unknown());
+        }
         // `humachi.New(router, config)`: operations go to that router.
         if pkg.contains("/adapters/") {
             if !name.starts_with("New") {
@@ -69,6 +74,16 @@ impl Interp<'_> {
             }) || field("SchemasPath").and_then(Val::as_str) == Some("");
             return Some(router_val(router));
         }
+        // `huma.NewAPI(config, adapter)`: the adapter, also one of the
+        // repository's own, holds the router.
+        if name == "NewAPI" {
+            let inside = args.get(1).and_then(|a| super::routes::inner_router(a, 0));
+            let inside = inside.map(|(router, _)| router_val(router));
+            let config = args.first().cloned().unwrap_or_else(Val::unknown);
+            let given: Vec<Val> = inside.into_iter().chain([config]).collect();
+            let adapters = format!("{pkg}/adapters/");
+            return self.huma_function(env, &adapters, "New", &given, nodes, n);
+        }
         // The API can be a group with several prefixes.
         if let Some(K::OneOf(apis)) = args.first().map(|a| &a.k) {
             let mut made = Vec::new();
@@ -81,6 +96,8 @@ impl Interp<'_> {
         }
         let api = args.first().and_then(|a| match &a.k {
             K::Router(r) => Some(Rc::clone(r)),
+            // One of the repository's own around the API of the library.
+            K::Struct { .. } => super::routes::inner_router(a, 0).map(|(r, _)| Rc::new(r)),
             _ => super::stdlib::router_type(&a.ty).map(|f| self.log.implied_router(f)),
         });
         if name == "NewGroup" {
@@ -163,6 +180,39 @@ impl Interp<'_> {
         Some(Val::unknown())
     }
 
+    /// `autopatch.AutoPatch(api)`: every path with a GET and a PUT that has no
+    /// PATCH gets one, which takes a part of what PUT takes.
+    fn huma_patches(&mut self, app: u32) {
+        let huma = self.log.regs.iter().filter(|r| {
+            matches!(r.kind, Kind::Route) && r.router.app == app && r.router.framework == "go-huma"
+        });
+        let mut paths: Vec<(String, Vec<Reg>)> = Vec::new();
+        for reg in huma {
+            match paths.iter_mut().find(|(path, _)| *path == reg.path) {
+                Some((_, all)) => all.push(reg.clone()),
+                None => paths.push((reg.path.clone(), vec![reg.clone()])),
+            }
+        }
+        for (_, all) in paths {
+            let with = |method: &str| all.iter().find(|r| r.methods.iter().any(|m| m == method));
+            let (Some(get), Some(put), None) = (with("GET"), with("PUT"), with("PATCH")) else {
+                continue;
+            };
+            let mut made = put.clone();
+            made.methods = vec!["PATCH".to_owned()];
+            let id = get.stated.operation_id.as_ref();
+            made.stated.operation_id = id.map(|id| format!("patch-{id}"));
+            made.stated.summary = id.map(|id| format!("Patch {id}"));
+            made.stated.description = None;
+            made.stated.bodies.clear();
+            made.stated.notes.push(
+                "Huma makes this route from GET and PUT; it takes a part of the body of PUT."
+                    .to_owned(),
+            );
+            self.log.regs.push(made);
+        }
+    }
+
     /// An operation after the functions that may change it.
     fn huma_changed(&mut self, operation: Val, by: &[Val]) -> Val {
         let mut operation = operation;
@@ -185,6 +235,10 @@ impl Interp<'_> {
             .filter(|(scope, _)| api.scopes.contains(scope));
         let of_groups: Vec<Val> = of_groups.map(|(_, change)| change.clone()).collect();
         let operation = self.huma_changed(operation, &of_groups);
+        // One description, whichever way a condition before it went.
+        let mut versions = operation.options().into_iter();
+        let first = versions.next().unwrap_or_else(Val::unknown);
+        let operation = versions.fold(first, |all, one| all.joined(&one));
         let text = |field: &str| {
             operation
                 .known_field(field)
@@ -209,9 +263,11 @@ impl Interp<'_> {
                 }
             }
         }
-        let method = operation
-            .known_field("Method")
-            .map_or(Some(vec!["GET".to_owned()]), |m| self.methods_of(m));
+        let whole = matches!(operation.k, K::Struct { complete: true, .. });
+        let method = match operation.known_field("Method") {
+            Some(method) => self.methods_of(method),
+            None => whole.then(|| vec!["GET".to_owned()]),
+        };
         self.huma_types(handler, &operation, method.as_deref(), &mut stated);
         let mut handlers = Vec::new();
         if let Some(K::List(list)) = operation.known_field("Middlewares").map(|m| &m.k) {
@@ -219,7 +275,10 @@ impl Interp<'_> {
         }
         handlers.push((handler.clone(), String::new()));
         let path = operation.known_field("Path").cloned();
-        let path = path.unwrap_or_else(|| Val::str(""));
+        let path = path.unwrap_or_else(|| match whole {
+            true => Val::str(""),
+            false => Val::of(Ty::Basic("string")),
+        });
         let row = Val {
             at: path.at.clone().or(operation.at.clone()),
             ..path
@@ -375,7 +434,7 @@ impl Interp<'_> {
         if depth > 6 {
             return;
         }
-        for (field, embedded) in self.repo.struct_fields(&body, &binds) {
+        for (field, embedded) in self.repo.struct_fields(&body, &binds).iter().cloned() {
             let tagged = [
                 ("path", Place::Path),
                 ("query", Place::Query),
@@ -425,7 +484,7 @@ impl Interp<'_> {
         let Ty::Struct(body, binds) = self.repo.underlying(parts.base()) else {
             return false;
         };
-        for (field, _) in self.repo.struct_fields(&body, &binds) {
+        for (field, _) in self.repo.struct_fields(&body, &binds).iter().cloned() {
             let Some(tag) = tag_value(&field.tag, "form") else {
                 continue;
             };

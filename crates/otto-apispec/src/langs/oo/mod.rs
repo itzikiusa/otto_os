@@ -4,6 +4,7 @@
 pub(crate) mod annotated;
 pub(crate) mod answers;
 pub(crate) mod builtin;
+mod collect;
 pub(crate) mod common;
 pub(crate) mod config;
 pub(crate) mod eval;
@@ -17,6 +18,7 @@ mod lower_fsharp;
 mod lower_java;
 mod lower_kotlin;
 pub(crate) mod program;
+mod reflect;
 pub(crate) mod room;
 pub(crate) mod routes;
 pub(crate) mod schema;

@@ -5,11 +5,13 @@ use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
 
+use super::eloquent::{model, result, Tables, MODELS};
 use super::items::{documented, written};
 use crate::langs::tokens::lex::Tok;
-use super::eloquent::{model, result, Tables, MODELS};
 use crate::langs::tokens::out::{Basic, Built, Lang, Prop, Shape};
-use crate::langs::tokens::syn::{walk_all, Attr, Ex, Field, Func, Kind, Program, Ty, TypeDecl, E, X};
+use crate::langs::tokens::syn::{
+    walk_all, Attr, Ex, Field, Func, Kind, Program, Ty, TypeDecl, E, X,
+};
 use crate::model;
 
 #[derive(Default)]
@@ -31,17 +33,28 @@ impl Php {
         for d in p.types.values().flatten() {
             // `#[ORM\Entity(repositoryClass: PlotRepository::class)]`
             for a in d.attrs.iter().filter(|a| a.last() == "Entity") {
-                let class = a.args.iter().filter_map(Tok::id).find(|w| w.ends_with("Repository"));
+                let class = a
+                    .args
+                    .iter()
+                    .filter_map(Tok::id)
+                    .find(|w| w.ends_with("Repository"));
                 if let Some(class) = class.and_then(|c| c.rsplit('\\').next()) {
-                    self.repositories.insert(class.to_owned(), d.name.to_string());
+                    self.repositories
+                        .insert(class.to_owned(), d.name.to_string());
                 }
             }
-            let words = ["ServiceEntityRepository", "EntityRepository", "DocumentRepository"];
+            let words = [
+                "ServiceEntityRepository",
+                "EntityRepository",
+                "DocumentRepository",
+            ];
             if !p.is_a(&d.name, &words) {
                 continue;
             }
             let doc = d.doc.as_deref().and_then(|t| t.split("Repository<").nth(1));
-            let told = doc.and_then(|t| t.split('>').next()).map(|t| t.trim().to_owned());
+            let told = doc
+                .and_then(|t| t.split('>').next())
+                .map(|t| t.trim().to_owned());
             let handed = || {
                 let made = p.method(&d.name, "__construct")?;
                 let mut found = None;
@@ -124,14 +137,19 @@ impl Lang for Php {
         if let Some(f) = own_form {
             let resource = p.is_a(&d.name, RESOURCES);
             let of = if resource { shown_model(p, d) } else { None };
-            let of = of.unwrap_or_else(|| Ty::new(if resource { ANY } else { &d.name }, Vec::new()));
+            let of =
+                of.unwrap_or_else(|| Ty::new(if resource { ANY } else { &d.name }, Vec::new()));
             // `return parent::toArray($request);`
             let same = f.body().iter().any(|x| match &x.e {
                 E::Return(Some(v)) => matches!(&v.e, E::Call(g, _) if g.path().is_some_and(|p| p.starts_with("parent."))),
                 _ => false,
             });
             if same && resource {
-                return if of.is(&[ANY]) { Shape::Unknown } else { Shape::Same(of) };
+                return if of.is(&[ANY]) {
+                    Shape::Unknown
+                } else {
+                    Shape::Same(of)
+                };
             }
             // Its own fields say more than `get_object_vars($this)`.
             let vars = f.src.iter().any(|t| t.is("get_object_vars"));
@@ -169,27 +187,32 @@ impl Lang for Php {
         let text = || Some(Ty::new("string", Vec::new()));
         match &f.e {
             E::Name(parts, _) => match &*parts[parts.len() - 1] {
-                "strtoupper" | "strtolower" | "trim" | "ltrim" | "rtrim" | "sprintf" | "implode" | "join"
-                | "date" | "gmdate" | "substr" | "mb_substr" | "json_encode" | "uniqid" | "bin2hex"
-                | "str_replace" | "preg_replace" | "ucfirst" | "ucwords" | "lcfirst" | "md5" | "sha1"
-                | "hash" | "strrev" | "str_repeat" | "str_pad" | "nl2br" | "number_format" | "basename"
-                | "dirname" | "file_get_contents" | "htmlspecialchars" | "strip_tags" | "strval"
-                | "base64_encode" | "urlencode" | "rawurlencode" | "mb_strtoupper" | "mb_strtolower"
-                | "__" | "trans" | "route" | "url" | "asset" | "gettype" | "get_class" | "phpversion" => text(),
-                "count" | "sizeof" | "intval" | "time" | "strlen" | "mb_strlen" | "substr_count"
-                | "random_int" | "rand" | "mt_rand" | "crc32" | "filesize" | "intdiv" | "ord"
-                | "strtotime" | "memory_get_usage" => Some(Ty::new("int", Vec::new())),
+                "strtoupper" | "strtolower" | "trim" | "ltrim" | "rtrim" | "sprintf"
+                | "implode" | "join" | "date" | "gmdate" | "substr" | "mb_substr"
+                | "json_encode" | "uniqid" | "bin2hex" | "str_replace" | "preg_replace"
+                | "ucfirst" | "ucwords" | "lcfirst" | "md5" | "sha1" | "hash" | "strrev"
+                | "str_repeat" | "str_pad" | "nl2br" | "number_format" | "basename" | "dirname"
+                | "file_get_contents" | "htmlspecialchars" | "strip_tags" | "strval"
+                | "base64_encode" | "urlencode" | "rawurlencode" | "mb_strtoupper"
+                | "mb_strtolower" | "__" | "trans" | "route" | "url" | "asset" | "gettype"
+                | "get_class" | "phpversion" => text(),
+                "count" | "sizeof" | "intval" | "time" | "strlen" | "mb_strlen"
+                | "substr_count" | "random_int" | "rand" | "mt_rand" | "crc32" | "filesize"
+                | "intdiv" | "ord" | "strtotime" | "memory_get_usage" => {
+                    Some(Ty::new("int", Vec::new()))
+                }
                 "floatval" | "round" | "microtime" | "sqrt" | "floor" | "ceil" => {
                     Some(Ty::new("float", Vec::new()))
                 }
-                "boolval" | "in_array" | "isset" | "empty" | "is_null" | "is_array" | "is_numeric"
-                | "is_string" | "is_int" | "file_exists" | "array_key_exists" | "str_contains"
-                | "str_starts_with" | "str_ends_with" | "checkdate" | "preg_match" => {
-                    Some(Ty::new("bool", Vec::new()))
-                }
+                "boolval" | "in_array" | "isset" | "empty" | "is_null" | "is_array"
+                | "is_numeric" | "is_string" | "is_int" | "file_exists" | "array_key_exists"
+                | "str_contains" | "str_starts_with" | "str_ends_with" | "checkdate"
+                | "preg_match" => Some(Ty::new("bool", Vec::new())),
                 "now" => Some(Ty::new("DateTime", Vec::new())),
                 _ => {
-                    let [.., owner, name] = &parts[..] else { return None };
+                    let [.., owner, name] = &parts[..] else {
+                        return None;
+                    };
                     if !p.is_a(owner, RESOURCES) || p.method(owner, name).is_some() {
                         return None;
                     }
@@ -202,8 +225,8 @@ impl Lang for Php {
                 }
             },
             E::Dot(Some(_), name, _) => match &**name {
-                "format" | "toDateString" | "toDateTimeString" | "toIso8601String" | "toISOString"
-                | "toRfc3339String" | "diffForHumans" | "plainTextToken" => text(),
+                "format" | "toDateString" | "toDateTimeString" | "toIso8601String"
+                | "toISOString" | "toRfc3339String" | "diffForHumans" | "plainTextToken" => text(),
                 "getTimestamp" => Some(Ty::new("int", Vec::new())),
                 "exists" => Some(Ty::new("bool", Vec::new())),
                 "getRepository" => Some(Ty::new(REPOSITORY, vec![class_in(&args.first()?.v)?])),
@@ -220,8 +243,13 @@ impl Lang for Php {
         if let Some(f) = field(name) {
             return may_be_null(f, None);
         }
-        let Some(g) = p.method(&d.name, name) else { return false };
-        let bare = ["get", "is", "has"].iter().find_map(|w| name.strip_prefix(w)).unwrap_or(name);
+        let Some(g) = p.method(&d.name, name) else {
+            return false;
+        };
+        let bare = ["get", "is", "has"]
+            .iter()
+            .find_map(|w| name.strip_prefix(w))
+            .unwrap_or(name);
         let mut bare = bare.to_owned();
         if let Some(first) = bare.get_mut(0..1) {
             first.make_ascii_lowercase();
@@ -243,12 +271,24 @@ impl Lang for Php {
     fn method_type(&self, owner: &Ty, name: &str) -> Option<Ty> {
         // Methods that give the object back.
         const SAME: &[&str] = &[
-            "fill", "forceFill", "refresh", "fresh", "load", "loadMissing", "loadCount", "makeVisible",
-            "makeHidden", "replicate",
+            "fill",
+            "forceFill",
+            "refresh",
+            "fresh",
+            "load",
+            "loadMissing",
+            "loadCount",
+            "makeVisible",
+            "makeHidden",
+            "replicate",
         ];
         let of = match self.repositories.get(&owner.name) {
             Some(of) => Some(Ty::new(of, Vec::new())),
-            None => owner.args.first().filter(|_| owner.is(&[REPOSITORY])).cloned(),
+            None => owner
+                .args
+                .first()
+                .filter(|_| owner.is(&[REPOSITORY]))
+                .cloned(),
         };
         if let Some(of) = of {
             return match name {
@@ -262,10 +302,14 @@ impl Lang for Php {
         }
         match name {
             _ if SAME.contains(&name) => Some(owner.clone()),
-            "getClientOriginalName" | "getClientFilename" | "getClientMimeType" | "getClientMediaType"
-            | "getClientOriginalExtension" | "getMimeType" | "extension" | "hashName" => {
-                Some(Ty::new("string", Vec::new()))
-            }
+            "getClientOriginalName"
+            | "getClientFilename"
+            | "getClientMimeType"
+            | "getClientMediaType"
+            | "getClientOriginalExtension"
+            | "getMimeType"
+            | "extension"
+            | "hashName" => Some(Ty::new("string", Vec::new())),
             "getSize" => Some(Ty::new("int", Vec::new())),
             _ => None,
         }
@@ -287,10 +331,22 @@ impl Lang for Php {
                     "array_merge" | "array_replace" => {
                         Built::Joined(args.iter().map(|a| Rc::clone(&a.v)).collect())
                     }
-                    "array_values" | "array_filter" | "array_slice" | "array_reverse" | "array_unique"
-                    | "iterator_to_array" | "collect" | "array_pad" | "min" | "max" | "abs"
-                    | "array_diff_key" | "array_intersect_key" => Built::Same(arg(0)?),
-                    "current" | "reset" | "end" | "array_shift" | "array_pop" => Built::Element(arg(0)?),
+                    "array_values"
+                    | "array_filter"
+                    | "array_slice"
+                    | "array_reverse"
+                    | "array_unique"
+                    | "iterator_to_array"
+                    | "collect"
+                    | "array_pad"
+                    | "min"
+                    | "max"
+                    | "abs"
+                    | "array_diff_key"
+                    | "array_intersect_key" => Built::Same(arg(0)?),
+                    "current" | "reset" | "end" | "array_shift" | "array_pop" => {
+                        Built::Element(arg(0)?)
+                    }
                     "explode" | "str_split" | "file" => text(),
                     "range" => Built::Value(json!({"type": "array", "items": {"type": "integer"}})),
                     "json_decode" | "array_sum" => Built::Value(json!({})),
@@ -298,7 +354,8 @@ impl Lang for Php {
                     "compact" => {
                         let all = args.iter().filter_map(|a| match &a.v.e {
                             E::Str(s) => {
-                                let e = E::Name(vec![Rc::from(format!("${s}").as_str())], Vec::new());
+                                let e =
+                                    E::Name(vec![Rc::from(format!("${s}").as_str())], Vec::new());
                                 Some((Rc::clone(&a.v), Rc::new(Ex { e, line: a.v.line })))
                             }
                             _ => None,
@@ -312,16 +369,20 @@ impl Lang for Php {
             E::Dot(Some(on), name, _) => {
                 let this = matches!(&on.e, E::Name(parts, _) if &*parts[0] == "$this");
                 match (&**name, args.first().map(|a| &a.v.e)) {
-                    ("when" | "whenNotNull" | "whenLoaded" | "whenHas" | "whenCounted" | "mergeWhen"
-                    | "whenPivotLoaded", _) if this => {
-                        Some(Built::Maybe(arg(1).or_else(|| arg(0).filter(|_| &**name == "whenNotNull"))))
-                    }
+                    (
+                        "when" | "whenNotNull" | "whenLoaded" | "whenHas" | "whenCounted"
+                        | "mergeWhen" | "whenPivotLoaded",
+                        _,
+                    ) if this => Some(Built::Maybe(
+                        arg(1).or_else(|| arg(0).filter(|_| &**name == "whenNotNull")),
+                    )),
                     ("merge", _) if this => Some(Built::Same(arg(0)?)),
                     ("map", Some(E::Fun(g))) => Some(Built::Mapped(Rc::clone(on), Rc::clone(g))),
-                    ("filter" | "values" | "sortBy" | "sortByDesc" | "take" | "unique" | "reverse"
-                    | "toArray" | "jsonSerialize" | "all" | "each" | "getArrayCopy", _) => {
-                        Some(Built::Same(Rc::clone(on)))
-                    }
+                    (
+                        "filter" | "values" | "sortBy" | "sortByDesc" | "take" | "unique"
+                        | "reverse" | "toArray" | "jsonSerialize" | "all" | "each" | "getArrayCopy",
+                        _,
+                    ) => Some(Built::Same(Rc::clone(on))),
                     _ => None,
                 }
             }
@@ -335,9 +396,18 @@ pub(super) const RESOURCES: &[&str] = &["JsonResource", "ResourceCollection", "R
 
 /// The model a resource class is about: `@mixin Album`, or by its name.
 fn shown_model(p: &Program, d: &TypeDecl) -> Option<Ty> {
-    let doc = d.doc.as_deref().and_then(|t| t.split("@mixin").nth(1)).and_then(written);
-    let by_name = || d.name.strip_suffix("Resource").map(|n| Ty::new(n, Vec::new()));
-    doc.or_else(by_name).filter(|t| p.is_a(&t.name, MODELS) && p.types.contains_key(&*t.name))
+    let doc = d
+        .doc
+        .as_deref()
+        .and_then(|t| t.split("@mixin").nth(1))
+        .and_then(written);
+    let by_name = || {
+        d.name
+            .strip_suffix("Resource")
+            .map(|n| Ty::new(n, Vec::new()))
+    };
+    doc.or_else(by_name)
+        .filter(|t| p.is_a(&t.name, MODELS) && p.types.contains_key(&*t.name))
 }
 
 fn cases(d: &TypeDecl) -> Shape {
@@ -402,7 +472,10 @@ fn may_be_null(f: &Field, getter: Option<&Func>) -> bool {
     if doc.contains("Column(") {
         return doc.replace(' ', "").contains("nullable=true");
     }
-    getter.and_then(|g| g.ret.as_ref()).unwrap_or(&f.ty).is(&["?"])
+    getter
+        .and_then(|g| g.ret.as_ref())
+        .unwrap_or(&f.ty)
+        .is(&["?"])
 }
 
 fn prop(p: &Program, d: &TypeDecl, f: &Field) -> Prop {
@@ -507,7 +580,11 @@ pub(super) fn rule(name: &str, all: &[String]) -> Rule {
             _ => {}
         }
     }
-    let kind = map.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
+    let kind = map
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     for (word, arg) in limits {
         let Ok(n) = arg.trim().parse::<i64>() else {
             continue;

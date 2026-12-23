@@ -2,10 +2,12 @@
 
 use std::rc::Rc;
 
-use super::parse::{ask, block_of, labelled, plain, Class, Ruby};
 use super::body::mime_of;
+use super::hooks::{handed, more};
+use super::parse::{ask, labelled, plain, Class, Ruby};
 use super::routes::{
-    each, guard, labels, optional, parses_json, pattern, text, texts, under, verb, Mount, Route, Routes, RUN_TIME,
+    each, guard, labels, optional, parses_json, pattern, text, texts, under, verb, Mount, Route,
+    Routes, RUN_TIME,
 };
 use crate::langs::tokens::out::{empty, Locals, Sink};
 use crate::langs::tokens::syn::{Arg, Func, E, X};
@@ -38,6 +40,10 @@ pub(super) struct App<'r, 'o> {
     /// `set(:login) { |on| condition { .. } }`
     conditions: Vec<(String, Rc<Func>)>,
     class: String,
+    /// Modules of the program with functions for this one.
+    modules: Vec<String>,
+    /// Functions that are being read now.
+    open: Vec<String>,
 }
 
 /// `:name?` and `/?:name?`, which may be missing, in brackets.
@@ -69,7 +75,10 @@ fn maybe(path: &str) -> String {
 
 /// `*.*` as two parts with names of their own.
 fn starred(path: &str) -> String {
-    if !path.split('/').any(|part| part.contains('*') && part != "*") {
+    if !path
+        .split('/')
+        .any(|part| part.contains('*') && part != "*")
+    {
         return path.to_owned();
     }
     let mut out = String::new();
@@ -77,7 +86,11 @@ fn starred(path: &str) -> String {
     for c in path.chars() {
         if c == '*' {
             count += 1;
-            out.push_str(&if count == 1 { "{path}".to_owned() } else { format!("{{path{count}}}") });
+            out.push_str(&if count == 1 {
+                "{path}".to_owned()
+            } else {
+                format!("{{path{count}}}")
+            });
         } else {
             out.push(c);
         }
@@ -104,9 +117,18 @@ fn below(prefix: &str, path: &str) -> String {
     }
 }
 
-/// The path a simple pattern stands for. A part without a name has none that
-/// could be shown.
-fn from_pattern(pattern: &str) -> Option<String> {
+/// Whether an expression stays in one part of the path: `[^/]+`, `\d+`.
+fn in_one_part(inner: &str) -> bool {
+    let Some(one) = inner.strip_suffix(['+', '*']) else {
+        return false;
+    };
+    let class = one.strip_prefix('[').and_then(|c| c.strip_suffix(']'));
+    let class = class.is_some_and(|c| !c.is_empty() && !c.contains([']', '(']));
+    class || matches!(one, "\\d" | "\\w" | "\\h")
+}
+
+/// The path a simple pattern stands for, and what it asks of its parts.
+fn from_pattern(pattern: &str) -> Option<(String, Vec<(String, String)>)> {
     let mut rest = pattern
         .trim_start_matches("\\A")
         .trim_start_matches('^')
@@ -114,6 +136,7 @@ fn from_pattern(pattern: &str) -> Option<String> {
         .trim_end_matches("\\Z")
         .trim_end_matches('$');
     let mut out = String::new();
+    let mut hints = Vec::new();
     while let Some(open) = rest.find('(') {
         out.push_str(&rest[..open]);
         let mut depth = 0;
@@ -122,14 +145,31 @@ fn from_pattern(pattern: &str) -> Option<String> {
             depth == 0
         })?;
         let inner = &rest[open + 1..open + close];
-        let (name, _) = inner.strip_prefix("?<")?.split_once('>')?;
-        out.push_str(&format!("{{{name}}}"));
         rest = &rest[open + close + 1..];
+        let (name, asked) = match inner.strip_prefix("?<") {
+            Some(named) => {
+                let (name, asked) = named.split_once('>')?;
+                (name.to_owned(), asked)
+            }
+            None => {
+                // All of the rest, or one part.
+                let all = matches!(inner, ".+" | ".*") && rest.is_empty() && out.ends_with('/');
+                if !(all || in_one_part(inner)) || out.ends_with('}') {
+                    return None;
+                }
+                (format!("param{}", hints.len() + 1), inner)
+            }
+        };
+        out.push_str(&format!("{{{name}}}"));
+        hints.push((name, asked.to_owned()));
     }
     out.push_str(rest);
-    let out = out.replace("\\/", "/").replace("\\.", ".").replace("/?", "");
+    let out = out
+        .replace("\\/", "/")
+        .replace("\\.", ".")
+        .replace("/?", "");
     let plain = !out.contains(['\\', '[', '+', '*', '|', '?']);
-    (plain && out.starts_with('/')).then_some(out)
+    (plain && out.starts_with('/')).then_some((out, hints))
 }
 
 impl<'r, 'o> App<'r, 'o> {
@@ -144,6 +184,8 @@ impl<'r, 'o> App<'r, 'o> {
             guards: Vec::new(),
             conditions: Vec::new(),
             class: class.to_owned(),
+            modules: Vec::new(),
+            open: Vec::new(),
         }
     }
 
@@ -171,7 +213,9 @@ impl<'r, 'o> App<'r, 'o> {
         for x in body {
             if let E::Assign(to, v) = &x.e {
                 if let E::Name(parts, _) = &to.e {
-                    ctx.l.vars.insert(Rc::clone(&parts[0]), (None, Some(Rc::clone(v))));
+                    ctx.l
+                        .vars
+                        .insert(Rc::clone(&parts[0]), (None, Some(Rc::clone(v))));
                 }
                 continue;
             }
@@ -201,8 +245,11 @@ impl<'r, 'o> App<'r, 'o> {
         if looped {
             return;
         }
-        let Some((_, name, args)) = ask(x) else { return };
-        let f = block_of(args);
+        let Some((_, name, args)) = ask(x) else {
+            return;
+        };
+        let handed = handed(r, args, &self.class, &ctx.l);
+        let f = handed.as_ref();
         match name {
             "get" | "post" | "put" | "patch" | "delete" | "options" | "head" | "route" | "link"
             | "unlink" => {
@@ -220,11 +267,13 @@ impl<'r, 'o> App<'r, 'o> {
                 }
                 // A setting is read with `get` in other libraries.
                 let Some(f) = f else { return };
-                let path = given.first().map_or(Some(String::new()), |x| match pattern(x) {
-                    Some(p) => from_pattern(&p),
-                    None => text(r, x, &ctx.l),
-                });
-                let Some(path) = path else {
+                let path = given
+                    .first()
+                    .map_or(Some(Default::default()), |x| match pattern(x) {
+                        Some(p) => from_pattern(&p),
+                        None => text(r, x, &ctx.l).map(|path| (path, Vec::new())),
+                    });
+                let Some((path, hints)) = path else {
                     self.out.look(ctx.l.file, x, RUN_TIME);
                     return;
                 };
@@ -237,6 +286,7 @@ impl<'r, 'o> App<'r, 'o> {
                         fw: "sinatra",
                         methods: methods.clone(),
                         path: below(&ctx.prefix, &path),
+                        hints: hints.clone(),
                         mime: said("provides").map(|t| mime_of(&t)),
                         host: said("host_name").or_else(|| said("host")),
                         asked: labels(args)
@@ -282,37 +332,37 @@ impl<'r, 'o> App<'r, 'o> {
             }
             "use" => self.middleware(args),
             "set" => {
-                if let (Some(name), Some(f)) = (plain(args).next().and_then(|x| text(r, x, &ctx.l)), f) {
+                if let (Some(name), Some(f)) =
+                    (plain(args).next().and_then(|x| text(r, x, &ctx.l)), f)
+                {
                     self.conditions.push((name, Rc::clone(f)));
                 }
                 let all: Vec<String> = plain(args).filter_map(|x| text(r, x, &ctx.l)).collect();
-                let typed = matches!(&all[..], [k, v] if k == "default_content_type" && v.contains("json"));
+                let typed =
+                    matches!(&all[..], [k, v] if k == "default_content_type" && v.contains("json"));
                 let named = labelled(args, "default_content_type").and_then(|x| text(r, x, &ctx.l));
                 self.json |= typed || named.is_some_and(|v| v.contains("json"));
-            }
-            "register" => {
-                // `def self.registered(app) app.get '/x' do`
-                for m in plain(args).filter_map(|x| x.path()) {
-                    let class = r.class(&m, &self.class).map(|c| c.name.clone());
-                    let f = class.and_then(|c| r.method(&c, "registered").cloned());
-                    if let Some(f) = f {
-                        let inner = Ctx {
-                            l: Locals {
-                                file: f.file,
-                                ..Locals::default()
-                            },
-                            ..ctx.clone()
-                        };
-                        self.block(&f.body(), &inner, depth + 1);
-                    }
-                }
             }
             "configure" | "development" | "production" => {
                 if let Some(f) = f {
                     self.block(&f.body(), ctx, depth + 1);
                 }
             }
-            _ => {}
+            _ => {
+                // `register Pages`, `pages '/x'`
+                for more in more(r, &self.class, &mut self.modules, x, &ctx.l) {
+                    if self.open.contains(&more.name) {
+                        continue;
+                    }
+                    let inner = Ctx {
+                        l: more.l,
+                        ..ctx.clone()
+                    };
+                    self.open.push(more.name);
+                    self.block(&more.body, &inner, depth + 1);
+                    self.open.pop();
+                }
+            }
         }
     }
 
@@ -346,7 +396,9 @@ impl<'r, 'o> App<'r, 'o> {
                     route.before.push(Rc::clone(f));
                 }
             }
-            route.logins.extend(guards.iter().map(|g| guard(r, sink, g)));
+            route
+                .logins
+                .extend(guards.iter().map(|g| guard(r, sink, g)));
             route.json = self.json;
             route.parsed = parsed;
             // An application answers `/` at the very path it is mounted at.
@@ -365,7 +417,10 @@ impl<'r, 'o> App<'r, 'o> {
 
 /// Whether a filter for `/admin/*` or `/admin*` runs for a path.
 fn fits(pattern: &str, path: &str) -> bool {
-    if let Some(front) = pattern.strip_suffix('*').filter(|p| !p.contains([':', '*'])) {
+    if let Some(front) = pattern
+        .strip_suffix('*')
+        .filter(|p| !p.contains([':', '*']))
+    {
         return path.starts_with(front) || path == front.trim_end_matches('/') && front.len() < 2;
     }
     let mut a = pattern.trim_matches('/').split('/');
@@ -390,8 +445,13 @@ mod tests {
         assert_eq!(tidy("/a/:id?"), ["/a/", "/a/:id"]);
         assert_eq!(tidy("/a/?:id?"), ["/a", "/a/:id"]);
         assert_eq!(tidy("/a/*.*"), ["/a/{path}.{path2}"]);
-        assert_eq!(from_pattern("^/a/(\\d+)$"), None);
-        assert_eq!(from_pattern("/a/(?<id>[^/]+)").as_deref(), Some("/a/{id}"));
+        let path = |p: &str| from_pattern(p).map(|(path, _)| path);
+        let one = from_pattern("^/a/(\\d+)$").expect("a path");
+        assert_eq!(one.0, "/a/{param1}");
+        assert_eq!(one.1, [("param1".to_owned(), "\\d+".to_owned())]);
+        assert_eq!(path("/a/(?<id>[^/]+)").as_deref(), Some("/a/{id}"));
+        assert_eq!(path("/a/(x|y)"), None);
+        assert_eq!(path("/a/(\\d+)?"), None);
         assert_eq!(from_pattern("/a.*"), None);
         assert!(fits("/admin/*", "/admin/users/:id"));
         assert!(!fits("/admin", "/admin/users"));

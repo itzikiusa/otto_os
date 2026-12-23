@@ -76,9 +76,7 @@ pub(crate) fn call(it: &mut Interp<'_>, name: &str, c: &Call<'_>) -> Option<V> {
             ];
             Some(alt(it, c, fields))
         }
-        ("path", "full" | "peek") | ("addr", _) | ("ext", _) => {
-            Some(takes(it, c, "other", V::Nil))
-        }
+        ("path", "full" | "peek") | ("addr", _) | ("ext", _) => Some(takes(it, c, "other", V::Nil)),
         ("method", "method") | ("warp", "method") => Some(takes(it, c, "method", V::Nil)),
         ("path", "end") | (_, "any" | "log") => nothing(it),
         ("body", kind) => {
@@ -99,7 +97,11 @@ pub(crate) fn call(it: &mut Interp<'_>, name: &str, c: &Call<'_>) -> Option<V> {
         ("header", "headers_cloned") => Some(takes(it, c, "other", V::Nil)),
         ("host", "exact") => {
             let host = host_guard(&c.arg(0)).map(|g| packed(&g));
-            Some(alt(it, c, vec![("guards", V::list(host.into_iter().collect()))]))
+            Some(alt(
+                it,
+                c,
+                vec![("guards", V::list(host.into_iter().collect()))],
+            ))
         }
         ("host", "optional") => Some(takes(it, c, "other", V::Nil)),
         ("header", "exact" | "exact_ignore_case") => {
@@ -495,7 +497,10 @@ fn register(it: &mut Interp<'_>, node: usize, v: &V) {
 
 /// Filters that a function gives and nobody was seen to serve.
 pub(crate) fn result(it: &mut Interp<'_>, f: &Func, v: &V) {
-    let whole = f.ret.as_ref().is_some_and(|t| t.find(&["Filter", "BoxedFilter"]).is_some());
+    let whole = f
+        .ret
+        .as_ref()
+        .is_some_and(|t| t.find(&["Filter", "BoxedFilter"]).is_some());
     if whole && v.rec("filter").is_some() {
         if let V::Node(n) = it.node("warp") {
             register(it, n, v);

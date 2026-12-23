@@ -3,6 +3,7 @@
 
 mod body;
 mod grape;
+mod hooks;
 mod lex;
 mod parse;
 mod rails;
@@ -23,17 +24,29 @@ use self::grape::{Grape, APIS};
 use self::parse::{ask, block_of, composed, labelled, plain, Ruby};
 use self::rails::{attach, Rails};
 use self::routes::{under, Mount, Route, Routes, Unread};
+pub(crate) use self::schema::plural;
 use self::schema::RubyLang;
 use self::sinatra::{App, APPS};
 use super::tokens::generic;
 use super::tokens::out::{
-    add_hints, add_param, combine, describe, empty, placeholders, reply, settle, template, text, unread,
-    Login, Sink, Style, HTML, JSON,
+    add_hints, add_param, combine, describe, empty, placeholders, reply, settle, template, text,
+    unread, Login, Sink, Style, HTML, JSON,
 };
 use super::tokens::scan::{fill, Scan};
 use super::tokens::syn::{E, X};
 use super::{Found, LanguageReader, RepoFiles};
 use crate::model::{self, Auth, Op, Reply, Request};
+
+/// Words of a source that show which framework it uses.
+const USED: &[(&str, &str)] = &[
+    ("ApplicationController", "Rails"),
+    ("ActionController", "Rails"),
+    ("Sinatra", "Sinatra"),
+    ("Grape", "Grape"),
+    ("Hanami", "Hanami"),
+    ("Roda", "Roda"),
+    ("Padrino", "Padrino"),
+];
 
 pub(crate) struct RubyReader;
 
@@ -67,9 +80,15 @@ impl LanguageReader for RubyReader {
 
 /// Whether a file is code of the program and not a test or a migration.
 fn own(rel: &str) -> bool {
-    !["spec/", "test/", "db/migrate/", "features/", "node_modules/"]
-        .iter()
-        .any(|dir| rel.starts_with(dir) || rel.contains(&format!("/{dir}")))
+    ![
+        "spec/",
+        "test/",
+        "db/migrate/",
+        "features/",
+        "node_modules/",
+    ]
+    .iter()
+    .any(|dir| rel.starts_with(dir) || rel.contains(&format!("/{dir}")))
 }
 
 /// The tables of `db/schema.rb` as types, named like the tables.
@@ -77,13 +96,22 @@ fn tables(r: &mut Ruby) {
     use super::tokens::syn::{Kind, Ty, TypeDecl};
     let mut found = Vec::new();
     for (file, x) in &r.p.top {
-        let Some((Some(on), "define", args)) = ask(x) else { continue };
-        let schema = on.path().is_some_and(|p| p.starts_with("ActiveRecord.Schema"))
+        let Some((Some(on), "define", args)) = ask(x) else {
+            continue;
+        };
+        let schema = on
+            .path()
+            .is_some_and(|p| p.starts_with("ActiveRecord.Schema"))
             || matches!(&on.e, E::Index(b, _) if b.path().is_some_and(|p| p == "ActiveRecord.Schema"));
-        let Some(f) = block_of(args).filter(|_| schema) else { continue };
+        let Some(f) = block_of(args).filter(|_| schema) else {
+            continue;
+        };
         for x in f.body().iter() {
-            let Some((None, "create_table", args)) = ask(x) else { continue };
-            let (Some(E::Str(name)), Some(f)) = (plain(args).next().map(|x| &x.e), block_of(args)) else {
+            let Some((None, "create_table", args)) = ask(x) else {
+                continue;
+            };
+            let (Some(E::Str(name)), Some(f)) = (plain(args).next().map(|x| &x.e), block_of(args))
+            else {
                 continue;
             };
             let mut d = TypeDecl::new(name, Kind::Struct, *file, x.line);
@@ -97,11 +125,14 @@ fn tables(r: &mut Ruby) {
             };
             let keyless = matches!(labelled(args, "id").map(|x| &x.e), Some(E::Bool(false)));
             if !keyless {
-                let uuid = matches!(labelled(args, "id").map(|x| &x.e), Some(E::Str(s)) if &**s == "uuid");
+                let uuid =
+                    matches!(labelled(args, "id").map(|x| &x.e), Some(E::Str(s)) if &**s == "uuid");
                 add("id", if uuid { "uuid" } else { "integer" }, false);
             }
             for x in f.body().iter() {
-                let Some((Some(_), kind, args)) = ask(x) else { continue };
+                let Some((Some(_), kind, args)) = ask(x) else {
+                    continue;
+                };
                 if matches!(kind, "index" | "check_constraint" | "foreign_key") {
                     continue;
                 }
@@ -109,7 +140,9 @@ fn tables(r: &mut Ruby) {
                 for x in plain(args) {
                     if let E::Str(name) = &x.e {
                         match kind {
-                            "references" | "belongs_to" => add(&format!("{name}_id"), "integer", !needed),
+                            "references" | "belongs_to" => {
+                                add(&format!("{name}_id"), "integer", !needed)
+                            }
                             _ => add(name, kind, !needed),
                         }
                     }
@@ -131,7 +164,9 @@ fn rack(r: &Ruby, body: &[X], prefix: &str, front: &[String], out: &mut Vec<Moun
     let mut guards = front.to_vec();
     let mut maps = Vec::new();
     for x in body {
-        let Some((None, name, args)) = ask(x) else { continue };
+        let Some((None, name, args)) = ask(x) else {
+            continue;
+        };
         let first = plain(args).next();
         match (name, first) {
             ("map", Some(x)) => {
@@ -241,12 +276,22 @@ fn read_program(mut r: Ruby, views: &HashSet<String>) -> Found {
     for route in &all.all {
         operation(r, &mut sink, route, views);
     }
-    for Unread { file, line, text, why } in &all.unread {
+    for Unread {
+        file,
+        line,
+        text,
+        why,
+    } in &all.unread
+    {
         sink.look(*file, *line, text, why);
     }
     let skip = |file: u32| {
         r.p.rel(file).ends_with(".ru")
-            || known.contains(&file) || r.p.uses(file, &["Rails", "Sinatra", "Grape", "ApplicationController"])
+            || known.contains(&file)
+            || r.p.uses(
+                file,
+                &["Rails", "Sinatra", "Grape", "ApplicationController"],
+            )
     };
     for raw in generic::find(&r.p, &skip) {
         operation(
@@ -265,6 +310,7 @@ fn read_program(mut r: Ruby, views: &HashSet<String>) -> Found {
             views,
         );
     }
+    sink.nothing(USED);
     sink.found
 }
 
@@ -302,7 +348,12 @@ fn sinatra_apps(r: &Ruby, sink: &Sink<'_>, mounts: &[Mount], out: &mut Routes) {
         // Routes at the top of any file belong to the one application.
         let mut app = App::new(r, out, "");
         for i in 0..r.p.files.len() as u32 {
-            let body: Vec<X> = r.p.top.iter().filter(|(f, _)| *f == i).map(|(_, x)| X::clone(x)).collect();
+            let body: Vec<X> =
+                r.p.top
+                    .iter()
+                    .filter(|(f, _)| *f == i)
+                    .map(|(_, x)| X::clone(x))
+                    .collect();
             app.read(i, &body);
         }
         if let Some(at) = places(mounts, "Sinatra.Application").first() {
@@ -324,7 +375,10 @@ fn sinatra_apps(r: &Ruby, sink: &Sink<'_>, mounts: &[Mount], out: &mut Routes) {
     let mut under_others: Vec<Mount> = Vec::new();
     for at in &todo {
         for class in read_app(r, sink, at, out, &mut done) {
-            under_others.push(Mount { class, ..at.clone() });
+            under_others.push(Mount {
+                class,
+                ..at.clone()
+            });
         }
     }
     for at in under_others {
@@ -369,7 +423,9 @@ fn read_app(
 /// `:id` with the pattern stated elsewhere: `:id(\d+)`.
 fn limited(path: &str, hints: &[(String, String)]) -> String {
     let part = |s: &str| {
-        let known = s.strip_prefix(':').and_then(|n| hints.iter().find(|(h, _)| h == n));
+        let known = s
+            .strip_prefix(':')
+            .and_then(|n| hints.iter().find(|(h, _)| h == n));
         match known {
             Some((_, p)) if !p.contains('/') => format!("{s}({p})"),
             _ => s.to_owned(),
@@ -388,10 +444,19 @@ fn told(route: &Route) -> Vec<(String, Value)> {
                 all.is_some_and(|all| all.iter().any(|n| n == name))
             };
             let all = b.schema.get("properties").and_then(Value::as_object);
-            out.extend(all.into_iter().flatten().map(|(k, v)| (k.clone(), left_out(v, needed(k)))));
+            out.extend(
+                all.into_iter()
+                    .flatten()
+                    .map(|(k, v)| (k.clone(), left_out(v, needed(k)))),
+            );
         }
     }
-    out.extend(route.params.iter().map(|p| (p.name.clone(), left_out(&p.schema, p.required))));
+    out.extend(
+        route
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), left_out(&p.schema, p.required))),
+    );
     out
 }
 
@@ -411,7 +476,9 @@ fn operation(r: &Ruby, sink: &mut Sink<'_>, route: &Route, views: &HashSet<Strin
         colon: true,
         types: false,
     };
-    let (path, hints) = template(&limited(&route.path, &route.hints), style);
+    let (path, mut hints) = template(&limited(&route.path, &route.hints), style);
+    let written = |name: &str| route.path.contains(&format!("{{{name}}}"));
+    hints.extend(route.hints.iter().filter(|(n, _)| written(n)).cloned());
     let mut op = Op {
         path,
         file: sink.p.rel(route.file).to_owned(),
@@ -432,10 +499,18 @@ fn operation(r: &Ruby, sink: &mut Sink<'_>, route: &Route, views: &HashSet<Strin
         Some(f) => {
             let body = RubyBody {
                 names: placeholders(&op.path),
-                json: if route.fw == "rails" { view == Some(JSON) } else { route.json },
+                json: if route.fw == "rails" {
+                    view == Some(JSON)
+                } else {
+                    route.json
+                },
                 r,
                 args: match route.fw {
-                    "sinatra" => f.params.iter().filter_map(|p| p.names.first().cloned()).collect(),
+                    "sinatra" => f
+                        .params
+                        .iter()
+                        .filter_map(|p| p.names.first().cloned())
+                        .collect(),
                     _ => Vec::new(),
                 },
                 mime: route.mime.clone(),
@@ -470,7 +545,11 @@ fn operation(r: &Ruby, sink: &mut Sink<'_>, route: &Route, views: &HashSet<Strin
             if route.replies.is_empty() && view.is_none() && matches!(op.auth, Auth::None) {
                 op.auth = Auth::Unknown;
             }
-            op.request = if route.replies.is_empty() { Request::Unknown } else { Request::None };
+            op.request = if route.replies.is_empty() {
+                Request::Unknown
+            } else {
+                Request::None
+            };
         }
     }
     if let Some(request) = &route.request {

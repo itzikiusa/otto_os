@@ -71,17 +71,20 @@ impl Lang for Dart {
                 };
                 let owner = base.and_then(|b| b.path()).unwrap_or_default();
                 match (owner.as_str(), &**last) {
-                    ("int" | "double" | "num" | "bool" | "DateTime" | "Uri", "parse" | "tryParse") => {
-                        of(&owner)
-                    }
+                    (
+                        "int" | "double" | "num" | "bool" | "DateTime" | "Uri",
+                        "parse" | "tryParse",
+                    ) => of(&owner),
                     ("DateTime", "now") => of("DateTime"),
                     // `context.read<Store>()`
                     (_, "read" | "watch") if gens.len() == 1 => gens.first().cloned(),
                     ("Uuid" | "uuid" | "_uuid", "v4") => of("String"),
                     // `User.db.find(session)` of Serverpod
-                    (db, "find" | "findFirstRow" | "findById" | "insertRow" | "updateRow" | "insert" | "update")
-                        if db.ends_with(".db") =>
-                    {
+                    (
+                        db,
+                        "find" | "findFirstRow" | "findById" | "insertRow" | "updateRow" | "insert"
+                        | "update",
+                    ) if db.ends_with(".db") => {
                         let model = db.strip_suffix(".db")?;
                         if !p.types.contains_key(model) {
                             return None;
@@ -111,10 +114,14 @@ impl Lang for Dart {
             ("Query", "fetchOne" | "updateOne") => Some(Ty::new("?", vec![first?])),
             ("Query", "insert") => first,
             ("Query", "delete") => Some(Ty::new("int", Vec::new())),
-            ("List" | "Iterable" | "Set", "where" | "toList" | "take" | "skip" | "toSet" | "followedBy") => {
-                Some(owner.clone())
-            }
-            ("List" | "Iterable" | "Set", "firstWhere" | "singleWhere" | "elementAt" | "lastWhere") => first,
+            (
+                "List" | "Iterable" | "Set",
+                "where" | "toList" | "take" | "skip" | "toSet" | "followedBy",
+            ) => Some(owner.clone()),
+            (
+                "List" | "Iterable" | "Set",
+                "firstWhere" | "singleWhere" | "elementAt" | "lastWhere",
+            ) => first,
             ("Map", "remove") => owner.args.get(1).cloned(),
             _ => None,
         }
@@ -142,7 +149,10 @@ fn texts(d: &TypeDecl) -> Shape {
         let a = v.attrs.iter().find(|a| a.last() == "JsonValue")?;
         first_text(&a.args)
     };
-    let all = d.variants.iter().map(|v| value(v).unwrap_or_else(|| v.name.to_string()));
+    let all = d
+        .variants
+        .iter()
+        .map(|v| value(v).unwrap_or_else(|| v.name.to_string()));
     Shape::Texts(all.collect())
 }
 
@@ -200,7 +210,12 @@ fn structure(p: &Program, d: &TypeDecl, depth: u8) -> Shape {
             .methods(&d.name)
             .filter(|f| f.has("ctor") && f.has("factory") && &*f.name != "fromJson")
             .collect();
-        let of = |params: &[Prm]| params.iter().map(|p| from_param(p, &style)).collect::<Vec<Prop>>();
+        let of = |params: &[Prm]| {
+            params
+                .iter()
+                .map(|p| from_param(p, &style))
+                .collect::<Vec<Prop>>()
+        };
         return match &made[..] {
             [] => Shape::Unknown,
             [one] => Shape::Object(of(&one.params)),
@@ -216,7 +231,11 @@ fn structure(p: &Program, d: &TypeDecl, depth: u8) -> Shape {
             prop.doc = f.doc.as_ref().map(ToString::to_string);
             props.push(prop);
         }
-        for f in d.fields.iter().filter(|f| f.attrs.iter().any(|a| a.last() == "Serialize")) {
+        for f in d
+            .fields
+            .iter()
+            .filter(|f| f.attrs.iter().any(|a| a.last() == "Serialize"))
+        {
             props.push(Prop::new(&f.name, f.ty.clone(), false));
         }
         return Shape::Object(props);
@@ -300,7 +319,11 @@ fn from_param(prm: &Prm, style: &str) -> Prop {
     let name = key
         .and_then(named)
         .unwrap_or_else(|| renamed(prm.name(), style));
-    nullable(Prop::new(&name, prm.ty.clone(), !prm.ty.is(&["?"]) && !filled))
+    nullable(Prop::new(
+        &name,
+        prm.ty.clone(),
+        !prm.ty.is(&["?"]) && !filled,
+    ))
 }
 
 fn literal(x: &X) -> Option<Ty> {
@@ -387,7 +410,10 @@ fn value_type(d: &TypeDecl, v: &X) -> Ty {
                 // `posts.map((p) => p.toJson())`
                 "map" => {
                     let json = args.iter().any(|a| match &a.v.e {
-                        E::Fun(f) => f.src.iter().any(|t| t.is("toJson") || t.is("toMap") || t.is("asMap")),
+                        E::Fun(f) => f
+                            .src
+                            .iter()
+                            .any(|t| t.is("toJson") || t.is("toMap") || t.is("asMap")),
                         _ => false,
                     });
                     if json {
@@ -414,14 +440,22 @@ fn value_type(d: &TypeDecl, v: &X) -> Ty {
                 Some(E::Loop(names, Some(over), body)) => body.last().and_then(|x| {
                     let one = match &x.e {
                         E::Call(f, _) => match &f.e {
-                            E::Dot(Some(b), n, _) if matches!(&**n, "toJson" | "toMap" | "asMap") => b,
+                            E::Dot(Some(b), n, _)
+                                if matches!(&**n, "toJson" | "toMap" | "asMap") =>
+                            {
+                                b
+                            }
                             _ => return None,
                         },
                         _ => x,
                     };
-                    (one.path().as_deref() == names.first().map(|n| &**n)).then(|| value_type(d, over))
+                    (one.path().as_deref() == names.first().map(|n| &**n))
+                        .then(|| value_type(d, over))
                 }),
-                Some(_) => all.first().and_then(literal).map(|t| Ty::new("List", vec![t])),
+                Some(_) => all
+                    .first()
+                    .and_then(literal)
+                    .map(|t| Ty::new("List", vec![t])),
                 None => None,
             };
             same.unwrap_or_else(|| Ty::new("List", Vec::new()))

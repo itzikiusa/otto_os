@@ -4,21 +4,42 @@ use super::interp::Py;
 
 /// Files that name the packages of a repository.
 pub(super) const NAMING: &[&str] = &[
-    "requirements.txt", "requirements.in", "pyproject.toml", "Pipfile", "Pipfile.lock",
-    "poetry.lock", "uv.lock", "pdm.lock", "setup.py", "setup.cfg", "constraints.txt",
+    "requirements.txt",
+    "requirements.in",
+    "pyproject.toml",
+    "Pipfile",
+    "Pipfile.lock",
+    "poetry.lock",
+    "uv.lock",
+    "pdm.lock",
+    "setup.py",
+    "setup.cfg",
+    "constraints.txt",
 ];
 
 impl Py {
     /// The version a package is held at. None when it is free, which means a
     /// recent one.
     pub fn held_version(&self, package: &str) -> Option<Vec<u32>> {
+        if let Some(known) = self.versions.borrow().get(package) {
+            return known.clone();
+        }
+        let found = self.find_version(package);
+        self.versions
+            .borrow_mut()
+            .insert(package.to_owned(), found.clone());
+        found
+    }
+
+    fn find_version(&self, package: &str) -> Option<Vec<u32>> {
         let texts = &self.project.sources.texts;
         let naming = |rel: &str| {
             let name = rel.rsplit('/').next().unwrap_or(rel);
             NAMING.contains(&name) || rel.contains("requirements") && rel.ends_with(".txt")
         };
         let locks = |rel: &str| rel.ends_with(".lock");
-        let mut files: Vec<(&String, &String)> = texts.iter().filter(|(rel, _)| naming(rel)).collect();
+        let mut files: Vec<(&String, &String)> =
+            texts.iter().filter(|(rel, _)| naming(rel)).collect();
         // A lock file knows best.
         files.sort_by_key(|(rel, _)| !locks(rel));
         files.into_iter().find_map(|(rel, text)| {
@@ -32,7 +53,8 @@ impl Py {
 
     /// Whether a package is held below a version.
     pub fn is_before(&self, package: &str, version: &[u32]) -> bool {
-        self.held_version(package).is_some_and(|held| held.as_slice() < version)
+        self.held_version(package)
+            .is_some_and(|held| held.as_slice() < version)
     }
 }
 
@@ -84,7 +106,9 @@ fn held_in(line: &str, package: &str) -> Option<Vec<u32>> {
         Some(extras) => extras.split_once(']')?.1,
         None => rest,
     };
-    let held = ["==", "~=", "^", "= \"~"].iter().find_map(|sign| rest.split_once(sign));
+    let held = ["==", "~=", "^", "= \"~"]
+        .iter()
+        .find_map(|sign| rest.split_once(sign));
     if let Some((_, version)) = held {
         return numbers(version.split([',', '"', '\'', ';']).next()?);
     }
@@ -110,9 +134,18 @@ mod tests {
 
     #[test]
     fn versions_in_the_files_that_name_packages() {
-        assert_eq!(held_in("fastapi==0.110.2", "fastapi"), Some(vec![0, 110, 2]));
-        assert_eq!(held_in("  \"fastapi[standard]~=0.115\",", "fastapi"), Some(vec![0, 115]));
-        assert_eq!(held_in("fastapi = \"^0.99.1\"", "fastapi"), Some(vec![0, 99, 1]));
+        assert_eq!(
+            held_in("fastapi==0.110.2", "fastapi"),
+            Some(vec![0, 110, 2])
+        );
+        assert_eq!(
+            held_in("  \"fastapi[standard]~=0.115\",", "fastapi"),
+            Some(vec![0, 115])
+        );
+        assert_eq!(
+            held_in("fastapi = \"^0.99.1\"", "fastapi"),
+            Some(vec![0, 99, 1])
+        );
         assert_eq!(held_in("pydantic>=1.8,<2", "pydantic"), Some(vec![1, 999]));
         assert_eq!(held_in("fastapi>=0.100", "fastapi"), None);
         assert_eq!(held_in("fastapi-users==9.0", "fastapi"), None);

@@ -217,7 +217,7 @@ pub(super) async fn start(
                 let verify_request = request.clone();
                 let verify_expected = expected.clone();
                 let verify_root = root.clone();
-                let (runs, findings) = runner
+                runner
                     .run_dast_suite(
                         &target,
                         &root,
@@ -253,8 +253,7 @@ pub(super) async fn start(
                             }
                         },
                     )
-                    .await?;
-                Ok((runs, findings))
+                    .await
             },
         )
         .await?;

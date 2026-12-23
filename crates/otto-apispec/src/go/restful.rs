@@ -173,11 +173,14 @@ impl Interp<'_> {
             }
             "Path" => match first.as_str() {
                 Some(path) => self.log.apps[router.app as usize].root = path.to_owned(),
-                None => self.need(
-                    None,
-                    n,
-                    "The path of this service is put together while the service runs.",
-                ),
+                None => {
+                    self.log.apps[router.app as usize].unknown_root = true;
+                    self.need(
+                        None,
+                        n,
+                        "The path of this service is put together while the service runs.",
+                    );
+                }
             },
             "Add" => {
                 for service in args {
@@ -262,7 +265,11 @@ impl Interp<'_> {
     ) -> usize {
         let (file, line, library) = self.position(path, n);
         let root = self.log.apps[router.app as usize].root.clone();
-        let mut kind = Kind::Draft;
+        // Without the path of the service no route of it is known.
+        let mut kind = match self.log.apps[router.app as usize].unknown_root {
+            true => Kind::Dropped,
+            false => Kind::Draft,
+        };
         let own = match path {
             Some(path) => match path.as_str() {
                 Some(text) => text.to_owned(),

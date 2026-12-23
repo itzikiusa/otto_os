@@ -16,6 +16,14 @@ fn read(files: &[(&str, &str)], settings: &Settings) -> Found {
     read_program(&p, settings)
 }
 
+fn looks(found: &Found) -> Vec<String> {
+    found
+        .needs_look
+        .iter()
+        .map(|l| format!("{}:{} {}", l.file, l.line, l.text))
+        .collect()
+}
+
 #[test]
 fn laravel_across_files() {
     let found = read(
@@ -372,10 +380,18 @@ Route::get($path, fn () => 'x');
 
 /// The schema of one field of an answer in JSON.
 fn part<'f>(found: &'f Found, o: &'f Op, status: i64, name: &str) -> &'f Value {
-    let of = o.replies.iter().find(|r| r.status == Some(status) && r.mime.as_deref() == Some("application/json"));
+    let of = o
+        .replies
+        .iter()
+        .find(|r| r.status == Some(status) && r.mime.as_deref() == Some("application/json"));
     let schema = of.and_then(|r| r.schema.as_ref()).unwrap_or(&Value::Null);
-    let to = schema.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next());
-    let schema = to.and_then(|n| found.components.schemas.get(n)).unwrap_or(schema);
+    let to = schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.rsplit('/').next());
+    let schema = to
+        .and_then(|n| found.components.schemas.get(n))
+        .unwrap_or(schema);
     &schema["properties"][name]
 }
 
@@ -442,14 +458,20 @@ class LampController {
     assert!(needs(op(&found, "GET", "/hidden"), &Scheme::Basic));
     let shown = op(&found, "GET", "/shown");
     assert!(matches!(shown.auth, Auth::None));
-    assert_eq!(answer(&found, shown, 200), ["dimmed", "label", "tones", "watts"]);
+    assert_eq!(
+        answer(&found, shown, 200),
+        ["dimmed", "label", "tones", "watts"]
+    );
     assert_eq!(part(&found, shown, 200, "tones")["items"]["type"], "string");
     let picture = op(&found, "POST", "/lamps/{lamp}/picture");
     assert_eq!(bodies(picture), ["multipart/form-data"]);
     assert_eq!(fields(&found, picture), ["about", "picture"]);
     assert_eq!(part(&found, picture, 200, "file")["type"], "string");
     let store = op(&found, "POST", "/lamps");
-    assert_eq!(bodies(store), ["application/json", "application/x-www-form-urlencoded"]);
+    assert_eq!(
+        bodies(store),
+        ["application/json", "application/x-www-form-urlencoded"]
+    );
     assert!(params(store).is_empty());
     assert_eq!(part(&found, store, 201, "watts")["type"], "integer");
 }
@@ -491,7 +513,12 @@ class KettleController extends AbstractController {
     );
     assert_eq!(
         routes(&found),
-        ["GET /care", "GET /kettles", "GET /parts/{page}", "GET /zorg"]
+        [
+            "GET /care",
+            "GET /kettles",
+            "GET /parts/{page}",
+            "GET /zorg"
+        ]
     );
     let all = op(&found, "GET", "/kettles");
     assert_eq!(params(all), ["header:X-By?", "query:page?"]);
@@ -601,7 +628,10 @@ return new class extends Migration {
     let show = op(&found, "GET", "/api/boats/{boat}");
     assert!(matches!(show.auth, Auth::None));
     let of = |found: &Found, v: &Value| {
-        let to = v.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next());
+        let to = v
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| r.rsplit('/').next());
         to.map_or(v.clone(), |n| found.components.schemas[n].clone())
     };
     let one = of(&found, part(&found, show, 200, "data"));
@@ -609,7 +639,10 @@ return new class extends Migration {
     assert_eq!(one["properties"]["name"]["type"], "string");
     assert_eq!(one["properties"]["berth"]["nullable"], true);
     assert_eq!(part(&found, index, 200, "data")["type"], "array");
-    let names = &op(&found, "GET", "/api/names").replies[0].schema.clone().unwrap();
+    let names = &op(&found, "GET", "/api/names").replies[0]
+        .schema
+        .clone()
+        .unwrap();
     assert_eq!(names["type"], "array");
     let label = of(&found, &names["items"]);
     assert_eq!(label["properties"]["label"]["type"], "string");
@@ -679,4 +712,578 @@ class StampController extends AbstractController {
     assert_eq!(part(&found, one, 200, "year")["nullable"], true);
     let all = part(&found, op(&found, "GET", "/stamps"), 200, "stamps");
     assert_eq!(all["items"]["properties"]["id"]["type"], "integer");
+}
+
+#[test]
+fn laravel_routes_from_a_list() {
+    let found = read(
+        &[
+            (
+                "bootstrap/app.php",
+                r#"<?php
+use Illuminate\Support\Facades\Route;
+return Application::configure()->withRouting(
+    using: static function (): void {
+        Loader::load('shed');
+        Route::middleware('api')->group(base_path('routes/tools.php'));
+    },
+)->create();
+"#,
+            ),
+            (
+                "app/Loader.php",
+                r#"<?php
+use Illuminate\Support\Facades\Route;
+class Loader {
+    public static function load(string $kind): void { Route::group([], base_path(sprintf('routes/%s.main.php', $kind))); }
+}
+"#,
+            ),
+            ("routes/shed.main.php", "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::get('shed', fn () => 'x');\n"),
+            (
+                "routes/tools.php",
+                r#"<?php
+use App\Http\Controllers\{SawController, FileController};
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Route;
+
+$tools = ['saw' => SawController::class, 'file' => FileController::class];
+$locks = ['saw' => 'saw.open'];
+
+Route::prefix('bench')->middleware([First::class])->group(static function () use ($tools, $locks): void {
+    foreach ($tools as $tool => $controller) {
+        Route::match(['get', 'post'], "{$tool}{end?}", $controller)
+            ->where('end', '\.old')
+            ->middleware(Arr::wrap($locks[$tool] ?? []));
+    }
+});
+"#,
+            ),
+        ],
+        &Settings::default(),
+    );
+    let bench = [
+        "/bench/file",
+        "/bench/file{end}",
+        "/bench/saw",
+        "/bench/saw{end}",
+    ];
+    let mut want: Vec<String> = bench
+        .iter()
+        .flat_map(|p| [format!("GET {p}"), format!("POST {p}")])
+        .collect();
+    want.push("GET /shed".to_owned());
+    want.sort();
+    assert_eq!(routes(&found), want);
+}
+
+#[test]
+fn slim_base_path_of_the_server() {
+    let app = r#"<?php
+use Slim\Factory\AppFactory;
+$app = AppFactory::create();
+require __DIR__ . '/routes.php';
+if (!empty(MY_BASE)) { $app->setBasePath(MY_BASE); }
+$app->run();
+"#;
+    let own = r#"<?php
+use Slim\Routing\RouteCollectorProxy;
+$app->get('/top', fn ($q, $r) => $r);
+$app->group('/v1', function (RouteCollectorProxy $group) { $group->Get('/in', fn ($q, $r) => $r); });
+"#;
+    let found = read(
+        &[("app.php", app), ("routes.php", own)],
+        &Settings::default(),
+    );
+    assert_eq!(routes(&found), ["GET /top", "GET /v1/in"]);
+    assert_eq!(looks(&found), ["app.php:5 MY_BASE"]);
+}
+
+#[test]
+fn symfony_routes_taken_in_twice() {
+    let controller = |name: &str, path: &str| {
+        format!("<?php\nuse Symfony\\Component\\Routing\\Attribute\\Route;\nuse OpenApi\\Attributes as Told;\nclass {name} {{\n  #[Told\\Get(path: '/told')]\n  #[Route('{path}', methods: ['GET'])]\n  public function show() {{}}\n}}\n")
+    };
+    let kernel = r#"<?php
+use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
+class Kernel extends BaseKernel {
+    private function configureRoutes(RoutingConfigurator $routes): void {
+        $dir = $this->getConfigDir();
+        $routes->import($dir . '/routes/' . $this->environment . '/*.yaml');
+        $routes->import($dir . '/routes.yaml');
+        foreach ($this->getBundles() as $bundle) { $routes->import($bundle->getPath() . '/routes' . self::ENDS); }
+        $routes->import($this->getProjectDir() . '/src/Barn/')->prefix('/barn');
+    }
+}
+"#;
+    let settings = Settings {
+        routes: vec![(
+            "config/routes.yaml".to_owned(),
+            "all:\n  resource: ../src/Controller/\n  prefix: /all\ninner:\n  resource: ../src/Controller/Inner/\n  \
+             prefix: /inner\nagain:\n  resource: ../src/Controller/Inner/\n  prefix: /again\n  name_prefix: again_\n"
+                .to_owned(),
+        )],
+        ..Settings::default()
+    };
+    let (outer, inner, barn) = (
+        controller("Outer", "/o"),
+        controller("Inner", "/i"),
+        controller("Barn", "/b"),
+    );
+    let files = [
+        ("src/Kernel.php", kernel),
+        ("src/Controller/Outer.php", &outer),
+        ("src/Controller/Inner/Inner.php", &inner),
+        ("src/Barn/Barn.php", &barn),
+    ];
+    let found = read(&files, &settings);
+    // The second one has the same names as the first, so it takes their place.
+    assert_eq!(
+        routes(&found),
+        ["GET /again/i", "GET /all/o", "GET /barn/b", "GET /inner/i"]
+    );
+    assert_eq!(
+        looks(&found),
+        ["src/Kernel.php:8 $bundle.getPath() + \"/routes\" + self.ENDS"]
+    );
+}
+
+#[test]
+fn laravel_logins_of_the_package() {
+    let web = r#"<?php
+use Illuminate\Support\Facades\{Auth, Broadcast, Route};
+Route::prefix('staff')->group(function () { Auth::routes(['register' => false, 'verify' => true]); });
+Route::resetPassword();
+Broadcast::routes();
+"#;
+    let found = read(&[("routes/web.php", web)], &Settings::default());
+    let want = [
+        "GET /broadcasting/auth",
+        "GET /password/reset",
+        "GET /password/reset/{token}",
+        "GET /staff/email/verify",
+        "GET /staff/email/verify/{id}/{hash}",
+        "GET /staff/login",
+        "GET /staff/password/reset",
+        "GET /staff/password/reset/{token}",
+        "POST /broadcasting/auth",
+        "POST /password/email",
+        "POST /password/reset",
+        "POST /staff/email/resend",
+        "POST /staff/login",
+        "POST /staff/logout",
+        "POST /staff/password/email",
+        "POST /staff/password/reset",
+    ];
+    assert_eq!(routes(&found), want);
+    assert_eq!(looks(&found), Vec::<String>::new());
+}
+
+#[test]
+fn symfony_bundles_and_xml() {
+    let root = "app:\n  resource: '@ShopBundle/Resources/config/routes.yml'\n  prefix: /shop\n\
+        logs:\n  resource: '@ShopBundle/Resources/config/logs.xml'\n  prefix: /logs\n\
+        far:\n  resource: '@FarBundle/Resources/config/routes.yml'\n\
+        auto:\n  resource: App\\Pens\n  type: rest\n";
+    let shop = "old:\n  pattern: /old/{id}\n  defaults: { _controller: 'ShopBundle:Pen:show' }\n  requirements: { _method: POST }\n\
+        more:\n  resource: routes/*.yml\n  prefix: /more\n";
+    let more = "caps:\n  path: /caps\n  controller: caps::all\n  methods: PUT\n";
+    let logs = "<routes><route id=\"a\" path=\"/a\" methods=\"GET|PATCH\" controller=\"a::b\"/>\
+        <import resource=\"deep.xml\" prefix=\"/deep\"/></routes>";
+    let deep = "<routes><route id=\"b\" path=\"/b\" methods=\"GET\"/></routes>";
+    let at = "src/Shop/Resources/config";
+    let settings = Settings {
+        routes: vec![
+            ("app/config/routing.yml".to_owned(), root.to_owned()),
+            (format!("{at}/routes.yml"), shop.to_owned()),
+            (format!("{at}/routes/more.yml"), more.to_owned()),
+            (format!("{at}/logs.xml"), logs.to_owned()),
+            (format!("{at}/deep.xml"), deep.to_owned()),
+        ],
+        ..Settings::default()
+    };
+    let bundle = "<?php\nnamespace Shop;\nuse Symfony\\Component\\HttpKernel\\Bundle\\Bundle;\nclass ShopBundle extends Bundle {}";
+    let found = read(&[("src/Shop/ShopBundle.php", bundle)], &settings);
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /logs/a",
+            "GET /logs/deep/b",
+            "PATCH /logs/a",
+            "POST /shop/old/{id}",
+            "PUT /shop/more/caps"
+        ]
+    );
+    assert_eq!(
+        looks(&found),
+        [
+            "app/config/routing.yml:7 @FarBundle/Resources/config/routes.yml",
+            "app/config/routing.yml:9 @App\\Pens rest"
+        ]
+    );
+}
+
+#[test]
+fn symfony_routes_of_parents_and_constants() {
+    let code = r#"<?php
+namespace App\Controller;
+use Symfony\Component\Routing\Attribute\Route;
+final class Paths { public const ONE = '/one'; public const ALL = self::ONE.'/all'; }
+trait Counts { #[Route('/count', methods: ['GET'])] public function count() {} }
+abstract class Lists {
+    #[Route('/list', methods: ['GET'])] public function all() {}
+    #[Route('/gone', methods: ['GET'])] public function gone() {}
+}
+#[Route('/pens')]
+class Pens extends Lists {
+    use Counts;
+    #[Route('/last', methods: ['GET'])] public function gone() {}
+}
+#[Route(Paths::ALL)]
+class Caps extends Lists {}
+"#;
+    let found = read(&[("src/Controller/Pens.php", code)], &Settings::default());
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /one/all/gone",
+            "GET /one/all/list",
+            "GET /pens/count",
+            "GET /pens/last",
+            "GET /pens/list"
+        ]
+    );
+}
+
+#[test]
+fn resources_of_api_platform() {
+    let settings = Settings {
+        routes: vec![(
+            "config/routes/api.yaml".to_owned(),
+            "api:\n  resource: .\n  type: api_platform\n  prefix: /api\n".to_owned(),
+        )],
+        resources: vec![(
+            "config/api_platform/box.xml".to_owned(),
+            "<resources><resource class=\"App\\Box\"><itemOperations>\
+             <itemOperation name=\"get\"/></itemOperations><collectionOperations/>\
+             </resource></resources>"
+                .to_owned(),
+        )],
+        composer: r#"{"require": {"api-platform/core": "^4.0"}}"#.to_owned(),
+        ..Settings::default()
+    };
+    let code = r#"<?php
+namespace App\Entity;
+use ApiPlatform\Metadata\{ApiResource, Get, GetCollection, Post};
+use Doctrine\ORM\Mapping as ORM;
+#[ApiResource]
+class PenCap { #[ORM\Id] public int $code; }
+#[ApiResource(operations: [new Get(), new Post(uriTemplate: '/ink/{id}/fill{._format}')], routePrefix: '/v1')]
+#[ApiResource(uriTemplate: '/pens/{pen}/inks')]
+#[GetCollection]
+class Ink { public int $id; }
+"#;
+    let found = read(&[("src/Entity/Pens.php", code)], &settings);
+    assert_eq!(
+        routes(&found),
+        [
+            "DELETE /api/pen_caps/{code}",
+            "GET /api/boxes/{id}",
+            "GET /api/pen_caps",
+            "GET /api/pen_caps/{code}",
+            "GET /api/pens/{pen}/inks",
+            "GET /api/v1/inks/{id}",
+            "PATCH /api/pen_caps/{code}",
+            "POST /api/pen_caps",
+            "POST /api/v1/ink/{id}/fill"
+        ]
+    );
+    assert_eq!(statuses(op(&found, "POST", "/api/pen_caps")), [201]);
+}
+
+#[test]
+fn slim_apps_in_classes() {
+    let code = r#"<?php
+use Slim\App as Slim3;
+use Slim\Factory\AppFactory;
+class PenRoutes { public function __invoke($app) { $app->get('/pens', H::class); } }
+class CapRoutes { public function add($app) { $app->get('/caps', H::class); } }
+class Shop {
+    private Slim3 $app;
+    private array $parts = [CapRoutes::class];
+    public function __construct() {
+        $this->app = AppFactory::create();
+        (new PenRoutes)($this->app);
+        foreach ($this->parts as $part) { $this->app->group('/more', fn ($g) => (new $part())->add($g)); }
+    }
+}
+class Old extends \Slim\App {
+    public function __construct() { parent::__construct(); $this->get('/old', H::class); }
+}
+(new Shop())->run();
+(new Old())->run();
+"#;
+    let found = read(&[("index.php", code)], &Settings::default());
+    assert_eq!(routes(&found), ["GET /more/caps", "GET /old", "GET /pens"]);
+}
+
+#[test]
+fn slim_methods_from_a_table() {
+    let code = r#"<?php
+$app = \Slim\Factory\AppFactory::create();
+$all = ['/a' => ['GET', 'A:a'], '/b' => ['PUT', 'A:b']];
+foreach ($all as $path => [$method, $handler]) { $app->map([$method], $path, $handler); }
+$app->map([$argv[1]], '/c', 'A:c');
+$app->map('/d(/:id)', 'd')->via('GET');
+"#;
+    let found = read(&[("index.php", code)], &Settings::default());
+    assert_eq!(
+        routes(&found),
+        ["GET /a", "GET /d", "GET /d/{id}", "PUT /b"]
+    );
+    assert_eq!(looks(&found), ["index.php:5 /c"]);
+}
+
+#[test]
+fn symfony_kernel_with_a_variable_root() {
+    let kernel = r#"<?php
+namespace App;
+use Symfony\Component\Routing\Loader\Configurator\RoutingConfigurator;
+class Kernel extends BaseKernel {
+    protected function configureRoutes(RoutingConfigurator $routes): void {
+        $root = $this->getProjectDir();
+        $routes->import($root.'/config/{pen_routes}/*.yaml');
+    }
+}
+"#;
+    // The second entry is no YAML at all, the third only for Symfony.
+    let pens = "pens:\n  path: /pens\n  controller: a::b\n  methods: [GET]\n\
+        odd:\n  path: [\n\
+        one:\n  path: '/pens/{ink}'\n  defaults: { ink: -, }\n  controller: a::c\n  methods: [PUT]\n";
+    let settings = Settings {
+        routes: vec![("config/pen_routes/pens.yaml".to_owned(), pens.to_owned())],
+        ..Settings::default()
+    };
+    let found = read(&[("src/Kernel.php", kernel)], &settings);
+    assert_eq!(routes(&found), ["GET /pens", "PUT /pens/{ink}"]);
+    assert!(found.ops.iter().any(|o| o.path == "/pens/{ink?}"));
+    assert_eq!(looks(&found), ["config/pen_routes/pens.yaml:5 "]);
+}
+
+#[test]
+fn slim_app_kept_by_its_class_and_made_names() {
+    let code = r#"<?php
+namespace Shop;
+use Slim\Factory\AppFactory;
+class App {
+    public static $slim;
+    public function __construct() {
+        $slim = AppFactory::create();
+        self::$slim = $slim;
+        $slim->getContainer()->get('/kept');
+        new Pens();
+    }
+}
+class Pens {
+    public function __construct() {
+        App::$slim->group('/api', function () {
+            foreach ([Box::class, Cap::class] as $class) {
+                $parts = explode('\\', $class);
+                $name = strtolower(end($parts));
+                App::$slim->get("/{$name}s/{{$name}_id:\d+}", $class . ':one');
+            }
+        });
+    }
+}
+new App();
+"#;
+    let found = read(&[("index.php", code)], &Settings::default());
+    assert_eq!(
+        routes(&found),
+        ["GET /api/boxs/{box_id}", "GET /api/caps/{cap_id}"]
+    );
+}
+
+#[test]
+fn laravel_files_looked_for() {
+    let api = r#"<?php
+use Illuminate\Support\Facades\Route;
+Route::prefix('v1')->group(function () {
+    foreach (glob(__DIR__ . '/v1/*.php') as $file) { require $file; }
+});
+Route::prefix('more')->group(function () {
+    foreach (File::allFiles(base_path('routes/parts')) as $file) { require $file->getPathname(); }
+});
+foreach (Finder::create()->files()->in(__DIR__ . '/named')->name('*.php') as $file) {
+    Route::prefix($file->getBasename('.php'))->group($file->getRealPath());
+}
+"#;
+    let provider = r#"<?php
+use Illuminate\Support\Facades\Route;
+class ShopServiceProvider extends ServiceProvider {
+    public function boot() {
+        Route::group(['prefix' => 'shop'], function () { $this->loadRoutesFrom(__DIR__ . '/../routes/shop.php'); });
+    }
+}
+"#;
+    let one = |path: &str| {
+        format!(
+            "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::get('{path}', 'Pens@all');"
+        )
+    };
+    let found = read(
+        &[
+            ("routes/api.php", api),
+            ("routes/v1/pens.php", &one("pens")),
+            ("routes/v1/deep/inks.php", &one("inks")),
+            ("routes/parts/a/caps.php", &one("caps")),
+            ("routes/named/lids.php", &one("all")),
+            ("pack/src/ShopServiceProvider.php", provider),
+            ("pack/routes/shop.php", &one("bags")),
+        ],
+        &Settings::default(),
+    );
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /inks",
+            "GET /lids/all",
+            "GET /more/caps",
+            "GET /shop/bags",
+            "GET /v1/pens"
+        ]
+    );
+}
+
+#[test]
+fn laravel_words_of_the_program_and_other_routers() {
+    let web = r#"<?php
+use Illuminate\Support\Facades\Route;
+Route::macro('both', function ($name, $class) {
+    Route::get($name, [$class, 'index']);
+    $this->post($name, [$class, 'store']);
+});
+Route::prefix('my')->both('pens', Pens::class);
+Route::softDeletableResources(['caps' => 'Caps']);
+"#;
+    let api = r#"<?php
+$api = app('Dingo\Api\Routing\Router');
+$api->version('v1', ['prefix' => 'api'], function ($api) {
+    $api->get('inks', 'Inks@all');
+    $api->resource('lids', 'Lids', ['only' => ['index', 'create']]);
+});
+"#;
+    let found = read(
+        &[("routes/web.php", web), ("routes/api.php", api)],
+        &Settings::default(),
+    );
+    let all = routes(&found);
+    let rest: Vec<&str> = all
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.contains("caps"))
+        .collect();
+    assert_eq!(all.len() - rest.len(), 8);
+    assert_eq!(
+        rest,
+        [
+            "GET /api/inks",
+            "GET /api/lids",
+            "GET /my/pens",
+            "POST /my/pens"
+        ]
+    );
+    assert_eq!(looks(&found), ["routes/api.php:3 API_PREFIX"]);
+}
+
+#[test]
+fn laravel_routes_on_controllers() {
+    let code = r#"<?php
+namespace App\Http\Controllers;
+use Spatie\RouteAttributes\Attributes\Any;
+use Spatie\RouteAttributes\Attributes\Get;
+use Spatie\RouteAttributes\Attributes\Prefix;
+use Spatie\RouteAttributes\Attributes\Resource;
+use Spatie\RouteAttributes\Attributes\Route;
+#[Prefix('my')]
+class Pens {
+    #[Get('pens', name: 'pens')]
+    public function all() {}
+    #[Route(['put', 'patch'], 'pens/{id}')]
+    public function change($id) {}
+}
+#[Resource('caps', apiResource: true, except: 'destroy', only: ['index', 'show'])]
+class Caps { public function index() {} }
+#[Get('one')]
+class One { public function __invoke() {} }
+"#;
+    let settings =
+        "<?php return ['directories' => [app_path('Http/Controllers') => ['prefix' => 'api']]];";
+    let found = read(
+        &[
+            ("app/Http/Controllers/Pens.php", code),
+            ("config/route-attributes.php", settings),
+        ],
+        &Settings::default(),
+    );
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /api/caps",
+            "GET /api/caps/{cap}",
+            "GET /api/my/pens",
+            "GET /api/one",
+            "PATCH /api/my/pens/{id}",
+            "PUT /api/my/pens/{id}"
+        ]
+    );
+}
+
+#[test]
+fn routes_named_by_methods_and_methods_named_by_values() {
+    let routes_file = r#"<?php
+use Illuminate\Support\Facades\Route;
+Route::group(['prefix' => 'shop'], function () { Route::controller('pens', 'PenController'); });
+Route::controllers(['gone' => 'GoneController']);
+"#;
+    let class = r#"<?php
+namespace App\Http\Controllers;
+class PenController extends Controller {
+    public function getIndex() {}
+    public function postNewCap(Request $request) {}
+    public function getShowItem($id, $lang = 'en') {}
+    protected function getSecret() {}
+    public function helper() {}
+}
+"#;
+    let found = read(
+        &[
+            ("app/Http/routes.php", routes_file),
+            ("app/Http/Controllers/PenController.php", class),
+        ],
+        &Settings::default(),
+    );
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /shop/pens",
+            "GET /shop/pens/index",
+            "GET /shop/pens/show-item/{id}/{lang}",
+            "POST /shop/pens/new-cap"
+        ]
+    );
+    assert!(found.ops.iter().any(|o| o.path.ends_with("/{lang?}")));
+    assert_eq!(found.needs_look[0].text, "GoneController");
+
+    let main = r#"<?php
+use Slim\Factory\AppFactory;
+$app = AppFactory::create();
+foreach ([['get', '/pens'], ['post', '/caps']] as [$verb, $path]) { $app->$verb($path, Pens::class); }
+$app->{'delete'}('/inks', Pens::class);
+$app->$unknown('/lost', Pens::class);
+$app->run();
+"#;
+    let found = read(&[("public/index.php", main)], &Settings::default());
+    assert_eq!(routes(&found), ["DELETE /inks", "GET /pens", "POST /caps"]);
+    assert_eq!(found.needs_look.len(), 1);
 }

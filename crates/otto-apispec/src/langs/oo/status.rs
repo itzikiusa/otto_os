@@ -1,6 +1,7 @@
 //! HTTP status codes by the many names libraries give them.
 
 use super::eval::Val;
+use super::room::spent;
 
 /// The status a constant, a factory method or an exception is named after:
 /// `CREATED`, `SC_CREATED`, `Status201Created`, `CREATED_201`, `createdAtRoute`.
@@ -75,6 +76,9 @@ pub(crate) fn status_named(word: &str) -> Option<i64> {
 
 /// The status a value stands for, when it is a status at all.
 pub(crate) fn status_of(val: &Val) -> Option<i64> {
+    if spent() {
+        return None;
+    }
     match val {
         Val::Int(n) => Some(*n).filter(|n| (100..600).contains(n)),
         Val::Str(s) => s.parse().ok().filter(|n| (100..600).contains(n)),

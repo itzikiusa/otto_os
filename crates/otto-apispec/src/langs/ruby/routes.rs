@@ -102,7 +102,10 @@ pub(super) fn guard(r: &Ruby, sink: &Sink<'_>, name: &str) -> Login {
 /// Middleware that puts the fields of a JSON body into `params`.
 pub(super) fn parses_json(name: &str) -> bool {
     let last = name.rsplit('.').next().unwrap_or(name);
-    matches!(last, "JSONBodyParser" | "PostBodyContentTypeParser" | "JsonBodyParser")
+    matches!(
+        last,
+        "JSONBodyParser" | "PostBodyContentTypeParser" | "JsonBodyParser"
+    )
 }
 
 pub(super) fn verb(name: &str) -> Option<&'static str> {
@@ -120,11 +123,65 @@ pub(super) fn verb(name: &str) -> Option<&'static str> {
 
 /// The text of an expression, with what loops and constants give.
 pub(super) fn text(r: &Ruby, x: &X, l: &Locals) -> Option<String> {
+    text_at(r, x, l, 0)
+}
+
+/// Names that may stand for each other in a circle, or for very long texts.
+const MAX_DEPTH: u32 = 40;
+
+fn text_at(r: &Ruby, x: &X, l: &Locals, depth: u32) -> Option<String> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let text = |r: &Ruby, x: &X, l: &Locals| text_at(r, x, l, depth + 1);
     match &x.e {
         E::Cat(all) => all.iter().map(|x| text(r, x, l)).collect(),
         E::Num(n) => Some(n.to_string()),
         E::Call(..) | E::Dot(..) => match ask(x)? {
-            (Some(on), "to_s" | "to_sym", _) => text(r, on, l),
+            (Some(on), "to_s" | "to_sym" | "freeze" | "dup" | "strip" | "html_safe", _) => {
+                text(r, on, l)
+            }
+            (Some(on), "downcase" | "underscore", _) => Some(text(r, on, l)?.to_lowercase()),
+            (Some(on), "upcase", _) => Some(text(r, on, l)?.to_uppercase()),
+            (Some(on), "dasherize", _) => Some(text(r, on, l)?.replace('_', "-")),
+            (Some(on), "tr" | "gsub" | "sub" | "delete_prefix" | "delete_suffix", args) => {
+                let on = text(r, on, l)?;
+                let mut args = super::parse::plain(args).map(|x| text(r, x, l));
+                let first = args.next()??;
+                Some(match (ask(x)?.1, args.next()) {
+                    ("delete_prefix", _) => on.strip_prefix(&*first).unwrap_or(&on).to_owned(),
+                    ("delete_suffix", _) => on.strip_suffix(&*first).unwrap_or(&on).to_owned(),
+                    ("sub", Some(to)) => on.replacen(&*first, &to?, 1),
+                    // More than one letter each would be a table of letters.
+                    ("tr", Some(to)) if first.chars().count() > 1 && to.is_some() => return None,
+                    (_, Some(to)) => on.replace(&*first, &to?),
+                    _ => return None,
+                })
+            }
+            (Some(on), "join", args) if on.path().as_deref() == Some("File") => {
+                let all: Option<Vec<String>> =
+                    super::parse::plain(args).map(|x| text(r, x, l)).collect();
+                let mut out = String::new();
+                for (i, part) in all?.iter().enumerate() {
+                    if i == 0 {
+                        out.push_str(part);
+                    } else {
+                        out.truncate(out.trim_end_matches('/').len());
+                        out.push('/');
+                        out.push_str(part.trim_start_matches('/'));
+                    }
+                }
+                Some(out)
+            }
+            (Some(on), "join", args) => {
+                let by = match super::parse::plain(args).next() {
+                    Some(x) => text(r, x, l)?,
+                    None => String::new(),
+                };
+                let all: Option<Vec<String>> =
+                    items(r, on, l)?.iter().map(|x| text(r, x, l)).collect();
+                Some(all?.join(&by))
+            }
             (Some(on), "pluralize", _) => Some(r.plural(&text(r, on, l)?)),
             (Some(on), "singularize", _) => Some(r.singular(&text(r, on, l)?)),
             // `ENV.fetch('FEED', '/feed')`: what holds when nothing is set.
@@ -137,16 +194,53 @@ pub(super) fn text(r: &Ruby, x: &X, l: &Locals) -> Option<String> {
         },
         // `row[:path]` of a hash that is written out.
         E::Index(on, args) => {
-            let name = on.path().or_else(|| ask(on).map(|(_, name, _)| name.to_owned()))?;
-            let (_, Some(v)) = l.vars.get(name.as_str())? else { return None };
+            let name = on
+                .path()
+                .or_else(|| ask(on).map(|(_, name, _)| name.to_owned()))?;
+            let (_, Some(v)) = l.vars.get(name.as_str())? else {
+                return None;
+            };
             let key = text(r, &args.first()?.v, l)?;
             let E::Map(all) = &v.e else { return None };
-            let (_, v) = all.iter().find(|(k, _)| text(r, k, l).as_ref() == Some(&key))?;
+            let (_, v) = all
+                .iter()
+                .find(|(k, _)| text(r, k, l).as_ref() == Some(&key))?;
             text(r, v, l)
         }
         E::Bin(op, a, b) if &**op == "||" => text(r, a, l).or_else(|| text(r, b, l)),
+        E::Name(parts, _) => {
+            let own = || text(r, &meant(r, x, l)?, l);
+            if parts.len() > 1 {
+                own().or_else(|| text_of(&r.p, x, l))
+            } else {
+                text_of(&r.p, x, l).or_else(own)
+            }
+        }
         _ => text_of(&r.p, x, l),
     }
+}
+
+/// What a variable or a constant was set to. `Shop::Api::PATH` is that of the
+/// class with this name, seen from the classes of the file.
+fn meant(r: &Ruby, x: &X, l: &Locals) -> Option<X> {
+    let E::Name(parts, _) = &x.e else { return None };
+    let (last, outer) = parts.split_last()?;
+    if outer.is_empty() {
+        if let Some((_, Some(v))) = l.vars.get(last) {
+            return Some(Rc::clone(v));
+        }
+        return r.p.global(None, last, l.file)?.value.clone();
+    }
+    let here = r.classes.iter().filter(|c| c.file == l.file);
+    let here = here.max_by_key(|c| c.name.len());
+    let class = r.class(&outer.join("."), here.map_or("", |c| &c.name));
+    let class = class.map(|c| c.name.as_str());
+    let all = r.p.globals.get(last)?;
+    let own = all
+        .iter()
+        .find(|g| class.is_some() && g.owner.as_deref() == class);
+    let g = own.or_else(|| r.p.global(outer.last().map(|o| &**o), last, l.file))?;
+    g.value.clone()
 }
 
 /// Code given in place of an application: `->(env) { [200, {}, []] }`, also by
@@ -174,6 +268,14 @@ pub(super) fn code(r: &Ruby, x: &X, l: &Locals) -> Option<Rc<Func>> {
 
 /// The elements of a list that is written out.
 pub(super) fn items(r: &Ruby, x: &X, l: &Locals) -> Option<Vec<X>> {
+    items_at(r, x, l, 0)
+}
+
+fn items_at(r: &Ruby, x: &X, l: &Locals, depth: u32) -> Option<Vec<X>> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let items = |r: &Ruby, x: &X, l: &Locals| items_at(r, x, l, depth + 1);
     match &x.e {
         E::List(all) => Some(all.clone()),
         // `*names`
@@ -186,17 +288,26 @@ pub(super) fn items(r: &Ruby, x: &X, l: &Locals) -> Option<Vec<X>> {
                 })
                 .collect(),
         ),
-        E::Name(parts, _) => {
-            if let [name] = &parts[..] {
-                if let Some((_, Some(v))) = l.vars.get(name) {
-                    let v = Rc::clone(v);
-                    return items(r, &v, l);
-                }
-            }
-            let (last, outer) = parts.split_last()?;
-            let g = r.p.global(outer.last().map(|o| &**o), last, l.file)?;
-            items(r, g.value.as_ref()?, l)
+        E::Name(..) => items(r, &meant(r, x, l)?, l),
+        E::Bin(op, a, b) if &**op == "+" || &**op == "|" => {
+            let mut all = items(r, a, l)?;
+            all.extend(items(r, b, l)?);
+            Some(all)
         }
+        E::Call(..) | E::Dot(..) => match ask(x)? {
+            (Some(on), "freeze" | "to_a" | "dup" | "uniq" | "sort" | "compact" | "reverse", _) => {
+                items(r, on, l)
+            }
+            (Some(on), which @ ("keys" | "values"), _) => {
+                let at = usize::from(which == "values");
+                let part = |x: &X| match &x.e {
+                    E::List(pair) => pair.get(at).cloned(),
+                    _ => None,
+                };
+                items(r, on, l)?.iter().map(part).collect()
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -211,13 +322,9 @@ pub(super) fn texts(r: &Ruby, x: &X, l: &Locals) -> Vec<String> {
 
 /// Run something for every element of `list.each do |x| .. end`. Gives false
 /// when this is no such loop.
-pub(super) fn each(
-    r: &Ruby,
-    x: &X,
-    l: &Locals,
-    run: &mut dyn FnMut(&Rc<Func>, &Locals),
-) -> bool {
-    let Some((Some(on), "each" | "each_pair" | "map", args)) = ask(x) else {
+pub(super) fn each(r: &Ruby, x: &X, l: &Locals, run: &mut dyn FnMut(&Rc<Func>, &Locals)) -> bool {
+    let Some((Some(on), how @ ("each" | "each_pair" | "map" | "each_with_index"), args)) = ask(x)
+    else {
         return false;
     };
     let (Some(f), Some(all)) = (super::parse::block_of(args), items(r, on, l)) else {
@@ -226,9 +333,13 @@ pub(super) fn each(
     for one in all.iter().take(200) {
         let mut inner = l.clone();
         let mut set = |name: &Rc<str>, v: &X| {
-            inner.vars.insert(Rc::clone(name), (None, Some(Rc::clone(v))));
+            inner
+                .vars
+                .insert(Rc::clone(name), (None, Some(Rc::clone(v))));
         };
-        match (&f.params[..], &one.e) {
+        let counted = how == "each_with_index";
+        let params = &f.params[..f.params.len().min(if counted { 1 } else { usize::MAX })];
+        match (params, &one.e) {
             ([only], _) => {
                 if let Some(name) = only.names.first() {
                     set(name, one);
@@ -270,7 +381,9 @@ pub(super) fn pattern(x: &X) -> Option<String> {
 }
 
 pub(super) fn labels(args: &[Arg]) -> impl Iterator<Item = (&str, &X)> {
-    args.iter().filter_map(|a| Some((a.label.as_deref()?, &a.v)))
+    args.iter()
+        .filter_map(|a| Some((a.label.as_deref()?, &a.v)))
+        .filter(|(name, _)| *name != "&")
 }
 
 /// Both parts of a path with one slash between them.
@@ -303,9 +416,15 @@ pub(super) fn optional(path: &str) -> Vec<String> {
             out.push(one.replacen(')', "", 1));
             continue;
         };
-        let with = format!("{}{}{}", &one[..open], &one[open + 1..close], &one[close + 1..]);
+        let with = format!(
+            "{}{}{}",
+            &one[..open],
+            &one[open + 1..close],
+            &one[close + 1..]
+        );
         let without = format!("{}{}", &one[..open], &one[close + 1..]);
         for p in [without, with] {
+            let p = p.replace("//", "/");
             if !out.contains(&p) {
                 out.push(p);
             }

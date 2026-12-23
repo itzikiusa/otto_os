@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 mod cases;
+mod contract;
 mod docs;
 mod generic;
 mod helidon;
@@ -13,6 +14,7 @@ mod http4k;
 mod javalin;
 mod jaxrs;
 mod jooby;
+mod koin;
 mod ktor;
 mod micronaut;
 mod mvc;
@@ -20,6 +22,9 @@ mod play;
 mod quarkus;
 mod security;
 mod servlet;
+#[cfg(test)]
+mod shapes;
+mod sird;
 mod spark;
 mod spring;
 mod spring_fn;
@@ -29,10 +34,36 @@ use std::rc::Rc;
 
 use crate::langs::oo::config::module_of;
 use crate::langs::oo::eval::Vm;
-use crate::langs::oo::program::{with_room, Input, Program};
+use crate::langs::oo::program::{texts, Input, Program};
+use crate::langs::oo::room::with_room;
 use crate::langs::oo::routes::{run_setup, Dialect, Web};
 use crate::langs::oo::values::Values;
+use crate::langs::silent::{self, mark, Mark};
 use crate::langs::{Found, LanguageReader, RepoFiles};
+
+/// What only stands in a program that serves something.
+const MARKS: &[Mark] = &[
+    mark("Spring", "SpringApplication.run(", &[]),
+    mark("Spring", "runApplication<", &[]),
+    mark("Micronaut", "Micronaut.run(", &[]),
+    mark("Micronaut", "Micronaut.build(", &[]),
+    mark("Quarkus", "Quarkus.run(", &[]),
+    mark("Dropwizard", "io.dropwizard.core.Application", &[]),
+    mark("Dropwizard", "io.dropwizard.Application", &[]),
+    mark("Jersey", "extends ResourceConfig", &[]),
+    mark("Play", "import play.mvc.Controller", &[]),
+    mark("A servlet", "extends HttpServlet", &[]),
+    mark("Ktor", "embeddedServer(", &["ktor"]),
+    mark("Ktor", "io.ktor.server.routing", &["ktor"]),
+    mark("Javalin", "Javalin.create", &["javalin"]),
+    mark("Vert.x Web", "Router.router(", &["vertx"]),
+    mark("http4k", "org.http4k.server", &["http4k"]),
+    mark("Jooby", "extends Jooby", &["jooby"]),
+    mark("Jooby", "io.jooby.kt.runApp", &["jooby"]),
+    mark("Hexagon", "com.hexagonkt.http.server", &["hexagon"]),
+    mark("Helidon", "io.helidon.webserver.WebServer", &["helidon"]),
+    mark("Spark", "import static spark.Spark", &["spark"]),
+];
 
 pub(crate) struct JvmReader;
 
@@ -54,14 +85,29 @@ impl LanguageReader for JvmReader {
                 .collect()
         };
         let routes = load(play::is_routes_file);
+        let includes = routes.iter().any(|(_, text)| text.contains("->"));
         let builds = Builds {
             files: load(is_build_file),
+            scala: match includes {
+                true => texts(repo, &["scala"]),
+                false => Vec::new(),
+            },
+            designs: contract::designs(repo),
         };
-        with_room(|| read(input, &builds, &routes)).unwrap_or_else(|| Found {
-            truncated: true,
-            notes: vec!["The code could not be followed to its end.".to_owned()],
-            ..Found::default()
-        })
+        let web = builds.any("spring-boot-starter-web")
+            || input
+                .sources
+                .iter()
+                .any(|(_, t)| t.contains("org.springframework.web"));
+        let sources = input.sources.iter().map(|(f, t)| (f.as_str(), t.as_str()));
+        let mut uses = silent::uses(sources, MARKS);
+        if !web {
+            // A Spring program without the part for the web serves nothing.
+            uses.retain(|u| !u.is("Spring"));
+        }
+        let mut found = with_room(|| read(input, &builds, &routes));
+        silent::tell(&mut found, uses);
+        found
     }
 }
 
@@ -76,6 +122,10 @@ fn is_build_file(rel: &str) -> bool {
 /// Build files and servlet descriptors, which name the libraries in use.
 pub(crate) struct Builds {
     files: Vec<(String, String)>,
+    /// Where a routes file of Play includes routers: those written in Scala.
+    scala: Vec<(String, String)>,
+    /// OpenAPI files a build may generate interfaces from.
+    designs: Vec<contract::Design>,
 }
 
 impl Builds {
@@ -181,6 +231,7 @@ fn read(input: Input, builds: &Builds, routes: &[(String, String)]) -> Found {
     let vm = Vm::new(&prog);
     let dialects: Vec<Rc<dyn Dialect>> = vec![
         Rc::new(Values),
+        Rc::new(koin::Koin),
         Rc::new(ktor::Ktor),
         Rc::new(http4k::Http4k),
         Rc::new(jooby::Jooby),
@@ -206,12 +257,10 @@ fn read(input: Input, builds: &Builds, routes: &[(String, String)]) -> Found {
     jaxrs::read(w, &vm, builds);
     quarkus::read(w, &vm);
     micronaut::read(w, &vm, builds);
-    play::read(w, &vm, routes);
+    contract::read(w, &vm, builds);
+    play::read(w, &vm, routes, &builds.scala);
     mvc::leftovers(w, &vm);
     generic::read(w, &vm, builds);
-    if vm.exhausted() {
-        w.found.truncated = true;
-    }
     web.finish()
 }
 
@@ -225,6 +274,8 @@ mod tests {
         let xml = "<web-app><servlet><servlet-name>api</servlet-name><servlet-class>org.glassfish.jersey.servlet.ServletContainer</servlet-class></servlet><servlet-mapping><servlet-name>api</servlet-name><url-pattern>/rest/*</url-pattern></servlet-mapping></web-app>";
         let builds = Builds {
             files: vec![("src/main/webapp/WEB-INF/web.xml".to_owned(), xml.to_owned())],
+            scala: Vec::new(),
+            designs: Vec::new(),
         };
         assert_eq!(
             builds.servlet_path("src/main/java/A.java").as_deref(),

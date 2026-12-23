@@ -9,9 +9,9 @@ use super::paths::Form;
 use super::project::{Module, EXTENSIONS};
 use crate::ast::Nd;
 use crate::langs::script::dir_of;
-use crate::langs::script::graph::{Entry, PathText, Use};
+use crate::langs::script::graph::{Entry, PathText, Router, Use};
 use crate::langs::script::record::string_schema;
-use crate::langs::script::value::{Http, Val};
+use crate::langs::script::value::{Http, SymKind, Val};
 use crate::model::{Op, Place};
 
 const NEXT_METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"];
@@ -108,6 +108,9 @@ pub(super) fn is_auto_import(name: &str) -> bool {
             | "requireUserSession"
             | "getUserSession"
             | "useBase"
+            | "createRouter"
+            | "createApp"
+            | "fromNodeMiddleware"
             | "handleCors"
             | "useStorage"
             | "useRuntimeConfig"
@@ -130,7 +133,11 @@ impl Js {
         let mut dir = dir_of(rel);
         loop {
             let path = in_dir(dir, config);
-            if self.project.file(&path).is_some_and(|f| !f.ends_with(".json")) {
+            if self
+                .project
+                .file(&path)
+                .is_some_and(|f| !f.ends_with(".json"))
+            {
                 return dir.to_owned();
             }
             if dir.is_empty() {
@@ -264,7 +271,10 @@ impl Js {
                     continue;
                 }
             }
-            if ["nuxt", "nuxt-nightly", "nitropack", "nitro"].iter().any(|n| uses(n)) {
+            if ["nuxt", "nuxt-nightly", "nitropack", "nitro"]
+                .iter()
+                .any(|n| uses(n))
+            {
                 let stem = if uses("nuxt") || uses("nuxt-nightly") {
                     "nuxt.config"
                 } else {
@@ -274,7 +284,11 @@ impl Js {
                 if !homes.contains(&home) {
                     let config = self.config_of(&home, stem);
                     for hook in self.nitro_middleware(&home, &config, stem == "nuxt.config") {
-                        let label = if stem == "nuxt.config" { "nuxt" } else { "nitro" };
+                        let label = if stem == "nuxt.config" {
+                            "nuxt"
+                        } else {
+                            "nitro"
+                        };
                         gates.extend(self.gates("nitro", label, &hook));
                     }
                     let added = self.nitro_start(&home, &config, stem == "nuxt.config");
@@ -286,9 +300,14 @@ impl Js {
                     continue;
                 }
             }
-            if ["@remix-run/react", "@remix-run/node", "@react-router/dev", "@remix-run/server-runtime"]
-                .iter()
-                .any(|n| uses(n))
+            if [
+                "@remix-run/react",
+                "@remix-run/node",
+                "@react-router/dev",
+                "@remix-run/server-runtime",
+            ]
+            .iter()
+            .any(|n| uses(n))
             {
                 let home = self.remix_home(rel);
                 if !remixes.contains(&home) {
@@ -348,7 +367,9 @@ impl Js {
             return Vec::new();
         }
         let base = self.config_of(&home, "next.config").entry("basePath");
-        let base = base.and_then(|b| self.path_text(&b).ok()).unwrap_or_default();
+        let base = base
+            .and_then(|b| self.path_text(&b).ok())
+            .unwrap_or_default();
         self.next_hook(&home)
             .iter()
             .flat_map(|(hook, _)| self.gates("next", "next", hook))
@@ -453,7 +474,19 @@ impl Js {
                 notes: Vec::new(),
             })
         };
-        self.per_method(&handler, framework, all, &make)
+        if framework != "remix" {
+            return self.per_method(&handler, framework, all, &|_| true, &make);
+        }
+        // Remix calls the loader for GET, HEAD and OPTIONS and the action for the
+        // rest, whatever code that both of them use compares.
+        let text = self.project.sources.text(&module.rel).unwrap_or("");
+        let reached = |method: &str| {
+            let quoted =
+                || text.contains(&format!("\"{method}\"")) || text.contains(&format!("'{method}'"));
+            all.contains(&method)
+                || export == "loader" && matches!(method, "HEAD" | "OPTIONS") && quoted()
+        };
+        self.per_method(&handler, framework, all, &reached, &make)
     }
 
     /// One operation for every method the handler knows, and for the rest when
@@ -463,22 +496,49 @@ impl Js {
         handler: &Val,
         framework: &str,
         all: &[&str],
+        reached: &dyn Fn(&str) -> bool,
         make: &dyn Fn(&str) -> Vec<Op>,
     ) -> Vec<Op> {
-        let named = self.compared(handler, framework);
+        let mut named = self.compared(handler, framework);
+        named.retain(|m| reached(m));
         if named.is_empty() {
             return all.iter().flat_map(|m| make(m)).collect();
         }
-        let mut out: Vec<Op> = named.iter().flat_map(|m| make(m)).collect();
+        // Code further down may compare methods that this handler turns away.
+        let turned_away = |op: &Op| {
+            let status = |r: &crate::model::Reply| r.status.unwrap_or(200);
+            op.replies.iter().any(|r| status(r) == 405)
+                && op.replies.iter().all(|r| status(r) >= 400)
+        };
+        let mut out: Vec<Op> = Vec::new();
+        for method in &named {
+            let made = make(method);
+            if named.len() == 1 || !made.iter().all(turned_away) {
+                out.extend(made);
+            }
+        }
         // What any other method gets.
         let rest = make("PROBE");
-        let open = rest.first().is_some_and(|op| {
-            op.replies.is_empty()
-                || op
-                    .replies
-                    .iter()
-                    .any(|r| r.status.is_some_and(|s| s < 400))
-        });
+        let refused = self.shared.borrow().contains_key(super::interp::THROWN);
+        // switch (req.method) without a default: nobody answers the rest, unless
+        // the request went on to code that is not followed.
+        let handed = self.shared.borrow().contains_key(super::interp::HANDED)
+            || named.iter().all(|m| m == "OPTIONS" || m == "HEAD");
+        let caught = self
+            .shared
+            .borrow()
+            .get(super::interp::CAUGHT)
+            .map(|c| c.items())
+            .unwrap_or_default();
+        let caught: Vec<i64> = caught.iter().filter_map(Val::as_int).collect();
+        let open = !refused
+            && rest.first().is_some_and(|op| {
+                op.replies.is_empty() && handed
+                    || op
+                        .replies
+                        .iter()
+                        .any(|r| r.status.is_some_and(|s| s < 400 && !caught.contains(&s)))
+            });
         if open {
             for method in all {
                 let mut more = rest.clone();
@@ -538,10 +598,7 @@ impl Js {
             }
             parts.push(bracket(&seg.replace("%5F", "_")));
         }
-        let base = match config.entry("basePath") {
-            Some(base) if !base.is_nothing() => self.path_text(&base),
-            _ => Ok(String::new()),
-        };
+        let base = self.config_path(config.entry("basePath"));
         let module = self.load(rel)?;
         let Some(forms) = self.forms_below(&base, &parts, &module) else {
             return Some(Vec::new());
@@ -593,7 +650,13 @@ impl Js {
             return Some(Vec::new());
         }
         Some(self.by_comparing(
-            &module, "default", "express", "next", &["ANY"], &forms, &before,
+            &module,
+            "default",
+            "express",
+            "next",
+            &["ANY"],
+            &forms,
+            &before,
         ))
     }
 
@@ -646,7 +709,12 @@ impl Js {
     }
 
     /// The paths of a file, or none with a note when the base is not known.
-    fn forms_below(&self, base: &PathText, parts: &[Part], module: &Rc<Module>) -> Option<Vec<Form>> {
+    fn forms_below(
+        &self,
+        base: &PathText,
+        parts: &[Part],
+        module: &Rc<Module>,
+    ) -> Option<Vec<Form>> {
         match base {
             Ok(base) => Some(forms(base, parts)),
             Err(code) => {
@@ -762,7 +830,10 @@ impl Js {
         for path in tried.iter().take(MOST_TRIED) {
             let url = Val::map(vec![
                 ("pathname".to_owned(), Val::str(path.as_str())),
-                ("href".to_owned(), Val::str(format!("http://localhost{path}"))),
+                (
+                    "href".to_owned(),
+                    Val::str(format!("http://localhost{path}")),
+                ),
                 ("origin".to_owned(), Val::str("http://localhost")),
                 ("search".to_owned(), Val::str("")),
             ]);
@@ -789,9 +860,11 @@ impl Js {
                 .filter(|op| !there(&op.method))
                 .map(|op| {
                     let mut op = (*op).clone();
-                    op.notes.push(format!("The hook reroute leads this path to {}.", op.path));
-                    op.params
-                        .retain(|p| p.place != Place::Path || path.contains(&format!("{{{}}}", p.name)));
+                    op.notes
+                        .push(format!("The hook reroute leads this path to {}.", op.path));
+                    op.params.retain(|p| {
+                        p.place != Place::Path || path.contains(&format!("{{{}}}", p.name))
+                    });
                     op.path.clone_from(path);
                     op.operation_id = None;
                     op
@@ -815,8 +888,12 @@ impl Js {
     fn words_of(&self, module: &Rc<Module>) -> Vec<String> {
         let mut modules = vec![Rc::clone(module)];
         for item in module.root.all("import_statement") {
-            let source = item.field_text("source").trim_matches(['"', '\'', '`']).to_owned();
-            if let super::project::Target::File(found) = self.project.resolve(&source, &module.rel) {
+            let source = item
+                .field_text("source")
+                .trim_matches(['"', '\'', '`'])
+                .to_owned();
+            if let super::project::Target::File(found) = self.project.resolve(&source, &module.rel)
+            {
                 modules.extend(self.load(&found));
             }
         }
@@ -826,7 +903,9 @@ impl Js {
                 let inner = text.text().trim_matches(['"', '\'', '`']);
                 let fits = !inner.is_empty()
                     && inner.len() <= 120
-                    && inner.chars().all(|c| c.is_alphanumeric() || "/-_.~".contains(c))
+                    && inner
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || "/-_.~".contains(c))
                     && !inner.starts_with('.');
                 if fits {
                     out.push(inner.to_owned());
@@ -868,15 +947,16 @@ impl Js {
             parts.push(bracket(seg));
         }
         self.svelte_casts(&home, &kit, dir_of(inner));
-        let base = match kit.entry("paths").and_then(|p| p.entry("base")) {
-            Some(base) if !base.is_nothing() => self.path_text(&base),
-            _ => Ok(String::new()),
-        };
+        let base = self.config_path(kit.entry("paths").and_then(|p| p.entry("base")));
         let mut forms = self.forms_below(&base, &parts, &module)?;
         let id = dir_of(inner);
         // [id=whole]: the matcher decides which values the route takes.
         for piece in id.split('[').skip(1) {
-            let word = piece.split(']').next().unwrap_or("").trim_start_matches("...");
+            let word = piece
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("...");
             let Some((name, matcher)) = word.split_once('=') else {
                 continue;
             };
@@ -892,7 +972,15 @@ impl Js {
             .insert("svelte:route".to_owned(), Val::str(format!("/{id}")));
         let mut names: Vec<(&str, &str)> = ENDPOINT_METHODS.iter().map(|m| (*m, *m)).collect();
         names.push(("fallback", "ANY"));
-        Some(self.by_export(&module, "sveltekit", "sveltekit", &names, &forms, &before, &[]))
+        Some(self.by_export(
+            &module,
+            "sveltekit",
+            "sveltekit",
+            &names,
+            &forms,
+            &before,
+            &[],
+        ))
     }
 
     /// Since version 3 a matcher gives a parameter its value and type:
@@ -914,7 +1002,11 @@ impl Js {
         };
         let mut casts = Vec::new();
         for piece in route.split('[').skip(1) {
-            let inner = piece.split(']').next().unwrap_or("").trim_start_matches("...");
+            let inner = piece
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("...");
             let Some((name, matcher)) = inner.split_once('=') else {
                 continue;
             };
@@ -968,8 +1060,16 @@ impl Js {
             }
             let known = matches!(
                 last,
-                "get" | "post" | "put" | "patch" | "delete" | "head" | "options" | "connect"
-                    | "trace" | "query"
+                "get"
+                    | "post"
+                    | "put"
+                    | "patch"
+                    | "delete"
+                    | "head"
+                    | "options"
+                    | "connect"
+                    | "trace"
+                    | "query"
             );
             if known {
                 method = last.to_ascii_uppercase();
@@ -992,7 +1092,12 @@ impl Js {
         let module = self.load(rel)?;
         let Some(handler) = self.export_of(module.id, "default") else {
             if !self.module_map(module.id).is_empty() {
-                self.look_at(rel, 1, inner, "This file has no default export to answer with.");
+                self.look_at(
+                    rel,
+                    1,
+                    inner,
+                    "This file has no default export to answer with.",
+                );
             }
             return Some(Vec::new());
         };
@@ -1002,10 +1107,20 @@ impl Js {
         // useBase('/api/shop', router.handler)
         let router = handler.as_call().and_then(|(of, args, _)| {
             of.ext_name().filter(|(_, n)| n.ends_with("useBase"))?;
-            Some((self.path_text(args.first()?), self.as_router(args.get(1)?)?))
+            Some((
+                self.path_text(args.first()?),
+                self.router_behind(args.get(1)?)?,
+            ))
         });
-        if let Some((base, child)) = router {
+        let router = router.or_else(|| Some((Ok(String::new()), self.router_behind(&handler)?)));
+        if let Some((own, child)) = router {
             let app = self.new_router("nitro", true, None, None);
+            // The path the handler sees is without the base of the application.
+            let base = match (&base, own) {
+                (Ok(base), Ok(own)) => Ok(format!("{}{own}", base.trim_end_matches('/'))),
+                (Err(code), _) => Err(code.clone()),
+                (_, own) => own,
+            };
             self.mount(&app, base, child, Vec::new(), None, None);
             return Some(Vec::new());
         }
@@ -1017,7 +1132,11 @@ impl Js {
         let make = |method: &str| {
             self.direct(Direct {
                 framework: "nitro",
-                label: if stem == "nuxt.config" { "nuxt" } else { "nitro" },
+                label: if stem == "nuxt.config" {
+                    "nuxt"
+                } else {
+                    "nitro"
+                },
                 method,
                 file: rel.to_owned(),
                 line,
@@ -1029,9 +1148,65 @@ impl Js {
             })
         };
         if method == "ANY" {
-            return Some(self.per_method(&handler, "nitro", &["ANY"], &make));
+            return Some(self.per_method(&handler, "nitro", &["ANY"], &|_| true, &make));
         }
         Some(make(&method))
+    }
+
+    /// The router that a handler passes everything on to:
+    /// defineEventHandler((event) => router.handler(event))
+    fn router_behind(&self, handler: &Val) -> Option<Rc<Router>> {
+        if let Some(router) = self.as_router(handler) {
+            return Some(router);
+        }
+        let func = match handler {
+            Val::Func(func) => Rc::clone(func),
+            _ => {
+                let (of, args, _) = handler.as_call()?;
+                of.ext_name()
+                    .filter(|(_, n)| n.to_lowercase().ends_with("eventhandler"))?;
+                match args.first()? {
+                    Val::Func(func) => Rc::clone(func),
+                    _ => return None,
+                }
+            }
+        };
+        let body = func.nd.field("body")?;
+        let mut calls = body.all("call_expression");
+        if body.is("call_expression") {
+            calls.push(body);
+        }
+        let [only] = calls.as_slice() else {
+            return None;
+        };
+        let callee = only.field("function")?;
+        let of = callee
+            .field("object")
+            .filter(|_| callee.field_text("property") == "handler")?;
+        self.as_router(&self.eval(&of, &func.scope))
+    }
+
+    /// The base path of an application by its configuration. One that is only
+    /// set for some builds or by the environment is left out, with a note.
+    fn config_path(&self, base: Option<Val>) -> PathText {
+        let Some(base) = base.filter(|b| !b.is_nothing()) else {
+            return Ok(String::new());
+        };
+        let open = match &base {
+            Val::OneOf(ways) => ways
+                .iter()
+                .any(|w| w.is_nothing() || w.as_str().as_deref() == Some("")),
+            Val::Sym(sym) => matches!(sym.kind, SymKind::Env(_)),
+            _ => false,
+        };
+        if open {
+            self.notes.borrow_mut().insert(
+                "The base path of the application is only set in some environments; paths are listed without it."
+                    .to_owned(),
+            );
+            return Ok(String::new());
+        }
+        self.path_text(&base)
     }
 
     fn nitro_base(&self, config: &Val) -> PathText {
@@ -1040,10 +1215,7 @@ impl Js {
             .and_then(|a| a.entry("baseURL"))
             .or_else(|| config.entry("baseURL"))
             .or_else(|| config.entry("nitro").and_then(|n| n.entry("baseURL")));
-        match base {
-            Some(base) if !base.is_nothing() => self.path_text(&base),
-            _ => Ok(String::new()),
-        }
+        self.config_path(base)
     }
 
     /// The object given to defineRouteMeta, which describes the operation.
@@ -1059,9 +1231,10 @@ impl Js {
                 continue;
             }
             let args = self.arguments(&call.field("arguments")?, &module.scope);
-            return args.first()?.entry("openAPI").map(|doc| {
-                Val::map(vec![("%openapi".to_owned(), doc)])
-            });
+            return args
+                .first()?
+                .entry("openAPI")
+                .map(|doc| Val::map(vec![("%openapi".to_owned(), doc)]));
         }
         None
     }
@@ -1117,7 +1290,11 @@ impl Js {
                 .borrow_mut()
                 .insert(ADDED.to_owned(), Val::list(Vec::new()));
             let mut modules = self.files_in(&in_dir(home, "modules"));
-            for listed in config.entry("modules").map(|m| m.items()).unwrap_or_default() {
+            for listed in config
+                .entry("modules")
+                .map(|m| m.items())
+                .unwrap_or_default()
+            {
                 let listed = match &listed {
                     Val::List(parts) => parts.borrow().first().cloned().unwrap_or(Val::Nothing),
                     other => other.clone(),
@@ -1125,7 +1302,9 @@ impl Js {
                 if let Some(setup) = Self::setup_of(&listed, 0) {
                     self.call_val(&setup, vec![Val::opaque(None), Val::opaque(None)], None);
                 }
-                let Some(name) = listed.as_str() else { continue };
+                let Some(name) = listed.as_str() else {
+                    continue;
+                };
                 let local = ["~~/", "@@/", "~/", "@/", "./"]
                     .iter()
                     .find_map(|p| name.strip_prefix(p));
@@ -1231,8 +1410,13 @@ impl Js {
                 continue;
             }
             let (from, line) = item.place().unwrap_or_else(|| (file.clone(), 1));
-            let path = match self.path_text(&route) {
-                Ok(path) => path,
+            let base = self.nitro_base(&config);
+            let path = match base.and_then(|base| Ok((base, self.path_text(&route)?))) {
+                Ok((base, path)) => format!(
+                    "{}/{}",
+                    base.trim_end_matches('/'),
+                    path.trim_start_matches('/')
+                ),
                 Err(code) => {
                     self.look_at(&from, line, &code, "The path is only known at run time.");
                     continue;
@@ -1255,9 +1439,9 @@ impl Js {
                     let text = h.as_str()?;
                     let place = match self.project.resolve(&text, &file) {
                         super::project::Target::File(found) => Some(found),
-                        super::project::Target::Library(_) => self
-                            .place(&h, &file)
-                            .and_then(|p| self.project.file(&p)),
+                        super::project::Target::Library(_) => {
+                            self.place(&h, &file).and_then(|p| self.project.file(&p))
+                        }
                     };
                     let module = self.load(&place?)?;
                     self.export_of(module.id, "default")
@@ -1265,7 +1449,11 @@ impl Js {
                 .unwrap_or(Val::Nothing);
             out.extend(self.direct(Direct {
                 framework: "nitro",
-                label: if stem == "nuxt.config" { "nuxt" } else { "nitro" },
+                label: if stem == "nuxt.config" {
+                    "nuxt"
+                } else {
+                    "nitro"
+                },
                 method: &method,
                 file: from,
                 line,
@@ -1340,7 +1528,8 @@ impl Js {
             .find_map(|plugin| {
                 let (of, args, _) = plugin.as_call()?;
                 let (pkg, _) = of.ext_name()?;
-                pkg.starts_with("@remix-run/dev").then(|| args.first().cloned())
+                pkg.starts_with("@remix-run/dev")
+                    .then(|| args.first().cloned())
             })
             .flatten()
             .unwrap_or(Val::Nothing)
@@ -1390,9 +1579,10 @@ impl Js {
                     out.extend(self.resource_route(&found, &base, &path_parts(&[path])));
                 }
                 None => {
-                    let (at, line) = entry.entry("line").and_then(|l| {
-                        Some((text("at")?, l.as_int()? as u32))
-                    }).unwrap_or_default();
+                    let (at, line) = entry
+                        .entry("line")
+                        .and_then(|l| Some((text("at")?, l.as_int()? as u32)))
+                        .unwrap_or_default();
                     self.look_at(&at, line, &path, "The file of this route was not found.");
                 }
             }
@@ -1482,16 +1672,25 @@ impl Js {
     fn remix_nests(&self, rel: &str, home: &str) -> bool {
         let config = ["js", "mjs", "cjs", "ts"]
             .iter()
-            .find_map(|ext| self.project.sources.text(&in_dir(home, &format!("remix.config.{ext}"))))
+            .find_map(|ext| {
+                self.project
+                    .sources
+                    .text(&in_dir(home, &format!("remix.config.{ext}")))
+            })
             .unwrap_or("");
         let plain: String = config.split_whitespace().collect();
         if plain.contains("createRoutesFromFolders(") {
             return true;
         }
-        ["@remix-run/dev", "@remix-run/node", "@remix-run/server-runtime", "@remix-run/react"]
-            .iter()
-            .find_map(|library| self.major(rel, library))
-            .is_some_and(|major| major == 1)
+        [
+            "@remix-run/dev",
+            "@remix-run/node",
+            "@remix-run/server-runtime",
+            "@remix-run/react",
+        ]
+        .iter()
+        .find_map(|library| self.major(rel, library))
+        .is_some_and(|major| major == 1)
             && !plain.contains("v2_routeConvention:true")
     }
 
@@ -1515,7 +1714,13 @@ impl Js {
         let mut out = Vec::new();
         if has("loader") {
             out.extend(self.by_comparing(
-                &module, "loader", "remix", "remix", &["GET"], &forms, &[],
+                &module,
+                "loader",
+                "remix",
+                "remix",
+                &["GET"],
+                &forms,
+                &[],
             ));
         }
         if has("action") {
@@ -1610,7 +1815,13 @@ impl Js {
                     return Some(Vec::new());
                 }
                 return Some(self.by_export(
-                    &module, "worker", "generic", &names, &forms, &[], &[],
+                    &module,
+                    "worker",
+                    "generic",
+                    &names,
+                    &forms,
+                    &[],
+                    &[],
                 ));
             }
         }
@@ -1632,6 +1843,21 @@ impl Js {
             let forms = forms("", &bracket_parts(&stem[at..]));
             return Some(self.by_export(&module, "next", "generic", &names, &forms, &[], &[]));
         }
+        // These have their own files for routes; others only help them.
+        let elsewhere = [
+            "next",
+            "@sveltejs/kit",
+            "nuxt",
+            "nitropack",
+            "@remix-run/node",
+            "@react-router/node",
+        ];
+        if elsewhere
+            .iter()
+            .any(|name| self.project.depends_on(rel, name))
+        {
+            return None;
+        }
         // Astro, SolidStart and the like: a file per path, a function per method.
         if exports_verb {
             let at = ["pages", "routes", "app"]
@@ -1649,15 +1875,18 @@ impl Js {
             if !any {
                 return None;
             }
-            let inner = stem[at..].trim_end_matches("/route").trim_end_matches("/+server");
+            let inner = stem[at..]
+                .trim_end_matches("/route")
+                .trim_end_matches("/+server");
             let forms = forms("", &bracket_parts(inner));
-            return Some(self.by_export(
-                &module, "sveltekit", "generic", &names, &forms, &[], &[],
-            ));
+            return Some(self.by_export(&module, "sveltekit", "generic", &names, &forms, &[], &[]));
         }
         // Vercel functions: api/items.ts with one handler
         let vercel = self.project.depends_on(rel, "@vercel/node")
-            || self.project.sources.contains(&in_dir(&package, "vercel.json"));
+            || self
+                .project
+                .sources
+                .contains(&in_dir(&package, "vercel.json"));
         if vercel && stem.starts_with("api/") && !stem.contains("/_") {
             let module = self.load(rel)?;
             let handler = self.export_of(module.id, "default")?;
@@ -1666,7 +1895,13 @@ impl Js {
             }
             let forms = forms("", &bracket_parts(stem));
             return Some(self.by_comparing(
-                &module, "default", "express", "generic", &["ANY"], &forms, &[],
+                &module,
+                "default",
+                "express",
+                "generic",
+                &["ANY"],
+                &forms,
+                &[],
             ));
         }
         None
@@ -1723,7 +1958,11 @@ fn nitro_folders(config: &Val, nuxt: bool) -> Vec<String> {
         out.push("server".to_owned());
     } else {
         out.extend(named("srcDir"));
-        for scan in config.entry("scanDirs").map(|s| s.items()).unwrap_or_default() {
+        for scan in config
+            .entry("scanDirs")
+            .map(|s| s.items())
+            .unwrap_or_default()
+        {
             out.extend(
                 scan.as_str()
                     .and_then(|s| crate::langs::script::clean_path(&s)),
@@ -1768,7 +2007,9 @@ fn bracket(seg: &str) -> Part {
         let after = &rest[start + 1..];
         let double = after.starts_with('[');
         let found = if double {
-            after[1..].find("]]").map(|e| (&after[1..=e], &after[e + 3..]))
+            after[1..]
+                .find("]]")
+                .map(|e| (&after[1..=e], &after[e + 3..]))
         } else {
             after.find(']').map(|e| (&after[..e], &after[e + 1..]))
         };
@@ -1776,7 +2017,10 @@ fn bracket(seg: &str) -> Part {
         text.push_str(&rest[..start]);
         rest = next;
         // [x+3a] and [u+00e9] stand for a character.
-        if let Some(code) = inner.strip_prefix("x+").or_else(|| inner.strip_prefix("u+")) {
+        if let Some(code) = inner
+            .strip_prefix("x+")
+            .or_else(|| inner.strip_prefix("u+"))
+        {
             for part in code.split('-') {
                 if let Some(c) = u32::from_str_radix(part, 16).ok().and_then(char::from_u32) {
                     text.push(c);
@@ -1860,7 +2104,11 @@ fn leads_to(path: &str, address: &str) -> bool {
 /// Path patterns of React Router: :id, :id?, * and text.
 fn path_parts(below: &[String]) -> Vec<Part> {
     let mut parts = Vec::new();
-    for seg in below.iter().flat_map(|p| p.split('/')).filter(|s| !s.is_empty()) {
+    for seg in below
+        .iter()
+        .flat_map(|p| p.split('/'))
+        .filter(|s| !s.is_empty())
+    {
         let optional = seg.ends_with('?');
         let seg = seg.trim_end_matches('?');
         parts.push(match seg.strip_prefix(':') {
@@ -1972,9 +2220,9 @@ fn matcher_covers(rule: &str, path: &str) -> bool {
     if let Some(inner) = rule.strip_prefix("/((?!") {
         if let Some(end) = inner.find(')') {
             let own = path.trim_start_matches('/');
-            return !inner[..end]
-                .split('|')
-                .any(|w| !w.is_empty() && !w.contains('*') && own.starts_with(w.trim_start_matches('/')));
+            return !inner[..end].split('|').any(|w| {
+                !w.is_empty() && !w.contains('*') && own.starts_with(w.trim_start_matches('/'))
+            });
         }
     }
     let mut have = path.split('/').filter(|s| !s.is_empty());
@@ -1994,7 +2242,10 @@ fn matcher_covers(rule: &str, path: &str) -> bool {
             let Some((choices, rest)) = inner.split_once(')') else {
                 return true;
             };
-            if choices.split('|').any(|c| c == own || !rest.is_empty() && own.starts_with(c)) {
+            if choices
+                .split('|')
+                .any(|c| c == own || !rest.is_empty() && own.starts_with(c))
+            {
                 if rest == "(.*)" {
                     return true;
                 }
@@ -2031,7 +2282,10 @@ mod tests {
             ["/items/list", "/items/{lang}/list"]
         );
         assert_eq!(paths(&bracket_parts("files/[...rest]")), ["/files/{rest}"]);
-        assert_eq!(paths(&bracket_parts("report-[id].csv")), ["/report-{id}.csv"]);
+        assert_eq!(
+            paths(&bracket_parts("report-[id].csv")),
+            ["/report-{id}.csv"]
+        );
         assert_eq!(paths(&bracket_parts("a/[x+3a]b")), ["/a/:b"]);
         assert_eq!(paths(&bracket_parts("n/[id=integer]")), ["/n/{id}"]);
     }
@@ -2057,7 +2311,10 @@ mod tests {
     fn remix_folders_of_version_1() {
         let path = |stem: &str| paths(&remix_parts(stem, true).unwrap_or_default());
         assert_eq!(path("__layout/old/$id"), ["/old/{id}"]);
-        assert_eq!(path("crates/$crateId/labels.$labelId"), ["/crates/{crateId}/labels/{labelId}"]);
+        assert_eq!(
+            path("crates/$crateId/labels.$labelId"),
+            ["/crates/{crateId}/labels/{labelId}"]
+        );
         assert_eq!(path("crates/index"), ["/crates"]);
         assert_eq!(path("index"), ["/"]);
         assert_eq!(path("files/$"), ["/files/{splat}"]);

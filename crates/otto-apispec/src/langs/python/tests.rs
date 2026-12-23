@@ -17,13 +17,29 @@ fn read(files: &[(&str, &str)]) -> Found {
         .map(|(rel, text)| ((*rel).to_owned(), (*text).to_owned()))
         .collect();
     let paths: BTreeSet<String> = texts.keys().cloned().collect();
-    let found = read_sources(Sources { texts: texts.clone(), paths }, Arc::new(AtomicBool::new(false)));
+    let found = read_sources(
+        Sources {
+            texts: texts.clone(),
+            paths,
+        },
+        Arc::new(AtomicBool::new(false)),
+    );
     // The second look must not see anything the reader has no word about.
     for (rel, text) in &texts {
         for seen in super::lines::extract_routes(text, rel) {
-            let known = found.ops.iter().any(|o| o.file == *rel && o.line == seen.line)
-                || found.needs_look.iter().any(|n| n.file == *rel && n.line == seen.line);
-            assert!(known, "{rel}:{} {} {} is not explained", seen.line, seen.method, seen.path);
+            let known = found
+                .ops
+                .iter()
+                .any(|o| o.file == *rel && o.line == seen.line)
+                || found
+                    .needs_look
+                    .iter()
+                    .any(|n| n.file == *rel && n.line == seen.line);
+            assert!(
+                known,
+                "{rel}:{} {} {} is not explained",
+                seen.line, seen.method, seen.path
+            );
         }
     }
     found
@@ -156,7 +172,11 @@ def add_bed(bed: Bed) -> Bed:
     assert_eq!(get.summary.as_deref(), Some("Show one bed."));
     assert_eq!(schemes(get), [[Scheme::Header("X-Garden-Key".to_owned())]]);
     for status in [200, 404, 422] {
-        assert!(statuses(get).contains(&Some(status)), "{status}: {:?}", get.replies);
+        assert!(
+            statuses(get).contains(&Some(status)),
+            "{status}: {:?}",
+            get.replies
+        );
     }
     let post = op(&found, "POST", "/api/beds");
     assert!(statuses(post).contains(&Some(201)));
@@ -220,7 +240,14 @@ def create():
 "#,
         ),
     ]);
-    assert_eq!(routes(&found), ["GET /orders/{order_id}", "POST /orders/"]);
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /orders/{order_id}",
+            "GET /static/{path}",
+            "POST /orders/"
+        ]
+    );
     let get = op(&found, "GET", "/orders/{order_id}");
     assert_eq!(get.params[0].schema["type"], "integer");
     assert_eq!(names(get, Place::Query), ["verbose"]);
@@ -294,13 +321,26 @@ api.register_blueprint(blp)
     ]);
     assert_eq!(
         routes(&found),
-        ["DELETE /v1/lamps/{lamp_id}", "GET /v1/lamps/{lamp_id}", "POST /kites/"]
+        [
+            "DELETE /v1/lamps/{lamp_id}",
+            "GET /static/{path}",
+            "GET /static/{path}",
+            "GET /v1/lamps/{lamp_id}",
+            "POST /kites/"
+        ]
     );
     let get = op(&found, "GET", "/v1/lamps/{lamp_id}");
-    let limit = get.params.iter().find(|p| p.name == "limit").expect("limit");
+    let limit = get
+        .params
+        .iter()
+        .find(|p| p.name == "limit")
+        .expect("limit");
     assert!(limit.required && limit.place == Place::Query);
     assert_eq!(limit.schema["type"], "integer");
-    assert_eq!(statuses(op(&found, "DELETE", "/v1/lamps/{lamp_id}")), [Some(204)]);
+    assert_eq!(
+        statuses(op(&found, "DELETE", "/v1/lamps/{lamp_id}")),
+        [Some(204)]
+    );
     let post = op(&found, "POST", "/kites/");
     assert!(statuses(post).contains(&Some(201)));
     assert!(matches!(post.request, Request::Bodies { .. }));
@@ -399,7 +439,10 @@ class BookViewSet(viewsets.ModelViewSet):
     ] {
         // The name of the last part depends on the lookup field.
         let plain = route.replace("{id}", "{pk}");
-        assert!(all.iter().any(|r| r == route || *r == plain), "{route} is not in {all:?}");
+        assert!(
+            all.iter().any(|r| r == route || *r == plain),
+            "{route} is not in {all:?}"
+        );
     }
     let ping = op(&found, "ANY", "/library/ping/{times}/");
     assert_eq!(names(ping, Place::Query), ["loud"]);
@@ -450,9 +493,19 @@ urlpatterns = [path("api/", api.urls)]
 "#,
         ),
     ]);
-    assert_eq!(routes(&found), ["GET /api/boats/{boat_id}", "POST /api/boats/"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /api/boats/{boat_id}", "POST /api/boats/"]
+    );
     let get = op(&found, "GET", "/api/boats/{boat_id}");
-    assert_eq!(get.params.iter().find(|p| p.place == Place::Path).expect("path").schema["type"], "integer");
+    assert_eq!(
+        get.params
+            .iter()
+            .find(|p| p.place == Place::Path)
+            .expect("path")
+            .schema["type"],
+        "integer"
+    );
     assert_eq!(names(get, Place::Query), ["deep"]);
     assert_eq!(schemes(get), [[Scheme::Bearer]]);
     assert_eq!(statuses(get), [Some(200), Some(404)]);
@@ -596,15 +649,33 @@ root.mount("/cellar", cellar)
     ]);
     let all = routes(&found);
     assert_eq!(all.len(), 5, "{all:?}");
-    let mill = found.ops.iter().find(|o| o.framework == "tornado" && o.method == "GET").expect("mill");
+    let mill = found
+        .ops
+        .iter()
+        .find(|o| o.framework == "tornado" && o.method == "GET")
+        .expect("mill");
     assert_eq!(names(mill, Place::Query), ["speed"]);
     assert_eq!(names(mill, Place::Path).len(), 1);
-    let post = found.ops.iter().find(|o| o.framework == "tornado" && o.method == "POST").expect("post");
+    let post = found
+        .ops
+        .iter()
+        .find(|o| o.framework == "tornado" && o.method == "POST")
+        .expect("post");
     assert_eq!(statuses(post), [Some(201)]);
     let nest = op(&found, "GET", "/nests/{nest_id}");
-    assert_eq!(nest.params.iter().find(|p| p.place == Place::Path).expect("path").schema["type"], "integer");
+    assert_eq!(
+        nest.params
+            .iter()
+            .find(|p| p.place == Place::Path)
+            .expect("path")
+            .schema["type"],
+        "integer"
+    );
     assert_eq!(names(nest, Place::Query), ["eggs"]);
-    assert_eq!(statuses(op(&found, "DELETE", "/nests/{nest_id}")), [Some(204)]);
+    assert_eq!(
+        statuses(op(&found, "DELETE", "/nests/{nest_id}")),
+        [Some(204)]
+    );
     let wine = op(&found, "GET", "/cellar/bottles/{year}");
     assert_eq!(names(wine, Place::Query), ["red"]);
 }
@@ -744,7 +815,10 @@ class AnimalViews:
 "#,
         ),
     ]);
-    assert_eq!(routes(&found), ["GET /zoo/animals/{name}", "PUT /zoo/animals/{name}"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /zoo/animals/{name}", "PUT /zoo/animals/{name}"]
+    );
     let get = op(&found, "GET", "/zoo/animals/{name}");
     assert_eq!(names(get, Place::Query), ["wild"]);
     assert_eq!(statuses(get), [Some(200), Some(404)]);
@@ -818,15 +892,25 @@ def fixed():
 "#,
     )]);
     assert_eq!(routes(&found), ["GET /here"]);
-    assert!(op(&found, "GET", "/here").notes.iter().any(|n| n.contains("PLACE")));
+    assert!(op(&found, "GET", "/here")
+        .notes
+        .iter()
+        .any(|n| n.contains("PLACE")));
     let reasons = reasons(&found);
-    assert!(reasons.contains(&"The path is only known at run time."), "{reasons:?}");
-    assert!(reasons.iter().any(|r| r.starts_with("No application that uses this router")));
+    assert!(
+        reasons.contains(&"The path is only known at run time."),
+        "{reasons:?}"
+    );
+    assert!(reasons
+        .iter()
+        .any(|r| r.starts_with("No application that uses this router")));
 }
 
 fn schema_of<'a>(op: &'a Op, name: &str) -> &'a serde_json::Value {
     let found = op.params.iter().find(|p| p.name == name);
-    &found.unwrap_or_else(|| panic!("no parameter {name}")).schema
+    &found
+        .unwrap_or_else(|| panic!("no parameter {name}"))
+        .schema
 }
 
 #[test]
@@ -905,14 +989,26 @@ def create_app():
     )]);
     let rows = op(&found, "GET", "/rows/{row}/{token}/{even}");
     assert_eq!(schema_of(rows, "row"), &json!({"type": "integer"}));
-    assert_eq!(schema_of(rows, "token"), &json!({"type": "string", "format": "uuid"}));
+    assert_eq!(
+        schema_of(rows, "token"),
+        &json!({"type": "string", "format": "uuid"})
+    );
     assert_eq!(schema_of(rows, "even"), &json!({"type": "integer"}));
     assert!(rows.notes.is_empty(), "{:?}", rows.notes);
     let plate = op(&found, "GET", "/things/{shade}/{plate}");
-    assert_eq!(schema_of(plate, "shade"), &json!({"type": "string", "enum": ["red", "green", "blue"]}));
-    assert_eq!(schema_of(plate, "plate"), &json!({"type": "string", "pattern": "^[A-Z]{2}-\\d{4}$"}));
+    assert_eq!(
+        schema_of(plate, "shade"),
+        &json!({"type": "string", "enum": ["red", "green", "blue"]})
+    );
+    assert_eq!(
+        schema_of(plate, "plate"),
+        &json!({"type": "string", "pattern": "^[A-Z]{2}-\\d{4}$"})
+    );
     let code = op(&found, "GET", "/codes/{code}");
-    assert_eq!(schema_of(code, "code"), &json!({"type": "string", "pattern": "^[a-z]{3}$"}));
+    assert_eq!(
+        schema_of(code, "code"),
+        &json!({"type": "string", "pattern": "^[a-z]{3}$"})
+    );
     let lost = op(&found, "GET", "/lost/{where}/{other}");
     assert_eq!(schema_of(lost, "where"), &json!({"type": "string"}));
     assert_eq!(lost.notes.len(), 2, "{:?}", lost.notes);
@@ -944,7 +1040,10 @@ app.add_route("/boxes/{box:box}/{at:dt('%Y')}", Boxes())
     )]);
     let box_op = op(&falcon, "GET", "/boxes/{box}/{at}");
     assert_eq!(schema_of(box_op, "box"), &json!({"type": "integer"}));
-    assert_eq!(schema_of(box_op, "at"), &json!({"type": "string", "format": "date-time"}));
+    assert_eq!(
+        schema_of(box_op, "at"),
+        &json!({"type": "string", "format": "date-time"})
+    );
 
     let starlette = read(&[(
         "app.py",
@@ -1090,7 +1189,9 @@ fn body<'a>(op: &'a Op, mime: &str) -> &'a serde_json::Value {
     match &op.request {
         Request::Bodies { bodies, .. } => {
             let found = bodies.iter().find(|b| b.mime == mime);
-            &found.unwrap_or_else(|| panic!("no {mime} in {bodies:?}")).schema
+            &found
+                .unwrap_or_else(|| panic!("no {mime} in {bodies:?}"))
+                .schema
         }
         other => panic!("{other:?}"),
     }
@@ -1104,10 +1205,9 @@ fn answer(op: &Op, status: i64) -> &serde_json::Value {
 
 #[test]
 fn flask_restx_models_parsers_and_logins() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from flask import Flask, Blueprint
 from flask_restx import Api, Resource, Namespace, fields, reqparse, inputs, abort
 
@@ -1165,8 +1265,7 @@ api.add_namespace(Namespace("other"), path="/other")
 app = Flask(__name__)
 app.register_blueprint(bp)
 "#,
-        ),
-    ]);
+    )]);
     assert_eq!(
         routes(&found),
         [
@@ -1174,6 +1273,7 @@ app.register_blueprint(bp)
             "GET /api/v1/boats/",
             "GET /api/v1/boats/all",
             "GET /api/v1/boats/{number}",
+            "GET /static/{path}",
             "POST /api/v1/boats/",
             "POST /api/v1/boats/all",
         ]
@@ -1181,27 +1281,41 @@ app.register_blueprint(bp)
     let list = op(&found, "GET", "/api/v1/boats/all");
     assert_eq!(names(list, Place::Query), ["page", "sort", "tag"]);
     assert_eq!(names(list, Place::Header), ["X-Trace"]);
-    assert_eq!(schema_of(list, "page"), &json!({"type": "integer", "default": 1}));
-    assert_eq!(answer(list, 200), &json!({"type": "array", "items": {"$ref": "#/components/schemas/Boat"}}));
+    assert_eq!(
+        schema_of(list, "page"),
+        &json!({"type": "integer", "default": 1})
+    );
+    assert_eq!(
+        answer(list, 200),
+        &json!({"type": "array", "items": {"$ref": "#/components/schemas/Boat"}})
+    );
     let post = op(&found, "POST", "/api/v1/boats/");
-    assert_eq!(body(post, "application/json"), &json!({"$ref": "#/components/schemas/Boat"}));
+    assert_eq!(
+        body(post, "application/json"),
+        &json!({"$ref": "#/components/schemas/Boat"})
+    );
     assert_eq!(statuses(post), [Some(201), Some(409)]);
     assert_eq!(schemes(post), [[Scheme::Header("X-Key".to_owned())]]);
     let one = op(&found, "GET", "/api/v1/boats/{number}");
     assert!(names(one, Place::Query).is_empty());
-    assert_eq!(one.params[0].description.as_deref(), Some("The boat's number"));
+    assert_eq!(
+        one.params[0].description.as_deref(),
+        Some("The boat's number")
+    );
     assert_eq!(answer(one, 404)["required"], json!(["message"]));
     let big = component(&found, "BigBoat");
-    assert_eq!(big["properties"]["decks"], json!({"type": "integer", "minimum": 1}));
+    assert_eq!(
+        big["properties"]["decks"],
+        json!({"type": "integer", "minimum": 1})
+    );
     assert_eq!(big["properties"]["kind"]["enum"], json!(["sail", "motor"]));
 }
 
 #[test]
 fn apiflask_input_output_and_errors() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from apiflask import APIFlask, APIBlueprint, Schema, HTTPTokenAuth, abort
 from apiflask.fields import Integer, String
 from apiflask.validators import Length, OneOf
@@ -1244,22 +1358,39 @@ def drop(pet_id):
 
 app.register_blueprint(bp)
 "#,
-        ),
-    ]);
+    )]);
     let list = op(&found, "GET", "/pets/");
-    assert_eq!(schema_of(list, "page"), &json!({"type": "integer", "default": 1}));
-    assert_eq!(answer(list, 200)["items"], json!({"$ref": "#/components/schemas/PetOut"}));
+    assert_eq!(
+        schema_of(list, "page"),
+        &json!({"type": "integer", "default": 1})
+    );
+    assert_eq!(
+        answer(list, 200)["items"],
+        json!({"$ref": "#/components/schemas/PetOut"})
+    );
     let post = op(&found, "POST", "/pets/");
-    assert_eq!(body(post, "application/json"), &json!({"$ref": "#/components/schemas/PetIn"}));
+    assert_eq!(
+        body(post, "application/json"),
+        &json!({"$ref": "#/components/schemas/PetIn"})
+    );
     assert_eq!(statuses(post), [Some(201), Some(409), Some(422)]);
-    assert_eq!(answer(post, 422)["properties"]["message"], json!({"type": "string"}));
+    assert_eq!(
+        answer(post, 422)["properties"]["message"],
+        json!({"type": "string"})
+    );
     assert_eq!(schemes(post), [[Scheme::Bearer]]);
     assert_eq!(post.tags, ["New"]);
     let gone = op(&found, "DELETE", "/pets/{pet_id}");
     assert_eq!(statuses(gone), [Some(204), Some(404)]);
-    assert_eq!(answer(gone, 404)["properties"]["detail"], json!({"type": "object"}));
+    assert_eq!(
+        answer(gone, 404)["properties"]["detail"],
+        json!({"type": "object"})
+    );
     let pet = component(&found, "PetIn");
-    assert_eq!(pet["properties"]["name"], json!({"type": "string", "minLength": 1, "maxLength": 10}));
+    assert_eq!(
+        pet["properties"]["name"],
+        json!({"type": "string", "minLength": 1, "maxLength": 10})
+    );
 }
 
 #[test]
@@ -1331,30 +1462,47 @@ class Album:
     ]);
     assert_eq!(
         routes(&found),
-        ["GET /v2/albums", "GET /v2/albums/{id}", "GET /v2/songs", "POST /v2/songs", "PUT /v2/albums/{id}"]
+        [
+            "GET /v2/albums",
+            "GET /v2/albums/{id}",
+            "GET /v2/songs",
+            "POST /v2/songs",
+            "PUT /v2/albums/{id}"
+        ]
     );
     let list = op(&found, "GET", "/v2/songs");
     assert!(matches!(list.request, Request::None));
-    assert_eq!(schema_of(list, "page"), &json!({"type": "integer", "default": 1}));
+    assert_eq!(
+        schema_of(list, "page"),
+        &json!({"type": "integer", "default": 1})
+    );
     let post = op(&found, "POST", "/v2/songs");
-    assert_eq!(body(post, "application/json"), &json!({"$ref": "#/components/schemas/Song"}));
+    assert_eq!(
+        body(post, "application/json"),
+        &json!({"$ref": "#/components/schemas/Song"})
+    );
     assert_eq!(statuses(post), [Some(201)]);
     let song = component(&found, "Song");
     assert_eq!(song["required"], json!(["title"]));
-    assert_eq!(song["properties"]["title"], json!({"type": "string", "minLength": 1, "maxLength": 80}));
+    assert_eq!(
+        song["properties"]["title"],
+        json!({"type": "string", "minLength": 1, "maxLength": 80})
+    );
     let put = op(&found, "PUT", "/v2/albums/{id}");
     assert_eq!(statuses(put), [Some(200), Some(422)]);
     assert_eq!(answer(put, 422)["required"], json!(["status", "errors"]));
     let one = op(&found, "GET", "/v2/albums/{id}");
-    assert_eq!(answer(one, 200)["properties"]["id"], json!({"type": "string"}));
+    assert_eq!(
+        answer(one, 200)["properties"]["id"],
+        json!({"type": "string"})
+    );
 }
 
 #[test]
 fn webargs_by_decorator_and_parser() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from flask import Flask, jsonify
 from webargs import fields, validate
 from webargs.flaskparser import use_args, use_kwargs, parser
@@ -1377,16 +1525,21 @@ def change(nid):
     args = parser.parse({"text": fields.Str()}, location="form")
     return {"id": nid}
 "#,
-        ),
-    ]);
+    )]);
     let search = op(&found, "GET", "/search");
     assert_eq!(names(search, Place::Query), ["q", "size"]);
-    assert_eq!(schema_of(search, "size"), &json!({"type": "integer", "default": 10, "minimum": 1, "maximum": 50}));
+    assert_eq!(
+        schema_of(search, "size"),
+        &json!({"type": "integer", "default": 10, "minimum": 1, "maximum": 50})
+    );
     assert!(search.params[0].required);
     let add = op(&found, "POST", "/notes");
     assert_eq!(names(add, Place::Header), ["X-From"]);
     assert_eq!(body(add, "application/json")["required"], json!(["text"]));
-    assert_eq!(answer(add, 201)["properties"]["text"], json!({"type": "string"}));
+    assert_eq!(
+        answer(add, 201)["properties"]["text"],
+        json!({"type": "string"})
+    );
     let change = op(&found, "PUT", "/notes/{nid}");
     let form = body(change, "application/x-www-form-urlencoded");
     assert_eq!(form["properties"], json!({"text": {"type": "string"}}));
@@ -1402,10 +1555,7 @@ ROOT_URLCONF = "site1.urls"
 REST_FRAMEWORK = {"DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema"}
 "#,
         ),
-        (
-            "site1/__init__.py",
-            r#""#,
-        ),
+        ("site1/__init__.py", r#""#),
         (
             "site1/urls.py",
             r#"
@@ -1486,11 +1636,23 @@ def old_train(request):
     assert_eq!(schema_of(one, "wagons"), &json!({"type": "integer"}));
     assert_eq!(names(one, Place::Header), ["X-Line"]);
     assert_eq!(statuses(one), [Some(200), Some(404)]);
-    assert_eq!(answer(one, 200), &json!({"$ref": "#/components/schemas/TrainSerializer"}));
+    assert_eq!(
+        answer(one, 200),
+        &json!({"$ref": "#/components/schemas/TrainSerializer"})
+    );
     let made = op(&found, "POST", "/one/{pk}/");
-    assert_eq!(answer(made, 201), &json!({"$ref": "#/components/schemas/Made"}));
-    assert_eq!(component(&found, "Made")["properties"]["at"]["format"], json!("date-time"));
-    assert_eq!(op(&found, "GET", "/trains/").summary.as_deref(), Some("All trains"));
+    assert_eq!(
+        answer(made, 201),
+        &json!({"$ref": "#/components/schemas/Made"})
+    );
+    assert_eq!(
+        component(&found, "Made")["properties"]["at"]["format"],
+        json!("date-time")
+    );
+    assert_eq!(
+        op(&found, "GET", "/trains/").summary.as_deref(),
+        Some("All trains")
+    );
     let late = op(&found, "GET", "/trains/late/");
     assert_eq!(answer(late, 200)["type"], json!("array"));
     // drf-yasg
@@ -1498,17 +1660,22 @@ def old_train(request):
     assert_eq!(old.description.as_deref(), Some("Old way"));
     assert_eq!(schema_of(old, "dry"), &json!({"type": "boolean"}));
     // The id is only in what is answered.
-    assert_eq!(body(old, "application/json"), &json!({"$ref": "#/components/schemas/TrainSerializerRequest"}));
-    assert_eq!(answer(old, 200), &json!({"$ref": "#/components/schemas/TrainSerializer"}));
+    assert_eq!(
+        body(old, "application/json"),
+        &json!({"$ref": "#/components/schemas/TrainSerializerRequest"})
+    );
+    assert_eq!(
+        answer(old, 200),
+        &json!({"$ref": "#/components/schemas/TrainSerializer"})
+    );
     assert_eq!(statuses(old), [Some(200), Some(400)]);
 }
 
 #[test]
 fn aiohttp_apispec_schemas() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from aiohttp import web
 from aiohttp_apispec import docs, request_schema, response_schema, querystring_schema, json_schema, headers_schema, match_info_schema, setup_aiohttp_apispec, validation_middleware
 from marshmallow import Schema, fields
@@ -1544,28 +1711,41 @@ app.add_routes([web.get("/kites", fly), web.post("/kites", make), web.view("/kit
 setup_aiohttp_apispec(app=app, title="Kites", version="v1", url="/api/docs/swagger.json", swagger_path="/api/docs")
 web.run_app(app)
 "#,
-        ),
-    ]);
-    assert_eq!(routes(&found), ["GET /kites", "POST /kites", "PUT /kites/{id}"]);
+    )]);
+    assert_eq!(
+        routes(&found),
+        ["GET /kites", "POST /kites", "PUT /kites/{id}"]
+    );
     let fly = op(&found, "GET", "/kites");
     assert_eq!(fly.summary.as_deref(), Some("Fly"));
     assert_eq!(names(fly, Place::Query), ["limit"]);
     assert_eq!(names(fly, Place::Header), ["X-Wind"]);
-    assert_eq!(answer(fly, 200)["items"], json!({"$ref": "#/components/schemas/Made"}));
+    assert_eq!(
+        answer(fly, 200)["items"],
+        json!({"$ref": "#/components/schemas/Made"})
+    );
     let make = op(&found, "POST", "/kites");
-    assert_eq!(body(make, "application/json"), &json!({"$ref": "#/components/schemas/Kite"}));
-    assert_eq!(answer(make, 201), &json!({"$ref": "#/components/schemas/Made"}));
+    assert_eq!(
+        body(make, "application/json"),
+        &json!({"$ref": "#/components/schemas/Kite"})
+    );
+    assert_eq!(
+        answer(make, 201),
+        &json!({"$ref": "#/components/schemas/Made"})
+    );
     let put = op(&found, "PUT", "/kites/{id}");
     assert_eq!(schema_of(put, "id"), &json!({"type": "integer"}));
-    assert_eq!(body(put, "application/json"), &json!({"$ref": "#/components/schemas/Kite"}));
+    assert_eq!(
+        body(put, "application/json"),
+        &json!({"$ref": "#/components/schemas/Kite"})
+    );
 }
 
 #[test]
 fn sanic_ext_validation_and_openapi() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from dataclasses import dataclass
 from typing import Optional
 from sanic import Sanic, json
@@ -1604,25 +1784,29 @@ async def brew(request, body: Tea):
 async def secret(request):
     return json({})
 "#,
-        ),
-    ]);
+    )]);
     let list = op(&found, "GET", "/teas");
     assert_eq!(names(list, Place::Query), ["size", "word"]);
     assert_eq!(names(list, Place::Header), ["X-Shop"]);
     assert_eq!(list.summary.as_deref(), Some("All teas"));
-    assert_eq!(answer(list, 200), &json!({"$ref": "#/components/schemas/Tea"}));
+    assert_eq!(
+        answer(list, 200),
+        &json!({"$ref": "#/components/schemas/Tea"})
+    );
     let brew = op(&found, "POST", "/teas");
-    assert_eq!(body(brew, "application/json"), &json!({"$ref": "#/components/schemas/Tea"}));
+    assert_eq!(
+        body(brew, "application/json"),
+        &json!({"$ref": "#/components/schemas/Tea"})
+    );
     assert_eq!(statuses(brew), [Some(201)]);
     assert_eq!(schemes(op(&found, "GET", "/secret")), [[Scheme::Bearer]]);
 }
 
 #[test]
 fn ninja_extra_controllers() {
-    let found = read(&[
-        (
-            "app/urls.py",
-            r#"
+    let found = read(&[(
+        "app/urls.py",
+        r#"
 from django.urls import path
 from ninja_extra import NinjaExtraAPI, api_controller, http_get, http_post, http_delete, route, ControllerBase, status
 from ninja_extra.permissions import IsAuthenticated
@@ -1654,14 +1838,29 @@ api = NinjaExtraAPI(title="Cats")
 api.register_controllers(Cats)
 urlpatterns = [path("api/", api.urls)]
 "#,
-        ),
-    ]);
-    assert_eq!(routes(&found), ["DELETE /api/cats/{cat_id}", "GET /api/cats", "POST /api/cats"]);
+    )]);
+    assert_eq!(
+        routes(&found),
+        [
+            "DELETE /api/cats/{cat_id}",
+            "GET /api/cats",
+            "POST /api/cats"
+        ]
+    );
     let list = op(&found, "GET", "/api/cats");
-    assert_eq!(schema_of(list, "limit"), &json!({"type": "integer", "default": 5}));
-    assert_eq!(answer(list, 200)["items"], json!({"$ref": "#/components/schemas/CatOut"}));
+    assert_eq!(
+        schema_of(list, "limit"),
+        &json!({"type": "integer", "default": 5})
+    );
+    assert_eq!(
+        answer(list, 200)["items"],
+        json!({"$ref": "#/components/schemas/CatOut"})
+    );
     let add = op(&found, "POST", "/api/cats");
-    assert_eq!(body(add, "application/json"), &json!({"$ref": "#/components/schemas/Cat"}));
+    assert_eq!(
+        body(add, "application/json"),
+        &json!({"$ref": "#/components/schemas/Cat"})
+    );
     assert_eq!(statuses(add), [Some(201)]);
     assert_eq!(schemes(add), [[Scheme::Bearer]]);
     let gone = op(&found, "DELETE", "/api/cats/{cat_id}");
@@ -1671,10 +1870,9 @@ urlpatterns = [path("api/", api.urls)]
 
 #[test]
 fn flask_answers() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from http import HTTPStatus
 from flask import Flask, Response, make_response, jsonify, redirect, send_file, render_template, stream_with_context, url_for
 app = Flask(__name__)
@@ -1734,16 +1932,28 @@ def multi():
 def opt(page):
     return {"page": page}
 "#,
-        ),
-    ]);
+    )]);
     let mime = |path: &str, status: i64| {
-        let found = op(&found, "GET", path).replies.iter().find(|r| r.status == Some(status));
-        found.unwrap_or_else(|| panic!("{path}")).mime.clone().unwrap_or_default()
+        let found = op(&found, "GET", path)
+            .replies
+            .iter()
+            .find(|r| r.status == Some(status));
+        found
+            .unwrap_or_else(|| panic!("{path}"))
+            .mime
+            .clone()
+            .unwrap_or_default()
     };
     assert_eq!(mime("/text", 202), "text/plain");
     assert_eq!(mime("/list", 200), "application/json");
-    assert_eq!(answer(op(&found, "GET", "/list"), 200)["items"], json!({"type": "integer"}));
-    assert_eq!(answer(op(&found, "GET", "/enum"), 201)["properties"]["ok"], json!({"type": "boolean"}));
+    assert_eq!(
+        answer(op(&found, "GET", "/list"), 200)["items"],
+        json!({"type": "integer"})
+    );
+    assert_eq!(
+        answer(op(&found, "GET", "/enum"), 201)["properties"]["ok"],
+        json!({"type": "boolean"})
+    );
     assert!(op(&found, "GET", "/none").replies[0].schema.is_none());
     assert_eq!(mime("/made", 206), "application/json");
     assert_eq!(mime("/resp", 200), "text/csv");
@@ -1753,18 +1963,23 @@ def opt(page):
     assert_eq!(mime("/file", 200), "application/pdf");
     assert_eq!(statuses(op(&found, "POST", "/multi")), [Some(201)]);
     let one = op(&found, "GET", "/opt/{page}");
-    assert_eq!(schema_of(one, "page"), &json!({"type": "integer", "minimum": 1}));
+    assert_eq!(
+        schema_of(one, "page"),
+        &json!({"type": "integer", "minimum": 1})
+    );
     let without = op(&found, "GET", "/opt/");
     assert!(without.params.is_empty());
-    assert_eq!(answer(without, 200)["properties"]["page"], json!({"type": "integer"}));
+    assert_eq!(
+        answer(without, 200)["properties"]["page"],
+        json!({"type": "integer"})
+    );
 }
 
 #[test]
 fn aiohttp_resources_views_and_streams() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from aiohttp import web
 routes = web.RouteTableDef()
 
@@ -1811,8 +2026,7 @@ sub = web.Application()
 sub.router.add_view("/v2", V)
 app.add_subapp("/sub/", sub)
 "#,
-        ),
-    ]);
+    )]);
     assert_eq!(
         routes(&found),
         [
@@ -1829,23 +2043,31 @@ app.add_subapp("/sub/", sub)
         ]
     );
     let a = op(&found, "GET", "/a/{name}/{rest}");
-    assert_eq!(schema_of(a, "name"), &json!({"type": "string", "pattern": "^[a-z]+$"}));
+    assert_eq!(
+        schema_of(a, "name"),
+        &json!({"type": "string", "pattern": "^[a-z]+$"})
+    );
     assert_eq!(statuses(op(&found, "GET", "/b")), [Some(404)]);
     let c = op(&found, "ANY", "/c");
     assert_eq!(statuses(c), [Some(200), Some(201)]);
     assert_eq!(c.replies[1].mime.as_deref(), Some("text/html"));
-    assert_eq!(op(&found, "GET", "/d").replies[0].mime.as_deref(), Some("text/event-stream"));
+    assert_eq!(
+        op(&found, "GET", "/d").replies[0].mime.as_deref(),
+        Some("text/event-stream")
+    );
     assert_eq!(statuses(op(&found, "POST", "/e")), [Some(302)]);
-    let form = body(op(&found, "POST", "/sub/v2"), "application/x-www-form-urlencoded");
+    let form = body(
+        op(&found, "POST", "/sub/v2"),
+        "application/x-www-form-urlencoded",
+    );
     assert_eq!(form["required"], json!(["name"]));
 }
 
 #[test]
 fn falcon_answers_sinks_and_converters() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 import falcon
 import falcon.asgi
 from falcon import HTTP_201
@@ -1903,10 +2125,12 @@ app.add_route("/b2", B())
 app.add_sink(sink, prefix="/proxy")
 app.add_static_route("/files", "/srv/files")
 "#,
-        ),
-    ]);
+    )]);
     let get = op(&found, "GET", "/a/{a_id}");
-    assert_eq!(schema_of(get, "a_id"), &json!({"type": "integer", "minimum": 1}));
+    assert_eq!(
+        schema_of(get, "a_id"),
+        &json!({"type": "integer", "minimum": 1})
+    );
     // Falcon says JSON unless it is told otherwise.
     assert_eq!(get.replies[0].mime.as_deref(), Some("application/json"));
     let put = op(&found, "PUT", "/a/{a_id}");
@@ -1921,20 +2145,28 @@ app.add_static_route("/files", "/srv/files")
     let old = op(&found, "GET", "/b2");
     assert_eq!(old.replies[0].mime.as_deref(), Some("text/plain"));
     assert_eq!(statuses(op(&found, "POST", "/b2")), [Some(301)]);
-    assert_eq!(op(&found, "PUT", "/b2").replies[0].mime.as_deref(), Some("image/png"));
-    assert_eq!(answer(op(&found, "ANY", "/proxy/{path}"), 200)["type"], json!("object"));
+    assert_eq!(
+        op(&found, "PUT", "/b2").replies[0].mime.as_deref(),
+        Some("image/png")
+    );
+    assert_eq!(
+        answer(op(&found, "ANY", "/proxy/{path}"), 200)["type"],
+        json!("object")
+    );
     op(&found, "GET", "/files/{path}");
     let many = op(&found, "GET", "/b/{p}/{u}/{f}");
-    assert_eq!(schema_of(many, "u"), &json!({"type": "string", "format": "uuid"}));
+    assert_eq!(
+        schema_of(many, "u"),
+        &json!({"type": "string", "format": "uuid"})
+    );
     assert_eq!(schema_of(many, "f"), &json!({"type": "number"}));
 }
 
 #[test]
 fn litestar_transfer_objects() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from dataclasses import dataclass, field
 from typing import Annotated, List, Optional
 from litestar import Litestar, get, post, put, patch
@@ -1986,19 +2218,26 @@ async def change(shed_id: int, data: DTOData[Shed]) -> Shed:
 
 app = Litestar([add, all_sheds, change])
 "#,
-        ),
-    ]);
+    )]);
     let add = op(&found, "POST", "/sheds");
     let sent = body(add, "application/json");
     let names = |v: &serde_json::Value| -> Vec<String> {
-        v["properties"].as_object().unwrap().keys().cloned().collect()
+        v["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
     };
     // The key is read-only and note has a name of its own.
     assert_eq!(names(sent), ["owner", "remark", "shedName", "tags"]);
     assert_eq!(names(&sent["properties"]["tags"]["items"]), ["label"]);
     assert!(names(&sent["properties"]["owner"]).is_empty());
     let made = answer(add, 201);
-    assert_eq!(names(made), ["note", "owner", "shed_id", "shed_name", "tags"]);
+    assert_eq!(
+        names(made),
+        ["note", "owner", "shed_id", "shed_name", "tags"]
+    );
     // Two levels deep, and never the private field.
     assert_eq!(names(&made["properties"]["owner"]), ["full_name", "street"]);
     assert_eq!(answer(op(&found, "GET", "/sheds"), 200)["items"], *made);
@@ -2006,7 +2245,10 @@ app = Litestar([add, all_sheds, change])
     let sent = body(change, "application/json");
     assert_eq!(names(sent), ["note", "shed.name"]);
     assert!(sent.get("required").is_none());
-    assert_eq!(answer(change, 200), &json!({"$ref": "#/components/schemas/Shed"}));
+    assert_eq!(
+        answer(change, 200),
+        &json!({"$ref": "#/components/schemas/Shed"})
+    );
 }
 
 #[test]
@@ -2065,25 +2307,35 @@ urlpatterns = [path("lamps/", views.lamps), path("lamps/<int:pk>/", views.lamp),
     assert_eq!(lamps["properties"]["count"], json!({"type": "integer"}));
     let one = &lamps["properties"]["lamps"]["items"]["properties"];
     assert_eq!(one["id"], json!({"type": "integer"}));
-    assert_eq!(one["made"], json!({"type": "string", "format": "date", "nullable": true}));
+    assert_eq!(
+        one["made"],
+        json!({"type": "string", "format": "date", "nullable": true})
+    );
     assert_eq!(one["maker"], json!({"type": "string", "maxLength": 30}));
     let lamp = op(&found, "ANY", "/lamps/{pk}/");
     assert_eq!(statuses(lamp), [Some(200), Some(404)]);
-    assert_eq!(answer(lamp, 200)["properties"]["maker_id"], json!({"type": "integer"}));
+    assert_eq!(
+        answer(lamp, 200)["properties"]["maker_id"],
+        json!({"type": "integer"})
+    );
     let rows = answer(op(&found, "ANY", "/rows/"), 200);
     assert_eq!(rows["items"]["properties"]["lit"]["type"], json!("boolean"));
     assert!(rows["items"]["properties"].get("watts").is_none());
     let titles = answer(op(&found, "ANY", "/titles/"), 200);
-    assert_eq!(titles["properties"]["titles"]["items"]["type"], json!("string"));
-    assert!(crate::model::is_unknown_schema(&titles["properties"]["sum"]));
+    assert_eq!(
+        titles["properties"]["titles"]["items"]["type"],
+        json!("string")
+    );
+    assert!(crate::model::is_unknown_schema(
+        &titles["properties"]["sum"]
+    ));
 }
 
 #[test]
 fn rows_of_sqlalchemy_models() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from datetime import datetime
 from typing import Optional, List
 from flask import Flask, jsonify, abort
@@ -2159,29 +2411,45 @@ def pairs():
         one = session.execute(select(Room)).scalar_one_or_none()
         return {"pairs": out, "one": one.name}
 "#,
-        ),
-    ]);
+    )]);
     let rooms = answer(op(&found, "GET", "/rooms"), 200);
     let one = &rooms["items"]["properties"];
-    assert_eq!(one["since"], json!({"type": "string", "format": "date-time", "nullable": true}));
-    assert_eq!(one["beds"], json!({"type": "array", "items": {"type": "boolean"}}));
-    assert_eq!(answer(op(&found, "GET", "/rooms/{rid}"), 200)["properties"]["beds"], json!({"type": "integer"}));
+    assert_eq!(
+        one["since"],
+        json!({"type": "string", "format": "date-time", "nullable": true})
+    );
+    assert_eq!(
+        one["beds"],
+        json!({"type": "array", "items": {"type": "boolean"}})
+    );
+    assert_eq!(
+        answer(op(&found, "GET", "/rooms/{rid}"), 200)["properties"]["beds"],
+        json!({"type": "integer"})
+    );
     let old = answer(op(&found, "GET", "/old"), 200);
     assert_eq!(old["properties"]["n"], json!({"type": "integer"}));
     let guests = answer(op(&found, "GET", "/guests"), 200);
-    assert_eq!(guests["items"]["properties"]["mail"], json!({"type": "string", "maxLength": 50}));
-    assert_eq!(statuses(op(&found, "GET", "/guests/{gid}")), [Some(200), Some(404)]);
+    assert_eq!(
+        guests["items"]["properties"]["mail"],
+        json!({"type": "string", "maxLength": 50})
+    );
+    assert_eq!(
+        statuses(op(&found, "GET", "/guests/{gid}")),
+        [Some(200), Some(404)]
+    );
     let pairs = answer(op(&found, "GET", "/pairs"), 200);
     let pair = &pairs["properties"]["pairs"]["items"]["properties"];
-    assert_eq!(pair, &json!({"name": {"type": "string"}, "wide": {"type": "boolean"}}));
+    assert_eq!(
+        pair,
+        &json!({"name": {"type": "string"}, "wide": {"type": "boolean"}})
+    );
 }
 
 #[test]
 fn rows_of_tortoise_and_peewee_models() {
-    let found = read(&[
-        (
-            "app.py",
-            r#"
+    let found = read(&[(
+        "app.py",
+        r#"
 from fastapi import FastAPI
 from tortoise import fields, models
 from tortoise.contrib.pydantic import pydantic_model_creator
@@ -2224,15 +2492,47 @@ def dock():
     d = Dock.get_by_id(1)
     return {"id": d.id, "title": d.title}
 "#,
-        ),
-    ]);
+    )]);
     let ships = answer(op(&found, "GET", "/ships"), 200);
     let ship = &ships["items"]["properties"];
     assert_eq!(ship["id"], json!({"type": "integer"}));
-    assert_eq!(ship["built"], json!({"type": "string", "format": "date-time"}));
+    assert_eq!(
+        ship["built"],
+        json!({"type": "string", "format": "date-time"})
+    );
     // The model is made at run time.
-    assert!(crate::model::is_unknown_schema(answer(op(&found, "GET", "/out"), 200)));
+    assert!(crate::model::is_unknown_schema(answer(
+        op(&found, "GET", "/out"),
+        200
+    )));
     let docks = answer(op(&found, "GET", "/docks"), 200);
-    assert_eq!(docks["items"]["properties"]["size"], json!({"type": "integer", "nullable": true}));
-    assert_eq!(answer(op(&found, "GET", "/dock"), 200)["properties"]["id"], json!({"type": "integer"}));
+    assert_eq!(
+        docks["items"]["properties"]["size"],
+        json!({"type": "integer", "nullable": true})
+    );
+    assert_eq!(
+        answer(op(&found, "GET", "/dock"), 200)["properties"]["id"],
+        json!({"type": "integer"})
+    );
+}
+
+/// Two routes on one line: the one that was read does not answer for the other.
+#[test]
+fn an_unknown_path_beside_a_known_one() {
+    let found = read(&[
+        ("requirements.txt", "django"),
+        (
+            "garden/urls.py",
+            r#"
+import os
+from django.http import JsonResponse
+from django.urls import path
+def beds(request): return JsonResponse({})
+urlpatterns = [path(os.environ["P"], beds), path("ok/", beds)]
+"#,
+        ),
+        ("garden/settings.py", "ROOT_URLCONF = 'garden.urls'\n"),
+    ]);
+    assert!(found.ops.iter().any(|o| o.path == "/ok/"));
+    assert_eq!(reasons(&found), ["The path is only known at run time."]);
 }

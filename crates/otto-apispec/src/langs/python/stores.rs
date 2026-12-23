@@ -11,7 +11,7 @@ use super::ops::rules_of;
 use super::types::generic_of;
 use crate::langs::script::graph::{flatten, Router};
 use crate::langs::script::value::{Scope, Val};
-use crate::model::{is_unknown_schema, object_schema};
+use crate::model::{is_unknown_schema, object_schema, Op};
 
 /// Applications with more routes than this are looked at once only.
 const MOST_ROUTES: usize = 1_500;
@@ -37,6 +37,8 @@ pub(super) struct Stores {
     touched: Vec<Touched>,
     /// The first look is going on.
     learning: bool,
+    /// It showed something that the operations described so far do not have.
+    news: bool,
 }
 
 fn is_empty(val: &Val) -> bool {
@@ -49,11 +51,17 @@ fn is_empty(val: &Val) -> bool {
 
 /// Whether a schema says more than "a list" or "an object".
 fn says_more(schema: &Value) -> bool {
-    let inner = schema.get("items").or_else(|| schema.get("additionalProperties"));
+    let inner = schema
+        .get("items")
+        .or_else(|| schema.get("additionalProperties"));
     inner.is_some_and(|i| {
-        i.get("$ref").is_some() || i.get("properties").is_some() || i.get("items").is_some()
+        i.get("$ref").is_some()
+            || i.get("properties").is_some()
+            || i.get("items").is_some()
             || i.get("anyOf").is_some()
-            || i.get("type").and_then(Value::as_str).is_some_and(|t| !matches!(t, "object" | "array"))
+            || i.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !matches!(t, "object" | "array"))
     })
 }
 
@@ -101,9 +109,19 @@ impl Py {
         if !self.following() || !is_empty(&val) {
             return val;
         }
+        let mut again = false;
         let known = {
             let stores = self.stores.borrow();
-            if stores.learning && stores.touched.iter().any(|t| t.val.address() == val.address()) {
+            if stores.learning
+                && stores
+                    .touched
+                    .iter()
+                    .any(|t| t.val.address() == val.address())
+            {
+                again = stores
+                    .typed
+                    .iter()
+                    .any(|(v, _)| v.address() == val.address());
                 None
             } else {
                 stores
@@ -113,6 +131,7 @@ impl Py {
                     .map(|(_, schema)| schema.clone())
             }
         };
+        self.stores.borrow_mut().news |= again;
         known.map_or(val, Val::shaped)
     }
 
@@ -122,11 +141,18 @@ impl Py {
             return;
         }
         let learning = self.stores.borrow().learning;
-        let added = item
-            .filter(|_| learning)
-            .map(|item| (key.filter(|k| !is_number(k)).map(str::to_owned), self.schema_of(item)));
+        let added = item.filter(|_| learning).map(|item| {
+            (
+                key.filter(|k| !is_number(k)).map(str::to_owned),
+                self.schema_of(item),
+            )
+        });
         let mut stores = self.stores.borrow_mut();
-        let at = match stores.touched.iter().position(|t| t.val.address() == val.address()) {
+        let at = match stores
+            .touched
+            .iter()
+            .position(|t| t.val.address() == val.address())
+        {
             Some(at) => at,
             None => {
                 let before = match val {
@@ -170,7 +196,11 @@ impl Py {
             let list = matches!(one.val, Val::List(_));
             let named = !list && one.added.iter().all(|(key, _)| key.is_some());
             let schema = if named {
-                let fields = one.added.into_iter().map(|(k, s)| (k.unwrap_or_default(), s)).collect();
+                let fields = one
+                    .added
+                    .into_iter()
+                    .map(|(k, s)| (k.unwrap_or_default(), s))
+                    .collect();
                 object_schema(fields, Vec::new())
             } else {
                 let inner = one_of(one.added.into_iter().map(|(_, s)| s).collect());
@@ -183,31 +213,44 @@ impl Py {
                     json!({"type": "object", "additionalProperties": inner})
                 }
             };
-            match stores.typed.iter().position(|(v, _)| v.address() == one.val.address()) {
+            stores.news = true;
+            match stores
+                .typed
+                .iter()
+                .position(|(v, _)| v.address() == one.val.address())
+            {
                 Some(at) => merge(&mut stores.typed[at].1, schema),
                 None => stores.typed.push((one.val, schema)),
             }
         }
     }
 
-    /// Follow every handler once only to see what it puts where.
-    pub fn learn_stores(&self, roots: &[Rc<Router>]) {
-        let flats: Vec<_> = roots.iter().flat_map(|r| flatten(r, &rules_of(r.framework))).collect();
-        if flats.len() > MOST_ROUTES {
-            return;
+    /// Follow every handler to see what it puts where. Gives the operations of
+    /// each application if that did not change what any of them says.
+    pub fn learn_stores(&self, roots: &[Rc<Router>]) -> Option<Vec<Vec<Op>>> {
+        let count: usize = roots
+            .iter()
+            .map(|r| flatten(r, &rules_of(r.framework)).len())
+            .sum();
+        if count > MOST_ROUTES {
+            return None;
         }
         let needs = self.needs.borrow().len();
         let notes = self.notes.borrow().clone();
         let defaults = self.defaults.borrow().clone();
         self.stores.borrow_mut().learning = true;
-        for flat in &flats {
-            self.describe(flat);
-        }
+        let ops: Vec<Vec<Op>> = roots.iter().map(|r| self.routes_of(r)).collect();
         self.stores.borrow_mut().learning = false;
+        if !self.stores.borrow().news {
+            return Some(ops);
+        }
+        // What was remembered of calls does not have it yet.
+        self.forget();
         // All of this is said again when the operations are described.
         self.needs.borrow_mut().truncate(needs);
         *self.notes.borrow_mut() = notes;
         *self.defaults.borrow_mut() = defaults;
+        None
     }
 }
 

@@ -1,7 +1,7 @@
 // Every router keeps its layers with the full path; mounted applications are asked in the same way.
 import { readFileSync } from 'node:fs';
 
-import { httpCall, openApiPaths, writeTruth } from './truth_tool.mjs';
+import { httpCall, openApiPaths, regexPath, writeTruth } from './truth_tool.mjs';
 
 const { createApp } = await import('./src/app.js');
 const pkg = (name) => JSON.parse(readFileSync(`node_modules/${name}/package.json`)).version;
@@ -24,7 +24,9 @@ function* rows(middleware, prefix = '') {
             const raw = layer.path;
             const auto = method === 'HEAD' && layer.methods.includes('GET');
             if (raw instanceof RegExp) {
-              yield { method, path: String(raw), raw_path: String(raw), kind: auto ? 'implicit' : 'regex', parameters: [] };
+              const plain = regexPath(raw);
+              if (plain) yield { method, raw_path: String(raw), ...plain, path: prefix + plain.path, ...(auto ? { kind: 'implicit' } : {}) };
+              else yield { method, path: String(raw), raw_path: String(raw), kind: auto ? 'implicit' : 'regex', parameters: [] };
               continue;
             }
             const full = (prefix + raw).replace(/(.)\/$/, '$1');

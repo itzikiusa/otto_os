@@ -350,7 +350,7 @@ impl Schemas {
         if depth > MAX_DEPTH {
             return;
         }
-        for (field, embedded) in interp.repo.struct_fields(body, binds) {
+        for (field, embedded) in interp.repo.struct_fields(body, binds).iter().cloned() {
             if skip.contains(&field.go_name) {
                 continue;
             }
@@ -508,6 +508,7 @@ impl Schemas {
     }
 
     fn value(&mut self, interp: &mut Interp, val: &Val, form: Form, depth: u8) -> Value {
+        let val = &val.real();
         if depth > MAX_DEPTH {
             return unknown_schema();
         }
@@ -626,6 +627,7 @@ impl Schemas {
 
     /// Whether a field's value is known better than its declared type.
     fn tells_more(&self, interp: &Interp, val: &Val, declared: &Ty, depth: u8) -> bool {
+        let val = &val.real();
         if depth > 6 {
             return false;
         }

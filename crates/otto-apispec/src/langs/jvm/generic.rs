@@ -17,6 +17,7 @@ const NAME: &str = "generic";
 /// Frameworks that are read elsewhere. What they leave out is not a route.
 const KNOWN: &[&str] = &[
     "com.hexagontk",
+    "com.hexagonkt",
     "io.dropwizard",
     "io.helidon",
     "io.javalin",
@@ -206,7 +207,7 @@ fn added_servlet(calls: &mut Calls<'_, '_, '_>, c: &Call) {
                 _ => return,
             };
             if out.is_none() {
-                out = calls.vm.prog.find_class(&ty.name, &calls.scope);
+                out = calls.vm.prog.type_class(ty, &calls.scope);
             }
         });
         out
@@ -230,7 +231,7 @@ fn compared(calls: &Calls<'_, '_, '_>, handler: &Expr) -> Vec<String> {
     visit_expr(handler, &mut look);
     let prog = calls.vm.prog;
     let class = match &*handler.ex {
-        Ex::New(n) => prog.find_class(&n.ty.name, &calls.scope),
+        Ex::New(n) => prog.type_class(&n.ty, &calls.scope),
         _ => None,
     };
     let func = match &*handler.ex {

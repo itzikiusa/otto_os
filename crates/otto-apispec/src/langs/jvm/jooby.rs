@@ -148,7 +148,7 @@ impl Dialect for Jooby {
         frame: &Frame,
         to: &Target,
         val: &Val,
-        _line: u32,
+        line: u32,
     ) -> bool {
         let Target::Member(on, name) = to else {
             return false;
@@ -171,6 +171,10 @@ impl Dialect for Jooby {
                     w.nodes[id].prefix.clone_from(path);
                     true
                 }
+                (Some(_), _) => {
+                    w.open_front(&frame.file(), line, "contextPath");
+                    true
+                }
                 _ => false,
             },
             _ => false,
@@ -178,7 +182,8 @@ impl Dialect for Jooby {
     }
 
     fn call(&self, w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>) -> Option<Val> {
-        if matches!(c.name, "runApp" | "createApp") && c.args.len() > 1 {
+        let old = c.name == "run" && frame.scope.unit.imports_from("org.jooby");
+        if (old || matches!(c.name, "runApp" | "createApp")) && c.args.len() > 1 {
             return run_app(w, vm, c);
         }
         if let Some(Val::Host(CTX, _)) = c.recv {
@@ -229,7 +234,22 @@ fn app(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -
             let child = w.below(id, Some(String::new()));
             inside(w, vm, frame, &block?, child);
         }
+        // Jooby 1: `use(Orders.class)` takes a class with annotated methods.
+        "use" if c.args.len() == 1 && resource(vm, c.arg(0)).is_some() => {
+            mvc::add_class(w, vm, &resource(vm, c.arg(0))?, id);
+        }
         "mount" | "use" | "install" => mount(w, vm, c, id),
+        // `require<Orders>()`, `require(Orders.class)`
+        "require" => {
+            let ty = c.given_type()?;
+            return vm
+                .prog
+                .class(&ty.name)
+                .is_some()
+                .then(|| vm.instance(w, &ty));
+        }
+        // A function of the program with this name says what to add.
+        "mvc" if c.args.is_empty() => return None,
         "mvc" => {
             for v in c.args.iter().flat_map(|(_, v)| v.items()) {
                 let ty = match &v {
@@ -243,7 +263,7 @@ fn app(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -
                     .prog
                     .class(&ty.name)
                     .cloned()
-                    .or_else(|| vm.prog.find_class(&ty.name, &frame.scope));
+                    .or_else(|| vm.prog.type_class(&ty, &frame.scope));
                 match class {
                     Some(class) => mvc::add_class(w, vm, &class, id),
                     None => {
@@ -258,7 +278,10 @@ fn app(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -
                 }
             }
         }
-        "setContextPath" => w.nodes[id].prefix = c.str(0)?.to_owned(),
+        "setContextPath" => match c.arg(0) {
+            Some(Val::Str(path)) => w.nodes[id].prefix.clone_from(path),
+            _ => w.open_front(&frame.file(), c.line, c.name),
+        },
         "before" => {
             let (reading, _) = w.handle(vm, &block?, on(frame), vec![(None, Val::Host(CTX, 0))]);
             let guard = Guard::read(reading, None);
@@ -329,6 +352,18 @@ fn app(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, id: usize) -
     me
 }
 
+/// The class with annotated methods that a value names.
+fn resource(vm: &Vm<'_>, val: Option<&Val>) -> Option<Rc<Class>> {
+    let ty = match val? {
+        Val::Type(t) | Val::Typed(t) => t,
+        Val::Obj(o) => &o.ty,
+        _ => return None,
+    };
+    let class = vm.prog.class(&ty.name)?;
+    let plain = vm.prog.ancestor(class, PARENTS).is_none();
+    (plain && mvc::has_routes(class)).then(|| Rc::clone(class))
+}
+
 fn on(frame: &Frame) -> Option<Val> {
     receiver(frame, Val::Host(CTX, 0))
 }
@@ -364,8 +399,10 @@ fn inside(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, block: &Val, node: usize)
 fn mount(w: &mut Web<'_>, vm: &Vm<'_>, c: &CallIn<'_>, id: usize) {
     let prefix = match c.arg(0) {
         Some(Val::Str(s)) => Some(s.clone()),
-        Some(Val::Typed(t)) if t.simple() == "String" => None,
-        _ => Some(String::new()),
+        // `mount(app)`, and one with a condition in front.
+        Some(Val::Fn(_)) => Some(String::new()),
+        _ if c.args.len() < 2 => Some(String::new()),
+        _ => None,
     };
     let Some(what) = c.last() else { return };
     // `install(::OrdersApp)`, `install(OrdersApp::new)`

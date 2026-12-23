@@ -35,7 +35,13 @@ const ACTIONS: &[(&str, &[&str], bool, &str)] = &[
 
 impl Js {
     /// Calls on the services Adonis exports.
-    pub fn adonis_static(&self, pkg: &str, name: &str, args: &[Val], at: Option<&Nd>) -> Option<Val> {
+    pub fn adonis_static(
+        &self,
+        pkg: &str,
+        name: &str,
+        args: &[Val],
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         if pkg == "%adonis" {
             // middleware.auth({ guards: ['api'] })
             let word = name.strip_prefix("named.")?;
@@ -104,11 +110,24 @@ impl Js {
     fn adonis_child(&self, router: &Rc<Router>, at: Option<&Nd>) -> Rc<Router> {
         let child = self.new_router("adonis", false, None, at);
         let parent = self.adonis_open(router);
-        self.mount(&parent, Ok(String::new()), Rc::clone(&child), Vec::new(), None, at);
+        self.mount(
+            &parent,
+            Ok(String::new()),
+            Rc::clone(&child),
+            Vec::new(),
+            None,
+            at,
+        );
         child
     }
 
-    pub fn adonis_call(&self, router: &Rc<Router>, name: &str, args: Vec<Val>, at: Option<&Nd>) -> Val {
+    pub fn adonis_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         self.registered(at);
         // Whatever a route, a group or a resource is refined with.
@@ -545,7 +564,10 @@ impl Js {
                         Some(self.call_val(&cast, vec![text], None))
                     }
                     // The matchers that come with the router.
-                    None => rule.as_sym().and_then(|s| s.ty.as_ref()).map(|_| rule.clone()),
+                    None => rule
+                        .as_sym()
+                        .and_then(|s| s.ty.as_ref())
+                        .map(|_| rule.clone()),
                 };
                 if let Some(cast) = cast {
                     let mut shared = self.shared.borrow_mut();

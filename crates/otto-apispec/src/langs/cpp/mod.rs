@@ -7,6 +7,7 @@ mod host;
 mod items;
 mod schema;
 mod shapes;
+mod table;
 #[cfg(test)]
 mod tests;
 mod userver;
@@ -26,13 +27,33 @@ use super::tokens::out::{
     reply, status_code, template, text, unread, Login, Sink, Style, FORM, JSON, TEXT,
 };
 use super::tokens::scan::{fill, Scan};
-use super::tokens::syn::{walk_all, Func, Kind, Prm, Program, Ty, E};
+use super::tokens::syn::{walk_all, Func, Kind, Prm, Program, Ty, E, X};
 use super::tokens::types::ty;
 use super::tokens::value::{Rec, V};
 use super::{Found, LanguageReader, RepoFiles};
 use crate::model::{self, Auth, Op, Place, Request};
 
-const EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h", "ipp", "inl", "c"];
+const EXTENSIONS: &[&str] = &[
+    "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h", "ipp", "inl", "c",
+];
+
+/// Words of a source that show which framework it uses.
+const USED: &[(&str, &str)] = &[
+    ("crow", "Crow"),
+    ("drogon", "Drogon"),
+    ("oatpp", "oat++"),
+    ("Pistache", "Pistache"),
+    ("restinio", "RESTinio"),
+    ("http_listener", "C++ REST SDK"),
+    ("HTTPRequestHandlerFactory", "POCO"),
+    ("userver", "userver"),
+    ("http_api", "Lithium"),
+    ("restbed", "Restbed"),
+    ("mg_http_listen", "Mongoose"),
+    ("evhttp_new", "libevent"),
+    ("MHD_start_daemon", "libmicrohttpd"),
+    ("uWS", "uWebSockets"),
+];
 
 pub(crate) struct CppReader;
 
@@ -54,17 +75,38 @@ impl LanguageReader for CppReader {
                 }
             }
         }
-        let configs = userver::configs(&repo.sources(&["yaml", "yml"]), &|rel| repo.text(rel));
+        let mut yaml = repo.sources(&["yaml", "yml"]);
+        yaml.extend(
+            repo.paths()
+                .filter(|r| r.ends_with(".yaml.in") || r.ends_with(".yml.in")),
+        );
+        let configs = userver::configs(&yaml, &|rel| repo.text(rel));
         read_program(&p, &configs)
     }
 }
 
 /// Whether a file belongs to the project rather than to a library kept in it.
 fn own(rel: &str) -> bool {
-    let library = ["third_party", "thirdparty", "3rdparty", "external", "extern", "deps", "_deps"];
+    let library = [
+        "third_party",
+        "thirdparty",
+        "3rdparty",
+        "external",
+        "extern",
+        "deps",
+        "_deps",
+    ];
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let single = ["httplib.h", "crow_all.h", "json.hpp", "mongoose.c", "mongoose.h", "sqlite3.c"];
-    !rel.split('/').any(|d| library.contains(&d) || d.starts_with("cmake-build"))
+    let single = [
+        "httplib.h",
+        "crow_all.h",
+        "json.hpp",
+        "mongoose.c",
+        "mongoose.h",
+        "sqlite3.c",
+    ];
+    !rel.split('/')
+        .any(|d| library.contains(&d) || d.starts_with("cmake-build"))
         && !single.contains(&name)
 }
 
@@ -106,8 +148,17 @@ pub(crate) fn read_program(p: &Program, configs: &[userver::Config]) -> Found {
         p.uses(
             file,
             &[
-                "crow", "drogon", "oatpp", "Pistache", "httplib", "restinio", "http_listener",
-                "Poco", "userver", "li", "curl_easy_init",
+                "crow",
+                "drogon",
+                "oatpp",
+                "Pistache",
+                "httplib",
+                "restinio",
+                "http_listener",
+                "Poco",
+                "userver",
+                "li",
+                "curl_easy_init",
             ],
         )
     };
@@ -124,6 +175,7 @@ pub(crate) fn read_program(p: &Program, configs: &[userver::Config]) -> Found {
         }
         sink.add(&op, &raw.methods);
     }
+    sink.nothing(USED);
     sink.found
 }
 
@@ -226,6 +278,10 @@ fn operation(sink: &mut Sink<'_>, hit: &Hit) {
             );
         }
     }
+    // A listener is often given a function for every method there is.
+    if hit.fw == "cpprestsdk" && func.is_some_and(|f| table::only_refuses(f)) {
+        return;
+    }
     let marks = marks(&whole, hit.fw, func.map(|f| &**f));
     let mut op = start(sink, hit.fw, route.file, route.line, &marks.path);
     if hit.loose {
@@ -291,7 +347,19 @@ fn operation(sink: &mut Sink<'_>, hit: &Hit) {
 fn split_path(sink: &mut Sink<'_>, f: &Rc<Func>, whole: &str, hit: &Hit) -> bool {
     let route = &hit.route;
     let mut all: Vec<(String, Op)> = Vec::new();
+    let answers = |body: &[X]| {
+        let mut hit = false;
+        walk_all(body, &mut |x| {
+            hit |= matches!(&x.e, E::Dot(Some(_), name, _) if &**name == "reply");
+        });
+        hit
+    };
+    let own = answers(&f.body());
     for shape in shapes::shapes(sink.p, f) {
+        // The request stays without an answer.
+        if own && !answers(&shape.body) {
+            continue;
+        }
         let mut own = Func::new(Dialect::Cpp, f.file, f.line, &f.name);
         own.owner.clone_from(&f.owner);
         own.params.clone_from(&f.params);
@@ -308,9 +376,20 @@ fn split_path(sink: &mut Sink<'_>, f: &Rc<Func>, whole: &str, hit: &Hit) -> bool
         }
         let mut op = start(sink, hit.fw, route.file, route.line, &path);
         op.handler = f.title();
-        details(sink, &mut op, &Rc::new(own), hit.fw, &route.methods, Vec::new());
+        details(
+            sink,
+            &mut op,
+            &Rc::new(own),
+            hit.fw,
+            &route.methods,
+            Vec::new(),
+        );
         // The handler says itself that there is nothing at such a path.
-        if op.replies.iter().all(|r| r.status.is_some_and(|s| s >= 400)) {
+        if op
+            .replies
+            .iter()
+            .all(|r| r.status.is_some_and(|s| s >= 400))
+        {
             continue;
         }
         all.push((what, op));
@@ -329,7 +408,12 @@ fn mentions(toks: &[Tok], words: &[&str]) -> bool {
 /// Routes whose code is in the framework itself.
 fn library(sink: &mut Sink<'_>, op: &mut Op, title: &str, hit: &Hit) {
     op.handler = title.to_owned();
-    let id = || model::object_schema(vec![("id".to_owned(), json!({"type": "integer"}))], vec!["id".to_owned()]);
+    let id = || {
+        model::object_schema(
+            vec![("id".to_owned(), json!({"type": "integer"}))],
+            vec!["id".to_owned()],
+        )
+    };
     match title {
         "Files" => {
             op.handler = String::new();
@@ -342,7 +426,10 @@ fn library(sink: &mut Sink<'_>, op: &mut Op, title: &str, hit: &Hit) {
         }
         "crud.find_by_id" => {
             op.request = super::tokens::out::body(FORM, id());
-            op.replies = vec![reply(200, JSON, model::unknown_schema()), reply(404, TEXT, text())];
+            op.replies = vec![
+                reply(200, JSON, model::unknown_schema()),
+                reply(404, TEXT, text()),
+            ];
         }
         "crud.create" => {
             op.request = super::tokens::out::body(FORM, model::unknown_schema());
@@ -384,7 +471,9 @@ fn data(f: &Func) -> Vec<&Prm> {
         .params
         .iter()
         .rposition(|p| {
-            carries(&p.ty) || p.ty.is(&["function", "fn"]) || (p.ty.is(&["auto"]) && p.name() == "req")
+            carries(&p.ty)
+                || p.ty.is(&["function", "fn"])
+                || (p.ty.is(&["auto"]) && p.name() == "req")
         })
         .map_or(0, |i| i + 1);
     f.params[from..].iter().collect()
@@ -434,7 +523,10 @@ fn marks(path: &str, fw: &str, f: Option<&Func>) -> Marks {
             let names = placeholders(&whole);
             let unnamed: Vec<&String> = names
                 .iter()
-                .filter(|n| n.strip_prefix("param").is_some_and(|r| r.parse::<u32>().is_ok()))
+                .filter(|n| {
+                    n.strip_prefix("param")
+                        .is_some_and(|r| r.parse::<u32>().is_ok())
+                })
                 .collect();
             for (i, old) in unnamed.into_iter().enumerate() {
                 let named = name_of(i);
@@ -495,9 +587,15 @@ fn inputs(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit, marks: &Mar
         } else {
             sink.schema(&prm.ty, f.file)
         };
-        let known = op.params.iter().any(|q| q.place == *place && q.name == *name);
+        let known = op
+            .params
+            .iter()
+            .any(|q| q.place == *place && q.name == *name);
         if !known || !model::is_unknown_schema(&schema) {
-            add_param(&mut op.params, param(*place, name, schema, *place == Place::Path));
+            add_param(
+                &mut op.params,
+                param(*place, name, schema, *place == Place::Path),
+            );
         }
     }
     match hit.fw {
@@ -515,7 +613,10 @@ fn inputs(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit, marks: &Mar
             let more: Vec<Ty> = first
                 .into_iter()
                 .chain(more)
-                .filter(|t| p.decl(&t.name, f.file).is_some_and(|d| d.kind == Kind::Struct))
+                .filter(|t| {
+                    p.decl(&t.name, f.file)
+                        .is_some_and(|d| d.kind == Kind::Struct)
+                })
                 .cloned()
                 .collect();
             for ty in more {
@@ -565,7 +666,10 @@ fn endpoint(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
             continue;
         };
         let inner = split(g.kids(), ",");
-        let of = inner.first().map(|t| ty(Dialect::Cpp, t)).unwrap_or_default();
+        let of = inner
+            .first()
+            .map(|t| ty(Dialect::Cpp, t))
+            .unwrap_or_default();
         let name = inner.get(1).and_then(|t| t.first()?.id()).unwrap_or("");
         let shown = inner.get(2).and_then(|t| t.first()?.text()).unwrap_or(name);
         let place = match kind {
@@ -673,7 +777,10 @@ fn described(sink: &mut Sink<'_>, op: &mut Op, r: &Rec) {
         } else {
             Place::Query
         };
-        add_param(&mut op.params, param(place, &name, schema, place == Place::Path));
+        add_param(
+            &mut op.params,
+            param(place, &name, schema, place == Place::Path),
+        );
     }
     let known: Vec<i64> = r
         .get("responses")
@@ -709,7 +816,9 @@ fn info(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
                 let E::Dot(_, field, _) = &to.e else { return };
                 match (&**field, &v.e) {
                     ("summary", E::Str(s)) => op.summary = Some(s.to_string()),
-                    ("description", E::Str(s)) if to.path().is_some_and(|p| p == "info.description") => {
+                    ("description", E::Str(s))
+                        if to.path().is_some_and(|p| p == "info.description") =>
+                    {
                         op.description = Some(s.to_string());
                     }
                     _ => {}
@@ -746,7 +855,8 @@ fn info(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>, hit: &Hit) {
                             None => empty(code),
                         };
                         // The description goes before what the body showed.
-                        op.replies.retain(|r| r.status != Some(code) && r.status.is_some());
+                        op.replies
+                            .retain(|r| r.status != Some(code) && r.status.is_some());
                         op.replies.push(new);
                     }
                     "addSecurityRequirement" if matches!(op.auth, Auth::None) => {

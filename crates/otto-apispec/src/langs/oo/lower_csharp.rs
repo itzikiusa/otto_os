@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::ir::*;
 use super::lower_java::{dotted, parts};
+use super::room::Level;
 use super::text::{dedent, unescape};
 use crate::ast::{self, Lang, Nd};
 use crate::text::split_top_level;
@@ -55,6 +56,9 @@ struct Body {
 
 impl Low {
     fn items(&mut self, node: &Nd) {
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
+        };
         for kid in parts(node) {
             match kid.kind() {
                 "using_directive" => {
@@ -119,6 +123,9 @@ impl Low {
             "enum_declaration" => Kind::Enum,
             _ => return,
         };
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
+        };
         let (annos, mods) = self.modifiers(node);
         let name = node.field_text("name");
         let fq = match outer {
@@ -126,6 +133,8 @@ impl Low {
             None if self.pkg.is_empty() => name.clone(),
             None => format!("{}.{name}", self.pkg),
         };
+        let generics = generics(node);
+        let fq = identity(fq, generics.len());
         let mut body = Body::default();
         let mut parents = Vec::new();
         if let Some(list) = node.kid("base_list") {
@@ -172,6 +181,7 @@ impl Low {
                 doc: None,
                 owner: Some(fq.clone()),
                 file: Rc::clone(&self.file),
+                chain: None,
             }));
         }
         if let Some(members) = node.field("body").or_else(|| node.kid("declaration_list")) {
@@ -184,7 +194,7 @@ impl Low {
             outer: outer.map(str::to_owned),
             kind,
             tongue: Tongue::CSharp,
-            generics: generics(node),
+            generics,
             parents,
             super_args: body.super_args,
             annos,
@@ -201,6 +211,9 @@ impl Low {
     }
 
     fn members(&mut self, node: &Nd, fq: &str, kind: Kind, out: &mut Body) {
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
+        };
         for member in parts(node) {
             match member.kind() {
                 "field_declaration" => {
@@ -266,14 +279,18 @@ impl Low {
                     out.methods.push(Rc::new(func));
                 }
                 "constructor_declaration" => {
+                    let mut func = self.func(&member, Some(fq));
                     if let Some(init) = member.kid("constructor_initializer") {
-                        if init.has_token("base") {
-                            if let Some(args) = init.kid("argument_list") {
-                                out.super_args = self.args(&args);
+                        if let Some(args) = init.kid("argument_list") {
+                            let args = self.args(&args);
+                            if init.has_token("base") {
+                                out.super_args.clone_from(&args);
+                                func.chain = Some(Chain::Parent(args));
+                            } else {
+                                func.chain = Some(Chain::Own(args));
                             }
                         }
                     }
-                    let func = self.func(&member, Some(fq));
                     out.ctors.push(Rc::new(func));
                 }
                 "enum_member_declaration" => {
@@ -357,6 +374,7 @@ impl Low {
             doc: summary(node),
             owner: owner.map(str::to_owned),
             file: Rc::clone(&self.file),
+            chain: None,
         }
     }
 
@@ -478,6 +496,11 @@ impl Low {
             .filter(|k| k.is("variable_declarator"))
         {
             let value = declared_value(&v).map(|e| self.expr(&e));
+            // `var (path, handler) = Route();`
+            if let (Some(parts), Some(value)) = (v.kid("tuple_pattern"), &value) {
+                out.push(Stmt::Unpack(names_in(&parts), value.clone()));
+                continue;
+            }
             out.push(Stmt::Let {
                 name: v.field_text("name"),
                 ty: of.clone(),
@@ -486,8 +509,23 @@ impl Low {
         }
     }
 
+    /// Add what a `case` compares with, when it is a plain value.
+    fn label(&mut self, node: &Nd, labels: &mut Option<Vec<Expr>>) {
+        let plain = match node.is("constant_pattern") {
+            true => node.kids().first().map(|k| self.expr(k)),
+            false => node.kind().ends_with("_literal").then(|| self.expr(node)),
+        };
+        match (labels.as_mut(), plain) {
+            (Some(list), Some(plain)) => list.push(plain),
+            _ => *labels = None,
+        }
+    }
+
     fn stmt(&mut self, node: &Nd, out: &mut Vec<Stmt>) {
         let line = node.line();
+        let Some(_level) = Level::enter(line) else {
+            return;
+        };
         match node.kind() {
             "local_declaration_statement" => {
                 if let Some(decl) = node.kid("variable_declaration") {
@@ -527,6 +565,17 @@ impl Low {
                         .field("type")
                         .filter(|t| !t.is("implicit_type"))
                         .map(|t| ty(&t));
+                    let left = node.field("left");
+                    let parts = left.as_ref().map(names_in).unwrap_or_default();
+                    if parts.len() > 1 {
+                        // `foreach (var (path, handler) in routes)`
+                        let whole = "$part".to_owned();
+                        let value = Expr::new(line, Ex::Name(whole.clone()));
+                        let mut inner = vec![Stmt::Unpack(parts, value)];
+                        inner.extend(body);
+                        out.push(Stmt::For(whole, None, over, inner));
+                        return;
+                    }
                     out.push(Stmt::For(node.field_text("left"), item, over, body));
                 }
             }
@@ -603,13 +652,19 @@ impl Low {
                 let mut branches = Vec::new();
                 for section in node.field("body").map(|b| b.kids()).unwrap_or_default() {
                     let mut branch = Vec::new();
+                    let mut labels = Some(Vec::new());
                     for kid in section.kids() {
                         if kid.kind().ends_with("_statement") || kid.is("block") {
                             self.stmt(&kid, &mut branch);
+                        } else {
+                            self.label(&kid, &mut labels);
                         }
                     }
                     if !branch.is_empty() {
-                        branches.push(branch);
+                        branches.push(Branch {
+                            labels,
+                            body: branch,
+                        });
                     }
                 }
                 out.push(Stmt::Expr(Expr::new(line, Ex::Pick(subject, branches))));
@@ -644,6 +699,9 @@ impl Low {
 
     fn expr(&mut self, node: &Nd) -> Expr {
         let line = node.line();
+        let Some(_level) = Level::enter(line) else {
+            return Expr::unknown(line);
+        };
         let ex = match node.kind() {
             "string_literal" => {
                 let text = node.text().trim_end_matches("u8");
@@ -762,6 +820,13 @@ impl Low {
                         | "member_binding_expression"
                 ) {
                     let (recv, name, types) = self.callee(&function);
+                    // `nameof(Order.Id)` is the text "Id".
+                    if let (None, "nameof", [only]) = (&recv, name.as_str(), args.as_slice()) {
+                        if let Some(text) = only.value.tail() {
+                            let text = Piece::Text(text.to_owned());
+                            return Expr::new(line, Ex::Str(vec![text]));
+                        }
+                    }
                     // The call is where its name is, which matters in long chains.
                     let at = function
                         .field("name")
@@ -793,8 +858,22 @@ impl Low {
                 {
                     for kid in list.kids() {
                         if kid.is("assignment_expression") {
-                            if let (Some(l), Some(r)) = (kid.field("left"), kid.field("right")) {
-                                init.push((l.text().to_owned(), self.expr(&r)));
+                            let (Some(l), Some(r)) = (kid.field("left"), kid.field("right")) else {
+                                continue;
+                            };
+                            // `["/x"] = handler` is an entry of a dictionary.
+                            let key = match l.kind() {
+                                "element_binding_expression"
+                                | "implicit_element_access"
+                                | "bracketed_argument_list" => key_in(&l),
+                                _ => None,
+                            };
+                            match key {
+                                Some(key) => {
+                                    let entry = vec![self.expr(&key), self.expr(&r)];
+                                    items.push(Expr::new(line, Ex::List(entry)));
+                                }
+                                None => init.push((l.text().to_owned(), self.expr(&r))),
                             }
                         } else {
                             items.push(self.expr(&kid));
@@ -810,6 +889,21 @@ impl Low {
                 })
             }
             "anonymous_object_creation_expression" => Ex::Object(self.anonymous(node)),
+            "tuple_expression" => {
+                let parts = node.kids();
+                let parts = parts.iter().filter_map(|a| match a.is("argument") {
+                    true => a.kids().last().cloned(),
+                    false => Some(a.clone()),
+                });
+                let items = parts.map(|p| self.expr(&p)).collect();
+                Ex::New(New {
+                    ty: Type::plain("ValueTuple"),
+                    args: Vec::new(),
+                    init: Vec::new(),
+                    items,
+                    body: None,
+                })
+            }
             "initializer_expression" | "collection_expression" => {
                 let mut out = Vec::new();
                 for kid in node.kids() {
@@ -893,6 +987,9 @@ impl Low {
                     let inner = self.expr(inner);
                     match &*inner.ex {
                         Ex::Int(n) if node.has_token("-") => Ex::Int(-n),
+                        _ if node.has_token("!") => {
+                            Ex::Infix(inner, "==".to_owned(), Expr::new(line, Ex::Bool(false)))
+                        }
                         _ => Ex::Other(vec![inner.clone()]),
                     }
                 }
@@ -918,8 +1015,15 @@ impl Low {
                 let mut branches = Vec::new();
                 for kid in node.kids() {
                     if kid.is("switch_expression_arm") {
-                        if let Some(value) = kid.kids().last() {
-                            branches.push(vec![Stmt::Expr(self.expr(value))]);
+                        if let Some((value, tests)) = kid.kids().split_last() {
+                            let mut labels = Some(Vec::new());
+                            for test in tests.iter().filter(|t| !t.is("discard")) {
+                                self.label(test, &mut labels);
+                            }
+                            branches.push(Branch {
+                                labels,
+                                body: vec![Stmt::Expr(self.expr(value))],
+                            });
                         }
                     } else {
                         subject = Some(self.expr(&kid));
@@ -975,6 +1079,9 @@ impl Low {
     /// `value is { Scheme: "x", Length: > 3 } y` as the comparisons it stands for.
     fn matched(&mut self, value: &Expr, pattern: &Nd) -> Expr {
         let line = pattern.line();
+        let Some(_level) = Level::enter(line) else {
+            return Expr::unknown(line);
+        };
         let kids = pattern.kids();
         let mut parts = Vec::new();
         match pattern.kind() {
@@ -985,9 +1092,27 @@ impl Low {
                     return Expr::new(line, equal);
                 }
             }
-            "parenthesized_pattern" | "negated_pattern" | "and_pattern" | "or_pattern" => {
-                for kid in &kids {
-                    parts.push(self.matched(value, kid));
+            "parenthesized_pattern" => {
+                if let Some(kid) = kids.first() {
+                    return self.matched(value, kid);
+                }
+            }
+            "negated_pattern" => {
+                if let Some(kid) = kids.first() {
+                    let inner = self.matched(value, kid);
+                    let no = Expr::new(line, Ex::Bool(false));
+                    return Expr::new(line, Ex::Infix(inner, "==".to_owned(), no));
+                }
+            }
+            "and_pattern" | "or_pattern" => {
+                let op = if pattern.is("and_pattern") {
+                    "&&"
+                } else {
+                    "||"
+                };
+                let all = kids.iter().map(|k| self.matched(value, k)).collect();
+                if let Some(whole) = joined(all, op) {
+                    return whole;
                 }
             }
             "recursive_pattern" => {
@@ -1015,6 +1140,8 @@ impl Low {
             parts.push(Expr::new(line, Ex::Assign(name, "=".to_owned(), given)));
         } else if parts.is_empty() {
             parts.push(value.clone());
+        } else if let Some(whole) = joined(parts.clone(), "&&") {
+            return whole;
         }
         Expr::new(line, Ex::Other(parts))
     }
@@ -1054,6 +1181,12 @@ impl Low {
     }
 }
 
+/// Conditions that hold together or one instead of the other.
+fn joined(parts: Vec<Expr>, op: &str) -> Option<Expr> {
+    let both = |l: Expr, r: Expr| Expr::new(l.line, Ex::Infix(l, op.to_owned(), r));
+    parts.into_iter().reduce(both)
+}
+
 fn with(mods: &[String], extra: &str) -> Vec<String> {
     let mut out = mods.to_vec();
     out.push(extra.to_owned());
@@ -1081,6 +1214,9 @@ fn summary(node: &Nd) -> Option<String> {
 }
 
 fn ty(node: &Nd) -> Type {
+    let Some(_level) = Level::enter(node.line()) else {
+        return Type::default();
+    };
     match node.kind() {
         "generic_name" => {
             let mut out = Type::default();
@@ -1148,4 +1284,27 @@ fn generics(node: &Nd) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// What stands in the brackets of `["/x"]`.
+fn key_in(node: &Nd) -> Option<Nd> {
+    let mut at = node.kids().first()?.clone();
+    while matches!(at.kind(), "bracketed_argument_list" | "argument") {
+        let inner = at.kids().first()?.clone();
+        at = inner;
+    }
+    Some(at)
+}
+
+/// The names in `(path, handler)`, `var (path, handler)` or
+/// `(string path, Delegate handler)`.
+fn names_in(node: &Nd) -> Vec<String> {
+    let text = node.text().trim();
+    let text = text.strip_prefix("var").unwrap_or(text).trim();
+    let inner = text.strip_prefix('(').and_then(|t| t.strip_suffix(')'));
+    let Some(inner) = inner else {
+        return Vec::new();
+    };
+    let name = |part: &str| part.split_whitespace().last().unwrap_or("_").to_owned();
+    split_top_level(inner, b',').into_iter().map(name).collect()
 }

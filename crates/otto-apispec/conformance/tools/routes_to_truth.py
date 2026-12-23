@@ -7,7 +7,7 @@ usage: routes_to_truth.py ROUTES.tsv TRUTH.json FRAMEWORK VERSION HOW
          [--openapi DOC.json] [--notes TEXT] [--not-run]
 
 ROUTES.tsv: METHOD <tab> path in the framework's own form [<tab> kind [<tab> host]]
-kind: static, implicit (added by the framework), websocket (listed with the implicit ones), regex (no OpenAPI form), tail (last segment takes the rest)
+kind: static, implicit (added by the framework), websocket (listed with the implicit ones), regex (no OpenAPI form), groups (a regular expression that is plain text and groups without a name, each inside one segment: "/a/([0-9]+)"), tail (last segment takes the rest)
 """
 import argparse
 import http.client
@@ -62,7 +62,9 @@ def convert(raw, style):
             optional.append(p["name"])
         return "{" + p["name"] + "}"
 
-    if style == "brace":
+    if style == "groups":
+        out = re.sub(r"\(([^()/]+)\)", lambda m: add("", pattern=m[1]), raw)
+    elif style == "brace":
         for inside, text in split_braces(raw):
             if not inside:
                 out += re.sub(r"\*+", lambda m: add("", m[0] == "**" or raw.endswith("*")), text)
@@ -190,7 +192,7 @@ def main():
             rows["runtime_only"].append({"method": method, "path": raw, "raw_path": raw, "kind": kind, "parameters": []})
             continue
         plain, _, query = raw.partition("?") if "={" in raw else (raw, "", "")
-        for path, params, optional in convert(plain, a.style):
+        for path, params, optional in convert(plain, "groups" if kind == "groups" else a.style):
             for pair in filter(None, query.split("&")):
                 params.append({"name": pair.split("=")[0], "in": "query", "required": False})
             if kind == "static" and params:
@@ -201,7 +203,7 @@ def main():
             if (method, path, host) in seen:
                 continue
             seen.add((method, path, host))
-            if kind and kind != "tail":
+            if kind and kind not in ("tail", "groups"):
                 op["kind"] = kind
             if host:
                 op["host"] = host

@@ -88,20 +88,31 @@ impl Js {
 
     /// The library the name of a written type comes from.
     pub fn type_source(&self, nd: &Nd, module: usize) -> Option<String> {
-        let name = if nd.is("generic_type") { nd.field_text("name") } else { nd.text().to_owned() };
+        let name = if nd.is("generic_type") {
+            nd.field_text("name")
+        } else {
+            nd.text().to_owned()
+        };
         self.type_library(name.split('.').next().unwrap_or(&name), module)
     }
 
     /// Whether a type belongs to a library or the runtime, so that the value at
     /// hand says more than the type.
-    pub fn is_framework_type(&self, nd: &Nd, scope: &Rc<crate::langs::script::value::Scope>) -> bool {
+    pub fn is_framework_type(
+        &self,
+        nd: &Nd,
+        scope: &Rc<crate::langs::script::value::Scope>,
+    ) -> bool {
         let name = match nd.kind() {
             "generic_type" => nd.field_text("name"),
             "type_identifier" | "nested_type_identifier" => nd.text().to_owned(),
             _ => return false,
         };
         let head = name.split('.').next().unwrap_or(&name).to_owned();
-        if matches!(head.as_str(), "Promise" | "Array" | "Record" | "Partial" | "Date") {
+        if matches!(
+            head.as_str(),
+            "Promise" | "Array" | "Record" | "Partial" | "Date"
+        ) {
             return false;
         }
         if self.type_decl(&head, scope.module, 0).is_some() {
@@ -169,6 +180,12 @@ impl Js {
         if depth > MAX_DEPTH {
             return unknown_schema();
         }
+        self.deeper(unknown_schema(), || {
+            self.schema_at_in(nd, module, binds, depth)
+        })
+    }
+
+    fn schema_at_in(&self, nd: &Nd, module: usize, binds: &Binds, depth: u32) -> Value {
         let deeper = |n: &Nd| self.schema_at(n, module, binds, depth + 1);
         match nd.kind() {
             "type_annotation" | "parenthesized_type" | "readonly_type" | "optional_type"
@@ -296,7 +313,8 @@ impl Js {
             Some(ty) => self.type_schema_at(ty, depth + 1),
             None => unknown_schema(),
         };
-        if let Some((decl, home)) = self.type_decl(name.split('.').next().unwrap_or(name), module, 0)
+        if let Some((decl, home)) =
+            self.type_decl(name.split('.').next().unwrap_or(name), module, 0)
         {
             if name.contains('.') && !decl.is("enum_declaration") {
                 return unknown_schema();
@@ -470,7 +488,10 @@ impl Js {
         }
         let identity = format!("js:{rel}#{label}");
         let owner = owner_of(&rel);
-        let (component, new) = self.components.borrow_mut().claim(&identity, &label, &owner);
+        let (component, new) = self
+            .components
+            .borrow_mut()
+            .claim(&identity, &label, &owner);
         if new {
             let mut schema = match decl.kind() {
                 "enum_declaration" => {
@@ -478,7 +499,12 @@ impl Js {
                         Some(module) => module.scope.get(&name).unwrap_or(Val::Nothing),
                         None => Val::Nothing,
                     };
-                    enum_schema(val.entries().iter().filter_map(|(_, v)| v.to_json()).collect())
+                    enum_schema(
+                        val.entries()
+                            .iter()
+                            .filter_map(|(_, v)| v.to_json())
+                            .collect(),
+                    )
                 }
                 "interface_declaration" => {
                     let ty = Ty::Written {
@@ -547,7 +573,10 @@ impl Js {
                         binds: Rc::new(Vec::new()),
                     })
                 });
-                out.push((name, ty.unwrap_or_else(|| Ty::Schema(Rc::new(unknown_schema())))));
+                out.push((
+                    name,
+                    ty.unwrap_or_else(|| Ty::Schema(Rc::new(unknown_schema()))),
+                ));
             }
         }
         Rc::new(out)
@@ -699,7 +728,9 @@ impl Js {
                     if !item.is("property_signature") {
                         continue;
                     }
-                    let Some(ty) = item.field("type") else { continue };
+                    let Some(ty) = item.field("type") else {
+                        continue;
+                    };
                     if ty.kids().first().is_some_and(|t| t.is("function_type")) {
                         continue;
                     }
@@ -798,7 +829,10 @@ impl Js {
             }
             "Omit" => {
                 let keys = keys();
-                fields.into_iter().filter(|f| !keys.contains(&f.0)).collect()
+                fields
+                    .into_iter()
+                    .filter(|f| !keys.contains(&f.0))
+                    .collect()
             }
             _ => Vec::new(),
         }
@@ -936,10 +970,7 @@ impl Js {
                 let run = run?;
                 Val::list(self.spread(&self.call_val(run, vec![item()], at)))
             }
-            "map" | "flatMap" => match run {
-                Some(run) => Val::list(vec![self.call_val(run, vec![item()], at)]),
-                None => return None,
-            },
+            "map" | "flatMap" => Val::list(vec![self.call_val(run?, vec![item()], at)]),
             "forEach" => {
                 if let Some(run) = run {
                     self.call_val(run, vec![item()], at);
@@ -967,8 +998,10 @@ impl Js {
             return Some(Val::typed(self.plain(&ty, 0), Some(&nd)));
         };
         let text = inner.text().trim().to_owned();
-        if matches!(text.as_str(), "any" | "unknown" | "void" | "never" | "undefined" | "object")
-            || inner.is("function_type")
+        if matches!(
+            text.as_str(),
+            "any" | "unknown" | "void" | "never" | "undefined" | "object"
+        ) || inner.is("function_type")
             || self.is_framework_type(&inner, &func.scope)
         {
             return None;
@@ -978,7 +1011,10 @@ impl Js {
             if params.kids().iter().any(|p| {
                 let name = p.field_text("name");
                 inner.text() == name
-                    || inner.all("type_identifier").iter().any(|t| t.text() == name)
+                    || inner
+                        .all("type_identifier")
+                        .iter()
+                        .any(|t| t.text() == name)
             }) {
                 return None;
             }

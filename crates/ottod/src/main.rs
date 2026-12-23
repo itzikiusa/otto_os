@@ -83,8 +83,9 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    // `ottod repo-reader`: reads one repository into an API collection, out of
-    // process so nothing in a repository can take the daemon down.
+    // `ottod repo-reader`: reads one repository into an API collection, or its
+    // Go routes for a security scan, out of process so nothing in a repository
+    // can take the daemon down.
     if std::env::args().nth(1).as_deref() == Some(otto_apirepo::reader::CHILD_ARG) {
         return if otto_apirepo::reader::child_main() {
             ExitCode::SUCCESS
@@ -155,6 +156,7 @@ fn main() -> ExitCode {
 
     if let Ok(exe) = std::env::current_exe() {
         otto_apirepo::reader::set_reader_host(exe.clone());
+        otto_security::routes_discovery::set_go_finder(otto_apirepo::reader::go_routes);
         otto_server::register_api_script_host(exe);
     }
     // Test harnesses put isolated stand-ins first. A user-local bin

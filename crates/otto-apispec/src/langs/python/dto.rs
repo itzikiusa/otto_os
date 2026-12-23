@@ -34,18 +34,27 @@ struct Names {
 
 impl Names {
     fn below(&self, name: &str) -> Names {
-        let cut = |t: &String| t.split_once('.').filter(|(a, _)| *a == name).map(|(_, b)| b.to_owned());
+        let cut = |t: &String| {
+            t.split_once('.')
+                .filter(|(a, _)| *a == name)
+                .map(|(_, b)| b.to_owned())
+        };
         Names {
             only: self.only.iter().filter_map(cut).collect(),
             without: self.without.iter().filter_map(cut).collect(),
-            renamed: self.renamed.iter().filter_map(|(k, v)| Some((cut(k)?, v.clone()))).collect(),
+            renamed: self
+                .renamed
+                .iter()
+                .filter_map(|(k, v)| Some((cut(k)?, v.clone())))
+                .collect(),
         }
     }
 
     fn keeps(&self, name: &str) -> bool {
         let front = format!("{name}.");
         !self.without.iter().any(|w| w == name)
-            && (self.only.is_empty() || self.only.iter().any(|o| o == name || o.starts_with(&front)))
+            && (self.only.is_empty()
+                || self.only.iter().any(|o| o == name || o.starts_with(&front)))
     }
 }
 
@@ -82,13 +91,18 @@ fn model_of(dto: &Val) -> Option<(Val, Option<Val>)> {
     let made = |of: &Val| {
         let (_, args) = generic_of(of)?;
         let (model, marks) = unwrapped(args.first()?);
-        let config = marks.into_iter().find(|m| called(m).is_some_and(|(_, w)| w.ends_with("Config")));
+        let config = marks
+            .into_iter()
+            .find(|m| called(m).is_some_and(|(_, w)| w.ends_with("Config")));
         Some((model, config))
     };
     match dto {
         Val::Class(class) => {
             let own = class.find_fixed("config");
-            let base = class.line_up().iter().find_map(|c| c.bases.iter().find_map(&made));
+            let base = class
+                .line_up()
+                .iter()
+                .find_map(|c| c.bases.iter().find_map(&made));
             let (model, config) = base?;
             Some((model, own.or(config)))
         }
@@ -101,7 +115,12 @@ impl Py {
         let Some((model, config)) = model_of(dto) else {
             return unknown_schema();
         };
-        let set = |key: &str| config.as_ref().and_then(|c| named(c, key)).filter(|v| !v.is_nothing());
+        let set = |key: &str| {
+            config
+                .as_ref()
+                .and_then(|c| named(c, key))
+                .filter(|v| !v.is_nothing())
+        };
         let texts = |key: &str| -> Option<Vec<String>> {
             let Some(val) = set(key) else {
                 return Some(Vec::new());
@@ -109,12 +128,18 @@ impl Py {
             val.items().iter().map(Val::as_str).collect()
         };
         let renamed: Option<Vec<(String, String)>> = match set("rename_fields") {
-            Some(val @ Val::Map(_)) => val.entries().into_iter().map(|(k, v)| Some((k, v.as_str()?))).collect(),
+            Some(val @ Val::Map(_)) => val
+                .entries()
+                .into_iter()
+                .map(|(k, v)| Some((k, v.as_str()?)))
+                .collect(),
             Some(_) => None,
             None => Some(Vec::new()),
         };
         // Names that are not known could be left out or changed.
-        let (Some(only), Some(without), Some(renamed)) = (texts("include"), texts("exclude"), renamed) else {
+        let (Some(only), Some(without), Some(renamed)) =
+            (texts("include"), texts("exclude"), renamed)
+        else {
             return unknown_schema();
         };
         let scope = Rc::clone(&self.module_at(0).scope);
@@ -131,7 +156,11 @@ impl Py {
             marks,
         };
         let whole = self.type_schema(&model, &scope);
-        let names = Names { only, without, renamed };
+        let names = Names {
+            only,
+            without,
+            renamed,
+        };
         let Some(cut) = self.dto_object(&whole, &shape, &names, 0) else {
             return unknown_schema();
         };
@@ -154,18 +183,34 @@ impl Py {
                 // A page of the model has its own schema.
                 let whole = self.settled(schema);
                 let next = self.put_in(&whole, model, cut, depth + 1);
-                if next == whole { schema.clone() } else { next }
+                if next == whole {
+                    schema.clone()
+                } else {
+                    next
+                }
             }
             Value::Object(map) => Value::Object(
-                map.iter().map(|(k, v)| (k.clone(), self.put_in(v, model, cut, depth + 1))).collect(),
+                map.iter()
+                    .map(|(k, v)| (k.clone(), self.put_in(v, model, cut, depth + 1)))
+                    .collect(),
             ),
-            Value::Array(list) => Value::Array(list.iter().map(|v| self.put_in(v, model, cut, depth + 1)).collect()),
+            Value::Array(list) => Value::Array(
+                list.iter()
+                    .map(|v| self.put_in(v, model, cut, depth + 1))
+                    .collect(),
+            ),
             other => other.clone(),
         }
     }
 
     /// The fields of a model that are left; none when it is nested too deep.
-    fn dto_object(&self, schema: &Value, shape: &Shape, names: &Names, depth: usize) -> Option<Value> {
+    fn dto_object(
+        &self,
+        schema: &Value,
+        shape: &Shape,
+        names: &Names,
+        depth: usize,
+    ) -> Option<Value> {
         if depth > shape.deepest {
             return None;
         }
@@ -173,14 +218,22 @@ impl Py {
         let Some(props) = whole.get("properties").and_then(Value::as_object) else {
             return Some(schema.clone());
         };
-        let marks = schema.get("$ref").and_then(Value::as_str).and_then(|r| shape.marks.get(r));
+        let marks = schema
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|r| shape.marks.get(r));
         let needed = |name: &str| {
-            whole.get("required").and_then(Value::as_array).is_some_and(|l| l.iter().any(|n| n == name))
+            whole
+                .get("required")
+                .and_then(Value::as_array)
+                .is_some_and(|l| l.iter().any(|n| n == name))
         };
         let mut out = Map::new();
         let mut required = Vec::new();
         for (name, field) in props {
-            let mark = marks.and_then(|m| m.iter().find(|(n, _)| n == name)).map(|(_, m)| m.as_str());
+            let mark = marks
+                .and_then(|m| m.iter().find(|(n, _)| n == name))
+                .map(|(_, m)| m.as_str());
             let hidden = match mark {
                 Some("private") => true,
                 Some("read-only") => shape.data,
@@ -220,20 +273,31 @@ impl Py {
         let made = match how.as_str() {
             Some(word) => by_strategy(name, &word),
             None if how.is_callable() => {
-                let given = Given { args: vec![Val::str(name)], ..Given::default() };
+                let given = Given {
+                    args: vec![Val::str(name)],
+                    ..Given::default()
+                };
                 self.call_val(how, given, None).as_str()
-            },
+            }
             None => None,
         };
         made.unwrap_or_else(|| {
-            self.note(|r| r.remark("The names of the fields are changed by code that could not be followed."));
+            self.note(|r| {
+                r.remark("The names of the fields are changed by code that could not be followed.")
+            });
             name.to_owned()
         })
     }
 
     /// The type of a field. The items of a list are called 0, the values of a
     /// table 1, and the choices of a union by their number.
-    fn dto_part(&self, schema: &Value, shape: &Shape, names: &Names, depth: usize) -> Option<Value> {
+    fn dto_part(
+        &self,
+        schema: &Value,
+        shape: &Shape,
+        names: &Names,
+        depth: usize,
+    ) -> Option<Value> {
         if let Some(items) = schema.get("items") {
             let mut out = schema.clone();
             out["items"] = self.dto_part(items, shape, &names.below("0"), depth)?;
@@ -249,7 +313,11 @@ impl Py {
             for (i, one) in choices.iter().enumerate() {
                 done.push(self.dto_part(one, shape, &names.below(&i.to_string()), depth)?);
             }
-            return Some(if done == *choices { schema.clone() } else { any_of(done) });
+            return Some(if done == *choices {
+                schema.clone()
+            } else {
+                any_of(done)
+            });
         }
         let whole = self.settled(schema);
         if whole.get("properties").is_none() {
@@ -317,9 +385,16 @@ fn mark_in(val: &Val, depth: usize) -> Option<String> {
     let (_, args, given) = val.as_call().filter(|_| depth < 6)?;
     if called(val).is_some_and(|(_, word)| word == "dto_field") {
         let word = args.first().cloned().or_else(|| named(val, "mark"))?;
-        return Some(word.as_str().unwrap_or_else(|| word.words()).to_lowercase().replace('_', "-"));
+        return Some(
+            word.as_str()
+                .unwrap_or_else(|| word.words())
+                .to_lowercase()
+                .replace('_', "-"),
+        );
     }
-    args.iter().chain(given.iter().map(|(_, v)| v)).find_map(|v| mark_in(v, depth + 1))
+    args.iter()
+        .chain(given.iter().map(|(_, v)| v))
+        .find_map(|v| mark_in(v, depth + 1))
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@ fn stated(v: &V) -> Vec<String> {
         let last = v.last()?;
         // `.PURGE`, a method the program declares itself
         let own = last.len() > 1 && last.chars().all(|c| c.is_ascii_uppercase() || c == '-');
-        verb(last).or_else(|| Some(last.to_uppercase()).filter(|_| own || v.as_str().is_some()))
+        verb(last).or_else(|| (own || v.as_str().is_some()).then(|| last.to_uppercase()))
     };
     v.items().iter().filter_map(word).collect()
 }
@@ -184,7 +184,7 @@ impl SwiftHost {
     }
 
     /// Middleware for what is added from now on.
-    fn from_now(&self, node: usize, at: &str, guards: Vec<Guard>) {
+    fn add_later(&self, node: usize, at: &str, guards: Vec<Guard>) {
         let mut later = self.later.borrow_mut();
         let all = later.entry(node).or_default();
         all.extend(guards.into_iter().map(|g| (at.to_owned(), g)));
@@ -343,7 +343,7 @@ impl SwiftHost {
                 } else {
                     it.guards(c, 0)
                 };
-                self.from_now(node, "", guards);
+                self.add_later(node, "", guards);
             }
             "addRoutes" => match c.arg(0) {
                 V::Node(child) => {
@@ -420,7 +420,7 @@ impl SwiftHost {
                     it.mount(node, Ok(String::new()), *child, guards, c);
                 }
                 V::Nil | V::Null | V::Bool(_) | V::Num(_) => {}
-                _ => self.from_now(node, "", guards_of(vec![v])),
+                _ => self.add_later(node, "", guards_of(vec![v])),
             }
         }
     }
@@ -492,7 +492,7 @@ impl SwiftHost {
                     Self::mark(&extra, "files", V::Bool(true));
                 } else {
                     let below = at.trim_end_matches(['/', '*']);
-                    self.from_now(node, below, it.guards(c, i));
+                    self.add_later(node, below, it.guards(c, i));
                 }
             }
             return Some(on);

@@ -113,6 +113,19 @@ pub(crate) fn is_framework(pkg: &str) -> bool {
         || is_gozero(pkg)
 }
 
+/// Whether a module is a framework, or one with parts of it.
+pub(crate) fn is_framework_module(module: &str) -> bool {
+    is_framework(module)
+        || [
+            "github.com/zeromicro/go-zero",
+            "github.com/cloudwego/hertz",
+            "github.com/labstack/echo",
+            "github.com/beego/beego",
+        ]
+        .iter()
+        .any(|name| module.starts_with(name))
+}
+
 /// Packages of the standard library that may be given the request without
 /// deciding anything about the reply.
 pub(crate) fn is_plain_standard(pkg: &str) -> bool {
@@ -176,6 +189,18 @@ pub(crate) fn router_type(ty: &Ty) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Router types that are interfaces, so that they can be nil.
+pub(crate) fn is_router_interface(ty: &Ty) -> bool {
+    let named = |test: fn(&str) -> bool, names: &[&str]| matches!(ty, Ty::Named(n) if test(&n.pkg) && names.contains(&n.name.as_str()));
+    named(is_chi, &["Router"])
+        || named(is_fiber, &["Router"])
+        || named(is_gin, &["IRouter", "IRoutes"])
+        || named(is_hertz, &["IRouter", "IRoutes"])
+        || named(is_iris, &["Party"])
+        || named(is_huma, &["API"])
+        || named(is_http, &["Handler"])
 }
 
 /// Framework of a request context type.

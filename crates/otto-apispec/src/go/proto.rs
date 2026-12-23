@@ -201,7 +201,10 @@ fn message(c: &mut Cursor, scope: &str, out: &mut Protos) {
         return;
     }
     let mut fields = Vec::new();
-    members(c, &full, &mut fields, out);
+    c.inside(|c| {
+        members(c, &full, &mut fields, out);
+        Some(())
+    });
     out.messages.insert(full, Message { fields });
 }
 
@@ -225,7 +228,10 @@ fn members(c: &mut Cursor, full: &str, fields: &mut Vec<Field>, out: &mut Protos
             "oneof" => {
                 c.word();
                 if c.eat('{') {
-                    members(c, full, fields, out);
+                    c.inside(|c| {
+                        members(c, full, fields, out);
+                        Some(())
+                    });
                 }
                 continue;
             }
@@ -382,7 +388,10 @@ fn rule(c: &mut Cursor, bindings: &mut Vec<Binding>) {
             "additional_bindings" => {
                 let many = c.eat('[');
                 while c.eat('{') {
-                    rule(c, &mut more);
+                    c.inside(|c| {
+                        rule(c, &mut more);
+                        Some(())
+                    });
                     c.eat(',');
                     if !many {
                         break;

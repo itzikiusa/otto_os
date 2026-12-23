@@ -13,10 +13,40 @@ pub(crate) struct Rust;
 
 /// Types that only hold another one and are not seen from outside.
 const WRAPPERS: &[&str] = &[
-    "Box", "Rc", "Arc", "RefCell", "Cell", "Mutex", "RwLock", "Cow", "Option", "Json", "JsonBody",
-    "Form", "FormBody", "Query", "Path", "Valid", "Validated", "Secret", "SecretBox", "Some",
-    "TypedBody", "LazyLock", "OnceCell", "Reverse", "Wrapping", "Omittable", "MaybeUndefined",
-    "Loose", "Strict", "Lenient", "LossyHeader", "MultipartForm", "TypedMultipart", "Text",
+    "Box",
+    "Rc",
+    "Arc",
+    "RefCell",
+    "Cell",
+    "Mutex",
+    "RwLock",
+    "Cow",
+    "Option",
+    "Json",
+    "JsonBody",
+    "Form",
+    "FormBody",
+    "Query",
+    "Path",
+    "Valid",
+    "Validated",
+    "Secret",
+    "SecretBox",
+    "Some",
+    "TypedBody",
+    "LazyLock",
+    "OnceCell",
+    "Reverse",
+    "Wrapping",
+    "Omittable",
+    "MaybeUndefined",
+    "Loose",
+    "Strict",
+    "Lenient",
+    "LossyHeader",
+    "MultipartForm",
+    "TypedMultipart",
+    "Text",
 ];
 
 impl Lang for Rust {
@@ -28,8 +58,8 @@ impl Lang for Rust {
         let v = |v: Value| Basic::Value(v);
         match ty.name.as_str() {
             "String" | "str" | "char" | "Cow" | "PathBuf" | "OsString" | "SmolStr"
-            | "CompactString" | "SecretString" | "ByteString" | "FastStr"
-            | "KString" | "ArcStr" => v(json!({"type": "string"})),
+            | "CompactString" | "SecretString" | "ByteString" | "FastStr" | "KString"
+            | "ArcStr" => v(json!({"type": "string"})),
             "Url" | "Uri" | "Origin" => v(json!({"type": "string", "format": "uri"})),
             "bool" => v(json!({"type": "boolean"})),
             "i8" | "i16" | "i32" | "NonZeroI32" => v(json!({"type": "integer", "format": "int32"})),
@@ -48,10 +78,14 @@ impl Lang for Rust {
             "Decimal" | "BigDecimal" => v(json!({"type": "string", "format": "decimal"})),
             "Uuid" => v(json!({"type": "string", "format": "uuid"})),
             "Ulid" => v(json!({"type": "string", "format": "ulid"})),
-            "DateTime" | "NaiveDateTime" | "OffsetDateTime" | "PrimitiveDateTime"
-            | "DateTimeUtc" | "DateTimeWithTimeZone" | "Timestamp" | "Zoned" => {
-                v(json!({"type": "string", "format": "date-time"}))
-            }
+            "DateTime"
+            | "NaiveDateTime"
+            | "OffsetDateTime"
+            | "PrimitiveDateTime"
+            | "DateTimeUtc"
+            | "DateTimeWithTimeZone"
+            | "Timestamp"
+            | "Zoned" => v(json!({"type": "string", "format": "date-time"})),
             "NaiveDate" | "Date" => v(json!({"type": "string", "format": "date"})),
             "NaiveTime" | "Time" => v(json!({"type": "string", "format": "time"})),
             "IpAddr" => v(json!({"type": "string", "format": "ip"})),
@@ -128,7 +162,10 @@ impl Lang for Rust {
             E::Call(f, _) => match &f.e {
                 // What Gotham took apart for the handler: `Trip::borrow_from(&state)`.
                 E::Name(parts, _)
-                    if matches!(parts.last().map(|n| &**n), Some("borrow_from" | "take_from")) =>
+                    if matches!(
+                        parts.last().map(|n| &**n),
+                        Some("borrow_from" | "take_from")
+                    ) =>
                 {
                     let owner = parts.len().checked_sub(2).and_then(|i| parts.get(i))?;
                     Some(Ty::new(owner, Vec::new()))
@@ -172,9 +209,11 @@ impl Lang for Rust {
             ("String" | "str", "trim" | "to_lowercase" | "to_uppercase" | "as_str" | "replace") => {
                 "String"
             }
-            (_, "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err" | "contains" | "contains_key") => {
-                "bool"
-            }
+            (
+                _,
+                "is_empty" | "is_some" | "is_none" | "is_ok" | "is_err" | "contains"
+                | "contains_key",
+            ) => "bool",
             _ => return None,
         };
         Some(Ty::new(of, Vec::new()))
@@ -198,7 +237,15 @@ impl Settings {
     pub fn of(attrs: &[Attr]) -> Self {
         Self::from(
             attrs,
-            &["serde", "oai", "schema", "salvo", "multipart", "field", "gotham"],
+            &[
+                "serde",
+                "oai",
+                "schema",
+                "salvo",
+                "multipart",
+                "field",
+                "gotham",
+            ],
         )
     }
 
@@ -537,7 +584,10 @@ mod tests {
 
     #[test]
     fn an_alias_of_the_same_name_does_not_loop() {
-        let (v, _) = schema("type Value = std::collections::HashMap<String, u8>;", "Value");
+        let (v, _) = schema(
+            "type Value = std::collections::HashMap<String, u8>;",
+            "Value",
+        );
         assert_eq!(v["type"], "object");
     }
 }

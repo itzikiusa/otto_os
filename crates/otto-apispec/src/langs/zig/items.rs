@@ -48,7 +48,14 @@ struct Items<'p> {
     choice: bool,
 }
 
-const MODIFIERS: &[&str] = &["pub", "export", "extern", "inline", "noinline", "threadlocal"];
+const MODIFIERS: &[&str] = &[
+    "pub",
+    "export",
+    "extern",
+    "inline",
+    "noinline",
+    "threadlocal",
+];
 
 /// Whether a file has fields or refers to itself as a type.
 fn is_struct(toks: &[Tok]) -> bool {
@@ -68,7 +75,10 @@ fn is_struct(toks: &[Tok]) -> bool {
 /// and where the braces are.
 fn container_at(toks: &[Tok], i: usize) -> Option<(&str, usize)> {
     let mut j = i;
-    if toks.get(j).is_some_and(|t| t.is("packed") || t.is("extern")) {
+    if toks
+        .get(j)
+        .is_some_and(|t| t.is("packed") || t.is("extern"))
+    {
         j += 1;
     }
     let word = toks.get(j)?.id()?;
@@ -124,7 +134,8 @@ fn own_name(toks: &[Tok], from: &[Rc<str>], to: &Rc<str>) -> Vec<Tok> {
         // A type inside may use the same word for itself.
         let inner = t.k == K::G
             && !aliases(t.kids()).is_empty()
-            && (i.saturating_sub(2)..i).any(|k| container_at(toks, k).is_some_and(|(_, at)| at == i));
+            && (i.saturating_sub(2)..i)
+                .any(|k| container_at(toks, k).is_some_and(|(_, at)| at == i));
         if inner {
             out.push(t.clone());
         } else if t.k == K::G {
@@ -169,7 +180,11 @@ impl Items<'_> {
             let mut doc = toks[i].doc.clone();
             let mut j = i;
             let mut public = false;
-            while toks.get(j).and_then(Tok::id).is_some_and(|w| MODIFIERS.contains(&w)) {
+            while toks
+                .get(j)
+                .and_then(Tok::id)
+                .is_some_and(|w| MODIFIERS.contains(&w))
+            {
                 public |= toks[j].is("pub");
                 j += 1;
                 // `extern "c"`
@@ -197,7 +212,14 @@ impl Items<'_> {
     }
 
     /// A field, or a case of an enum or union.
-    fn member(&mut self, toks: &[Tok], i: usize, name: &str, doc: Option<Rc<str>>, depth: u32) -> usize {
+    fn member(
+        &mut self,
+        toks: &[Tok],
+        i: usize,
+        name: &str,
+        doc: Option<Rc<str>>,
+        depth: u32,
+    ) -> usize {
         let end = (i..toks.len())
             .find(|k| toks[*k].is(",") || toks[*k].is(";"))
             .unwrap_or(toks.len());
@@ -206,10 +228,12 @@ impl Items<'_> {
         let value = eq
             .filter(|at| at + 1 < part.len())
             .map(|at| expr(D, self.file, &self.anonymous(&part[at + 1..], name, depth)));
-        let declared = part
-            .first()
-            .filter(|t| t.is(":"))
-            .map(|_| ty(D, &self.anonymous(&part[1..eq.unwrap_or(part.len())], name, depth)));
+        let declared = part.first().filter(|t| t.is(":")).map(|_| {
+            ty(
+                D,
+                &self.anonymous(&part[1..eq.unwrap_or(part.len())], name, depth),
+            )
+        });
         if self.choice {
             self.variants.push(Variant {
                 name: Rc::from(name),
@@ -315,7 +339,8 @@ impl Items<'_> {
         let mut end = from;
         while let Some(t) = toks.get(end) {
             let inner = end > from
-                && (toks[end - 1].is("error") || (from..end).any(|k| container_at(toks, k).is_some_and(|(_, at)| at == end)));
+                && (toks[end - 1].is("error")
+                    || (from..end).any(|k| container_at(toks, k).is_some_and(|(_, at)| at == end)));
             if t.is(";") || (t.group("{") && !inner) {
                 break;
             }
@@ -330,7 +355,10 @@ impl Items<'_> {
         let mut k = from;
         while k < end {
             // `callconv(.C)` and the like
-            if ["callconv", "align", "linksection"].iter().any(|w| toks[k].is(w)) {
+            if ["callconv", "align", "linksection"]
+                .iter()
+                .any(|w| toks[k].is(w))
+            {
                 k += 2;
                 continue;
             }
@@ -369,10 +397,12 @@ impl Items<'_> {
         };
         let part = &toks[(i + 2).min(end)..end];
         let eq = part.iter().position(|t| t.is("="));
-        let declared = part
-            .first()
-            .filter(|t| t.is(":"))
-            .map(|_| ty(D, &self.anonymous(&part[1..eq.unwrap_or(part.len())], &name.s, depth)));
+        let declared = part.first().filter(|t| t.is(":")).map(|_| {
+            ty(
+                D,
+                &self.anonymous(&part[1..eq.unwrap_or(part.len())], &name.s, depth),
+            )
+        });
         let value = eq.map_or(&[][..], |at| &part[at + 1..]);
         if let Some((kind, at)) = container_at(value, 0) {
             if at + 1 == value.len() {
@@ -395,7 +425,7 @@ impl Items<'_> {
             name: Rc::clone(&name.s),
             owner: owner.cloned(),
             ty: declared,
-            value: Some(expr(D, self.file, &value)).filter(|_| !value.is_empty()),
+            value: (!value.is_empty()).then(|| expr(D, self.file, &value)),
             file: self.file,
         });
         end + 1
@@ -417,7 +447,10 @@ impl Items<'_> {
             }
             [t, ..] if t.k == K::Id => {
                 let word = !t.s.starts_with('@')
-                    && !matches!(&*t.s, "undefined" | "null" | "true" | "false" | "try" | "comptime");
+                    && !matches!(
+                        &*t.s,
+                        "undefined" | "null" | "true" | "false" | "try" | "comptime"
+                    );
                 if !word {
                     return None;
                 }
@@ -426,7 +459,9 @@ impl Items<'_> {
             _ => return None,
         };
         while i < value.len() {
-            let name = value.get(i + 1).filter(|t| value[i].is(".") && t.k == K::Id)?;
+            let name = value
+                .get(i + 1)
+                .filter(|t| value[i].is(".") && t.k == K::Id)?;
             parts.push(Rc::clone(&name.s));
             i += 2;
         }

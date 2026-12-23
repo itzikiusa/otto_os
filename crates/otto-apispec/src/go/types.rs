@@ -1,5 +1,6 @@
 //! Go types: resolving a type expression, its fields and its methods.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::{FnDecl, GoRepo};
@@ -243,6 +244,24 @@ impl GoRepo {
 
     /// Follow names until the structure of a type shows. Pointers are kept.
     pub fn underlying(&self, ty: &Ty) -> Ty {
+        let Ty::Named(n) = ty else {
+            return ty.clone();
+        };
+        if !n.args.is_empty() {
+            return self.shape_of(ty);
+        }
+        let known = |all: &HashMap<String, Ty>| all.get(&n.name).cloned();
+        if let Some(shape) = self.shapes.borrow().get(&n.pkg).and_then(known) {
+            return shape;
+        }
+        let shape = self.shape_of(ty);
+        let mut shapes = self.shapes.borrow_mut();
+        let of_pkg = shapes.entry(n.pkg.clone()).or_default();
+        of_pkg.insert(n.name.clone(), shape.clone());
+        shape
+    }
+
+    fn shape_of(&self, ty: &Ty) -> Ty {
         let mut at = ty.clone();
         for _ in 0..20 {
             let Ty::Named(n) = &at else {
@@ -276,7 +295,22 @@ impl GoRepo {
     }
 
     /// Direct fields of a struct type.
-    pub fn struct_fields(&self, body: &Nd, binds: &Binds) -> Vec<(Field, bool)> {
+    pub fn struct_fields(&self, body: &Nd, binds: &Binds) -> Rc<Vec<(Field, bool)>> {
+        // The fields of a generic type depend on its arguments.
+        if !binds.is_empty() {
+            return Rc::new(self.fields_of(body, binds));
+        }
+        if let Some(known) = self.fields.borrow().get(&body.id()) {
+            return Rc::clone(known);
+        }
+        let fields = Rc::new(self.fields_of(body, binds));
+        self.fields
+            .borrow_mut()
+            .insert(body.id(), Rc::clone(&fields));
+        fields
+    }
+
+    fn fields_of(&self, body: &Nd, binds: &Binds) -> Vec<(Field, bool)> {
         let mut out = Vec::new();
         let Some(list) = body.kid("field_declaration_list") else {
             return out;
@@ -408,11 +442,41 @@ impl GoRepo {
         Rc::new(names.into_iter().zip(args.iter().cloned()).collect())
     }
 
+    /// The function, its type arguments and nothing else of a call with several
+    /// type arguments and one argument. The parser takes it for a conversion.
+    pub fn generic_callee(&self, n: &Nd) -> Option<(String, String, Vec<Nd>)> {
+        let ty = n.field("type").filter(|t| t.is("generic_type"))?;
+        let callee = ty.field("type")?;
+        let (pkg, name) = if callee.is("qualified_type") {
+            let pkg = self.qualifier(&n.f, &callee.field_text("package"))?;
+            (pkg, callee.field_text("name"))
+        } else {
+            (n.f.pkg.clone(), callee.text().to_owned())
+        };
+        if !self.pkg(&pkg)?.funcs.contains_key(&name) {
+            return None;
+        }
+        Some((pkg, name, ty.field("type_arguments")?.kids()))
+    }
+
     /// The only non-test type of the repository that implements a method of an
     /// interface, so that a call through the interface can be followed.
     pub fn implementation(&self, sig: &Nd) -> Option<Rc<FnDecl>> {
+        let mut found = self.implementations(sig);
+        if found.len() == 1 {
+            found.pop()
+        } else {
+            None
+        }
+    }
+
+    /// Methods of this repository's types that can be behind an interface's
+    /// method. Stand-ins for tests do not count.
+    pub fn implementations(&self, sig: &Nd) -> Vec<Rc<FnDecl>> {
         let name = sig.field_text("name");
-        let iface = sig.parent()?;
+        let Some(iface) = sig.parent().filter(|p| p.is("interface_type")) else {
+            return Vec::new();
+        };
         let wanted: Vec<String> = iface
             .kids()
             .iter()
@@ -433,11 +497,7 @@ impl GoRepo {
                 found.push(decl);
             }
         }
-        if found.len() == 1 {
-            found.pop()
-        } else {
-            None
-        }
+        found
     }
 
     /// Result type of a signature: `Unknown` when it returns nothing.

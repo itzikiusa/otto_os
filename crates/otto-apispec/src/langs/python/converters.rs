@@ -21,7 +21,13 @@ impl Py {
 
     /// Give the parameters of a path the types the repository made for them.
     /// The remarks say which could not be read.
-    pub fn own_converters(&self, family: &str, dialect: Dialect, raw: &str, forms: &mut [Form]) -> Vec<String> {
+    pub fn own_converters(
+        &self,
+        family: &str,
+        dialect: Dialect,
+        raw: &str,
+        forms: &mut [Form],
+    ) -> Vec<String> {
         let mut remarks = Vec::new();
         for own in own_types(dialect, raw) {
             let found = self.converter_named(family, &own.word);
@@ -84,15 +90,21 @@ impl Py {
             // A filter of Bottle: pattern, what is made of the text, and back.
             Val::Func(_) => {
                 let text = || Given::of(vec![Val::shaped(string_schema())]);
-                let parts = self.apart(|| self.call_val(val, Given::of(vec![Val::Null]), None)).items();
+                let parts = self
+                    .apart(|| self.call_val(val, Given::of(vec![Val::Null]), None))
+                    .items();
                 let to_python = parts.get(1).filter(|p| p.is_callable())?;
                 let mut schema = json!({});
-                self.sub_record(|| schema = self.schema_of(&self.call_val(to_python, text(), None)));
+                self.sub_record(|| {
+                    schema = self.schema_of(&self.call_val(to_python, text(), None))
+                });
                 return schema.get("type").is_some().then_some(schema);
             }
             _ => return None,
         };
-        let func = ["to_python", "convert"].iter().find_map(|name| class.find_method(name))?;
+        let func = ["to_python", "convert"]
+            .iter()
+            .find_map(|name| class.find_method(name))?;
         let text = Given::of(vec![Val::shaped(string_schema())]);
         let made = self.apart(|| self.call_func(&func, text, Some(self.stand_in(&class)), None));
         let schema = self.schema_of(&made);
@@ -148,11 +160,17 @@ fn converter_class(class: &Rc<Class>, setting: &str) -> Option<Value> {
                     .and_then(|word| made_type(word))
             })
         });
-    let pattern = class.find_fixed("regex").and_then(|r| r.as_str()).or_else(|| {
-        // self.regex = items[0]
-        let init = class.find_method("__init__")?;
-        init.nd.text().contains("self.regex").then(|| quoted(setting))?
-    });
+    let pattern = class
+        .find_fixed("regex")
+        .and_then(|r| r.as_str())
+        .or_else(|| {
+            // self.regex = items[0]
+            let init = class.find_method("__init__")?;
+            init.nd
+                .text()
+                .contains("self.regex")
+                .then(|| quoted(setting))?
+        });
     let base = class
         .outside_bases()
         .iter()
@@ -204,9 +222,8 @@ fn library_rule(name: &str, setting: &str) -> Option<Value> {
         "UUIDConverter" | "UUIDConvertor" => json!({"type": "string", "format": "uuid"}),
         "DateTimeConverter" => json!({"type": "string", "format": "date-time"}),
         "SlugConverter" => json!({"type": "string", "pattern": "^[-a-zA-Z0-9_]+$"}),
-        "UnicodeConverter" | "StringConverter" | "StringConvertor" | "PathConverter" | "PathConvertor" => {
-            string_schema()
-        }
+        "UnicodeConverter" | "StringConverter" | "StringConvertor" | "PathConverter"
+        | "PathConvertor" => string_schema(),
         "AnyConverter" => {
             let words: Vec<&str> = setting
                 .split(',')

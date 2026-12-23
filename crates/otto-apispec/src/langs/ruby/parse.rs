@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::lex::{flat, lex, Piece, Rt, KEYWORDS, T};
 use super::schema::RubyLang;
-use crate::langs::tokens::lex::Dialect;
+use crate::langs::tokens::lex::{Dialect, Tok};
 use crate::langs::tokens::syn::{
     walk_all, Arg, Arm, Ex, Field, Func, Global, Kind, Prm, Program, Ty, TypeDecl, E, X,
 };
@@ -47,6 +47,8 @@ impl Ruby {
             known: HashSet::new(),
             command: false,
             shared: false,
+            depth: 0,
+            copied: 0,
         };
         while ps.i < ps.t.len() {
             let from = ps.i;
@@ -64,7 +66,7 @@ impl Ruby {
     /// an instance hold.
     pub fn finish(&mut self) {
         let mut held: Vec<Global> = Vec::new();
-        let mut all: Vec<(Rc<str>, usize, Vec<Ty>, Vec<Field>)> = Vec::new();
+        let mut all = Vec::new();
         for (name, decls) in &self.p.types {
             for (i, d) in decls.iter().enumerate() {
                 let supers = d.supers.iter().map(|s| match self.class(&s.name, name) {
@@ -117,7 +119,9 @@ impl Ruby {
         let mut found = Vec::new();
         for (_, x) in &self.p.top {
             crate::langs::tokens::syn::walk(x, &mut |x| {
-                let Some((Some(_), name, args)) = ask(x) else { return };
+                let Some((Some(_), name, args)) = ask(x) else {
+                    return;
+                };
                 let all = plain(args).flat_map(|x| match &x.e {
                     E::List(all) => all.clone(),
                     _ => vec![Rc::clone(x)],
@@ -128,7 +132,9 @@ impl Ruby {
                 });
                 match (name, &all.collect::<Vec<_>>()[..]) {
                     ("irregular", [one, many]) => found.push((one.clone(), many.clone())),
-                    ("uncountable", all) => found.extend(all.iter().map(|w| (w.clone(), w.clone()))),
+                    ("uncountable", all) => {
+                        found.extend(all.iter().map(|w| (w.clone(), w.clone())))
+                    }
                     _ => {}
                 }
             });
@@ -156,7 +162,11 @@ impl Ruby {
         let name = name.trim_start_matches('.');
         let mut outer = around;
         loop {
-            let full = if outer.is_empty() { name.to_owned() } else { format!("{outer}.{name}") };
+            let full = if outer.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{outer}.{name}")
+            };
             if let Some(c) = self.classes.iter().find(|c| c.name == full) {
                 return Some(c);
             }
@@ -216,9 +226,23 @@ struct Ps<'a> {
     command: bool,
     /// Inside `class << self`.
     shared: bool,
+    /// Values inside values around this place.
+    depth: u32,
+    /// Words given to functions so far.
+    copied: usize,
 }
 
-const END: &[&str] = &["end", "else", "elsif", "when", "in", "rescue", "ensure", "then"];
+/// Words of one file that are given to its functions, all together.
+const MAX_WORDS: usize = 1_000_000;
+
+/// Values inside values that are followed.
+const MAX_DEPTH: u32 = 250;
+/// Steps of one chain: `a.b.c` and `a + b + c`. Each is one level of the tree.
+const MAX_CHAIN: u32 = 3_000;
+
+const END: &[&str] = &[
+    "end", "else", "elsif", "when", "in", "rescue", "ensure", "then",
+];
 
 impl Ps<'_> {
     /// The class around this place with everything around it.
@@ -242,6 +266,58 @@ impl Ps<'_> {
         let is = self.peek().is_some_and(|t| t.op(s) || t.word(s));
         self.i += usize::from(is);
         is
+    }
+
+    /// A value inside another one.
+    fn deeper(&mut self, read: fn(&mut Self) -> X) -> X {
+        if self.depth >= MAX_DEPTH {
+            return self.cut();
+        }
+        self.depth += 1;
+        let x = read(self);
+        self.depth -= 1;
+        x
+    }
+
+    /// Leave a value out, with every bracket and block in it.
+    fn cut(&mut self) -> X {
+        let line = self.line();
+        let mut open = 0;
+        let mut starts = true;
+        while let Some(t) = self.peek() {
+            let word = if t.t == T::Id { t.s.as_str() } else { "" };
+            let sign = if t.t == T::Op { t.s.as_str() } else { "" };
+            let opens = matches!(sign, "(" | "[" | "{")
+                || matches!(word, "do" | "def" | "class" | "module" | "begin" | "case")
+                || (starts && matches!(word, "if" | "unless" | "while" | "until" | "for"));
+            let closes = matches!(sign, ")" | "]" | "}") || word == "end";
+            if open == 0 && (closes || t.t == T::Nl) {
+                break;
+            }
+            open += i32::from(opens) - i32::from(closes);
+            starts = t.t == T::Nl || t.t == T::Op || matches!(word, "then" | "else" | "do");
+            self.i += 1;
+        }
+        self.missed(line)
+    }
+
+    /// Say once per file that something is left out.
+    fn missed(&mut self, line: u32) -> X {
+        let cuts = &mut self.out.p.cuts;
+        if !cuts.iter().any(|(file, _)| *file == self.file) {
+            cuts.push((self.file, line));
+        }
+        mk(line, E::Cut)
+    }
+
+    /// One more step of a chain; one that does not end starts anew.
+    fn longer(&mut self, steps: &mut u32, x: X) -> X {
+        *steps += 1;
+        if *steps <= MAX_CHAIN {
+            return x;
+        }
+        *steps = 0;
+        self.missed(x.line)
     }
 
     fn skip_nl(&mut self) {
@@ -296,7 +372,9 @@ impl Ps<'_> {
                 all
             };
         }
+        let mut steps = 0;
         loop {
+            x = self.longer(&mut steps, x);
             let Some(t) = self.peek() else { return x };
             if t.t != T::Id {
                 return x;
@@ -330,7 +408,9 @@ impl Ps<'_> {
 
     fn expr(&mut self) -> X {
         let mut left = self.not();
+        let mut steps = 0;
         loop {
+            left = self.longer(&mut steps, left);
             let op = match self.peek() {
                 Some(t) if t.word("and") => "&&",
                 Some(t) if t.word("or") => "||",
@@ -347,7 +427,7 @@ impl Ps<'_> {
         if self.word("not") {
             let line = self.line();
             self.i += 1;
-            let x = self.not();
+            let x = self.deeper(Self::not);
             return mk(line, E::Not(x));
         }
         self.assign()
@@ -375,7 +455,7 @@ impl Ps<'_> {
     /// One value, or several that make a list: `a = 1, 2`
     fn values(&mut self) -> X {
         self.eat("*");
-        let first = self.assign();
+        let first = self.deeper(Self::assign);
         if self.command || !self.op(",") {
             return first;
         }
@@ -405,7 +485,11 @@ impl Ps<'_> {
                     E::Call(f, args) if args.is_empty() => Rc::clone(f),
                     _ => left,
                 };
-                let right = if matches!(left.e, E::Name(..)) { self.values() } else { self.assign() };
+                let right = if matches!(left.e, E::Name(..)) {
+                    self.values()
+                } else {
+                    self.deeper(Self::assign)
+                };
                 self.constant(&left, &right);
                 mk(line, E::Assign(left, right))
             }
@@ -417,7 +501,7 @@ impl Ps<'_> {
                     E::Call(f, args) if args.is_empty() => Rc::clone(f),
                     _ => left,
                 };
-                let right = self.assign();
+                let right = self.deeper(Self::assign);
                 if op == "||=" {
                     return mk(line, E::Assign(left, right));
                 }
@@ -463,25 +547,30 @@ impl Ps<'_> {
         }
         self.i += 1;
         self.skip_nl();
-        let yes = self.ternary();
+        let yes = self.deeper(Self::ternary);
         self.skip_nl();
         // The colon stands alone or is written on the next word.
         if !self.eat(":") {
             return head;
         }
         self.skip_nl();
-        let no = self.ternary();
+        let no = self.deeper(Self::ternary);
         let line = head.line;
         let arm = |pat: &str, x: X| Arm {
             pat: Rc::from(flat(&lex(pat, line))),
             body: Rc::new(vec![x]),
         };
-        mk(line, E::Branch(Some(head), vec![arm("yes", yes), arm("", no)]))
+        mk(
+            line,
+            E::Branch(Some(head), vec![arm("yes", yes), arm("", no)]),
+        )
     }
 
     fn binary(&mut self, min: u8) -> X {
         let mut left = self.unary();
+        let mut steps = 0;
         loop {
+            left = self.longer(&mut steps, left);
             let Some(t) = self.peek().filter(|t| t.t == T::Op) else {
                 return left;
             };
@@ -506,7 +595,9 @@ impl Ps<'_> {
             self.i += 1;
             self.skip_nl();
             let open = level == 1
-                && self.peek().is_none_or(|t| t.t == T::Nl || t.op(")") || t.op("]") || t.word("then"));
+                && self
+                    .peek()
+                    .is_none_or(|t| t.t == T::Nl || t.op(")") || t.op("]") || t.word("then"));
             if open {
                 let none = mk(left.line, E::Null);
                 left = mk(left.line, E::Bin(Rc::from(op.as_str()), left, none));
@@ -520,13 +611,13 @@ impl Ps<'_> {
     fn unary(&mut self) -> X {
         let line = self.line();
         if self.eat("!") {
-            let x = self.unary();
+            let x = self.deeper(Self::unary);
             return mk(line, E::Not(x));
         }
         if self.op("-") || self.op("+") || self.op("&") || self.op("*") || self.op("**") {
             let minus = self.op("-");
             self.i += 1;
-            let x = self.unary();
+            let x = self.deeper(Self::unary);
             return match &x.e {
                 E::Num(n) if minus => mk(line, E::Num(-n)),
                 _ => x,
@@ -534,16 +625,18 @@ impl Ps<'_> {
         }
         if self.word("defined?") {
             self.i += 1;
-            let x = self.unary();
+            let x = self.deeper(Self::unary);
             return mk(line, E::Other(vec![x]));
         }
-        let x = self.primary();
+        let x = self.deeper(Self::primary);
         self.after(x)
     }
 
     /// Members, indexes and blocks behind a value.
     fn after(&mut self, mut x: X) -> X {
+        let mut steps = 0;
         loop {
+            x = self.longer(&mut steps, x);
             let line = self.line();
             let Some(t) = self.peek() else { return x };
             if t.t == T::Op {
@@ -557,7 +650,9 @@ impl Ps<'_> {
                             x = mk(line, E::Call(x, args));
                             continue;
                         }
-                        let Some(name) = self.peek().map(|t| t.s.clone()) else { return x };
+                        let Some(name) = self.peek().map(|t| t.s.clone()) else {
+                            return x;
+                        };
                         // `x.class: 1` can not be, so a label is a name in front of `? :`.
                         self.i += 1;
                         if name == "freeze" || name == "html_safe" {
@@ -569,7 +664,9 @@ impl Ps<'_> {
                     }
                     "::" => {
                         self.i += 1;
-                        let Some(name) = self.peek().map(|t| t.s.clone()) else { return x };
+                        let Some(name) = self.peek().map(|t| t.s.clone()) else {
+                            return x;
+                        };
                         self.i += 1;
                         let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
                         if let (E::Name(parts, _), true) = (&x.e, upper) {
@@ -596,7 +693,10 @@ impl Ps<'_> {
                     _ => {}
                 }
             }
-            if t.word("do") && !self.command && matches!(x.e, E::Call(..) | E::Dot(..) | E::Name(..)) {
+            if t.word("do")
+                && !self.command
+                && matches!(x.e, E::Call(..) | E::Dot(..) | E::Name(..))
+            {
                 let f = self.block();
                 x = with_block(x, f);
                 continue;
@@ -614,7 +714,10 @@ impl Ps<'_> {
             T::Nl => false,
             T::Id => !KEYWORDS.contains(&t.s.as_str()),
             T::Op => {
-                let tight = self.t.get(self.i + 1).is_some_and(|n| !n.sp && n.t != T::Nl);
+                let tight = self
+                    .t
+                    .get(self.i + 1)
+                    .is_some_and(|n| !n.sp && n.t != T::Nl);
                 match t.s.as_str() {
                     "[" | "->" | "!" => true,
                     "::" | "*" | "&" | "-" | "**" => tight,
@@ -646,7 +749,11 @@ impl Ps<'_> {
         self.i += 1;
         let command = std::mem::replace(&mut self.command, false);
         self.skip_nl();
-        let args = if self.op(")") || self.op("]") { Vec::new() } else { self.args() };
+        let args = if self.op(")") || self.op("]") {
+            Vec::new()
+        } else {
+            self.args()
+        };
         self.skip_nl();
         if !self.eat(")") {
             self.eat("]");
@@ -658,6 +765,8 @@ impl Ps<'_> {
     fn args(&mut self) -> Vec<Arg> {
         let mut out: Vec<Arg> = Vec::new();
         let mut pairs: Vec<(X, X)> = Vec::new();
+        // Which keys of the pairs are symbols.
+        let mut symbols: Vec<bool> = Vec::new();
         loop {
             self.skip_nl();
             let Some(t) = self.peek().cloned() else { break };
@@ -666,7 +775,9 @@ impl Ps<'_> {
             }
             if t.t == T::Label {
                 self.i += 1;
-                let short = self.peek().is_none_or(|n| n.op(",") || n.op(")") || n.t == T::Nl);
+                let short = self
+                    .peek()
+                    .is_none_or(|n| n.op(",") || n.op(")") || n.t == T::Nl);
                 let v = if short && t.parts.is_empty() {
                     mk(t.line, E::Name(vec![Rc::from(t.s.as_str())], Vec::new()))
                 } else {
@@ -685,6 +796,11 @@ impl Ps<'_> {
                     // `&:name` and `&block` are not values of their own.
                     if !t.op("&") {
                         out.push(pos(mk(t.line, E::Other(vec![v]))));
+                    } else if !matches!(v.e, E::Str(_)) {
+                        out.push(Arg {
+                            label: Some(Rc::from("&")),
+                            v,
+                        });
                     }
                 }
             } else {
@@ -693,6 +809,7 @@ impl Ps<'_> {
                     self.skip_nl();
                     let to = self.assign();
                     pairs.push((v, to));
+                    symbols.push(t.t == T::Sym);
                 } else {
                     out.push(pos(v));
                 }
@@ -705,12 +822,20 @@ impl Ps<'_> {
             // Symbols as keys are the older way to write labels.
             let line = k.line;
             let mut rest = Vec::new();
-            for (k, v) in pairs {
+            let named = pairs.len() > 1;
+            for ((k, v), symbol) in pairs.into_iter().zip(symbols) {
+                // `get :all => 'pens#all'` names a path, `scope :path => 'x'` an option.
+                let option =
+                    |s: &str| symbol && (named && !rest.is_empty() || OPTIONS.contains(&s));
                 match &k.e {
-                    E::Str(s) if !s.contains(['/', ' ']) && !out.is_empty() => out.push(Arg {
-                        label: Some(Rc::clone(s)),
-                        v,
-                    }),
+                    E::Str(s)
+                        if symbol && !s.contains(['/', ' ']) && (!out.is_empty() || option(s)) =>
+                    {
+                        out.push(Arg {
+                            label: Some(Rc::clone(s)),
+                            v,
+                        })
+                    }
                     _ => rest.push((k, v)),
                 }
             }
@@ -735,6 +860,8 @@ impl Ps<'_> {
         } else {
             Vec::new()
         };
+        // What a block names is gone after it.
+        let known = self.known.clone();
         for p in &params {
             self.known.insert(p.name().to_owned());
         }
@@ -749,14 +876,33 @@ impl Ps<'_> {
             body
         };
         self.command = command;
+        self.known = known;
         self.function("", line, params, body, from)
     }
 
-    fn function(&mut self, name: &str, line: u32, params: Vec<Prm>, body: Vec<X>, from: usize) -> X {
+    /// The words since a place. Blocks in blocks have the same ones again and
+    /// again, so there is an end to it.
+    fn words(&mut self, from: usize) -> Rc<[Tok]> {
+        let toks = &self.t[from.min(self.i)..self.i];
+        self.copied += toks.len();
+        if self.copied > MAX_WORDS {
+            return Rc::from([]);
+        }
+        Rc::from(flat(toks))
+    }
+
+    fn function(
+        &mut self,
+        name: &str,
+        line: u32,
+        params: Vec<Prm>,
+        body: Vec<X>,
+        from: usize,
+    ) -> X {
         let mut f = Func::new(D, self.file, line, name);
         f.params = params;
         f.owner = self.around();
-        f.src = Rc::from(flat(&self.t[from.min(self.i)..self.i]));
+        f.src = self.words(from);
         // The last value is the result.
         f.mods.push(Rc::from("last"));
         f.set_body(body);
@@ -864,6 +1010,8 @@ impl Ps<'_> {
                         known: self.known.clone(),
                         command: false,
                         shared: false,
+                        depth: self.depth + 1,
+                        copied: self.copied,
                     };
                     if !toks.is_empty() {
                         all.push(inner.stmt());
@@ -885,7 +1033,7 @@ impl Ps<'_> {
                 let mut e = self.string(&t);
                 // Strings side by side are one.
                 while self.peek().is_some_and(|n| n.t == T::Str) && t.t == T::Str {
-                    let next = self.primary();
+                    let next = self.deeper(Self::primary);
                     e = join("+", mk(line, e), next);
                 }
                 e
@@ -974,21 +1122,23 @@ impl Ps<'_> {
                     }
                     names
                 };
+                let known = self.known.clone();
                 for p in &params {
                     self.known.insert(p.name().to_owned());
                 }
                 let block = self.block();
+                self.known = known;
                 let E::Fun(f) = &block.e else { return block };
                 let body = f.body().to_vec();
                 self.function("", line, params, body, from)
             }
             "::" => {
                 self.i += 1;
-                self.primary()
+                self.deeper(Self::primary)
             }
             ".." | "..." => {
                 self.i += 1;
-                self.unary()
+                self.deeper(Self::unary)
             }
             _ => {
                 self.i += 1;
@@ -1041,7 +1191,7 @@ impl Ps<'_> {
             }
             "return" | "break" | "next" => {
                 let ends = self.peek().is_none_or(|n| {
-                    n.t == T::Nl || n.op("}") || (n.t == T::Id && KEYWORDS.contains(&n.s.as_str()) )
+                    n.t == T::Nl || n.op("}") || (n.t == T::Id && KEYWORDS.contains(&n.s.as_str()))
                 });
                 let v = (!ends).then(|| self.values());
                 mk(line, E::Return(v))
@@ -1062,7 +1212,11 @@ impl Ps<'_> {
                 }
                 let x = self.called(Rc::clone(&f));
                 // A name nobody gave a value is a call.
-                if Rc::ptr_eq(&x, &f) { mk(line, E::Call(f, Vec::new())) } else { x }
+                if Rc::ptr_eq(&x, &f) {
+                    mk(line, E::Call(f, Vec::new()))
+                } else {
+                    x
+                }
             }
         }
     }
@@ -1100,7 +1254,10 @@ impl Ps<'_> {
     fn case(&mut self) -> X {
         let line = self.line();
         let command = std::mem::replace(&mut self.command, false);
-        let head = self.peek().is_some_and(|t| t.t != T::Nl).then(|| self.stmt());
+        let head = self
+            .peek()
+            .is_some_and(|t| t.t != T::Nl)
+            .then(|| self.stmt());
         self.command = command;
         self.skip_nl();
         let mut arms = Vec::new();
@@ -1155,7 +1312,8 @@ impl Ps<'_> {
         } else {
             self.params("")
         };
-        self.known.extend(params.iter().map(|p| p.name().to_owned()));
+        self.known
+            .extend(params.iter().map(|p| p.name().to_owned()));
         let from = self.i;
         let body = if self.eat("=") {
             self.skip_nl();
@@ -1163,7 +1321,7 @@ impl Ps<'_> {
         } else {
             self.guarded()
         };
-        let src = Rc::from(flat(&self.t[from.min(self.i)..self.i]));
+        let src = self.words(from);
         self.eat("end");
         self.known = known;
         let mut f = Func::new(D, self.file, line, &name);
@@ -1232,7 +1390,11 @@ impl Ps<'_> {
         self.shared = shared;
         let name = self.owner.join(".");
         self.owner.truncate(depth);
-        let kind = if t.s == "module" { Kind::Open } else { Kind::Struct };
+        let kind = if t.s == "module" {
+            Kind::Open
+        } else {
+            Kind::Struct
+        };
         let mut d = TypeDecl::new(&name, kind, self.file, line);
         d.doc.clone_from(&t.doc);
         // Written names; what they stand for is known when all files are read.
@@ -1240,8 +1402,11 @@ impl Ps<'_> {
         d.supers.extend(parent.as_deref().map(written));
         for x in &body {
             let E::Call(f, args) = &x.e else { continue };
-            if f.path().is_some_and(|n| matches!(&*n, "include" | "prepend" | "helpers")) {
-                d.supers.extend(args.iter().filter_map(|a| a.v.path()).map(|p| written(&p)));
+            if f.path()
+                .is_some_and(|n| matches!(&*n, "include" | "prepend" | "helpers"))
+            {
+                d.supers
+                    .extend(args.iter().filter_map(|a| a.v.path()).map(|p| written(&p)));
             }
         }
         self.out.p.add_type(d);
@@ -1360,6 +1525,24 @@ pub(super) fn dotted(x: &X) -> Option<String> {
     }
 }
 
+/// Options that a call of the routes may start with.
+const OPTIONS: &[&str] = &[
+    "path",
+    "module",
+    "to",
+    "via",
+    "only",
+    "except",
+    "constraints",
+    "subdomain",
+    "defaults",
+    "format",
+    "shallow",
+    "controller",
+    "at",
+    "as",
+];
+
 pub(super) fn labelled<'a>(args: &'a [Arg], name: &str) -> Option<&'a X> {
     args.iter()
         .find(|a| a.label.as_deref() == Some(name))
@@ -1389,7 +1572,8 @@ mod tests {
         for (_, x) in &r.p.top {
             crate::langs::tokens::syn::walk(x, &mut |x| {
                 if let Some((_, name, args)) = ask(x) {
-                    let labels: Vec<&str> = args.iter().filter_map(|a| a.label.as_deref()).collect();
+                    let labels: Vec<&str> =
+                        args.iter().filter_map(|a| a.label.as_deref()).collect();
                     out.push(format!("{name}/{}{labels:?}", args.len()));
                 }
             });
@@ -1401,7 +1585,13 @@ mod tests {
     fn blocks_go_to_the_command() {
         assert_eq!(
             calls("scope path: 'a', on: b do\n  get :x, to: 'y#z'\nend\nf(1) { g }"),
-            ["scope/3[\"path\", \"on\", \"do\"]", "b/0[]", "get/2[\"to\"]", "f/2[\"do\"]", "g/0[]"]
+            [
+                "scope/3[\"path\", \"on\", \"do\"]",
+                "b/0[]",
+                "get/2[\"to\"]",
+                "f/2[\"do\"]",
+                "g/0[]"
+            ]
         );
     }
 

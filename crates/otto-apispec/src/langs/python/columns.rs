@@ -16,7 +16,8 @@ type Column = (String, Val);
 /// Rows that hold the columns that were asked for. The rows of one column can
 /// be the values themselves.
 fn rows(columns: Vec<Column>, single: bool) -> Val {
-    let (names, values): (Vec<Val>, Vec<Val>) = columns.into_iter().map(|(n, v)| (Val::str(n), v)).unzip();
+    let (names, values): (Vec<Val>, Vec<Val>) =
+        columns.into_iter().map(|(n, v)| (Val::str(n), v)).unzip();
     Val::map(vec![
         ("%query".to_owned(), Val::list(values)),
         ("%names".to_owned(), Val::list(names)),
@@ -31,7 +32,11 @@ fn columns_of(rows: &Val) -> Option<(Vec<Column>, bool)> {
     };
     let names = rows.entry("%names")?.items();
     let single = rows.entry("%single").and_then(|s| s.as_bool()) == Some(true);
-    let columns = names.iter().filter_map(Val::as_str).zip(values.items()).collect();
+    let columns = names
+        .iter()
+        .filter_map(Val::as_str)
+        .zip(values.items())
+        .collect();
     Some((columns, single))
 }
 
@@ -45,11 +50,18 @@ impl Py {
         if self.data_kind(class) != Some(DataKind::Table) {
             return None;
         }
-        let field = self.table_fields(class).into_iter().find(|f| f.name == name)?;
+        let field = self
+            .table_fields(class)
+            .into_iter()
+            .find(|f| f.name == name)?;
         Some((name.to_owned(), Val::shaped(field.schema)))
     }
 
-    pub fn names_column(&self, class: &std::rc::Rc<crate::langs::script::value::Class>, name: &str) -> bool {
+    pub fn names_column(
+        &self,
+        class: &std::rc::Rc<crate::langs::script::value::Class>,
+        name: &str,
+    ) -> bool {
         let sure = class.find_fixed(name).and_then(|v| called(&v));
         sure.is_some_and(|(_, word)| matches!(word.as_str(), "Column" | "mapped_column"))
             && self.data_kind(class) == Some(DataKind::Table)
@@ -98,7 +110,9 @@ impl Py {
     /// What a method of such rows, or a call that is given them, returns.
     pub fn columns_call(&self, of: &Val, name: &str) -> Option<Val> {
         let (columns, single) = columns_of(of)?;
-        let first = columns.first().map_or_else(|| Val::opaque(None), |(_, v)| v.clone());
+        let first = columns
+            .first()
+            .map_or_else(|| Val::opaque(None), |(_, v)| v.clone());
         let row = self.column_row(of);
         Some(match name {
             // A count is always there.
@@ -153,7 +167,11 @@ impl Py {
             "CharEnumField" | "IntEnumField" => {
                 return match kind()? {
                     Val::Class(class) => Some(self.class_schema(&class)),
-                    _ => Some(if word == "CharEnumField" { string_schema() } else { json!({"type": "integer"}) }),
+                    _ => Some(if word == "CharEnumField" {
+                        string_schema()
+                    } else {
+                        json!({"type": "integer"})
+                    }),
                 }
             }
             "ArrayField" if named(val, "element_type").is_some() => {

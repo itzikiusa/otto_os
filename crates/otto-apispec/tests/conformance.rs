@@ -785,7 +785,8 @@ impl Sides<'_> {
                 if is_error && declared.get(status).is_none() {
                     row.open.push(format!("{key}: status {status} was seen"));
                 } else {
-                    row.fields.push(format!("{key}: status {status} is missing"));
+                    row.fields
+                        .push(format!("{key}: status {status} is missing"));
                 }
                 continue;
             };
@@ -921,7 +922,9 @@ fn media<'a>(content: &'a Value, mime: &str) -> Option<&'a Value> {
 }
 
 fn no_media(what: &str, mime: &str, found: &Value) -> String {
-    let have: Vec<&String> = found.as_object().map_or_else(Vec::new, |f| f.keys().collect());
+    let have: Vec<&String> = found
+        .as_object()
+        .map_or_else(Vec::new, |f| f.keys().collect());
     format!("{what} has no {mime}, found {have:?}")
 }
 
@@ -987,15 +990,24 @@ impl<'a> Fit<'a> {
 
     fn check_shape(&mut self, schema: &Value, shape: &Value, at: &str, depth: u8) {
         if depth > 60 {
-            self.wrong.push(format!("{at}: nested too deeply to compare"));
+            self.wrong
+                .push(format!("{at}: nested too deeply to compare"));
             return;
         }
         let mut parts = self.parts(schema, 0);
         let says = [
-            "type", "properties", "items", "enum", "anyOf", "oneOf", "additionalProperties",
+            "type",
+            "properties",
+            "items",
+            "enum",
+            "anyOf",
+            "oneOf",
+            "additionalProperties",
         ];
         let unknown = parts.iter().any(|p| p["x-otto-unknown"] == true);
-        let typed = parts.iter().any(|p| says.iter().any(|k| p.get(k).is_some()));
+        let typed = parts
+            .iter()
+            .any(|p| says.iter().any(|k| p.get(k).is_some()));
         let kind = text(shape, "type");
         // A handler that hands a whole body on shows none of its fields.
         let bare = !self.answer
@@ -1067,7 +1079,10 @@ impl<'a> Fit<'a> {
             let mut fit = Self::new(self.spec, self.answer);
             fit.echo = self.echo;
             fit.check(&json!({ "allOf": all }), shape, at, depth + 1);
-            if best.as_ref().is_none_or(|b| fit.wrong.len() < b.wrong.len()) {
+            if best
+                .as_ref()
+                .is_none_or(|b| fit.wrong.len() < b.wrong.len())
+            {
                 best = Some(fit);
             }
         }
@@ -1112,9 +1127,8 @@ impl<'a> Fit<'a> {
         };
         let own = part["type"].as_str().unwrap_or(implied);
         let kind = text(shape, "type");
-        let same = own.is_empty()
-            || own == kind
-            || (self.answer && own == "number" && kind == "integer");
+        let same =
+            own.is_empty() || own == kind || (self.answer && own == "number" && kind == "integer");
         // Only a file is told apart from other text.
         let file = |v: &Value| v["format"] == "binary";
         same && (own != "string" || file(part) == file(shape))
@@ -1432,7 +1446,10 @@ fn only_matters_of_taste_are_settled() {
         json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] }),
         json!({ "type": "string", "nullable": true })
     ));
-    assert!(!same(json!({ "type": "string" }), json!({ "type": "integer" })));
+    assert!(!same(
+        json!({ "type": "string" }),
+        json!({ "type": "integer" })
+    ));
     assert!(!same(
         json!({ "type": "string", "format": "uuid" }),
         json!({ "type": "string" })
@@ -1569,7 +1586,12 @@ fn a_seen_body_must_fit_the_schema() {
     let fit = |properties: Value, answer: bool| {
         let mut fit = Fit::new(&spec, answer);
         let shape = json!({ "type": "object", "properties": properties });
-        fit.check(&json!({ "$ref": "#/components/schemas/Pot" }), &shape, "pot", 0);
+        fit.check(
+            &json!({ "$ref": "#/components/schemas/Pot" }),
+            &shape,
+            "pot",
+            0,
+        );
         (fit.wrong.len(), fit.open.len())
     };
     let kind = |name: &str| json!({ "type": name });
@@ -1598,8 +1620,14 @@ fn a_seen_body_must_fit_the_schema() {
         ("unheard", kind("string")),
         ("photo", kind("string")),
         ("marks", kind("string")),
-        ("marks", json!({ "type": "array", "items": kind("integer") })),
-        ("sizes", json!({ "type": "object", "properties": { "rim": kind("string") } })),
+        (
+            "marks",
+            json!({ "type": "array", "items": kind("integer") }),
+        ),
+        (
+            "sizes",
+            json!({ "type": "object", "properties": { "rim": kind("string") } }),
+        ),
         ("odd", kind("string")),
         ("either", kind("integer")),
     ] {

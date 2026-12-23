@@ -22,14 +22,24 @@ use self::schema::Dart;
 use super::tokens::eval::{host_of, Hit, Interp};
 use super::tokens::generic;
 use super::tokens::out::{
-    add_hints, demands, add_param, binary, body, combine, describe, empty, file_reply, param, placeholders,
-    reply, template, text, unread, Login, Sink, Style, JSON, MULTIPART,
+    add_hints, add_param, binary, body, combine, demands, describe, empty, file_reply, param,
+    placeholders, reply, template, text, unread, Login, Sink, Style, JSON, MULTIPART,
 };
 use super::tokens::scan::{fill, Scan};
 use super::tokens::syn::{Func, Program};
 use super::tokens::value::{Rec, V};
 use super::{Found, LanguageReader, RepoFiles};
 use crate::model::{object_schema, unknown_schema, Op, Place, Request};
+
+/// Words of a source that show which framework it uses.
+const USED: &[(&str, &str)] = &[
+    ("package:shelf_router", "shelf_router"),
+    ("package:dart_frog", "Dart Frog"),
+    ("package:serverpod", "Serverpod"),
+    ("package:conduit", "Conduit"),
+    ("package:alfred", "Alfred"),
+    ("package:angel3_framework", "Angel3"),
+];
 
 pub(crate) struct DartReader;
 
@@ -44,33 +54,64 @@ impl LanguageReader for DartReader {
 
     fn read(&self, repo: &RepoFiles) -> Found {
         let mut p = Program::default();
-        for rel in repo.sources(&["dart"]) {
-            if own(rel) {
-                if let Some(text) = repo.text(rel) {
-                    items::add_file(&mut p, rel, &text);
+        let mut packages = Vec::new();
+        let mut files: Vec<String> = repo
+            .sources(&["dart"])
+            .iter()
+            .map(|r| r.to_string())
+            .collect();
+        files.retain(|rel| own(rel));
+        for rel in repo.sources(&["yaml", "yml"]) {
+            if let Some(dir) = rel.strip_suffix("pubspec.yaml") {
+                let text = repo.text(rel).unwrap_or_default();
+                if let Some(name) = package(&text) {
+                    // A package named like a test has its main file all the same.
+                    let main = format!("{dir}lib/{name}.dart");
+                    if repo.contains(&main) && !files.contains(&main) {
+                        files.push(main);
+                    }
+                    packages.push((name, dir.to_owned()));
                 }
             }
-        }
-        for rel in repo.sources(&["yaml", "yml"]) {
-            let model = rel.contains(".spy.")
-                || rel.contains("/protocol/")
-                || rel.contains("/models/");
+            let model =
+                rel.contains(".spy.") || rel.contains("/protocol/") || rel.contains("/models/");
             if model {
                 if let Some(text) = repo.text(rel) {
                     items::add_model(&mut p, rel, &text);
                 }
             }
         }
+        for rel in &files {
+            if let Some(text) = repo.text(rel) {
+                items::add_file(&mut p, rel, &text);
+            }
+        }
+        items::hand_on(&mut p, &packages);
         read_program(&p)
     }
+}
+
+/// The name a package gives itself.
+fn package(pubspec: &str) -> Option<String> {
+    let name = pubspec.lines().find_map(|l| l.strip_prefix("name:"))?;
+    let name = name.split('#').next()?.trim();
+    Some(name.trim_matches(['"', '\'']).to_owned())
 }
 
 /// Whether a file is written by hand, or generated code that says something new.
 fn own(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    let made = [".g.dart", ".freezed.dart", ".mocks.dart", ".gr.dart", "_test.dart"];
+    let made = [
+        ".g.dart",
+        ".freezed.dart",
+        ".mocks.dart",
+        ".gr.dart",
+        "_test.dart",
+    ];
     !made.iter().any(|end| name.ends_with(end))
-        && !rel.split('/').any(|d| matches!(d, ".dart_tool" | "build" | "test" | ".pub-cache"))
+        && !rel
+            .split('/')
+            .any(|d| matches!(d, ".dart_tool" | "build" | "test" | ".pub-cache"))
 }
 
 pub(crate) fn read_program(p: &Program) -> Found {
@@ -96,6 +137,7 @@ pub(crate) fn read_program(p: &Program) -> Found {
         }
         sink.add(&op, &raw.methods);
     }
+    sink.nothing(USED);
     sink.found
 }
 
@@ -205,7 +247,14 @@ fn pages(sink: &mut Sink<'_>) {
                 .filter(|m| !m.is_empty())
                 .into_iter()
                 .collect();
-            details(sink, &mut op, &page.f, "dart_frog", &only, page.logins.clone());
+            details(
+                sink,
+                &mut op,
+                &page.f,
+                "dart_frog",
+                &only,
+                page.logins.clone(),
+            );
             let only = methods_for(&op, &only);
             sink.add(&op, &only);
         }
@@ -261,7 +310,11 @@ fn operation(sink: &mut Sink<'_>, hit: &mut Hit) {
             }
             methods = methods_for(&op, &methods);
             // Alfred's own handler for CORS answers these before the route does.
-            let cors = hit.fw == "alfred" && hit.guards.iter().any(|g| &*g.name == "cors" && g.v.fun().is_none());
+            let cors = hit.fw == "alfred"
+                && hit
+                    .guards
+                    .iter()
+                    .any(|g| &*g.name == "cors" && g.v.fun().is_none());
             if cors && methods == ["OPTIONS"] {
                 op.request = Request::None;
                 op.replies = vec![empty(200)];
@@ -298,7 +351,11 @@ fn operation(sink: &mut Sink<'_>, hit: &mut Hit) {
 /// Parameters of an Angel handler that are filled in by their names.
 fn injected(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>) {
     let names = placeholders(&op.path);
-    for prm in f.params.iter().filter(|p| names.iter().any(|n| n == p.name())) {
+    for prm in f
+        .params
+        .iter()
+        .filter(|p| names.iter().any(|n| n == p.name()))
+    {
         let schema = sink.schema(&prm.ty, f.file);
         add_param(&mut op.params, param(Place::Path, prm.name(), schema, true));
     }
@@ -310,7 +367,12 @@ fn injected(sink: &mut Sink<'_>, op: &mut Op, f: &Rc<Func>) {
             "CookieValue" => (Place::Cookie, prm.name()),
             _ => continue,
         };
-        let name = a.args.iter().find_map(|t| t.text()).unwrap_or(name).to_owned();
+        let name = a
+            .args
+            .iter()
+            .find_map(|t| t.text())
+            .unwrap_or(name)
+            .to_owned();
         let schema = sink.schema(&prm.ty, f.file);
         let required = !prm.named && !prm.ty.is(&["?"]);
         add_param(&mut op.params, param(place, &name, schema, required));

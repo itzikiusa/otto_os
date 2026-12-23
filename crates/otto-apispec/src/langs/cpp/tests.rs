@@ -12,7 +12,7 @@ fn read(files: &[(&str, &str)]) -> Found {
     let mut p = Program::default();
     let mut yaml: Vec<&str> = Vec::new();
     for (rel, text) in files {
-        if rel.ends_with(".yaml") {
+        if rel.contains(".yaml") {
             yaml.push(rel);
         } else {
             add_file(&mut p, rel, text);
@@ -229,7 +229,10 @@ void run() {
     assert_eq!(fields(&found, create), ["id", "user-name"]);
     assert_eq!(statuses(create), [201, 400]);
     let get = op(&found, "GET", "/users/{userId}");
-    assert_eq!(params(get), ["header:X-Trace", "path:userId", "query:language?"]);
+    assert_eq!(
+        params(get),
+        ["header:X-Trace", "path:userId", "query:language?"]
+    );
 }
 
 #[test]
@@ -262,7 +265,10 @@ class Stats {
     )]);
     let all = routes(&found);
     assert!(all.contains(&"GET /value/{name}".to_owned()), "{all:?}");
-    assert!(all.iter().any(|r| r.starts_with("POST /record/{name}")), "{all:?}");
+    assert!(
+        all.iter().any(|r| r.starts_with("POST /record/{name}")),
+        "{all:?}"
+    );
     let get = op(&found, "GET", "/value/{name}");
     assert_eq!(params(get), ["path:name", "query:deep?"]);
     assert_eq!(statuses(get), [200, 404]);
@@ -300,7 +306,7 @@ int main() {
     )]);
     assert_eq!(
         routes(&found),
-        ["GET /public/*", "POST /users/{id}"]
+        ["GET /numbers/{param1}", "GET /public/*", "POST /users/{id}"]
     );
     let create = op(&found, "POST", "/users/{id}");
     assert_eq!(fields(&found, create), ["name"]);
@@ -367,7 +373,10 @@ int main() {
     let post = op(&found, "POST", "/api/orders");
     assert_eq!(fields(&found, post), ["name"]);
     assert_eq!(statuses(post), [201]);
-    assert_eq!(answer(&found, op(&found, "GET", "/api/orders"), 200), ["count"]);
+    assert_eq!(
+        answer(&found, op(&found, "GET", "/api/orders"), 200),
+        ["count"]
+    );
 }
 
 #[test]
@@ -547,8 +556,14 @@ int main(int argc, char* argv[]) {
     assert_eq!(
         routes(&found),
         [
-            "DELETE /ovens", "GET /first", "GET /ovens", "GET /pictures/*", "GET /second",
-            "POST /labels", "POST /orders", "POST /ovens",
+            "DELETE /ovens",
+            "GET /first",
+            "GET /ovens",
+            "GET /pictures/*",
+            "GET /second",
+            "POST /labels",
+            "POST /orders",
+            "POST /ovens",
         ]
     );
     assert_eq!(statuses(op(&found, "GET", "/second")), [204]);
@@ -563,12 +578,17 @@ int main(int argc, char* argv[]) {
     let order = op(&found, "POST", "/orders");
     assert_eq!(mime(order), "application/x-www-form-urlencoded");
     assert_eq!(fields(&found, order), ["buyer"]);
-    assert_eq!(order.replies[0].mime.as_deref(), Some("application/octet-stream"));
+    assert_eq!(
+        order.replies[0].mime.as_deref(),
+        Some("application/octet-stream")
+    );
     let Request::Bodies { bodies, .. } = &op(&found, "POST", "/labels").request else {
         panic!("no form");
     };
     assert_eq!(bodies[0].schema["properties"]["paper"]["format"], "binary");
-    assert!(bodies[0].schema["properties"]["words"].get("format").is_none());
+    assert!(bodies[0].schema["properties"]["words"]
+        .get("format")
+        .is_none());
     let [late] = &found.needs_look[..] else {
         panic!("{:?}", found.needs_look);
     };
@@ -606,12 +626,18 @@ int main() {
         routes(&found),
         ["GET /admin/stats", "GET /hello/{name}", "POST /orders"]
     );
-    assert_eq!(params(op(&found, "GET", "/hello/{name}")), ["path:name", "query:page?"]);
+    assert_eq!(
+        params(op(&found, "GET", "/hello/{name}")),
+        ["path:name", "query:page?"]
+    );
     let orders = op(&found, "POST", "/orders");
     assert_eq!(mime(orders), "application/x-www-form-urlencoded");
     assert_eq!(fields(&found, orders), ["amount"]);
     assert!(statuses(orders).contains(&401));
-    assert_eq!(answer(&found, op(&found, "GET", "/admin/stats"), 200), ["hits"]);
+    assert_eq!(
+        answer(&found, op(&found, "GET", "/admin/stats"), 200),
+        ["hits"]
+    );
 }
 
 #[test]
@@ -661,7 +687,11 @@ fn looks(found: &Found) -> Vec<String> {
 fn shown(op: &Op, status: i64) -> String {
     let reply = op.replies.iter().find(|r| r.status == Some(status));
     let reply = reply.unwrap_or_else(|| panic!("no {status}: {:?}", op.replies));
-    let schema = reply.schema.as_ref().map(ToString::to_string).unwrap_or_default();
+    let schema = reply
+        .schema
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
     format!("{} {schema}", reply.mime.as_deref().unwrap_or("-"))
 }
 
@@ -700,14 +730,22 @@ int main() {
 }
 "#,
     )]);
-    assert_eq!(routes(&found), ["GET /open", "PUT /inner/x"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /numbers/{param1}", "GET /open", "PUT /inner/x"]
+    );
     let open = op(&found, "GET", "/open");
     assert!(matches!(open.auth, Auth::None));
     assert_eq!(answer(&found, open, 200), ["ratio", "size"]);
+    let number = op(&found, "GET", "/numbers/{param1}");
+    assert_eq!(number.patterns["param1"], "\\d+");
     let inner = op(&found, "PUT", "/inner/x");
     assert!(needs(inner, &Scheme::Bearer));
-    assert_eq!((mime(inner), fields(&found, inner)), ("application/x-www-form-urlencoded", vec!["tone".to_owned()]));
-    assert_eq!(looks(&found), ["17 GET /numbers/(\\d+)"]);
+    assert_eq!(
+        (mime(inner), fields(&found, inner)),
+        ("application/x-www-form-urlencoded", vec!["tone".to_owned()])
+    );
+    assert!(looks(&found).is_empty(), "{:?}", looks(&found));
 }
 
 #[test]
@@ -746,10 +784,14 @@ int main() {
     )]);
     assert_eq!(routes(&found), ["POST /boats", "SWAP /boats"]);
     let post = op(&found, "POST", "/boats");
-    let sail = r#"{"properties":{"area":{"format":"double","type":"number"},"cloth":{"type":"string"}},"#;
+    let sail =
+        r#"{"properties":{"area":{"format":"double","type":"number"},"cloth":{"type":"string"}},"#;
     assert!(sent(post).contains(sail), "{}", sent(post));
     let made = shown(post, 201);
-    assert!(made.starts_with(r#"application/json {"items":{"properties":{"id""#), "{made}");
+    assert!(
+        made.starts_with(r#"application/json {"items":{"properties":{"id""#),
+        "{made}"
+    );
     assert!(made.contains(sail), "{made}");
 }
 
@@ -776,13 +818,22 @@ int main() {
 "#,
         ),
     ]);
-    assert_eq!(routes(&found), ["GET /up", "GET /v2/keys", "OPTIONS /up"]);
-    assert_eq!(shown(op(&found, "GET", "/up"), 200), r#"text/html {"type":"string"}"#);
-    assert_eq!(shown(op(&found, "OPTIONS", "/up"), 200), r#"text/plain {"type":"string"}"#);
+    assert_eq!(
+        routes(&found),
+        ["GET /k/{param1}", "GET /up", "GET /v2/keys", "OPTIONS /up"]
+    );
+    assert_eq!(
+        shown(op(&found, "GET", "/up"), 200),
+        r#"text/html {"type":"string"}"#
+    );
+    assert_eq!(
+        shown(op(&found, "OPTIONS", "/up"), 200),
+        r#"text/plain {"type":"string"}"#
+    );
     let keys = op(&found, "GET", "/v2/keys");
     assert_eq!(params(keys), ["query:page?"]);
     assert!(shown(keys, 200).contains("integer"), "{}", shown(keys, 200));
-    assert_eq!(looks(&found), ["13 GET /k/([a-z]+)"]);
+    assert!(looks(&found).is_empty(), "{:?}", looks(&found));
 }
 
 #[test]
@@ -811,8 +862,14 @@ int main() {
     )]);
     let post = op(&found, "POST", "/ropes");
     assert_eq!(answer(&found, post, 200), ["id", "knots"]);
-    assert!(shown(post, 200).contains(r#""turns":{"format":"double","type":"number"}"#), "{}", shown(post, 200));
-    assert!(sent(post).contains("application/json") && sent(post).contains("x-www-form-urlencoded"));
+    assert!(
+        shown(post, 200).contains(r#""turns":{"format":"double","type":"number"}"#),
+        "{}",
+        shown(post, 200)
+    );
+    assert!(
+        sent(post).contains("application/json") && sent(post).contains("x-www-form-urlencoded")
+    );
     assert!(shown(op(&found, "GET", "/ropes/{id}"), 200).contains("integer"));
 }
 
@@ -842,10 +899,16 @@ void run() {
 }
 "#,
     )]);
-    assert_eq!(routes(&found), ["GET /bell", "OPTIONS /notes", "POST /words", "PUT /notes"]);
+    assert_eq!(
+        routes(&found),
+        ["GET /bell", "OPTIONS /notes", "POST /words", "PUT /notes"]
+    );
     assert_eq!(statuses(op(&found, "GET", "/bell")), [202]);
     assert_eq!(answer(&found, op(&found, "PUT", "/notes"), 200), ["text"]);
-    assert_eq!(sent(op(&found, "POST", "/words")), r#"application/json {"type":"string"}"#);
+    assert_eq!(
+        sent(op(&found, "POST", "/words")),
+        r#"application/json {"type":"string"}"#
+    );
 }
 
 #[test]
@@ -882,7 +945,11 @@ class Factory : public HTTPRequestHandlerFactory {
     assert_eq!(fields(&found, put), ["parts", "title"]);
     assert_eq!(answer(&found, put, 200), ["parts", "title"]);
     assert_eq!(looks(&found).len(), 1, "{:?}", looks(&found));
-    assert!(looks(&found)[0].starts_with("20 POST"), "{:?}", looks(&found));
+    assert!(
+        looks(&found)[0].starts_with("20 POST"),
+        "{:?}",
+        looks(&found)
+    );
 }
 
 #[test]
@@ -946,7 +1013,13 @@ int main() {
     )]);
     assert_eq!(
         routes(&found),
-        ["GET /boxes", "GET /boxes/newest", "GET /boxes/{shelf}", "GET /boxes/{shelf}/{path2}", "STACK /boxes"]
+        [
+            "GET /boxes",
+            "GET /boxes/newest",
+            "GET /boxes/{shelf}",
+            "GET /boxes/{shelf}/{path2}",
+            "STACK /boxes"
+        ]
     );
     assert_eq!(statuses(op(&found, "GET", "/boxes/newest")), [202]);
     assert_eq!(statuses(op(&found, "GET", "/boxes/{shelf}/{path2}")), [204]);
@@ -979,6 +1052,337 @@ void setup(restinio::router::express_router_t<>& router) {
     assert_eq!(params(get), ["header:X-Trace?", "query:page?"]);
     assert_eq!(shown(get, 200), r#"text/plain {"type":"string"}"#);
     let put = op(&found, "PUT", "/tides");
-    assert_eq!((mime(put), fields(&found, put)), ("application/x-www-form-urlencoded", vec!["height".to_owned()]));
+    assert_eq!(
+        (mime(put), fields(&found, put)),
+        (
+            "application/x-www-form-urlencoded",
+            vec!["height".to_owned()]
+        )
+    );
     assert_eq!(shown(put, 204), "- ");
+}
+
+#[test]
+fn a_server_of_its_own_around_the_one_of_the_library() {
+    let found = read(&[
+        (
+            "src/hub.h",
+            r#"
+#include <httplib.h>
+class Server {
+public:
+  static Server& only(const std::string& host = "x", int port = 1);
+  void onGet(const std::string& at, const std::function<void(const httplib::Request&, httplib::Response&)>& run);
+  void onPost(const std::string& at, const std::function<void(const httplib::Request&, httplib::Response&)>& run);
+private:
+  Server(const std::string& host, int port);
+  std::unique_ptr<httplib::Server> web;
+};
+"#,
+        ),
+        (
+            "src/hub.cpp",
+            r#"
+#include "hub.h"
+Server& Server::only(const std::string& host, int port) { static Server one(host, port); return one; }
+Server::Server(const std::string& host, int port) : port_(port) {}
+void Server::onGet(const std::string& at, const std::function<void(const httplib::Request&, httplib::Response&)>& run) {
+  web->Get(at.c_str(), [run](const httplib::Request& q, httplib::Response& out) { run(q, out); });
+}
+void Server::onPost(const std::string& at, const std::function<void(const httplib::Request&, httplib::Response&)>& run) {
+  web->Post(at.c_str(), [run](const httplib::Request& q, httplib::Response& out) { run(q, out); });
+}
+"#,
+        ),
+        (
+            "src/a.cpp",
+            r#"
+#include "hub.h"
+void later() { Server::only().onPost("/nails", [](const httplib::Request&, httplib::Response& out) {}); }
+void first() {
+  Server& hub = Server::only("h");
+  hub.onGet("/bolts", [](const httplib::Request&, httplib::Response& out) {});
+  hub.only().onGet(R"(/bolts(\d+))", [](const httplib::Request&, httplib::Response& out) {});
+  hub.onPost("/bolts", [](const httplib::Request&, httplib::Response& out) {});
+  schedule("later", later);
+}
+int main() { first(); }
+"#,
+        ),
+    ]);
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /bolts",
+            "GET /bolts{param1}",
+            "POST /bolts",
+            "POST /nails"
+        ]
+    );
+}
+
+#[test]
+fn a_member_that_is_the_router_and_is_used_before_it_is_declared() {
+    let found = read(&[(
+        "src/box.cpp",
+        r#"
+#include "httplib.h"
+namespace shop {
+class Box {
+public:
+  Box() { set(); }
+  void set() { s.Get("/lids", [](const httplib::Request&, httplib::Response& out) { out.set_content("x", "text/plain"); }); }
+private:
+  httplib::Server s;
+};
+}
+int main() { shop::Box box; }
+"#,
+    )]);
+    assert_eq!(routes(&found), ["GET /lids"]);
+}
+
+#[test]
+fn a_listener_that_a_base_class_opens() {
+    let found = read(&[
+        (
+            "src/base.cpp",
+            r#"
+#include <cpprest/http_listener.h>
+class Base {
+protected:
+  http_listener ear;
+public:
+  void at(const std::string& value) {
+    uri given(value);
+    uri_builder b;
+    b.set_scheme(given.scheme());
+    b.set_path(given.path());
+    ear = http_listener(b.to_uri());
+  }
+  pplx::task<void> open() { wire(); return ear.open(); }
+  virtual void wire() {}
+  std::vector<utility::string_t> partsOf(const http_request& m) {
+    auto rest = uri::decode(m.relative_uri().path());
+    return uri::split_path(rest);
+  }
+};
+"#,
+        ),
+        (
+            "src/desk.cpp",
+            r#"
+#include <cpprest/http_listener.h>
+class Desk : public Base {
+  void wire() override {
+    ear.support(methods::GET, std::bind(&Desk::get, this, std::placeholders::_1));
+    ear.support(methods::PUT, std::bind(&Desk::put, this, std::placeholders::_1));
+  }
+  void get(http_request m) {
+    auto parts = partsOf(m);
+    if (!parts.empty()) {
+      if (parts[0] == "drawer" && parts[1] == "top") { m.reply(status_codes::OK); }
+    } else {
+      m.reply(status_codes::NotFound);
+    }
+  }
+  void put(http_request m) { m.reply(status_codes::NotImplemented); }
+};
+int main() { Desk d; d.at("http://any:80/v1/desk"); d.open().wait(); }
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /v1/desk/drawer/top"]);
+}
+
+#[test]
+fn poco_with_a_table_and_handlers_made_by_name() {
+    let found = read(&[(
+        "src/routes.cpp",
+        r#"
+#include <Poco/Net/HTTPRequestHandlerFactory.h>
+using namespace Poco::Net;
+class Refuse : public HTTPRequestHandler {
+public:
+  void handleRequest(HTTPServerRequest& q, HTTPServerResponse& a) override {
+    if (q.getMethod() == HTTPRequest::HTTP_GET) { get(q, a); return; }
+    if (q.getMethod() == HTTPRequest::HTTP_DELETE) { del(q, a); return; }
+  }
+  virtual void get(HTTPServerRequest&, HTTPServerResponse& a) { a.setStatus(HTTPResponse::HTTP_METHOD_NOT_ALLOWED); }
+  virtual void del(HTTPServerRequest&, HTTPServerResponse& a) { a.setStatus(HTTPResponse::HTTP_METHOD_NOT_ALLOWED); }
+};
+class Pens : public Refuse {
+  void get(HTTPServerRequest&, HTTPServerResponse& a) override { a.setStatus(HTTPResponse::HTTP_OK); a.send(); }
+};
+class Paths : public HTTPRequestHandlerFactory {
+  std::map<std::string, std::string> table;
+public:
+  Paths() { table["/pens"] = "Pens"; }
+  HTTPRequestHandler* createRequestHandler(const HTTPServerRequest& q) override { return pick(q.getURI()); }
+  HTTPRequestHandler* pick(const std::string& at) {
+    auto it = table.find(at);
+    if (it == table.end()) return nullptr;
+    if (it->second == "Pens") return new Pens();
+    return nullptr;
+  }
+};
+"#,
+    )]);
+    assert_eq!(routes(&found), ["GET /pens"]);
+}
+
+#[test]
+fn userver_with_a_name_in_braces_and_a_template_of_the_config() {
+    let found = read(&[
+        (
+            "src/spoons.hpp",
+            r#"
+#include <userver/server/handlers/http_handler_base.hpp>
+namespace one { class Handler final : public userver::server::handlers::HttpHandlerBase {
+public:
+  static constexpr std::string_view kName{"handler-spoons"};
+  std::string HandleRequestThrow(const userver::server::http::HttpRequest& q, userver::server::request::RequestContext&) const override;
+}; }
+namespace two { class Handler final : public userver::server::handlers::HttpHandlerBase {
+public:
+  static constexpr std::string_view kName{"handler-forks"};
+  std::string HandleRequestThrow(const userver::server::http::HttpRequest& q, userver::server::request::RequestContext&) const override;
+}; }
+"#,
+        ),
+        (
+            "configs/static_config.yaml.in",
+            r#"
+components_manager:
+  components:
+    handler-spoons:
+      path: /spoons
+      method: GET,POST
+      task_processor: main
+    handler-forks:
+      path: /forks/{id}
+      method: DELETE
+      task_processor: main
+"#,
+        ),
+    ]);
+    assert_eq!(
+        routes(&found),
+        ["DELETE /forks/{id}", "GET /spoons", "POST /spoons"]
+    );
+}
+
+#[test]
+fn drogon_methods_behind_a_regular_expression() {
+    let found = read(&[(
+        "src/Caps.h",
+        r#"
+#include <drogon/HttpController.h>
+using namespace drogon;
+class Caps : public HttpController<Caps> {
+public:
+  METHOD_LIST_BEGIN
+  ADD_METHOD_VIA_REGEX(Caps::one, "/caps/([0-9]+)/lid", Get);
+  ADD_METHOD_VIA_REGEX(Caps::any, "/caps(/red|/blue)?", Get);
+  METHOD_LIST_END
+  void one(const HttpRequestPtr& q, std::function<void(const HttpResponsePtr&)>&& done, std::string number) {}
+  void any(const HttpRequestPtr& q, std::function<void(const HttpResponsePtr&)>&& done) {}
+};
+"#,
+    )]);
+    assert_eq!(routes(&found), ["GET /caps/{param1}/lid"]);
+    let one = op(&found, "GET", "/caps/{param1}/lid");
+    assert_eq!(one.patterns["param1"], "[0-9]+");
+    assert_eq!(looks(&found), ["8 /caps(/red|/blue)? (Caps)"]);
+}
+
+#[test]
+fn addresses_from_settings_of_the_command_line() {
+    let found = read(&[(
+        "main.cpp",
+        r#"
+#include <cpprest/http_listener.h>
+#include <gflags/gflags.h>
+using namespace web::http;
+using namespace web::http::experimental::listener;
+DEFINE_string(host, "http://localhost", "address");
+ABSL_FLAG(std::string, port, "8080", "port");
+void all(http_request request) { request.reply(status_codes::OK); }
+int main() {
+  std::string at = FLAGS_host + ":" + absl::GetFlag(FLAGS_port);
+  http_listener pens(at + "/pens");
+  pens.support(methods::GET, all);
+}
+"#,
+    )]);
+    assert_eq!(routes(&found), ["GET /pens"]);
+}
+
+#[test]
+fn routes_from_values_of_the_library() {
+    let main = r#"
+#include <httplib.h>
+#define ROOT "/v1"
+void add(httplib::Server& app, const std::string& verb, const std::string& path) {
+  if (verb == "GET") app.Get(path, show);
+  else if (verb == "POST") app.Post(path, show);
+  else app.Delete(path, show);
+}
+int main() {
+  httplib::Server app;
+  app.Get(ROOT "/pens", show);
+  std::map<std::string, httplib::Server::Handler> all{{"/caps", show}, {"/inks", show}};
+  for (const auto& [path, f] : all) app.Get(path, f);
+  for (const auto& one : all) app.Put(one.first, one.second);
+  std::vector<std::string> more{"/lids"};
+  std::for_each(more.begin(), more.end(), [&](const auto& path) { app.Post(path, show); });
+  add(app, "GET", "/boxes");
+  add(app, "POST", "/bags");
+}
+"#;
+    let found = read(&[("main.cpp", main)]);
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /boxes",
+            "GET /caps",
+            "GET /inks",
+            "GET /v1/pens",
+            "POST /bags",
+            "POST /lids",
+            "PUT /caps",
+            "PUT /inks"
+        ]
+    );
+}
+
+#[test]
+fn restbed_resources_and_a_framework_without_routes() {
+    let main = r#"
+#include <restbed>
+using namespace restbed;
+void show(const std::shared_ptr<Session> session) {
+  const auto request = session->get_request();
+  const auto ink = request->get_query_parameter("ink");
+  session->close(200, "ok");
+}
+int main() {
+  auto pens = std::make_shared<Resource>();
+  pens->set_paths({"/pens", "/pens/{id: [0-9]+}"});
+  pens->set_method_handler("GET", show);
+  auto settings = std::make_shared<Settings>();
+  settings->set_root("/shop");
+  Service service;
+  service.publish(pens);
+  service.start(settings);
+}
+"#;
+    let found = read(&[("main.cpp", main)]);
+    assert_eq!(routes(&found), ["GET /shop/pens", "GET /shop/pens/{id}"]);
+    let found = read(&[(
+        "main.cpp",
+        "int main() { crow::SimpleApp app; START_ALL(app); }",
+    )]);
+    assert_eq!(found.needs_look.len(), 1);
+    assert_eq!(found.needs_look[0].text, "Crow");
 }

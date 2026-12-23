@@ -77,9 +77,7 @@ impl Way {
                 self.add(any(&schemes, false));
             } else if record.session {
                 self.need_user();
-            } else if !self.offered.is_empty()
-                && (!self.at_handler || self.refused)
-            {
+            } else if !self.offered.is_empty() && (!self.at_handler || self.refused) {
                 // The credentials came from something before this.
                 self.need_user();
             } else if sounds_like_login(name) && self.auth.is_none() {
@@ -158,7 +156,10 @@ fn credentials(record: &Record) -> Vec<Scheme> {
     for read in &record.reads {
         let scheme = match read.slot {
             Slot::Header if read.name.eq_ignore_ascii_case("authorization") => {
-                if out.iter().any(|s| matches!(s, Scheme::Bearer | Scheme::Basic)) {
+                if out
+                    .iter()
+                    .any(|s| matches!(s, Scheme::Bearer | Scheme::Basic))
+                {
                     continue;
                 }
                 Scheme::Header("Authorization".to_owned())
@@ -178,8 +179,18 @@ fn credentials(record: &Record) -> Vec<Scheme> {
 fn is_credential(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     [
-        "token", "key", "auth", "secret", "session", "sid", "jwt", "signature", "password",
-        "credential", "passwd", "ticket",
+        "token",
+        "key",
+        "auth",
+        "secret",
+        "session",
+        "sid",
+        "jwt",
+        "signature",
+        "password",
+        "credential",
+        "passwd",
+        "ticket",
     ]
     .iter()
     .any(|w| low.contains(w))
@@ -191,15 +202,43 @@ fn is_credential(name: &str) -> bool {
 pub(super) fn sounds_like_login(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     [
-        "auth", "jwt", "login", "logged_in", "loggedin", "guard", "permission", "role", "acl",
-        "token", "oidc", "keycloak", "okta", "cognito", "protect", "verify", "apikey", "api_key",
-        "admin", "restrict", "credential", "current_user", "require_user", "scope",
+        "auth",
+        "jwt",
+        "login",
+        "logged_in",
+        "loggedin",
+        "guard",
+        "permission",
+        "role",
+        "acl",
+        "token",
+        "oidc",
+        "keycloak",
+        "okta",
+        "cognito",
+        "protect",
+        "verify",
+        "apikey",
+        "api_key",
+        "admin",
+        "restrict",
+        "credential",
+        "current_user",
+        "require_user",
+        "scope",
     ]
     .iter()
     .any(|w| low.contains(w))
-        && !["csrf", "author_", "tokenobtain", "tokenrefresh", "cors", "sensitive"]
-            .iter()
-            .any(|w| low.contains(w))
+        && ![
+            "csrf",
+            "author_",
+            "tokenobtain",
+            "tokenrefresh",
+            "cors",
+            "sensitive",
+        ]
+        .iter()
+        .any(|w| low.contains(w))
 }
 
 /// Names of everything a function is written in, for closures.
@@ -238,19 +277,22 @@ impl Py {
                 continue;
             }
             let val = match param.name.as_str() {
-                "request" | "req" | "conn" | "connection" | "http_request" | "_request" | "scope" | "r" => {
+                "request" | "req" | "conn" | "connection" | "http_request" | "_request"
+                | "scope" | "r" => {
                     request = true;
                     Val::http(Http::Request(family))
                 }
                 "resp" | "response" | "res" => Val::http(Http::Response(family)),
                 // process_resource(req, resp, resource, params) of Falcon
-                "resource" if family == "falcon" => match self.shared.borrow().get("local:%resource") {
-                    Some(resource) => resource.clone(),
-                    None => continue,
-                },
+                "resource" if family == "falcon" => {
+                    match self.shared.borrow().get("local:%resource") {
+                        Some(resource) => resource.clone(),
+                        None => continue,
+                    }
+                }
                 "params" if family == "falcon" => Val::http(Http::Params),
-                "handler" | "call_next" | "next" | "get_response" | "app" | "next_handler" | "receive"
-                | "send" => Val::http(Http::Next),
+                "handler" | "call_next" | "next" | "get_response" | "app" | "next_handler"
+                | "receive" | "send" => Val::http(Http::Next),
                 "self" | "view" => match extra.name("%owner") {
                     Some(owner) => owner,
                     None => continue,
@@ -339,10 +381,8 @@ impl Py {
                     self.pass(&inner, reads, way);
                 } else if let Some(Val::Func(func)) = val.entry("%values") {
                     // Gets the name of the route and the values of the path.
-                    let given = Given::of(vec![
-                        Val::shaped(string_schema()),
-                        Val::http(Http::Params),
-                    ]);
+                    let given =
+                        Given::of(vec![Val::shaped(string_schema()), Val::http(Http::Params)]);
                     let record = self.recorded(|| {
                         self.call_func(&func, given, None, None);
                     });
@@ -385,13 +425,21 @@ impl Py {
         shared
             .entry("local:%nexted".to_owned())
             .or_insert_with(|| Val::Int(i64::try_from(sent).unwrap_or(0)));
-        shared.get("local:%handled").cloned().unwrap_or_else(|| Val::opaque(at))
+        shared
+            .get("local:%handled")
+            .cloned()
+            .unwrap_or_else(|| Val::opaque(at))
     }
 
     /// What a wrapper answers after the handler is made of the handler's
     /// result, which is not known yet; see through_wrappers().
     fn only_before(&self, record: &mut Record) {
-        let Some(sent) = self.shared.borrow().get("local:%nexted").and_then(Val::as_int) else {
+        let Some(sent) = self
+            .shared
+            .borrow()
+            .get("local:%nexted")
+            .and_then(Val::as_int)
+        else {
             return;
         };
         let mut at = 0;
@@ -401,7 +449,9 @@ impl Py {
             at <= sent || r.status.is_some_and(|s| s >= 400)
         });
         if record.replies.len() != before {
-            self.shared.borrow_mut().insert("local:%remade".to_owned(), Val::Bool(true));
+            self.shared
+                .borrow_mut()
+                .insert("local:%remade".to_owned(), Val::Bool(true));
         }
     }
 
@@ -414,11 +464,18 @@ impl Py {
                 continue;
             };
             self.shared.borrow_mut().remove("local:%nexted");
-            self.shared.borrow_mut().insert("local:%handled".to_owned(), val.clone());
+            self.shared
+                .borrow_mut()
+                .insert("local:%handled".to_owned(), val.clone());
             let mut out = Val::Nothing;
-            self.sub_record(|| out = self.call_func(func, self.hook_given(func, &Given::default()), None, None));
+            self.sub_record(|| {
+                out = self.call_func(func, self.hook_given(func, &Given::default()), None, None)
+            });
             self.shared.borrow_mut().remove("local:%handled");
-            if !out.is_nothing() && !out.is_opaque() && self.shared.borrow().contains_key("local:%nexted") {
+            if !out.is_nothing()
+                && !out.is_opaque()
+                && self.shared.borrow().contains_key("local:%nexted")
+            {
                 val = out;
             }
         }
@@ -441,8 +498,15 @@ impl Py {
             _ => String::new(),
         };
         let by_path = [
-            ".path", ".endpoint", "path_info", "url_rule", ".url", "uri_template", "resolver_match",
-            ".blueprint", "get_full_path",
+            ".path",
+            ".endpoint",
+            "path_info",
+            "url_rule",
+            ".url",
+            "uri_template",
+            "resolver_match",
+            ".blueprint",
+            "get_full_path",
         ]
         .iter()
         .any(|w| code.contains(w));
@@ -450,7 +514,8 @@ impl Py {
             Some(auth @ (Auth::Schemes { .. } | Auth::Unknown)) => {
                 if by_path {
                     way.add(Auth::Unknown);
-                    way.record.remark("A hook decides by the path who may call this.");
+                    way.record
+                        .remark("A hook decides by the path who may call this.");
                     own.record.replies.clear();
                 } else {
                     way.add(auth);
@@ -479,7 +544,9 @@ impl Py {
             }
             // def middleware(get_response): ... return middleware
             Val::Func(func) if self.request_family() == "django" => {
-                let made = self.apart(|| self.call_func(func, Given::of(vec![Val::http(Http::Next)]), None, None));
+                let made = self.apart(|| {
+                    self.call_func(func, Given::of(vec![Val::http(Http::Next)]), None, None)
+                });
                 match made {
                     Val::Func(_) => self.pass_global(&made, way),
                     _ => self.pass_global(what, way),
@@ -502,8 +569,14 @@ impl Py {
     fn pass_object_in(&self, class: &Rc<Class>, owner: &Val, reads: bool, way: &mut Way) {
         let mut found = false;
         for name in [
-            "dispatch", "process_request", "process_view", "process_resource", "authenticate_request",
-            "__call__", "before_request", "handle",
+            "dispatch",
+            "process_request",
+            "process_view",
+            "process_resource",
+            "authenticate_request",
+            "__call__",
+            "before_request",
+            "handle",
         ] {
             let Some(func) = class.find_method(name) else {
                 continue;
@@ -512,7 +585,10 @@ impl Py {
                 Val::Func(func) => func,
                 _ => continue,
             };
-            let raw = self.params_of(&func.nd).iter().any(|p| p.name == "scope" || p.name == "environ");
+            let raw = self
+                .params_of(&func.nd)
+                .iter()
+                .any(|p| p.name == "scope" || p.name == "environ");
             if raw {
                 // Written against ASGI or WSGI itself.
                 if sounds_like_login(&class.name) {
@@ -522,7 +598,8 @@ impl Py {
             }
             found = true;
             let record = self.recorded(|| {
-                let done = self.call_func(&func, self.hook_given(&func, &Given::default()), None, None);
+                let done =
+                    self.call_func(&func, self.hook_given(&func, &Given::default()), None, None);
                 self.answered(&done);
             });
             way.follow(record, &class.name, reads);
@@ -532,7 +609,12 @@ impl Py {
         }
         if !found {
             if let Some((pkg, name)) = class.outside_bases().first() {
-                let made = Val::call(Val::ext(pkg, &[name.as_str()]), Vec::new(), owner_args(owner), None);
+                let made = Val::call(
+                    Val::ext(pkg, &[name.as_str()]),
+                    Vec::new(),
+                    owner_args(owner),
+                    None,
+                );
                 self.pass_library(&made, way);
                 return;
             }
@@ -706,18 +788,26 @@ impl Py {
             .ext_name()
             .map(|(p, n)| (p.to_owned(), n))
             .or_else(|| of.origin().map(|(p, n)| (p.to_owned(), n)))?;
-        let word = of.as_member().map_or_else(|| last(&name).to_owned(), |(_, n)| n.to_owned());
+        let word = of
+            .as_member()
+            .map_or_else(|| last(&name).to_owned(), |(_, n)| n.to_owned());
         let bearer = || any(&[Scheme::Bearer], false);
         let session = |py: &Self, way: &Way, framework: &str| {
             let cookie = way.session.clone().or_else(|| py.session_cookie(framework));
             cookie.map_or(Auth::Unknown, |c| any(&[Scheme::Cookie(c)], false))
         };
         Some(match (pkg.as_str(), word.as_str()) {
-            ("functools" | "contextlib" | "typing" | "builtins" | "abc" | "asyncio" | "contextmanager", _) => {
-                return None
+            (
+                "functools" | "contextlib" | "typing" | "builtins" | "abc" | "asyncio"
+                | "contextmanager",
+                _,
+            ) => return None,
+            ("flask_login", "login_required" | "fresh_login_required") => {
+                session(self, way, "flask")
             }
-            ("flask_login", "login_required" | "fresh_login_required") => session(self, way, "flask"),
-            ("flask_jwt_extended", _) if word.contains("required") || word == "verify_jwt_in_request" => {
+            ("flask_jwt_extended", _)
+                if word.contains("required") || word == "verify_jwt_in_request" =>
+            {
                 let schemes = self.jwt_places(&given);
                 if given.flag("optional") == Some(true) || word.contains("optional") {
                     way.offer(&schemes);
@@ -725,10 +815,20 @@ impl Py {
                 }
                 any(&schemes, false)
             }
-            ("flask_jwt", "jwt_required") => any(&[Scheme::Header("Authorization".to_owned())], false),
+            ("flask_jwt", "jwt_required") => {
+                any(&[Scheme::Header("Authorization".to_owned())], false)
+            }
             ("flask_praetorian", "auth_required" | "roles_required" | "roles_accepted") => bearer(),
-            ("flask_security", "auth_required" | "auth_token_required" | "http_auth_required" | "login_required"
-            | "roles_required" | "roles_accepted" | "permissions_required") => {
+            (
+                "flask_security",
+                "auth_required"
+                | "auth_token_required"
+                | "http_auth_required"
+                | "login_required"
+                | "roles_required"
+                | "roles_accepted"
+                | "permissions_required",
+            ) => {
                 let mut schemes = Vec::new();
                 for kind in given.args.iter().filter_map(Val::as_str) {
                     schemes.push(match kind.as_str() {
@@ -738,7 +838,9 @@ impl Py {
                     });
                 }
                 match word.as_str() {
-                    "auth_token_required" => schemes = vec![Scheme::Header("Authentication-Token".to_owned())],
+                    "auth_token_required" => {
+                        schemes = vec![Scheme::Header("Authentication-Token".to_owned())]
+                    }
                     "http_auth_required" => schemes = vec![Scheme::Basic],
                     "auth_required" if !schemes.is_empty() => {}
                     _ => return Some(session(self, way, "flask")),
@@ -746,20 +848,42 @@ impl Py {
                 any(&schemes, false)
             }
             ("authlib", "ResourceProtector" | "BearerTokenValidator") => bearer(),
-            ("django", "login_required" | "permission_required" | "user_passes_test" | "staff_member_required"
-            | "superuser_required" | "LoginRequiredMixin" | "PermissionRequiredMixin" | "UserPassesTestMixin"
-            | "AccessMixin" | "login_not_required") => {
+            (
+                "django",
+                "login_required"
+                | "permission_required"
+                | "user_passes_test"
+                | "staff_member_required"
+                | "superuser_required"
+                | "LoginRequiredMixin"
+                | "PermissionRequiredMixin"
+                | "UserPassesTestMixin"
+                | "AccessMixin"
+                | "login_not_required",
+            ) => {
                 if word == "login_not_required" {
                     return Some(Auth::None);
                 }
                 session(self, way, "django")
             }
             ("django" | "corsheaders" | "whitenoise" | "debug_toolbar", _) => Auth::None,
-            ("rest_framework", "permission_classes" | "authentication_classes" | "api_view" | "action"
-            | "throttle_classes" | "renderer_classes" | "parser_classes" | "schema") => Auth::None,
+            (
+                "rest_framework",
+                "permission_classes"
+                | "authentication_classes"
+                | "api_view"
+                | "action"
+                | "throttle_classes"
+                | "renderer_classes"
+                | "parser_classes"
+                | "schema",
+            ) => Auth::None,
             ("starlette" | "fastapi", "requires") => {
                 way.need_user();
-                let status = given.name("status_code").and_then(|s| s.as_int()).unwrap_or(403);
+                let status = given
+                    .name("status_code")
+                    .and_then(|s| s.as_int())
+                    .unwrap_or(403);
                 if given.name("redirect").is_some() {
                     way.record.reply(Some(303), None, None);
                 } else {
@@ -769,7 +893,9 @@ impl Py {
                 Auth::None
             }
             ("starlette" | "fastapi", "AuthenticationMiddleware") => {
-                let backend = given.name("backend").or_else(|| given.args.first().cloned());
+                let backend = given
+                    .name("backend")
+                    .or_else(|| given.args.first().cloned());
                 if let Some(backend) = backend {
                     self.starlette_backend(&backend, way);
                 }
@@ -780,20 +906,27 @@ impl Py {
                 way.session = Some(cookie.unwrap_or_else(|| "session".to_owned()));
                 Auth::None
             }
-            ("starlette" | "fastapi" | "flask" | "sanic" | "falcon" | "bottle" | "aiohttp" | "tornado", _)
-                if !sounds_like_login(&word) =>
-            {
-                Auth::None
-            }
+            (
+                "starlette" | "fastapi" | "flask" | "sanic" | "falcon" | "bottle" | "aiohttp"
+                | "tornado",
+                _,
+            ) if !sounds_like_login(&word) => Auth::None,
             ("tornado", "authenticated") => {
                 self.tornado_login(way);
                 Auth::None
             }
             ("bottle", "auth_basic") => {
-                way.record.reply(Some(401), Some("text/html".to_owned()), Some(string_schema()));
+                way.record.reply(
+                    Some(401),
+                    Some("text/html".to_owned()),
+                    Some(string_schema()),
+                );
                 any(&[Scheme::Basic], false)
             }
-            ("aiohttp_security", "login_required" | "has_permission" | "check_authorized" | "check_permission") => {
+            (
+                "aiohttp_security",
+                "login_required" | "has_permission" | "check_authorized" | "check_permission",
+            ) => {
                 way.need_user();
                 Auth::None
             }
@@ -811,37 +944,59 @@ impl Py {
                 }
                 any(&[Scheme::Basic], false)
             }
-            ("sanic_jwt" | "sanic_jwt_extended", "protected" | "scoped" | "jwt_required") => bearer(),
+            ("sanic_jwt" | "sanic_jwt_extended", "protected" | "scoped" | "jwt_required") => {
+                bearer()
+            }
             ("falcon_auth" | "falcon_auth2", "FalconAuthMiddleware" | "AuthMiddleware") => {
                 let backend = given.args.first().cloned().unwrap_or(Val::Nothing);
                 self.falcon_backend(&backend)
             }
             ("litestar" | "starlite", _) => return None,
-            ("requests" | "httpx" | "celery" | "pytest" | "drf_spectacular" | "drf_yasg" | "ratelimit"
-            | "flask_limiter" | "slowapi" | "flask_cors" | "flask_caching" | "cachetools" | "tenacity"
-            | "prometheus_client" | "sentry_sdk" | "structlog" | "logging" | "loguru" | "flasgger"
-            | "apispec" | "opentelemetry" | "pydantic" | "sqlalchemy" | "aiocache" | "marshmallow"
-            | "webargs" | "flask_smorest" | "flask_restful" | "flask_restx" | "sanic_ext" | "sanic_openapi"
-            | "%operator", _) => Auth::None,
+            (
+                "requests" | "httpx" | "celery" | "pytest" | "drf_spectacular" | "drf_yasg"
+                | "ratelimit" | "flask_limiter" | "slowapi" | "flask_cors" | "flask_caching"
+                | "cachetools" | "tenacity" | "prometheus_client" | "sentry_sdk" | "structlog"
+                | "logging" | "loguru" | "flasgger" | "apispec" | "opentelemetry" | "pydantic"
+                | "sqlalchemy" | "aiocache" | "marshmallow" | "webargs" | "flask_smorest"
+                | "flask_restful" | "flask_restx" | "sanic_ext" | "sanic_openapi" | "%operator",
+                _,
+            ) => Auth::None,
             _ => return None,
         })
     }
 
     /// Methods of objects such as HTTPBasicAuth() of flask_httpauth.
-    fn member_login(&self, owner: &Val, method: &str, given: &Given, way: &mut Way) -> Option<Auth> {
+    fn member_login(
+        &self,
+        owner: &Val,
+        method: &str,
+        given: &Given,
+        way: &mut Way,
+    ) -> Option<Auth> {
         if let Val::Router(_) = owner {
             return Some(Auth::None);
         }
         let (pkg, word) = called(owner)?;
         if !matches!(
             method,
-            "login_required" | "auth_required" | "protected" | "required" | "require" | "__call__"
-                | "authenticated" | "token_required" | "accept_token" | "require_login" | "protect"
+            "login_required"
+                | "auth_required"
+                | "protected"
+                | "required"
+                | "require"
+                | "__call__"
+                | "authenticated"
+                | "token_required"
+                | "accept_token"
+                | "require_login"
+                | "protect"
         ) {
             return None;
         }
         let auth = self.object_login(&pkg, &word, owner)?;
-        let open = given.name("optional").is_some_and(|o| !matches!(o, Val::Bool(false) | Val::Null));
+        let open = given
+            .name("optional")
+            .is_some_and(|o| !matches!(o, Val::Bool(false) | Val::Null));
         if open {
             if let Auth::Schemes { any_of, .. } = &auth {
                 let all: Vec<Scheme> = any_of.iter().flatten().cloned().collect();
@@ -860,37 +1015,44 @@ impl Py {
             named: named.to_vec(),
         };
         Some(match (pkg, word) {
-            ("flask_httpauth" | "apiflask" | "sanic_httpauth" | "quart_httpauth", _) => match word {
-                "HTTPBasicAuth" => any(&[Scheme::Basic], false),
-                "HTTPTokenAuth" | "HTTPAPIKeyAuth" => {
-                    let header = given.name("header").and_then(|h| h.as_str());
-                    let scheme = given.text(0, "scheme").unwrap_or_else(|| "Bearer".to_owned());
-                    any(
-                        &[match header {
-                            Some(header) => Scheme::Header(header),
-                            None if word == "HTTPAPIKeyAuth" => Scheme::Header(
-                                given.name("param_name").and_then(|n| n.as_str()).unwrap_or_else(|| "X-API-Key".to_owned()),
-                            ),
-                            None if scheme.eq_ignore_ascii_case("bearer") => Scheme::Bearer,
-                            None => Scheme::Header("Authorization".to_owned()),
-                        }],
-                        false,
-                    )
+            ("flask_httpauth" | "apiflask" | "sanic_httpauth" | "quart_httpauth", _) => {
+                match word {
+                    "HTTPBasicAuth" => any(&[Scheme::Basic], false),
+                    "HTTPTokenAuth" | "HTTPAPIKeyAuth" => {
+                        let header = given.name("header").and_then(|h| h.as_str());
+                        let scheme = given
+                            .text(0, "scheme")
+                            .unwrap_or_else(|| "Bearer".to_owned());
+                        any(
+                            &[match header {
+                                Some(header) => Scheme::Header(header),
+                                None if word == "HTTPAPIKeyAuth" => Scheme::Header(
+                                    given
+                                        .name("param_name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or_else(|| "X-API-Key".to_owned()),
+                                ),
+                                None if scheme.eq_ignore_ascii_case("bearer") => Scheme::Bearer,
+                                None => Scheme::Header("Authorization".to_owned()),
+                            }],
+                            false,
+                        )
+                    }
+                    "HTTPDigestAuth" => any(&[Scheme::Header("Authorization".to_owned())], false),
+                    "MultiAuth" | "HTTPMultiAuth" => alternatives(
+                        given
+                            .args
+                            .iter()
+                            .map(|a| {
+                                called(a)
+                                    .and_then(|(p, w)| self.object_login(&p, &w, a))
+                                    .unwrap_or(Auth::Unknown)
+                            })
+                            .collect(),
+                    ),
+                    _ => return None,
                 }
-                "HTTPDigestAuth" => any(&[Scheme::Header("Authorization".to_owned())], false),
-                "MultiAuth" | "HTTPMultiAuth" => alternatives(
-                    given
-                        .args
-                        .iter()
-                        .map(|a| {
-                            called(a)
-                                .and_then(|(p, w)| self.object_login(&p, &w, a))
-                                .unwrap_or(Auth::Unknown)
-                        })
-                        .collect(),
-                ),
-                _ => return None,
-            },
+            }
             ("authlib", "ResourceProtector") => any(&[Scheme::Bearer], false),
             ("flask_oidc", "OpenIDConnect") => Auth::Unknown,
             ("sanic_token_auth", "SanicTokenAuth") => {
@@ -925,8 +1087,12 @@ impl Py {
         let mut out = Vec::new();
         for place in places.iter().filter_map(Val::as_str) {
             out.push(match place.as_str() {
-                "cookies" if refresh => Scheme::Cookie(setting("JWT_REFRESH_COOKIE_NAME", "refresh_token_cookie")),
-                "cookies" => Scheme::Cookie(setting("JWT_ACCESS_COOKIE_NAME", "access_token_cookie")),
+                "cookies" if refresh => {
+                    Scheme::Cookie(setting("JWT_REFRESH_COOKIE_NAME", "refresh_token_cookie"))
+                }
+                "cookies" => {
+                    Scheme::Cookie(setting("JWT_ACCESS_COOKIE_NAME", "access_token_cookie"))
+                }
                 "query_string" => Scheme::Query(setting("JWT_QUERY_STRING_NAME", "jwt")),
                 "headers" => jwt_header(&setting("JWT_HEADER_NAME", "Authorization")),
                 _ => continue,
@@ -973,7 +1139,10 @@ impl Py {
         });
         let prefix = given
             .as_ref()
-            .and_then(|g| g.name("auth_header_prefix").or_else(|| g.name("auth_header_type")))
+            .and_then(|g| {
+                g.name("auth_header_prefix")
+                    .or_else(|| g.name("auth_header_type"))
+            })
             .and_then(|p| p.as_str());
         match word.as_str() {
             "BasicAuthBackend" => any(&[Scheme::Basic], false),
@@ -996,7 +1165,14 @@ impl Py {
     // ----- REST framework -----
 
     /// The login the permissions and authentications of a view ask for.
-    pub fn drf_login(&self, owner: &Val, class: Option<&Rc<Class>>, func: Option<&Rc<Func>>, method: &str, way: &mut Way) {
+    pub fn drf_login(
+        &self,
+        owner: &Val,
+        class: Option<&Rc<Class>>,
+        func: Option<&Rc<Func>>,
+        method: &str,
+        way: &mut Way,
+    ) {
         let marked = |name: &str| -> Option<Val> {
             func?.decorators.iter().find_map(|(d, _)| {
                 let (_, word) = called(d)?;
@@ -1006,10 +1182,16 @@ impl Py {
         let setting = |name: &str| -> Option<Val> {
             marked(name).or_else(|| match class {
                 Some(class) => {
-                    let method = if name == "permission_classes" { "get_permissions" } else { "get_authenticators" };
+                    let method = if name == "permission_classes" {
+                        "get_permissions"
+                    } else {
+                        "get_authenticators"
+                    };
                     if class.find_method(method).is_some() {
                         let mut found = Val::Nothing;
-                        self.recorded(|| found = self.call_method(owner, method, Given::default(), None));
+                        self.recorded(|| {
+                            found = self.call_method(owner, method, Given::default(), None)
+                        });
                         return Some(found);
                     }
                     self.view_setting(owner, class, name)
@@ -1025,7 +1207,9 @@ impl Py {
                         list.items()
                             .iter()
                             .map(|v| match v {
-                                Val::Str(text) => self.dotted(text).unwrap_or_else(|| super::interp::library(text)),
+                                Val::Str(text) => self
+                                    .dotted(text)
+                                    .unwrap_or_else(|| super::interp::library(text)),
                                 other => other.clone(),
                             })
                             .collect(),
@@ -1038,7 +1222,11 @@ impl Py {
                 // Chosen by something that is not known.
                 let some: Vec<bool> = all
                     .iter()
-                    .map(|one| one.items().iter().any(|p| self.asks(p, owner, method, way) != Some(false)))
+                    .map(|one| {
+                        one.items()
+                            .iter()
+                            .any(|p| self.asks(p, owner, method, way) != Some(false))
+                    })
                     .collect();
                 if some.iter().any(|s| *s) && !some.iter().all(|s| *s) {
                     way.add(Auth::Unknown);
@@ -1066,7 +1254,10 @@ impl Py {
         let kinds = match setting("authentication_classes") {
             Some(val) => val.items(),
             None => vec![
-                Val::ext("rest_framework", &["authentication", "SessionAuthentication"]),
+                Val::ext(
+                    "rest_framework",
+                    &["authentication", "SessionAuthentication"],
+                ),
                 Val::ext("rest_framework", &["authentication", "BasicAuthentication"]),
             ],
         };
@@ -1127,7 +1318,8 @@ impl Py {
                 if matches!(done, Val::Bool(true)) {
                     return Some(false);
                 }
-                if !record.schemes.is_empty() || record.reads.iter().any(|r| is_credential(&r.name)) {
+                if !record.schemes.is_empty() || record.reads.iter().any(|r| is_credential(&r.name))
+                {
                     let mut record = record;
                     record.denies = true;
                     way.follow(record, &class.name, true);
@@ -1154,7 +1346,12 @@ impl Py {
             if let Some(func) = class.find_method("authenticate") {
                 let mut record = self.recorded(|| {
                     let what = Val::http(Http::Request("drf"));
-                    self.call_func(&func, Given::of(vec![what]), Some(self.stand_in(class)), None);
+                    self.call_func(
+                        &func,
+                        Given::of(vec![what]),
+                        Some(self.stand_in(class)),
+                        None,
+                    );
                 });
                 record.denies = true;
                 let schemes = credentials(&record);
@@ -1178,13 +1375,20 @@ impl Py {
         };
         match name.as_deref().map(last) {
             Some("SessionAuthentication") => any(
-                &[Scheme::Cookie(self.session_cookie("drf").unwrap_or_default())],
+                &[Scheme::Cookie(
+                    self.session_cookie("drf").unwrap_or_default(),
+                )],
                 false,
             ),
             Some("BasicAuthentication") => any(&[Scheme::Basic], false),
             Some("TokenAuthentication") => header(),
-            Some("JWTAuthentication" | "JWTStatelessUserAuthentication" | "JWTTokenUserAuthentication"
-            | "OAuth2Authentication" | "OAuth2AuthenticationMixin") => any(&[Scheme::Bearer], false),
+            Some(
+                "JWTAuthentication"
+                | "JWTStatelessUserAuthentication"
+                | "JWTTokenUserAuthentication"
+                | "OAuth2Authentication"
+                | "OAuth2AuthenticationMixin",
+            ) => any(&[Scheme::Bearer], false),
             _ => Auth::Unknown,
         }
     }
@@ -1192,7 +1396,14 @@ impl Py {
     // ----- Classes of views -----
 
     /// Decorators and mixins on a view class that apply to a method of it.
-    pub fn pass_class(&self, class: &Rc<Class>, owner: &Val, method: &str, func: Option<&Rc<Func>>, way: &mut Way) {
+    pub fn pass_class(
+        &self,
+        class: &Rc<Class>,
+        owner: &Val,
+        method: &str,
+        func: Option<&Rc<Func>>,
+        way: &mut Way,
+    ) {
         let low = method.to_lowercase();
         for near in class.line_up() {
             for (dec, _) in &near.decorators {
@@ -1217,7 +1428,10 @@ impl Py {
             }
         }
         for (pkg, name) in class.outside_bases() {
-            if matches!(last(&name), "LoginRequiredMixin" | "PermissionRequiredMixin" | "UserPassesTestMixin") {
+            if matches!(
+                last(&name),
+                "LoginRequiredMixin" | "PermissionRequiredMixin" | "UserPassesTestMixin"
+            ) {
                 self.pass_library(&Val::ext(&pkg, &[last(&name)]), way);
             }
         }
@@ -1259,8 +1473,14 @@ fn owner_args(owner: &Val) -> Vec<(String, Val)> {
 fn library_permission(name: &str, safe: bool) -> Option<bool> {
     Some(match name {
         "AllowAny" | "BasePermission" | "BasePermissionMetaclass" => false,
-        "IsAuthenticated" | "IsAdminUser" | "DjangoModelPermissions" | "DjangoObjectPermissions"
-        | "TokenHasScope" | "TokenHasReadWriteScope" | "TokenHasResourceScope" | "IsAuthenticatedOrTokenHasScope" => true,
+        "IsAuthenticated"
+        | "IsAdminUser"
+        | "DjangoModelPermissions"
+        | "DjangoObjectPermissions"
+        | "TokenHasScope"
+        | "TokenHasReadWriteScope"
+        | "TokenHasResourceScope"
+        | "IsAuthenticatedOrTokenHasScope" => true,
         "IsAuthenticatedOrReadOnly" | "DjangoModelPermissionsOrAnonReadOnly" => !safe,
         _ => return None,
     })

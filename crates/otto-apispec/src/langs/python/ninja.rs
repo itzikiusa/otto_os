@@ -43,7 +43,11 @@ fn statuses(key: &str) -> Vec<i64> {
 
 /// The same schema that also takes null.
 fn nullable(schema: Value) -> Value {
-    let mut schema = if schema.get("$ref").is_some() { json!({ "allOf": [schema] }) } else { schema };
+    let mut schema = if schema.get("$ref").is_some() {
+        json!({ "allOf": [schema] })
+    } else {
+        schema
+    };
     schema["nullable"] = json!(true);
     schema
 }
@@ -61,7 +65,14 @@ fn slot_named(word: &str) -> Option<Slot> {
 }
 
 impl Py {
-    pub fn ninja_op(&self, flat: &Flat, handler: &Val, form: &Form, way: &mut Way, info: &mut Info) -> Record {
+    pub fn ninja_op(
+        &self,
+        flat: &Flat,
+        handler: &Val,
+        form: &Form,
+        way: &mut Way,
+        info: &mut Info,
+    ) -> Record {
         let Val::Func(func) = handler else {
             return self.enter(way, Record::default(), info, || false);
         };
@@ -90,7 +101,11 @@ impl Py {
         });
         let pages = func.decorators.iter().find_map(|(d, _)| {
             let (_, word) = mark_word(d)?;
-            (word == "paginate").then(|| d.as_call().and_then(|(_, a, _)| a.first().cloned()).unwrap_or(Val::Nothing))
+            (word == "paginate").then(|| {
+                d.as_call()
+                    .and_then(|(_, a, _)| a.first().cloned())
+                    .unwrap_or(Val::Nothing)
+            })
         });
         // Lists of RouterPaginated come in pages without a word.
         let pages = pages.or_else(|| {
@@ -132,16 +147,23 @@ impl Py {
             // The request comes first, whatever it is called.
             if first || param.name == "request" {
                 first = false;
-                out.named.push((param.name, Val::http(Http::Request("django"))));
+                out.named
+                    .push((param.name, Val::http(Http::Request("django"))));
                 continue;
             }
-            let ty = param.ty.as_ref().map_or(Val::Nothing, |t| self.eval(t, &func.scope));
+            let ty = param
+                .ty
+                .as_ref()
+                .map_or(Val::Nothing, |t| self.eval(t, &func.scope));
             let mut ty = self.meant(&ty, &func.scope);
             let default = param.default.as_ref().map(|d| self.eval(d, &func.scope));
             let mut mark = None;
             // Query[Filters], Form[str]
             if let Some((base, args)) = generic_of(&ty) {
-                let word = base.ext_name().filter(|(p, _)| p.starts_with("ninja")).map(|(_, n)| last(&n).to_owned());
+                let word = base
+                    .ext_name()
+                    .filter(|(p, _)| p.starts_with("ninja"))
+                    .map(|(_, n)| last(&n).to_owned());
                 if let Some(slot) = word.as_deref().and_then(slot_named) {
                     mark = Some((slot, word.as_deref() == Some("File")));
                     // Header[str, P(alias="X-Trace")] is short for Annotated.
@@ -240,7 +262,12 @@ impl Py {
             Val::Func(func) => {
                 let mut user = Val::Nothing;
                 let mut record = self.recorded(|| {
-                    user = self.call_func(func, Given::of(vec![Val::http(Http::Request("django"))]), None, None);
+                    user = self.call_func(
+                        func,
+                        Given::of(vec![Val::http(Http::Request("django"))]),
+                        None,
+                        None,
+                    );
                 });
                 self.let_in(&user);
                 record.denies = true;
@@ -252,13 +279,26 @@ impl Py {
                 own.auth.unwrap_or(Auth::Unknown)
             }
             Val::Sym(_) => {
-                let name = val.ext_name().map(|(_, n)| last(&n).to_owned()).or_else(|| called(val).map(|(_, n)| n));
+                let name = val
+                    .ext_name()
+                    .map(|(_, n)| last(&n).to_owned())
+                    .or_else(|| called(val).map(|(_, n)| n));
                 match name.as_deref() {
-                    Some("django_auth" | "django_auth_superuser" | "django_auth_is_staff" | "SessionAuth"
-                    | "SessionAuthSuperUser" | "SessionAuthIsStaff") => self.ninja_session(),
-                    Some("JWTAuth" | "AsyncJWTAuth" | "JWTStatelessUserAuthentication" | "JWTTokenUserAuth" | "HttpBearer") => {
-                        any(&[Scheme::Bearer], false)
-                    }
+                    Some(
+                        "django_auth"
+                        | "django_auth_superuser"
+                        | "django_auth_is_staff"
+                        | "SessionAuth"
+                        | "SessionAuthSuperUser"
+                        | "SessionAuthIsStaff",
+                    ) => self.ninja_session(),
+                    Some(
+                        "JWTAuth"
+                        | "AsyncJWTAuth"
+                        | "JWTStatelessUserAuthentication"
+                        | "JWTTokenUserAuth"
+                        | "HttpBearer",
+                    ) => any(&[Scheme::Bearer], false),
                     Some("HttpBasicAuth") => any(&[Scheme::Basic], false),
                     _ => Auth::Unknown,
                 }
@@ -290,15 +330,25 @@ impl Py {
         let known = self.shared.borrow().get("local:put:auth").cloned();
         let some: Vec<Val> = known
             .into_iter()
-            .chain(all.into_iter().filter(|v| !v.is_nothing() && !matches!(v, Val::Null | Val::Bool(false))))
+            .chain(
+                all.into_iter()
+                    .filter(|v| !v.is_nothing() && !matches!(v, Val::Null | Val::Bool(false))),
+            )
             .collect();
         if !some.is_empty() {
-            self.shared.borrow_mut().insert("local:put:auth".to_owned(), Val::one_of(some));
+            self.shared
+                .borrow_mut()
+                .insert("local:put:auth".to_owned(), Val::one_of(some));
         }
     }
 
     fn ninja_session(&self) -> Auth {
-        any(&[Scheme::Cookie(self.session_cookie("django").unwrap_or_default())], false)
+        any(
+            &[Scheme::Cookie(
+                self.session_cookie("django").unwrap_or_default(),
+            )],
+            false,
+        )
     }
 
     fn ninja_class(&self, class: &Rc<Class>, owner: &Val) -> Auth {
@@ -317,7 +367,9 @@ impl Py {
                 "HttpBearer" | "AsyncHttpBearer" | "JWTAuth" | "AsyncJWTAuth" => {
                     let header = class.find_fixed("header").and_then(|h| h.as_str());
                     match header {
-                        Some(header) if !header.eq_ignore_ascii_case("authorization") => Scheme::Header(header),
+                        Some(header) if !header.eq_ignore_ascii_case("authorization") => {
+                            Scheme::Header(header)
+                        }
                         _ => Scheme::Bearer,
                     }
                 }
@@ -334,7 +386,9 @@ impl Py {
 
     /// The type a route states for its good answer.
     fn ninja_stated(route: &Val) -> Option<Val> {
-        route.entry("response").filter(|r| !super::params::is_unset(r) || matches!(r, Val::Null))
+        route
+            .entry("response")
+            .filter(|r| !super::params::is_unset(r) || matches!(r, Val::Null))
     }
 
     /// Whether the stated answer is a list.
@@ -345,7 +399,8 @@ impl Py {
         if matches!(stated, Val::Map(_) | Val::Null) {
             return false;
         }
-        let schema = self.as_sent(|| self.type_schema(&self.meant(&stated, &func.scope), &func.scope));
+        let schema =
+            self.as_sent(|| self.type_schema(&self.meant(&stated, &func.scope), &func.scope));
         schema.get("type") == Some(&json!("array"))
     }
 
@@ -359,13 +414,18 @@ impl Py {
                 .iter()
                 .find(|(p, n)| p == "ninja" && matches!(last(n), "StreamFormat" | "SSE" | "JSONL"))
                 .map(|(_, n)| last(n).to_owned())?,
-            _ => base.ext_name().filter(|(p, _)| *p == "ninja").map(|(_, n)| last(&n).to_owned())?,
+            _ => base
+                .ext_name()
+                .filter(|(p, _)| *p == "ninja")
+                .map(|(_, n)| last(&n).to_owned())?,
         };
         let own = match base {
             Val::Class(class) => class.find_fixed("media_type").and_then(|m| m.as_str()),
             _ => None,
         };
-        let item = args.first().map_or_else(crate::model::unknown_schema, |t| self.type_schema(&self.meant(t, scope), scope));
+        let item = args.first().map_or_else(crate::model::unknown_schema, |t| {
+            self.type_schema(&self.meant(t, scope), scope)
+        });
         Some(match word.as_str() {
             "SSE" => (
                 own.unwrap_or_else(|| "text/event-stream".to_owned()),
@@ -378,7 +438,13 @@ impl Py {
     }
 
     /// Note the stated answers; true for one that is sent piece by piece.
-    fn ninja_answers(&self, func: &Rc<Func>, route: &Val, pages: Option<&Val>, info: &mut Info) -> bool {
+    fn ninja_answers(
+        &self,
+        func: &Rc<Func>,
+        route: &Val,
+        pages: Option<&Val>,
+        info: &mut Info,
+    ) -> bool {
         let scope = &func.scope;
         // Only the first list is cut into pages.
         let mut pages = pages;
@@ -444,7 +510,10 @@ impl Py {
             return kind.clone();
         }
         self.django_setting("NINJA_PAGINATION_CLASS")
-            .and_then(|n| self.dotted(&n.as_str()?).or_else(|| Some(super::interp::library(&n.as_str()?))))
+            .and_then(|n| {
+                self.dotted(&n.as_str()?)
+                    .or_else(|| Some(super::interp::library(&n.as_str()?)))
+            })
             .unwrap_or_else(|| Val::ext("ninja", &["pagination", "LimitOffsetPagination"]))
     }
 
@@ -467,19 +536,34 @@ impl Py {
             let listed = listed.unwrap_or_else(|| "items".to_owned());
             let mut fields = self.fields_of_class(&output);
             fields.retain(|f| f.name != listed);
-            let mut needed: Vec<String> = fields.iter().filter(|f| f.required).map(|f| f.name.clone()).collect();
+            let mut needed: Vec<String> = fields
+                .iter()
+                .filter(|f| f.required)
+                .map(|f| f.name.clone())
+                .collect();
             needed.push(listed.clone());
-            let mut all: Vec<(String, Value)> = fields.into_iter().map(|f| (f.name, f.schema)).collect();
+            let mut all: Vec<(String, Value)> =
+                fields.into_iter().map(|f| (f.name, f.schema)).collect();
             all.push((listed, rows));
             return object_schema(all, needed);
         }
         let cursor = kind.words().contains("Cursor")
-            || class.is_some_and(|c| c.outside_bases().iter().any(|(_, n)| last(n) == "CursorPagination"));
+            || class.is_some_and(|c| {
+                c.outside_bases()
+                    .iter()
+                    .any(|(_, n)| last(n) == "CursorPagination")
+            });
         let (more, listed) = if cursor {
             let link = || nullable(string_schema());
-            (vec![("previous", link()), ("next", link())], "results".to_owned())
+            (
+                vec![("previous", link()), ("next", link())],
+                "results".to_owned(),
+            )
         } else {
-            (vec![("count", json!({"type": "integer"}))], listed.unwrap_or_else(|| "items".to_owned()))
+            (
+                vec![("count", json!({"type": "integer"}))],
+                listed.unwrap_or_else(|| "items".to_owned()),
+            )
         };
         let mut all = vec![(listed, rows)];
         all.extend(more.into_iter().map(|(n, s)| (n.to_owned(), s)));
@@ -498,7 +582,11 @@ impl Py {
         let list = |name: &str| find(given, name);
         let depth = list("depth").and_then(|d| d.as_int()).unwrap_or(0);
         let (only, without, optional) = (list("fields"), list("exclude"), list("optional_fields"));
-        let mut fields = self.ninja_columns(&model, [only.as_ref(), without.as_ref(), optional.as_ref()], depth);
+        let mut fields = self.ninja_columns(
+            &model,
+            [only.as_ref(), without.as_ref(), optional.as_ref()],
+            depth,
+        );
         for one in list("custom_fields").map(|c| c.items()).unwrap_or_default() {
             let parts = one.items();
             let (Some(name), Some(ty)) = (parts.first().and_then(Val::as_str), parts.get(1)) else {
@@ -517,13 +605,25 @@ impl Py {
                 }
             }
         }
-        let needed = fields.iter().filter(|f| f.required).map(|f| f.name.clone()).collect();
-        object_schema(fields.into_iter().map(|f| (f.name, f.schema)).collect(), needed)
+        let needed = fields
+            .iter()
+            .filter(|f| f.required)
+            .map(|f| f.name.clone())
+            .collect();
+        object_schema(
+            fields.into_iter().map(|f| (f.name, f.schema)).collect(),
+            needed,
+        )
     }
 
     /// The columns of a model the way Django Ninja declares them: the lists
     /// are the chosen ones, those left out and those that may be missing.
-    pub fn ninja_columns(&self, model: &Rc<Class>, lists: [Option<&Val>; 3], depth: i64) -> Vec<FieldOf> {
+    pub fn ninja_columns(
+        &self,
+        model: &Rc<Class>,
+        lists: [Option<&Val>; 3],
+        depth: i64,
+    ) -> Vec<FieldOf> {
         let [only, without, optional] = lists;
         let names = |v: Option<&Val>| -> Vec<String> {
             match v {
@@ -545,11 +645,23 @@ impl Py {
             .collect()
     }
 
-    fn ninja_column(&self, model: &Rc<Class>, mut field: FieldOf, optional: bool, depth: i64) -> FieldOf {
-        let declared = model.find_fixed(&field.name).filter(|v| self.field_schema(v).is_some());
+    fn ninja_column(
+        &self,
+        model: &Rc<Class>,
+        mut field: FieldOf,
+        optional: bool,
+        depth: i64,
+    ) -> FieldOf {
+        let declared = model
+            .find_fixed(&field.name)
+            .filter(|v| self.field_schema(v).is_some());
         let Some(val) = declared else {
             // The key Django adds, and what its own user brings along.
-            let empty = optional || matches!(field.name.as_str(), "id" | "first_name" | "last_name" | "email" | "last_login");
+            let empty = optional
+                || matches!(
+                    field.name.as_str(),
+                    "id" | "first_name" | "last_name" | "email" | "last_login"
+                );
             if let Some(map) = field.schema.as_object_mut() {
                 map.remove("readOnly");
             }
@@ -562,22 +674,42 @@ impl Py {
         let word = called(&val).map(|(_, w)| w).unwrap_or_default();
         let on = |key: &str| super::models::flag(&val, &[key]);
         let default = super::types::named(&val, "default").filter(|d| !super::params::is_unset(d));
-        let to = val.as_call().and_then(|(_, a, _)| a.first().cloned()).or_else(|| super::types::named(&val, "to"));
+        let to = val
+            .as_call()
+            .and_then(|(_, a, _)| a.first().cloned())
+            .or_else(|| super::types::named(&val, "to"));
         let many = word == "ManyToManyField";
-        let linked = many || matches!(word.as_str(), "ForeignKey" | "OneToOneField" | "ParentalKey");
+        let linked = many
+            || matches!(
+                word.as_str(),
+                "ForeignKey" | "OneToOneField" | "ParentalKey"
+            );
         let mut empty = on("null") || optional;
         if linked {
             let model = self.related(to.as_ref());
             let one = match &model {
                 Some(model) if depth > 0 => {
-                    let fields = self.deeper(Vec::new(), || self.ninja_columns(model, [None; 3], depth - 1));
-                    let needed = fields.iter().filter(|f| f.required).map(|f| f.name.clone()).collect();
-                    object_schema(fields.into_iter().map(|f| (f.name, f.schema)).collect(), needed)
+                    let fields = self.deeper(Vec::new(), || {
+                        self.ninja_columns(model, [None; 3], depth - 1)
+                    });
+                    let needed = fields
+                        .iter()
+                        .filter(|f| f.required)
+                        .map(|f| f.name.clone())
+                        .collect();
+                    object_schema(
+                        fields.into_iter().map(|f| (f.name, f.schema)).collect(),
+                        needed,
+                    )
                 }
                 Some(model) => self.key_schema(model),
                 None => json!({"type": "integer"}),
             };
-            field.schema = if many { json!({"type": "array", "items": one}) } else { one };
+            field.schema = if many {
+                json!({"type": "array", "items": one})
+            } else {
+                one
+            };
             if !many && depth == 0 {
                 field.name.push_str("_id");
             }
@@ -610,14 +742,17 @@ impl Py {
             .cloned()
             .collect();
         let bare = Val::call(of.clone(), args.to_vec(), kept, None);
-        let mut schema = self.field_schema(&bare).map_or_else(crate::model::unknown_schema, |f| f.0);
+        let mut schema = self
+            .field_schema(&bare)
+            .map_or_else(crate::model::unknown_schema, |f| f.0);
         match word {
             "JSONField" => return json!({"type": "object"}),
             "DecimalField" => {
                 let digits = Val::ext("decimal", &["Decimal"]);
                 return self.type_schema(&digits, &self.module_at(0).scope);
             }
-            "EmailField" | "URLField" | "SlugField" | "FileField" | "ImageField" | "FilePathField" => {
+            "EmailField" | "URLField" | "SlugField" | "FileField" | "ImageField"
+            | "FilePathField" => {
                 if let Some(map) = schema.as_object_mut() {
                     map.remove("format");
                     map.remove("pattern");
@@ -642,13 +777,24 @@ impl Py {
             }
         }
         let mut words = kind.words();
-        for (_, base) in self.class_of(&kind).map(|c| c.outside_bases()).unwrap_or_default() {
+        for (_, base) in self
+            .class_of(&kind)
+            .map(|c| c.outside_bases())
+            .unwrap_or_default()
+        {
             words.push(' ');
             words.push_str(&base);
         }
         if words.contains("PageNumber") {
             read("page", 1);
-            self.note(|r| r.read(Slot::Query, "page_size", json!({"type": "integer", "minimum": 1}), false));
+            self.note(|r| {
+                r.read(
+                    Slot::Query,
+                    "page_size",
+                    json!({"type": "integer", "minimum": 1}),
+                    false,
+                )
+            });
         } else if words.contains("Cursor") {
             self.note(|r| {
                 r.read(Slot::Query, "page_size", json!({"type": "integer"}), false);
@@ -663,8 +809,10 @@ impl Py {
 
 /// What can be read from an uploaded file.
 fn uploaded() -> Val {
-    let mut fields: Vec<(String, Value)> =
-        ["name", "content_type", "charset"].iter().map(|n| ((*n).to_owned(), string_schema())).collect();
+    let mut fields: Vec<(String, Value)> = ["name", "content_type", "charset"]
+        .iter()
+        .map(|n| ((*n).to_owned(), string_schema()))
+        .collect();
     fields.push(("size".to_owned(), json!({"type": "integer"})));
     Val::shaped(object_schema(fields, Vec::new()))
 }

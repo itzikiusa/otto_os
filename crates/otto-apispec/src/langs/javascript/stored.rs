@@ -42,7 +42,9 @@ impl Stored {
     }
 
     fn take(&mut self, text: &str) {
-        let mut lines = text.lines().map(|l| l.split("//").next().unwrap_or("").trim());
+        let mut lines = text
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or("").trim());
         while let Some(line) = lines.next() {
             let mut words = line.trim_end_matches('{').split_whitespace();
             let (Some(what), Some(name)) = (words.next(), words.next()) else {
@@ -52,9 +54,14 @@ impl Stored {
                 continue;
             }
             let body: Vec<&str> = lines.by_ref().take_while(|l| !l.starts_with('}')).collect();
-            let inside = body.iter().filter(|l| !l.is_empty() && !l.starts_with("@@"));
+            let inside = body
+                .iter()
+                .filter(|l| !l.is_empty() && !l.starts_with("@@"));
             if what == "enum" {
-                let words = inside.filter_map(|l| l.split_whitespace().next()).map(str::to_owned).collect();
+                let words = inside
+                    .filter_map(|l| l.split_whitespace().next())
+                    .map(str::to_owned)
+                    .collect();
                 self.enums.insert(name.to_owned(), words);
                 continue;
             }
@@ -82,8 +89,12 @@ impl Stored {
     fn by_member(&self, name: &str) -> Option<&String> {
         self.models.keys().find(|m| {
             let mut chars = m.chars();
-            let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
-            name.strip_prefix(&first).is_some_and(|rest| rest == chars.as_str())
+            let first = chars
+                .next()
+                .map(|c| c.to_lowercase().collect::<String>())
+                .unwrap_or_default();
+            name.strip_prefix(&first)
+                .is_some_and(|rest| rest == chars.as_str())
         })
     }
 }
@@ -92,8 +103,24 @@ impl Stored {
 fn same_rows(name: &str) -> bool {
     matches!(
         name,
-        "where" | "orderBy" | "limit" | "offset" | "groupBy" | "having" | "for" | "execute" | "$dynamic"
-            | "exec" | "lean" | "sort" | "skip" | "orFail" | "session" | "hint" | "$withCache" | "cache"
+        "where"
+            | "orderBy"
+            | "limit"
+            | "offset"
+            | "groupBy"
+            | "having"
+            | "for"
+            | "execute"
+            | "$dynamic"
+            | "exec"
+            | "lean"
+            | "sort"
+            | "skip"
+            | "orFail"
+            | "session"
+            | "hint"
+            | "$withCache"
+            | "cache"
     )
 }
 
@@ -133,8 +160,15 @@ impl Js {
             }
             if name.ends_with("Join") && schema.get("type") == Some(&json!("array")) {
                 // Rows of all columns are grouped by table after a join.
-                let named = schema.get("items").and_then(|i| i.get("x-picked")).is_some();
-                return Some(if named { of.clone() } else { Val::shaped(list_of(unknown_schema())) });
+                let named = schema
+                    .get("items")
+                    .and_then(|i| i.get("x-picked"))
+                    .is_some();
+                return Some(if named {
+                    of.clone()
+                } else {
+                    Val::shaped(list_of(unknown_schema()))
+                });
             }
         }
         let found = self
@@ -153,15 +187,19 @@ impl Js {
         let model = self.stored.by_member(member)?;
         let one = || self.prisma_rows(model, args.first(), 0);
         Some(match name {
-            "findMany" | "createManyAndReturn" | "updateManyAndReturn" => Val::shaped(list_of(one())),
+            "findMany" | "createManyAndReturn" | "updateManyAndReturn" => {
+                Val::shaped(list_of(one()))
+            }
             "findUnique" | "findFirst" => or_null(one()),
-            "findUniqueOrThrow" | "findFirstOrThrow" | "create" | "update" | "upsert" | "delete" => {
-                Val::shaped(one())
+            "findUniqueOrThrow" | "findFirstOrThrow" | "create" | "update" | "upsert"
+            | "delete" => Val::shaped(one()),
+            "createMany" | "updateMany" | "deleteMany" => Val::shaped(object_schema(
+                vec![("count".to_owned(), integer())],
+                vec!["count".to_owned()],
+            )),
+            "count" if args.first().and_then(|a| a.entry("select")).is_none() => {
+                Val::shaped(integer())
             }
-            "createMany" | "updateMany" | "deleteMany" => {
-                Val::shaped(object_schema(vec![("count".to_owned(), integer())], vec!["count".to_owned()]))
-            }
-            "count" if args.first().and_then(|a| a.entry("select")).is_none() => Val::shaped(integer()),
             "count" | "aggregate" | "groupBy" => Val::shaped(unknown_schema()),
             _ => return None,
         })
@@ -180,14 +218,22 @@ impl Js {
         if select.is_none() && include.is_none() && omit.is_none() {
             return self.prisma_model(model);
         }
-        if [&select, &include, &omit].iter().any(|p| p.as_ref().is_some_and(|v| !matches!(v, Val::Map(_)))) || depth > 6 {
+        if [&select, &include, &omit]
+            .iter()
+            .any(|p| p.as_ref().is_some_and(|v| !matches!(v, Val::Map(_))))
+            || depth > 6
+        {
             return unknown_schema();
         }
         let Some(fields) = self.stored.models.get(model) else {
             return unknown_schema();
         };
         let mut out: Vec<(String, Value)> = Vec::new();
-        let wanted = |set: &Option<Val>, name: &str| set.as_ref().and_then(|s| s.entry(name)).filter(|v| v.truthy() != Some(false));
+        let wanted = |set: &Option<Val>, name: &str| {
+            set.as_ref()
+                .and_then(|s| s.entry(name))
+                .filter(|v| v.truthy() != Some(false))
+        };
         for field in fields {
             let relation = self.stored.models.contains_key(&field.kind);
             let picked = match &select {
@@ -206,9 +252,16 @@ impl Js {
             out.push((field.name.clone(), schema));
         }
         if let Some(count) = wanted(&select, "_count").or_else(|| wanted(&include, "_count")) {
-            let named = count.entry("select").map(|s| s.entries()).unwrap_or_default();
+            let named = count
+                .entry("select")
+                .map(|s| s.entries())
+                .unwrap_or_default();
             let of: Vec<String> = if named.is_empty() {
-                fields.iter().filter(|f| f.list && self.stored.models.contains_key(&f.kind)).map(|f| f.name.clone()).collect()
+                fields
+                    .iter()
+                    .filter(|f| f.list && self.stored.models.contains_key(&f.kind))
+                    .map(|f| f.name.clone())
+                    .collect()
             } else {
                 named.into_iter().map(|(k, _)| k).collect()
             };
@@ -224,10 +277,16 @@ impl Js {
         let Some(fields) = self.stored.models.get(model) else {
             return unknown_schema();
         };
-        let claimed = self.components.borrow_mut().claim(&format!("prisma:{model}"), model, "prisma");
+        let claimed =
+            self.components
+                .borrow_mut()
+                .claim(&format!("prisma:{model}"), model, "prisma");
         if claimed.1 {
             let own: Vec<&Field> = fields.iter().filter(|f| !self.is_relation(f)).collect();
-            let props = own.iter().map(|f| (f.name.clone(), self.prisma_field(f))).collect();
+            let props = own
+                .iter()
+                .map(|f| (f.name.clone(), self.prisma_field(f)))
+                .collect();
             let schema = object_schema(props, own.iter().map(|f| f.name.clone()).collect());
             self.components.borrow_mut().fill(&claimed.0, schema);
         }
@@ -281,7 +340,9 @@ impl Js {
         if self.stored.models.contains_key(word) {
             return Some(self.prisma_model(word));
         }
-        let model = word.strip_suffix("GetPayload").filter(|m| self.stored.models.contains_key(*m))?;
+        let model = word
+            .strip_suffix("GetPayload")
+            .filter(|m| self.stored.models.contains_key(*m))?;
         let Some(Ty::Written { nd, .. }) = args.first() else {
             return Some(unknown_schema());
         };
@@ -302,7 +363,10 @@ impl Js {
             }
         }
         if let Some((made, made_args, _)) = of.as_call() {
-            if made.as_member().is_some_and(|(_, n)| matches!(n, "getRepository" | "getCustomRepository")) {
+            if made
+                .as_member()
+                .is_some_and(|(_, n)| matches!(n, "getRepository" | "getCustomRepository"))
+            {
                 if let Some(Val::Class(class)) = made_args.first() {
                     return self.entity_call(class, name, args.first());
                 }
@@ -314,22 +378,41 @@ impl Js {
         let (holder, library) = (nd.field_text("name"), self.type_source(nd, *module));
         let known = matches!(
             (library.as_deref()?, holder.rsplit('.').next()?),
-            ("typeorm" | "@mikro-orm/core" | "@mikro-orm/postgresql" | "@mikro-orm/mysql" | "@mikro-orm/knex",
-                "Repository" | "EntityRepository" | "TreeRepository" | "MongoRepository")
-                | ("mongoose", "Model" | "PaginateModel")
+            (
+                "typeorm"
+                    | "@mikro-orm/core"
+                    | "@mikro-orm/postgresql"
+                    | "@mikro-orm/mysql"
+                    | "@mikro-orm/knex",
+                "Repository" | "EntityRepository" | "TreeRepository" | "MongoRepository"
+            ) | ("mongoose", "Model" | "PaginateModel")
         );
-        let ty = nd.field("type_arguments").filter(|_| known)?.kids().into_iter().next()?;
-        let of = Ty::Written { nd: ty, module: *module, binds: Rc::clone(binds) };
+        let ty = nd
+            .field("type_arguments")
+            .filter(|_| known)?
+            .kids()
+            .into_iter()
+            .next()?;
+        let of = Ty::Written {
+            nd: ty,
+            module: *module,
+            binds: Rc::clone(binds),
+        };
         rows_of(name, self.type_schema(&of), args.first())
     }
 
     fn is_entity(&self, class: &Rc<Class>) -> bool {
         let marked = class.decorators.iter().any(|(d, _)| {
-            d.as_call().and_then(|(of, _, _)| of.ext_name()).is_some_and(|(_, n)| matches!(n.as_str(), "Entity" | "Table" | "ViewEntity"))
+            d.as_call()
+                .and_then(|(of, _, _)| of.ext_name())
+                .is_some_and(|(_, n)| matches!(n.as_str(), "Entity" | "Table" | "ViewEntity"))
         });
         marked
             || class.outside_bases().iter().any(|(pkg, n)| {
-                matches!((pkg.as_str(), n.as_str()), ("typeorm", "BaseEntity") | ("sequelize-typescript" | "sequelize", "Model"))
+                matches!(
+                    (pkg.as_str(), n.as_str()),
+                    ("typeorm", "BaseEntity") | ("sequelize-typescript" | "sequelize", "Model")
+                )
             })
     }
 
@@ -353,10 +436,18 @@ impl Js {
             return None;
         }
         let mut whole = self.document_schema(parts.first()?, 0);
-        let stamps = parts.get(1).and_then(|o| o.entry("timestamps")).is_some_and(|t| t.truthy() != Some(false));
+        let stamps = parts
+            .get(1)
+            .and_then(|o| o.entry("timestamps"))
+            .is_some_and(|t| t.truthy() != Some(false));
         let extra = [("_id", json!({"type": "string"})), ("__v", integer())]
             .into_iter()
-            .chain(["createdAt", "updatedAt"].map(|n| (n, json!({"type": "string", "format": "date-time"}))).into_iter().filter(|_| stamps));
+            .chain(
+                ["createdAt", "updatedAt"]
+                    .map(|n| (n, json!({"type": "string", "format": "date-time"})))
+                    .into_iter()
+                    .filter(|_| stamps),
+            );
         for (key, schema) in extra {
             if whole["properties"].get(key).is_none() {
                 whole["properties"][key] = schema;
@@ -370,7 +461,10 @@ impl Js {
         let mut props = Vec::new();
         let mut needed = Vec::new();
         for (name, val) in fields.entries() {
-            if val.entry("required").is_some_and(|r| r.truthy() != Some(false)) {
+            if val
+                .entry("required")
+                .is_some_and(|r| r.truthy() != Some(false))
+            {
                 needed.push(name.clone());
             }
             props.push((name, self.document_field(&val, depth)));
@@ -383,7 +477,10 @@ impl Js {
             return unknown_schema();
         }
         if let Val::List(items) = val {
-            let one = items.borrow().first().map_or_else(unknown_schema, |v| self.document_field(v, depth + 1));
+            let one = items
+                .borrow()
+                .first()
+                .map_or_else(unknown_schema, |v| self.document_field(v, depth + 1));
             return list_of(one);
         }
         if let Val::Map(_) = val {
@@ -391,7 +488,10 @@ impl Js {
                 return self.document_schema(val, depth + 1);
             };
             let mut schema = self.document_field(&kind, depth + 1);
-            if let Some(words) = val.entry("enum").and_then(|e| e.entry("values").or(Some(e))) {
+            if let Some(words) = val
+                .entry("enum")
+                .and_then(|e| e.entry("values").or(Some(e)))
+            {
                 let words: Vec<Value> = match &words {
                     Val::List(_) => words.items(),
                     other => other.entries().into_iter().map(|(_, v)| v).collect(),
@@ -405,10 +505,19 @@ impl Js {
             }
             return schema;
         }
-        if let Some((_, parts, _)) = val.as_call().filter(|(of, ..)| of.ext_name().is_some_and(|(_, n)| n.ends_with("Schema"))) {
-            return parts.first().map_or_else(unknown_schema, |p| self.document_schema(p, depth + 1));
+        if let Some((_, parts, _)) = val
+            .as_call()
+            .filter(|(of, ..)| of.ext_name().is_some_and(|(_, n)| n.ends_with("Schema")))
+        {
+            return parts
+                .first()
+                .map_or_else(unknown_schema, |p| self.document_schema(p, depth + 1));
         }
-        match val.ext_name().map(|(_, n)| n.rsplit('.').next().unwrap_or("").to_owned()).as_deref() {
+        match val
+            .ext_name()
+            .map(|(_, n)| n.rsplit('.').next().unwrap_or("").to_owned())
+            .as_deref()
+        {
             Some("String" | "ObjectId" | "UUID") => json!({"type": "string"}),
             Some("Number") => json!({"type": "number"}),
             Some("Boolean") => json!({"type": "boolean"}),
@@ -460,10 +569,26 @@ impl Js {
                     return None;
                 }
                 let modules = self.modules.borrow().clone();
-                let found = modules.iter().find_map(|m| m.scope.get(table).filter(|v| self.drizzle_table(v).is_some()))?;
-                let plain = args.first().is_none_or(|o| o.entry("columns").is_none() && o.entry("with").is_none() && o.entry("extras").is_none());
-                let one = if plain { self.drizzle_table(&found)? } else { unknown_schema() };
-                Some(if name == "findMany" { Val::shaped(list_of(one)) } else { or_null(one) })
+                let found = modules.iter().find_map(|m| {
+                    m.scope
+                        .get(table)
+                        .filter(|v| self.drizzle_table(v).is_some())
+                })?;
+                let plain = args.first().is_none_or(|o| {
+                    o.entry("columns").is_none()
+                        && o.entry("with").is_none()
+                        && o.entry("extras").is_none()
+                });
+                let one = if plain {
+                    self.drizzle_table(&found)?
+                } else {
+                    unknown_schema()
+                };
+                Some(if name == "findMany" {
+                    Val::shaped(list_of(one))
+                } else {
+                    or_null(one)
+                })
             }
             _ => None,
         }
@@ -478,7 +603,10 @@ impl Js {
         }
         let columns = args.get(1).filter(|c| matches!(c, Val::Map(_)))?.entries();
         let needed = columns.iter().map(|(n, _)| n.clone()).collect();
-        let props = columns.iter().map(|(n, c)| (n.clone(), self.table_column(c))).collect();
+        let props = columns
+            .iter()
+            .map(|(n, c)| (n.clone(), self.table_column(c)))
+            .collect();
         Some(object_schema(props, needed))
     }
 
@@ -486,7 +614,9 @@ impl Js {
         let mut props = Vec::new();
         for (name, val) in fields.entries() {
             let column = val.as_member().and_then(|(table, column)| {
-                self.drizzle_table(table)?["properties"].get(column).cloned()
+                self.drizzle_table(table)?["properties"]
+                    .get(column)
+                    .cloned()
             });
             props.push((name, column.unwrap_or_else(unknown_schema)));
         }
@@ -537,7 +667,13 @@ fn column_type(made: &Val, args: &[Val]) -> Value {
     // const role = pgEnum('role', ['admin', 'guest'])
     if let Some((of, words, _)) = made.as_call() {
         if of.ext_name().is_some_and(|(_, n)| n.ends_with("Enum")) {
-            let words: Vec<Value> = words.get(1).map(|w| w.items()).unwrap_or_default().iter().filter_map(Val::to_json).collect();
+            let words: Vec<Value> = words
+                .get(1)
+                .map(|w| w.items())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Val::to_json)
+                .collect();
             return json!({"type": "string", "enum": words});
         }
         return unknown_schema();
@@ -548,17 +684,38 @@ fn column_type(made: &Val, args: &[Val]) -> Value {
     if !pkg.starts_with("drizzle-orm") {
         return unknown_schema();
     }
-    let mode = args.iter().find_map(|a| a.entry("mode")).and_then(|m| m.as_str());
+    let mode = args
+        .iter()
+        .find_map(|a| a.entry("mode"))
+        .and_then(|m| m.as_str());
     match (word.as_str(), mode.as_deref()) {
         (_, Some("boolean")) => json!({"type": "boolean"}),
-        (_, Some("timestamp" | "timestamp_ms" | "date")) => json!({"type": "string", "format": "date-time"}),
+        (_, Some("timestamp" | "timestamp_ms" | "date")) => {
+            json!({"type": "string", "format": "date-time"})
+        }
         (_, Some("json")) => unknown_schema(),
-        ("serial" | "smallserial" | "bigserial" | "integer" | "int" | "smallint" | "bigint" | "tinyint" | "mediumint" | "year", _) => integer(),
+        (
+            "serial" | "smallserial" | "bigserial" | "integer" | "int" | "smallint" | "bigint"
+            | "tinyint" | "mediumint" | "year",
+            _,
+        ) => integer(),
         ("real" | "doublePrecision" | "double" | "float", _) => json!({"type": "number"}),
-        ("text" | "varchar" | "char" | "numeric" | "decimal" | "time" | "tinytext" | "mediumtext" | "longtext" | "inet" | "interval", _) => {
-            let words = args.iter().find_map(|a| a.entry("enum")).map(|w| w.items()).unwrap_or_default();
+        (
+            "text" | "varchar" | "char" | "numeric" | "decimal" | "time" | "tinytext"
+            | "mediumtext" | "longtext" | "inet" | "interval",
+            _,
+        ) => {
+            let words = args
+                .iter()
+                .find_map(|a| a.entry("enum"))
+                .map(|w| w.items())
+                .unwrap_or_default();
             let words: Vec<Value> = words.iter().filter_map(Val::to_json).collect();
-            if words.is_empty() { json!({"type": "string"}) } else { json!({"type": "string", "enum": words}) }
+            if words.is_empty() {
+                json!({"type": "string"})
+            } else {
+                json!({"type": "string", "enum": words})
+            }
         }
         ("uuid", _) => json!({"type": "string", "format": "uuid"}),
         ("boolean", _) => json!({"type": "boolean"}),
@@ -572,12 +729,18 @@ fn column_type(made: &Val, args: &[Val]) -> Value {
 /// What the methods of repositories and models return.
 fn rows_of(name: &str, one: Value, options: Option<&Val>) -> Option<Val> {
     // Only some columns were asked for.
-    let cut = options.is_some_and(|o| ["select", "relations", "attributes", "include"].iter().any(|k| o.entry(k).is_some()));
+    let cut = options.is_some_and(|o| {
+        ["select", "relations", "attributes", "include"]
+            .iter()
+            .any(|k| o.entry(k).is_some())
+    });
     let one = if cut { unknown_schema() } else { one };
     Some(match name {
-        "find" | "findBy" | "findAll" | "findByIds" | "bulkCreate" | "insertMany" => Val::shaped(list_of(one)),
-        "findOne" | "findOneBy" | "findById" | "findByPk" | "findOneAndUpdate" | "findByIdAndUpdate"
-        | "findOneAndDelete" | "findByIdAndDelete" => or_null(one),
+        "find" | "findBy" | "findAll" | "findByIds" | "bulkCreate" | "insertMany" => {
+            Val::shaped(list_of(one))
+        }
+        "findOne" | "findOneBy" | "findById" | "findByPk" | "findOneAndUpdate"
+        | "findByIdAndUpdate" | "findOneAndDelete" | "findByIdAndDelete" => or_null(one),
         "findOneOrFail" | "findOneByOrFail" | "create" | "findOneByOrThrow" => Val::shaped(one),
         "save" => Val::shaped(one),
         "findAndCount" => Val::list(vec![Val::shaped(list_of(one)), Val::shaped(integer())]),
@@ -621,7 +784,10 @@ mod tests {
         let fields = &stored.models["BoatYard"];
         assert_eq!(fields.len(), 4);
         assert!(fields[1].optional && fields[2].list);
-        assert_eq!(stored.by_member("boatYard").map(String::as_str), Some("BoatYard"));
+        assert_eq!(
+            stored.by_member("boatYard").map(String::as_str),
+            Some("BoatYard")
+        );
         assert!(stored.by_member("BoatYard").is_none());
     }
 }

@@ -112,7 +112,13 @@ impl Js {
     }
 
     /// Functions of the router package that make routes, routers and actions.
-    pub fn fetch_routes(&self, pkg: &str, name: &str, args: &[Val], at: Option<&Nd>) -> Option<Val> {
+    pub fn fetch_routes(
+        &self,
+        pkg: &str,
+        name: &str,
+        args: &[Val],
+        at: Option<&Nd>,
+    ) -> Option<Val> {
         if !is_router_package(pkg) {
             return None;
         }
@@ -225,7 +231,13 @@ impl Js {
     }
 
     /// Calls on a router of Remix 3.
-    pub fn fetch_call(&self, router: &Rc<Router>, name: &str, args: Vec<Val>, at: Option<&Nd>) -> Val {
+    pub fn fetch_call(
+        &self,
+        router: &Rc<Router>,
+        name: &str,
+        args: Vec<Val>,
+        at: Option<&Nd>,
+    ) -> Val {
         let me = Val::Router(Rc::clone(router));
         match name {
             "map" => {
@@ -285,13 +297,25 @@ impl Js {
     }
 
     /// router.map(routes, controller)
-    fn map_routes(&self, router: &Rc<Router>, target: &Val, action: &Val, before: &[Val], at: Option<&Nd>) {
+    fn map_routes(
+        &self,
+        router: &Rc<Router>,
+        target: &Val,
+        action: &Val,
+        before: &[Val],
+        at: Option<&Nd>,
+    ) {
         let read = self.deeper(false, || {
             self.map_routes_in(router, target, action, before, at);
             true
         });
         if !read {
-            self.look_at(&router.file, router.line, router.framework, crate::langs::script::INSIDE_ITSELF);
+            self.look_at(
+                &router.file,
+                router.line,
+                router.framework,
+                crate::langs::script::INSIDE_ITSELF,
+            );
         }
     }
 
@@ -369,7 +393,11 @@ impl Js {
         let mut handlers = before.to_vec();
         if is_action(&action) && !action.is_callable() {
             let chain = action.entry("middleware").or_else(|| action.entry("use"));
-            handlers.extend(chain.map(|m| super::routers::flat(&[m])).unwrap_or_default());
+            handlers.extend(
+                chain
+                    .map(|m| super::routers::flat(&[m]))
+                    .unwrap_or_default(),
+            );
             let run = action.entry("handler").or_else(|| action.entry("action"));
             handlers.extend(run);
         } else {
@@ -410,9 +438,9 @@ impl Js {
                     let found = match name.rsplit('.').next().unwrap_or(&name) {
                         "createBearerTokenAuthScheme" => match (word("scheme"), header) {
                             (None, None) => Scheme::Bearer,
-                            (_, header) => Scheme::Header(
-                                header.unwrap_or_else(|| "Authorization".to_owned()),
-                            ),
+                            (_, header) => {
+                                Scheme::Header(header.unwrap_or_else(|| "Authorization".to_owned()))
+                            }
                         },
                         "createAPIAuthScheme" => {
                             Scheme::Header(header.unwrap_or_else(|| "X-Api-Key".to_owned()))
@@ -479,7 +507,11 @@ impl Js {
 fn join_slash_once(base: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
     if path.is_empty() || path == "/" {
-        return if base.is_empty() { "/".to_owned() } else { base.to_owned() };
+        return if base.is_empty() {
+            "/".to_owned()
+        } else {
+            base.to_owned()
+        };
     }
     // An optional start brings its own slash.
     if path.starts_with('(') || path.contains("://") {

@@ -109,7 +109,7 @@ fn mounted(vm: &Vm<'_>) -> HashMap<String, String> {
             if let (Some(Ex::New(n)), Some(ty)) = (c.recv.as_ref().map(|r| &*r.ex), c.types.first())
             {
                 let path = n.args.first().and_then(|a| a.value.as_str());
-                let class = vm.prog.find_class(&ty.name, &scope);
+                let class = vm.prog.type_class(ty, &scope);
                 if let (Some(path), Some(class)) = (path.filter(|p| p.starts_with('/')), class) {
                     out.insert(class.fq.clone(), path);
                 }
@@ -130,7 +130,7 @@ fn mounted(vm: &Vm<'_>) -> HashMap<String, String> {
                         Ex::Call(c) => c.types.first(),
                         _ => None,
                     };
-                    let class = ty.and_then(|t| vm.prog.find_class(&t.name, &scope));
+                    let class = ty.and_then(|t| vm.prog.type_class(t, &scope));
                     if let Some(class) = class {
                         out.entry(class.fq.clone()).or_insert_with(|| path.clone());
                     }
@@ -621,8 +621,6 @@ impl Calls<'_, '_, '_> {
         if extra(self, line, c, prefix) {
             return;
         }
-        let first = c.arg(0).and_then(|e| self.text(e));
-        let path = first.as_deref().filter(|p| p.starts_with('/'));
         match c.name.as_str() {
             "addRoute" | "addHandler" | "register" | "handle" | "route" | "on" | "map" | "add"
             | "Route" | "AddRoute" | "AddHandler" | "Register" | "Handle" | "On" | "Map"
@@ -638,6 +636,14 @@ impl Calls<'_, '_, '_> {
         }
         let last = c.args.last().map(|a| &a.value).filter(|_| c.args.len() > 1);
         let Some(last) = last else { return };
+        // Asked before any value is worked out: calls inside calls would be
+        // worked out again at every level.
+        let lower = c.name.to_ascii_lowercase();
+        if verb_call(&c.name).is_none() && !GROUPS.contains(&lower.as_str()) {
+            return;
+        }
+        let first = c.arg(0).and_then(|e| self.text(e));
+        let path = first.as_deref().filter(|p| p.starts_with('/'));
         let Some(path) = path else {
             let made = c.arg(0).is_some_and(makes_path) && verb_call(&c.name).is_some();
             if made && self.is_handler(last) && !self.is_client(c) {
@@ -655,7 +661,6 @@ impl Calls<'_, '_, '_> {
             return;
         }
         // `group("/x", { ... })`: what is inside starts with this path.
-        let lower = c.name.to_ascii_lowercase();
         if let Ex::Lambda(l) = &*last.ex {
             if GROUPS.contains(&lower.as_str()) {
                 let below = join(prefix, path);

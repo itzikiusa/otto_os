@@ -7,14 +7,20 @@ use super::schema::LATER;
 use crate::langs::tokens::generic::method_name;
 use crate::langs::tokens::lex::{Tok, K};
 use crate::langs::tokens::out::{
-    placeholders, binary, file_reply, status_code, text, Login, BYTES, FORM, HTML, JSON, MULTIPART, TEXT,
+    binary, file_reply, placeholders, status_code, text, Login, BYTES, FORM, HTML, JSON, MULTIPART,
+    TEXT,
 };
 use crate::langs::tokens::scan::{called, literal_json, Body, Scan, BODY};
 use crate::langs::tokens::syn::{walk, walk_all, Arg, Func, Toks, Ty, E, X};
 use crate::model::{self, Op, Param, Place, Scheme};
 
 const CARRIERS: &[&str] = &[
-    "Request", "RequestContext", "ResponseContext", "HttpRequest", "HttpResponse", "Response",
+    "Request",
+    "RequestContext",
+    "ResponseContext",
+    "HttpRequest",
+    "HttpResponse",
+    "Response",
     "Session",
 ];
 
@@ -42,7 +48,12 @@ impl DartBody {
         });
         Self {
             names: placeholders(&op.path),
-            types: op.params.iter().filter(|p| p.place == Place::Path).cloned().collect(),
+            types: op
+                .params
+                .iter()
+                .filter(|p| p.place == Place::Path)
+                .cloned()
+                .collect(),
             files,
             uploads,
         }
@@ -57,12 +68,15 @@ impl DartBody {
 
     /// Whether an expression is a file somebody sent.
     fn upload(&self, s: &Scan<'_, '_>, x: &X) -> bool {
-        let named = matches!(&x.e, E::Name(p, _) if p.len() == 1 && self.files.iter().any(|f| *f == *p[0]));
+        let named =
+            matches!(&x.e, E::Name(p, _) if p.len() == 1 && self.files.iter().any(|f| *f == *p[0]));
         let from = s.origin(x);
         let taken = match &from.e {
             E::Index(base, _) => last_of(&s.origin(base)) == "files",
             E::Dot(Some(base), ..) => last_of(base) == "uploadedFiles",
-            E::Call(..) => called(&from).and_then(|c| c.0).is_some_and(|on| last_of(on) == "uploadedFiles"),
+            E::Call(..) => called(&from)
+                .and_then(|c| c.0)
+                .is_some_and(|on| last_of(on) == "uploadedFiles"),
             _ => false,
         };
         named || taken || s.ty(x).is_some_and(|t| t.find(UPLOADS).is_some())
@@ -89,7 +103,9 @@ fn checked(toks: &[Tok], out: &mut Vec<String>) {
     for (i, t) in toks.iter().enumerate() {
         if UPLOADS.iter().any(|u| t.is(u)) {
             let mut before = toks[..i].iter().rev().skip_while(|t| t.is("!"));
-            let asked = before.next().is_some_and(|t| t.is("is") || t.is("as") || t.is("is!"));
+            let asked = before
+                .next()
+                .is_some_and(|t| t.is("is") || t.is("as") || t.is("is!"));
             if let (true, Some(name)) = (asked, before.next().and_then(Tok::id)) {
                 out.push(name.to_owned());
             }
@@ -134,13 +150,21 @@ fn label<'a>(args: &'a [Arg], name: &str) -> Option<&'a X> {
 }
 
 fn plain(args: &[Arg], n: usize) -> Option<&X> {
-    args.iter().filter(|a| a.label.is_none()).nth(n).map(|a| &a.v)
+    args.iter()
+        .filter(|a| a.label.is_none())
+        .nth(n)
+        .map(|a| &a.v)
 }
 
 fn mime_of(s: &Scan<'_, '_>, x: &X) -> Option<String> {
     let x = s.origin(x);
     if let Some(t) = s.text(&x) {
-        let short = t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let short = t
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         return short.contains('/').then_some(short);
     }
     // `ContentType('application', 'json')`, `MediaType('text', 'html')`
@@ -219,7 +243,9 @@ impl DartBody {
             E::Dot(Some(b), _, _) => last_of(b),
             _ => String::new(),
         };
-        let within = |names: &[&str]| names.contains(&who.as_str()) || (who == "raw" && names.contains(&inner.as_str()));
+        let within = |names: &[&str]| {
+            names.contains(&who.as_str()) || (who == "raw" && names.contains(&inner.as_str()))
+        };
         if within(&["queryParameters", "queryParametersAll", "query"]) {
             s.param(Place::Query, &k, ty, false);
         } else if within(&["params", "variables", "pathParameters"]) {
@@ -287,7 +313,9 @@ impl DartBody {
                     E::Dot(Some(b), ..) => Some(last_of(b)),
                     _ => None,
                 });
-                let ty = class.map(|c| Ty::new(&c, Vec::new())).or(gens.first().cloned());
+                let ty = class
+                    .map(|c| Ty::new(&c, Vec::new()))
+                    .or(gens.first().cloned());
                 let schema = match ty {
                     Some(ty) => s.sink.schema(&ty, s.l.file),
                     None => model::unknown_schema(),
@@ -341,7 +369,10 @@ impl DartBody {
             match (&*who, name) {
                 (_, "jsonEncode") | ("json" | "JSON", "encode") => {
                     let schema = first.map(|x| s.schema(x));
-                    return (Some(JSON.to_owned()), schema.unwrap_or_else(model::unknown_schema));
+                    return (
+                        Some(JSON.to_owned()),
+                        schema.unwrap_or_else(model::unknown_schema),
+                    );
                 }
                 ("Body", "fromString" | "fromData" | "fromDataStream") => {
                     let (known, schema) = match first {
@@ -363,7 +394,11 @@ impl DartBody {
 
     fn answered(&self, s: &mut Scan<'_, '_>, name: &str, args: &[Arg]) {
         let stated = label(args, "statusCode").map(|x| s.statuses(x));
-        let number = if name == "Response" { plain(args, 0) } else { None };
+        let number = if name == "Response" {
+            plain(args, 0)
+        } else {
+            None
+        };
         let mut status = match name {
             "Response" | "json" | "bytes" | "stream" | "new" => Vec::new(),
             "serverError" => vec![500],
@@ -424,7 +459,9 @@ impl DartBody {
         let E::Map(pairs) = &x.e else { return None };
         pairs
             .iter()
-            .find(|(k, _)| header_name(s, k).is_some_and(|k| k.eq_ignore_ascii_case("content-type")))
+            .find(|(k, _)| {
+                header_name(s, k).is_some_and(|k| k.eq_ignore_ascii_case("content-type"))
+            })
             .and_then(|(_, v)| mime_of(s, v))
     }
 
@@ -542,10 +579,15 @@ impl DartBody {
                 return;
             }
         }
-        let waits = s.drafts.iter().any(|d| !d.sent && (d.schema.is_some() || d.status.is_some()));
+        let waits = s
+            .drafts
+            .iter()
+            .any(|d| !d.sent && (d.schema.is_some() || d.status.is_some()));
         if matches!(s.fw, "alfred" | "angel3") {
-            let quiet = matches!(&x.e, E::Null | E::Bool(_) | E::Assign(..) | E::Other(_) | E::Let(..))
-                || (outgoing(&x) && !matches!(x.e, E::Index(..)));
+            let quiet = matches!(
+                &x.e,
+                E::Null | E::Bool(_) | E::Assign(..) | E::Other(_) | E::Let(..)
+            ) || (outgoing(&x) && !matches!(x.e, E::Index(..)));
             if quiet {
                 if waits {
                     s.send();
@@ -556,7 +598,9 @@ impl DartBody {
             if ty.as_ref().is_some_and(|t| t.is(&["void"])) {
                 return;
             }
-            let file = ty.as_ref().is_some_and(|t| t.is(&["File", "Directory", "Stream", "Uint8List"]))
+            let file = ty
+                .as_ref()
+                .is_some_and(|t| t.is(&["File", "Directory", "Stream", "Uint8List"]))
                 || matches!(called(&x), Some((None, "File" | "Directory", ..)));
             if matches!(called(&x), Some((None, "WebSocketSession", ..))) {
                 s.fresh(&[101], None, None);
@@ -568,7 +612,9 @@ impl DartBody {
                 // Alfred writes the JSON of an object of the program as text.
                 let object = s.fw == "alfred"
                     && last_of(&x) != "toJson"
-                    && ty.as_ref().is_some_and(|t| s.sink.p.method(&t.inside(&["?"]).name, "toJson").is_some());
+                    && ty.as_ref().is_some_and(|t| {
+                        s.sink.p.method(&t.inside(&["?"]).name, "toJson").is_some()
+                    });
                 let usual = if s.fw == "alfred" && (object || schema == text()) {
                     TEXT
                 } else {
@@ -584,7 +630,10 @@ impl DartBody {
         let made = s.drafts.iter().any(|d| !d.sent && *d != Default::default());
         if made {
             s.send();
-        } else if !matches!(&x.e, E::Null | E::Other(_) | E::Let(..) | E::Assign(..) | E::Branch(..)) {
+        } else if !matches!(
+            &x.e,
+            E::Null | E::Other(_) | E::Let(..) | E::Assign(..) | E::Branch(..)
+        ) {
             s.unclear(None);
         }
     }
@@ -651,7 +700,9 @@ impl Body for DartBody {
 
     fn passes(&self, f: &Func) -> bool {
         f.params.iter().any(|p| p.ty.find(CARRIERS).is_some())
-            || f.ret.as_ref().is_some_and(|t| t.find(&["Response"]).is_some())
+            || f.ret
+                .as_ref()
+                .is_some_and(|t| t.find(&["Response"]).is_some())
     }
 
     fn leaf(&self, s: &mut Scan<'_, '_>, x: &X) -> Option<Value> {
@@ -668,12 +719,17 @@ impl Body for DartBody {
                 }
             }
             E::Dot(Some(base), name, _) => match &**name {
-                "method" if s.ty(base).is_some_and(|t| t.is(CARRIERS)) || last_of(base).starts_with("req") => {
+                "method"
+                    if s.ty(base).is_some_and(|t| t.is(CARRIERS))
+                        || last_of(base).starts_with("req") =>
+                {
                     Some(text())
                 }
                 "filename" | "name" if self.upload(s, base) => Some(text()),
                 // All parameters of the path in one object.
-                "params" | "pathParameters" if last_of(base).starts_with("req") && !self.names.is_empty() => {
+                "params" | "pathParameters"
+                    if last_of(base).starts_with("req") && !self.names.is_empty() =>
+                {
                     let props = self.names.iter();
                     let props = props.map(|n| (n.clone(), self.of_path(n).unwrap_or_else(text)));
                     Some(model::object_schema(props.collect(), self.names.clone()))
@@ -703,7 +759,9 @@ impl Body for DartBody {
             E::Name(parts, _) if &*parts[0] == BODY => Some(kind),
             E::As(x, _) => self.body_of(s, &s.origin(x)),
             E::Dot(Some(base), name, _) if !outgoing(base) => match (s.fw, &**name) {
-                ("alfred", "body" | "bodyAsJsonMap" | "bodyAsJsonList") if request(base) => Some(kind),
+                ("alfred", "body" | "bodyAsJsonMap" | "bodyAsJsonList") if request(base) => {
+                    Some(kind)
+                }
                 ("angel3", "bodyAsMap" | "bodyAsList" | "bodyAsObject") => Some(kind),
                 _ => None,
             },

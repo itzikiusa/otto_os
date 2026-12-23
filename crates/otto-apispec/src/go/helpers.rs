@@ -239,7 +239,7 @@ impl Interp<'_> {
                 None => self.serve_function(inner, depth + 1),
             }
         }
-        let whole = handler;
+        let whole = handler.real();
         // `func (s *server) ServeHTTP(w, r)`
         let own = match handler.func() {
             Some(_) => Some(handler.clone()),

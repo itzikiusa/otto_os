@@ -2,7 +2,7 @@
 // Every route found this way is then called over HTTP.
 import { createRequire } from 'node:module';
 
-import { httpCall, openApiPaths, writeTruth } from './truth_tool.mjs';
+import { httpCall, openApiPaths, regexPath, writeTruth } from './truth_tool.mjs';
 
 const require = createRequire(import.meta.url);
 const fromExpress = createRequire(require.resolve('express'));
@@ -38,7 +38,11 @@ function* walk(stack, prefix) {
         const named = Object.keys(layer.route.methods);
         const methods = named.includes('_all') || named.length > 25 ? ['ANY'] : named.map((m) => m.toUpperCase());
         for (const method of methods) {
-          if (p instanceof RegExp) yield { method, path: String(p), raw_path: String(p), kind: 'regex', parameters: [] };
+          if (p instanceof RegExp) {
+            const plain = regexPath(p);
+            if (plain) yield { method, raw_path: String(p), ...plain, path: prefix + plain.path };
+            else yield { method, path: String(p), raw_path: String(p), kind: 'regex', parameters: [] };
+          }
           else for (const one of openApiPaths(join(prefix, p))) yield { method, raw_path: join(prefix, p), ...one };
         }
       }

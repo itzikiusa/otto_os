@@ -233,12 +233,7 @@ fn parameter(whole: &Value, param: &mut Value) {
     }
 }
 
-fn operation(
-    whole: &Value,
-    op: &mut Map<String, Value>,
-    names: &[String],
-    shared: &[String],
-) {
+fn operation(whole: &Value, op: &mut Map<String, Value>, names: &[String], shared: &[String]) {
     let mut list = op.remove("parameters").unwrap_or_else(|| json!([]));
     parameters(whole, &mut list, names);
     let have = path_names(whole, Some(&list));

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use otto_core::cancel_signal::CancelSignal;
 use otto_core::{Error, Result};
 use otto_state::DbPool;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
@@ -29,6 +30,15 @@ struct RoutesCacheKey {
     roots: Vec<PathBuf>,
     project_name: String,
     settings_fingerprint: u64,
+}
+
+/// Stops a route discovery nobody waits for any more.
+struct StopOnDrop(CancelSignal);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 fn route_settings_fingerprint(settings: &ScanSettings) -> u64 {
@@ -263,8 +273,16 @@ impl SecurityScans {
             }
         }
 
+        let stop = CancelSignal::new();
+        let _stop = StopOnDrop(stop.clone());
         let report = tokio::task::spawn_blocking(move || {
-            crate::routes_discovery::discover_routes(&roots, &project_name, &settings)
+            let find_go = crate::routes_discovery::go_finder();
+            crate::routes_discovery::discover_routes_with(
+                &roots,
+                &project_name,
+                &settings,
+                &|root, files| find_go(root, files, &stop),
+            )
         })
         .await
         .map_err(|_| Error::Internal("route discovery worker stopped".into()))?;
@@ -393,7 +411,8 @@ impl SecurityScans {
     /// - OWASP ZAP Baseline / Safe OpenAPI passive scan (`owasp_zap == true`).
     ///
     /// Discovers static routes across `project_roots` to feed concrete paths /
-    /// synthesized OpenAPI 3.0.3 specs into the selected DAST engine(s).
+    /// synthesized OpenAPI 3.0.3 specs into the selected DAST engine(s). Routes
+    /// that could not be read are missing there; the output says so.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_dast_suite<V, Fut>(
         &self,
@@ -406,7 +425,7 @@ impl SecurityScans {
         owasp_zap: bool,
         cancel: &CancellationToken,
         verify_before_spawn: V,
-    ) -> Result<(Vec<EngineRun>, Vec<Finding>)>
+    ) -> Result<JobOutput>
     where
         V: Fn(Vec<std::net::SocketAddr>) -> Fut + Clone,
         Fut: Future<Output = Result<()>>,
@@ -418,10 +437,22 @@ impl SecurityScans {
         };
         let settings_owned = settings.clone();
         let name_owned = project_name.to_owned();
-        let routes_report = self
-            .discover_routes_cached(roots_owned, name_owned, settings_owned, false)
-            .await
-            .ok();
+        let routes_report = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled()),
+            report = self.discover_routes_cached(roots_owned, name_owned, settings_owned, false) => {
+                report.ok()
+            }
+        };
+        let skipped = routes_report
+            .iter()
+            .flat_map(|report| &report.notes)
+            .map(|note| EngineNote {
+                engine: "route-discovery".into(),
+                reason: note.clone(),
+                failed: true,
+            })
+            .collect();
 
         if !active && !owasp_zap {
             let safe_routes = routes_report
@@ -430,7 +461,12 @@ impl SecurityScans {
                 .unwrap_or_default();
             let (run, findings) =
                 crate::passive::run_with_routes(target, root, &safe_routes, cancel).await?;
-            return Ok((vec![run], findings));
+            return Ok(JobOutput {
+                runs: vec![run],
+                findings,
+                skipped,
+                truncated: false,
+            });
         }
 
         let mut runs = Vec::new();
@@ -484,7 +520,12 @@ impl SecurityScans {
             elapsed_us = stats.elapsed_us,
             "DAST cross-scanner consensus complete"
         );
-        Ok((runs, findings))
+        Ok(JobOutput {
+            runs,
+            findings,
+            skipped,
+            truncated: false,
+        })
     }
 
     pub async fn configure(

@@ -21,6 +21,9 @@ pub(super) struct Way {
     pub session: Option<String>,
     /// Everything the middleware reads and answers.
     pub record: Record,
+    /// Something turns callers away and sounds like a login; it only counts when
+    /// nothing else on the way says what is asked for.
+    pub guessed: bool,
     /// The code followed now is the handler itself.
     pub at_handler: bool,
 }
@@ -46,6 +49,7 @@ impl Way {
         match &self.auth {
             Some(Auth::None) | None if !self.offered.is_empty() => any(&self.offered, true),
             Some(auth) => auth.clone(),
+            None if self.guessed => Auth::Unknown,
             None => Auth::None,
         }
     }
@@ -76,7 +80,7 @@ impl Way {
                     }
                 }
             } else if sounds_like_login(name) && self.auth.is_none() {
-                self.add(Auth::Unknown);
+                self.guessed = true;
             }
         } else if record.user_set && !schemes.is_empty() {
             self.offer(&schemes);
@@ -125,7 +129,10 @@ fn credentials(js: &Js, record: &Record) -> Vec<Scheme> {
     for read in &record.reads {
         match read.slot {
             Slot::Header if read.name.eq_ignore_ascii_case("authorization") => {
-                if !out.iter().any(|s| matches!(s, Scheme::Bearer | Scheme::Basic)) {
+                if !out
+                    .iter()
+                    .any(|s| matches!(s, Scheme::Bearer | Scheme::Basic))
+                {
                     let split = js.shared.borrow().contains_key("local:%split");
                     out.push(if split {
                         Scheme::Bearer
@@ -161,8 +168,18 @@ fn credentials(js: &Js, record: &Record) -> Vec<Scheme> {
 fn is_credential(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     [
-        "token", "key", "auth", "secret", "session", "sid", "jwt", "signature", "password",
-        "credential", "passwd", "ticket",
+        "token",
+        "key",
+        "auth",
+        "secret",
+        "session",
+        "sid",
+        "jwt",
+        "signature",
+        "password",
+        "credential",
+        "passwd",
+        "ticket",
     ]
     .iter()
     .any(|w| low.contains(w))
@@ -174,9 +191,31 @@ fn is_credential(name: &str) -> bool {
 pub(super) fn sounds_like_login(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     [
-        "auth", "jwt", "passport", "login", "loggedin", "guard", "permission", "role", "acl",
-        "clerk", "token", "oidc", "keycloak", "okta", "cognito", "protect", "secure", "verify",
-        "apikey", "api-key", "admin", "session", "casl", "ability", "restrict",
+        "auth",
+        "jwt",
+        "passport",
+        "login",
+        "loggedin",
+        "guard",
+        "permission",
+        "role",
+        "acl",
+        "clerk",
+        "token",
+        "oidc",
+        "keycloak",
+        "okta",
+        "cognito",
+        "protect",
+        "secure",
+        "verify",
+        "apikey",
+        "api-key",
+        "admin",
+        "session",
+        "casl",
+        "ability",
+        "restrict",
     ]
     .iter()
     .any(|w| low.contains(w))
@@ -185,29 +224,121 @@ pub(super) fn sounds_like_login(text: &str) -> bool {
 
 /// Libraries whose middleware has nothing to do with a login.
 const HARMLESS: &[&str] = &[
-    "express", "cors", "helmet", "morgan", "compression", "body-parser", "cookie-parser",
-    "multer", "express-rate-limit", "rate-limiter-flexible", "express-slow-down", "hpp",
-    "express-validator", "celebrate", "method-override", "response-time", "serve-static",
-    "serve-favicon", "serve-index", "connect-timeout", "errorhandler", "express-winston",
-    "winston", "pino-http", "express-pino-logger", "koa-logger", "koa-bodyparser", "koa-body",
-    "@koa/bodyparser", "@koa/cors", "koa-cors", "@koa/multer", "koa-multer", "koa-helmet",
-    "koa-compress", "koa-static", "koa-views", "koa-json", "koa-conditional-get", "koa-etag",
-    "koa-ratelimit", "koa-response-time", "koa-pino-logger", "koa-convert", "koa-onerror",
-    "express-fileupload", "express-async-errors", "express-async-handler", "express-status-monitor",
-    "express-prom-bundle", "express-http-context", "express-request-id", "express-useragent",
-    "express-mongo-sanitize", "xss-clean", "i18next-http-middleware", "nocache", "restify",
-    "http-proxy-middleware", "express-http-proxy", "csurf", "csrf", "lusca", "connect-flash",
-    "express-flash", "@sentry/node", "@sentry/express", "prom-client", "swagger-ui-express",
-    "@fastify/cors", "@fastify/helmet", "@fastify/multipart", "@fastify/rate-limit", "elysia",
-    "@elysiajs/cors", "@elysiajs/swagger", "@elysiajs/openapi", "@elysiajs/static",
-    "@hono/zod-validator", "@hono/standard-validator", "@hono/swagger-ui", "@hono/node-server",
-    "@hono/zod-openapi", "@hono/typebox-validator", "@hono/valibot-validator",
-    "@hono/arktype-validator", "hono-openapi", "hono-openapi/zod", "hono-rate-limiter",
-    "@adonisjs/core", "@adonisjs/cors", "@adonisjs/shield", "@adonisjs/static", "@adonisjs/vite",
-    "@adonisjs/inertia", "@adonisjs/session", "@hono/sentry", "@hono/prometheus", "@scalar/hono-api-reference", "express-joi-validation",
-    "zod-express-middleware", "on-headers", "dd-trace", "express-list-endpoints", "h3",
-    "nitropack", "nuxt", "koa-range", "koa-send", "koa-session-ratelimit", "raw-body",
-    "webpack-dev-middleware", "webpack-hot-middleware", "vite", "connect-history-api-fallback",
+    "express",
+    "cors",
+    "helmet",
+    "morgan",
+    "compression",
+    "body-parser",
+    "cookie-parser",
+    "multer",
+    "express-rate-limit",
+    "rate-limiter-flexible",
+    "express-slow-down",
+    "hpp",
+    "express-validator",
+    "celebrate",
+    "method-override",
+    "response-time",
+    "serve-static",
+    "serve-favicon",
+    "serve-index",
+    "connect-timeout",
+    "errorhandler",
+    "express-winston",
+    "winston",
+    "pino-http",
+    "express-pino-logger",
+    "koa-logger",
+    "koa-bodyparser",
+    "koa-body",
+    "@koa/bodyparser",
+    "@koa/cors",
+    "koa-cors",
+    "@koa/multer",
+    "koa-multer",
+    "koa-helmet",
+    "koa-compress",
+    "koa-static",
+    "koa-views",
+    "koa-json",
+    "koa-conditional-get",
+    "koa-etag",
+    "koa-ratelimit",
+    "koa-response-time",
+    "koa-pino-logger",
+    "koa-convert",
+    "koa-onerror",
+    "express-fileupload",
+    "express-async-errors",
+    "express-async-handler",
+    "express-status-monitor",
+    "express-prom-bundle",
+    "express-http-context",
+    "express-request-id",
+    "express-useragent",
+    "express-mongo-sanitize",
+    "xss-clean",
+    "i18next-http-middleware",
+    "nocache",
+    "restify",
+    "http-proxy-middleware",
+    "express-http-proxy",
+    "csurf",
+    "csrf",
+    "lusca",
+    "connect-flash",
+    "express-flash",
+    "@sentry/node",
+    "@sentry/express",
+    "prom-client",
+    "swagger-ui-express",
+    "@fastify/cors",
+    "@fastify/helmet",
+    "@fastify/multipart",
+    "@fastify/rate-limit",
+    "elysia",
+    "@elysiajs/cors",
+    "@elysiajs/swagger",
+    "@elysiajs/openapi",
+    "@elysiajs/static",
+    "@hono/zod-validator",
+    "@hono/standard-validator",
+    "@hono/swagger-ui",
+    "@hono/node-server",
+    "@hono/zod-openapi",
+    "@hono/typebox-validator",
+    "@hono/valibot-validator",
+    "@hono/arktype-validator",
+    "hono-openapi",
+    "hono-openapi/zod",
+    "hono-rate-limiter",
+    "@adonisjs/core",
+    "@adonisjs/cors",
+    "@adonisjs/shield",
+    "@adonisjs/static",
+    "@adonisjs/vite",
+    "@adonisjs/inertia",
+    "@adonisjs/session",
+    "@hono/sentry",
+    "@hono/prometheus",
+    "@scalar/hono-api-reference",
+    "express-joi-validation",
+    "zod-express-middleware",
+    "on-headers",
+    "dd-trace",
+    "express-list-endpoints",
+    "h3",
+    "nitropack",
+    "nuxt",
+    "koa-range",
+    "koa-send",
+    "koa-session-ratelimit",
+    "raw-body",
+    "webpack-dev-middleware",
+    "webpack-hot-middleware",
+    "vite",
+    "connect-history-api-fallback",
 ];
 
 impl Js {
@@ -234,7 +365,12 @@ impl Js {
                         ..Way::default()
                     };
                     self.pass(one, family, reads, &mut own);
-                    logins.push(own.auth.clone().unwrap_or(Auth::None));
+                    let own_way = if own.guessed {
+                        Auth::Unknown
+                    } else {
+                        Auth::None
+                    };
+                    logins.push(own.auth.clone().unwrap_or(own_way));
                     way.record.absorb(own.record);
                 }
                 if logins.iter().any(|a| !matches!(a, Auth::None)) {
@@ -256,7 +392,9 @@ impl Js {
                 let Some(all) = map.get("%all") else { return };
                 let now = self.method_now();
                 let other = map.get("%only").is_some_and(|m| {
-                    !m.items().iter().any(|m| m.as_str().as_deref() == now.as_deref())
+                    !m.items()
+                        .iter()
+                        .any(|m| m.as_str().as_deref() == now.as_deref())
                 });
                 if other || map.get("%except").is_some_and(|c| self.excepted(&c)) {
                     return;
@@ -300,7 +438,11 @@ impl Js {
 
     /// Whether the path of this operation is one the middleware leaves out.
     fn excepted(&self, condition: &Val) -> bool {
-        let path = self.shared.borrow().get("local:%path").and_then(Val::as_str);
+        let path = self
+            .shared
+            .borrow()
+            .get("local:%path")
+            .and_then(Val::as_str);
         let Some(path) = path else { return false };
         condition.items().iter().any(|one| match one {
             Val::Str(over) => {
@@ -343,7 +485,9 @@ impl Js {
                 self.failed_by(401, Some(&err));
             }
             // These hand an error on to the framework.
-            "koa-jwt" | "express-jwt" | "@fastify/basic-auth" | "koa-basic-auth" => self.failed(401),
+            "koa-jwt" | "express-jwt" | "@fastify/basic-auth" | "koa-basic-auth" => {
+                self.failed(401)
+            }
             _ => self.note(|r| r.reply(Some(401), None, Some(unknown_schema()))),
         });
         way.record.replies.extend(record.replies);
@@ -379,7 +523,13 @@ impl Js {
     }
 
     /// What router.param('id', ..) runs before the handlers of a path with it.
-    pub fn pass_params(&self, chain: &[Rc<super::super::script::graph::Router>], path: &str, family: &'static str, way: &mut Way) {
+    pub fn pass_params(
+        &self,
+        chain: &[Rc<super::super::script::graph::Router>],
+        path: &str,
+        family: &'static str,
+        way: &mut Way,
+    ) {
         for name in super::ops::names_of(path) {
             for router in chain {
                 let given = router.prop(&format!("param:{name}")).map(|l| l.items());
@@ -409,7 +559,9 @@ impl Js {
             ..Way::default()
         };
         own.follow(self, record, name, reads);
-        if matches!(own.auth, Some(Auth::Schemes { .. } | Auth::Unknown)) {
+        if own.auth.is_none() && own.guessed
+            || matches!(own.auth, Some(Auth::Schemes { .. } | Auth::Unknown))
+        {
             way.add(Auth::Unknown);
             way.record
                 .remark("Middleware decides by the path who may call this.");
@@ -621,8 +773,12 @@ impl Js {
         let options = args.first().cloned().unwrap_or(Val::Nothing);
         let bearer = || any(&[Scheme::Bearer], false);
         Some(match pkg.as_str() {
-            "express-session" | "koa-session" | "koa-generic-session" | "@fastify/session"
-            | "@fastify/secure-session" | "@fastify/cookie" => {
+            "express-session"
+            | "koa-session"
+            | "koa-generic-session"
+            | "@fastify/session"
+            | "@fastify/secure-session"
+            | "@fastify/cookie" => {
                 let name = options
                     .entry("name")
                     .or_else(|| options.entry("key"))
@@ -700,12 +856,11 @@ impl Js {
                         schemes = found;
                     }
                 }
-                let optional = matches!(
-                    options.entry("credentialsRequired"),
-                    Some(Val::Bool(false))
-                ) || options
-                    .entry("passthrough")
-                    .is_some_and(|v| v.truthy() == Some(true));
+                let optional =
+                    matches!(options.entry("credentialsRequired"), Some(Val::Bool(false)))
+                        || options
+                            .entry("passthrough")
+                            .is_some_and(|v| v.truthy() == Some(true));
                 if let Some(rule) = unless {
                     if self.spared(&rule) {
                         return Some(Auth::None);
@@ -744,12 +899,20 @@ impl Js {
                 Some(cookie) => any(&[Scheme::Cookie(cookie.clone())], false),
                 None => Auth::Unknown,
             },
-            "express-basic-auth" | "koa-basic-auth" | "@fastify/basic-auth" | "http-auth"
-            | "http-auth-connect" | "hono/basic-auth" | "nestjs-basic-auth" => {
+            "express-basic-auth"
+            | "koa-basic-auth"
+            | "@fastify/basic-auth"
+            | "http-auth"
+            | "http-auth-connect"
+            | "hono/basic-auth"
+            | "nestjs-basic-auth" => {
                 self.turned_out(&pkg, way);
                 any(&[Scheme::Basic], false)
             }
-            "hono/bearer-auth" | "@fastify/bearer-auth" | "hono/jwt" | "hono/jwk"
+            "hono/bearer-auth"
+            | "@fastify/bearer-auth"
+            | "hono/jwt"
+            | "hono/jwk"
             | "express-bearer-token" => {
                 if pkg == "express-bearer-token" {
                     way.offer(&[Scheme::Bearer]);
@@ -811,15 +974,15 @@ impl Js {
             let (path_rule, methods) = match &item {
                 Val::Map(_) => (
                     item.entry("url").or_else(|| item.entry("path")),
-                    item.entry("methods")
-                        .map(|m| m.items())
-                        .unwrap_or_default(),
+                    item.entry("methods").map(|m| m.items()).unwrap_or_default(),
                 ),
                 other => (Some(other.clone()), Vec::new()),
             };
             let fits = match path_rule {
                 Some(Val::Str(rule)) => rule == path,
-                Some(Val::Regex(rule)) => super::pattern::found(&rule, &path) == Some(true),
+                Some(Val::Regex(rule)) => {
+                    crate::langs::script::pattern::found(&rule, &path) == Some(true)
+                }
                 _ => false,
             };
             let right = methods.is_empty()
@@ -892,8 +1055,7 @@ impl Js {
                 way.record.read(Slot::Body, &user, string_schema(), true);
                 way.record.read(Slot::Body, &word, string_schema(), true);
                 way.record.denies = false;
-                way.record
-                    .reply(Some(401), None, Some(unknown_schema()));
+                way.record.reply(Some(401), None, Some(unknown_schema()));
                 Auth::None
             }
             "anonymous" => Auth::None,
@@ -974,8 +1136,7 @@ impl Js {
                 };
                 let record = self.recorded(|| self.check_table(table));
                 way.record.absorb(record);
-                way.record
-                    .reply(Some(400), None, Some(unknown_schema()));
+                way.record.reply(Some(400), None, Some(unknown_schema()));
                 true
             }
             "zod-express-middleware" | "express-zod-safe" => {
@@ -985,8 +1146,7 @@ impl Js {
                     }
                 });
                 way.record.absorb(record);
-                way.record
-                    .reply(Some(400), None, Some(unknown_schema()));
+                way.record.reply(Some(400), None, Some(unknown_schema()));
                 true
             }
             "express-joi-validation" => {
@@ -1001,10 +1161,19 @@ impl Js {
                 }
                 true
             }
-            "@hono/zod-validator" | "@hono/standard-validator" | "hono/validator" | "hono/handler"
-            | "@hono/typebox-validator" | "@hono/valibot-validator" | "@hono/arktype-validator"
-            | "hono-openapi" | "hono-openapi/zod" | "hono-openapi/valibot"
-            | "hono-openapi/typebox" | "hono-openapi/arktype" | "@hono/effect-validator" => {
+            "@hono/zod-validator"
+            | "@hono/standard-validator"
+            | "hono/validator"
+            | "hono/handler"
+            | "@hono/typebox-validator"
+            | "@hono/valibot-validator"
+            | "@hono/arktype-validator"
+            | "hono-openapi"
+            | "hono-openapi/zod"
+            | "hono-openapi/valibot"
+            | "hono-openapi/typebox"
+            | "hono-openapi/arktype"
+            | "@hono/effect-validator" => {
                 let target = args.first().and_then(Val::as_str);
                 let (Some(target), Some(check)) = (target, args.get(1)) else {
                     return true;
@@ -1020,10 +1189,8 @@ impl Js {
                             Some(Val::shaped(schema))
                         }
                         None if check.is_callable() => {
-                            let given = vec![
-                                Val::http(part.clone()),
-                                Val::http(Http::Context("hono")),
-                            ];
+                            let given =
+                                vec![Val::http(part.clone()), Val::http(Http::Context("hono"))];
                             // What it refuses it answers by itself.
                             let mut kept = Vec::new();
                             for one in match self.call_val(check, given, None) {
@@ -1125,8 +1292,7 @@ impl Js {
                         }
                     }
                     (Some("any" | "none"), _) => {
-                        way.record
-                            .body("multipart/form-data", unknown_schema());
+                        way.record.body("multipart/form-data", unknown_schema());
                     }
                     _ => {}
                 }
@@ -1137,8 +1303,11 @@ impl Js {
             }
             "koa-bodyparser" | "@koa/bodyparser" | "koa-body" | "koa-better-body" => {
                 let options = args.first();
-                let types = options.and_then(|o| o.entry("enableTypes")).map(|t| t.items());
-                let form = types.is_none_or(|t| t.iter().any(|t| t.as_str().as_deref() == Some("form")));
+                let types = options
+                    .and_then(|o| o.entry("enableTypes"))
+                    .map(|t| t.items());
+                let form =
+                    types.is_none_or(|t| t.iter().any(|t| t.as_str().as_deref() == Some("form")));
                 let parts = options
                     .and_then(|o| o.entry("multipart"))
                     .is_some_and(|m| m.truthy() != Some(false));
@@ -1207,7 +1376,9 @@ impl Js {
         };
         let mut calls: Vec<(String, Vec<Val>)> = Vec::new();
         let mut at = val.clone();
-        while let Some((of, args, _)) = at.as_call().map(|(o, a, n)| (o.clone(), a.to_vec(), n.len()))
+        while let Some((of, args, _)) = at
+            .as_call()
+            .map(|(o, a, n)| (o.clone(), a.to_vec(), n.len()))
         {
             match of.as_member() {
                 Some((inner, name)) => {
@@ -1436,7 +1607,9 @@ pub(super) fn is_harmless(val: &Val) -> bool {
     if pkg.starts_with("@adonisjs/") {
         let own = pkg.splitn(3, '/').take(2).collect::<Vec<_>>().join("/");
         return HARMLESS.contains(&own.as_str())
-            || ["initialize_auth", "silent_auth"].iter().any(|w| pkg.contains(w));
+            || ["initialize_auth", "silent_auth"]
+                .iter()
+                .any(|w| pkg.contains(w));
     }
     // Hono's own middleware; its logins are handled before.
     pkg.starts_with("hono/") && !sounds_like_login(&format!("{pkg} {name}"))

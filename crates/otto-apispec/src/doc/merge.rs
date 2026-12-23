@@ -99,10 +99,7 @@ fn place(spec: &mut Value, section: &str, name: &str, value: Value) {
 }
 
 fn rewrite(from: &Value, node: &mut Value, names: &Names) {
-    let reference = node
-        .get("$ref")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let reference = node.get("$ref").and_then(Value::as_str).map(str::to_owned);
     if let Some(reference) = reference {
         if let Some(new) = names.0.get(&reference) {
             node["$ref"] = json!(new);

@@ -119,7 +119,64 @@ fn read_go(files: &RepoFiles) -> Found {
             "{module} {wanted} is not on this computer, so what it does is not known."
         ));
     }
+    say_what_is_missing(&repo, &mut found);
     found
+}
+
+/// Name the libraries that could not be read, and never leave an empty result
+/// of a web service without a word.
+fn say_what_is_missing(repo: &GoRepo, found: &mut Found) {
+    if found.ops.is_empty() {
+        let module = repo.framework_module();
+        let place = module.map(|module| {
+            let (file, line, version) = repo.required_at(module).unwrap_or_default();
+            (file, line, format!("{module} {version}").trim().to_owned())
+        });
+        let server = || {
+            repo.plain_server()
+                .map(|(f, l)| (f, l, "net/http".to_owned()))
+        };
+        if let Some((file, line, text)) = place.or_else(server) {
+            repo.look_for_libraries();
+            found.needs_look.push(NeedsLook {
+                file,
+                line,
+                text,
+                reason: "This repository uses a web framework, but no route was found. It may \
+                         add its routes in a way that is not read."
+                    .to_owned(),
+            });
+        }
+    }
+    for (module, (wanted, read)) in repo.substituted.borrow().iter() {
+        if super::stdlib::is_framework_module(module) {
+            continue;
+        }
+        let (file, line, _) = repo.required_at(module).unwrap_or_default();
+        found.needs_look.push(NeedsLook {
+            file,
+            line,
+            text: format!("{module} {wanted}"),
+            reason: format!(
+                "This version of the library is not on this computer; {read} was read instead. \
+                 What comes from it may differ. `go mod download` gets it."
+            ),
+        });
+    }
+    let mut missing = repo.missing.borrow().clone();
+    // What the frameworks do is known without their code.
+    missing.retain(|module, _| !super::stdlib::is_framework_module(module));
+    for (module, wanted) in missing {
+        let (file, line, _) = repo.required_at(&module).unwrap_or_default();
+        found.needs_look.push(NeedsLook {
+            file,
+            line,
+            text: format!("{module} {wanted}"),
+            reason: "This library is not on this computer, so routes, prefixes and types that \
+                     come from it may be missing. `go mod download` gets it."
+                .to_owned(),
+        });
+    }
 }
 
 const TRIED: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
@@ -184,17 +241,26 @@ impl Reader<'_, '_> {
     /// Methods a handler serves when it looks at the method itself. Empty when
     /// it treats all of them alike.
     fn chosen_methods(&mut self, route: &Route) -> Vec<String> {
-        let looks = route
+        let all: Vec<Val> = route
             .handler
             .iter()
             .chain(&route.before)
-            .any(|(val, _)| handler_node(val).is_some_and(|n| n.text().contains("Method")));
+            .map(|h| h.0.clone())
+            .collect();
+        let looks = all.iter().any(|val| {
+            handler_node(val).is_some_and(|n| n.text().contains("Method"))
+                || self.run(val, TRIED[0], route.app, None).rec.asks_method
+        });
         if !looks {
             return Vec::new();
         }
         let refuses = |outcome: &Outcome| {
-            let mut statuses = outcome.rec.replies.iter().map(|r| r.status).peekable();
-            statuses.peek().is_some() && statuses.all(|s| s == Some(405))
+            // Next to it only checks that come first may answer.
+            let statuses: Vec<_> = outcome.rec.replies.iter().map(|r| r.status).collect();
+            let fails = |s: &Option<i64>| s.is_some_and(|s| s >= 300);
+            // Something else that got the request may have answered as well.
+            let alone = outcome.rec.unresolved.is_empty() && !outcome.rec.forwards;
+            alone && statuses.contains(&Some(405)) && statuses.iter().all(fails)
         };
         let mut kept = Vec::new();
         for method in TRIED {
@@ -380,6 +446,7 @@ impl Reader<'_, '_> {
     /// Call a handler value with arguments of the types it asks for. The flag
     /// tells whether a function body was found.
     fn invoke(&mut self, val: &Val, depth: u8) -> (bool, Val) {
+        let val = &val.real();
         if depth > 6 {
             return (false, Val::unknown());
         }
@@ -428,6 +495,7 @@ impl Reader<'_, '_> {
 
     /// Whether a value is an `http.Handler` of its own type.
     fn serves(&self, val: &Val) -> bool {
+        let val = &val.real();
         val.ty.named().is_some()
             && !matches!(val.k, K::Router(_) | K::Extern(_) | K::Nil)
             && matches!(
@@ -472,7 +540,7 @@ impl Reader<'_, '_> {
             return;
         }
         let mut seen: Vec<Option<i64>> = Vec::new();
-        for option in returned.options() {
+        for option in returned.options().iter().map(Val::real) {
             let is_error = option.ty.is_error()
                 || option
                     .ty
@@ -531,6 +599,7 @@ impl Reader<'_, '_> {
     }
 
     fn context_of(&self, val: &Val) -> Option<Fw> {
+        let val = &val.real();
         val.options().iter().find_map(|one| {
             let f = one.func()?;
             let own = GoRepo::params(&f.node)
@@ -551,6 +620,7 @@ impl Reader<'_, '_> {
 
     /// Login of a library, with the places its settings name.
     fn library_login(&self, val: &Val) -> Option<Auth> {
+        let val = &val.real();
         let mut places = Vec::new();
         for one in val.options() {
             match &one.k {

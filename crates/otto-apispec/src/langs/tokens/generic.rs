@@ -20,13 +20,42 @@ pub(crate) struct Raw {
 }
 
 const GROUPS: &[&str] = &[
-    "group", "scope", "prefix", "nest", "namespace", "route", "path", "mount", "context", "grouped",
-    "with_prefix", "section", "subrouter",
+    "group",
+    "scope",
+    "prefix",
+    "nest",
+    "namespace",
+    "route",
+    "path",
+    "mount",
+    "context",
+    "grouped",
+    "with_prefix",
+    "section",
+    "subrouter",
 ];
 const ROUTES: &[&str] = &[
-    "route", "add_route", "addroute", "handle", "handle_func", "handlefunc", "any", "all", "map",
-    "on", "register", "add", "match", "register_handler", "registerhandler", "add_handler",
-    "addhandler", "add_endpoint", "endpoint", "bind", "request",
+    "route",
+    "add_route",
+    "addroute",
+    "handle",
+    "handle_func",
+    "handlefunc",
+    "any",
+    "all",
+    "map",
+    "on",
+    "register",
+    "add",
+    "match",
+    "register_handler",
+    "registerhandler",
+    "add_handler",
+    "addhandler",
+    "add_endpoint",
+    "endpoint",
+    "bind",
+    "request",
 ];
 
 pub(crate) fn method_name(word: &str) -> Option<String> {
@@ -47,6 +76,19 @@ pub(crate) fn method_name(word: &str) -> Option<String> {
         "del" => Some("DELETE".to_owned()),
         _ => None,
     }
+}
+
+/// Whether a call goes out to another server: `connection.post("/x", ..)`.
+fn outgoing(base: &X) -> bool {
+    let whole = match &base.e {
+        E::Call(f, _) => f.path(),
+        _ => base.path(),
+    };
+    let whole = whole.unwrap_or_default().to_ascii_lowercase();
+    let last = whole.rsplit('.').next().unwrap_or("");
+    ["connection", "client", "faraday"]
+        .iter()
+        .any(|end| last.ends_with(end))
 }
 
 struct Finder<'p> {
@@ -144,7 +186,7 @@ impl Finder<'_> {
     }
 
     fn visit(&mut self, x: &X, prefix: &str, l: &Locals, depth: u32) {
-        if depth > 600 {
+        if depth > 10_000 {
             return;
         }
         match &x.e {
@@ -170,18 +212,13 @@ impl Finder<'_> {
     }
 
     /// Whether everything inside was dealt with.
-    fn call(
-        &mut self,
-        x: &X,
-        f: &X,
-        args: &[Arg],
-        prefix: &str,
-        l: &Locals,
-        depth: u32,
-    ) -> bool {
+    fn call(&mut self, x: &X, f: &X, args: &[Arg], prefix: &str, l: &Locals, depth: u32) -> bool {
         let (base, name) = match &f.e {
             E::Dot(base, name, _) => (base.clone(), name.to_string()),
-            E::Name(parts, _) => (None, parts.last().map(|n| n.to_string()).unwrap_or_default()),
+            E::Name(parts, _) => (
+                None,
+                parts.last().map(|n| n.to_string()).unwrap_or_default(),
+            ),
             _ => return false,
         };
         let path = args.iter().take(3).enumerate().find_map(|(i, a)| {
@@ -189,6 +226,9 @@ impl Finder<'_> {
             text.starts_with('/').then_some((i, text))
         });
         let Some((i, path)) = path else { return false };
+        if base.as_ref().is_some_and(outgoing) {
+            return false;
+        }
         let lower = name.to_ascii_lowercase();
         let own = method_name(&name);
         let handler = args[i + 1..]
@@ -290,9 +330,7 @@ impl Finder<'_> {
                 let f = self.p.find(&parts, l.file)?;
                 Some((Some(Rc::clone(f)), f.title()))
             }
-            E::Call(_, args) => args
-                .iter()
-                .find_map(|a| self.handler(&a.v, l, depth + 1)),
+            E::Call(_, args) => args.iter().find_map(|a| self.handler(&a.v, l, depth + 1)),
             _ => None,
         }
     }

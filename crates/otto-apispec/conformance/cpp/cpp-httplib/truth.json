@@ -622,6 +622,41 @@
    }
   },
   {
+   "method": "GET",
+   "path": "/perches/{path}",
+   "raw_path": "/perches/([0-9]+)",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "pattern": "[0-9]+",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
    "method": "OPTIONS",
    "path": "/probe",
    "raw_path": "/probe",
@@ -760,19 +795,6 @@
    },
    "file": "src/routes.cc",
    "line": 63
-  },
-  {
-   "method": "GET",
-   "path": "/perches/([0-9]+)",
-   "raw_path": "/perches/([0-9]+)",
-   "kind": "regex",
-   "parameters": [],
-   "other_parameters": "unknown",
-   "request_schema": "unknown",
-   "auth": "unknown",
-   "responses": "unknown",
-   "file": "src/routes.cc",
-   "line": 37
   }
  ],
  "implicit": [

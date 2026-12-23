@@ -58,14 +58,29 @@ const IRREGULAR: &[(&str, &str)] = &[
 ];
 
 const SAME: &[&str] = &[
-    "news", "series", "species", "equipment", "information", "rice", "money", "fish", "sheep",
-    "jeans", "police",
+    "news",
+    "series",
+    "species",
+    "equipment",
+    "information",
+    "rice",
+    "money",
+    "fish",
+    "sheep",
+    "jeans",
+    "police",
 ];
 
 /// The singular of a word the way Rails finds it.
 pub(super) fn singular(word: &str) -> String {
     let (head, last) = word.rsplit_once('_').map_or(("", word), |(h, l)| (h, l));
-    let whole = |one: &str| if head.is_empty() { one.to_owned() } else { format!("{head}_{one}") };
+    let whole = |one: &str| {
+        if head.is_empty() {
+            one.to_owned()
+        } else {
+            format!("{head}_{one}")
+        }
+    };
     if SAME.contains(&last) {
         return word.to_owned();
     }
@@ -89,16 +104,26 @@ pub(super) fn singular(word: &str) -> String {
     }
 }
 
-pub(super) fn plural(word: &str) -> String {
+pub(crate) fn plural(word: &str) -> String {
     let (head, last) = word.rsplit_once('_').map_or(("", word), |(h, l)| (h, l));
-    let whole = |all: &str| if head.is_empty() { all.to_owned() } else { format!("{head}_{all}") };
+    let whole = |all: &str| {
+        if head.is_empty() {
+            all.to_owned()
+        } else {
+            format!("{head}_{all}")
+        }
+    };
     if SAME.contains(&last) {
         return word.to_owned();
     }
     if let Some((many, _)) = IRREGULAR.iter().find(|(_, one)| *one == last) {
         return whole(many);
     }
-    let vowel = last.chars().rev().nth(1).is_some_and(|c| "aeiou".contains(c));
+    let vowel = last
+        .chars()
+        .rev()
+        .nth(1)
+        .is_some_and(|c| "aeiou".contains(c));
     if let Some(stem) = last.strip_suffix('y').filter(|_| !vowel) {
         return whole(&format!("{stem}ies"));
     }
@@ -115,15 +140,53 @@ const MODELS: &[&str] = &["ApplicationRecord", "ActiveRecord.Base"];
 
 /// Calls that give one record of a model.
 const ONE: &[&str] = &[
-    "find", "find_by", "find_by!", "new", "create", "create!", "first", "first!", "last", "last!",
-    "take", "find_or_create_by", "find_or_create_by!", "find_or_initialize_by", "build", "sample",
+    "find",
+    "find_by",
+    "find_by!",
+    "new",
+    "create",
+    "create!",
+    "first",
+    "first!",
+    "last",
+    "last!",
+    "take",
+    "find_or_create_by",
+    "find_or_create_by!",
+    "find_or_initialize_by",
+    "build",
+    "sample",
 ];
 
 /// Calls that give some of the records.
 const SOME: &[&str] = &[
-    "all", "where", "order", "limit", "offset", "includes", "joins", "preload", "eager_load", "page",
-    "per", "recent", "published", "reorder", "distinct", "not", "select", "reject", "sort_by",
-    "to_a", "with_attached_image", "none", "active", "reverse", "rewhere", "left_joins", "paginate",
+    "all",
+    "where",
+    "order",
+    "limit",
+    "offset",
+    "includes",
+    "joins",
+    "preload",
+    "eager_load",
+    "page",
+    "per",
+    "recent",
+    "published",
+    "reorder",
+    "distinct",
+    "not",
+    "select",
+    "reject",
+    "sort_by",
+    "to_a",
+    "with_attached_image",
+    "none",
+    "active",
+    "reverse",
+    "rewhere",
+    "left_joins",
+    "paginate",
 ];
 
 impl RubyLang<'_> {
@@ -138,7 +201,11 @@ impl RubyLang<'_> {
     /// The table of a model, as it stands in `db/schema.rb`.
     fn table(&self, model: &str) -> Option<&Rc<TypeDecl>> {
         let last = model.rsplit('.').next().unwrap_or(model);
-        self.0.p.types.get(self.0.plural(&snake(last)).as_str())?.first()
+        self.0
+            .p
+            .types
+            .get(self.0.plural(&snake(last)).as_str())?
+            .first()
     }
 
     fn model(&self, name: &str) -> bool {
@@ -164,7 +231,9 @@ impl RubyLang<'_> {
             .table(&owner.name)
             .and_then(|t| t.fields.iter().find(|f| *f.name == *name))
             .map(|f| f.ty.clone());
-        column.or_else(|| self.linked(name)).or_else(|| Self::by_name(name))
+        column
+            .or_else(|| self.linked(name))
+            .or_else(|| Self::by_name(name))
     }
 
     /// `user.posts` when there is a model for posts.
@@ -174,7 +243,11 @@ impl RubyLang<'_> {
         if !self.model(&model) {
             return None;
         }
-        Some(if one == name { Self::ty(&model) } else { Self::list(Self::ty(&model)) })
+        Some(if one == name {
+            Self::ty(&model)
+        } else {
+            Self::list(Self::ty(&model))
+        })
     }
 
     /// What some methods give whatever they are called on.
@@ -182,8 +255,8 @@ impl RubyLang<'_> {
         Some(Self::ty(match name {
             "to_i" | "count" | "size" | "length" => "integer",
             "to_f" => "float",
-            "message" | "to_s" | "strip" | "upcase" | "downcase" | "capitalize" | "strftime" | "iso8601"
-            | "titleize" | "hex" | "uuid" | "full_messages_for" => "string",
+            "message" | "to_s" | "strip" | "upcase" | "downcase" | "capitalize" | "strftime"
+            | "iso8601" | "titleize" | "hex" | "uuid" | "full_messages_for" => "string",
             "full_messages" => return Some(Self::list(Self::ty("string"))),
             _ if name.ends_with('?') => "boolean",
             _ => return None,
@@ -193,10 +266,39 @@ impl RubyLang<'_> {
     /// How the usual methods of hashes and lists put a value together.
     fn made(x: &X) -> Option<Built> {
         const SAME: &[&str] = &[
-            "to_h", "to_a", "symbolize_keys", "deep_symbolize_keys", "stringify_keys", "freeze", "dup",
-            "with_indifferent_access", "clone", "compact", "presence", "sort", "sort_by", "reverse", "uniq",
-            "select", "filter", "reject", "take", "drop", "shuffle", "as_json", "attributes", "html_safe",
-            "compact_blank", "lazy", "force", "each", "tap", "flatten", "to_unsafe_h", "to_hash", "abs",
+            "to_h",
+            "to_a",
+            "symbolize_keys",
+            "deep_symbolize_keys",
+            "stringify_keys",
+            "freeze",
+            "dup",
+            "with_indifferent_access",
+            "clone",
+            "compact",
+            "presence",
+            "sort",
+            "sort_by",
+            "reverse",
+            "uniq",
+            "select",
+            "filter",
+            "reject",
+            "take",
+            "drop",
+            "shuffle",
+            "as_json",
+            "attributes",
+            "html_safe",
+            "compact_blank",
+            "lazy",
+            "force",
+            "each",
+            "tap",
+            "flatten",
+            "to_unsafe_h",
+            "to_hash",
+            "abs",
         ];
         let (on, name, args) = ask(x)?;
         let texts = || Built::Value(json!({"type": "array", "items": {"type": "string"}}));
@@ -254,6 +356,11 @@ impl RubyLang<'_> {
     }
 
     pub fn evident(&self, x: &X) -> Option<Ty> {
+        // Only the last calls of a very long chain can matter.
+        self.evident_at(x, 12)
+    }
+
+    fn evident_at(&self, x: &X, steps: u32) -> Option<Ty> {
         match &x.e {
             E::Not(_) => return Some(Self::ty("boolean")),
             E::Bin(op, ..) if matches!(&**op, "==" | "!=" | "<" | ">" | "<=" | ">=") => {
@@ -264,12 +371,17 @@ impl RubyLang<'_> {
         let (on, name, args) = ask(x)?;
         let Some(on) = on else {
             let user = matches!(name, "current_user" | "current_account") && args.is_empty();
-            return user.then(|| self.linked(name.trim_start_matches("current_"))).flatten();
+            return user
+                .then(|| self.linked(name.trim_start_matches("current_")))
+                .flatten();
         };
         if let E::Name(parts, _) = &on.e {
             let last = parts.last()?;
             if last.starts_with(|c: char| c.is_ascii_uppercase()) {
-                if matches!((&**last, name), ("Time" | "DateTime", "now" | "current") | ("Time", "zone")) {
+                if matches!(
+                    (&**last, name),
+                    ("Time" | "DateTime", "now" | "current") | ("Time", "zone")
+                ) {
                     return Some(Self::ty("datetime"));
                 }
                 let class = self.0.class(&parts.join("."), "").map(|c| c.name.as_str());
@@ -286,10 +398,35 @@ impl RubyLang<'_> {
                 return Self::by_name(name);
             }
         }
-        match self.evident(on) {
+        let known = if steps > 0 {
+            self.evident_at(on, steps - 1)
+        } else {
+            None
+        };
+        match known {
             Some(ty) => self.member(&ty, name),
             None => self.linked(name).or_else(|| Self::by_name(name)),
         }
+    }
+
+    /// What an entity shows, after what its parents show.
+    fn keys(&self, p: &Program, d: &TypeDecl, c: &Class, open: &mut Vec<Rc<str>>) -> Vec<Prop> {
+        let mut own = exposed(&c.body);
+        self.settled(&mut own, &d.name);
+        if own.is_empty() || open.contains(&d.name) {
+            return Vec::new();
+        }
+        open.push(Rc::clone(&d.name));
+        let mut all = Vec::new();
+        for parent in &d.supers {
+            let up = p.decl(&parent.name, d.file).filter(|u| u.name != d.name);
+            if let Some((up, c)) = up.and_then(|u| Some((u, self.class(u)?))) {
+                all.extend(self.keys(p, up, c, open));
+            }
+        }
+        open.pop();
+        all.extend(own);
+        all
     }
 
     /// Written names of classes as the ones they stand for.
@@ -304,7 +441,10 @@ impl RubyLang<'_> {
     }
 
     fn class(&self, d: &TypeDecl) -> Option<&Rc<Class>> {
-        self.0.classes.iter().find(|c| c.file == d.file && c.line == d.line)
+        self.0
+            .classes
+            .iter()
+            .find(|c| c.file == d.file && c.line == d.line)
     }
 }
 
@@ -312,7 +452,9 @@ impl RubyLang<'_> {
 pub(super) fn known(r: &Ruby, ty: &Ty, around: &str) -> Ty {
     let last = ty.name.rsplit('.').next().unwrap_or(&ty.name);
     let usual = matches!(RubyLang(r).basic(&Ty::new(last, Vec::new())), Basic::Named);
-    let class = r.class(&ty.name, around).filter(|_| usual && !ty.name.is_empty());
+    let class = r
+        .class(&ty.name, around)
+        .filter(|_| usual && !ty.name.is_empty());
     let args = ty.args.iter().map(|a| known(r, a, around)).collect();
     Ty::new(class.map_or(last, |c| c.name.as_str()), args)
 }
@@ -339,12 +481,18 @@ pub(super) fn named(x: &X) -> Ty {
 fn exposed(body: &[X]) -> Vec<Prop> {
     let mut out: Vec<Prop> = Vec::new();
     for x in body {
-        let Some((_, name, args)) = ask(x) else { continue };
+        let Some((_, name, args)) = ask(x) else {
+            continue;
+        };
         match name {
             "expose" | "attribute" | "attributes" | "field" | "fields" | "node" => {}
             "has_many" | "has_one" | "belongs_to" => {}
             "with_options" => {
-                out.extend(block_of(args).map(|f| exposed(&f.body())).unwrap_or_default());
+                out.extend(
+                    block_of(args)
+                        .map(|f| exposed(&f.body()))
+                        .unwrap_or_default(),
+                );
                 continue;
             }
             _ => continue,
@@ -360,11 +508,16 @@ fn exposed(body: &[X]) -> Vec<Prop> {
         };
         for key in plain(args) {
             let E::Str(key) = &key.e else { continue };
-            let title = match labelled(args, "as").or_else(|| labelled(args, "key")).map(|x| &x.e) {
+            let title = match labelled(args, "as")
+                .or_else(|| labelled(args, "key"))
+                .map(|x| &x.e)
+            {
                 Some(E::Str(s)) => Rc::clone(s),
                 _ => Rc::clone(key),
             };
-            let using = ["using", "with", "serializer"].iter().find_map(|l| labelled(args, l));
+            let using = ["using", "with", "serializer"]
+                .iter()
+                .find_map(|l| labelled(args, l));
             let mut ty = using
                 .or_else(|| said("type"))
                 .or_else(|| labelled(args, "format_with"))
@@ -442,19 +595,9 @@ impl Lang for RubyLang<'_> {
         // `has_many` of a model links tables; in a serializer it is a key.
         let model = p.is_a(&d.name, MODELS);
         if let Some(c) = self.class(d).filter(|_| !model) {
-            let mut own = exposed(&c.body);
-            self.settled(&mut own, &d.name);
+            let own = self.keys(p, d, c, &mut Vec::new());
             if !own.is_empty() {
-                let mut all = Vec::new();
-                for parent in &d.supers {
-                    if let Some(up) = p.decl(&parent.name, d.file).filter(|u| u.name != d.name) {
-                        if let Shape::Object(more) = self.shape(p, up) {
-                            all.extend(more);
-                        }
-                    }
-                }
-                all.extend(own);
-                return Shape::Object(all);
+                return Shape::Object(own);
             }
         }
         let fields = match self.table(&d.name).filter(|_| model) {

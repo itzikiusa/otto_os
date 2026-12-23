@@ -9,17 +9,26 @@ impl Py {
     /// The hosts a route answers on; a single None for one that answers on any.
     pub fn hosts_of(&self, flat: &Flat, framework: &str) -> Vec<Option<String>> {
         let keys: &[&str] = match framework {
-            "flask" | "flask-restful" | "flask-restx" | "flask-smorest" | "apiflask" => &["host", "subdomain"],
+            "flask" | "flask-restful" | "flask-restx" | "flask-smorest" | "apiflask" => {
+                &["host", "subdomain"]
+            }
             "sanic" | "starlette" | "fastapi" | "tornado" => &["host"],
             _ => return vec![None],
         };
         // The nearest one counts: the route, what it is mounted with, its router.
         let route = flat.route.options.iter().cloned();
         let mounts = flat.mounts.iter().rev().filter_map(|m| m.options.clone());
-        let routers = flat.chain.iter().rev().filter_map(|r| r.data.borrow().options.clone());
+        let routers = flat
+            .chain
+            .iter()
+            .rev()
+            .filter_map(|r| r.data.borrow().options.clone());
         for given in route.chain(mounts).chain(routers) {
             for key in keys {
-                let Some(val) = given.entry(key).filter(|v| !v.is_nothing() && !matches!(v, Val::Null)) else {
+                let Some(val) = given
+                    .entry(key)
+                    .filter(|v| !v.is_nothing() && !matches!(v, Val::Null))
+                else {
                     continue;
                 };
                 let names: Vec<String> = val.items().iter().filter_map(Val::as_str).collect();
@@ -79,8 +88,14 @@ mod tests {
 
     #[test]
     fn a_host_written_as_a_regular_expression() {
-        assert_eq!(tornado_host(r"lathe\.example"), Some("lathe.example".to_owned()));
+        assert_eq!(
+            tornado_host(r"lathe\.example"),
+            Some("lathe.example".to_owned())
+        );
         assert_eq!(tornado_host(".*"), None);
-        assert_eq!(tornado_host(r"(a|b)\.example"), Some(r"(a|b)\.example".to_owned()));
+        assert_eq!(
+            tornado_host(r"(a|b)\.example"),
+            Some(r"(a|b)\.example".to_owned())
+        );
     }
 }

@@ -5,9 +5,9 @@ use serde_json::json;
 
 use super::interp::Js;
 use super::ops::names_of;
-use super::pattern::found;
-use super::paths::Form;
+use super::paths::{regex_template, Form};
 use crate::ast::Nd;
+use crate::langs::script::pattern::found;
 use crate::langs::script::record::string_schema;
 use crate::langs::script::value::Val;
 
@@ -17,6 +17,8 @@ const SAMPLES: &[&str] = &["0", "zq~w", "Q"];
 
 /// Stands for a path that is not written in the code.
 pub(super) const FOREIGN: &str = "/~elsewhere~";
+/// Set while a server without a framework is followed.
+pub(super) const PLAIN: &str = "%plain:server";
 
 impl Js {
     /// Remember which paths are followed, in which kind of framework.
@@ -31,7 +33,10 @@ impl Js {
         }
         let mut shared = self.shared.borrow_mut();
         // nextUrl leaves the base path of the application out.
-        let base = shared.get("next:base").and_then(Val::as_str).unwrap_or_default();
+        let base = shared
+            .get("next:base")
+            .and_then(Val::as_str)
+            .unwrap_or_default();
         let paths = forms
             .iter()
             .map(|f| match f.path.strip_prefix(base.as_str()) {
@@ -62,6 +67,12 @@ impl Js {
         let names = self.shared.borrow().get("local:%names").cloned();
         names
             .map(|n| n.items().iter().filter_map(Val::as_str).collect())
+            .map(|mut names: Vec<String>| {
+                // @koa/router only hands on groups that have a name.
+                let koa = self.family_now() == "koa";
+                names.retain(|n| !koa || !n.chars().all(|c| c.is_ascii_digit()));
+                names
+            })
             .unwrap_or_default()
     }
 
@@ -120,8 +131,32 @@ impl Js {
         Some(paths.iter().any(|p| p.as_str().as_deref() == Some(FOREIGN)))
     }
 
+    /// A server that compares paths by itself asks for every path below one, or
+    /// for those a regular expression fits. Both are routes with parameters.
+    fn path_asked_below(&self, path: Option<String>, at: Option<&Nd>) {
+        if !self.shared.borrow().contains_key(PLAIN) {
+            return;
+        }
+        if let (Some(path), Some(nd)) = (path, at) {
+            self.path_asked(&Val::str(path), nd.text(), &nd.f.rel, nd.line());
+        }
+    }
+
     /// A regular expression is tried on the path.
-    pub fn path_fits(&self, pattern: &str) -> Option<bool> {
+    pub fn path_fits(&self, pattern: &str, at: Option<&Nd>) -> Option<bool> {
+        if self.shared.borrow().contains_key(PLAIN) {
+            let own = regex_template(pattern);
+            let paths = self
+                .shared
+                .borrow()
+                .get("local:%paths")
+                .map(|p| p.items())
+                .unwrap_or_default();
+            if own.is_some() && paths.iter().any(|p| p.as_str() == own) {
+                return Some(true);
+            }
+            self.path_asked_below(own, at);
+        }
         let all: Vec<Option<bool>> = self
             .sample_paths()
             .iter()
@@ -139,11 +174,17 @@ impl Js {
     /// A method of the path as a text.
     pub fn path_method(&self, name: &str, args: &[Val], at: Option<&Nd>) -> Val {
         if let (Some(Val::Regex(rule)), "match" | "search") = (args.first(), name) {
-            return match self.path_fits(rule) {
+            return match self.path_fits(rule, at) {
                 Some(false) => Val::Null,
                 Some(true) => Val::opaque(at),
                 None => Js::boolean(),
             };
+        }
+        if let ("startsWith", Some(front)) = (name, args.first().and_then(Val::as_str)) {
+            self.path_asked_below(
+                Some(format!("{}/{{path}}", front.trim_end_matches('/'))),
+                at,
+            );
         }
         let done: Vec<Val> = self
             .sample_paths()

@@ -20,14 +20,28 @@ pub(crate) type Tables = HashMap<String, Vec<(String, Value)>>;
 /// The type of a column by the method that makes it.
 fn column(kind: &str) -> Option<Value> {
     Some(match kind {
-        "id" | "increments" | "bigIncrements" | "smallIncrements" | "tinyIncrements"
-        | "mediumIncrements" | "integer" | "bigInteger" | "smallInteger" | "tinyInteger"
-        | "mediumInteger" | "unsignedInteger" | "unsignedBigInteger" | "unsignedSmallInteger"
-        | "unsignedTinyInteger" | "unsignedMediumInteger" | "foreignId" | "year" => {
+        "id"
+        | "increments"
+        | "bigIncrements"
+        | "smallIncrements"
+        | "tinyIncrements"
+        | "mediumIncrements"
+        | "integer"
+        | "bigInteger"
+        | "smallInteger"
+        | "tinyInteger"
+        | "mediumInteger"
+        | "unsignedInteger"
+        | "unsignedBigInteger"
+        | "unsignedSmallInteger"
+        | "unsignedTinyInteger"
+        | "unsignedMediumInteger"
+        | "foreignId"
+        | "year" => {
             json!({"type": "integer"})
         }
-        "string" | "text" | "char" | "longText" | "mediumText" | "tinyText" | "enum" | "ipAddress"
-        | "macAddress" | "time" | "timeTz" => json!({"type": "string"}),
+        "string" | "text" | "char" | "longText" | "mediumText" | "tinyText" | "enum"
+        | "ipAddress" | "macAddress" | "time" | "timeTz" => json!({"type": "string"}),
         "uuid" | "foreignUuid" => json!({"type": "string", "format": "uuid"}),
         "ulid" | "foreignUlid" => json!({"type": "string"}),
         "float" | "double" => json!({"type": "number"}),
@@ -75,7 +89,9 @@ fn columns(toks: &[Tok], out: &mut Vec<(String, Value)>) {
             continue;
         };
         let kind = line.get(2).and_then(Tok::id).unwrap_or("");
-        let nullable = line.windows(2).any(|w| w[0].is("nullable") && w[1].group("("));
+        let nullable = line
+            .windows(2)
+            .any(|w| w[0].is("nullable") && w[1].group("("));
         let name = args.kids().first().and_then(Tok::text);
         let when = || json!({"type": "string", "format": "date-time", "nullable": true});
         let mut put = |name: &str, mut of: Value| {
@@ -93,7 +109,11 @@ fn columns(toks: &[Tok], out: &mut Vec<(String, Value)>) {
             "softDeletes" | "softDeletesTz" => put(name.unwrap_or("deleted_at"), when()),
             "id" => put(name.unwrap_or("id"), json!({"type": "integer"})),
             "dropColumn" => {
-                for t in args.kids().iter().flat_map(|t| std::iter::once(t).chain(t.kids())) {
+                for t in args
+                    .kids()
+                    .iter()
+                    .flat_map(|t| std::iter::once(t).chain(t.kids()))
+                {
                     out.retain(|(n, _)| Some(n.as_str()) != t.text());
                 }
             }
@@ -116,9 +136,16 @@ fn table(class: &str) -> String {
         out.push(c.to_ascii_lowercase());
     }
     let odd = [
-        ("person", "people"), ("child", "children"), ("man", "men"), ("woman", "women"),
-        ("media", "media"), ("news", "news"), ("series", "series"), ("equipment", "equipment"),
-        ("information", "information"), ("staff", "staff"),
+        ("person", "people"),
+        ("child", "children"),
+        ("man", "men"),
+        ("woman", "women"),
+        ("media", "media"),
+        ("news", "news"),
+        ("series", "series"),
+        ("equipment", "equipment"),
+        ("information", "information"),
+        ("staff", "staff"),
     ];
     let last = out.rsplit('_').next().unwrap_or("").to_owned();
     if let Some((one, many)) = odd.iter().find(|(one, _)| *one == last) {
@@ -130,7 +157,10 @@ fn table(class: &str) -> String {
     if out.ends_with('y') && !"aeiou".contains(before) {
         out.pop();
         out.push_str("ies");
-    } else if ["s", "x", "z", "ch", "sh"].iter().any(|end| out.ends_with(end)) {
+    } else if ["s", "x", "z", "ch", "sh"]
+        .iter()
+        .any(|end| out.ends_with(end))
+    {
         out.push_str("es");
     } else {
         out.push('s');
@@ -143,7 +173,9 @@ fn cast(x: &X) -> Of {
     let E::Str(name) = &x.e else {
         // `Status::class`
         return match &x.e {
-            E::Name(parts, _) if parts.len() > 1 && parts.last().is_some_and(|l| &**l == "class") => {
+            E::Name(parts, _)
+                if parts.len() > 1 && parts.last().is_some_and(|l| &**l == "class") =>
+            {
                 Of::Ty(Ty::new(&parts[parts.len() - 2], Vec::new()))
             }
             _ => Of::Value(json!({})),
@@ -172,7 +204,10 @@ fn said(x: &X) -> Option<&str> {
 
 fn texts(x: &X) -> Vec<String> {
     match &x.e {
-        E::List(all) => all.iter().filter_map(|x| said(x).map(str::to_owned)).collect(),
+        E::List(all) => all
+            .iter()
+            .filter_map(|x| said(x).map(str::to_owned))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -180,7 +215,10 @@ fn texts(x: &X) -> Vec<String> {
 pub(super) fn model(p: &Program, tables: &Tables, d: &TypeDecl) -> Shape {
     let field = |name: &str| d.fields.iter().find(|f| *f.name == *name)?.default.clone();
     let given = |name: &str| {
-        let body = p.method(&d.name, name).filter(|f| f.owner.as_deref() == Some(&*d.name))?.body();
+        let body = p
+            .method(&d.name, name)
+            .filter(|f| f.owner.as_deref() == Some(&*d.name))?
+            .body();
         body.iter().find_map(|x| match &x.e {
             E::Return(Some(v)) => Some(Rc::clone(v)),
             _ => None,
@@ -207,10 +245,16 @@ pub(super) fn model(p: &Program, tables: &Tables, d: &TypeDecl) -> Shape {
     }
     if columns.is_none() && !told {
         let key = field("primaryKey").and_then(|x| said(&x).map(str::to_owned));
-        let word = ["HasUuids", "HasUlids"].iter().any(|t| p.is_a(&d.name, &[t]))
+        let word = ["HasUuids", "HasUlids"]
+            .iter()
+            .any(|t| p.is_a(&d.name, &[t]))
             || field("keyType").is_some_and(|x| said(&x) == Some("string"));
         let kind = if word { "string" } else { "integer" };
-        put(key.as_deref().unwrap_or("id"), Of::Value(json!({"type": kind})), false);
+        put(
+            key.as_deref().unwrap_or("id"),
+            Of::Value(json!({"type": kind})),
+            false,
+        );
     }
     for all in [field("casts"), given("casts")].into_iter().flatten() {
         if let E::Map(pairs) = &all.e {
@@ -245,11 +289,15 @@ pub(super) fn queried<'x>(p: &Program, x: &'x X) -> Option<(Ty, &'x str)> {
         match &at.e {
             E::Dot(Some(on), name, _) => {
                 last.get_or_insert(name);
-                let E::Call(inner, _) = &on.e else { return None };
+                let E::Call(inner, _) = &on.e else {
+                    return None;
+                };
                 at = inner;
             }
             E::Name(parts, _) => {
-                let [.., owner, name] = &parts[..] else { return None };
+                let [.., owner, name] = &parts[..] else {
+                    return None;
+                };
                 let known = p.types.contains_key(owner) && p.is_a(owner, MODELS);
                 // A function of the model says itself what it gives.
                 let own = p.method(owner, name).is_some();
@@ -266,8 +314,8 @@ pub(super) fn result(p: &Program, x: &X) -> Option<Ty> {
     let (model, last) = queried(p, x)?;
     Some(match last {
         "find" | "first" | "firstWhere" => Ty::new("?", vec![model]),
-        "findOrFail" | "firstOrFail" | "create" | "firstOrCreate" | "updateOrCreate" | "firstOrNew"
-        | "sole" | "make" | "forceCreate" | "findOrNew" => model,
+        "findOrFail" | "firstOrFail" | "create" | "firstOrCreate" | "updateOrCreate"
+        | "firstOrNew" | "sole" | "make" | "forceCreate" | "findOrNew" => model,
         "all" | "get" | "cursor" | "lazy" => Ty::new("[]", vec![model]),
         "count" | "delete" | "update" | "increment" | "decrement" => Ty::new("int", Vec::new()),
         "exists" | "doesntExist" | "insert" => Ty::new("bool", Vec::new()),
@@ -293,7 +341,10 @@ mod tests {
         );
         let names: Vec<&str> = all["barn_owls"].iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["id", "name", "created_at", "updated_at", "age"]);
-        assert_eq!(all["barn_owls"][1].1, json!({"type": "string", "nullable": true}));
+        assert_eq!(
+            all["barn_owls"][1].1,
+            json!({"type": "string", "nullable": true})
+        );
         assert_eq!(table("BarnOwl"), "barn_owls");
         assert_eq!(table("Category"), "categories");
     }

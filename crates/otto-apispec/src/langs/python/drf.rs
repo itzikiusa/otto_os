@@ -10,7 +10,9 @@ use super::interp::{Given, Py};
 use super::types::{called, last, named, DataKind, FieldOf};
 use crate::langs::script::record::string_schema;
 use crate::langs::script::value::{Class, Func, Val};
-use crate::model::{is_unknown_schema, object_schema, reference, unknown_schema, Body, Op, Request};
+use crate::model::{
+    is_unknown_schema, object_schema, reference, unknown_schema, Body, Op, Request,
+};
 
 /// Where the models of Django itself are written down for the reader. No path of
 /// a repository starts like this.
@@ -97,7 +99,9 @@ fn renamed(schema: &Value, names: &BTreeMap<String, String>) -> Value {
         Value::Object(map) => Value::Object(
             map.iter()
                 .map(|(key, val)| {
-                    let to = (key == "$ref").then(|| names.get(last_part(val.as_str()?))).flatten();
+                    let to = (key == "$ref")
+                        .then(|| names.get(last_part(val.as_str()?)))
+                        .flatten();
                     let val = match to {
                         Some(name) => reference(name)["$ref"].clone(),
                         None => renamed(val, names),
@@ -118,12 +122,25 @@ fn last_part(text: &str) -> &str {
 /// The fields of two objects in one.
 fn joined(a: &Value, b: &Value) -> Value {
     let mut out = a.clone();
-    for (name, schema) in b.get("properties").and_then(Value::as_object).into_iter().flatten() {
+    for (name, schema) in b
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
         out["properties"][name] = schema.clone();
     }
-    let needed = b.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+    let needed = b
+        .get("required")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     if !needed.is_empty() {
-        let mut list = out.get("required").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut list = out
+            .get("required")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         for name in needed {
             if !list.contains(&name) {
                 list.push(name);
@@ -196,7 +213,12 @@ impl Py {
             .sides
             .borrow()
             .iter()
-            .map(|(taken, given)| (taken.clone(), last_part(given["$ref"].as_str().unwrap_or_default()).to_owned()))
+            .map(|(taken, given)| {
+                (
+                    taken.clone(),
+                    last_part(given["$ref"].as_str().unwrap_or_default()).to_owned(),
+                )
+            })
             .collect();
         loop {
             let other = names.iter().find(|(taken, given)| {
@@ -219,9 +241,13 @@ impl Py {
         }
         for op in ops {
             if let Request::Bodies { bodies, .. } = &mut op.request {
-                bodies.iter_mut().for_each(|b| b.schema = renamed(&b.schema, &names));
+                bodies
+                    .iter_mut()
+                    .for_each(|b| b.schema = renamed(&b.schema, &names));
             }
-            op.params.iter_mut().for_each(|p| p.schema = renamed(&p.schema, &names));
+            op.params
+                .iter_mut()
+                .for_each(|p| p.schema = renamed(&p.schema, &names));
             for schema in op.replies.iter_mut().filter_map(|r| r.schema.as_mut()) {
                 *schema = renamed(schema, &names);
             }
@@ -232,7 +258,12 @@ impl Py {
 
     /// The type a method gives: as it is documented, as it is declared, or else
     /// what its code returns.
-    pub fn method_type(&self, class: &Rc<Class>, func: &Rc<Func>, model: Option<&Rc<Class>>) -> Value {
+    pub fn method_type(
+        &self,
+        class: &Rc<Class>,
+        func: &Rc<Func>,
+        model: Option<&Rc<Class>>,
+    ) -> Value {
         for (dec, _) in &func.decorators {
             if called(dec).is_some_and(|(_, n)| n == "extend_schema_field") {
                 if let Some(ty) = dec.as_call().and_then(|(_, args, _)| args.first().cloned()) {
@@ -246,11 +277,17 @@ impl Py {
         }
         let row = model.map_or_else(|| Val::opaque(None), |m| self.row(m));
         self.deeper(unknown_schema(), || {
-            let given = Given::of(if func.owner.as_ref().is_some_and(|o| self.data_kind(o) == Some(DataKind::Serializer)) {
-                vec![row]
-            } else {
-                Vec::new()
-            });
+            let given = Given::of(
+                if func
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| self.data_kind(o) == Some(DataKind::Serializer))
+                {
+                    vec![row]
+                } else {
+                    Vec::new()
+                },
+            );
             let owner = match model {
                 Some(model) if given.args.is_empty() => self.row(model),
                 _ => self.stand_in(class),
@@ -281,7 +318,9 @@ impl Py {
 
     /// The type of what source="author.name" leads to.
     pub fn source_type(&self, model: &Rc<Class>, source: &str) -> Option<Value> {
-        let (first, rest) = source.split_once('.').map_or((source, None), |(a, b)| (a, Some(b)));
+        let (first, rest) = source
+            .split_once('.')
+            .map_or((source, None), |(a, b)| (a, Some(b)));
         if let Some(rest) = rest {
             let val = model.find_fixed(first)?;
             let to = named(&val, "to").or_else(|| val.as_call()?.1.first().cloned());
@@ -293,7 +332,10 @@ impl Py {
         if matches!(first, "id" | "pk") {
             return Some(self.key_schema(model));
         }
-        let found = self.django_fields(model).into_iter().find(|f| f.name == first)?;
+        let found = self
+            .django_fields(model)
+            .into_iter()
+            .find(|f| f.name == first)?;
         Some(found.schema)
     }
 
@@ -306,20 +348,33 @@ impl Py {
             }
             let fields = other.statics.borrow().clone();
             for (_, val) in fields {
-                let Some((_, word)) = called(&val) else { continue };
+                let Some((_, word)) = called(&val) else {
+                    continue;
+                };
                 let single = word == "OneToOneField";
                 if !single && !matches!(word.as_str(), "ForeignKey" | "ManyToManyField") {
                     continue;
                 }
                 let to = named(&val, "to").or_else(|| val.as_call()?.1.first().cloned());
-                if !self.related(to.as_ref()).is_some_and(|c| Rc::ptr_eq(&c, model)) {
+                if !self
+                    .related(to.as_ref())
+                    .is_some_and(|c| Rc::ptr_eq(&c, model))
+                {
                     continue;
                 }
                 let low = other.name.to_lowercase();
-                let label = named(&val, "related_name").and_then(|r| r.as_str()).map_or_else(
-                    || if single { low.clone() } else { format!("{low}_set") },
-                    |r| r.replace("%(class)s", &low),
-                );
+                let label = named(&val, "related_name")
+                    .and_then(|r| r.as_str())
+                    .map_or_else(
+                        || {
+                            if single {
+                                low.clone()
+                            } else {
+                                format!("{low}_set")
+                            }
+                        },
+                        |r| r.replace("%(class)s", &low),
+                    );
                 if label == name {
                     return Some((other, !single));
                 }
@@ -330,7 +385,13 @@ impl Py {
 
     /// A column as a serializer of this kind shows it: relations as addresses or
     /// as whole objects, files as what is sent.
-    pub fn shown_column(&self, model: &Rc<Class>, mut field: FieldOf, linked: bool, depth: i64) -> FieldOf {
+    pub fn shown_column(
+        &self,
+        model: &Rc<Class>,
+        mut field: FieldOf,
+        linked: bool,
+        depth: i64,
+    ) -> FieldOf {
         let Some(val) = model.find_fixed(&field.name) else {
             return field;
         };
@@ -349,7 +410,10 @@ impl Py {
                     one = self.deeper(unknown_schema(), || {
                         let fields = self.django_fields(&other);
                         let names = fields.iter().map(|f| f.name.clone()).collect();
-                        object_schema(fields.into_iter().map(|f| (f.name, f.schema)).collect(), names)
+                        object_schema(
+                            fields.into_iter().map(|f| (f.name, f.schema)).collect(),
+                            names,
+                        )
                     });
                     one = super::models::marked(one, "readOnly");
                     field.required = false;
@@ -361,7 +425,11 @@ impl Py {
                         one = super::models::marked(one, "readOnly");
                     }
                 }
-                field.schema = if empty { crate::langs::script::record::nullable(one) } else { one };
+                field.schema = if empty {
+                    crate::langs::script::record::nullable(one)
+                } else {
+                    one
+                };
             }
             _ => {}
         }
@@ -376,16 +444,25 @@ impl Py {
             Val::Func(func) => {
                 let own = func.decorators.iter().find_map(|(dec, _)| {
                     let (_, word) = called(dec)?;
-                    (word == "parser_classes").then(|| dec.as_call()?.1.first().cloned()).flatten()
+                    (word == "parser_classes")
+                        .then(|| dec.as_call()?.1.first().cloned())
+                        .flatten()
                 });
-                own.or_else(|| self.rest_setting("parser_classes")).map(|p| p.items())
+                own.or_else(|| self.rest_setting("parser_classes"))
+                    .map(|p| p.items())
             }
             Val::Map(_) => {
                 let (owner, class, ..) = self.view_part(handler, method)?;
-                self.view_setting(&owner, &class, "parser_classes").map(|p| p.items())
+                self.view_setting(&owner, &class, "parser_classes")
+                    .map(|p| p.items())
             }
             _ => {
-                let inner = handler.as_call()?.1.iter().find(|a| a.is_callable() || a.as_call().is_some())?.clone();
+                let inner = handler
+                    .as_call()?
+                    .1
+                    .iter()
+                    .find(|a| a.is_callable() || a.as_call().is_some())?
+                    .clone();
                 self.parsers_of(&inner, method)
             }
         }
@@ -402,7 +479,10 @@ impl Py {
             };
             if let Some(form) = bodies.iter().position(|b| {
                 let files = b.schema.get("properties").and_then(Value::as_object);
-                files.is_some_and(|p| p.values().any(|s| s.get("format") == Some(&json!("binary"))))
+                files.is_some_and(|p| {
+                    p.values()
+                        .any(|s| s.get("format") == Some(&json!("binary")))
+                })
             }) {
                 // Files and the other fields travel together.
                 if form != at {
@@ -419,14 +499,21 @@ impl Py {
                     let mut types = Vec::new();
                     for parser in &list {
                         let word = match parser {
-                            Val::Class(class) => class.outside_bases().first().map(|(_, n)| last(n).to_owned()),
+                            Val::Class(class) => class
+                                .outside_bases()
+                                .first()
+                                .map(|(_, n)| last(n).to_owned()),
                             other => other.ext_name().map(|(_, n)| last(&n).to_owned()),
                         };
                         types.extend(word.as_deref().and_then(parser_type));
                     }
                     types
                 }
-                None => vec!["application/json", "application/x-www-form-urlencoded", "multipart/form-data"],
+                None => vec![
+                    "application/json",
+                    "application/x-www-form-urlencoded",
+                    "multipart/form-data",
+                ],
             };
             if types.is_empty() {
                 continue;
@@ -459,7 +546,10 @@ impl Py {
             .map(|(path, view)| {
                 Val::map(vec![
                     ("%url".to_owned(), Val::str(path)),
-                    ("%view".to_owned(), Val::ext("django", &["contrib", "auth", "views", view, "as_view"])),
+                    (
+                        "%view".to_owned(),
+                        Val::ext("django", &["contrib", "auth", "views", view, "as_view"]),
+                    ),
                     ("%file".to_owned(), Val::str(file)),
                     ("%line".to_owned(), Val::Int(i64::from(line))),
                 ])
@@ -470,7 +560,11 @@ impl Py {
 
     /// The text of Django's own models, for projects that use them.
     pub fn own_models(texts: &mut BTreeMap<String, String>) {
-        let used = |t: &String| t.contains("contrib.auth") || t.contains("contrib.contenttypes") || t.contains("get_user_model");
+        let used = |t: &String| {
+            t.contains("contrib.auth")
+                || t.contains("contrib.contenttypes")
+                || t.contains("get_user_model")
+        };
         if texts.values().any(used) {
             texts.insert(OWN_MODELS.to_owned(), OWN_MODELS_TEXT.to_owned());
         }
@@ -491,7 +585,10 @@ impl Py {
 
     /// The model of the accounts: the one the settings name, or Django's.
     pub fn user_model(&self) -> Option<Val> {
-        if let Some(name) = self.django_setting("AUTH_USER_MODEL").and_then(|m| m.as_str()) {
+        if let Some(name) = self
+            .django_setting("AUTH_USER_MODEL")
+            .and_then(|m| m.as_str())
+        {
             if let Some(class) = self.class_named(last(&name), usize::MAX) {
                 return Some(Val::Class(class));
             }

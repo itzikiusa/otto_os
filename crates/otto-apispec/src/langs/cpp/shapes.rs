@@ -24,6 +24,21 @@ pub(super) struct Shape {
     pub body: Vec<X>,
 }
 
+/// Whether a function gives the segments of a path: that of the library, or one
+/// of the program that ends in it.
+fn splits(p: &Program, name: &str) -> bool {
+    name == "split_path"
+        || p.named(name).any(|f| {
+            f.body().last().is_some_and(|x| {
+            let E::Return(Some(x)) = &x.e else {
+                return false;
+            };
+            let E::Call(f, _) = &x.e else { return false };
+            matches!(&f.e, E::Name(parts, _) if parts.last().is_some_and(|n| &**n == "split_path"))
+        })
+        })
+}
+
 struct Rest<'a> {
     p: &'a Program,
     l: Locals,
@@ -47,7 +62,7 @@ impl Rest<'_> {
     fn list(&self, x: &X) -> bool {
         match &self.origin(x).e {
             E::Call(f, _) => match &f.e {
-                E::Name(parts, _) => parts.last().is_some_and(|n| &**n == "split_path"),
+                E::Name(parts, _) => parts.last().is_some_and(|n| splits(self.p, n)),
                 _ => false,
             },
             _ => false,
@@ -133,9 +148,9 @@ impl Rest<'_> {
             });
         }
         let (yes, i, text) = self.named(x)?;
-        let same = match shape.get(i)? {
-            Seg::Is(s) => *s == text,
-            Seg::Any => false,
+        let same = match shape.get(i) {
+            Some(Seg::Is(s)) => *s == text,
+            Some(Seg::Any) | None => false,
         };
         Some(same == yes)
     }
@@ -188,7 +203,10 @@ pub(super) fn shapes(p: &Program, f: &Func) -> Vec<Shape> {
     let mut all: Vec<Vec<Seg>> = vec![Vec::new()];
     let mut last = all.clone();
     for i in 0..longest.min(4) {
-        let known = texts.iter().filter(|(at, _)| *at == i).map(|(_, t)| Seg::Is(t.clone()));
+        let known = texts
+            .iter()
+            .filter(|(at, _)| *at == i)
+            .map(|(_, t)| Seg::Is(t.clone()));
         let ways: Vec<Seg> = std::iter::once(Seg::Any).chain(known).collect();
         last = last
             .iter()

@@ -4,9 +4,9 @@
 use std::rc::Rc;
 
 use super::interp::Js;
-use super::pattern::found;
 use crate::ast::Nd;
 use crate::langs::script::graph::Router;
+use crate::langs::script::pattern::found;
 use crate::langs::script::value::Val;
 
 const ENDINGS: [&str; 6] = [".js", ".ts", ".mjs", ".cjs", ".mts", ".cts"];
@@ -24,7 +24,9 @@ struct Loader<'a> {
 
 fn is_code(name: &str) -> bool {
     ENDINGS.iter().any(|e| name.ends_with(e))
-        && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e))
+        && ![".d.ts", ".d.mts", ".d.cts"]
+            .iter()
+            .any(|e| name.ends_with(e))
 }
 
 fn is_hook(name: &str) -> bool {
@@ -205,6 +207,7 @@ impl Js {
                 other => other.entry(key),
             };
             own.or_else(|| self.export_of(self.load(rel)?.id, key))
+                .filter(|v| !v.is_nothing() && v.as_member().is_none())
         };
         if matches!(said("autoload"), Some(Val::Bool(false))) {
             return;

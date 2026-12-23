@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use super::eval::{component, Env, Interp, State, MAX_ITEMS};
+use super::eval::{component, Env, Interp, Shared, State, MAX_ITEMS, MAX_NESTED};
 use super::stdlib;
 use super::types::Ty;
 use super::value::{FnVal, Val, K};
@@ -24,12 +24,18 @@ pub(crate) enum Flow {
     Return,
 }
 
-fn holds_router(val: &Val) -> bool {
-    match &val.k {
-        K::Router(_) => true,
-        K::Struct { fields, .. } => fields.iter().any(|(_, v)| matches!(v.k, K::Router(_))),
-        _ => stdlib::router_type(&val.ty).is_some(),
+pub(super) fn holds_router(val: &Val) -> bool {
+    fn inside(val: &Val, depth: u8) -> bool {
+        match &val.k {
+            K::Router(_) => true,
+            K::Struct { fields, .. } if depth < 3 => {
+                fields.iter().any(|(_, v)| inside(v, depth + 1))
+            }
+            K::Shared(cell) if depth < 3 => inside(&cell.borrow(), depth),
+            _ => false,
+        }
     }
+    inside(val, 0) || stdlib::router_type(&val.ty).is_some()
 }
 
 impl Interp<'_> {
@@ -56,9 +62,20 @@ impl Interp<'_> {
     }
 
     pub fn stmt(&mut self, env: &mut Env, n: &Nd) -> Flow {
+        if self.nested >= MAX_NESTED {
+            self.reached("depth of nested statements", Some(n));
+            return Flow::Return;
+        }
         if !self.spend() {
             return Flow::Return;
         }
+        self.nested += 1;
+        let flow = self.one_statement(env, n);
+        self.nested -= 1;
+        flow
+    }
+
+    fn one_statement(&mut self, env: &mut Env, n: &Nd) -> Flow {
         match n.kind() {
             "block" => return self.block(env, n),
             "statement_list" => return self.statements(env, n),
@@ -225,9 +242,12 @@ impl Interp<'_> {
         let may_skip = skip.is_some();
         let mut joined: Option<(Env, State)> = skip.map(|e| (e, before.clone()));
         let mut ends: Vec<Flow> = Vec::new();
+        let mut left: Vec<Vec<(Shared, Val)>> = Vec::new();
         for (i, mut path) in paths.into_iter().enumerate() {
             self.st = before.clone();
+            self.forks.push(self.changes.len());
             let flow = run(self, &mut path, i);
+            left.push(self.take_back());
             ends.push(flow);
             // A loop left on only one of the paths may still go on.
             if flow != Flow::Return {
@@ -237,6 +257,14 @@ impl Interp<'_> {
                 });
             }
         }
+        // Paths that end here count only when no other goes on.
+        let goes_on = joined.is_some();
+        let mut kept = ends.iter().map(|end| !goes_on || *end != Flow::Return);
+        left.retain(|_| kept.next().unwrap_or(true));
+        if may_skip {
+            left.push(Vec::new());
+        }
+        self.join_changes(&left);
         match joined {
             None => {
                 self.st = before;
@@ -253,6 +281,39 @@ impl Interp<'_> {
                 } else {
                     Flow::Next
                 }
+            }
+        }
+    }
+
+    /// Undo what the path that ends now did to shared structs, and say how it
+    /// left them.
+    fn take_back(&mut self) -> Vec<(Shared, Val)> {
+        let mark = self.forks.pop().unwrap_or(0).min(self.changes.len());
+        let changed = self.changes.split_off(mark);
+        let undo = |(cell, old): (Shared, Val)| {
+            let new = cell.replace(old);
+            (cell, new)
+        };
+        changed.into_iter().map(undo).collect()
+    }
+
+    /// Leave shared structs as any of the paths left them.
+    fn join_changes(&mut self, paths: &[Vec<(Shared, Val)>]) {
+        let mut done: Vec<Shared> = Vec::new();
+        for (cell, _) in paths.iter().flatten() {
+            if done.iter().any(|c| Rc::ptr_eq(c, cell)) {
+                continue;
+            }
+            done.push(Rc::clone(cell));
+            let old = cell.borrow().clone();
+            let mut all: Option<Val> = None;
+            for path in paths {
+                let now = path.iter().find(|(c, _)| Rc::ptr_eq(c, cell));
+                let now = now.map_or(&old, |(_, val)| val);
+                all = Some(all.map_or_else(|| now.clone(), |a| a.joined(now)));
+            }
+            if let Some(all) = all {
+                self.write(cell, all);
             }
         }
     }
@@ -299,13 +360,19 @@ impl Interp<'_> {
     fn narrow(&mut self, env: &mut Env, condition: &Nd, holds: bool) {
         match condition.kind() {
             "parenthesized_expression" => {
-                if let Some(inner) = condition.kids().first() {
-                    self.narrow(env, inner, holds);
+                let inner = condition.kids().into_iter().next();
+                if let Some(inner) = inner.filter(|_| self.nested < MAX_NESTED) {
+                    self.nested += 1;
+                    self.narrow(env, &inner, holds);
+                    self.nested -= 1;
                 }
             }
             "unary_expression" if condition.field_text("operator") == "!" => {
-                if let Some(inner) = condition.field("operand") {
+                let inner = condition.field("operand");
+                if let Some(inner) = inner.filter(|_| self.nested < MAX_NESTED) {
+                    self.nested += 1;
                     self.narrow(env, &inner, !holds);
+                    self.nested -= 1;
                 }
             }
             "binary_expression" => {
@@ -314,14 +381,19 @@ impl Interp<'_> {
                     return;
                 };
                 let equal = match condition.field_text("operator").as_str() {
+                    "&&" | "||" if self.nested >= MAX_NESTED => return,
                     "&&" if holds => {
+                        self.nested += 1;
                         self.narrow(env, &left, true);
                         self.narrow(env, &right, true);
+                        self.nested -= 1;
                         return;
                     }
                     "||" if !holds => {
+                        self.nested += 1;
                         self.narrow(env, &left, false);
                         self.narrow(env, &right, false);
+                        self.nested -= 1;
                         return;
                     }
                     "==" => holds,
@@ -452,6 +524,10 @@ impl Interp<'_> {
         let mut complete = versions.len() == 1;
         for version in &versions {
             let found: Vec<(Val, Val)> = match &version.k {
+                // A sequence gives its items alone.
+                K::List(list) if is_sequence(&version.ty) => {
+                    list.iter().map(|v| (v.clone(), Val::unknown())).collect()
+                }
                 K::List(list) => list
                     .iter()
                     .enumerate()
@@ -761,6 +837,7 @@ impl Interp<'_> {
         };
         let op = n.field_text("operator");
         for (target, val) in targets.iter().zip(vals) {
+            let val = copied(val);
             if declares {
                 // `:=` reuses a variable only when it is in this same scope;
                 // shadowing instead is the same for what follows here.
@@ -825,6 +902,7 @@ impl Interp<'_> {
                         Some(old) => self.as_type(val, &old.ty),
                         None => val,
                     };
+                    self.writes += 1;
                     self.globals.insert((pkg, name.to_owned()), val);
                 }
             }
@@ -833,10 +911,33 @@ impl Interp<'_> {
                 else {
                     return;
                 };
-                if self.package_name(env, &owner).is_some() {
+                if let Some(pkg) = self.package_name(env, &owner) {
+                    if self.rec.is_none() && self.repo.is_own(&pkg) {
+                        let name = field.text().to_owned();
+                        let val = match self.member(&pkg, &name, target) {
+                            Some(old) => self.as_type(val, &old.ty),
+                            None => val,
+                        };
+                        self.writes += 1;
+                        self.globals.insert((pkg, name), val);
+                    }
                     return;
                 }
-                let base = self.eval(env, &owner);
+                let mut base = self.eval(env, &owner);
+                if let K::Shared(cell) = &base.k {
+                    if self.rec.is_none() {
+                        let declared = self.repo.field_type(&base.ty, field.text());
+                        let val = match declared {
+                            Some(ty) => self.as_type(val, &ty),
+                            None => val,
+                        };
+                        let next = cell.borrow().set_field(field.text(), val);
+                        self.write(cell, next);
+                        return;
+                    }
+                    // A request does not change what the next one finds.
+                    base = base.real();
+                }
                 if let K::Router(router) = &base.k {
                     // `e.HTTPErrorHandler = ...`
                     if field.text() == "HTTPErrorHandler" {
@@ -900,6 +1001,12 @@ impl Interp<'_> {
                     .field("operand")
                     .or_else(|| target.kids().into_iter().next());
                 if let Some(inner) = inner {
+                    if target.is("unary_expression") && self.rec.is_none() {
+                        if let K::Shared(cell) = self.eval(env, &inner).k {
+                            self.write(&cell, val.real());
+                            return;
+                        }
+                    }
                     self.store(env, &inner, val);
                 }
             }
@@ -944,7 +1051,13 @@ impl Interp<'_> {
     /// function is being evaluated already.
     fn may_enter(&mut self, f: &Rc<FnVal>, again: usize, site: Option<&Nd>, args: &[Val]) -> bool {
         let at = site.unwrap_or(&f.node);
-        if again >= 2 {
+        // `group("/seeds", func() { … })` inside another group is no recursion.
+        let fresh = |v: &Val| {
+            let inner = v.func().map(|f| f.node.id());
+            inner.is_some_and(|id| !self.active.contains(&id))
+        };
+        let nested = self.rec.is_none() && args.iter().any(fresh);
+        if again >= 2 && !nested {
             // Two turns show what a handler takes and answers. Routes are
             // another matter: every turn may add its own, if it did so before or
             // has a router to add it to.
@@ -953,7 +1066,7 @@ impl Interp<'_> {
             let began = began.and_then(|i| self.began.get(i));
             let adds = began.is_some_and(|b| self.log.regs.len() > *b)
                 || args.iter().chain(f.recv.as_ref()).any(holds_router);
-            if self.rec.is_none() && adds && self.log.interesting.contains(&f.name) {
+            if self.rec.is_none() && adds && self.log.leads.contains(&f.node.id()) {
                 self.reached("turns of a function that calls itself", Some(at));
             }
             return false;
@@ -1001,7 +1114,13 @@ impl Interp<'_> {
             .map(|p| p.field_text("name"))
             .unwrap_or_default();
         if let Some(recv) = &f.recv {
-            env.declare(&recv_name, recv.clone());
+            // A method on the value itself works on a copy.
+            let pointer = f.node.field("receiver").is_some_and(|r| {
+                let param = r.kids().into_iter().next();
+                param.is_some_and(|p| p.field("type").is_some_and(|t| t.is("pointer_type")))
+            });
+            let recv = if pointer { recv.clone() } else { recv.real() };
+            env.declare(&recv_name, recv);
         }
         let params = GoRepo::params(&f.node);
         let mut args = args.into_iter();
@@ -1020,7 +1139,7 @@ impl Interp<'_> {
                 }
             } else {
                 match args.next() {
-                    Some(arg) => self.as_type(arg, &ty),
+                    Some(arg) => copied(self.as_type(arg, &ty)),
                     None => Val::of(ty),
                 }
             };
@@ -1057,6 +1176,7 @@ impl Interp<'_> {
         }
         self.active.pop();
         self.began.pop();
+        self.followed = true;
         self.last_param = params.first().and_then(|(name, ..)| env.get(name).cloned());
         self.last_recv = f.recv.as_ref().and_then(|_| {
             (!recv_name.is_empty())
@@ -1103,6 +1223,23 @@ impl Interp<'_> {
             _ => self.as_type(val, declared),
         }
     }
+}
+
+/// `iter.Seq`, which `strings.SplitSeq` and the like return.
+fn is_sequence(ty: &Ty) -> bool {
+    ty.named()
+        .is_some_and(|t| t.pkg == "iter" && t.name == "Seq")
+}
+
+/// What assigning a value gives: a struct is copied, a pointer is not.
+fn copied(val: Val) -> Val {
+    if matches!(
+        (&val.k, &val.ty),
+        (K::Shared(_), Ty::Named(_) | Ty::Struct(..))
+    ) {
+        return val.real();
+    }
+    val
 }
 
 /// After a switch a `continue` still applies to the loop around it.

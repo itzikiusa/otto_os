@@ -1,15 +1,16 @@
 //! Symfony: routes in attributes, in comments and in YAML files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_yaml::Value as Yaml;
 
 use super::host::Import;
+use super::xml;
 use crate::langs::tokens::lex::{lex_part, Dialect};
 use crate::langs::tokens::out::{text_of, Locals, Login};
 use crate::langs::tokens::parse;
-use crate::langs::tokens::syn::{Arg, Attr, Func, Program, TypeDecl, E, X};
+use crate::langs::tokens::syn::{Arg, Attr, Func, Kind, Program, TypeDecl, E, X};
 use crate::langs::tokens::value::{source, V};
 use crate::model::Scheme;
 
@@ -43,10 +44,10 @@ pub(super) struct Page {
 }
 
 /// An attribute with its arguments, also when it stands in a comment.
-struct Note {
-    name: String,
-    args: Vec<Arg>,
-    line: u32,
+pub(super) struct Note {
+    pub name: String,
+    pub args: Vec<Arg>,
+    pub line: u32,
 }
 
 /// Comments write `name={"a"}` where attributes write `name: ['a']`.
@@ -79,7 +80,7 @@ fn as_code(text: &str) -> String {
 }
 
 /// `@Route("/x", methods={"GET"})` in a comment above line `line`.
-fn in_comment(file: u32, doc: Option<&str>, line: u32) -> Vec<Note> {
+fn in_comment(p: &Program, file: u32, doc: Option<&str>, line: u32) -> Vec<Note> {
     let mut out = Vec::new();
     let doc = doc.unwrap_or("");
     for (at, _) in doc.match_indices('@') {
@@ -87,6 +88,9 @@ fn in_comment(file: u32, doc: Option<&str>, line: u32) -> Vec<Note> {
         let end = rest
             .find(|c: char| !(c.is_alphanumeric() || c == '\\' || c == '_'))
             .unwrap_or(rest.len());
+        if describes(p, file, &rest[..end]) {
+            continue;
+        }
         let name = rest[..end].rsplit('\\').next().unwrap_or("");
         let Some(inner) = rest[end..].strip_prefix('(') else {
             continue;
@@ -113,17 +117,76 @@ fn in_comment(file: u32, doc: Option<&str>, line: u32) -> Vec<Note> {
     out
 }
 
-fn notes(file: u32, attrs: &[Attr], doc: Option<&str>, line: u32) -> Vec<Note> {
+/// `#[OA\Get(path: '/x')]` describes a route; it does not make one.
+fn describes(p: &Program, file: u32, name: &str) -> bool {
+    let parts: Vec<Rc<str>> = name
+        .split(['.', '\\'])
+        .filter(|s| !s.is_empty())
+        .map(Rc::from)
+        .collect();
+    let full = p.expand(file, &parts);
+    full.iter()
+        .any(|s| matches!(&**s, "OA" | "OAT" | "SWG" | "OpenApi" | "Swagger"))
+}
+
+pub(super) fn notes(
+    p: &Program,
+    file: u32,
+    attrs: &[Attr],
+    doc: Option<&str>,
+    line: u32,
+) -> Vec<Note> {
     let mut out: Vec<Note> = attrs
         .iter()
+        .filter(|a| !describes(p, file, &a.name))
         .map(|a| Note {
             name: a.last().to_owned(),
             args: parse::args(D, file, &a.args),
             line: a.line,
         })
         .collect();
-    out.extend(in_comment(file, doc, line));
+    out.extend(in_comment(p, file, doc, line));
     out
+}
+
+/// The text of an expression in a class.
+pub(super) fn text_in(p: &Program, x: &X, owner: Option<&str>, file: u32) -> Option<String> {
+    let l = Locals {
+        file,
+        ..Locals::default()
+    };
+    text_of(p, x, &l).or_else(|| constant(p, x, owner, file, 0))
+}
+
+/// Text made of constants, which may be made of others.
+fn constant(p: &Program, x: &X, owner: Option<&str>, file: u32, depth: u8) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match &x.e {
+        E::Str(s) => Some(s.to_string()),
+        E::Num(n) => Some(n.to_string()),
+        E::Cat(all) => all
+            .iter()
+            .map(|x| constant(p, x, owner, file, depth + 1))
+            .collect(),
+        E::Name(parts, _) => {
+            let (last, outer) = parts.split_last()?;
+            let of = outer.last()?;
+            let g = if matches!(&**of, "self" | "static") {
+                let class = p.decl(owner?, file)?;
+                let above = class.supers.iter().map(|s| s.name.as_str());
+                std::iter::once(owner?)
+                    .chain(above)
+                    .find_map(|o| p.global(Some(o), last, file))?
+            } else {
+                let class = p.decl(of, file)?;
+                p.global(Some(&class.name), last, class.file)?
+            };
+            constant(p, g.value.as_ref()?, g.owner.as_deref(), g.file, depth + 1)
+        }
+        _ => None,
+    }
 }
 
 fn values(x: &X) -> Vec<X> {
@@ -135,32 +198,16 @@ fn values(x: &X) -> Vec<X> {
 }
 
 fn read(p: &Program, note: &Note, owner: Option<&str>, file: u32) -> Stated {
-    let l = Locals {
-        file,
-        ..Locals::default()
-    };
     // `self::PATH . '/x'`
-    let text = |x: &X| -> Option<String> {
-        let one = |x: &X| match &x.e {
-            E::Name(parts, _) if parts.len() == 2 && matches!(&*parts[0], "self" | "static") => {
-                match &p.global(owner, &parts[1], file)?.value.as_ref()?.e {
-                    E::Str(s) => Some(s.to_string()),
-                    _ => None,
-                }
-            }
-            _ => text_of(p, x, &l),
-        };
-        match &x.e {
-            E::Cat(all) => all.iter().map(one).collect(),
-            _ => one(x),
-        }
-    };
+    let text = |x: &X| text_in(p, x, owner, file);
     let mut out = Stated {
         line: note.line,
         ..Stated::default()
     };
     let own = match note.name.as_str() {
-        "Get" | "Post" | "Put" | "Patch" | "Delete" | "Head" | "Options" => note.name.to_uppercase(),
+        "Get" | "Post" | "Put" | "Patch" | "Delete" | "Head" | "Options" => {
+            note.name.to_uppercase()
+        }
         _ => String::new(),
     };
     if !own.is_empty() {
@@ -171,7 +218,10 @@ fn read(p: &Program, note: &Note, owner: Option<&str>, file: u32) -> Stated {
             Some("path" | "value") | None if i == 0 || a.label.is_some() => {
                 let all = match &a.v.e {
                     E::Map(all) => all.iter().map(|(k, v)| (text(k), Rc::clone(v))).collect(),
-                    _ => values(&a.v).into_iter().map(|x| (None, x)).collect::<Vec<_>>(),
+                    _ => values(&a.v)
+                        .into_iter()
+                        .map(|x| (None, x))
+                        .collect::<Vec<_>>(),
                 };
                 for (lang, x) in all {
                     match text(&x) {
@@ -184,10 +234,16 @@ fn read(p: &Program, note: &Note, owner: Option<&str>, file: u32) -> Stated {
                 for x in values(&a.v) {
                     let said = text(&x).or_else(|| {
                         let path = x.path()?;
-                        Some(path.rsplit('.').next()?.trim_start_matches("METHOD_").to_owned())
+                        Some(
+                            path.rsplit('.')
+                                .next()?
+                                .trim_start_matches("METHOD_")
+                                .to_owned(),
+                        )
                     });
                     let said = said.unwrap_or_default().to_uppercase();
-                    out.methods.extend(said.split('|').map(|m| m.trim().to_owned()));
+                    out.methods
+                        .extend(said.split('|').map(|m| m.trim().to_owned()));
                 }
             }
             Some("host") => match &a.v.e {
@@ -254,15 +310,22 @@ pub(super) fn tidy(path: &str, hints: &[(String, String)], free: &[String]) -> S
         let behind = &inner[end + 1..];
         let optional = one.contains('?') && !one.contains("(?") || free.iter().any(|f| f == name);
         // Later ones are marked by themselves.
-        let ends = behind
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .all(|s| s.starts_with('{') && (s.contains('?') || free.iter().any(|f| s.contains(f.as_str()))));
+        let ends = behind.split('/').filter(|s| !s.is_empty()).all(|s| {
+            s.starts_with('{') && (s.contains('?') || free.iter().any(|f| s.contains(f.as_str())))
+        });
         if optional && ends && !must {
             out.push('?');
         }
-        let own = one.split_once('<').and_then(|(_, p)| p.rsplit_once('>')).map(|(p, _)| p);
-        let known = own.or_else(|| hints.iter().find(|(n, _)| n == name).map(|(_, h)| h.as_str()));
+        let own = one
+            .split_once('<')
+            .and_then(|(_, p)| p.rsplit_once('>'))
+            .map(|(p, _)| p);
+        let known = own.or_else(|| {
+            hints
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, h)| h.as_str())
+        });
         if let Some(pattern) = known {
             let pattern = match pattern.rsplit('.').next().unwrap_or(pattern) {
                 "DIGITS" | "POSITIVE_INT" => "\\d+",
@@ -284,18 +347,25 @@ pub(super) fn tidy(path: &str, hints: &[(String, String)], free: &[String]) -> S
 const BETWEEN: &[char] = &[',', ';', '.', ':', '-', '_', '~', '*', '+', '=', '@', '|'];
 
 /// The paths a path stands for. A last value that may be left out takes the sign
-/// before it along: `/pages/{name}.{_format?}` is also `/pages/{name}`.
+/// before it along: `/pages/{name}.{_format?}` is also `/pages/{name}`, and
+/// `/pages{old?}` is `/pages`.
 pub(super) fn forms(path: String) -> Vec<String> {
     let Some(open) = path.rfind('{').filter(|_| path.ends_with('}')) else {
         return vec![path];
     };
     let last = &path[open + 1..path.len() - 1];
     let name = last.split(':').next().unwrap_or("");
-    let short = path[..open].strip_suffix(BETWEEN);
-    match (short, name.strip_suffix('?')) {
-        (Some(short), Some(name)) if !short.ends_with('/') => {
-            let rest = last.split_once(':').map_or(String::new(), |(_, p)| format!(":{p}"));
-            vec![format!("{}{{{name}{rest}}}", &path[..open]), short.to_owned()]
+    let before = &path[..open];
+    let short = before.strip_suffix(BETWEEN).unwrap_or(before);
+    match name.strip_suffix('?') {
+        Some(name) if !short.ends_with('/') && !short.is_empty() => {
+            let rest = last
+                .split_once(':')
+                .map_or(String::new(), |(_, p)| format!(":{p}"));
+            vec![
+                format!("{}{{{name}{rest}}}", &path[..open]),
+                short.to_owned(),
+            ]
         }
         _ => vec![path],
     }
@@ -311,11 +381,21 @@ pub(super) struct Front {
     pub hints: Vec<(String, String)>,
     /// `trailing_slash_on_root: false`
     pub bare_root: bool,
+    /// What stands before the name of each route.
+    pub names: String,
 }
 
 impl Front {
+    /// One that only adds a prefix.
+    pub fn before(prefix: &str) -> Self {
+        Self {
+            prefixes: vec![(None, prefix.to_owned())],
+            ..Self::default()
+        }
+    }
+
     /// The paths of a route behind the prefixes.
-    fn around(&self, paths: &Paths) -> Paths {
+    pub fn around(&self, paths: &Paths) -> Paths {
         if self.prefixes.is_empty() {
             return paths.clone();
         }
@@ -329,7 +409,10 @@ impl Front {
             return vec![None];
         }
         let fits = |of: &Option<String>| of.is_none() || lang.is_none() || of.as_deref() == lang;
-        all.iter().filter(|(of, _)| fits(of)).map(|(_, host)| Some(host.clone())).collect()
+        all.iter()
+            .filter(|(of, _)| fits(of))
+            .map(|(_, host)| Some(host.clone()))
+            .collect()
     }
 
     /// Whether the routes of a file are behind this one.
@@ -352,8 +435,24 @@ impl Front {
             self.hosts.clone_from(&outer.hosts);
         }
         self.hints.extend(outer.hints.iter().cloned());
+        self.names.insert_str(0, &outer.names);
         self
     }
+}
+
+/// The configurations around a file. Routes that are taken in again under the
+/// same names replace the ones before.
+fn around_file(fronts: &[Front], rel: &str) -> Vec<Front> {
+    let all: Vec<&Front> = fronts.iter().filter(|f| f.covers(rel)).collect();
+    let again = |i: usize| all[i + 1..].iter().any(|later| later.names == all[i].names);
+    let mut out: Vec<Front> = (0..all.len())
+        .filter(|i| !again(*i))
+        .map(|i| all[i].clone())
+        .collect();
+    if out.is_empty() {
+        out.push(Front::default());
+    }
+    out
 }
 
 /// Every pair of the same language.
@@ -375,9 +474,14 @@ fn joined(before: &Paths, after: &Paths, bare_root: bool) -> Paths {
 /// A name in a configuration file as a path in the program:
 /// `../src/Club/` in `config/routes.yaml` is `src/Club/`.
 pub(super) fn leads_to(from: &str, name: &str) -> String {
+    // `config/{routes}/a.yaml` may be missing.
+    let one = |c: char| matches!(c, '{' | '}') && !name.contains(',');
+    let name: String = name.chars().filter(|c| !one(*c)).collect();
+    let name = name.as_str();
     let (mut parts, name): (Vec<&str>, &str) = match name.strip_prefix("%kernel.project_dir%") {
         Some(rest) => {
-            let root = from.split_once("config/").map_or("", |(root, _)| root);
+            let split = |mark: &str| from.split_once(mark).map(|(root, _)| root);
+            let root = split("config/").or_else(|| split("src/")).unwrap_or("");
             (root.split('/').filter(|s| !s.is_empty()).collect(), rest)
         }
         None => {
@@ -392,12 +496,14 @@ pub(super) fn leads_to(from: &str, name: &str) -> String {
                 parts.pop();
             }
             // `../src/*/Controller`: everything below.
-            part if part.contains('*') => break,
+            part if part.contains(['*', ',']) => break,
             part => parts.push(part),
         }
     }
     let mut out = parts.join("/");
-    let one_file = [".php", ".yaml", ".yml", ".xml"].iter().any(|end| out.ends_with(end));
+    let one_file = [".php", ".yaml", ".yml", ".xml"]
+        .iter()
+        .any(|end| out.ends_with(end));
     if !one_file && !out.is_empty() {
         out.push('/');
     }
@@ -411,6 +517,66 @@ fn routes(name: &str) -> bool {
     )
 }
 
+/// A method with its class.
+type Action<'p> = (Option<&'p Rc<TypeDecl>>, &'p Rc<Func>);
+
+/// The methods that may be actions, each with its class. A method that is taken
+/// over from a parent or a trait belongs to every class that has it.
+fn actions(p: &Program) -> Vec<Action<'_>> {
+    let speaks = |file: u32| p.uses(file, &["Routing", "Symfony", "Rest", "Sensio"]);
+    let told =
+        |f: &Rc<Func>| !f.attrs.is_empty() || f.doc.as_deref().is_some_and(|d| d.contains('@'));
+    let mut by_owner: HashMap<&str, Vec<&Rc<Func>>> = HashMap::new();
+    for f in p.funcs.iter().filter(|f| speaks(f.file)) {
+        if let Some(owner) = f.owner.as_deref() {
+            by_owner.entry(owner).or_default().push(f);
+        }
+    }
+    // Classes without objects of their own: their routes are those of the
+    // classes that take them over.
+    let partly = |d: &TypeDecl| d.mods.iter().any(|m| matches!(&**m, "abstract" | "trait"));
+    let mut taken: HashSet<*const Func> = HashSet::new();
+    let mut over = Vec::new();
+    let mut all: Vec<&Rc<TypeDecl>> = p.types.values().flatten().collect();
+    all.sort_by_key(|d| (d.file, d.line));
+    for d in all.iter().filter(|d| d.kind == Kind::Struct && !partly(d)) {
+        let mut names: HashSet<&str> = HashSet::new();
+        let own = by_owner.get(&*d.name).into_iter().flatten();
+        names.extend(own.filter(|f| f.file == d.file).map(|f| &*f.name));
+        let mut open: Vec<&Rc<TypeDecl>> = vec![d];
+        let mut seen: HashSet<*const TypeDecl> = HashSet::new();
+        while let Some(now) = open.pop().filter(|_| seen.len() < 30) {
+            if !seen.insert(Rc::as_ptr(now)) {
+                continue;
+            }
+            for above in now.supers.iter().filter_map(|s| p.decl(&s.name, now.file)) {
+                let methods = by_owner.get(&*above.name).into_iter().flatten();
+                for f in methods.filter(|f| f.file == above.file && told(f)) {
+                    if names.insert(&f.name) {
+                        taken.insert(Rc::as_ptr(f));
+                        over.push((Some(*d), *f));
+                    }
+                }
+                open.push(above);
+            }
+        }
+    }
+    let class = |f: &Func| {
+        let all = p.types.get(f.owner.as_deref()?)?;
+        all.iter().find(|d| d.file == f.file)
+    };
+    let own = p
+        .funcs
+        .iter()
+        .filter(|f| f.owner.is_some() && speaks(f.file));
+    let mut out: Vec<Action<'_>> = own
+        .map(|f| (class(f), f))
+        .filter(|(d, f)| !(d.is_some_and(|d| partly(d)) && taken.contains(&Rc::as_ptr(f))))
+        .collect();
+    out.extend(over);
+    out
+}
+
 /// Every route of the controllers, with what the configuration puts around
 /// their folders. What could not be read is handed to `unread`.
 pub(super) fn pages(
@@ -420,25 +586,30 @@ pub(super) fn pages(
     unread: &mut dyn FnMut(u32, u32, String),
 ) -> Vec<Page> {
     let mut out = Vec::new();
-    for f in &p.funcs {
-        let Some(owner) = f.owner.as_deref() else { continue };
-        if !p.uses(f.file, &["Routing", "Symfony", "Rest", "Sensio"]) {
-            continue;
-        }
-        let d = p.types.get(owner).into_iter().flatten().find(|d| d.file == f.file);
-        let class: Option<&Rc<TypeDecl>> = d;
+    for (class, f) in actions(p) {
+        let owner = class.map_or(f.owner.as_deref().unwrap_or(""), |d| &*d.name);
         let above: Vec<Stated> = class
-            .map(|d| notes(d.file, &d.attrs, d.doc.as_deref(), d.line))
+            .map(|d| notes(p, d.file, &d.attrs, d.doc.as_deref(), d.line))
             .unwrap_or_default()
             .iter()
             .filter(|n| n.name == "Route")
             .map(|n| read(p, n, Some(owner), f.file))
             .collect();
-        let mut own: Vec<Stated> = notes(f.file, &f.attrs, f.doc.as_deref(), f.line)
+        let mut own: Vec<Stated> = notes(p, f.file, &f.attrs, f.doc.as_deref(), f.line)
             .iter()
             .filter(|n| routes(&n.name))
-            .map(|n| read(p, n, Some(owner), f.file))
+            .map(|n| read(p, n, f.owner.as_deref(), f.file))
             .collect();
+        // `@Method("GET")` of the first versions stands beside the route.
+        let beside = notes(p, f.file, &f.attrs, f.doc.as_deref(), f.line);
+        let beside = beside.iter().filter(|n| n.name == "Method");
+        let beside: Vec<String> = beside
+            .flat_map(|n| read(p, n, None, f.file).paths)
+            .map(|(_, m)| m.to_uppercase())
+            .collect();
+        for one in own.iter_mut().filter(|o| o.methods.is_empty()) {
+            one.methods.clone_from(&beside);
+        }
         let around: Vec<Stated> = if own.is_empty() && &*f.name == "__invoke" {
             // The route of the class is that of its only action.
             own = above;
@@ -446,11 +617,8 @@ pub(super) fn pages(
         } else {
             above
         };
-        let rel = p.rel(f.file);
-        let mut around_file: Vec<Front> = fronts.iter().filter(|i| i.covers(rel)).cloned().collect();
-        if around_file.is_empty() {
-            around_file.push(Front::default());
-        }
+        let rel = p.rel(class.map_or(f.file, |d| d.file));
+        let around_file = around_file(fronts, rel);
         for one in &own {
             let outer = around.first().cloned().unwrap_or_default();
             if let Some(text) = one.unread.as_ref().or(outer.unread.as_ref()) {
@@ -458,9 +626,19 @@ pub(super) fn pages(
                 continue;
             }
             let none = vec![(None, String::new())];
-            let or_none = |all: &Paths| if all.is_empty() { none.clone() } else { all.clone() };
+            let or_none = |all: &Paths| {
+                if all.is_empty() {
+                    none.clone()
+                } else {
+                    all.clone()
+                }
+            };
             // Methods of the class count when the action states none.
-            let methods = if one.methods.is_empty() { &outer.methods } else { &one.methods };
+            let methods = if one.methods.is_empty() {
+                &outer.methods
+            } else {
+                &one.methods
+            };
             let free: Vec<String> = f
                 .params
                 .iter()
@@ -472,7 +650,11 @@ pub(super) fn pages(
             for front in &around_file {
                 let mut hints = one.hints.clone();
                 hints.extend(outer.hints.iter().chain(&front.hints).cloned());
-                let stated = if one.hosts.is_empty() { &outer.hosts } else { &one.hosts };
+                let stated = if one.hosts.is_empty() {
+                    &outer.hosts
+                } else {
+                    &one.hosts
+                };
                 for (lang, whole) in front.around(&own) {
                     let hosts = front.hosts(stated, lang.as_deref());
                     for path in names.finished(&whole, &hints, &free) {
@@ -498,8 +680,15 @@ pub(super) struct Names(HashMap<String, String>);
 impl Names {
     /// Add the `parameters` of a file.
     pub fn read(&mut self, text: &str) {
-        let Ok(all) = serde_yaml::from_str::<Yaml>(text) else { return };
-        for (k, v) in all.get("parameters").and_then(Yaml::as_mapping).into_iter().flatten() {
+        let Ok(all) = serde_yaml::from_str::<Yaml>(text) else {
+            return;
+        };
+        for (k, v) in all
+            .get("parameters")
+            .and_then(Yaml::as_mapping)
+            .into_iter()
+            .flatten()
+        {
             let v = match v {
                 Yaml::String(s) => s.clone(),
                 Yaml::Number(n) => n.to_string(),
@@ -556,31 +745,77 @@ fn slashed_or_root(path: &str) -> String {
     }
 }
 
+/// An import of the PHP configuration.
+pub(super) struct Taken {
+    pub file: u32,
+    pub line: u32,
+    /// The name as it stands there.
+    pub dir: String,
+    pub front: Front,
+}
+
 /// What the PHP configuration says about routes elsewhere.
-pub(super) fn imported(p: &Program, all: &[Import]) -> Vec<Front> {
+pub(super) fn imported(p: &Program, all: &[Import]) -> Vec<Taken> {
     let front = |i: &Import| {
         let texts = |name: &str| -> Vec<(String, String)> {
             match i.rec.get(name) {
-                V::Map(all) => all.iter().filter_map(|(k, v)| Some((k.text()?, v.text()?))).collect(),
+                V::Map(all) => all
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.text()?, v.text()?)))
+                    .collect(),
                 _ => Vec::new(),
             }
         };
         let per_language = |name: &str| -> Paths {
             match i.rec.get(name) {
-                V::Map(all) => all.iter().filter_map(|(k, v)| Some((k.text(), v.text()?))).collect(),
+                V::Map(all) => all
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.text(), v.text()?)))
+                    .collect(),
                 v => v.text().map(|t| (None, t)).into_iter().collect(),
             }
         };
+        let nothing = Names::default();
+        let repo = Repo {
+            p,
+            files: &[],
+            names: &nothing,
+        };
+        let from = p.rel(i.rec.file);
+        let mut at = repo
+            .place(from, &i.dir)
+            .unwrap_or_else(|| leads_to(from, &i.dir));
+        // `$this->getProjectDir() . '/src/Shop/'` starts at the top.
+        let top = leads_to("", &i.dir);
+        let holds = |at: &str| p.files.iter().any(|f| f.rel.starts_with(at));
+        if i.dir.starts_with('/') && !holds(&at) && holds(&top) {
+            at = top;
+        }
         Front {
-            at: leads_to(p.rel(i.rec.file), &i.dir),
+            at,
+            names: i.rec.get("namePrefix").text().unwrap_or_default(),
             prefixes: per_language("prefix"),
             hosts: per_language("host"),
             hints: texts("requirements"),
             bare_root: matches!(i.rec.get("bare_root"), V::Bool(false)),
         }
     };
-    let packages = |i: &&Import| !i.dir.is_empty() && !i.dir.starts_with('@') && i.dir != CONTROLLERS;
-    all.iter().filter(packages).map(front).collect()
+    let own = |i: &&Import| {
+        let package = i.dir.strip_prefix('@').is_some_and(|d| {
+            let bundle = d.split('/').next().unwrap_or(d);
+            !p.types.contains_key(bundle)
+        });
+        !i.dir.is_empty() && !package && i.dir != CONTROLLERS
+    };
+    all.iter()
+        .filter(own)
+        .map(|i| Taken {
+            file: i.rec.file,
+            line: i.rec.line,
+            dir: i.dir.clone(),
+            front: front(i),
+        })
+        .collect()
 }
 
 /// The routes of all controllers, as newer versions name them.
@@ -615,13 +850,104 @@ pub(super) struct Listing {
     pub fronts: Vec<Front>,
     /// Routes of packages, with the file and the line.
     pub looks: Vec<(String, u32, String)>,
+    /// Lines of entries that are not well formed.
+    pub unread: Vec<(String, u32)>,
+    /// What is put around the resources of API Platform.
+    pub platform: Vec<Front>,
+    /// The files that are being read.
+    open: Vec<String>,
+    /// The files that were read.
+    pub reached: HashSet<String>,
+}
+
+/// Everything a configuration of routes may lead to.
+pub(super) struct Repo<'r> {
+    pub p: &'r Program,
+    /// The files of the configuration.
+    pub files: &'r [(String, String)],
+    pub names: &'r Names,
+}
+
+impl Repo<'_> {
+    fn has(&self, at: &str) -> bool {
+        let fits = |rel: &str| rel == at || (at.ends_with('/') && rel.starts_with(at));
+        self.files.iter().any(|(rel, _)| fits(rel)) || self.p.files.iter().any(|f| fits(&f.rel))
+    }
+
+    /// The file or folder a `resource` of the file `rel` stands for.
+    fn place(&self, rel: &str, dir: &str) -> Option<String> {
+        if let Some(inner) = dir.strip_prefix('@') {
+            // `@ShopBundle/Resources/config/routing.yml`
+            let (bundle, rest) = inner.split_once('/').unwrap_or((inner, ""));
+            let class = self.p.types.get(bundle)?.first()?;
+            let here = self.p.rel(class.file);
+            let above = here.rsplit_once('/').map_or("", |(dir, _)| dir);
+            // The class of the bundle may stand in a folder `src`.
+            return [here, above]
+                .iter()
+                .map(|from| leads_to(from, rest))
+                .find(|at| self.has(at));
+        }
+        if dir.contains('\\') && !dir.contains('/') {
+            let name = dir.rsplit('\\').next().unwrap_or(dir);
+            let class = self.p.decl(name, 0)?;
+            return Some(self.p.rel(class.file).to_owned());
+        }
+        Some(leads_to(rel, dir))
+    }
+}
+
+/// The ending of the files a pattern is for: `routes/*.yml`.
+fn ending(dir: &str) -> Option<&str> {
+    let (_, last) = dir.rsplit_once('/').unwrap_or(("", dir));
+    let (_, ext) = last.rsplit_once('.').filter(|_| last.contains('*'))?;
+    Some(ext)
+}
+
+/// Read the files one entry leads to, or keep what is around a folder of code.
+pub(super) fn taken(repo: &Repo<'_>, front: Front, dir: &str, out: &mut Listing) {
+    if repo.files.iter().any(|(rel, _)| *rel == front.at) {
+        configured(repo, &front, out);
+        return;
+    }
+    let kinds: &[&str] = match ending(dir) {
+        Some(ext) if ext.starts_with('{') => &["yaml", "yml", "xml"],
+        Some("yaml") => &["yaml"],
+        Some("yml") => &["yml"],
+        Some("xml") => &["xml"],
+        _ => {
+            out.fronts.push(front);
+            return;
+        }
+    };
+    for (rel, _) in repo.files {
+        let ext = rel.rsplit('.').next().unwrap_or("");
+        let Some(rest) = rel.strip_prefix(&front.at) else {
+            continue;
+        };
+        // `*.yaml` are the files of one folder, `*/*.yaml` those below it.
+        let near = !rest.contains('/') || dir.matches('*').count() > 1;
+        if near && kinds.contains(&ext) && !out.open.contains(rel) {
+            let one = Front {
+                at: rel.clone(),
+                ..front.clone()
+            };
+            configured(repo, &one, out);
+        }
+    }
 }
 
 fn texts(v: Option<&Yaml>) -> Vec<String> {
     match v {
         Some(Yaml::String(s)) => vec![s.clone()],
-        Some(Yaml::Sequence(all)) => all.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
-        Some(Yaml::Mapping(all)) => all.values().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
+        Some(Yaml::Sequence(all)) => all
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        Some(Yaml::Mapping(all)) => all
+            .values()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -638,66 +964,178 @@ fn paths(v: Option<&Yaml>) -> Paths {
 
 fn pairs(v: Option<&Yaml>) -> Vec<(String, String)> {
     let all = v.and_then(Yaml::as_mapping).into_iter().flatten();
-    all.filter_map(|(k, v)| Some((k.as_str()?.to_owned(), v.as_str()?.to_owned()))).collect()
+    all.filter_map(|(k, v)| Some((k.as_str()?.to_owned(), v.as_str()?.to_owned())))
+        .collect()
 }
 
 /// Read one file of routes and the files it leads to.
-pub(super) fn configured(files: &[(String, String)], names: &Names, front: &Front, out: &mut Listing, depth: u8) {
-    let Some((rel, text)) = files.iter().find(|(rel, _)| *rel == front.at) else {
+pub(super) fn configured(repo: &Repo<'_>, front: &Front, out: &mut Listing) {
+    let Some((rel, text)) = repo.files.iter().find(|(rel, _)| *rel == front.at) else {
         return;
     };
-    if let Ok(Yaml::Mapping(all)) = serde_yaml::from_str::<Yaml>(text) {
-        entries(files, names, front, (rel, text, &all), out, depth);
-    }
+    let (all, lines) = if rel.ends_with(".xml") {
+        xml::routes(text)
+    } else {
+        let (all, unread) = parted(text);
+        for line in unread {
+            out.unread.push((rel.clone(), line));
+        }
+        (all, HashMap::new())
+    };
+    let line = |name: &str| {
+        let written = |l: &str| l.trim().trim_end_matches(':').trim_matches(['\'', '"']) == name;
+        let at = || text.lines().position(written);
+        let known = lines.get(name).copied();
+        known.unwrap_or_else(|| at().map_or(1, |i| i as u32 + 1))
+    };
+    out.reached.insert(rel.clone());
+    out.open.push(rel.clone());
+    entries(repo, front, (rel, &line, &all), out);
+    out.open.pop();
 }
 
+/// Symfony reads `{ name: -, of: a::b }`, where YAML wants quotes.
+fn quoted(line: &str) -> String {
+    let (Some(open), Some(close)) = (line.find('{'), line.rfind('}')) else {
+        return line.to_owned();
+    };
+    if open > close || line.contains(['"', '\'']) || !line[..open].trim_end().ends_with(':') {
+        return line.to_owned();
+    }
+    let one = |part: &str| {
+        let Some((key, value)) = part.split_once(": ") else {
+            return part.to_owned();
+        };
+        let value = value.trim();
+        let odd = value == "-" || value.starts_with(['%', '@']) || value.contains(':');
+        if odd && !value.contains(['{', '[']) {
+            format!("{key}: '{value}' ")
+        } else {
+            part.to_owned()
+        }
+    };
+    let parts: Vec<String> = line[open + 1..close].split(',').map(one).collect();
+    let (before, after) = (&line[..=open], &line[close..]);
+    format!("{before}{}{after}", parts.join(","))
+}
+
+/// The entries of a file. One that is not well formed does not hide the others;
+/// the lines of those are given too.
+fn parted(text: &str) -> (serde_yaml::Mapping, Vec<u32>) {
+    match serde_yaml::from_str::<Yaml>(text) {
+        Ok(Yaml::Mapping(all)) => return (all, Vec::new()),
+        Ok(_) => return (serde_yaml::Mapping::new(), Vec::new()),
+        Err(_) => {}
+    }
+    let mut parts: Vec<(u32, String)> = Vec::new();
+    for (i, line) in text.lines().map(quoted).enumerate() {
+        let opens = line.starts_with(|c: char| !c.is_whitespace() && c != '#' && c != '}');
+        if opens || parts.is_empty() {
+            parts.push((i as u32 + 1, String::new()));
+        }
+        if let Some((_, part)) = parts.last_mut() {
+            part.push_str(&line);
+            part.push('\n');
+        }
+    }
+    let whole: String = parts.iter().map(|(_, part)| part.as_str()).collect();
+    if let Ok(Yaml::Mapping(all)) = serde_yaml::from_str::<Yaml>(&whole) {
+        return (all, Vec::new());
+    }
+    let mut all = serde_yaml::Mapping::new();
+    let mut unread = Vec::new();
+    for (line, part) in parts {
+        match serde_yaml::from_str::<Yaml>(&part) {
+            Ok(Yaml::Mapping(one)) => all.extend(one),
+            Ok(_) => {}
+            Err(_) => unread.push(line),
+        }
+    }
+    (all, unread)
+}
+
+/// Text that several files of a configuration give as a list or with `|`.
+fn verbs(v: Option<&Yaml>) -> Vec<String> {
+    let all = texts(v);
+    let one = |m: &String| -> Vec<String> {
+        m.split(['|', ',', ' '])
+            .filter(|m| !m.is_empty())
+            .map(str::to_uppercase)
+            .collect()
+    };
+    all.iter().flat_map(one).collect()
+}
+
+/// Tells the line an entry stands in.
+type LineOf<'l> = &'l dyn Fn(&str) -> u32;
+
 fn entries(
-    files: &[(String, String)],
-    names: &Names,
+    repo: &Repo<'_>,
     front: &Front,
-    (rel, text, all): (&str, &str, &serde_yaml::Mapping),
+    (rel, line_of, all): (&str, LineOf<'_>, &serde_yaml::Mapping),
     out: &mut Listing,
-    depth: u8,
 ) {
     for (name, v) in all {
         let name = name.as_str().unwrap_or("");
-        if let (true, Some(inner)) = (name.starts_with("when@"), v.as_mapping()) {
-            entries(files, names, front, (rel, text, inner), out, depth);
+        if matches!(name, "when@dev" | "when@test") {
             continue;
         }
-        let line = text
-            .lines()
-            .position(|l| l.trim().trim_end_matches(':').trim_matches(['\'', '"']) == name)
-            .map_or(1, |i| i as u32 + 1);
+        if let (true, Some(inner)) = (name.starts_with("when@"), v.as_mapping()) {
+            entries(repo, front, (rel, line_of, inner), out);
+            continue;
+        }
+        let line = line_of(name);
         let hints = pairs(v.get("requirements"));
         if let Some(resource) = v.get("resource") {
             let Some(dir) = resource.as_str().or_else(|| resource.get("path")?.as_str()) else {
                 continue;
             };
-            if dir.starts_with('@') {
-                out.looks.push((rel.to_owned(), line, dir.to_owned()));
+            if dir == CONTROLLERS {
                 continue;
             }
-            if dir == CONTROLLERS || depth > 8 {
+            let kind = v.get("type").and_then(Yaml::as_str).unwrap_or("");
+            // Routes that a library makes of the names of methods or classes.
+            let made = kind == "rest" || kind.contains("resource");
+            let Some(at) = repo.place(rel, dir).filter(|_| !made) else {
+                let mark = if dir.starts_with('@') { "" } else { "@" };
+                let first = dir.lines().next().unwrap_or("");
+                let text = format!("{mark}{first} {kind}");
+                out.looks
+                    .push((rel.to_owned(), line, text.trim().to_owned()));
                 continue;
-            }
+            };
             let inner = Front {
-                at: leads_to(rel, dir),
+                at,
                 prefixes: paths(v.get("prefix")),
                 hosts: paths(v.get("host")),
                 hints,
                 bare_root: v.get("trailing_slash_on_root").and_then(Yaml::as_bool) == Some(false),
+                names: v
+                    .get("name_prefix")
+                    .and_then(Yaml::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
             };
             let inner = inner.inside(front);
-            if files.iter().any(|(rel, _)| *rel == inner.at) {
-                configured(files, names, &inner, out, depth + 1);
+            if out.open.contains(&inner.at) || out.open.len() > 12 {
+                out.looks.push((rel.to_owned(), line, dir.to_owned()));
+                continue;
+            }
+            if kind == "api_platform" {
+                out.platform.push(inner);
             } else {
-                out.fronts.push(inner);
+                taken(repo, inner, dir, out);
             }
             continue;
         }
-        let defaults = v.get("defaults").and_then(Yaml::as_mapping).into_iter().flatten();
-        let mut free: Vec<String> = defaults.filter_map(|(k, _)| k.as_str().map(str::to_owned)).collect();
+        let defaults = v
+            .get("defaults")
+            .and_then(Yaml::as_mapping)
+            .into_iter()
+            .flatten();
+        let mut free: Vec<String> = defaults
+            .filter_map(|(k, _)| k.as_str().map(str::to_owned))
+            .collect();
         for (option, name) in [("format", "_format"), ("locale", "_locale")] {
             free.extend(v.get(option).map(|_| name.to_owned()));
         }
@@ -717,16 +1155,16 @@ fn entries(
         } else {
             None
         };
-        let methods: Vec<String> = texts(v.get("methods"))
-            .iter()
-            .flat_map(|m| m.split('|').map(|m| m.trim().to_uppercase()).collect::<Vec<_>>())
-            .collect();
+        let mut methods = verbs(v.get("methods"));
+        // The way of the first versions.
+        methods.extend(verbs(v.get("requirements").and_then(|r| r.get("_method"))));
         let mut hints = hints;
         hints.extend(front.hints.iter().cloned());
         let own_hosts = paths(v.get("host"));
-        for (lang, whole) in front.around(&paths(v.get("path"))) {
+        let stated = v.get("path").or_else(|| v.get("pattern"));
+        for (lang, whole) in front.around(&paths(stated)) {
             let hosts = front.hosts(&own_hosts, lang.as_deref());
-            for path in names.finished(&whole, &hints, &free) {
+            for path in repo.names.finished(&whole, &hints, &free) {
                 out.routes.extend(hosts.iter().map(|host| Listed {
                     file: rel.to_owned(),
                     path: path.clone(),
@@ -777,7 +1215,9 @@ impl Security {
         for one in rules.into_iter().flatten() {
             let roles = texts(one.get("roles").or_else(|| one.get("role")));
             let open = roles.is_empty()
-                || roles.iter().any(|r| r == "PUBLIC_ACCESS" || r == "IS_AUTHENTICATED_ANONYMOUSLY");
+                || roles
+                    .iter()
+                    .any(|r| r == "PUBLIC_ACCESS" || r == "IS_AUTHENTICATED_ANONYMOUSLY");
             if let Some(path) = one.get("path").and_then(Yaml::as_str) {
                 out.access.push((path.to_owned(), !open));
             }
@@ -787,7 +1227,11 @@ impl Security {
 
     /// `stated` when the code of the action already asks for a login.
     pub fn login(&self, path: &str, stated: bool) -> Login {
-        let ruled = self.access.iter().find(|(p, _)| fits(p, path)).map(|(_, needs)| *needs);
+        let ruled = self
+            .access
+            .iter()
+            .find(|(p, _)| fits(p, path))
+            .map(|(_, needs)| *needs);
         if !stated && ruled != Some(true) {
             return Login::No;
         }
@@ -808,7 +1252,9 @@ fn fits(pattern: &str, path: &str) -> bool {
             let (head, tail) = (&rest[..open], &rest[close + 1..]);
             let inner = rest[open + 1..close].trim_start_matches("?:");
             let sign = if anchored { "^" } else { "" };
-            return inner.split('|').any(|one| fits(&format!("{sign}{head}{one}{tail}"), path));
+            return inner
+                .split('|')
+                .any(|one| fits(&format!("{sign}{head}{one}{tail}"), path));
         }
     }
     let whole = rest.ends_with('$');
@@ -850,7 +1296,8 @@ mod tests {
                 "controllers:\n  resource: ../src/Controller/\n  type: attribute\n  prefix: /api\n\
                  blog:\n  path: /blog/{page}\n  controller: App\\Controller\\Blog::list\n  methods: GET|HEAD\n\
                  more:\n  resource: more/desk.yaml\n  prefix: {en: /desk, nl: /balie}\n\
-                 when@dev:\n  errors:\n    resource: '@SomeBundle/routes.xml'\n"
+                 when@prod:\n  errors:\n    resource: '@SomeBundle/routes.xml'\n\
+                 when@dev:\n  tools:\n    path: /_tools\n    controller: Tools::all\n"
                     .to_owned(),
             ),
             (
@@ -863,8 +1310,17 @@ mod tests {
         let mut names = Names::default();
         names.read("parameters:\n  kinds: open|shut\n");
         let mut out = Listing::default();
-        let root = Front { at: "config/routes.yaml".to_owned(), ..Front::default() };
-        configured(&files, &names, &root, &mut out, 0);
+        let root = Front {
+            at: "config/routes.yaml".to_owned(),
+            ..Front::default()
+        };
+        let p = Program::default();
+        let repo = Repo {
+            p: &p,
+            files: &files,
+            names: &names,
+        };
+        configured(&repo, &root, &mut out);
         assert_eq!(out.fronts[0].at, "src/Controller/");
         assert_eq!(out.fronts[0].prefixes, [(None, "/api".to_owned())]);
         assert_eq!(out.routes[0].path, "/blog/{page}");
@@ -882,7 +1338,14 @@ mod tests {
                 "/balie/{kind:open|shut}",
             ]
         );
-        assert_eq!(out.looks, [("config/routes.yaml".to_owned(), 13, "@SomeBundle/routes.xml".to_owned())]);
+        assert_eq!(
+            out.looks,
+            [(
+                "config/routes.yaml".to_owned(),
+                13,
+                "@SomeBundle/routes.xml".to_owned()
+            )]
+        );
     }
 
     #[test]
@@ -891,7 +1354,10 @@ mod tests {
             "security:\n  firewalls:\n    api:\n      pattern: ^/api\n      jwt: ~\n  access_control:\n    - { path: ^/api/(login|docs), roles: PUBLIC_ACCESS }\n    - { path: ^/api, roles: ROLE_USER }\n",
         );
         assert_eq!(all.login("/api/login", false), Login::No);
-        assert_eq!(all.login("/api/users", false), Login::Needs(vec![Scheme::Bearer]));
+        assert_eq!(
+            all.login("/api/users", false),
+            Login::Needs(vec![Scheme::Bearer])
+        );
         assert_eq!(all.login("/", false), Login::No);
         assert_eq!(all.login("/", true), Login::Unclear);
     }

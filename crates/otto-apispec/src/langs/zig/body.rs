@@ -61,7 +61,12 @@ fn outgoing(x: &X) -> bool {
 
 fn mime_of(s: &Scan<'_, '_>, x: &X) -> Option<String> {
     if let Some(t) = s.text(x) {
-        let short = t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        let short = t
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         return short.contains('/').then_some(short);
     }
     let known = match last_of(x).to_ascii_uppercase().as_str() {
@@ -96,7 +101,9 @@ fn source_call(s: &Scan<'_, '_>, x: &X) -> Option<X> {
     match &x.e {
         E::Call(..) => Some(x),
         E::Bin(_, a, _) => source_call(s, a),
-        E::Dot(Some(base), name, _) if matches!(&**name, "value" | "items" | "*") => source_call(s, base),
+        E::Dot(Some(base), name, _) if matches!(&**name, "value" | "items" | "*") => {
+            source_call(s, base)
+        }
         E::Branch(head, _) => head.as_ref().and_then(|h| source_call(s, h)),
         _ => None,
     }
@@ -136,7 +143,9 @@ fn uploaded(s: &Scan<'_, '_>, call: &X) -> bool {
     let mut named = false;
     let (mut used, mut measured) = (0, 0);
     walk_all(&s.code(), &mut |x| {
-        let E::Dot(Some(on), name, _) = &x.e else { return };
+        let E::Dot(Some(on), name, _) = &x.e else {
+            return;
+        };
         match &**name {
             "filename" => named |= from(on),
             "value" if from(on) => used += 1,
@@ -170,7 +179,10 @@ pub(super) fn shown(sink: &mut Sink<'_>, ty: &Ty, file: u32) -> Option<(&'static
 
 impl ZigBody {
     fn named(&self, s: &mut Scan<'_, '_>, name: &str, ty: Option<&Ty>) {
-        let sends = s.methods.iter().any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"));
+        let sends = s
+            .methods
+            .iter()
+            .any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"));
         if s.fw == "jetzig" {
             if !sends {
                 s.param(Place::Query, name, ty, false);
@@ -272,7 +284,8 @@ impl ZigBody {
                 match (what, key) {
                     ("param", Some(name)) => s.param(Place::Path, &name, ty.as_ref(), true),
                     ("get", Some(_)) => {
-                        let (from, on) = (from.clone().unwrap_or_else(|| Rc::clone(x)), Rc::clone(on));
+                        let (from, on) =
+                            (from.clone().unwrap_or_else(|| Rc::clone(x)), Rc::clone(on));
                         let inner = inner.to_vec();
                         return self.get(s, &from, &on, &inner, ty.as_ref());
                     }
@@ -300,7 +313,10 @@ impl ZigBody {
             (Some(_), "formData") => s.take(FORM, model::unknown_schema()),
             (Some(_), "multiFormData") => s.take(MULTIPART, model::unknown_schema()),
             (Some(_), "expectParams") => {
-                let sends = s.methods.iter().any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"));
+                let sends = s
+                    .methods
+                    .iter()
+                    .any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH"));
                 if !sends {
                     self.query(s, args);
                 } else if let Some(ty) = target(s, args) {
@@ -411,7 +427,8 @@ impl ZigBody {
             return;
         };
         let first = args.first().map(|a| &a.v);
-        let status = |s: &Scan<'_, '_>, i: usize| args.get(i).map(|a| s.statuses(&a.v)).unwrap_or_default();
+        let status =
+            |s: &Scan<'_, '_>, i: usize| args.get(i).map(|a| s.statuses(&a.v)).unwrap_or_default();
         match name {
             "json" if args.len() > 1 || outgoing(on) => {
                 self.sent.set(true);
@@ -548,7 +565,11 @@ impl ZigBody {
                         s.answer(code, Some(HTML), Some(text()));
                     }
                     if takes("json") {
-                        let none = if self.before { refused() } else { json!({"type": "object"}) };
+                        let none = if self.before {
+                            refused()
+                        } else {
+                            json!({"type": "object"})
+                        };
                         let schema = data.clone().unwrap_or(none);
                         s.answer(code, Some(JSON), Some(schema));
                     }
@@ -643,7 +664,9 @@ impl Body for ZigBody {
                     self.answers(s, x);
                 }
             }
-            E::Dot(Some(base), name, _) if &**name == "body" && s.fw == "zap" && !outgoing(base) => {
+            E::Dot(Some(base), name, _)
+                if &**name == "body" && s.fw == "zap" && !outgoing(base) =>
+            {
                 raw(s);
             }
             E::Assign(to, v) => {
@@ -686,8 +709,19 @@ impl Body for ZigBody {
             return (&**name == "len").then(|| json!({"type": "integer"}));
         }
         let (on, name, _, args) = called(x)?;
-        let made = source_call(s, on?).as_ref().map(last_of).unwrap_or_default();
-        let asked = ["query", "queryParams", "formData", "multiFormData", "cookies", "params"].contains(&&*made);
+        let made = source_call(s, on?)
+            .as_ref()
+            .map(last_of)
+            .unwrap_or_default();
+        let asked = [
+            "query",
+            "queryParams",
+            "formData",
+            "multiFormData",
+            "cookies",
+            "params",
+        ]
+        .contains(&&*made);
         match name {
             "getT" if asked => worded(args),
             "get" if asked && made != "params" => Some(text()),
@@ -699,13 +733,20 @@ impl Body for ZigBody {
         // `var lamps = try root.put("lamps", .array);` is filled later on.
         if let ("jetzig", E::Dot(None, kind, _)) = (s.fw, &x.e) {
             if matches!(&**kind, "array" | "object") {
-                let is_it = |v: &X| called(v).is_some_and(|c| c.3.last().is_some_and(|a| Rc::ptr_eq(&a.v, x)));
-                let var = s.l.vars.iter().find(|(_, (_, v))| v.as_ref().is_some_and(is_it));
+                let is_it = |v: &X| {
+                    called(v).is_some_and(|c| c.3.last().is_some_and(|a| Rc::ptr_eq(&a.v, x)))
+                };
+                let var =
+                    s.l.vars
+                        .iter()
+                        .find(|(_, (_, v))| v.as_ref().is_some_and(is_it));
                 let var = var.map(|(name, _)| Rc::clone(name));
-                return var.and_then(|v| s.written(&v)).unwrap_or_else(|| match &**kind {
-                    "array" => json!({"type": "array", "items": {}}),
-                    _ => json!({"type": "object"}),
-                });
+                return var
+                    .and_then(|v| s.written(&v))
+                    .unwrap_or_else(|| match &**kind {
+                        "array" => json!({"type": "array", "items": {}}),
+                        _ => json!({"type": "object"}),
+                    });
             }
         }
         s.schema(x)
@@ -717,7 +758,9 @@ impl Body for ZigBody {
 
     fn arm_methods(&self, _: &Scan<'_, '_>, head: Option<&X>, pat: &Toks) -> Vec<String> {
         let on = |x: &X| matches!(last_of(x).as_str(), "method" | "methodAsEnum");
-        if !(head.is_some_and(on) || pat.iter().any(|t| t.is("method"))) || pat.iter().any(|t| t.is("!=")) {
+        if !(head.is_some_and(on) || pat.iter().any(|t| t.is("method")))
+            || pat.iter().any(|t| t.is("!="))
+        {
             return Vec::new();
         }
         pat.iter()

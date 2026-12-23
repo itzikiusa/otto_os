@@ -30,10 +30,11 @@ fn slot_of(place: &str) -> Option<Slot> {
 }
 
 fn given_of(val: &Val) -> Given {
-    val.as_call().map_or_else(Given::default, |(_, args, named)| Given {
-        args: args.to_vec(),
-        named: named.to_vec(),
-    })
+    val.as_call()
+        .map_or_else(Given::default, |(_, args, named)| Given {
+            args: args.to_vec(),
+            named: named.to_vec(),
+        })
 }
 
 impl Py {
@@ -44,7 +45,10 @@ impl Py {
             Val::Map(map) if map.get("%parser").is_none() => {
                 // A schema that is written out
                 let plain = val.entry("%fields").is_none() && val.entry("%list").is_none();
-                if plain && (val.entry("type").and_then(|t| t.as_str()).is_some() || val.entry("$ref").is_some()) {
+                if plain
+                    && (val.entry("type").and_then(|t| t.as_str()).is_some()
+                        || val.entry("$ref").is_some())
+                {
                     if let Some(json) = val.to_json() {
                         return json;
                     }
@@ -52,7 +56,10 @@ impl Py {
                 self.table_of_fields(val)
             }
             Val::List(items) => {
-                let one = items.borrow().first().map_or_else(unknown_schema, |v| self.stated_schema(v));
+                let one = items
+                    .borrow()
+                    .first()
+                    .map_or_else(unknown_schema, |v| self.stated_schema(v));
                 json!({"type": "array", "items": one})
             }
             Val::Inst(_) => self.schema_of(val),
@@ -60,8 +67,14 @@ impl Py {
                 // inline_serializer(name, fields, many=...)
                 let given = given_of(val);
                 let made = Val::map(vec![
-                    ("%name".to_owned(), given.get(0, "name").unwrap_or(Val::Nothing)),
-                    ("%fields".to_owned(), given.get(1, "fields").unwrap_or(Val::Nothing)),
+                    (
+                        "%name".to_owned(),
+                        given.get(0, "name").unwrap_or(Val::Nothing),
+                    ),
+                    (
+                        "%fields".to_owned(),
+                        given.get(1, "fields").unwrap_or(Val::Nothing),
+                    ),
                 ]);
                 let one = self.table_of_fields(&made);
                 if given.flag("many") == Some(true) {
@@ -73,7 +86,9 @@ impl Py {
             Val::Sym(_) if called(val).is_some_and(|(p, n)| p == "drf_yasg" && n == "Schema") => {
                 self.stated_schema(&self.yasg(val))
             }
-            Val::Sym(_) if val.ext_name().is_some() && open_type(val).is_some() => open_type(val).unwrap_or_else(unknown_schema),
+            Val::Sym(_) if val.ext_name().is_some() && open_type(val).is_some() => {
+                open_type(val).unwrap_or_else(unknown_schema)
+            }
             Val::Class(_) | Val::Sym(_) => {
                 let schema = self.type_schema(val, &self.module_at(0).scope);
                 if is_unknown_schema(&schema) {
@@ -104,7 +119,11 @@ impl Py {
                 }
                 self.note(|r| {
                     // The other fields travel in the same form.
-                    if let Some(at) = r.bodies.iter().position(|b| b.mime == "application/x-www-form-urlencoded") {
+                    if let Some(at) = r
+                        .bodies
+                        .iter()
+                        .position(|b| b.mime == "application/x-www-form-urlencoded")
+                    {
                         let other = r.bodies.remove(at);
                         whole = merged(&other.schema, &whole);
                     }
@@ -112,7 +131,11 @@ impl Py {
                 });
             }
             Slot::Form => self.note(|r| {
-                if let Some(known) = r.bodies.iter_mut().find(|b| b.mime == "multipart/form-data") {
+                if let Some(known) = r
+                    .bodies
+                    .iter_mut()
+                    .find(|b| b.mime == "multipart/form-data")
+                {
                     known.schema = merged(&known.schema, &schema);
                 } else {
                     r.body(mime.unwrap_or("application/x-www-form-urlencoded"), schema);
@@ -125,7 +148,11 @@ impl Py {
     /// Values the decorators hand to the function.
     fn hand_over(&self, name: Option<&str>, val: Val) {
         let mut shared = self.shared.borrow_mut();
-        let key = if name.is_some() { "local:%named" } else { "local:%args" };
+        let key = if name.is_some() {
+            "local:%named"
+        } else {
+            "local:%args"
+        };
         let entry = shared.entry(key.to_owned()).or_insert_with(|| {
             if name.is_some() {
                 Val::map(Vec::new())
@@ -150,13 +177,20 @@ impl Py {
         };
         let params = self.params_of(&func.nd);
         for (name, val) in named.entries() {
-            if params.iter().any(|p| p.name == name) && !given.named.iter().any(|(n, _)| *n == name) {
+            if params.iter().any(|p| p.name == name) && !given.named.iter().any(|(n, _)| *n == name)
+            {
                 given.named.push((name, val));
             }
         }
     }
 
-    pub fn read_marks(&self, func: &Rc<Func>, class: Option<(&Rc<Class>, &str)>, way: &mut Way, info: &mut Info) {
+    pub fn read_marks(
+        &self,
+        func: &Rc<Func>,
+        class: Option<(&Rc<Class>, &str)>,
+        way: &mut Way,
+        info: &mut Info,
+    ) {
         if let Some((class, action)) = class {
             self.read_class_marks(class, action, info);
         }
@@ -205,7 +239,10 @@ impl Py {
         let given = given_of(dec);
         match (pkg.as_str(), word.as_str()) {
             ("webargs" | "flask_apispec", "use_args" | "use_kwargs") => {
-                let what = given.get(0, "argmap").or_else(|| given.name("args")).unwrap_or(Val::Nothing);
+                let what = given
+                    .get(0, "argmap")
+                    .or_else(|| given.name("args"))
+                    .unwrap_or(Val::Nothing);
                 let val = self.webargs(&what, &given);
                 let own = matches!(what, Val::Map(_)) && what.entry("%fields").is_none();
                 if word == "use_args" {
@@ -214,7 +251,9 @@ impl Py {
                 } else if own {
                     // The function takes the names of the table, not those sent.
                     for (name, field) in what.entries() {
-                        let schema = self.field_schema(&field).map_or_else(unknown_schema, |(s, _)| s);
+                        let schema = self
+                            .field_schema(&field)
+                            .map_or_else(unknown_schema, |(s, _)| s);
                         self.hand_over(Some(&name), Val::shaped(schema));
                     }
                 } else {
@@ -223,28 +262,45 @@ impl Py {
                     }
                 }
             }
-            ("flask_restful" | "flask_restx" | "flask_apispec", "marshal_with" | "marshal_list_with") => {
+            (
+                "flask_restful" | "flask_restx" | "flask_apispec",
+                "marshal_with" | "marshal_list_with",
+            ) => {
                 self.marshal(&word, &given, info);
             }
             ("drf_spectacular" | "drf_yasg", _) => self.document(dec, info),
-            ("sanic_ext" | "sanic_openapi", "validate") | ("spectree", "validate") | ("flask_pydantic", "validate") => {
+            ("sanic_ext" | "sanic_openapi", "validate")
+            | ("spectree", "validate")
+            | ("flask_pydantic", "validate") => {
                 self.checked_by_models(&pkg, &given, func, info);
             }
             ("sanic_ext" | "sanic_openapi", _) => self.sanic_mark(&word, &given, info),
             ("quart_schema", _) => {
-                let Some(model) = given.args.first() else { return };
+                let Some(model) = given.args.first() else {
+                    return;
+                };
                 let schema = self.stated_schema(model);
                 match word.as_str() {
                     "validate_request" => {
-                        let form = given.name("source").is_some_and(|s| s.words().to_lowercase().contains("form"));
+                        let form = given
+                            .name("source")
+                            .is_some_and(|s| s.words().to_lowercase().contains("form"));
                         self.takes(if form { "form" } else { "json" }, schema, None, true);
-                        self.hand_over(Some("data"), self.value_of_type(model, &self.module_at(0).scope));
+                        self.hand_over(
+                            Some("data"),
+                            self.value_of_type(model, &self.module_at(0).scope),
+                        );
                     }
                     "validate_querystring" => {
                         self.takes("query", schema, None, true);
-                        self.hand_over(Some("query_args"), self.value_of_type(model, &self.module_at(0).scope));
+                        self.hand_over(
+                            Some("query_args"),
+                            self.value_of_type(model, &self.module_at(0).scope),
+                        );
                     }
-                    "validate_headers" => self.takes("headers", dashed(&self.settled(&schema)), None, true),
+                    "validate_headers" => {
+                        self.takes("headers", dashed(&self.settled(&schema)), None, true)
+                    }
                     "validate_response" | "document_response" => {
                         let status = given.args.get(1).and_then(Val::as_int).unwrap_or(200);
                         info.reply(Some(status), Some(JSON), Some(schema));
@@ -262,10 +318,17 @@ impl Py {
                                 info.say(key, &val);
                             }
                         }
-                        for one in given.name("parameters").map(|p| p.items()).unwrap_or_default() {
+                        for one in given
+                            .name("parameters")
+                            .map(|p| p.items())
+                            .unwrap_or_default()
+                        {
                             self.written_param(&one);
                         }
-                        self.answers_by_status(&given.name("responses").unwrap_or(Val::Nothing), info);
+                        self.answers_by_status(
+                            &given.name("responses").unwrap_or(Val::Nothing),
+                            info,
+                        );
                         return;
                     }
                     "response_schema" => {
@@ -276,7 +339,11 @@ impl Py {
                     }
                     "request_schema" | "use_kwargs" => given
                         .get(1, "location")
-                        .or_else(|| given.name("locations").and_then(|l| l.items().first().cloned()))
+                        .or_else(|| {
+                            given
+                                .name("locations")
+                                .and_then(|l| l.items().first().cloned())
+                        })
                         .and_then(|l| l.as_str())
                         .unwrap_or_else(|| "json".to_owned()),
                     "json_schema" => "json".to_owned(),
@@ -316,7 +383,14 @@ impl Py {
     }
 
     /// Note a value of the request together with its description.
-    fn described(&self, slot: Slot, name: &str, schema: Value, required: bool, text: Option<String>) {
+    fn described(
+        &self,
+        slot: Slot,
+        name: &str,
+        schema: Value,
+        required: bool,
+        text: Option<String>,
+    ) {
         self.note(|r| {
             r.read(slot, name, schema, required);
             r.describe(slot, name, text);
@@ -327,7 +401,11 @@ impl Py {
     pub fn webargs(&self, what: &Val, given: &Given) -> Val {
         let place = given
             .name("location")
-            .or_else(|| given.name("locations").and_then(|l| l.items().first().cloned()))
+            .or_else(|| {
+                given
+                    .name("locations")
+                    .and_then(|l| l.items().first().cloned())
+            })
             .and_then(|l| l.as_str())
             .unwrap_or_else(|| "json".to_owned());
         let schema = self.stated_schema(what);
@@ -336,7 +414,10 @@ impl Py {
     }
 
     fn marshal(&self, word: &str, given: &Given, info: &mut Info) {
-        let Some(what) = given.get(0, "fields").or_else(|| given.args.first().cloned()) else {
+        let Some(what) = given
+            .get(0, "fields")
+            .or_else(|| given.args.first().cloned())
+        else {
             return;
         };
         let mut schema = self.stated_schema(&what);
@@ -373,10 +454,18 @@ impl Py {
         match (framework, word.as_str()) {
             ("flask-smorest", "arguments") => {
                 let what = given.get(0, "schema").unwrap_or(Val::Nothing);
-                let place = given.get(1, "location").and_then(|l| l.as_str()).unwrap_or_else(|| "json".to_owned());
+                let place = given
+                    .get(1, "location")
+                    .and_then(|l| l.as_str())
+                    .unwrap_or_else(|| "json".to_owned());
                 let mime = given.name("content_type").and_then(|c| c.as_str());
                 let schema = self.stated_schema(&what);
-                self.takes(&place, schema.clone(), mime.as_deref(), given.flag("required") != Some(false));
+                self.takes(
+                    &place,
+                    schema.clone(),
+                    mime.as_deref(),
+                    given.flag("required") != Some(false),
+                );
                 let val = Val::shaped(schema.clone());
                 if given.flag("as_kwargs") == Some(true) {
                     for (name, val) in self.fields_of(&val) {
@@ -389,7 +478,10 @@ impl Py {
                 info.reply(Some(422), mime.as_deref(), body);
             }
             ("flask-smorest", "response") => {
-                let status = first.as_ref().and_then(super::replies::status_of).unwrap_or(200);
+                let status = first
+                    .as_ref()
+                    .and_then(super::replies::status_of)
+                    .unwrap_or(200);
                 info.status = status;
                 match given.get(1, "schema").filter(|s| !s.is_nothing()) {
                     Some(what) => {
@@ -402,7 +494,10 @@ impl Py {
             }
             ("flask-smorest", "alt_response") => {
                 let status = first.as_ref().and_then(super::replies::status_of);
-                let schema = given.name("schema").filter(|s| !s.is_nothing()).map(|s| self.stated_schema(&s));
+                let schema = given
+                    .name("schema")
+                    .filter(|s| !s.is_nothing())
+                    .map(|s| self.stated_schema(&s));
                 let (mime, body) = super::replies::error_body("smorest", None);
                 match schema {
                     Some(schema) => info.reply(status, Some(JSON), Some(schema)),
@@ -411,24 +506,47 @@ impl Py {
             }
             ("flask-smorest", "paginate") => {
                 self.note(|r| {
-                    r.read(Slot::Query, "page", json!({"type": "integer", "minimum": 1, "default": 1}), false);
-                    r.read(Slot::Query, "page_size", json!({"type": "integer", "minimum": 1, "default": 10}), false);
+                    r.read(
+                        Slot::Query,
+                        "page",
+                        json!({"type": "integer", "minimum": 1, "default": 1}),
+                        false,
+                    );
+                    r.read(
+                        Slot::Query,
+                        "page_size",
+                        json!({"type": "integer", "minimum": 1, "default": 10}),
+                        false,
+                    );
                 });
                 self.hand_over(Some("pagination_parameters"), Val::opaque(None));
             }
             ("apiflask", "input") => {
                 let what = first.unwrap_or(Val::Nothing);
-                let place = given.get(1, "location").and_then(|l| l.as_str()).unwrap_or_else(|| "json".to_owned());
+                let place = given
+                    .get(1, "location")
+                    .and_then(|l| l.as_str())
+                    .unwrap_or_else(|| "json".to_owned());
                 let schema = self.stated_schema(&what);
-                let place = if place == "form_and_files" { "files".to_owned() } else { place };
+                let place = if place == "form_and_files" {
+                    "files".to_owned()
+                } else {
+                    place
+                };
                 self.takes(&place, schema.clone(), None, true);
-                let name = given.name("arg_name").and_then(|n| n.as_str()).unwrap_or_else(|| format!("{place}_data"));
+                let name = given
+                    .name("arg_name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or_else(|| format!("{place}_data"));
                 self.hand_over(Some(&name), Val::shaped(schema));
                 let (mime, body) = super::replies::error_body("apiflask:checked", None);
                 info.reply(Some(422), mime.as_deref(), body);
             }
             ("apiflask", "output") => {
-                let status = given.get(1, "status_code").and_then(|s| s.as_int()).unwrap_or(200);
+                let status = given
+                    .get(1, "status_code")
+                    .and_then(|s| s.as_int())
+                    .unwrap_or(200);
                 info.status = status;
                 if let Some(what) = first {
                     info.model = Some(self.stated_schema(&what));
@@ -457,17 +575,26 @@ impl Py {
             }
             (_, "response") => {
                 let status = first.as_ref().and_then(super::replies::status_of);
-                let schema = given.get(2, "model").filter(|m| !m.is_nothing()).map(|m| self.stated_schema(&m));
+                let schema = given
+                    .get(2, "model")
+                    .filter(|m| !m.is_nothing())
+                    .map(|m| self.stated_schema(&m));
                 info.reply(status, schema.as_ref().map(|_| JSON), schema);
             }
             (_, "param") => {
                 let Some(name) = first.and_then(|n| n.as_str()) else {
                     return;
                 };
-                let place = given.get(2, "_in").and_then(|p| p.as_str()).unwrap_or_else(|| "query".to_owned());
+                let place = given
+                    .get(2, "_in")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or_else(|| "query".to_owned());
                 let schema = given
                     .name("type")
-                    .and_then(|t| self.type_of_reader(&t).or_else(|| Some(json!({"type": t.as_str()?}))))
+                    .and_then(|t| {
+                        self.type_of_reader(&t)
+                            .or_else(|| Some(json!({"type": t.as_str()?})))
+                    })
                     .unwrap_or_else(string_schema);
                 // A parameter of the class may be one of its paths.
                 if let Some(slot) = slot_of(&place) {
@@ -497,17 +624,24 @@ impl Py {
         }
         for (key, val) in &entries {
             match key.as_str() {
-                "tags" | "summary" | "description" | "deprecated" | "operation_id" | "operationId" => info.say(key, val),
+                "tags" | "summary" | "description" | "deprecated" | "operation_id"
+                | "operationId" => info.say(key, val),
                 "id" => info.say("operation_id", val),
                 "params" => {
                     for (name, about) in val.entries() {
-                        let place = about.entry("in").and_then(|p| p.as_str()).unwrap_or_else(|| "query".to_owned());
+                        let place = about
+                            .entry("in")
+                            .and_then(|p| p.as_str())
+                            .unwrap_or_else(|| "query".to_owned());
                         let schema = about
                             .entry("type")
                             .and_then(|t| t.as_str())
                             .map_or_else(string_schema, |t| json!({ "type": t }));
-                        let required = about.entry("required").and_then(|r| r.as_bool()) == Some(true);
-                        let text = about.as_str().or_else(|| about.entry("description")?.as_str());
+                        let required =
+                            about.entry("required").and_then(|r| r.as_bool()) == Some(true);
+                        let text = about
+                            .as_str()
+                            .or_else(|| about.entry("description")?.as_str());
                         if let Some(slot) = slot_of(&place) {
                             self.described(slot, &name, schema, required, text);
                         }
@@ -584,7 +718,10 @@ impl Py {
         }
         for (key, val) in table.entries() {
             // (200, 'application/pdf') of drf-spectacular
-            let status = key.trim_matches(['(', '[']).get(..3).and_then(|s| s.parse::<i64>().ok());
+            let status = key
+                .trim_matches(['(', '['])
+                .get(..3)
+                .and_then(|s| s.parse::<i64>().ok());
             let said = key
                 .trim_end_matches([')', ']'])
                 .split_once(',')
@@ -598,20 +735,38 @@ impl Py {
                     .get(1)
                     .filter(|m| !m.is_nothing())
                     .map(|m| self.stated_schema(m)),
-                Val::Map(_) if val.entry("schema").is_some() => val.entry("schema").map(|s| self.stated_schema(&s)),
+                Val::Map(_) if val.entry("schema").is_some() => {
+                    val.entry("schema").map(|s| self.stated_schema(&s))
+                }
                 Val::Map(_) if val.entry("content").is_some() => val
                     .entry("content")
                     .and_then(|c| c.entries().first().map(|(_, e)| e.clone()))
                     .and_then(|e| e.entry("schema"))
                     .map(|s| self.stated_schema(&s)),
-                Val::Map(_) if val.entry("description").is_some() && val.entries().len() == 1 => None,
-                Val::Sym(_) if called(&val).is_some_and(|(_, n)| matches!(n.as_str(), "OpenApiResponse" | "Response")) => {
+                Val::Map(_) if val.entry("description").is_some() && val.entries().len() == 1 => {
+                    None
+                }
+                Val::Sym(_)
+                    if called(&val).is_some_and(|(_, n)| {
+                        matches!(n.as_str(), "OpenApiResponse" | "Response")
+                    }) =>
+                {
                     let given = given_of(&val);
                     // OpenApiResponse(response, description), openapi.Response(description, schema)
-                    let inner = given.name("response").or_else(|| given.name("schema")).or_else(|| {
-                        given.args.iter().take(2).find(|a| !matches!(a, Val::Str(_))).cloned()
-                    });
-                    inner.filter(|i| !i.is_nothing()).map(|i| self.stated_schema(&i))
+                    let inner = given
+                        .name("response")
+                        .or_else(|| given.name("schema"))
+                        .or_else(|| {
+                            given
+                                .args
+                                .iter()
+                                .take(2)
+                                .find(|a| !matches!(a, Val::Str(_)))
+                                .cloned()
+                        });
+                    inner
+                        .filter(|i| !i.is_nothing())
+                        .map(|i| self.stated_schema(&i))
                 }
                 other if other.words().contains("BINARY") => {
                     mime = said.as_deref().unwrap_or("application/octet-stream");
@@ -665,12 +820,24 @@ impl Py {
             }
         }
         if let Some(what) = given.name("query_serializer") {
-            self.takes("query", self.as_taken(|| self.stated_schema(&what)), None, true);
+            self.takes(
+                "query",
+                self.as_taken(|| self.stated_schema(&what)),
+                None,
+                true,
+            );
         }
-        let params = given.name("parameters").or_else(|| given.name("manual_parameters"));
+        let params = given
+            .name("parameters")
+            .or_else(|| given.name("manual_parameters"));
         for param in params.map(|p| p.items()).unwrap_or_default() {
             if matches!(param, Val::Class(_) | Val::Inst(_)) {
-                self.takes("query", self.as_taken(|| self.stated_schema(&param)), None, true);
+                self.takes(
+                    "query",
+                    self.as_taken(|| self.stated_schema(&param)),
+                    None,
+                    true,
+                );
                 continue;
             }
             let about = given_of(&param);
@@ -680,10 +847,18 @@ impl Py {
             // OpenApiParameter(name, type, location, required, description, enum)
             // openapi.Parameter(name, in_, description, required, schema, type)
             let old = called(&param).is_some_and(|(_, n)| n == "Parameter");
-            let part = |key: &str, new_at: usize, old_at: usize| about.get(if old { old_at } else { new_at }, key);
+            let part = |key: &str, new_at: usize, old_at: usize| {
+                about.get(if old { old_at } else { new_at }, key)
+            };
             // OpenApiParameter.QUERY, openapi.IN_QUERY
             let place = part(if old { "in_" } else { "location" }, 2, 1)
-                .map(|p| p.as_str().unwrap_or_else(|| last(&p.ext_name().map(|(_, n)| n).unwrap_or_default()).trim_start_matches("IN_").to_lowercase()))
+                .map(|p| {
+                    p.as_str().unwrap_or_else(|| {
+                        last(&p.ext_name().map(|(_, n)| n).unwrap_or_default())
+                            .trim_start_matches("IN_")
+                            .to_lowercase()
+                    })
+                })
                 .unwrap_or_else(|| "query".to_owned());
             let mut schema = part("type", 1, 5)
                 .or_else(|| about.name("schema"))
@@ -701,22 +876,36 @@ impl Py {
                 schema["items"] = self.stated_schema(&self.yasg(&items));
             }
             for key in ["pattern", "default"] {
-                if let Some(json) = about.name(key).and_then(|v| v.to_json()).filter(|v| !v.is_null()) {
+                if let Some(json) = about
+                    .name(key)
+                    .and_then(|v| v.to_json())
+                    .filter(|v| !v.is_null())
+                {
                     schema[key] = json;
                 }
             }
             if about.flag("many") == Some(true) {
                 schema = json!({"type": "array", "items": schema});
             }
-            let Some(slot) = slot_of(&place) else { continue };
+            let Some(slot) = slot_of(&place) else {
+                continue;
+            };
             let required = part("required", 3, 3).and_then(|r| r.as_bool()) == Some(true);
-            let text = part("description", 4, 2).and_then(|d| d.as_str()).filter(|t| !t.is_empty());
+            let text = part("description", 4, 2)
+                .and_then(|d| d.as_str())
+                .filter(|t| !t.is_empty());
             self.described(slot, &name, schema, required, text);
         }
         match given.name("responses") {
             Some(table @ Val::Map(_)) => self.answers_by_status(&table, info),
             Some(one) if !one.is_nothing() => {
-                let status = match self.shared.borrow().get("local:%action").and_then(Val::as_str).as_deref() {
+                let status = match self
+                    .shared
+                    .borrow()
+                    .get("local:%action")
+                    .and_then(Val::as_str)
+                    .as_deref()
+                {
                     Some("create") => 201,
                     _ => 200,
                 };
@@ -766,9 +955,18 @@ impl Py {
             ("headers", "headers"),
             ("cookies", "cookies"),
         ] {
-            if let Some(model) = given.name(key).filter(|m| !m.is_nothing() && m.as_bool().is_none()) {
-                let hand = given.name(&format!("{key}_argument")).and_then(|n| n.as_str());
-                found.push((place.to_owned(), model, hand.unwrap_or_else(|| default_name(pkg, key))));
+            if let Some(model) = given
+                .name(key)
+                .filter(|m| !m.is_nothing() && m.as_bool().is_none())
+            {
+                let hand = given
+                    .name(&format!("{key}_argument"))
+                    .and_then(|n| n.as_str());
+                found.push((
+                    place.to_owned(),
+                    model,
+                    hand.unwrap_or_else(|| default_name(pkg, key)),
+                ));
             }
         }
         if pkg != "sanic_ext" {
@@ -825,7 +1023,11 @@ impl Py {
                             for one in val.items() {
                                 match called(&one) {
                                     Some(_) => self.sanic_answer(&given_of(&one), info),
-                                    None => info.reply(Some(200), Some(JSON), Some(self.stated_schema(&one))),
+                                    None => info.reply(
+                                        Some(200),
+                                        Some(JSON),
+                                        Some(self.stated_schema(&one)),
+                                    ),
                                 }
                             }
                         }
@@ -894,11 +1096,17 @@ impl Py {
     }
 
     fn sanic_answer(&self, given: &Given, info: &mut Info) {
-        let status = given.name("status").or_else(|| given.args.iter().find(|a| a.as_int().is_some()).cloned());
+        let status = given
+            .name("status")
+            .or_else(|| given.args.iter().find(|a| a.as_int().is_some()).cloned());
         let status = status.and_then(|s| s.as_int()).unwrap_or(200);
-        let content = given
-            .name("content")
-            .or_else(|| given.args.iter().find(|a| !matches!(a, Val::Int(_) | Val::Str(_))).cloned());
+        let content = given.name("content").or_else(|| {
+            given
+                .args
+                .iter()
+                .find(|a| !matches!(a, Val::Int(_) | Val::Str(_)))
+                .cloned()
+        });
         match content {
             Some(map @ Val::Map(_)) if map.entries().iter().all(|(k, _)| k.contains('/')) => {
                 if let Some((mime, inner)) = map.entries().first() {
@@ -919,7 +1127,10 @@ impl Py {
             .map(|t| self.stated_schema(&t))
             .filter(|s| !is_unknown_schema(s))
             .unwrap_or_else(string_schema);
-        let place = given.get(2, "location").and_then(|l| l.as_str()).unwrap_or_else(|| "query".to_owned());
+        let place = given
+            .get(2, "location")
+            .and_then(|l| l.as_str())
+            .unwrap_or_else(|| "query".to_owned());
         if let Some(slot) = slot_of(&place) {
             let required = given.flag("required") == Some(true);
             self.note(|r| r.read(slot, &name, schema, required));
@@ -958,7 +1169,12 @@ impl Py {
         match name {
             "add_argument" => {
                 list.borrow_mut().push(Val::list(vec![
-                    given.args.first().cloned().or_else(|| given.name("name")).unwrap_or(Val::Nothing),
+                    given
+                        .args
+                        .first()
+                        .cloned()
+                        .or_else(|| given.name("name"))
+                        .unwrap_or(Val::Nothing),
                     given.table(),
                 ]));
                 owner.clone()
@@ -972,7 +1188,10 @@ impl Py {
                 }
                 owner.clone()
             }
-            "copy" => Val::map(vec![("%parser".to_owned(), Val::list(list.borrow().clone()))]),
+            "copy" => Val::map(vec![(
+                "%parser".to_owned(),
+                Val::list(list.borrow().clone()),
+            )]),
             "parse_args" => {
                 let args = list.borrow().clone();
                 self.parsed(&args)
@@ -986,14 +1205,18 @@ impl Py {
         let mut out = Vec::new();
         for arg in args {
             let parts = arg.items();
-            let (Some(name), Some(about)) = (parts.first().and_then(Val::as_str), parts.get(1)) else {
+            let (Some(name), Some(about)) = (parts.first().and_then(Val::as_str), parts.get(1))
+            else {
                 continue;
             };
             let places: Vec<String> = about
                 .entry("location")
                 .map(|l| l.items().iter().filter_map(Val::as_str).collect())
                 .unwrap_or_default();
-            let bodyless = matches!(self.method_now().as_deref(), Some("GET" | "HEAD" | "OPTIONS" | "DELETE"));
+            let bodyless = matches!(
+                self.method_now().as_deref(),
+                Some("GET" | "HEAD" | "OPTIONS" | "DELETE")
+            );
             let slot = places
                 .first()
                 .and_then(|p| slot_of(p))
@@ -1008,14 +1231,21 @@ impl Py {
             if let Some(list) = about.entry("choices").and_then(|c| c.to_json()) {
                 schema["enum"] = list;
             }
-            if matches!(about.entry("action").and_then(|a| a.as_str()).as_deref(), Some("append" | "split")) {
+            if matches!(
+                about.entry("action").and_then(|a| a.as_str()).as_deref(),
+                Some("append" | "split")
+            ) {
                 schema = json!({"type": "array", "items": schema});
             }
             let required = about.entry("required").and_then(|r| r.as_bool()) == Some(true);
             let text = about.entry("help").and_then(|h| h.as_str());
             self.note(|r| {
                 r.read(slot, &name, schema.clone(), required);
-                if let Some(read) = r.reads.iter_mut().find(|x| x.slot == slot && x.name == name) {
+                if let Some(read) = r
+                    .reads
+                    .iter_mut()
+                    .find(|x| x.slot == slot && x.name == name)
+                {
                     read.description = text;
                 }
             });
@@ -1027,7 +1257,6 @@ impl Py {
         }
         Val::map(out)
     }
-
 }
 
 fn default_name(pkg: &str, key: &str) -> String {
@@ -1072,8 +1301,10 @@ fn open_type(val: &Val) -> Option<Value> {
 fn dashed(schema: &Value) -> Value {
     let mut out = schema.clone();
     if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-        let made: serde_json::Map<String, Value> =
-            props.iter().map(|(k, v)| (k.replace('_', "-"), v.clone())).collect();
+        let made: serde_json::Map<String, Value> = props
+            .iter()
+            .map(|(k, v)| (k.replace('_', "-"), v.clone()))
+            .collect();
         out["properties"] = Value::Object(made);
     }
     if let Some(list) = schema.get("required").and_then(Value::as_array) {
@@ -1091,10 +1322,20 @@ fn merged(a: &Value, b: &Value) -> Value {
     let mut props = Vec::new();
     let mut needed = Vec::new();
     for part in [a, b] {
-        for (name, schema) in part.get("properties").and_then(Value::as_object).into_iter().flatten() {
+        for (name, schema) in part
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
             props.push((name.clone(), schema.clone()));
         }
-        for name in part.get("required").and_then(Value::as_array).into_iter().flatten() {
+        for name in part
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             needed.extend(name.as_str().map(str::to_owned));
         }
     }

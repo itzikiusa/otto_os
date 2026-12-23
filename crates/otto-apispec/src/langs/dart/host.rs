@@ -13,7 +13,10 @@ use crate::langs::tokens::syn::{walk_all, Kind, Program, Ty, E, X};
 use crate::langs::tokens::value::{callee, source, Call, Path, V};
 
 const PACKAGES: &[(&str, &[&str])] = &[
-    ("shelf_router", &["package:shelf_router", "package:shelf_plus"]),
+    (
+        "shelf_router",
+        &["package:shelf_router", "package:shelf_plus"],
+    ),
     ("dart_frog", &["package:dart_frog"]),
     (
         "serverpod",
@@ -21,20 +24,36 @@ const PACKAGES: &[(&str, &[&str])] = &[
     ),
     (
         "conduit",
-        &["package:conduit", "package:conduit_core", "package:aqueduct"],
+        &[
+            "package:conduit",
+            "package:conduit_core",
+            "package:aqueduct",
+        ],
     ),
     ("alfred", &["package:alfred"]),
     (
         "angel3",
-        &["package:angel3_framework", "package:angel_framework", "package:angel3_route",
-            "package:angel_route"],
+        &[
+            "package:angel3_framework",
+            "package:angel_framework",
+            "package:angel3_route",
+            "package:angel_route",
+        ],
     ),
 ];
 
 /// Handlers a library makes that only give files.
 const FILES: &[&str] = &[
-    "createStaticHandler", "createFileHandler", "StaticRoute", "RouteStaticDirectory", "SpaRoute",
-    "FlutterRoute", "FileController", "StaticHandler", "serveFile", "serveDirectory",
+    "createStaticHandler",
+    "createFileHandler",
+    "StaticRoute",
+    "RouteStaticDirectory",
+    "SpaRoute",
+    "FlutterRoute",
+    "FileController",
+    "StaticHandler",
+    "serveFile",
+    "serveDirectory",
 ];
 
 pub(crate) struct DartHost {
@@ -55,7 +74,9 @@ pub(super) fn imported(p: &Program, file: u32) -> Option<&'static str> {
 pub(super) fn main_of(p: &Program) -> &'static str {
     let mut best = ("", 0);
     for (fw, words) in PACKAGES {
-        let n = (0..p.files.len()).filter(|f| p.uses(*f as u32, words)).count();
+        let n = (0..p.files.len())
+            .filter(|f| p.uses(*f as u32, words))
+            .count();
         if n > best.1 {
             best = (fw, n);
         }
@@ -69,7 +90,7 @@ pub(super) fn stated(v: &V) -> Vec<String> {
         .iter()
         .filter_map(|v| {
             let last = v.last()?;
-            method_name(last).or_else(|| Some(last.to_uppercase()).filter(|_| v.as_str().is_some()))
+            method_name(last).or_else(|| v.as_str().is_some().then(|| last.to_uppercase()))
         })
         .collect()
 }
@@ -125,7 +146,13 @@ impl DartHost {
         let known: &[&str] = match fw {
             "shelf_router" => &["Router", "RouterPlus"],
             "dart_frog" => &["Router"],
-            "serverpod" => &["Serverpod", "WebServer", "RelicRouter", "RelicApp", "Router"],
+            "serverpod" => &[
+                "Serverpod",
+                "WebServer",
+                "RelicRouter",
+                "RelicApp",
+                "Router",
+            ],
             "conduit" => &["Router"],
             "alfred" => &["Alfred", "NestedRoute"],
             "angel3" => &["Angel", "Router", "Routable", "ChainedRouter"],
@@ -164,7 +191,7 @@ impl DartHost {
             .collect()
     }
 
-    fn from_now(&self, node: usize, at: &str, guards: Vec<Guard>) {
+    fn later_on(&self, node: usize, at: &str, guards: Vec<Guard>) {
         let at = at.trim_end_matches(['*', '/']);
         let mut later = self.later.borrow_mut();
         let all = later.entry(node).or_default();
@@ -215,7 +242,7 @@ impl DartHost {
                 return Some(V::Nil);
             }
             "use" => {
-                self.from_now(node, "", it.guards(c, 0));
+                self.later_on(node, "", it.guards(c, 0));
                 return Some(V::Nil);
             }
             _ => {
@@ -232,7 +259,11 @@ impl DartHost {
     fn shelf_mount(&self, it: &mut Interp<'_>, node: usize, c: &Call<'_>) {
         // Early versions take a router without a prefix.
         let at = c.args.len().saturating_sub(1).min(1);
-        let path = if at == 0 { Ok(String::new()) } else { c.path(0) };
+        let path = if at == 0 {
+            Ok(String::new())
+        } else {
+            c.path(0)
+        };
         let (v, guards) = unwrapped(c.arg(at));
         let made = ["router", "handler", "call"]
             .iter()
@@ -334,7 +365,7 @@ impl DartHost {
         if !path.ends_with('*') || answers(it.p, &handler) {
             return false;
         }
-        self.from_now(node, &path, it.guards(c, 1));
+        self.later_on(node, &path, it.guards(c, 1));
         true
     }
 
@@ -364,7 +395,7 @@ impl DartHost {
                 return Some(c.arg(1));
             }
             "fallback" => {
-                self.from_now(node, "", it.guards(c, 0));
+                self.later_on(node, "", it.guards(c, 0));
                 return Some(V::Nil);
             }
             "configure" | "mountController" => {
@@ -412,7 +443,11 @@ impl DartHost {
     fn relic(&self, it: &mut Interp<'_>, node: usize, name: &str, c: &Call<'_>) -> Option<V> {
         let new = match name {
             "addRoute" => {
-                let path = if c.args.len() > 1 { c.path(1) } else { Ok("/".to_owned()) };
+                let path = if c.args.len() > 1 {
+                    c.path(1)
+                } else {
+                    Ok("/".to_owned())
+                };
                 return Some(self.web_route(it, node, &c.arg(0), path, c));
             }
             "injectAt" => return Some(self.web_route(it, node, &c.arg(1), c.path(0), c)),
@@ -420,7 +455,7 @@ impl DartHost {
             "addMiddleware" | "use" => {
                 let (mw, at) = if name == "use" { (1, 0) } else { (0, 1) };
                 let at = c.arg(at);
-                self.from_now(node, at.as_str().unwrap_or(""), it.guards(c, mw));
+                self.later_on(node, at.as_str().unwrap_or(""), it.guards(c, mw));
                 return Some(V::Node(node));
             }
             "group" => return Some(self.child(it, node, c, Vec::new())),
@@ -441,12 +476,21 @@ impl DartHost {
         Some(V::Nil)
     }
 
-    fn web_route(&self, it: &mut Interp<'_>, node: usize, route: &V, path: Path, c: &Call<'_>) -> V {
+    fn web_route(
+        &self,
+        it: &mut Interp<'_>,
+        node: usize,
+        route: &V,
+        path: Path,
+        c: &Call<'_>,
+    ) -> V {
         let p = it.p;
         if let V::Obj(o) = route {
             // `super(host: 'www.example.com')`
             let ctor = p.method(&o.ty, &o.ty);
-            let host = ctor.and_then(|f| host_in(&f.src)).and_then(|h| host_guard(&V::str(&h)));
+            let host = ctor
+                .and_then(|f| host_in(&f.src))
+                .and_then(|h| host_guard(&V::str(&h)));
             if p.method(&o.ty, "injectIn").is_some() {
                 let mut guards = self.from(node, "");
                 guards.extend(host);
@@ -487,7 +531,8 @@ impl DartHost {
 /// `Method.get` in the arguments a constructor passes on.
 fn methods_in(toks: &[Tok], out: &mut Vec<String>) {
     for (i, t) in toks.iter().enumerate() {
-        let named = i > 1 && toks[i - 1].is(".") && toks[i - 2].id().is_some_and(|w| w.ends_with("Method"));
+        let named =
+            i > 1 && toks[i - 1].is(".") && toks[i - 2].id().is_some_and(|w| w.ends_with("Method"));
         if let (true, Some(m)) = (named, t.id().and_then(method_name)) {
             if !out.contains(&m) {
                 out.push(m);
@@ -501,7 +546,9 @@ fn methods_in(toks: &[Tok], out: &mut Vec<String>) {
 fn host_in(toks: &[Tok]) -> Option<String> {
     toks.iter().enumerate().find_map(|(i, t)| {
         let named = t.id() == Some("host") && toks.get(i + 1).is_some_and(|t| t.is(":"));
-        let own = named.then(|| toks.get(i + 2)?.text().map(str::to_owned)).flatten();
+        let own = named
+            .then(|| toks.get(i + 2)?.text().map(str::to_owned))
+            .flatten();
         own.or_else(|| host_in(t.kids()))
     })
 }
@@ -548,7 +595,9 @@ fn answers(p: &Program, v: &V) -> bool {
             named.is_none()
         }
         E::Call(g, _) => match &g.e {
-            E::Dot(Some(_), name, _) => ["json", "send", "write", "serialize", "render"].contains(&&**name),
+            E::Dot(Some(_), name, _) => {
+                ["json", "send", "write", "serialize", "render"].contains(&&**name)
+            }
             _ => false,
         },
         E::Str(_) | E::Cat(_) | E::Map(_) | E::List(_) => true,
@@ -567,19 +616,38 @@ fn answers(p: &Program, v: &V) -> bool {
 impl Host for DartHost {
     fn words(&self) -> &[&'static str] {
         &[
-            "Router", "RouterPlus", "Alfred", "NestedRoute", "Angel", "Routable", "ChainedRouter",
-            "Pipeline", "Cascade", "Serverpod", "WebServer", "RelicRouter", "RelicApp",
+            "Router",
+            "RouterPlus",
+            "Alfred",
+            "NestedRoute",
+            "Angel",
+            "Routable",
+            "ChainedRouter",
+            "Pipeline",
+            "Cascade",
+            "Serverpod",
+            "WebServer",
+            "RelicRouter",
+            "RelicApp",
         ]
     }
 
     fn call(&self, it: &mut Interp<'_>, name: &str, c: &Call<'_>) -> Option<V> {
         let last = name.rsplit('.').next()?;
         let fw = self.fw(it.p, c.file());
-        if let Some(class) = last.strip_prefix("_$").and_then(|n| n.strip_suffix("Router")) {
+        if let Some(class) = last
+            .strip_prefix("_$")
+            .and_then(|n| n.strip_suffix("Router"))
+        {
             return Some(self.annotated(it, class, &c.arg(0), c));
         }
         let made = self.router(it.p, last, c.file()).is_some();
-        if !made && it.p.decl(last, c.file()).is_some_and(|d| d.kind == Kind::Struct) {
+        if !made
+            && it
+                .p
+                .decl(last, c.file())
+                .is_some_and(|d| d.kind == Kind::Struct)
+        {
             return None;
         }
         if let Some(fw) = self.router(it.p, last, c.file()) {
@@ -591,8 +659,12 @@ impl Host for DartHost {
         }
         let library = matches!(
             last,
-            "ManagedObjectController" | "AuthController" | "AuthCodeController"
-                | "AuthRedirectController" | "webSocketHandler" | "fromShelfHandler"
+            "ManagedObjectController"
+                | "AuthController"
+                | "AuthCodeController"
+                | "AuthRedirectController"
+                | "webSocketHandler"
+                | "fromShelfHandler"
         );
         if library || FILES.contains(&last) {
             let of = c.gens.first().map(|t| V::str(&t.name)).unwrap_or_default();
@@ -600,7 +672,11 @@ impl Host for DartHost {
         }
         match last {
             "Pipeline" => Some(it.rec("pipe", c, Vec::new())),
-            "Cascade" => Some(it.node(if fw == "dart_frog" { fw } else { "shelf_router" })),
+            "Cascade" => Some(it.node(if fw == "dart_frog" {
+                fw
+            } else {
+                "shelf_router"
+            })),
             // angel3_static: `files.handleRequest` is the handler
             "VirtualDirectory" | "CachingVirtualDirectory" => {
                 let f = it.rec("library", c, vec![("name", V::str(last))]);
@@ -667,7 +743,9 @@ impl Host for DartHost {
             V::Name(n) => {
                 let class = n.rsplit('.').next().unwrap_or(n);
                 // `models.User()`: a class behind the name of an import.
-                if name.starts_with(|c: char| c.is_ascii_uppercase()) && it.p.decl(class, c.file()).is_none() {
+                if name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && it.p.decl(class, c.file()).is_none()
+                {
                     if let Some(v) = self.call(it, name, c) {
                         return Some(v);
                     }

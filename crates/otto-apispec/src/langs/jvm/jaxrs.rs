@@ -13,6 +13,7 @@ use crate::langs::oo::handler::{
 };
 use crate::langs::oo::ir::*;
 use crate::langs::oo::program::{Program, Scope};
+use crate::langs::oo::room::{spent, Inside};
 use crate::langs::oo::routes::{join, Dialect, Guard, Kept, Login, Origin, Rule, Web};
 use crate::langs::oo::schema::{is_file, unwrap};
 use crate::langs::oo::status::status_of;
@@ -135,7 +136,12 @@ impl Dialect for Setup {
             return Some(Val::Null);
         }
         let path = match c.name {
-            "setUrlPattern" => c.str(0).map(str::to_owned),
+            "setUrlPattern" => {
+                if c.str(0).is_none() {
+                    w.open_front(&frame.file(), c.line, c.name);
+                }
+                c.str(0).map(str::to_owned)
+            }
             "addServlet" => {
                 let named: Vec<String> = c.args.iter().filter_map(|(_, v)| type_word(v)).collect();
                 let text = named.join(" ");
@@ -282,6 +288,9 @@ fn handled(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>, m: usize
 }
 
 fn type_word(v: &Val) -> Option<String> {
+    if spent() {
+        return None;
+    }
     match v {
         Val::Type(t) | Val::Typed(t) => Some(t.simple().to_owned()),
         Val::Sym(s) => {
@@ -294,6 +303,9 @@ fn type_word(v: &Val) -> Option<String> {
 
 /// The address inside `URI.create("http://localhost:8080/api/")`.
 fn url_in(v: &Val) -> Option<String> {
+    if spent() {
+        return None;
+    }
     match v {
         Val::Str(s) if s.contains("://") => Some(s.clone()),
         Val::Sym(s) => s
@@ -341,8 +353,24 @@ pub(crate) fn base(prog: &Program, file: &str) -> Option<String> {
     prog.config.first(file, &keys)
 }
 
+/// A router with the resources of the module a file belongs to.
+pub(crate) fn node_of(w: &mut Web<'_>, vm: &Vm<'_>, builds: &Builds, file: &str) -> usize {
+    let name = framework(vm.prog);
+    let path = application_path(w, vm, name, builds, file);
+    let node = w.node(name, Origin::Made);
+    w.nodes[node].prefix = path;
+    bound_filters(w, vm, node);
+    node
+}
+
 /// The path below which the resources of a module are.
-fn application_path(w: &Web<'_>, vm: &Vm<'_>, name: &str, builds: &Builds, file: &str) -> String {
+fn application_path(
+    w: &mut Web<'_>,
+    vm: &Vm<'_>,
+    name: &str,
+    builds: &Builds,
+    file: &str,
+) -> String {
     let config = &vm.prog.config;
     let module = crate::langs::oo::config::module_of(file);
     let near = |f: &str| crate::langs::oo::config::module_of(f) == module;
@@ -359,6 +387,7 @@ fn application_path(w: &Web<'_>, vm: &Vm<'_>, name: &str, builds: &Builds, file:
         if let Some(path) = path {
             return path;
         }
+        w.open_front(&class.file, class.line, "@ApplicationPath");
     }
     let set = match name {
         "quarkus" => config.first(
@@ -684,6 +713,13 @@ fn locate(
     path: &str,
 ) {
     if below.depth > 5 {
+        let reason = "The objects below this path hand on to each other without an end.";
+        w.need(
+            &action.told.file,
+            action.told.line,
+            &action.func.name,
+            reason,
+        );
         return;
     }
     let mut given = below.given.copy();
@@ -901,6 +937,9 @@ fn bean(
 ) {
     for (class, at) in vm.prog.lineage(ty) {
         let Some(scope) = vm.prog.scope_of(&class) else {
+            continue;
+        };
+        let Some(_inside) = Inside::enter(&class) else {
             continue;
         };
         let bound = Program::bind(&class, &at);

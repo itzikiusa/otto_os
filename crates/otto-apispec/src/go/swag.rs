@@ -264,6 +264,10 @@ pub(super) fn parse(doc: &str) -> Option<Comment> {
 /// A type as a comment writes it, seen from the file of the comment.
 fn resolve(repo: &GoRepo, file: &Rc<SrcFile>, text: &str) -> Option<Ty> {
     let text = text.trim();
+    // Each bracket is one step deeper.
+    if text.matches('[').count() > 60 {
+        return None;
+    }
     if let Some(inner) = text.strip_prefix("[]") {
         return Some(Ty::Slice(Rc::new(resolve(repo, file, inner)?)));
     }
@@ -386,6 +390,9 @@ impl Comment {
         interp: &mut Interp,
         schemas: &mut Schemas,
     ) -> Option<Value> {
+        if text.matches('{').count() > 60 {
+            return None;
+        }
         // `Envelope{data=Book,items=[]Book}` replaces fields of a type.
         if let Some((base, fields)) = text.split_once('{').filter(|(b, _)| *b != "interface") {
             let base = self.schema(base, file, interp, schemas)?;

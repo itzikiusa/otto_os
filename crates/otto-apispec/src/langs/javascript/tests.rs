@@ -148,7 +148,7 @@ import express from 'express';
 const app = express();
 app.get(process.env.HOOK_PATH, (req, res) => res.sendStatus(204));
 app.get(process.env.PING_PATH || '/ping', (req, res) => res.sendStatus(204));
-app.get(/^\/bed-(\d+)$/, (req, res) => res.sendStatus(204));
+app.get(/^\/bed-(\d+)/, (req, res) => res.sendStatus(204));
 const loose = express.Router();
 loose.get('/lost', (req, res) => res.sendStatus(204));
 "#,
@@ -582,13 +582,19 @@ server.listen(8080);
     let get = op(&found, "GET", "/kilns/{kilnId}");
     assert_eq!(names(get, Place::Header), ["accept-version"]);
     assert_eq!(names(get, Place::Query), ["unit"]);
-    let version = get.params.iter().find(|p| p.place == Place::Header).unwrap();
+    let version = get
+        .params
+        .iter()
+        .find(|p| p.place == Place::Header)
+        .unwrap();
     assert!(!version.required);
     assert_eq!(
         version.description.as_deref(),
         Some("The version asked for: 1.0.0, 2.0.0, 2.1.0.")
     );
-    assert!(get.notes.contains(&"Handler second: version 2.0.0, 2.1.0.".to_owned()));
+    assert!(get
+        .notes
+        .contains(&"Handler second: version 2.0.0, 2.1.0.".to_owned()));
     assert!(names(op(&found, "GET", "/ovens"), Place::Header).is_empty());
 }
 
@@ -640,7 +646,10 @@ fastify.listen({ port: 1 });
     ]);
     assert_eq!(routes(&found), ["GET /kilns", "POST /kilns::batch"]);
     let get = op(&found, "GET", "/kilns");
-    assert!(get.params.iter().any(|p| p.name == "accept-version" && p.required));
+    assert!(get
+        .params
+        .iter()
+        .any(|p| p.name == "accept-version" && p.required));
     let batch = op(&found, "POST", "/kilns::batch");
     assert!(batch.params.is_empty());
     let (path, names) = crate::text::to_openapi_path(&batch.path);
@@ -678,5 +687,271 @@ start();
     assert_eq!(routes(&found), ["GET /kilns/{id}"]);
     let get = op(&found, "GET", "/kilns/{id}");
     assert_eq!(names(get, Place::Header), ["X-Kiln-Version"]);
-    assert_eq!(get.replies.iter().filter(|r| r.status == Some(200)).count(), 2);
+    assert_eq!(
+        get.replies.iter().filter(|r| r.status == Some(200)).count(),
+        2
+    );
+}
+
+// ----- Code without an end -----
+
+/// The reader as it runs for a repository: running out of stack would end the
+/// whole process, so that none of these tests could fail on its own.
+fn read_large(files: &[(&str, &str)]) -> Found {
+    crate::langs::script::on_large_stack(|| read(files))
+}
+
+fn reasons(found: &Found) -> Vec<&str> {
+    found.needs_look.iter().map(|n| n.reason.as_str()).collect()
+}
+
+#[test]
+fn files_that_import_each_other() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "src/a.js",
+            "import express from 'express';\nimport { name } from './b';\nexport * from './b';\nexport const app = express();\nexport const port = 1;\napp.get('/' + name, (req, res) => res.send('ok'));\n",
+        ),
+        (
+            "src/b.js",
+            "import * as all from './a';\nexport * from './a';\nexport * from './b';\nexport const name = 'tides';\nfor (const one of Object.keys(all)) { console.log(one); }\nObject.values(all).forEach((x) => x);\n",
+        ),
+        ("src/c.js", "import * as all from './b';\nimport { missing } from './b';\nmissing(Object.keys({ ...all }));\n"),
+    ]);
+    assert_eq!(routes(&found), ["GET /tides"]);
+}
+
+#[test]
+fn types_and_values_that_contain_themselves() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "src/app.ts",
+            r#"
+import express from 'express';
+import { z } from 'zod';
+type Loop = Loop;
+type One = Two;
+type Two = One | One[];
+type Json = string | Json[] | { [key: string]: Json };
+interface Branch extends Partial<Branch> { left: Branch; right: Branch | null; all: Branch[] }
+interface Odd extends Even { odd: string }
+interface Even extends Odd { even: string }
+type Wide<T> = Wide<T[]> & { item: T };
+class Knot extends Knot { knot!: Knot }
+const node: any = z.lazy(() => z.object({ size: z.number(), kids: z.array(node), more: node.partial() }));
+const ring: any = { size: 1 };
+ring.self = ring;
+ring.twice = [ring, ring];
+const list: any[] = [];
+list.push(list, list);
+const app = express();
+app.get('/loop', (req, res) => { const x: Loop = make(); res.json(x); });
+app.get('/one', (req, res) => { const x: One = make(); res.json(x); });
+app.get('/json', (req, res) => { const x: Json = make(); res.json(x); });
+app.get('/branch', (req, res) => { const x: Branch = make(); res.json(x); });
+app.get('/odd', (req, res) => { const x: Odd = make(); res.json({ ...x, odd: x.odd }); });
+app.get('/wide', (req, res) => { const x: Wide<string> = make(); res.json(x); });
+app.get('/knot', (req, res) => { res.json(new Knot()); });
+app.post('/node', (req, res) => { const x = node.parse(req.body); res.json(x); });
+app.get('/ring', (req, res) => { res.json(ring); });
+app.get('/list', (req, res) => { res.json(list.flat()); });
+app.get('/used', list, (req, res) => { res.json({ ok: true }); });
+"#,
+        ),
+    ]);
+    assert_eq!(found.ops.len(), 11, "{:?}", routes(&found));
+    let branch = &found.components.schemas["Branch"];
+    assert_eq!(
+        branch["properties"]["left"],
+        json!({"$ref": "#/components/schemas/Branch"})
+    );
+}
+
+#[test]
+fn routers_mounted_into_each_other() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "app.js",
+            r#"
+const express = require('express');
+const app = express();
+const quay = express.Router();
+const crane = express.Router();
+quay.get('/ropes', (req, res) => res.send('ok'));
+crane.get('/hooks', (req, res) => res.send('ok'));
+quay.use('/crane', crane);
+crane.use('/quay', quay);
+app.use('/quay', quay);
+let row = express.Router();
+row.get('/last', (req, res) => res.send('ok'));
+for (let i = 0; i < 5000; i++) { const next = express.Router(); next.use('/n', row); next.use('/m', row); row = next; }
+app.use('/row', row);
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /quay/crane/hooks", "GET /quay/ropes"]);
+    assert!(
+        reasons(&found).contains(&crate::langs::script::INSIDE_ITSELF),
+        "{:?}",
+        reasons(&found)
+    );
+}
+
+#[test]
+fn functions_that_call_each_other() {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        (
+            "app.js",
+            r#"
+const express = require('express');
+const app = express();
+const even = (n) => (n === 0 ? 'even' : odd(n - 1));
+const odd = (n) => (n === 0 ? 'odd' : even(n - 1));
+function again() { return again; }
+function deeper(x) { return deeper({ x, y: x }); }
+class Ship { get next() { return this.next; } toJSON() { return this.toJSON(); } }
+const wrap = (fn) => wrap((req, res) => fn(req, res));
+function both(req, res, next) { either(req, res, next); }
+function either(req, res, next) { both(req, res, next); next(); }
+app.use(both);
+app.get('/even', (req, res) => res.json({ kind: even(Number(req.query.n)) }));
+app.get('/again', again(), (req, res) => res.json(again()()()));
+app.get('/deeper', (req, res) => res.json(deeper(req.query.start)));
+app.get('/ship', (req, res) => res.json({ ship: new Ship().next, whole: new Ship() }));
+app.get('/wrapped', wrap((req, res) => res.send('ok')));
+"#,
+        ),
+    ]);
+    assert_eq!(found.ops.len(), 5, "{:?}", routes(&found));
+    assert_eq!(names(op(&found, "GET", "/even"), Place::Query), ["n"]);
+}
+
+/// A file with one expression, and a route beside it in another one.
+fn beside(code: &str) -> Found {
+    let found = read_large(&[
+        ("package.json", &package("express", "4.19.0")),
+        ("deep.js", code),
+        (
+            "app.js",
+            "const deep = require('./deep');\nconst app = require('express')();\napp.get('/tides', (req, res) => res.json(deep.value));\n",
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /tides"]);
+    found
+}
+
+/// The same piece again and again, each on a line of its own: a file with one
+/// endless line is the output of a build.
+fn lines(piece: &str, times: usize) -> String {
+    format!("{piece}\n").repeat(times)
+}
+
+#[test]
+fn code_that_is_nested_very_deep() {
+    let n = 40_000;
+    for code in [
+        format!("exports.value = {}1{};", lines("[", n), lines("]", n)),
+        format!("exports.value = {}1{};", lines("{ a: ", n), lines(" }", n)),
+        format!("exports.value = {}1{};", lines("f(", n), lines(")", n)),
+        format!("exports.value = 'a'{};", lines(" + 'a'", n)),
+        format!("exports.value = lib{};", lines(".a()", n)),
+        format!("exports.value = {}1;", lines("!", n)),
+        format!("exports.value = x{};", lines(" && x", n)),
+        format!("exports.value = {}1;", lines("x ? 2 : ", n)),
+        format!(
+            "{}exports.value = 1;{}",
+            lines("if (x) { ", n / 4),
+            lines(" }", n / 4)
+        ),
+        format!(
+            "exports.value = {}1{};",
+            lines("(() => ", n),
+            lines(")()", n)
+        ),
+    ] {
+        beside(&code);
+    }
+    let found = beside(&format!(
+        "exports.value = {}1{};",
+        lines("f(", 150_000),
+        lines(")", 150_000)
+    ));
+    assert!(
+        reasons(&found).contains(&crate::langs::script::TOO_DEEP),
+        "{:?}",
+        reasons(&found)
+    );
+}
+
+#[test]
+fn a_type_that_is_nested_very_deep() {
+    let n = 40_000;
+    for ty in [
+        format!("{}string{}", lines("Array<", n), lines(">", n)),
+        format!("string{}", lines("[]", n)),
+        format!("string{}", lines(" | number", n)),
+        format!("{}string{}", lines("{ a: ", n), lines(" }", n)),
+        format!("{}string{}", lines("(", n), lines(")", n)),
+    ] {
+        let code = format!(
+            "import express from 'express';\nconst app = express();\ntype Deep = {ty};\napp.get('/tides', (req, res) => {{ const x: Deep = make(); res.json(x); }});\n"
+        );
+        let found = read_large(&[
+            ("package.json", &package("express", "4.19.0")),
+            ("app.ts", &code),
+        ]);
+        assert_eq!(routes(&found), ["GET /tides"]);
+        // What is written and let go later on has only a small stack.
+        serde_json::to_string(&found.components.schemas).unwrap();
+    }
+}
+
+#[test]
+fn values_that_grow_without_an_end() {
+    let found = beside(
+        r#"
+let text = 'tide';
+let list = [1, 2];
+let all = [1, 2];
+let inner = null;
+let chain = lib;
+let either = 1;
+for (let i = 0; i < 200; i++) {
+  text = text + text;
+  text = `${text}${text}`;
+  text = text.replaceAll('t', text);
+  text = [text, text].join(text);
+  list = [...list, ...list];
+  list = list.concat(list);
+  all.push(...all);
+  either = x ? either : either || [either];
+}
+for (let i = 0; i < 300000; i++) { inner = { inner }; chain = chain.next(i); }
+exports.value = { text, list, all, inner, chain, either };
+"#,
+    );
+    assert!(found.ops[0].replies.len() < 5);
+}
+
+/// Two routes on one line: the one that was read does not answer for the other.
+#[test]
+fn an_unknown_path_beside_a_known_one() {
+    let found = read(&[
+        ("package.json", &package("express", "^4.18.0")),
+        (
+            "app.js",
+            r#"
+const app = require('express')();
+app.get(process.env.P, (req, res) => res.json({})); app.get('/ok', (req, res) => res.json({}));
+app.listen(3000);
+"#,
+        ),
+    ]);
+    assert_eq!(routes(&found), ["GET /ok"]);
+    let reasons: Vec<&str> = found.needs_look.iter().map(|n| n.reason.as_str()).collect();
+    assert_eq!(reasons, ["The path is only known at run time."]);
 }

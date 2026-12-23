@@ -6,7 +6,7 @@ use crate::{read_repo, FieldOrigin, ReadOptions, RepoApi};
 
 const MOD: &str = "module example.test/shelf\n\ngo 1.22\n";
 
-fn read(files: &[(&str, &str)]) -> RepoApi {
+pub(super) fn read(files: &[(&str, &str)]) -> RepoApi {
     let dir = tempfile::tempdir().expect("temp folder");
     std::fs::write(dir.path().join("go.mod"), MOD).expect("go.mod");
     for (name, text) in files {
@@ -19,7 +19,7 @@ fn read(files: &[(&str, &str)]) -> RepoApi {
     api
 }
 
-fn keys(api: &RepoApi) -> Vec<String> {
+pub(super) fn keys(api: &RepoApi) -> Vec<String> {
     let mut out: Vec<String> = api
         .operations
         .iter()
@@ -783,7 +783,7 @@ func Routes() {
 }
 
 /// The remarks of a reading as `line reason`.
-fn looks(api: &RepoApi) -> Vec<String> {
+pub(super) fn looks(api: &RepoApi) -> Vec<String> {
     api.needs_look
         .iter()
         .map(|n| format!("{} {}", n.line, n.reason))

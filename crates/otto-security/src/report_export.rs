@@ -279,6 +279,12 @@ pub fn render_markdown(
             routes.openapi_files.len(),
             routes.endpoints.len()
         ));
+        for note in &routes.notes {
+            md.push_str(&format!(
+                "> **Incomplete routes:** {}\n\n",
+                escape_md_cell(note)
+            ));
+        }
         if !routes.endpoints.is_empty() {
             md.push_str("| Method | Path | Framework | Repo & Source | Auth Hint |\n");
             md.push_str("|---|---|---|---|---|\n");
@@ -729,6 +735,7 @@ mod tests {
                 auth_hint: Some("auth_middleware_or_annotation".into()),
             }],
             truncated: false,
+            notes: vec!["The Go routes of gateway are missing: it took too long.".into()],
             openapi_spec: json!({"openapi": "3.0.3", "paths": {}}),
         };
 
@@ -738,12 +745,14 @@ mod tests {
         assert!(md.contains("`CWE-89`"));
         assert!(md.contains("SQL string formatting"));
         assert!(md.contains("/api/v1/deposits"));
+        assert!(md.contains("> **Incomplete routes:** The Go routes"));
 
         let js = render_json("Casino", &detail, Some(&routes));
         assert_eq!(js["format"], "otto-security-report/v1");
         assert_eq!(js["summary"]["actionable_by_severity"]["high"], 1);
         assert_eq!(js["summary"]["actionable_by_check"]["sast"], 1);
         assert_eq!(js["routes"]["endpoints"][0]["path"], "/api/v1/deposits");
+        assert_eq!(js["routes"]["notes"][0], routes.notes[0]);
     }
 
     #[test]

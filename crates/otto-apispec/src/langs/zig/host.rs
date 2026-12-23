@@ -1,11 +1,12 @@
 //! What the routers of the Zig frameworks mean.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::items::package;
 use crate::langs::tokens::eval::{packed, Guard, Host, Interp, Route};
 use crate::langs::tokens::lex::Tok;
-use crate::langs::tokens::syn::{Func, Kind, Program, Ty};
+use crate::langs::tokens::syn::{Func, Kind, Program, Ty, E};
 use crate::langs::tokens::value::{callee, source, Call, Path, Rec, V};
 
 const PACKAGES: &[(&str, &[&str])] = &[
@@ -51,7 +52,9 @@ fn named_routes(p: &Program, name: &str) -> Vec<Rc<Func>> {
     let last = name.rsplit('.').next().unwrap_or(name);
     let route = |f: &&Rc<Func>| {
         f.name.split_once(' ').is_some_and(|(verb, path)| {
-            path.starts_with('/') && !verb.is_empty() && verb.bytes().all(|b| b.is_ascii_alphabetic())
+            path.starts_with('/')
+                && !verb.is_empty()
+                && verb.bytes().all(|b| b.is_ascii_alphabetic())
         })
     };
     let own: Vec<Rc<Func>> = p
@@ -77,7 +80,9 @@ impl ZigHost {
     pub fn new(p: &Program) -> Self {
         let mut best = ("", 0);
         for (fw, _) in PACKAGES {
-            let n = (0..p.files.len()).filter(|f| imported(p, *f as u32) == Some(fw)).count();
+            let n = (0..p.files.len())
+                .filter(|f| imported(p, *f as u32) == Some(fw))
+                .count();
             if n > best.1 {
                 best = (fw, n);
             }
@@ -100,7 +105,9 @@ impl ZigHost {
             "std" => {
                 // A table from paths to handlers, as Zap's examples keep one.
                 let table = rest.contains("HashMap")
-                    && c.args.iter().any(|(_, v)| v.last() == Some("HttpRequestFn"));
+                    && c.args
+                        .iter()
+                        .any(|(_, v)| v.last() == Some("HttpRequestFn"));
                 table.then(|| it.node("zap"))
             }
             _ => None,
@@ -110,7 +117,10 @@ impl ZigHost {
     // ----- http.zig -----
 
     fn httpz(it: &mut Interp<'_>, name: &str, c: &Call<'_>) -> Option<V> {
-        if !matches!(name, "Server" | "ServerCtx" | "ServerApp" | "ServerWithErrorHandler") {
+        if !matches!(
+            name,
+            "Server" | "ServerCtx" | "ServerApp" | "ServerWithErrorHandler"
+        ) {
             return None;
         }
         let mut guards = Vec::new();
@@ -177,7 +187,10 @@ impl ZigHost {
                 return Some(it.child(node, c.path(0), guards, c));
             }
             "middleware" => {
-                let name = c.arg(0).text().or_else(|| c.xs.first().map(|a| callee(&a.v)));
+                let name = c
+                    .arg(0)
+                    .text()
+                    .or_else(|| c.xs.first().map(|a| callee(&a.v)));
                 let name = name.unwrap_or_default();
                 let last = name.rsplit('.').next().unwrap_or(&name).to_owned();
                 let decl = it.p.decl(&name, c.file());
@@ -266,7 +279,11 @@ impl ZigHost {
             return Some(v);
         }
         if matches!(of, "Endpoint" | "SimpleEndpoint") {
-            let map = c.args.iter().map(|(_, v)| v).find(|v| matches!(v, V::Map(_)))?;
+            let map = c
+                .args
+                .iter()
+                .map(|(_, v)| v)
+                .find(|v| matches!(v, V::Map(_)))?;
             return Some(it.rec("endpoint", c, vec![("map", map.clone())]));
         }
         None
@@ -340,7 +357,10 @@ impl ZigHost {
             V::Rec(r) if r.tag == "guarded" => {
                 if let V::Rec(scheme) = r.get("with") {
                     guards.push(Guard {
-                        name: Rc::from(format!("zap.{}", scheme.get("name").text().unwrap_or_default()).as_str()),
+                        name: Rc::from(
+                            format!("zap.{}", scheme.get("name").text().unwrap_or_default())
+                                .as_str(),
+                        ),
                         v: V::Rec(scheme),
                     });
                 }
@@ -357,7 +377,11 @@ impl ZigHost {
                     if matches!(handler, V::Nil | V::Null) {
                         continue;
                     }
-                    let whole = it.rec("endpoint", c, vec![("unauthorized", map.at("unauthorized"))]);
+                    let whole = it.rec(
+                        "endpoint",
+                        c,
+                        vec![("unauthorized", map.at("unauthorized"))],
+                    );
                     it.route(
                         node,
                         Route {
@@ -461,7 +485,11 @@ impl ZigHost {
             }
             "chain" => return Some(it.rec("group", c, vec![("children", c.arg(0))])),
             "send" | "redirect" => {
-                return Some(it.rec("ready", c, vec![("what", V::str(name)), ("value", c.arg(0))]));
+                return Some(it.rec(
+                    "ready",
+                    c,
+                    vec![("what", V::str(name)), ("value", c.arg(0))],
+                ));
             }
             _ if name.starts_with("static.") => return Some(it.rec("files", c, Vec::new())),
             _ if name.starts_with("swagger.") => {
@@ -484,7 +512,13 @@ impl ZigHost {
         let children = c.last();
         let wraps = children.items().iter().any(is_route);
         let fields = vec![
-            ("guards", V::list(vec![packed(&Guard { name: Rc::from(name), v: V::Nil })])),
+            (
+                "guards",
+                V::list(vec![packed(&Guard {
+                    name: Rc::from(name),
+                    v: V::Nil,
+                })]),
+            ),
             ("children", children),
         ];
         wraps.then(|| it.rec("group", c, fields))
@@ -539,13 +573,17 @@ impl ZigHost {
                     }
                 }
                 V::Rec(r) if r.tag == "files" => {
-                    let route = it.rec("route", c, vec![
-                        ("method", V::str("GET")),
-                        ("path", V::str("/*")),
-                        ("handler", one.clone()),
-                        ("file", V::Num(i64::from(r.file))),
-                        ("line", V::Num(i64::from(r.line))),
-                    ]);
+                    let route = it.rec(
+                        "route",
+                        c,
+                        vec![
+                            ("method", V::str("GET")),
+                            ("path", V::str("/*")),
+                            ("handler", one.clone()),
+                            ("file", V::Num(i64::from(r.file))),
+                            ("line", V::Num(i64::from(r.line))),
+                        ],
+                    );
                     if let V::Rec(route) = &route {
                         Self::one(it, node, route, c);
                     }
@@ -572,7 +610,9 @@ impl ZigHost {
         let children = get("children");
         if let Some(path) = get("path").text() {
             let methods = get("method").last().map(str::to_uppercase);
-            let (file, line) = handler.fun().map_or((c.file(), c.line), |f| (f.file, f.line));
+            let (file, line) = handler
+                .fun()
+                .map_or((c.file(), c.line), |f| (f.file, f.line));
             it.route(
                 node,
                 Route {
@@ -645,7 +685,10 @@ impl ZigHost {
                 Self::serve(it, node, &v, &c);
             }
         }
-        let served = it.nodes.iter().any(|n| n.fw == "tokamak" && !n.items.is_empty());
+        let served = it
+            .nodes
+            .iter()
+            .any(|n| n.fw == "tokamak" && !n.items.is_empty());
         if served {
             return;
         }
@@ -653,12 +696,33 @@ impl ZigHost {
             .globals
             .values()
             .flatten()
-            .filter(|g| g.ty.as_ref().is_some_and(routes) && self.fw(p, g.file) == "tokamak")
+            .filter(|g| self.fw(p, g.file) == "tokamak")
             .collect();
         globals.sort_by_key(|g| (g.file, Rc::clone(&g.name)));
+        let mut found = Vec::new();
+        let mut inside = HashSet::new();
         for g in globals {
-            let c = call(it.outside(g.file));
+            let typed = g.ty.as_ref().is_some_and(|t| routes(t) || t.is(&["Route"]));
+            let listed = g.ty.is_none()
+                && g.value
+                    .as_ref()
+                    .is_some_and(|x| matches!(x.e, E::List(_) | E::Make(None, _)));
+            if !typed && !listed {
+                continue;
+            }
             let v = it.global(g);
+            if is_route(&v) || v.items().iter().any(is_route) {
+                below(&v, &mut inside, 0);
+                found.push((g, v));
+            }
+        }
+        for (g, v) in found {
+            // Part of another one.
+            let part = |v: &V| place_of(v).is_some_and(|at| inside.contains(&at));
+            if part(&v) || (!v.items().is_empty() && v.items().iter().all(part)) {
+                continue;
+            }
+            let c = call(it.outside(g.file));
             if let V::Node(node) = it.node("tokamak") {
                 it.nodes[node].loose = true;
                 Self::serve(it, node, &v, &c);
@@ -669,6 +733,34 @@ impl ZigHost {
 
 fn source_of(c: &Call<'_>) -> String {
     c.xs.first().map(|a| source(&a.v)).unwrap_or_default()
+}
+
+/// Where a value is kept, to know it again.
+fn place_of(v: &V) -> Option<usize> {
+    match v {
+        V::Rec(r) => Some(Rc::as_ptr(r).cast::<()>() as usize),
+        V::Map(m) => Some(Rc::as_ptr(m).cast::<()>() as usize),
+        _ => None,
+    }
+}
+
+/// The routes inside of a tree of them.
+fn below(v: &V, out: &mut HashSet<usize>, depth: u8) {
+    if depth > 40 {
+        return;
+    }
+    let children = match v {
+        V::Rec(r) => r.get("children"),
+        V::Map(_) => v.at("children"),
+        _ => V::Nil,
+    };
+    let inner = if is_route(v) { children } else { v.clone() };
+    for one in inner.items() {
+        if is_route(v) {
+            out.extend(place_of(&one));
+        }
+        below(&one, out, depth + 1);
+    }
 }
 
 fn is_route(v: &V) -> bool {
@@ -687,7 +779,9 @@ fn compares(toks: &[Tok]) -> bool {
             .is_some_and(|w| matches!(w, "eql" | "startsWith" | "startsWithIgnoreCase"));
         let with = toks.get(i + 1).filter(|g| asks && g.group("("));
         let hit = with.is_some_and(|g| {
-            g.kids().iter().any(|k| k.text().is_some_and(|s| s.starts_with('/')))
+            g.kids()
+                .iter()
+                .any(|k| k.text().is_some_and(|s| s.starts_with('/')))
         });
         hit || compares(t.kids())
     })
@@ -696,9 +790,23 @@ fn compares(toks: &[Tok]) -> bool {
 impl Host for ZigHost {
     fn words(&self) -> &[&'static str] {
         &[
-            "Router", "Server", "Group", "Listener", "HttpListener", "Endpoint", "App", "Route",
-            "EndpointListener", "SimpleEndpointListener", "HttpRequestFn", "SimpleEndpoint",
-            "handle_func", "handle_func_unbound", "tokamak", "tk", "anytype",
+            "Router",
+            "Server",
+            "Group",
+            "Listener",
+            "HttpListener",
+            "Endpoint",
+            "App",
+            "Route",
+            "EndpointListener",
+            "SimpleEndpointListener",
+            "HttpRequestFn",
+            "SimpleEndpoint",
+            "handle_func",
+            "handle_func_unbound",
+            "tokamak",
+            "tk",
+            "anytype",
         ]
     }
 
@@ -711,7 +819,10 @@ impl Host for ZigHost {
             "@import" => {
                 let target = c.arg(0).text()?;
                 let stem = target.strip_suffix(".zig").unwrap_or(&target);
-                let dirs: Vec<&str> = stem.split('/').filter(|d| !matches!(*d, "." | "..")).collect();
+                let dirs: Vec<&str> = stem
+                    .split('/')
+                    .filter(|d| !matches!(*d, "." | ".."))
+                    .collect();
                 // A file that is a type, or a module.
                 return Some(V::Name(Rc::from(dirs.join(".").as_str())));
             }
@@ -793,7 +904,9 @@ impl Host for ZigHost {
 
     fn of_type(&self, it: &mut Interp<'_>, ty: &Ty, file: u32) -> Option<V> {
         let ty = ty.inside(&["?", "!"]);
-        let own = it.p.decl(&ty.name, file).is_some_and(|d| d.kind == Kind::Struct);
+        let own =
+            it.p.decl(&ty.name, file)
+                .is_some_and(|d| d.kind == Kind::Struct);
         if own {
             return None;
         }
@@ -801,8 +914,13 @@ impl Host for ZigHost {
         let router = match fw {
             "http.zig" => ty.is(&["Router", "Server", "Group"]),
             "zap" => {
-                ty.is(&["Router", "Listener", "EndpointListener", "SimpleEndpointListener"])
-                    || (ty.name.contains("HashMap") && ty.args.iter().any(|a| a.is(&["HttpRequestFn"])))
+                ty.is(&[
+                    "Router",
+                    "Listener",
+                    "EndpointListener",
+                    "SimpleEndpointListener",
+                ]) || (ty.name.contains("HashMap")
+                    && ty.args.iter().any(|a| a.is(&["HttpRequestFn"])))
             }
             "jetzig" => ty.is(&["App"]),
             _ => false,

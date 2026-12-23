@@ -72,7 +72,10 @@ fn swagger_2_bodies_forms_and_bases_are_rewritten() {
         cover["multipart/form-data"]["schema"]["properties"]["cover"]["format"],
         "binary"
     );
-    assert_eq!(spec["components"]["securitySchemes"]["basic"]["scheme"], "basic");
+    assert_eq!(
+        spec["components"]["securitySchemes"]["basic"]["scheme"],
+        "basic"
+    );
 }
 
 #[test]

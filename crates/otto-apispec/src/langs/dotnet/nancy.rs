@@ -13,6 +13,7 @@ use crate::langs::oo::handler::{
     add_reply, empty, mime_named, with_body, BINARY, HTML, JSON, TEXT,
 };
 use crate::langs::oo::ir::*;
+use crate::langs::oo::room::spent;
 use crate::langs::oo::routes::{text, Dialect, Guard, Login, Origin, Web};
 use crate::langs::oo::status::status_of;
 use crate::model::{Place, Reply, Scheme};
@@ -39,6 +40,9 @@ pub(crate) struct Nancy;
 /// A path of Nancy as a plain template: `{name?default}`, `{name*}`,
 /// `{name:range(1, 9)}` and `(?<name>\d+)`.
 fn nancy_path(raw: &str) -> String {
+    if spent() {
+        return raw.to_owned();
+    }
     let raw = raw.trim_start_matches('^').trim_end_matches('$');
     let chars: Vec<char> = raw.chars().collect();
     let mut out = String::new();
@@ -140,12 +144,20 @@ impl Dialect for Nancy {
         true
     }
 
-    fn based(&self, w: &mut Web<'_>, _vm: &Vm<'_>, _frame: &Frame, parent: &Type, args: &Args) {
+    fn based(&self, w: &mut Web<'_>, _vm: &Vm<'_>, frame: &Frame, parent: &Type, args: &Args) {
         if !PARENTS.contains(&parent.simple()) {
             return;
         }
-        if let (Some(node), Some((_, Val::Str(path)))) = (w.scope.last().copied(), args.first()) {
-            w.nodes[node].prefix = nancy_path(path);
+        let Some(node) = w.scope.last().copied() else {
+            return;
+        };
+        match args.first() {
+            Some((_, Val::Str(path))) => w.nodes[node].prefix = nancy_path(path),
+            None | Some((_, Val::Null)) => {}
+            Some(_) => {
+                let line = frame.scope.class.as_ref().map_or(0, |c| c.line);
+                w.unknown_front(node, &frame.file(), line, "base(...)");
+            }
         }
     }
 

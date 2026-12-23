@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use super::ir::*;
 use super::lower_java::dotted;
+use super::room::Level;
 use super::text::unescape;
 use crate::ast::{self, Lang, Nd};
 
@@ -85,6 +86,9 @@ fn past(b: &[u8], i: usize) -> Option<usize> {
 
 /// Behind the bracket that closes the one at `i`.
 fn closing(b: &[u8], i: usize) -> usize {
+    let Some(_level) = Level::enter(1) else {
+        return b.len();
+    };
     let (mut depth, mut at) = (0, i);
     while at < b.len() {
         if let Some(end) = past(b, at) {
@@ -126,6 +130,9 @@ impl Eased<'_> {
     /// Declarations from `at` to the bracket that closes them, or to the end.
     fn declarations(&mut self, mut at: usize, top: bool) -> usize {
         let b = self.src.as_bytes();
+        let Some(_level) = Level::enter(1) else {
+            return b.len();
+        };
         let is_name = |c: &u8| c.is_ascii_alphanumeric() || b"_`".contains(c) || *c > 127;
         let mut class = false;
         while at < b.len() {
@@ -195,8 +202,90 @@ fn eased(src: &str) -> String {
     to.out
 }
 
+/// Whether `get` or `set` in front of `rest` makes the accessor of a property and
+/// is not the call of a function with that name.
+fn is_accessor(word: &str, rest: &str) -> bool {
+    let Some(inside) = rest.trim_start_matches([' ', '\t']).strip_prefix('(') else {
+        // `get { .. }` and `get<Item> { .. }` are calls.
+        return !rest.trim_start().starts_with(['{', '<', '.']);
+    };
+    let Some((inside, after)) = inside.split_once(')') else {
+        return false;
+    };
+    let named = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let fits = match word {
+        "get" => inside.trim().is_empty(),
+        _ => named(inside.split(':').next().unwrap_or("").trim()),
+    };
+    fits && after.trim_start().starts_with(['=', '{', ':'])
+}
+
+/// The grammar takes `get("/x") { .. }` on the line below `val a = b()` for the
+/// accessor of `a` and loses the function around it. A semicolon parts the two.
+fn parted(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 16);
+    // Whether the last statement at each depth of brackets is a property.
+    let mut open = vec![false];
+    let (mut at, mut done, mut fresh) = (0, 0, true);
+    while at < b.len() {
+        if let Some(end) = past(b, at) {
+            fresh &= b[at] == b'/';
+            at = end;
+            continue;
+        }
+        let c = b[at];
+        if c.is_ascii_alphabetic() || c == b'_' || c > 127 {
+            let more = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c > 127;
+            let len = b[at..].iter().position(|c| !more(c));
+            let end = len.map_or(b.len(), |n| at + n);
+            let word = &src[at..end];
+            if let Some(last) = open.last_mut() {
+                if matches!(word, "get" | "set")
+                    && fresh
+                    && *last
+                    && !is_accessor(word, &src[end..])
+                {
+                    out.push_str(&src[done..at]);
+                    out.push(';');
+                    done = at;
+                }
+                if matches!(word, "val" | "var") {
+                    *last = true;
+                } else if fresh
+                    && !MODS.contains(&word)
+                    && !matches!(word, "by" | "as" | "is" | "in")
+                {
+                    *last = false;
+                }
+            }
+            fresh = false;
+            at = end;
+            continue;
+        }
+        match c {
+            b'\n' => fresh = true,
+            b' ' | b'\t' | b'\r' => {}
+            b'(' | b'[' | b'{' => {
+                open.push(false);
+                fresh = false;
+            }
+            b')' | b']' | b'}' => {
+                if open.len() > 1 {
+                    open.pop();
+                }
+                fresh = false;
+            }
+            _ => fresh = false,
+        }
+        at += 1;
+    }
+    out.push_str(&src[done..]);
+    out
+}
+
 pub(crate) fn lower(src: &str, rel: &str) -> Option<Unit> {
-    let file = ast::parse(Lang::Kotlin, eased(src), rel, "", false)?;
+    let file = ast::parse(Lang::Kotlin, parted(&eased(src)), rel, "", false)?;
     let root = ast::root(&file);
     let mut low = Low {
         file: Rc::from(rel),
@@ -263,6 +352,9 @@ fn is_value(node: &Nd) -> bool {
 impl Low {
     /// One declaration or statement of a file.
     fn top(&mut self, kid: &Nd, unit: &mut Unit) {
+        let Some(_level) = Level::enter(kid.line()) else {
+            return;
+        };
         match kid.kind() {
             "package_header" => {
                 self.pkg = kid
@@ -302,6 +394,9 @@ impl Low {
     }
 
     fn class(&mut self, node: &Nd, outer: Option<&str>) {
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
+        };
         let (annos, mods) = self.modifiers(node);
         let name = match node.kind() {
             "companion_object" => {
@@ -396,6 +491,7 @@ impl Low {
                     doc: None,
                     owner: Some(fq.clone()),
                     file: Rc::clone(&self.file),
+                    chain: None,
                 }),
             );
         }
@@ -473,6 +569,15 @@ impl Low {
                         .map(|p| self.params(&p))
                         .unwrap_or_default();
                     let (annos, mods) = self.modifiers(&member);
+                    let call = member.kid("constructor_delegation_call");
+                    let chain = call.map(|call| {
+                        let args = call.kid("value_arguments");
+                        let args = args.map(|a| self.args(&a)).unwrap_or_default();
+                        match call.text().starts_with("super") {
+                            true => Chain::Parent(args),
+                            false => Chain::Own(args),
+                        }
+                    });
                     out.ctors.push(Rc::new(Func {
                         name: last_part(fq).to_owned(),
                         params,
@@ -491,6 +596,7 @@ impl Low {
                         doc: None,
                         owner: Some(fq.to_owned()),
                         file: Rc::clone(&self.file),
+                        chain,
                     }));
                 }
                 "enum_entry" => {
@@ -567,6 +673,7 @@ impl Low {
             doc: node.doc(),
             owner: owner.map(str::to_owned),
             file: Rc::clone(&self.file),
+            chain: None,
         }
     }
 
@@ -746,6 +853,9 @@ impl Low {
     }
 
     fn stmt(&mut self, node: &Nd, out: &mut Vec<Stmt>) {
+        let Some(_level) = Level::enter(node.line()) else {
+            return;
+        };
         match node.kind() {
             "property_declaration" => {
                 let mut names = Vec::new();
@@ -785,21 +895,18 @@ impl Low {
             "class_declaration" | "object_declaration" => self.class(node, None),
             "for_statement" => {
                 let kids = node.kids();
-                let (name, item) = kids
+                let mut body = Vec::new();
+                let declared = kids
                     .iter()
-                    .find(|k| k.is("variable_declaration") || k.is("multi_variable_declaration"))
-                    .map(|k| {
-                        if k.is("variable_declaration") {
-                            variable(k)
-                        } else {
-                            (String::new(), None)
-                        }
-                    })
-                    .unwrap_or_default();
+                    .find(|k| k.is("variable_declaration") || k.is("multi_variable_declaration"));
+                let (name, item) = match declared {
+                    Some(k) => taken_apart(k, 0, &mut body),
+                    None => (String::new(), None),
+                };
                 let rest: Vec<&Nd> = kids.iter().filter(|k| is_value(k)).collect();
                 if let Some(over) = rest.first() {
                     let over = self.expr(over);
-                    let body = rest.get(1).map(|b| self.branch(b)).unwrap_or_default();
+                    body.extend(rest.get(1).map(|b| self.branch(b)).unwrap_or_default());
                     out.push(Stmt::For(name, item, over, body));
                 }
             }
@@ -830,12 +937,8 @@ impl Low {
         let mut body = Vec::new();
         for kid in node.kids() {
             if kid.is("lambda_parameters") {
-                for p in kid.kids() {
-                    let (name, ty) = if p.is("variable_declaration") {
-                        variable(&p)
-                    } else {
-                        (String::new(), None)
-                    };
+                for (i, p) in kid.kids().iter().enumerate() {
+                    let (name, ty) = taken_apart(p, i, &mut body);
                     params.push(Param {
                         name,
                         ty,
@@ -958,6 +1061,9 @@ impl Low {
 
     fn expr(&mut self, node: &Nd) -> Expr {
         let mut line = node.line();
+        let Some(_level) = Level::enter(line) else {
+            return Expr::unknown(line);
+        };
         let ex = match node.kind() {
             "string_literal" | "multiline_string_literal" => self.string(node),
             "character_literal" => {
@@ -1143,8 +1249,16 @@ impl Low {
                         if let Some(e) = kid.kids().iter().rev().find(|k| is_value(k)) {
                             subject = Some(self.expr(e));
                         }
-                    } else if let Some(body) = kid.kids().last() {
-                        branches.push(self.branch(body));
+                    } else if let Some((body, tests)) = kid.kids().split_last() {
+                        let plain = |t: &Nd| !t.is("range_test") && !t.is("type_test");
+                        let labels = tests
+                            .iter()
+                            .all(plain)
+                            .then(|| tests.iter().map(|t| self.expr(t)).collect());
+                        branches.push(Branch {
+                            labels,
+                            body: self.branch(body),
+                        });
                     }
                 }
                 Ex::Pick(subject, branches)
@@ -1229,6 +1343,19 @@ impl Low {
     }
 }
 
+/// What a loop or a lambda calls a value. One taken apart, as in `(path, handler)`,
+/// gets a name of its own, and its parts theirs at the start of the body.
+fn taken_apart(node: &Nd, i: usize, body: &mut Vec<Stmt>) -> (String, Option<Type>) {
+    if !node.is("multi_variable_declaration") {
+        return variable(node);
+    }
+    let whole = format!("$part{i}");
+    let names = node.kids().iter().map(|k| variable(k).0).collect();
+    let value = Expr::new(node.line(), Ex::Name(whole.clone()));
+    body.push(Stmt::Unpack(names, value));
+    (whole, None)
+}
+
 fn variable(node: &Nd) -> (String, Option<Type>) {
     let kids = node.kids();
     (
@@ -1252,6 +1379,9 @@ fn projection(node: &Nd) -> Type {
 }
 
 fn ty(node: &Nd) -> Type {
+    let Some(_level) = Level::enter(node.line()) else {
+        return Type::default();
+    };
     match node.kind() {
         "user_type" => {
             let mut names = Vec::new();
@@ -1307,13 +1437,18 @@ fn ty(node: &Nd) -> Type {
 
 /// The line of the name a call calls, which in a chain is not the first one.
 fn name_line(node: &Nd) -> u32 {
-    let kids = node.kids();
-    match kids.first() {
-        Some(callee) if callee.is("navigation_expression") => {
-            callee.kids().last().map_or(node.line(), Nd::line)
+    let mut at = node.clone();
+    loop {
+        let kids = at.kids();
+        match kids.first() {
+            Some(callee) if callee.is("navigation_expression") => {
+                return callee.kids().last().map_or(at.line(), Nd::line);
+            }
+            Some(callee) if callee.is("call_expression") && kids.len() == 2 => {
+                at = callee.clone();
+            }
+            _ => return at.line(),
         }
-        Some(callee) if callee.is("call_expression") && kids.len() == 2 => name_line(callee),
-        _ => node.line(),
     }
 }
 
@@ -1326,10 +1461,7 @@ fn one_value(args: Vec<Arg>) -> Vec<Arg> {
     }
     let line = plain[0].value.line;
     let all = plain.into_iter().map(|a| a.value).collect();
-    let value = Expr {
-        line,
-        ex: Rc::new(Ex::List(all)),
-    };
+    let value = Expr::new(line, Ex::List(all));
     rest.insert(0, Arg { name: None, value });
     rest
 }

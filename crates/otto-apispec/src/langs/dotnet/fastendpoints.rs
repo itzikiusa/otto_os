@@ -15,6 +15,7 @@ use crate::langs::oo::handler::{
 };
 use crate::langs::oo::ir::*;
 use crate::langs::oo::program::Program;
+use crate::langs::oo::room::Inside;
 use crate::langs::oo::routes::{join, text, Dialect, Kept, Login, Origin, Web};
 use crate::langs::oo::schema::{is_file, is_simple, problem};
 use crate::langs::oo::status::{status_named, status_of};
@@ -133,7 +134,7 @@ impl Dialect for Fast {
         frame: &Frame,
         to: &Target,
         val: &Val,
-        _line: u32,
+        line: u32,
     ) -> bool {
         let Target::Member(on, name) = to else {
             return false;
@@ -179,6 +180,9 @@ impl Dialect for Fast {
             Val::Int(n) => n.to_string(),
             _ => String::new(),
         };
+        if key == "fast.prefix" && !matches!(val, Val::Str(_) | Val::Null) {
+            w.open_front(&frame.file(), line, "RoutePrefix");
+        }
         w.keep(Kept {
             text: Some(key.to_owned()),
             paths: vec![text],
@@ -500,14 +504,11 @@ fn configure(w: &mut Web<'_>, vm: &Vm<'_>, class: &Rc<Class>) -> usize {
 
 /// What the groups around an endpoint add: a path, perhaps free access, and
 /// replies and tags, which end up in `told`.
-fn group(
-    w: &mut Web<'_>,
-    vm: &Vm<'_>,
-    ty: &Type,
-    told: &mut Reading,
-    depth: usize,
-) -> (String, Option<Login>) {
-    let Some(class) = vm.prog.class(&ty.name).cloned().filter(|_| depth < 8) else {
+fn group(w: &mut Web<'_>, vm: &Vm<'_>, ty: &Type, told: &mut Reading) -> (String, Option<Login>) {
+    let Some(class) = vm.prog.class(&ty.name).cloned() else {
+        return (String::new(), None);
+    };
+    let Some(_inside) = Inside::enter(&class) else {
         return (String::new(), None);
     };
     let k = configure(w, vm, &class);
@@ -522,7 +523,7 @@ fn group(
         .ancestor(&class, &["SubGroup"])
         .and_then(|t| t.arg(0).cloned());
     let (path, login) = match up {
-        Some(up) => group(w, vm, &up, told, depth + 1),
+        Some(up) => group(w, vm, &up, told),
         None => (String::new(), None),
     };
     let path = join(&path, own.text.as_deref().unwrap_or(""));
@@ -574,7 +575,7 @@ fn endpoint(
     for v in &set.vals {
         match v {
             Val::Type(ty) => {
-                let (path, login) = group(w, vm, ty, &mut told, 0);
+                let (path, login) = group(w, vm, ty, &mut told);
                 prefix = path;
                 set.login = set.login.take().or(login);
             }

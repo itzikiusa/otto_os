@@ -42,7 +42,8 @@ fn path_of_address(address: &str) -> String {
     if !address.contains("://") && address.starts_with('/') {
         return address.to_owned();
     }
-    rest.find('/').map_or(String::new(), |at| rest[at..].to_owned())
+    rest.find('/')
+        .map_or(String::new(), |at| rest[at..].to_owned())
 }
 
 #[derive(Default)]
@@ -117,7 +118,9 @@ impl CppHost {
         Some(match ty.name.as_str() {
             "SimpleApp" | "Crow" | "App" | "Blueprint" if from(&["crow"]) => "crow",
             "Server" | "SSLServer" if from(&["httplib"]) => "cpp-httplib",
-            "express_router_t" | "easy_parser_router_t" | "generic_express_router_t"
+            "express_router_t"
+            | "easy_parser_router_t"
+            | "generic_express_router_t"
             | "generic_easy_parser_router_t" => "restinio",
             "http_listener" => "cpprestsdk",
             "Router" if from(&["Pistache", "Rest"]) => "pistache",
@@ -125,6 +128,7 @@ impl CppHost {
             "http_api" | "api" if from(&["li"]) => "lithium",
             "HttpRouter" if from(&["oatpp"]) => "oat++",
             "HttpAppFramework" => "drogon",
+            "Service" if from(&["restbed"]) => "restbed",
             _ => return None,
         })
     }
@@ -151,6 +155,10 @@ impl CppHost {
     /// A router made with these arguments.
     fn build(&self, it: &mut Interp<'_>, ty: &Ty, args: &[V], file: u32) -> Option<V> {
         let ty = Self::real(it.p, ty, file);
+        if ty.is(&["Resource", "Settings"]) && it.p.uses(file, &["restbed"]) {
+            let paths = V::list(vec![V::str("/")]);
+            return Some(it.rec_at("restbed", (file, 0), vec![("paths", paths)]));
+        }
         let fw = Self::router(it.p, &ty, file)?;
         if fw == "drogon" {
             return Some(V::Node(self.one(it, fw)));
@@ -209,7 +217,12 @@ impl CppHost {
             return;
         }
         r.set("done", V::Bool(true));
-        let methods: Vec<String> = r.get("methods").items().iter().filter_map(V::text).collect();
+        let methods: Vec<String> = r
+            .get("methods")
+            .items()
+            .iter()
+            .filter_map(V::text)
+            .collect();
         let methods = if methods.is_empty() {
             vec!["GET".to_owned()]
         } else {
@@ -242,7 +255,12 @@ impl CppHost {
                 let path = c.path(usize::from(custom));
                 let methods = method.into_iter().collect();
                 if let Some(pattern) = path.as_ref().ok().filter(|p| is_pattern(p)) {
-                    by_pattern(it, methods, pattern, &c.last(), c);
+                    if !is_plain(pattern) {
+                        by_pattern(it, methods, pattern, &c.last(), c);
+                        return true;
+                    }
+                    let path = regex_path(Ok(pattern.clone()));
+                    add(it, node, New::of(methods, path, c.last()), c.file(), c.line);
                     return true;
                 }
                 add(it, node, New::of(methods, path, c.last()), c.file(), c.line);
@@ -321,12 +339,16 @@ impl CppHost {
         if socket && methods.is_empty() {
             methods.push("GET".to_owned());
         }
+        let mut path = c.path(0);
         if name == "registerHandlerViaRegex" {
             let pattern = c.path(0).unwrap_or_else(|e| e);
-            by_pattern(it, methods, &pattern, &handler, c);
-            return true;
+            if !is_plain(&pattern) {
+                by_pattern(it, methods, &pattern, &handler, c);
+                return true;
+            }
+            path = regex_path(Ok(pattern));
         }
-        let mut new = New::of(methods, c.path(0), handler);
+        let mut new = New::of(methods, path, handler);
         if let Some(limits) = limits {
             new.guards = filters(limits);
         }
@@ -378,6 +400,42 @@ impl CppHost {
         Some(on)
     }
 
+    /// `service.publish(resource)` of Restbed.
+    fn restbed(it: &mut Interp<'_>, node: usize, name: &str, c: &Call<'_>) {
+        let V::Rec(r) = c.arg(0) else { return };
+        match name {
+            "publish" => {
+                for path in r.get("paths").items() {
+                    let path = path.text().ok_or_else(|| "set_path".to_owned());
+                    for one in r.get("handlers").items() {
+                        let methods = one.at("method").text().into_iter().collect();
+                        let new = New::of(methods, path.clone(), one.at("handler"));
+                        add(it, node, new, c.file(), c.line);
+                    }
+                }
+            }
+            "start" => {
+                if let Some(root) = r.get("root").text() {
+                    it.nodes[node].at = Ok(root);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What is set on a resource or on the settings of Restbed.
+    fn restbed_part(r: &Rc<Rec>, name: &str, c: &Call<'_>) {
+        match name {
+            "set_path" | "set_paths" => r.set("paths", V::list(c.arg(0).items())),
+            "set_root" => r.set("root", c.arg(0)),
+            "set_method_handler" => {
+                let one = vec![(V::str("method"), c.arg(0)), (V::str("handler"), c.last())];
+                r.push("handlers", V::Map(Rc::new(one)));
+            }
+            _ => {}
+        }
+    }
+
     /// A Pistache route that is described call by call.
     fn described(it: &mut Interp<'_>, r: &Rc<Rec>, name: &str, c: &Call<'_>) {
         match name {
@@ -385,7 +443,12 @@ impl CppHost {
                 let Some(node) = r.get("node").node() else {
                     return;
                 };
-                let methods = r.get("methods").items().iter().filter_map(V::text).collect();
+                let methods = r
+                    .get("methods")
+                    .items()
+                    .iter()
+                    .filter_map(V::text)
+                    .collect();
                 let new = New {
                     extra: V::Rec(Rc::clone(r)),
                     ..New::of(methods, kept_path(r), c.arg(0))
@@ -393,9 +456,9 @@ impl CppHost {
                 add(it, node, new, r.file, r.line);
             }
             "response" => {
-                let status = c.xs.first().and_then(|a| {
-                    crate::langs::tokens::out::status_code(&a.v.path()?)
-                });
+                let status =
+                    c.xs.first()
+                        .and_then(|a| crate::langs::tokens::out::status_code(&a.v.path()?));
                 if let Some(status) = status {
                     r.push("responses", V::list(vec![V::Num(status), c.arg(1)]));
                 }
@@ -416,7 +479,9 @@ impl CppHost {
                 V::Rec(r) if r.tag == "files" => Self::static_files(it, node, &at, c),
                 V::Rec(r) if r.tag == "crud" => {
                     for one in ["find_by_id", "create", "update", "remove"] {
-                        let path = at.clone().map(|p| format!("{}/{one}", p.trim_end_matches('/')));
+                        let path = at
+                            .clone()
+                            .map(|p| format!("{}/{one}", p.trim_end_matches('/')));
                         let mut new = New::of(vec!["POST".to_owned()], path, V::Nil);
                         new.extra = V::str(&format!("crud.{one}"));
                         add(it, node, new, c.file(), c.line);
@@ -424,7 +489,9 @@ impl CppHost {
                 }
                 V::Rec(r) if r.tag == "login" => {
                     for (method, one) in [("POST", "login"), ("GET", "logout"), ("GET", "signup")] {
-                        let path = at.clone().map(|p| format!("{}/{one}", p.trim_end_matches('/')));
+                        let path = at
+                            .clone()
+                            .map(|p| format!("{}/{one}", p.trim_end_matches('/')));
                         let mut new = New::of(vec![method.to_owned()], path, V::Nil);
                         new.extra = V::str(&format!("session.{one}"));
                         add(it, node, new, c.file(), c.line);
@@ -460,7 +527,11 @@ impl CppHost {
         Some(it.rec(
             "li",
             c,
-            vec![("node", V::Node(node)), ("path", path), ("methods", methods)],
+            vec![
+                ("node", V::Node(node)),
+                ("path", path),
+                ("methods", methods),
+            ],
         ))
     }
 
@@ -487,7 +558,10 @@ impl CppHost {
             let path = match (&at, text(1)) {
                 (Ok(at), Some(path)) => Ok(crate::langs::tokens::eval::join(at, &path)),
                 (Err(e), _) => Err(e.clone()),
-                (_, None) => Err(parts.get(1).map(|t| crate::langs::tokens::lex::show(t)).unwrap_or_default()),
+                (_, None) => Err(parts
+                    .get(1)
+                    .map(|t| crate::langs::tokens::lex::show(t))
+                    .unwrap_or_default()),
             };
             let mut handler = Rc::clone(&f);
             if a.last() == "ENDPOINT_ASYNC" {
@@ -519,13 +593,21 @@ impl CppHost {
     /// `ADD_CORS(show)` adds a route for OPTIONS next to that of the endpoint.
     fn preflights(&self, it: &mut Interp<'_>, node: usize, class: &str) {
         let p = it.p;
-        let Some(d) = p.decl(class, 0).cloned() else { return };
+        let Some(d) = p.decl(class, 0).cloned() else {
+            return;
+        };
         for (i, args) in macros(&d.src, &["ADD_CORS"]) {
             let name = args.first().and_then(Tok::id).unwrap_or("");
-            let of = it.nodes[node].items.iter().rev().find_map(|item| match item {
-                Item::Route(r) if r.extra.as_str() == Some(name) && r.file == d.file => Some(r.path.clone()),
-                _ => None,
-            });
+            let of = it.nodes[node]
+                .items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    Item::Route(r) if r.extra.as_str() == Some(name) && r.file == d.file => {
+                        Some(r.path.clone())
+                    }
+                    _ => None,
+                });
             if let Some(path) = of {
                 let mut new = New::of(vec!["OPTIONS".to_owned()], path, V::Nil);
                 new.extra = V::str("preflight");
@@ -557,6 +639,40 @@ fn is_pattern(path: &str) -> bool {
     !path.contains("/:") && path.contains(['(', '[', '*', '+', '\\', '|', '?', '^', '$'])
 }
 
+/// Whether every group of a regular expression stays in one part of the path, or
+/// is all of its rest, and everything else is plain text: `/items/([^/]+)/text`.
+pub(super) fn is_plain(pattern: &str) -> bool {
+    let mut rest = pattern.trim_start_matches('^').trim_end_matches('$');
+    let mut before = '/';
+    while let Some(c) = rest.chars().next() {
+        if c != '(' {
+            if !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~')) {
+                return false;
+            }
+            before = c;
+            rest = &rest[1..];
+            continue;
+        }
+        let Some((group, after)) = rest[1..].split_once(')') else {
+            return false;
+        };
+        let one = group.strip_suffix(['+', '*']).unwrap_or(group);
+        let class = one.len() > 2
+            && one.starts_with('[')
+            && one.ends_with(']')
+            && !one[1..one.len() - 1].contains([']', '(']);
+        let known = one != group && (class || matches!(one, "." | "\\d" | "\\w"));
+        // What is next to a group has to tell where it ends.
+        let ends = !after.starts_with('(') && before != ')';
+        if !known || !ends || (one == "." && !(before == '/' && after.is_empty())) {
+            return false;
+        }
+        rest = after;
+        before = ')';
+    }
+    true
+}
+
 /// A route for every address that fits a regular expression.
 fn by_pattern(it: &mut Interp<'_>, methods: Vec<String>, pattern: &str, handler: &V, c: &Call<'_>) {
     let which = if methods.is_empty() {
@@ -569,7 +685,8 @@ fn by_pattern(it: &mut Interp<'_>, methods: Vec<String>, pattern: &str, handler:
     it.look(c.file(), c.line, format!("{which} {pattern}{by}"), PATTERN);
 }
 
-pub(super) const PATTERN: &str = "The path is a regular expression, which stands for many addresses.";
+pub(super) const PATTERN: &str =
+    "The path is a regular expression, which stands for many addresses.";
 
 /// A path written as a regular expression, with a name for each group.
 pub(super) fn regex_path(path: Path) -> Path {
@@ -683,12 +800,38 @@ fn easy_type(x: &X, c: &Call<'_>) -> Rc<str> {
 impl Host for CppHost {
     fn words(&self) -> &[&'static str] {
         &[
-            "CROW_ROUTE", "CROW_BP_ROUTE", "CROW_WEBSOCKET_ROUTE", "Blueprint", "SimpleApp", "crow",
-            "register_blueprint", "route_dynamic", "httplib", "SSLServer", "set_mount_point",
-            "registerHandler", "registerHandlerViaRegex", "registerHttpSimpleController",
-            "registerWebSocketController", "addController", "ApiController", "HttpRouter", "Routes", "Rest",
-            "Description", "http_listener", "support", "express_router_t", "easy_parser_router_t",
-            "add_handler", "http_get", "http_post", "http_api", "add_subapi",
+            "CROW_ROUTE",
+            "CROW_BP_ROUTE",
+            "CROW_WEBSOCKET_ROUTE",
+            "Blueprint",
+            "SimpleApp",
+            "crow",
+            "register_blueprint",
+            "route_dynamic",
+            "httplib",
+            "SSLServer",
+            "set_mount_point",
+            "registerHandler",
+            "registerHandlerViaRegex",
+            "registerHttpSimpleController",
+            "registerWebSocketController",
+            "addController",
+            "ApiController",
+            "HttpRouter",
+            "Routes",
+            "Rest",
+            "Description",
+            "http_listener",
+            "support",
+            "express_router_t",
+            "easy_parser_router_t",
+            "add_handler",
+            "http_get",
+            "http_post",
+            "http_api",
+            "add_subapi",
+            "restbed",
+            "set_method_handler",
         ]
     }
 
@@ -723,6 +866,20 @@ impl Host for CppHost {
             "app" if parts.contains(&"drogon") || it.p.uses(c.file(), &["drogon"]) => {
                 Some(V::Node(self.one(it, "drogon")))
             }
+            "for_each" if c.args.len() > 2 => {
+                let pairs = match c.arg(0) {
+                    V::Map(all) => {
+                        let one = |(k, v): &(V, V)| V::list(vec![k.clone(), v.clone()]);
+                        all.iter().map(one).collect()
+                    }
+                    all => all.items(),
+                };
+                for one in pairs.into_iter().take(200) {
+                    it.apply(&c.last(), vec![one]);
+                }
+                Some(V::Null)
+            }
+            "string" | "string_view" if c.args.len() == 1 => Some(c.arg(0)),
             "U" | "_XPLATSTR" | "_T" | "uri_builder" | "uri" => Some(c.arg(0)),
             "bind" | "bind_front" | "mem_fn" => Some(c.arg(0)),
             "createShared" if parts.contains(&"HttpRouter") => Some(V::Node(self.one(it, "oat++"))),
@@ -762,7 +919,8 @@ impl Host for CppHost {
                         });
                         return Some(V::Null);
                     }
-                    let method = method_name(last).or((last == "Remove").then(|| "DELETE".to_owned()))?;
+                    let method =
+                        method_name(last).or((last == "Remove").then(|| "DELETE".to_owned()))?;
                     let node = match c.arg(0) {
                         V::Node(n) => n,
                         _ => self.one(it, "pistache"),
@@ -788,7 +946,38 @@ impl Host for CppHost {
             let more = c.arg(0).text()?;
             return Some(V::str(&join(at, &more)));
         }
-        if matches!((on, name), (V::Str(_), "to_uri")) {
+        if let V::Str(at) = on {
+            match name {
+                "to_uri" => return Some(on.clone()),
+                "path" if c.args.is_empty() && at.contains("://") => {
+                    return Some(V::str(&path_of_address(at)));
+                }
+                _ => {}
+            }
+        }
+        if let V::Rec(r) = on.clone() {
+            if r.tag == "address" {
+                let at = r.get("path").text();
+                match name {
+                    "set_path" => r.set("path", V::str(&path_of_address(&c.arg(0).text()?))),
+                    "append_path" => {
+                        r.set(
+                            "path",
+                            V::str(&join(&at.unwrap_or_default(), &c.arg(0).text()?)),
+                        );
+                    }
+                    "to_uri" | "to_string" | "path" => {
+                        return Some(at.map_or(V::Nil, |at| V::str(&at)));
+                    }
+                    _ => {}
+                }
+                return Some(on.clone());
+            }
+        }
+        // `std::for_each(all.begin(), all.end(), ..)`
+        if matches!(on, V::List(_) | V::Map(_))
+            && matches!(name, "begin" | "end" | "cbegin" | "cend")
+        {
             return Some(on.clone());
         }
         if name == "addController" {
@@ -828,6 +1017,7 @@ impl Host for CppHost {
                     _ => {}
                 },
                 "described" => Self::described(it, r, name, c),
+                "restbed" => Self::restbed_part(r, name, c),
                 _ => {}
             }
             return Some(on.clone());
@@ -874,6 +1064,7 @@ impl Host for CppHost {
                 let (file, line) = place.filter(|_| !known).unwrap_or((c.file(), c.line));
                 add(it, node, new, file, line);
             }
+            "restbed" => Self::restbed(it, node, name, c),
             "pistache" => return Self::pistache(it, node, name, c),
             "lithium" => return Self::lithium(it, node, name, c).or(Some(on.clone())),
             _ => {}
@@ -896,7 +1087,12 @@ impl Host for CppHost {
         match on {
             V::Rec(r) if r.tag == "li" && name.is_empty() => {
                 if let Some(node) = r.get("node").node() {
-                    let methods = r.get("methods").items().iter().filter_map(V::text).collect();
+                    let methods = r
+                        .get("methods")
+                        .items()
+                        .iter()
+                        .filter_map(V::text)
+                        .collect();
                     let new = New::of(methods, kept_path(r), v.clone());
                     add(it, node, new, r.file, r.line);
                 }
@@ -926,9 +1122,15 @@ impl Host for CppHost {
     }
 
     fn of_type(&self, it: &mut Interp<'_>, ty: &Ty, file: u32) -> Option<V> {
+        if ty.name == "uri_builder" {
+            // An address that is put together part by part.
+            return Some(it.rec_at("address", (file, 0), vec![("path", V::str("/"))]));
+        }
         let of = ty.args.first().map(|t| Self::real(it.p, t, file));
         // Routers that are collected first.
-        if ty.is(&["vector", "list", "deque"]) && of.is_some_and(|t| Self::router(it.p, &t, file).is_some()) {
+        if ty.is(&["vector", "list", "deque"])
+            && of.is_some_and(|t| Self::router(it.p, &t, file).is_some())
+        {
             return Some(V::list(Vec::new()));
         }
         self.build(it, ty, &[], file)

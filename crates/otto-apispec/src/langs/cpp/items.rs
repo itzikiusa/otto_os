@@ -26,6 +26,17 @@ pub(crate) fn add_file(p: &mut Program, rel: &str, text: &str) {
             });
         }
     }
+    for pair in lexed.toks.windows(2) {
+        if let Some((name, value)) = setting(&pair[0], &pair[1]) {
+            p.add_global(Global {
+                name: Rc::from(format!("FLAGS_{name}")),
+                owner: None,
+                ty: None,
+                value: Some(expr(D, file, value)),
+                file,
+            });
+        }
+    }
     let mut items = Items {
         p,
         file,
@@ -34,6 +45,19 @@ pub(crate) fn add_file(p: &mut Program, rel: &str, text: &str) {
         doc: None,
     };
     items.list(&lexed.toks, &Around::default(), 0);
+}
+
+/// A setting of the command line with what it is unless told otherwise:
+/// `DEFINE_string(port, "8080", "..")`, `ABSL_FLAG(int, port, 8080, "..")`.
+fn setting<'t>(word: &Tok, args: &'t Tok) -> Option<(&'t str, &'t [Tok])> {
+    let word = word.id()?;
+    let absl = word == "ABSL_FLAG";
+    if !args.group("(") || !(absl || word.starts_with("DEFINE_")) {
+        return None;
+    }
+    let args = split(args.kids(), ",");
+    let at = usize::from(absl);
+    Some((args.get(at)?.first()?.id()?, *args.get(at + 1)?))
 }
 
 /// What the items of a block belong to.
@@ -75,8 +99,16 @@ fn is_marker(word: &str) -> bool {
 }
 
 const SPECIFIERS: &[&str] = &[
-    "static", "virtual", "inline", "explicit", "constexpr", "extern", "friend", "consteval",
-    "mutable", "thread_local",
+    "static",
+    "virtual",
+    "inline",
+    "explicit",
+    "constexpr",
+    "extern",
+    "friend",
+    "consteval",
+    "mutable",
+    "thread_local",
 ];
 
 impl Items<'_> {
@@ -177,7 +209,11 @@ impl Items<'_> {
             } else if t.is("=") || t.is(";") {
                 // Another name for a namespace.
                 let end = semicolon(toks, j);
-                let path: Vec<Rc<str>> = toks[j..end].iter().filter_map(Tok::id).map(Rc::from).collect();
+                let path: Vec<Rc<str>> = toks[j..end]
+                    .iter()
+                    .filter_map(Tok::id)
+                    .map(Rc::from)
+                    .collect();
                 if let (Some(name), false) = (toks.get(i + 1).and_then(Tok::id), path.is_empty()) {
                     self.p.import(self.file, name, path);
                 }
@@ -277,7 +313,8 @@ impl Items<'_> {
         d.generics = std::mem::take(&mut self.gens);
         d.doc = self.doc.take();
         d.mods.push(Rc::from(toks[i].id().unwrap_or("struct")));
-        d.mods.push(Rc::from(format!("in:{}", around.space).as_str()));
+        d.mods
+            .push(Rc::from(format!("in:{}", around.space).as_str()));
         if toks[j].is(":") {
             d.supers = split(&toks[j + 1..open], ",")
                 .into_iter()
@@ -285,7 +322,9 @@ impl Items<'_> {
                     let from = part
                         .iter()
                         .take_while(|t| {
-                            ["public", "private", "protected", "virtual"].iter().any(|w| t.is(w))
+                            ["public", "private", "protected", "virtual"]
+                                .iter()
+                                .any(|w| t.is(w))
                         })
                         .count();
                     ty(D, &part[from..])
@@ -418,9 +457,12 @@ impl Items<'_> {
                 continue;
             }
             if t.group("(") && j > i {
-                let named = toks[j - 1]
-                    .id()
-                    .is_some_and(|w| !matches!(w, "decltype" | "alignas" | "noexcept" | "__attribute__" | "explicit"));
+                let named = toks[j - 1].id().is_some_and(|w| {
+                    !matches!(
+                        w,
+                        "decltype" | "alignas" | "noexcept" | "__attribute__" | "explicit"
+                    )
+                });
                 if named {
                     if t.kids().first().is_some_and(|k| k.is("*")) {
                         return semicolon(toks, i) + 1;
@@ -451,6 +493,7 @@ impl Items<'_> {
         let name = toks[name_at].id().unwrap_or("");
         let mut from = name_at;
         let mut owner = around.owner.clone();
+        let mut outer: Vec<&str> = Vec::new();
         // `Outer::Class<T>::name`
         while from > start + 1 && toks[from - 1].is("::") {
             let mut k = from - 2;
@@ -463,6 +506,8 @@ impl Items<'_> {
             let Some(id) = toks[k].id() else { break };
             if from == name_at {
                 owner = Some(Rc::from(id));
+            } else {
+                outer.insert(0, id);
             }
             from = k;
         }
@@ -483,10 +528,17 @@ impl Items<'_> {
         if owner.is_some() && !f.has("static") {
             f.mods.push(Rc::from("self"));
         }
+        if owner.is_some() {
+            outer.insert(0, &around.space);
+            let space = outer.join(".");
+            let space = space.trim_matches('.');
+            f.mods.push(Rc::from(format!("in:{space}").as_str()));
+        }
         f.owner = owner;
         f.params = params_of(D, self.file, toks[params].kids());
         // `f(void)`
-        f.params.retain(|p| !(p.names.is_empty() && p.ty.is(&["void"])));
+        f.params
+            .retain(|p| !(p.names.is_empty() && p.ty.is(&["void"])));
         f.doc = self.doc.take();
         let mut src: Vec<Tok> = Vec::new();
         let mut k = params + 1;
@@ -519,7 +571,10 @@ impl Items<'_> {
     fn variable(&mut self, toks: &[Tok], i: usize, around: &Around) -> usize {
         let end = semicolon(toks, i);
         let part = &toks[i..end];
-        let fixed = part.iter().take(4).any(|t| t.is("static") || t.is("constexpr"));
+        let fixed = part
+            .iter()
+            .take(4)
+            .any(|t| t.is("static") || t.is("constexpr"));
         let from = part
             .iter()
             .take_while(|t| SPECIFIERS.iter().any(|w| t.is(w)))
@@ -542,7 +597,10 @@ impl Items<'_> {
                 let space = Some(&around.space).filter(|s| !s.is_empty());
                 self.p.add_global(Global {
                     name: Rc::clone(&name),
-                    owner: around.owner.clone().or_else(|| space.map(|s| Rc::from(s.as_str()))),
+                    owner: around
+                        .owner
+                        .clone()
+                        .or_else(|| space.map(|s| Rc::from(s.as_str()))),
                     ty: of.clone(),
                     value: value.clone(),
                     file: self.file,

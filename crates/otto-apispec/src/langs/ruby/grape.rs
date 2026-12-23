@@ -4,15 +4,14 @@ use std::rc::Rc;
 
 use serde_json::{json, Value};
 
+use super::hooks::more;
 use super::parse::{ask, block_of, labelled, plain, Ruby};
 use super::routes::{
-    code, each, guard, items, optional, parses_json, pattern, text, texts, under, verb, Mount, Route, Routes,
-    RUN_TIME,
+    code, each, guard, items, optional, parses_json, pattern, text, texts, under, verb, Mount,
+    Route, Routes, RUN_TIME,
 };
 use super::schema::{known, named};
-use crate::langs::tokens::out::{
-    param, reply, unread, Locals, Login, Sink, JSON, MULTIPART,
-};
+use crate::langs::tokens::out::{param, reply, unread, Locals, Login, Sink, JSON, MULTIPART};
 use crate::langs::tokens::syn::{walk_all, Arg, Func, Ty, E, X};
 use crate::model::{self, Param, Place, Reply, Request, Scheme};
 
@@ -62,6 +61,10 @@ pub(super) struct Grape<'g, 'p> {
     pub sink: &'g mut Sink<'p>,
     pub out: Routes,
     depth: u32,
+    /// Modules of the program with functions for the APIs.
+    modules: Vec<String>,
+    /// Functions that are being read now.
+    open: Vec<String>,
 }
 
 impl<'g, 'p> Grape<'g, 'p> {
@@ -71,6 +74,8 @@ impl<'g, 'p> Grape<'g, 'p> {
             sink,
             out: Routes::default(),
             depth: 0,
+            modules: Vec::new(),
+            open: Vec::new(),
         }
     }
 
@@ -144,7 +149,9 @@ impl<'g, 'p> Grape<'g, 'p> {
         for x in body.iter().take_while(|_| !deep) {
             if let E::Assign(to, v) = &x.e {
                 if let E::Name(parts, _) = &to.e {
-                    ctx.l.vars.insert(Rc::clone(&parts[0]), (None, Some(Rc::clone(v))));
+                    ctx.l
+                        .vars
+                        .insert(Rc::clone(&parts[0]), (None, Some(Rc::clone(v))));
                 }
                 continue;
             }
@@ -171,11 +178,18 @@ impl<'g, 'p> Grape<'g, 'p> {
             if looped {
                 continue;
             }
-            let Some((_, name, args)) = ask(x) else { continue };
+            let Some((_, name, args)) = ask(x) else {
+                continue;
+            };
             match name {
-                "params" => rows = block_of(args).map(|f| self.rows(&f.body(), ctx, 0)).unwrap_or_default(),
+                "params" => {
+                    rows = block_of(args)
+                        .map(|f| self.rows(&f.body(), ctx, 0))
+                        .unwrap_or_default()
+                }
                 "desc" => about = self.about(args, ctx),
-                "get" | "post" | "put" | "patch" | "delete" | "options" | "head" | "route" | "query" => {
+                "get" | "post" | "put" | "patch" | "delete" | "options" | "head" | "route"
+                | "query" => {
                     let rows = std::mem::take(&mut rows);
                     self.route(x, name, args, ctx, (rows, std::mem::take(&mut about)));
                 }
@@ -203,10 +217,28 @@ impl<'g, 'p> Grape<'g, 'p> {
                         self.inside(args, &inner);
                     }
                 }
-                _ => self.setting(x, name, args, ctx),
+                "scope" => self.inside(args, ctx),
+                _ => {
+                    self.setting(x, name, args, ctx);
+                    self.elsewhere(x, ctx);
+                }
             }
         }
         self.depth -= 1;
+    }
+
+    /// What modules and functions of the program add here.
+    fn elsewhere(&mut self, x: &X, ctx: &mut Ctx) {
+        for more in more(self.r, &ctx.class, &mut self.modules, x, &ctx.l) {
+            if self.open.contains(&more.name) {
+                continue;
+            }
+            self.open.push(more.name);
+            let own = std::mem::replace(&mut ctx.l, more.l);
+            self.block(&more.body, ctx);
+            ctx.l = own;
+            self.open.pop();
+        }
     }
 
     /// Gives false when the path is not known.
@@ -245,7 +277,9 @@ impl<'g, 'p> Grape<'g, 'p> {
                 let versions = if written { all } else { Vec::new() };
                 let strict = matches!(labelled(args, "strict").map(|x| &x.e), Some(E::Bool(true)));
                 let asked = match using.as_deref() {
-                    Some("accept_version_header") => Some((Place::Header, "Accept-Version".to_owned())),
+                    Some("accept_version_header") => {
+                        Some((Place::Header, "Accept-Version".to_owned()))
+                    }
                     Some("param") => {
                         let name = labelled(args, "parameter").and_then(|x| text(r, x, &ctx.l));
                         Some((Place::Query, name.unwrap_or_else(|| "apiver".to_owned())))
@@ -282,7 +316,10 @@ impl<'g, 'p> Grape<'g, 'p> {
                 ctx.logins.push(login);
             }
             "use" => {
-                let what = plain(args).next().and_then(|x| x.path()).unwrap_or_default();
+                let what = plain(args)
+                    .next()
+                    .and_then(|x| x.path())
+                    .unwrap_or_default();
                 if !what.is_empty() {
                     ctx.logins.push(guard(r, self.sink, &what));
                 }
@@ -310,9 +347,13 @@ impl<'g, 'p> Grape<'g, 'p> {
         let r = self.r;
         let mut class: Option<String> = None;
         let mut see = |x: &X| {
-            let Some((Some(on), "add", args)) = ask(x) else { return };
+            let Some((Some(on), "add", args)) = ask(x) else {
+                return;
+            };
             let mut given = plain(args);
-            let named = given.next().is_some_and(|x| matches!(&x.e, E::Str(s) if &**s == name));
+            let named = given
+                .next()
+                .is_some_and(|x| matches!(&x.e, E::Str(s) if &**s == name));
             if named && on.path().is_some_and(|p| p.ends_with("Auth.Strategies")) {
                 class = given.next().and_then(|x| x.path());
             }
@@ -328,7 +369,11 @@ impl<'g, 'p> Grape<'g, 'p> {
             None => self.sink.login_in(name, &[]),
         };
         // It is a login in any case.
-        if matches!(login, Login::No) { Login::Unclear } else { login }
+        if matches!(login, Login::No) {
+            Login::Unclear
+        } else {
+            login
+        }
     }
 
     fn mount(&mut self, x: &X, args: &[Arg], ctx: &Ctx) {
@@ -343,7 +388,10 @@ impl<'g, 'p> Grape<'g, 'p> {
                 _ => vec![(Rc::clone(given), String::new())],
             };
             for (app, at) in apps {
-                let class = app.path().and_then(|p| r.class(&p, &ctx.class)).map(|c| c.name.clone());
+                let class = app
+                    .path()
+                    .and_then(|p| r.class(&p, &ctx.class))
+                    .map(|c| c.name.clone());
                 let mut inner = ctx.clone();
                 if let (None, Some(f)) = (&class, code(r, &app, &ctx.l)) {
                     // Some lines of code are an application too.
@@ -357,11 +405,16 @@ impl<'g, 'p> Grape<'g, 'p> {
                 inner.at = under(&ctx.at, &at);
                 if let Some(with) = &with {
                     inner.config = Some(Rc::clone(with));
-                    inner.l.vars.insert(Rc::from("configuration"), (None, Some(Rc::clone(with))));
+                    inner
+                        .l
+                        .vars
+                        .insert(Rc::from("configuration"), (None, Some(Rc::clone(with))));
                 }
                 match class {
                     Some(class) => self.class(&class, &inner),
-                    None => self.out.look(ctx.l.file, x, "The API mounted here was not found."),
+                    None => self
+                        .out
+                        .look(ctx.l.file, x, "The API mounted here was not found."),
                 }
             }
         }
@@ -381,13 +434,19 @@ impl<'g, 'p> Grape<'g, 'p> {
                 let all = texts(r, &given.remove(0), &ctx.l);
                 let any = all.iter().any(|m| m == "any");
                 let all = all.iter().map(|m| m.to_uppercase());
-                if any { Vec::new() } else { all.collect() }
+                if any {
+                    Vec::new()
+                } else {
+                    all.collect()
+                }
             }
         };
         let paths: Vec<Option<String>> = if given.is_empty() {
             vec![Some(String::new())]
         } else {
-            let all = given.iter().flat_map(|x| items(r, x, &ctx.l).unwrap_or_else(|| vec![Rc::clone(x)]));
+            let all = given
+                .iter()
+                .flat_map(|x| items(r, x, &ctx.l).unwrap_or_else(|| vec![Rc::clone(x)]));
             all.map(|x| text(r, &x, &ctx.l)).collect()
         };
         let (mut rows, about) = said;
@@ -409,7 +468,9 @@ impl<'g, 'p> Grape<'g, 'p> {
             let mut inner = ctx.clone();
             inner.hints.extend(limits(args));
             let whole = format!("{}/{path}", ctx.path);
-            let sends = methods.iter().any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH" | "QUERY"));
+            let sends = methods
+                .iter()
+                .any(|m| matches!(m.as_str(), "POST" | "PUT" | "PATCH" | "QUERY"));
             let in_path: Vec<String> = whole
                 .split(['/', '.', '(', ')'])
                 .filter_map(|s| s.strip_prefix([':', '*']))
@@ -432,10 +493,19 @@ impl<'g, 'p> Grape<'g, 'p> {
                 params.push(p);
             }
             for (name, required) in &about.headers {
-                params.push(param(Place::Header, name, json!({"type": "string"}), *required));
+                params.push(param(
+                    Place::Header,
+                    name,
+                    json!({"type": "string"}),
+                    *required,
+                ));
             }
             let request = (!fields.is_empty()).then(|| {
-                let mime = if fields.iter().any(|f| f.file) { MULTIPART } else { JSON };
+                let mime = if fields.iter().any(|f| f.file) {
+                    MULTIPART
+                } else {
+                    JSON
+                };
                 let required = fields.iter().any(|f| f.required);
                 Request::Bodies {
                     bodies: vec![model::Body {
@@ -477,12 +547,20 @@ impl<'g, 'p> Grape<'g, 'p> {
         route.params.extend(ctx.shared.iter().cloned());
         route.config.clone_from(&ctx.config);
         route.parsed = true;
-        let versions = if ctx.versions.is_empty() { vec![String::new()] } else { ctx.versions.clone() };
+        let versions = if ctx.versions.is_empty() {
+            vec![String::new()]
+        } else {
+            ctx.versions.clone()
+        };
         for version in versions {
             let front = under(&under(&ctx.at, &ctx.prefix), &version);
             let whole = under(&under(&front, &ctx.path), path);
             for path in optional(&whole) {
-                route.path = if path.is_empty() { "/".to_owned() } else { path };
+                route.path = if path.is_empty() {
+                    "/".to_owned()
+                } else {
+                    path
+                };
                 // The usual status is another one for each method.
                 let methods = std::mem::take(&mut route.methods);
                 for method in &methods {
@@ -514,16 +592,22 @@ impl<'g, 'p> Grape<'g, 'p> {
             return out;
         }
         for x in body {
-            let Some((_, name, args)) = ask(x) else { continue };
+            let Some((_, name, args)) = ask(x) else {
+                continue;
+            };
             let inner = |s: &mut Self| {
-                block_of(args).map(|f| s.rows(&f.body(), ctx, depth + 1)).unwrap_or_default()
+                block_of(args)
+                    .map(|f| s.rows(&f.body(), ctx, depth + 1))
+                    .unwrap_or_default()
             };
             match name {
                 "requires" | "optional" | "group" => {
                     let nested = inner(self);
                     let required = name != "optional";
                     for x in plain(args) {
-                        let Some(name) = text(r, x, &ctx.l) else { continue };
+                        let Some(name) = text(r, x, &ctx.l) else {
+                            continue;
+                        };
                         if name == "all" || name == "none" {
                             continue;
                         }
@@ -563,7 +647,9 @@ impl<'g, 'p> Grape<'g, 'p> {
         for c in &self.r.classes {
             walk_all(&c.body, &mut |x| {
                 if let Some((None, "params", args)) = ask(x) {
-                    let named = plain(args).next().is_some_and(|x| matches!(&x.e, E::Str(s) if &**s == name));
+                    let named = plain(args)
+                        .next()
+                        .is_some_and(|x| matches!(&x.e, E::Str(s) if &**s == name));
                     if named && found.is_none() {
                         found = block_of(args).cloned();
                     }
@@ -573,19 +659,34 @@ impl<'g, 'p> Grape<'g, 'p> {
         found
     }
 
-    fn row(&mut self, name: &str, args: &[Arg], nested: Vec<Row>, required: bool, ctx: &Ctx) -> Row {
+    fn row(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        nested: Vec<Row>,
+        required: bool,
+        ctx: &Ctx,
+    ) -> Row {
         let r = self.r;
         let ty = labelled(args, "type").map(named).unwrap_or_default();
         let file = ty.is(&["File", "UploadedFile"]);
         let mut schema = if !nested.is_empty() {
             let one = object(nested);
-            let many = ty.is(&["Array", "[]"]) || ty.name.is_empty() && labelled(args, "type").is_none();
-            if many { json!({"type": "array", "items": one}) } else { one }
+            let many =
+                ty.is(&["Array", "[]"]) || ty.name.is_empty() && labelled(args, "type").is_none();
+            if many {
+                json!({"type": "array", "items": one})
+            } else {
+                one
+            }
         } else if let Some(E::List(all)) = labelled(args, "oneof").map(|x| &x.e) {
             // One of several shapes, each a block of its own.
             let all = all.iter().filter_map(|x| code(r, x, &ctx.l));
             let blocks: Vec<Rc<Func>> = all.collect();
-            let shapes = blocks.iter().map(|f| object(self.rows(&f.body(), ctx, 5))).collect();
+            let shapes = blocks
+                .iter()
+                .map(|f| object(self.rows(&f.body(), ctx, 5)))
+                .collect();
             model::any_of(shapes)
         } else if ty.name.is_empty() {
             model::unknown_schema()
@@ -640,7 +741,10 @@ impl<'g, 'p> Grape<'g, 'p> {
             summary: plain(args).next().and_then(|x| text(r, x, &ctx.l)),
             ..About::default()
         };
-        let many = matches!(labelled(args, "is_array").map(|x| &x.e), Some(E::Bool(true)));
+        let many = matches!(
+            labelled(args, "is_array").map(|x| &x.e),
+            Some(E::Bool(true))
+        );
         let mut said: Vec<(String, X)> = Vec::new();
         for a in args.iter().filter(|a| a.label.as_deref() != Some("do")) {
             if let Some(label) = &a.label {
@@ -684,10 +788,13 @@ impl<'g, 'p> Grape<'g, 'p> {
                 "headers" => {
                     let E::Map(all) = &v.e else { continue };
                     for (k, v) in all {
-                        let Some(name) = text(r, k, &ctx.l) else { continue };
+                        let Some(name) = text(r, k, &ctx.l) else {
+                            continue;
+                        };
                         let needed = match &v.e {
                             E::Map(all) => all.iter().any(|(k, v)| {
-                                matches!(&k.e, E::Str(s) if &**s == "required") && matches!(v.e, E::Bool(true))
+                                matches!(&k.e, E::Str(s) if &**s == "required")
+                                    && matches!(v.e, E::Bool(true))
                             }),
                             _ => false,
                         };
@@ -730,23 +837,47 @@ impl<'g, 'p> Grape<'g, 'p> {
             _ => of = Some(Rc::clone(x)),
         }
         let Some(of) = of else {
-            return if (200..300).contains(&code) { unread(Some(code)) } else {
+            return if (200..300).contains(&code) {
+                unread(Some(code))
+            } else {
                 // What `error!` makes of a message.
-                reply(code, JSON, json!({"type": "object", "properties": {"error": {"type": "string"}}}))
+                reply(
+                    code,
+                    JSON,
+                    json!({"type": "object", "properties": {"error": {"type": "string"}}}),
+                )
             };
         };
         let one = self.schema(&named(&of), ctx);
-        reply(code, JSON, if many { json!({"type": "array", "items": one}) } else { one })
+        reply(
+            code,
+            JSON,
+            if many {
+                json!({"type": "array", "items": one})
+            } else {
+                one
+            },
+        )
     }
 }
 
 /// `configuration[:open]`
 fn setting(x: &X, l: &Locals) -> Option<X> {
-    let E::Index(on, args) = &x.e else { return None };
-    let name = on.path().or_else(|| ask(on).map(|(_, name, _)| name.to_owned()))?;
-    let (_, Some(v)) = l.vars.get(name.as_str())? else { return None };
-    let (E::Map(all), E::Str(key)) = (&v.e, &args.first()?.v.e) else { return None };
-    let (_, v) = all.iter().find(|(k, _)| matches!(&k.e, E::Str(k) if k == key))?;
+    let E::Index(on, args) = &x.e else {
+        return None;
+    };
+    let name = on
+        .path()
+        .or_else(|| ask(on).map(|(_, name, _)| name.to_owned()))?;
+    let (_, Some(v)) = l.vars.get(name.as_str())? else {
+        return None;
+    };
+    let (E::Map(all), E::Str(key)) = (&v.e, &args.first()?.v.e) else {
+        return None;
+    };
+    let (_, v) = all
+        .iter()
+        .find(|(k, _)| matches!(&k.e, E::Str(k) if k == key))?;
     Some(Rc::clone(v))
 }
 
@@ -763,7 +894,11 @@ fn limits(args: &[Arg]) -> Vec<(String, String)> {
 }
 
 fn object(rows: Vec<Row>) -> Value {
-    let required = rows.iter().filter(|r| r.required).map(|r| r.name.clone()).collect();
+    let required = rows
+        .iter()
+        .filter(|r| r.required)
+        .map(|r| r.name.clone())
+        .collect();
     let props = rows.into_iter().map(|r| {
         let mut schema = r.schema;
         if let (Some(doc), Some(map)) = (r.doc, schema.as_object_mut()) {

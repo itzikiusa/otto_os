@@ -10,8 +10,8 @@ use super::paths::{self, Dialect, Form};
 use super::routers::{flat, is_static};
 use crate::ast::Nd;
 use crate::langs::script::graph::{join_trim, Flat, Route, Router, RouterData, Rules};
-use crate::langs::script::record::{both, merge_replies, string_schema, Record};
 use crate::langs::script::op_path;
+use crate::langs::script::record::{both, merge_replies, string_schema, Record};
 use crate::langs::script::value::{Func, Http, Slot, Val};
 use crate::model::{
     is_unknown_schema, unknown_schema, Auth, Body, Op, Param, Place, Reply, Request, Scheme,
@@ -19,10 +19,29 @@ use crate::model::{
 
 /// Headers every client sends; OpenAPI does not take some of them as parameters.
 const COMMON_HEADERS: &[&str] = &[
-    "accept", "authorization", "content-type", "content-length", "cookie", "host", "user-agent",
-    "origin", "referer", "connection", "accept-encoding", "accept-language", "cache-control",
-    "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded", "te",
-    "upgrade", "sec-websocket-protocol", "if-none-match", "if-modified-since",
+    "accept",
+    "authorization",
+    "content-type",
+    "content-length",
+    "cookie",
+    "host",
+    "user-agent",
+    "origin",
+    "referer",
+    "connection",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "x-forwarded-for",
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-real-ip",
+    "forwarded",
+    "te",
+    "upgrade",
+    "sec-websocket-protocol",
+    "if-none-match",
+    "if-modified-since",
 ];
 
 /// What is stated about an operation besides its request and replies.
@@ -246,7 +265,12 @@ impl Js {
         };
         let text = |js: &Js, reason: &str, path: &str| {
             let methods = route.methods.join(",");
-            js.look_at(&route.file, route.line, &format!("{methods} {path}"), reason);
+            js.look_at(
+                &route.file,
+                route.line,
+                &format!("{methods} {path}"),
+                reason,
+            );
         };
         let path = match &flat_route.path {
             Ok(path) => path.clone(),
@@ -263,15 +287,26 @@ impl Js {
         // Only what is below the path of the mount gets there.
         let reached = flat_route.mounts.iter().all(|m| {
             let base = m.options.as_ref().and_then(|o| o.entry("%below")?.as_str());
-            base.is_none_or(|b| path == b || path.starts_with(&format!("{}/", b.trim_end_matches('/'))))
+            base.is_none_or(|b| {
+                path == b || path.starts_with(&format!("{}/", b.trim_end_matches('/')))
+            })
         });
         if !reached {
             return Vec::new();
         }
         // The application puts the host or a header before the path of the address.
         let front = flat_route.root.prop("%front").and_then(|f| f.as_str());
-        let own = route.options.as_ref().and_then(|o| o.entry("%host")?.as_str());
-        let bound = own.or_else(|| flat_route.chain.iter().rev().find_map(|r| r.prop("%host")?.as_str()));
+        let own = route
+            .options
+            .as_ref()
+            .and_then(|o| o.entry("%host")?.as_str());
+        let bound = own.or_else(|| {
+            flat_route
+                .chain
+                .iter()
+                .rev()
+                .find_map(|r| r.prop("%host")?.as_str())
+        });
         let mut host = bound.map(|h| template_of(&h));
         let (path, front) = match front {
             Some(what) => {
@@ -434,6 +469,7 @@ impl Js {
             is_app: true,
             file: place.file.clone(),
             line: place.line,
+            place: 0,
             data: std::cell::RefCell::new(RouterData {
                 prefix: Ok(String::new()),
                 entries: Vec::new(),
@@ -563,7 +599,8 @@ impl Js {
             start.replies = early;
             // One file tells its kind by its name.
             let one = handler.as_call().and_then(|(_, args, _)| {
-                args.iter().find_map(|a| a.entry("file").and_then(|f| f.as_str()))
+                args.iter()
+                    .find_map(|a| a.entry("file").and_then(|f| f.as_str()))
             });
             let mime = one.and_then(|f| super::handler::mime_of(&f));
             let schema = match mime {
@@ -711,7 +748,13 @@ impl Js {
                 }
                 // A function that makes the handler.
                 if let (Val::Func(inner), true) = (&done, depth < 3) {
-                    return self.run_value(&Val::Func(Rc::clone(inner)), kind, args, info, depth + 1);
+                    return self.run_value(
+                        &Val::Func(Rc::clone(inner)),
+                        kind,
+                        args,
+                        info,
+                        depth + 1,
+                    );
                 }
                 if kind.returns {
                     self.returned(&done, kind);
@@ -758,18 +801,24 @@ impl Js {
                     }
                     // server.decorate('handler', 'fixed', (route, options) => handler)
                     for (key, options) in val.entries() {
-                        let own = self.shared.borrow().get(&format!("own:handler:{key}")).cloned();
+                        let own = self
+                            .shared
+                            .borrow()
+                            .get(&format!("own:handler:{key}"))
+                            .cloned();
                         let Some(maker) = own else { continue };
-                        let route = Val::map(vec![(
-                            "path".to_owned(),
-                            Val::shaped(string_schema()),
-                        )]);
+                        let route =
+                            Val::map(vec![("path".to_owned(), Val::shaped(string_schema()))]);
                         let made = self.call_val(&maker, vec![route, options], None);
                         return self.run_value(&made, kind, args, info, depth + 1);
                     }
                     if map.get("view").is_some() {
                         self.note(|r| {
-                            r.reply(Some(200), Some("text/html".to_owned()), Some(string_schema()));
+                            r.reply(
+                                Some(200),
+                                Some("text/html".to_owned()),
+                                Some(string_schema()),
+                            );
                         });
                         return true;
                     }
@@ -844,7 +893,12 @@ impl Js {
 
     /// Since version 2 of h3 an empty answer has the usual status.
     fn newer_h3(&self) -> bool {
-        let Some(file) = self.shared.borrow().get("local:%file").and_then(Val::as_str) else {
+        let Some(file) = self
+            .shared
+            .borrow()
+            .get("local:%file")
+            .and_then(Val::as_str)
+        else {
             return false;
         };
         self.major(&file, "h3").is_some_and(|v| v >= 2) || self.major(&file, "nitro").is_some()
@@ -904,8 +958,12 @@ impl Js {
             at = nd.parent().filter(|p| {
                 matches!(
                     p.kind(),
-                    "variable_declarator" | "lexical_declaration" | "export_statement" | "pair"
-                        | "assignment_expression" | "expression_statement"
+                    "variable_declarator"
+                        | "lexical_declaration"
+                        | "export_statement"
+                        | "pair"
+                        | "assignment_expression"
+                        | "expression_statement"
                 )
             });
         }
@@ -1008,9 +1066,11 @@ impl Js {
                     schema = entry.entry("schema").and_then(|s| self.reply_schema(&s));
                 }
             } else {
-                let only_text = val.entries().iter().all(|(k, _)| {
-                    matches!(k.as_str(), "description" | "headers" | "summary")
-                }) && matches!(val, Val::Map(_));
+                let only_text = val
+                    .entries()
+                    .iter()
+                    .all(|(k, _)| matches!(k.as_str(), "description" | "headers" | "summary"))
+                    && matches!(val, Val::Map(_));
                 if !only_text {
                     schema = self.reply_schema(&val);
                 }
@@ -1059,12 +1119,9 @@ impl Js {
                             let required =
                                 schema.entry("required").and_then(|r| r.as_bool()) == Some(true);
                             let content = schema.entry("content");
-                            for (mime, entry) in
-                                content.map(|c| c.entries()).unwrap_or_default()
-                            {
-                                if let Some((schema, _)) = entry
-                                    .entry("schema")
-                                    .and_then(|s| self.built_schema(&s))
+                            for (mime, entry) in content.map(|c| c.entries()).unwrap_or_default() {
+                                if let Some((schema, _)) =
+                                    entry.entry("schema").and_then(|s| self.built_schema(&s))
                                 {
                                     self.note(|r| {
                                         r.body(&mime, schema);
@@ -1112,7 +1169,10 @@ impl Js {
                 }
                 "requestBody" => {
                     let required = val.entry("required").and_then(|r| r.as_bool()) == Some(true);
-                    let content = val.entry("content").map(|c| c.entries()).unwrap_or_default();
+                    let content = val
+                        .entry("content")
+                        .map(|c| c.entries())
+                        .unwrap_or_default();
                     for (mime, entry) in content {
                         if let Some(schema) =
                             entry.entry("schema").and_then(|s| self.reply_schema(&s))
@@ -1172,8 +1232,7 @@ impl Js {
                 }
                 "description" => info.summary = val.as_str(),
                 "notes" => {
-                    let lines: Vec<String> =
-                        val.items().iter().filter_map(Val::as_str).collect();
+                    let lines: Vec<String> = val.items().iter().filter_map(Val::as_str).collect();
                     if !lines.is_empty() {
                         info.description = Some(lines.join("\n"));
                     }
@@ -1194,7 +1253,11 @@ impl Js {
 
     /// Types given to the registering call.
     fn generic_types(&self, framework: &str, types: &[Val]) {
-        let ty = |i: usize| types.get(i).and_then(|t| t.as_sym().and_then(|s| s.ty.clone()));
+        let ty = |i: usize| {
+            types
+                .get(i)
+                .and_then(|t| t.as_sym().and_then(|s| s.ty.clone()))
+        };
         match framework {
             "fastify" | "hapi" => {
                 if let Some(first) = ty(0) {
@@ -1529,7 +1592,10 @@ impl Js {
             .get("local:%body")
             .and_then(Val::as_str);
         let mut record = record;
-        let named = record.reads.iter().any(|r| matches!(r.slot, Slot::Body | Slot::Form));
+        let named = record
+            .reads
+            .iter()
+            .any(|r| matches!(r.slot, Slot::Body | Slot::Form));
         if record.body_seen && !named && record.bodies.is_empty() && !record.form_whole {
             record.body_whole = true;
         }
@@ -1625,7 +1691,9 @@ impl Js {
                     .is_some_and(|p| p.as_bool() == Some(false));
                 let allow = payload.and_then(|p| p.entry("allow"));
                 let allowed = allow.is_none_or(|a| {
-                    a.items().iter().any(|m| m.as_str().as_deref() == Some(FORM))
+                    a.items()
+                        .iter()
+                        .any(|m| m.as_str().as_deref() == Some(FORM))
                 });
                 if raw || !allowed {
                     return;
@@ -1648,7 +1716,13 @@ impl Js {
 
     /// The body of an operation. Forms always have fields, even when their names
     /// are not known, and what comes with an upload is in the same form.
-    fn body_of(&self, method: &str, record: &Record, multipart: bool, raw: Option<String>) -> Request {
+    fn body_of(
+        &self,
+        method: &str,
+        record: &Record,
+        multipart: bool,
+        raw: Option<String>,
+    ) -> Request {
         let (mut bodies, required) = match self.body_parts(method, record, multipart, raw) {
             Request::Bodies { bodies, required } => (bodies, required),
             other => return other,
@@ -1670,7 +1744,9 @@ impl Js {
             at("application/x-www-form-urlencoded"),
         ) {
             let more = bodies[plain].schema.get("properties").cloned();
-            if let (Some(Value::Object(more)), Some(own)) = (more, bodies[parts].schema.as_object_mut()) {
+            if let (Some(Value::Object(more)), Some(own)) =
+                (more, bodies[parts].schema.as_object_mut())
+            {
                 let props = own.entry("properties").or_insert_with(|| json!({}));
                 if let Some(props) = props.as_object_mut() {
                     for (name, field) in more {
@@ -1683,7 +1759,13 @@ impl Js {
         Request::Bodies { bodies, required }
     }
 
-    fn body_parts(&self, method: &str, record: &Record, multipart: bool, raw: Option<String>) -> Request {
+    fn body_parts(
+        &self,
+        method: &str,
+        record: &Record,
+        multipart: bool,
+        raw: Option<String>,
+    ) -> Request {
         let bodyless = matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE");
         let request = record.request();
         if bodyless {
@@ -1810,7 +1892,12 @@ impl Js {
         let rules = rules_of(root.framework);
         let (flats, cut) = crate::langs::script::graph::flatten_cut(root, &rules);
         for router in cut {
-            self.look_at(&router.file, router.line, router.framework, crate::langs::script::INSIDE_ITSELF);
+            self.look_at(
+                &router.file,
+                router.line,
+                router.framework,
+                crate::langs::script::INSIDE_ITSELF,
+            );
         }
         self.by_version(&flats)
     }

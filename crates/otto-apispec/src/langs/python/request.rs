@@ -41,7 +41,10 @@ pub(super) fn object(pkg: &str, name: &str) -> Option<Http> {
         ("flask" | "quart", "g") => Http::Context("state"),
         ("bottle", "request") => Http::Request("bottle"),
         ("bottle", "response") => Http::Response("bottle"),
-        ("flask_login" | "flask_jwt_extended" | "flask_security" | "flask_praetorian", "current_user") => Http::User,
+        (
+            "flask_login" | "flask_jwt_extended" | "flask_security" | "flask_praetorian",
+            "current_user",
+        ) => Http::User,
         _ => return None,
     })
 }
@@ -124,8 +127,8 @@ impl Py {
             Http::User => {
                 self.note(|r| r.session = true);
                 match name {
-                    "is_authenticated" | "is_staff" | "is_superuser" | "is_active" | "is_anonymous"
-                    | "is_admin" => boolean(),
+                    "is_authenticated" | "is_staff" | "is_superuser" | "is_active"
+                    | "is_anonymous" | "is_admin" => boolean(),
                     "id" | "pk" => Val::shaped(json!({"type": "integer"})),
                     "username" | "email" => Val::shaped(string_schema()),
                     _ => Val::opaque(at),
@@ -139,9 +142,13 @@ impl Py {
                 "name" => Val::member(Val::http(Http::Field(*slot, key.clone())), name, at),
                 _ => self.part_use(name),
             },
-            Http::Field(slot, key) if matches!(name, "filename" | "content_type" | "file" | "size")
-                && !self.is_file(*slot, key)
-                && matches!(self.family.get(), "starlette" | "fastapi" | "litestar" | "aiohttp") =>
+            Http::Field(slot, key)
+                if matches!(name, "filename" | "content_type" | "file" | "size")
+                    && !self.is_file(*slot, key)
+                    && matches!(
+                        self.family.get(),
+                        "starlette" | "fastapi" | "litestar" | "aiohttp"
+                    ) =>
             {
                 self.file_by_use(*slot, key, name);
                 match name {
@@ -164,12 +171,23 @@ impl Py {
                 }
                 // A field of WebOb that is asked for its file.
                 "filename" | "file" if *slot == Slot::Form && self.family.get() == "pyramid" => {
-                    self.note(|r| r.refine(*slot, key, json!({"type": "string", "format": "binary"})));
-                    if name == "file" { Val::opaque(at) } else { Val::shaped(string_schema()) }
+                    self.note(|r| {
+                        r.refine(*slot, key, json!({"type": "string", "format": "binary"}))
+                    });
+                    if name == "file" {
+                        Val::opaque(at)
+                    } else {
+                        Val::shaped(string_schema())
+                    }
                 }
                 _ => Val::opaque(at),
             },
-            Http::Query | Http::Form | Http::Files | Http::Headers | Http::Cookies | Http::Params => {
+            Http::Query
+            | Http::Form
+            | Http::Files
+            | Http::Headers
+            | Http::Cookies
+            | Http::Params => {
                 // Bottle and web.py read fields as attributes.
                 if matches!(self.family.get(), "bottle") && !name.starts_with('_') {
                     return self.read_part(what, name, false);
@@ -191,7 +209,11 @@ impl Py {
 
     /// What other code put on the request or its context before.
     fn put_before(&self, name: &str) -> Option<Val> {
-        let val = self.shared.borrow().get(&format!("local:put:{name}")).cloned()?;
+        let val = self
+            .shared
+            .borrow()
+            .get(&format!("local:put:{name}"))
+            .cloned()?;
         (!val.is_opaque() && !val.is_nothing() && !matches!(val, Val::Null)).then_some(val)
     }
 
@@ -206,7 +228,9 @@ impl Py {
     fn request_get(&self, family: &'static str, name: &str, at: Option<&Nd>) -> Val {
         let part = match (family, name) {
             ("falcon" | "bottle" | "pyramid", "params") => Http::Query,
-            (_, "args" | "query_args" | "query_params" | "query" | "GET" | "query_arguments") => Http::Query,
+            (_, "args" | "query_args" | "query_params" | "query" | "GET" | "query_arguments") => {
+                Http::Query
+            }
             ("flask", "values") => Http::Query,
             ("tornado", "arguments") => Http::Query,
             ("tornado", "body_arguments") => Http::Form,
@@ -215,13 +239,17 @@ impl Py {
                 Http::Form
             }
             (_, "files" | "FILES") => Http::Files,
-            ("falcon", "media") | ("pyramid", "json_body" | "json") | ("flask" | "sanic" | "bottle", "json")
+            ("falcon", "media")
+            | ("pyramid", "json_body" | "json")
+            | ("flask" | "sanic" | "bottle", "json")
             | ("drf", "data" | "DATA") => {
                 self.note(|r| r.body_whole = true);
                 Http::Body
             }
-            ("flask", "data") | ("django" | "drf" | "tornado" | "sanic" | "bottle" | "pyramid", "body")
-            | ("falcon", "stream" | "bounded_stream") | (_, "body_file" | "stream" | "content") => {
+            ("flask", "data")
+            | ("django" | "drf" | "tornado" | "sanic" | "bottle" | "pyramid", "body")
+            | ("falcon", "stream" | "bounded_stream")
+            | (_, "body_file" | "stream" | "content") => {
                 return self.raw_body();
             }
             (_, "headers") => Http::Headers,
@@ -230,7 +258,9 @@ impl Py {
                 return Val::member(Val::http(Http::Request(family)), "META", at)
             }
             (_, "method" | "http_method") => Http::Method,
-            (_, "view_args" | "path_params" | "match_info" | "matchdict" | "url_args") => Http::Params,
+            (_, "view_args" | "path_params" | "match_info" | "matchdict" | "url_args") => {
+                Http::Params
+            }
             (_, "session") => {
                 self.note(|r| r.session = true);
                 Http::Session
@@ -270,11 +300,18 @@ impl Py {
             }
             ("pyramid", "errors") => return self.cornice_list(),
             ("aiohttp", "rel_url") => Http::Url,
-            (_, "url" | "path" | "base_url" | "host" | "full_path" | "url_root" | "uri" | "fullpath"
-            | "path_info" | "remote_addr" | "ip" | "remote" | "host_url" | "path_url") => Http::Url,
+            (
+                _,
+                "url" | "path" | "base_url" | "host" | "full_path" | "url_root" | "uri"
+                | "fullpath" | "path_info" | "remote_addr" | "ip" | "remote" | "host_url"
+                | "path_url",
+            ) => Http::Url,
             (_, "is_json" | "is_secure" | "is_xhr") => return boolean(),
             (_, "app" | "registry") => {
-                return self.own_app().filter(|_| name == "app").unwrap_or_else(|| Val::ext("%app", &[]))
+                return self
+                    .own_app()
+                    .filter(|_| name == "app")
+                    .unwrap_or_else(|| Val::ext("%app", &[]))
             }
             (_, "content_type" | "mimetype") => {
                 // Kept, to see which one it is compared with.
@@ -304,7 +341,14 @@ impl Py {
             return Val::opaque(None);
         };
         if matches!(what, Http::Files) {
-            self.note(|r| r.read(slot, name, json!({"type": "string", "format": "binary"}), required));
+            self.note(|r| {
+                r.read(
+                    slot,
+                    name,
+                    json!({"type": "string", "format": "binary"}),
+                    required,
+                )
+            });
             return Val::http(Http::Field(slot, name.to_owned()));
         }
         // A header that is asked for by its name in WSGI.
@@ -316,7 +360,11 @@ impl Py {
             return;
         };
         self.note(|r| {
-            let Some(read) = r.reads.iter_mut().find(|x| x.slot == slot && x.name == name) else {
+            let Some(read) = r
+                .reads
+                .iter_mut()
+                .find(|x| x.slot == slot && x.name == name)
+            else {
                 return;
             };
             read.required = false;
@@ -328,7 +376,8 @@ impl Py {
                 _ => return,
             };
             // The text '1' as a default says nothing about the type.
-            if is_unknown_schema(&read.schema) || read.schema == string_schema() && kind != "string" {
+            if is_unknown_schema(&read.schema) || read.schema == string_schema() && kind != "string"
+            {
                 read.schema = json!({ "type": kind });
             }
             if read.schema.get("type") == Some(&json!(kind)) && json != json!("") {
@@ -358,7 +407,11 @@ impl Py {
         };
         match what {
             Http::Params => {
-                let known = self.shared.borrow().get("local:%params").and_then(|p| p.entry(&name));
+                let known = self
+                    .shared
+                    .borrow()
+                    .get("local:%params")
+                    .and_then(|p| p.entry(&name));
                 known.unwrap_or_else(|| self.read_part(what, &name, true))
             }
             // An uploaded file of Tornado is a table.
@@ -386,19 +439,31 @@ impl Py {
     /// A value inside a value of the body.
     fn nested(&self, slot: Slot, outer: &str, name: &str, required: bool) -> Val {
         self.note(|r| {
-            let Some(read) = r.reads.iter_mut().find(|x| x.slot == slot && x.name == outer) else {
+            let Some(read) = r
+                .reads
+                .iter_mut()
+                .find(|x| x.slot == slot && x.name == outer)
+            else {
                 return;
             };
             if is_unknown_schema(&read.schema) {
                 read.schema = object_schema(Vec::new(), Vec::new());
             }
-            let Some(props) = read.schema.get_mut("properties").and_then(Value::as_object_mut) else {
+            let Some(props) = read
+                .schema
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            else {
                 return;
             };
             let first = !props.contains_key(name);
             props.entry(name.to_owned()).or_insert_with(unknown_schema);
             if required && first {
-                match read.schema.get_mut("required").and_then(Value::as_array_mut) {
+                match read
+                    .schema
+                    .get_mut("required")
+                    .and_then(Value::as_array_mut)
+                {
                     Some(list) => list.push(json!(name)),
                     None => read.schema["required"] = json!([name]),
                 }
@@ -469,10 +534,14 @@ impl Py {
             "getlist" | "getall" | "get_all" | "get_list" | "getmany" | "get_multi"
         );
         match name {
-            "get" | "getone" | "pop" | "getfirst" | "getunicode" | "setdefault" | "get_as_boolean" => {}
+            "get" | "getone" | "pop" | "getfirst" | "getunicode" | "setdefault"
+            | "get_as_boolean" => {}
             _ if several => {}
             "items" | "multi_items" | "keys" | "values" | "allitems"
-                if matches!(what, Http::Query | Http::Headers | Http::Cookies | Http::Form | Http::Files) =>
+                if matches!(
+                    what,
+                    Http::Query | Http::Headers | Http::Cookies | Http::Form | Http::Files
+                ) =>
             {
                 self.whole_part(what);
                 let words = || Val::shaped(string_schema());
@@ -506,7 +575,11 @@ impl Py {
             return Val::opaque(at);
         };
         if matches!(what, Http::Params) {
-            let known = self.shared.borrow().get("local:%params").and_then(|p| p.entry(&key));
+            let known = self
+                .shared
+                .borrow()
+                .get("local:%params")
+                .and_then(|p| p.entry(&key));
             if let Some(known) = known {
                 return known;
             }
@@ -578,13 +651,18 @@ impl Py {
         }
         self.file_by_use(slot, key, name);
         match name {
-            "strip" | "lower" | "upper" | "title" | "replace" | "encode" | "startswith" | "endswith"
-            | "split" | "removeprefix" | "lstrip" | "rstrip" | "partition" => {
+            "strip" | "lower" | "upper" | "title" | "replace" | "encode" | "startswith"
+            | "endswith" | "split" | "removeprefix" | "lstrip" | "rstrip" | "partition" => {
                 let unknown = self
                     .records
                     .borrow()
                     .last()
-                    .and_then(|r| r.reads.iter().find(|x| x.slot == slot && x.name == key).cloned())
+                    .and_then(|r| {
+                        r.reads
+                            .iter()
+                            .find(|x| x.slot == slot && x.name == key)
+                            .cloned()
+                    })
                     .is_some_and(|x| is_unknown_schema(&x.schema));
                 if unknown {
                     self.note(|r| r.refine(slot, key, string_schema()));
@@ -605,7 +683,9 @@ impl Py {
                 }
                 match name {
                     "startswith" | "endswith" => boolean(),
-                    "split" | "partition" => Val::shaped(json!({"type": "array", "items": string_schema()})),
+                    "split" | "partition" => {
+                        Val::shaped(json!({"type": "array", "items": string_schema()}))
+                    }
                     _ => Val::shaped(string_schema()),
                 }
             }
@@ -649,7 +729,11 @@ impl Py {
                         let mime = given.name("content_type").and_then(|m| m.as_str());
                         let status = given.name("status").and_then(|s| s.as_int());
                         let text = Val::shaped(string_schema());
-                        super::replies::reply(status, mime.as_deref().unwrap_or("text/plain"), Some(text))
+                        super::replies::reply(
+                            status,
+                            mime.as_deref().unwrap_or("text/plain"),
+                            Some(text),
+                        )
                     }
                 };
                 self.reply_value(&made, 200);
@@ -668,10 +752,14 @@ impl Py {
                 }
             }
             "has_param" => boolean(),
-            _ if family == "falcon" && name.starts_with("get_param") => self.falcon_param(name, &given, at),
-            "url_for" | "build_absolute_uri" | "route_url" | "route_path" | "get_full_path" | "get_host"
-            | "static_url" => Val::shaped(json!({"type": "string", "format": "uri"})),
-            "is_disconnected" | "accepts" | "has_permission" | "is_ajax" | "client_accepts" => boolean(),
+            _ if family == "falcon" && name.starts_with("get_param") => {
+                self.falcon_param(name, &given, at)
+            }
+            "url_for" | "build_absolute_uri" | "route_url" | "route_path" | "get_full_path"
+            | "get_host" | "static_url" => Val::shaped(json!({"type": "string", "format": "uri"})),
+            "is_disconnected" | "accepts" | "has_permission" | "is_ajax" | "client_accepts" => {
+                boolean()
+            }
             "find_service" => {
                 let first = given.args.first().cloned().unwrap_or(Val::Nothing);
                 match (&first, self.scope_at(at)) {
@@ -691,7 +779,10 @@ impl Py {
             return Val::opaque(at);
         };
         let required = given.flag("required") == Some(true);
-        let schema = match name.trim_start_matches("get_param_as_").trim_start_matches("get_param") {
+        let schema = match name
+            .trim_start_matches("get_param_as_")
+            .trim_start_matches("get_param")
+        {
             "int" => json!({"type": "integer"}),
             "float" => json!({"type": "number"}),
             "bool" => json!({"type": "boolean"}),
@@ -710,7 +801,11 @@ impl Py {
         };
         let mut schema = schema;
         for (from, to) in [("min_value", "minimum"), ("max_value", "maximum")] {
-            if let Some(n) = given.name(from).and_then(|v| v.to_json()).filter(Value::is_number) {
+            if let Some(n) = given
+                .name(from)
+                .and_then(|v| v.to_json())
+                .filter(Value::is_number)
+            {
                 schema[to] = n;
             }
         }
@@ -742,7 +837,10 @@ impl Py {
                 }
                 "media" => self.amend_body(&val, Some("application/json")),
                 "data" | "stream" if *family == "falcon" && val.entry("%json").is_none() => {
-                    self.amend_body(&Val::shaped(json!({"type": "string", "format": "binary"})), None);
+                    self.amend_body(
+                        &Val::shaped(json!({"type": "string", "format": "binary"})),
+                        None,
+                    );
                 }
                 "text" | "body" | "data" if *family == "falcon" => self.amend_body(&val, None),
                 "json_body" | "json" => self.amend_body(&val, Some("application/json")),
@@ -754,7 +852,9 @@ impl Py {
                 _ => {}
             },
             Http::Request(_) | Http::Context(_) | Http::Session => {
-                if name.contains("user") || matches!(name, "auth" | "identity" | "token" | "claims" | "principal") {
+                if name.contains("user")
+                    || matches!(name, "auth" | "identity" | "token" | "claims" | "principal")
+                {
                     self.note(|r| r.user_set = true);
                 }
                 if !matches!(what, Http::Session) {
@@ -804,7 +904,14 @@ impl Py {
         })
     }
 
-    pub fn view_method(&self, owner: &Val, class: &Rc<Class>, name: &str, given: Given, at: Option<&Nd>) -> Val {
+    pub fn view_method(
+        &self,
+        owner: &Val,
+        class: &Rc<Class>,
+        name: &str,
+        given: Given,
+        at: Option<&Nd>,
+    ) -> Val {
         match view_family(class) {
             Some("tornado") => self.tornado_call(name, given, at),
             Some("drf" | "django") => self.django_view_call(owner, class, name, given, at),
@@ -817,12 +924,19 @@ impl Py {
 
     fn tornado_call(&self, name: &str, given: Given, at: Option<&Nd>) -> Val {
         match name {
-            "get_argument" | "get_query_argument" | "get_body_argument" | "get_arguments"
-            | "get_query_arguments" | "get_body_arguments" => {
+            "get_argument"
+            | "get_query_argument"
+            | "get_body_argument"
+            | "get_arguments"
+            | "get_query_arguments"
+            | "get_body_arguments" => {
                 let Some(key) = given.text(0, "name") else {
                     return Val::opaque(at);
                 };
-                let bodyless = matches!(self.method_now().as_deref(), None | Some("GET" | "HEAD" | "DELETE" | "OPTIONS"));
+                let bodyless = matches!(
+                    self.method_now().as_deref(),
+                    None | Some("GET" | "HEAD" | "DELETE" | "OPTIONS")
+                );
                 let slot = if name.contains("body") || !name.contains("query") && !bodyless {
                     Slot::Form
                 } else {
@@ -842,13 +956,15 @@ impl Py {
                 }
                 Val::http(Http::Field(slot, key))
             }
-            "get_cookie" | "get_secure_cookie" | "get_signed_cookie" => match given.text(0, "name") {
+            "get_cookie" | "get_secure_cookie" | "get_signed_cookie" => match given.text(0, "name")
+            {
                 Some(key) => self.read_part(&Http::Cookies, &key, false),
                 None => Val::opaque(at),
             },
             "write" | "finish" => {
                 if let Some(chunk) = given.args.first() {
-                    let json = matches!(chunk, Val::Map(_)) || self.schema_of(chunk).get("type") == Some(&json!("object"));
+                    let json = matches!(chunk, Val::Map(_))
+                        || self.schema_of(chunk).get("type") == Some(&json!("object"));
                     let fixed = self.records.borrow().last().and_then(|r| r.mime.clone());
                     let raw = chunk.entry("%json").is_some();
                     let mime = match (&fixed, json && !raw) {
@@ -879,7 +995,10 @@ impl Py {
                 Val::Null
             }
             "set_header" | "add_header" => {
-                if let (Some(key), Some(val)) = (given.text(0, "name"), given.args.get(1).and_then(Val::as_str)) {
+                if let (Some(key), Some(val)) = (
+                    given.text(0, "name"),
+                    given.args.get(1).and_then(Val::as_str),
+                ) {
                     if key.eq_ignore_ascii_case("content-type") {
                         self.note(|r| r.mime = Some(plain_mime(&val)));
                     }
@@ -887,15 +1006,21 @@ impl Py {
                 Val::Null
             }
             "redirect" => {
-                let status = given
-                    .name("status")
-                    .and_then(|s| s.as_int())
-                    .unwrap_or(if given.flag("permanent") == Some(true) { 301 } else { 302 });
+                let status = given.name("status").and_then(|s| s.as_int()).unwrap_or(
+                    if given.flag("permanent") == Some(true) {
+                        301
+                    } else {
+                        302
+                    },
+                );
                 self.note(|r| r.reply(Some(status), None, None));
                 Val::Null
             }
             "send_error" => {
-                let status = given.get(0, "status_code").and_then(|s| s.as_int()).unwrap_or(500);
+                let status = given
+                    .get(0, "status_code")
+                    .and_then(|s| s.as_int())
+                    .unwrap_or(500);
                 let (mime, body) = self.tornado_error(Some(status));
                 self.note(|r| r.reply(Some(status), mime, body));
                 Val::Null
@@ -911,14 +1036,33 @@ impl Py {
         }
     }
 
-    pub fn view_class_method(&self, class: &Rc<Class>, name: &str, given: Given, at: Option<&Nd>) -> Val {
+    pub fn view_class_method(
+        &self,
+        class: &Rc<Class>,
+        name: &str,
+        given: Given,
+        at: Option<&Nd>,
+    ) -> Val {
+        if let Some(val) = self.extension_call(&Val::Class(Rc::clone(class)), name, &given, at) {
+            return val;
+        }
         match name {
             // Kept with its class, for the route that uses it.
             "as_view" | "register" | "as_asgi" => {
                 let mut items = vec![
                     ("%view".to_owned(), Val::Class(Rc::clone(class))),
-                    ("%line".to_owned(), at.map_or(Val::Nothing, |n| Val::Int(i64::from(n.line())))),
+                    (
+                        "%line".to_owned(),
+                        at.map_or(Val::Nothing, |n| Val::Int(i64::from(n.line()))),
+                    ),
                 ];
+                // BoatViewSet.as_view({"get": "list", "post": "create"})
+                let actions = given.get(0, "actions").filter(|a| matches!(a, Val::Map(_)));
+                if let Some(actions) = actions.filter(|_| name == "as_view") {
+                    let lower = |(m, a): (String, Val)| (m.to_lowercase(), a);
+                    let table = actions.entries().into_iter().map(lower).collect();
+                    items.push(("%actions".to_owned(), Val::map(table)));
+                }
                 items.push(("%args".to_owned(), Val::list(given.args.clone())));
                 items.push(("%given".to_owned(), Val::map(given.named)));
                 Val::map(items)

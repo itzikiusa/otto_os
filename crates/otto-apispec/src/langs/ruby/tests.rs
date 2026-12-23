@@ -61,7 +61,10 @@ ActiveRecord::Schema[7.1].define(version: 2024) do
 end
 "#,
             ),
-            ("app/models/post.rb", "class Post < ApplicationRecord\n  has_many :comments\nend\n"),
+            (
+                "app/models/post.rb",
+                "class Post < ApplicationRecord\n  has_many :comments\nend\n",
+            ),
             (
                 "app/controllers/application_controller.rb",
                 r#"
@@ -346,7 +349,10 @@ end
     assert_eq!(fields(&found, post), ["place", "text"]);
     assert_eq!(statuses(post), [202, 401]);
     assert!(needs(post, &Scheme::Bearer));
-    assert_eq!(statuses(op(&found, "DELETE", "/api/v1/statuses/{id}")), [204]);
+    assert_eq!(
+        statuses(op(&found, "DELETE", "/api/v1/statuses/{id}")),
+        [204]
+    );
 }
 
 #[test]
@@ -360,22 +366,38 @@ fn classic_sinatra_and_others() {
     );
     assert_eq!(routes(&classic), ["GET /"]);
     assert_eq!(classic.needs_look[0].line, 5);
-    let other = read(&[("tiny.rb", "app = Tiny.new\napp.get('/x/:id') { |r| 'y' }\n")], &[]);
+    let other = read(
+        &[("tiny.rb", "app = Tiny.new\napp.get('/x/:id') { |r| 'y' }\n")],
+        &[],
+    );
     assert_eq!(routes(&other), ["GET /x/{id}"]);
     assert_eq!(other.ops[0].framework, "generic");
 }
 
 /// The schema of one field of an answer.
 fn part<'f>(found: &'f Found, o: &'f Op, status: i64, name: &str) -> &'f Value {
-    let schema = o.replies.iter().find(|r| r.status == Some(status)).and_then(|r| r.schema.as_ref());
+    let schema = o
+        .replies
+        .iter()
+        .find(|r| r.status == Some(status))
+        .and_then(|r| r.schema.as_ref());
     let schema = schema.unwrap_or(&Value::Null);
-    let to = schema.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next());
-    let schema = to.and_then(|n| found.components.schemas.get(n)).unwrap_or(schema);
+    let to = schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.rsplit('/').next());
+    let schema = to
+        .and_then(|n| found.components.schemas.get(n))
+        .unwrap_or(schema);
     &schema["properties"][name]
 }
 
 fn sent(o: &Op, status: i64) -> Option<&str> {
-    o.replies.iter().find(|r| r.status == Some(status))?.mime.as_deref()
+    o.replies
+        .iter()
+        .find(|r| r.status == Some(status))?
+        .mime
+        .as_deref()
 }
 
 /// The media types of the bodies that can be sent.
@@ -482,14 +504,26 @@ end
         ]
     );
     assert!(found.needs_look.is_empty(), "{:?}", found.needs_look);
-    assert_eq!(answer(&found, op(&found, "GET", "/water/tanks"), 200), ["litres"]);
-    assert_eq!(op(&found, "GET", "/prices").host.as_deref(), Some("growers.{domain}"));
+    assert_eq!(
+        answer(&found, op(&found, "GET", "/water/tanks"), 200),
+        ["litres"]
+    );
+    assert_eq!(
+        op(&found, "GET", "/prices").host.as_deref(),
+        Some("growers.{domain}")
+    );
     assert_eq!(sent(op(&found, "GET", "/past"), 302), Some("text/html"));
     assert_eq!(sent(op(&found, "ANY", "/pulse"), 200), Some("text/plain"));
     let update = op(&found, "PATCH", "/cacti/{id}");
-    assert_eq!(bodies(update), ["application/json", "application/x-www-form-urlencoded"]);
+    assert_eq!(
+        bodies(update),
+        ["application/json", "application/x-www-form-urlencoded"]
+    );
     assert_eq!(fields(&found, update), ["cactus"]);
-    assert_eq!(answer(&found, update, 200), ["height", "id", "name", "soils", "spiny"]);
+    assert_eq!(
+        answer(&found, update, 200),
+        ["height", "id", "name", "soils", "spiny"]
+    );
     assert_eq!(part(&found, update, 200, "height")["type"], "number");
     let spines = op(&found, "GET", "/cacti/{cactus_id}/spines");
     assert_eq!(params(spines), ["header:X-By?", "query:page?"]);
@@ -548,7 +582,7 @@ class Front < Sinatra::Base
   get('/sheet', provides: 'csv') { 'a,b' }
   get('/print') { send_file File.join(__dir__, 'print.pdf') }
   get('/late', host_name: 'late.example') { redirect '/jars', 303 }
-  get(%r{/no/(\d+)}) { 'x' }
+  get(%r{/no/(\d+)}) { json no: params['captures'].first }
 end
 "#,
             ),
@@ -562,6 +596,7 @@ end
             "GET /inner/a",
             "GET /jars/{id}",
             "GET /late",
+            "GET /no/{param1}",
             "GET /print",
             "GET /sheet",
             "POST /jars",
@@ -569,8 +604,14 @@ end
             "PUT /jars/{id}/label",
         ]
     );
-    assert_eq!(found.needs_look.len(), 1);
-    assert!(needs(op(&found, "GET", "/back"), &Scheme::Header("X-Api-Key".to_owned())));
+    assert!(found.needs_look.is_empty(), "{:?}", found.needs_look);
+    let number = op(&found, "GET", "/no/{param1}");
+    assert_eq!(params(number), ["path:param1"]);
+    assert_eq!(answer(&found, number, 200), ["no"]);
+    assert!(needs(
+        op(&found, "GET", "/back"),
+        &Scheme::Header("X-Api-Key".to_owned())
+    ));
     assert!(needs(op(&found, "GET", "/inner/a"), &Scheme::Bearer));
     let jars = op(&found, "POST", "/jars");
     assert!(needs(jars, &Scheme::Bearer));
@@ -579,13 +620,22 @@ end
     assert_eq!(fields(&found, jars), ["name"]);
     assert_eq!(answer(&found, jars, 201), ["name", "size"]);
     assert_eq!(sent(jars, 400), Some("application/json"));
-    assert_eq!(bodies(op(&found, "POST", "/lids")), ["application/x-www-form-urlencoded"]);
-    assert_eq!(bodies(op(&found, "PUT", "/jars/{id}/label")), ["multipart/form-data"]);
+    assert_eq!(
+        bodies(op(&found, "POST", "/lids")),
+        ["application/x-www-form-urlencoded"]
+    );
+    assert_eq!(
+        bodies(op(&found, "PUT", "/jars/{id}/label")),
+        ["multipart/form-data"]
+    );
     let one = op(&found, "GET", "/jars/{id}");
     assert_eq!(part(&found, one, 200, "id")["type"], "string");
     assert_eq!(part(&found, one, 200, "pieces")["items"]["type"], "string");
     assert_eq!(sent(op(&found, "GET", "/sheet"), 200), Some("text/csv"));
-    assert_eq!(sent(op(&found, "GET", "/print"), 200), Some("application/pdf"));
+    assert_eq!(
+        sent(op(&found, "GET", "/print"), 200),
+        Some("application/pdf")
+    );
     let late = op(&found, "GET", "/late");
     assert_eq!(late.host.as_deref(), Some("late.example"));
     assert_eq!(statuses(late), [303]);
@@ -671,14 +721,381 @@ end
     );
     assert!(found.needs_look.is_empty(), "{:?}", found.needs_look);
     assert!(needs(op(&found, "GET", "/gold"), &Scheme::Bearer));
-    assert_eq!(part(&found, op(&found, "GET", "/sign"), 200, "about")["type"], "string");
+    assert_eq!(
+        part(&found, op(&found, "GET", "/sign"), 200, "about")["type"],
+        "string"
+    );
     let all = op(&found, "GET", "/loaves");
     assert_eq!(params(all), ["header:Accept-Version"]);
     assert_eq!(answer(&found, all, 200), ["id", "weight"]);
     let post = op(&found, "POST", "/orders");
     assert_eq!(statuses(post), [201]);
-    assert_eq!(bodies(post), ["application/json", "application/x-www-form-urlencoded"]);
+    assert_eq!(
+        bodies(post),
+        ["application/json", "application/x-www-form-urlencoded"]
+    );
     assert_eq!(part(&found, post, 201, "note")["type"], "string");
     assert_eq!(statuses(op(&found, "PUT", "/orders")), [200]);
     assert_eq!(sent(op(&found, "GET", "/gone"), 301), Some("text/plain"));
+}
+
+#[test]
+fn rails_devise() {
+    let found = read(
+        &[
+            (
+                "config/routes.rb",
+                r#"
+Rails.application.routes.draw do
+  devise_for :gardeners, path: 'team', path_names: { sign_in: 'enter', sign_up: 'join' },
+             controllers: { sessions: 'team/sessions' }, skip: [:passwords]
+  scope '/v1' do
+    devise_for :guests, only: :sessions, sign_out_via: [:get, :delete]
+  end
+  devise_for :ghosts
+  mount_plant_auth_for 'Gardener'
+end
+"#,
+            ),
+            (
+                "app/models/gardener.rb",
+                r#"
+class Gardener < ApplicationRecord
+  devise :database_authenticatable, :registerable, :recoverable, :trackable
+  devise :lockable, :confirmable, :omniauthable, unlock_strategy: :time, omniauth_providers: %i[moss]
+end
+"#,
+            ),
+            (
+                "app/models/guest.rb",
+                "class Guest < ApplicationRecord\n  include Enters\nend\n",
+            ),
+            (
+                "app/models/concerns/enters.rb",
+                "module Enters\n  included do\n    devise :database_authenticatable, :confirmable\n  end\nend\n",
+            ),
+            (
+                "app/controllers/team/sessions_controller.rb",
+                "class Team::SessionsController < Devise::SessionsController\n  def create\n    render json: { ok: true }\n  end\nend\n",
+            ),
+        ],
+        &[],
+    );
+    let want = [
+        "DELETE /team",
+        "DELETE /team/sign_out",
+        "DELETE /v1/guests/sign_out",
+        "GET /team/auth/moss/callback",
+        "GET /team/cancel",
+        "GET /team/confirmation",
+        "GET /team/confirmation/new",
+        "GET /team/edit",
+        "GET /team/enter",
+        "GET /team/join",
+        "GET /v1/guests/sign_in",
+        "GET /v1/guests/sign_out",
+        "PATCH /team",
+        "POST /team",
+        "POST /team/auth/moss",
+        "POST /team/auth/moss/callback",
+        "POST /team/confirmation",
+        "POST /team/enter",
+        "POST /v1/guests/sign_in",
+        "PUT /team",
+    ];
+    assert_eq!(routes(&found), want);
+    assert_eq!(
+        part(&found, op(&found, "POST", "/team/enter"), 200, "ok")["type"],
+        "boolean"
+    );
+    let looks: Vec<u32> = found.needs_look.iter().map(|l| l.line).collect();
+    assert_eq!(looks, [8, 9]);
+}
+
+#[test]
+fn grape_with_names_made_of_names_and_shared_params() {
+    let found = read(
+        &[
+            (
+                "app/api/mount.rb",
+                r#"
+module Shop
+  class Mount < Grape::API
+    VERSION = "v2"
+    PREFIX = "/shop"
+    prefix File.join(PREFIX.delete_prefix("/"), VERSION).freeze
+    mount Shop::Pens
+  end
+end
+"#,
+            ),
+            (
+                "app/api/pens.rb",
+                r#"
+module Shop
+  OPTIONAL = { size: { type: Integer, desc: -> { "x" } } }.freeze
+  class Pens < Grape::API
+    helpers do
+      params :new_pen do
+        OPTIONAL.each do |key, params|
+          optional key, params
+        end
+      end
+      params :old_pen do
+        OPTIONAL.each { |key, params| optional key, params.except(:desc) }
+      end
+    end
+    namespace :pens do
+      params { use :new_pen }
+      post("/new") { status 201 }
+      KINDS = (%w[ink ball] + ["felt"]).freeze
+      KINDS.each do |kind|
+        get("/#{kind}") { [] }
+      end
+    end
+  end
+end
+"#,
+            ),
+        ],
+        &[],
+    );
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /shop/v2/pens/ball",
+            "GET /shop/v2/pens/felt",
+            "GET /shop/v2/pens/ink",
+            "POST /shop/v2/pens/new"
+        ]
+    );
+}
+
+#[test]
+fn rails_options_of_the_older_kind() {
+    let code = r#"
+Rails.application.routes.draw do
+  match 'pens' => 'pens#all', :via => [:get, :post], :as => :all_pens
+  scope :path => 'box', :module => 'boxes' do
+    get 'top' => 'lids#top', :constraints => { :id => /\d+/ }
+  end
+  scope '(:locale)' do
+    get 'ink', to: 'inks#one'
+  end
+  with_options only: [:index] do
+    resources :caps
+  end
+end
+"#;
+    let found = read(&[("config/routes.rb", code)], &[]);
+    assert_eq!(
+        routes(&found),
+        [
+            "GET /box/top",
+            "GET /caps",
+            "GET /ink",
+            "GET /pens",
+            "GET /{locale}/ink",
+            "POST /pens"
+        ]
+    );
+    assert_eq!(found.needs_look.len(), 0);
+}
+
+#[test]
+fn rails_helpers_from_modules_and_gems() {
+    let code = r#"
+Rails.application.routes.draw do
+  extend PenRoutes
+  concern :noted do |options|
+    resources :notes, options
+  end
+  resources :caps, only: [] do
+    concerns :noted, only: :index
+  end
+  use_doorkeeper scope: 'login' do
+    skip_controllers :applications, :authorized_applications, :token_info
+  end
+  pen_pages :ink
+  graph_of :pens, depth: 2
+end
+"#;
+    let module = r#"
+module PenRoutes
+  def self.extended(router)
+    router.instance_exec { get :pens, to: 'pens#all' }
+  end
+  def pen_pages(name)
+    get "/pages/#{name}", to: 'pens#page'
+  end
+end
+"#;
+    let found = read(
+        &[("config/routes.rb", code), ("lib/pen_routes.rb", module)],
+        &[],
+    );
+    assert_eq!(
+        routes(&found),
+        [
+            "DELETE /login/authorize",
+            "GET /caps/{cap_id}/notes",
+            "GET /login/authorize",
+            "GET /login/authorize/native",
+            "GET /pages/ink",
+            "GET /pens",
+            "POST /login/authorize",
+            "POST /login/introspect",
+            "POST /login/revoke",
+            "POST /login/token"
+        ]
+    );
+    let looks: Vec<u32> = found.needs_look.iter().map(|l| l.line).collect();
+    assert_eq!(looks, [14]);
+}
+
+#[test]
+fn rails_usual_actions_and_names_in_quotes() {
+    let code = r#"
+Rails.application.routes.draw do
+  get 'desk' => 'desk/home#index', as: :desk
+  resource :shop do
+    get :index
+    put 'lids', action: 'lids'
+  end
+  resources :pens, only: [] do
+    collection { put :update }
+    member { get :caps }
+    get :show, on: :member
+  end
+end
+"#;
+    let found = read(&[("config/routes.rb", code)], &[]);
+    let all = routes(&found);
+    for one in [
+        "GET /desk",
+        "PUT /shop/lids",
+        "PUT /pens",
+        "GET /pens/{id}/caps",
+        "GET /pens/{id}",
+    ] {
+        assert!(all.iter().any(|r| r == one), "{one} in {all:?}");
+    }
+    assert!(!all.iter().any(|r| r == "GET /shop/index"));
+}
+
+#[test]
+fn sinatra_spaced_patterns_and_calls_to_others() {
+    let code = r#"
+require 'sinatra'
+get %r{
+  /pens/   # all of them
+  (\w+)    # one
+}x do |id|
+  id
+end
+"#;
+    let far = "class Far\n  def go\n    far_connection.post('/v1/token') do |r|\n      r.body = 'a'\n    end\n  end\nend\n";
+    let found = read(&[("app.rb", code), ("lib/far.rb", far)], &[]);
+    assert_eq!(routes(&found), ["GET /pens/{param1}"]);
+}
+
+#[test]
+fn functions_and_modules_that_add_routes() {
+    let sinatra = r#"
+require 'sinatra/base'
+module Pages
+  def self.registered(app)
+    app.get('/listed') { 1 }
+  end
+  def page(name)
+    get "/pages/#{name}" do
+      name
+    end
+  end
+  def loops
+    loops
+  end
+end
+class Shop < Sinatra::Base
+  register Pages
+  page :pens
+  loops
+  def self.both(path, &block)
+    get path, &block
+    post path, &block
+  end
+  both('/both') { 'x' }
+  get '/said', &method(:said)
+end
+"#;
+    let grape = r#"
+module Noted
+  extend ActiveSupport::Concern
+  included do
+    get(:notes) { }
+  end
+end
+module Old
+  def self.included(base)
+    base.class_eval do
+      get(:old) { }
+    end
+  end
+end
+module Shelf
+  def shelf(name)
+    resource name do
+      get { }
+      yield if block_given?
+    end
+  end
+end
+class Root < Grape::API
+  extend Shelf
+  include Noted
+  include Old
+  shelf(:caps) { delete(:all) { } }
+  scope(:quiet) { put(:ink) { } }
+end
+"#;
+    let sinatra = read(&[("app.rb", sinatra)], &[]);
+    let said = "GET /said";
+    let all = routes(&sinatra);
+    let rest: Vec<&String> = all.iter().filter(|r| *r != said).collect();
+    assert_eq!(
+        rest,
+        ["GET /both", "GET /listed", "GET /pages/pens", "POST /both"]
+    );
+    let grape = read(&[("api.rb", grape)], &[]);
+    assert_eq!(
+        routes(&grape),
+        [
+            "DELETE /caps/all",
+            "GET /caps",
+            "GET /notes",
+            "GET /old",
+            "PUT /ink"
+        ]
+    );
+}
+
+#[test]
+fn rails_functions_of_a_module_with_routes() {
+    let main = "Rails.application.routes.draw do
+  extend PenRoutes
+  pen_routes
+  %w[caps lids].each_with_index { |name, i| get name, to: 'x#y' }
+  lost_routes
+end
+";
+    let module = "module PenRoutes
+  def pen_routes
+    namespace(:shop) { resources :pens, only: :index }
+  end
+end
+";
+    let files = [("config/routes.rb", main), ("lib/pen_routes.rb", module)];
+    let found = read(&files, &[]);
+    assert_eq!(routes(&found), ["GET /caps", "GET /lids", "GET /shop/pens"]);
+    assert_eq!(found.needs_look.len(), 1);
 }

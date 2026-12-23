@@ -1001,6 +1001,44 @@
   },
   {
    "method": "GET",
+   "raw_path": "/^\\/isbn\\/(\\d+)$/",
+   "path": "/isbn/{path}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "pattern": "\\d+",
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
    "raw_path": "/kinds/novels",
    "path": "/kinds/novels",
    "parameters": [],
@@ -1483,19 +1521,6 @@
  ],
  "runtime_only": [
   {
-   "method": "GET",
-   "path": "/^\\/isbn\\/(\\d+)$/",
-   "raw_path": "/^\\/isbn\\/(\\d+)$/",
-   "kind": "regex",
-   "parameters": [],
-   "other_parameters": "unknown",
-   "request_schema": "unknown",
-   "auth": "unknown",
-   "responses": "unknown",
-   "file": "src/routes/addresses.js",
-   "line": 20
-  },
-  {
    "method": "POST",
    "raw_path": "/from-env/hook",
    "path": "/from-env/hook",
@@ -1534,19 +1559,6 @@
      "text/html": "unknown"
     }
    }
-  },
-  {
-   "method": "HEAD",
-   "path": "/^\\/isbn\\/(\\d+)$/",
-   "raw_path": "/^\\/isbn\\/(\\d+)$/",
-   "kind": "implicit",
-   "parameters": [],
-   "auth": "unknown",
-   "status_without_login": 404,
-   "status_with_login": 404,
-   "other_parameters": "unknown",
-   "request_schema": "unknown",
-   "responses": "unknown"
   },
   {
    "method": "HEAD",
@@ -1781,6 +1793,35 @@
    "raw_path": "/hours",
    "path": "/hours",
    "parameters": [],
+   "kind": "implicit",
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json; charset=utf-8",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "raw_path": "/^\\/isbn\\/(\\d+)$/",
+   "path": "/isbn/{path}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "pattern": "\\d+",
+     "schema": "unknown"
+    }
+   ],
    "kind": "implicit",
    "auth": {
     "required": false

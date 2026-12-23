@@ -55,9 +55,9 @@ pub(super) const KEYWORDS: &[&str] = &[
 ];
 
 const OPS: &[&str] = &[
-    "**=", "<=>", "===", "...", "<<=", ">>=", "&&=", "||=", "&.", "**", "==", "!=", ">=", "<=", "&&",
-    "||", "=~", "!~", "..", "::", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<", ">>", "->",
-    "=>",
+    "**=", "<=>", "===", "...", "<<=", ">>=", "&&=", "||=", "&.", "**", "==", "!=", ">=", "<=",
+    "&&", "||", "=~", "!~", "..", "::", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<", ">>",
+    "->", "=>",
 ];
 
 struct Lx<'a> {
@@ -70,9 +70,18 @@ struct Lx<'a> {
     /// Where the text goes on behind the here-documents of this line.
     resume: Option<(usize, u32)>,
     out: Vec<Rt>,
+    /// Strings around this code.
+    level: u32,
 }
 
+/// Strings in the code of strings that are read.
+const MAX_LEVEL: u32 = 30;
+
 pub(super) fn lex(src: &str, line: u32) -> Vec<Rt> {
+    inside(src, line, 0)
+}
+
+fn inside(src: &str, line: u32, level: u32) -> Vec<Rt> {
     let mut lx = Lx {
         src,
         b: src.as_bytes(),
@@ -82,6 +91,7 @@ pub(super) fn lex(src: &str, line: u32) -> Vec<Rt> {
         doc: String::new(),
         resume: None,
         out: Vec::new(),
+        level,
     };
     while lx.i < lx.b.len() {
         if !lx.one() {
@@ -165,7 +175,9 @@ impl Lx<'_> {
         let first = self.i == 0 || self.b[self.i - 1] == b'\n';
         if first {
             if self.src[self.i..].starts_with("=begin") {
-                let end = self.src[self.i..].find("\n=end").map_or(self.b.len(), |e| self.i + e + 5);
+                let end = self.src[self.i..]
+                    .find("\n=end")
+                    .map_or(self.b.len(), |e| self.i + e + 5);
                 self.line += self.src[self.i..end].matches('\n').count() as u32;
                 self.i = end;
                 return true;
@@ -189,9 +201,14 @@ impl Lx<'_> {
                 self.sp = true;
             }
             b'#' => {
-                let end = self.src[self.i..].find('\n').map_or(self.b.len(), |e| self.i + e);
+                let end = self.src[self.i..]
+                    .find('\n')
+                    .map_or(self.b.len(), |e| self.i + e);
                 let text = self.src[self.i..end].trim_start_matches('#').trim();
-                let alone = self.out.last().is_none_or(|t| t.line != line || t.t == T::Nl);
+                let alone = self
+                    .out
+                    .last()
+                    .is_none_or(|t| t.line != line || t.t == T::Nl);
                 if alone && !text.starts_with("frozen_string") && !text.starts_with("rubocop") {
                     self.doc.push_str(text);
                     self.doc.push('\n');
@@ -221,9 +238,7 @@ impl Lx<'_> {
             b'/' if self.starts_value(self.at(1)) => {
                 self.i += 1;
                 self.quoted(b'/', b'/', true, T::Regex);
-                while self.at(0).is_ascii_lowercase() {
-                    self.i += 1;
-                }
+                self.flags();
             }
             b'%' if self.percent() => {}
             b'<' if self.heredoc() => {}
@@ -263,7 +278,10 @@ impl Lx<'_> {
             _ => {
                 let rest = &self.src[self.i..];
                 let op = OPS.iter().find(|op| rest.starts_with(**op));
-                let len = op.map_or_else(|| rest.chars().next().map_or(1, char::len_utf8), |op| op.len());
+                let len = op.map_or_else(
+                    || rest.chars().next().map_or(1, char::len_utf8),
+                    |op| op.len(),
+                );
                 let text = if c == b';' { "\n" } else { &rest[..len] }.to_owned();
                 self.i += len;
                 self.push(if c == b';' { T::Nl } else { T::Op }, &text, line);
@@ -278,7 +296,10 @@ impl Lx<'_> {
             self.i += 1;
         }
         let mark = matches!(self.at(0), b'?' | b'!');
-        if mark && (self.at(1) != b'=' || self.at(2) == b'=') && !(self.at(0) == b'?' && self.at(1) == b':') {
+        if mark
+            && (self.at(1) != b'=' || self.at(2) == b'=')
+            && !(self.at(0) == b'?' && self.at(1) == b':')
+        {
             self.i += 1;
         }
         self.src[start..self.i].to_owned()
@@ -293,6 +314,36 @@ impl Lx<'_> {
             self.i += 1;
             self.sp = true;
         }
+    }
+
+    /// The letters after a pattern. With `x`, spaces and comments in the
+    /// pattern say nothing.
+    fn flags(&mut self) {
+        let mut spaced = false;
+        while self.at(0).is_ascii_lowercase() {
+            spaced |= self.at(0) == b'x';
+            self.i += 1;
+        }
+        let Some(last) = self.out.last_mut().filter(|t| spaced && t.parts.is_empty()) else {
+            return;
+        };
+        let mut out = String::new();
+        for line in last.s.lines() {
+            let (mut quoted, mut set) = (false, false);
+            for c in line.chars() {
+                match c {
+                    _ if quoted => {}
+                    '#' if !set => break,
+                    '[' => set = true,
+                    ']' => set = false,
+                    c if c.is_whitespace() && !set => continue,
+                    _ => {}
+                }
+                quoted = c == '\\' && !quoted;
+                out.push(c);
+            }
+        }
+        last.s = out;
     }
 
     /// The rest of a string up to its closing sign.
@@ -367,7 +418,8 @@ impl Lx<'_> {
             }
         }
         let end = self.i.saturating_sub(1).max(start);
-        Piece::Code(lex(self.src.get(start..end).unwrap_or(""), line))
+        let code = self.src.get(start..end).filter(|_| self.level < MAX_LEVEL);
+        Piece::Code(inside(code.unwrap_or(""), line, self.level + 1))
     }
 
     /// `%w[..]`, `%i[..]`, `%r{..}`, `%q(..)`, `%(..)`
@@ -397,9 +449,7 @@ impl Lx<'_> {
             }
             b'r' => {
                 self.quoted(open, close, true, T::Regex);
-                while self.at(0).is_ascii_lowercase() {
-                    self.i += 1;
-                }
+                self.flags();
             }
             _ => self.quoted(open, close, !matches!(kind, b'q' | b's'), T::Str),
         }
@@ -427,7 +477,9 @@ impl Lx<'_> {
         let line = self.line;
         let used = 2 + usize::from(dash) + len + 2 * usize::from(quote.is_some());
         let (from, from_line) = self.resume.unwrap_or_else(|| {
-            let end = self.src[self.i..].find('\n').map_or(self.b.len(), |e| self.i + e + 1);
+            let end = self.src[self.i..]
+                .find('\n')
+                .map_or(self.b.len(), |e| self.i + e + 1);
             (end, self.line + 1)
         });
         let mut at = from;
@@ -454,10 +506,13 @@ pub(super) fn flat(toks: &[Rt]) -> Vec<Tok> {
     let mut out = Vec::new();
     for t in toks {
         let known = match t.s.as_str() {
-            "authenticate_or_request_with_http_token" | "authenticate_with_http_token"
+            "authenticate_or_request_with_http_token"
+            | "authenticate_with_http_token"
             | "doorkeeper_authorize!" => Some("Bearer".to_owned()),
-            "authenticate_or_request_with_http_basic" | "authenticate_with_http_basic"
-            | "http_basic_authenticate_with" | "Rack::Auth::Basic" => Some("Basic".to_owned()),
+            "authenticate_or_request_with_http_basic"
+            | "authenticate_with_http_basic"
+            | "http_basic_authenticate_with"
+            | "Rack::Auth::Basic" => Some("Basic".to_owned()),
             s => s.strip_prefix("HTTP_").map(header),
         };
         let k = match (&known, t.t) {
@@ -505,7 +560,10 @@ mod tests {
     use super::*;
 
     fn show(src: &str) -> Vec<String> {
-        lex(src, 1).iter().map(|t| format!("{:?} {}", t.t, t.s.trim())).collect()
+        lex(src, 1)
+            .iter()
+            .map(|t| format!("{:?} {}", t.t, t.s.trim()))
+            .collect()
     }
 
     #[test]
@@ -513,8 +571,20 @@ mod tests {
         assert_eq!(
             show("get '/a', to: :b, id: /\\d+/ # x\nx = a / b"),
             [
-                "Id get", "Str /a", "Op ,", "Label to", "Sym b", "Op ,", "Label id", "Regex \\d+",
-                "Nl ", "Id x", "Op =", "Id a", "Op /", "Id b",
+                "Id get",
+                "Str /a",
+                "Op ,",
+                "Label to",
+                "Sym b",
+                "Op ,",
+                "Label id",
+                "Regex \\d+",
+                "Nl ",
+                "Id x",
+                "Op =",
+                "Id a",
+                "Op /",
+                "Id b",
             ]
         );
         assert_eq!(show("%w[a b]\n  .each"), ["Words a b", "Op .", "Id each"]);

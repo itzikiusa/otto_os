@@ -352,6 +352,33 @@ fn upload_member(name: &str) -> Option<Val> {
 /// Follows what is done with values of a request.
 pub(crate) struct Values;
 
+/// A setting the program reads itself while it starts, such as the `getProperty`
+/// of Koin or `Configuration.GetValue<string>("Base:Path")`.
+fn setting(w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>) -> Option<Val> {
+    let reads = [
+        "getProperty",
+        "getPropertyOrNull",
+        "getRequiredProperty",
+        "getString",
+        "GetValue",
+    ];
+    if !reads.contains(&c.name) || w.now().is_some() {
+        return None;
+    }
+    // An object of the program has its own idea of what this means.
+    if c.recv
+        .is_some_and(|v| matches!(v, Val::Host(..) | Val::Obj(_) | Val::Map(_)))
+    {
+        return None;
+    }
+    if c.recv.is_none() && !vm.prog.functions(c.name, &frame.scope).is_empty() {
+        return None;
+    }
+    let key = c.str(0)?.replace(':', ".");
+    let file = &frame.scope.unit.file;
+    vm.prog.config.get(file, &key).map(Val::Str)
+}
+
 impl Dialect for Values {
     fn packages(&self) -> &[&str] {
         &[]
@@ -380,7 +407,10 @@ impl Dialect for Values {
         }
     }
 
-    fn call(&self, w: &mut Web<'_>, vm: &Vm<'_>, _frame: &Frame, c: &CallIn<'_>) -> Option<Val> {
+    fn call(&self, w: &mut Web<'_>, vm: &Vm<'_>, frame: &Frame, c: &CallIn<'_>) -> Option<Val> {
+        if let Some(v) = setting(w, vm, frame, c) {
+            return Some(v);
+        }
         if let Some(Val::Host(kind @ (UPLOADS | FIELD), _)) = c.recv {
             return upload_call(w, vm, kind, c);
         }

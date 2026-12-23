@@ -6,12 +6,12 @@ use std::rc::Rc;
 
 use super::ctx::{file_mime, BodyUse, ParamUse, ReplyBody, ReplyUse, Style, ANY_FILE};
 use super::eval::{Env, Interp};
-use super::restful;
 use super::stdlib;
 use super::types::{named, no_binds, Ty};
 use super::value::{FnVal, RouterVal, Val, K};
+use super::{entries, restful};
 use super::{FnDecl, GoRepo, SrcFile};
-use crate::ast::{self, Nd};
+use crate::ast::Nd;
 use crate::langs::lines::FoundRoute;
 use crate::model::Auth;
 use crate::text::{detect_auth_hint_from_text, looks_like_route_path, to_openapi_path};
@@ -28,7 +28,7 @@ pub struct GoSource {
 }
 
 /// A registration that was seen but not resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GoFinding {
     pub file: String,
     pub line: u32,
@@ -36,7 +36,7 @@ pub struct GoFinding {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct GoRoutes {
     pub routes: Vec<FoundRoute>,
     pub unresolved: Vec<GoFinding>,
@@ -69,6 +69,8 @@ pub(crate) struct Stated {
     pub links: bool,
     /// The handler compares the address itself.
     pub own_path: bool,
+    /// Only a comment above the handler says so.
+    pub comment: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +84,7 @@ pub(crate) enum Kind {
     Dropped,
 }
 
+#[derive(Clone)]
 pub(crate) struct Reg {
     pub kind: Kind,
     /// Empty for every method.
@@ -113,6 +116,8 @@ pub(crate) struct App {
     pub error_handler: Option<Val>,
     /// Path of a go-restful web service, which is set after it is made.
     pub root: String,
+    /// That path is made while the service runs.
+    pub unknown_root: bool,
     /// Media types that service takes and gives.
     pub consumes: Vec<String>,
     pub produces: Vec<String>,
@@ -134,16 +139,18 @@ pub(crate) struct RouteLog {
     /// What is put around a whole application when it is served.
     pub outer: Vec<(u32, Vec<(Val, String)>)>,
     pub needs: Vec<GoFinding>,
-    /// Names of functions that lead to a registration.
-    pub interesting: HashSet<String>,
     /// Functions that surely do, or call one that does.
     pub leads: HashSet<(usize, u32)>,
+    /// The same as `called_keys` names them.
+    lead_keys: HashSet<String>,
     pub visited: HashSet<(usize, u32)>,
     /// Registration calls that were evaluated.
-    seen: HashSet<(usize, u32)>,
+    pub(super) seen: HashSet<(usize, u32)>,
     registers: HashMap<(usize, u32), bool>,
     /// Closures that register routes and were not called yet.
     pub pending: Vec<Rc<FnVal>>,
+    /// Those that `init` made, for later.
+    pub kept: Vec<Rc<FnVal>>,
     /// Routers of the current entry whose creation is not visible.
     implied: BTreeMap<&'static str, Rc<RouterVal>>,
     /// Routers a package keeps for its package-level functions.
@@ -183,11 +190,8 @@ pub(crate) fn verb(name: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Steps for a function that only by a common name seems to lead to routes.
-const UNSURE_STEPS: u32 = 60_000;
-
 /// Names of functions and methods that register routes in some framework.
-fn is_register_name(name: &str) -> bool {
+pub(super) fn is_register_name(name: &str) -> bool {
     // Hertz has a second name for each, which also takes the handler's name.
     let name = name.strip_suffix("EX").unwrap_or(name);
     verb(name).is_some()
@@ -264,6 +268,7 @@ impl RouteLog {
             wraps: Vec::new(),
             controller: None,
             notes: Vec::new(),
+            methods: Vec::new(),
         }
     }
 
@@ -310,6 +315,7 @@ impl RouteLog {
             wraps: Vec::new(),
             controller: of.controller.clone(),
             notes: of.notes.clone(),
+            methods: of.methods.clone(),
         }
     }
 }
@@ -472,10 +478,14 @@ impl Interp<'_> {
             return None;
         }
         let raw = known[0].to_owned();
-        let (method, host, raw) = if router.framework == "go-net-http" {
-            split_pattern(&raw)
-        } else {
-            (None, None, raw)
+        let (method, host, raw) = match router.framework {
+            "go-net-http" => split_pattern(&raw),
+            // Chi takes `GET /seeds` too, but no host.
+            "go-chi" if raw.contains(' ') => {
+                let (method, _, raw) = split_pattern(&raw);
+                (method, None, raw)
+            }
+            _ => (None, None, raw),
         };
         let named = host.map(|host| RouterVal {
             host: Some(host),
@@ -483,6 +493,11 @@ impl Interp<'_> {
         });
         let router = named.as_ref().unwrap_or(router);
         let methods = method.map_or(methods, |m| vec![m]);
+        let methods = if methods.is_empty() {
+            router.methods.clone()
+        } else {
+            methods
+        };
         if !raw.is_empty() && !looks_like_route_path(&raw) {
             self.need(Some(path), n, "This does not look like a path.");
             return None;
@@ -586,6 +601,7 @@ impl Interp<'_> {
             text,
             stated,
         });
+        self.earned();
         Some(self.log.regs.len() - 1)
     }
 
@@ -677,6 +693,44 @@ impl Interp<'_> {
 
     // ---- calls on routers ---------------------------------------------------
 
+    /// The router in a struct such as `type App struct { *fiber.App }`, which
+    /// has all methods of the router that it does not define itself.
+    fn embedded_router(&mut self, base: &Val, name: &str, depth: u8) -> Option<Rc<RouterVal>> {
+        let own = base
+            .ty
+            .base()
+            .named()
+            .is_some_and(|t| self.repo.is_own(&t.pkg));
+        if depth > 2 || !own || self.own_method(&base.ty, name) {
+            return None;
+        }
+        let Ty::Struct(body, binds) = self.repo.underlying(base.ty.base()) else {
+            return None;
+        };
+        let fields = self.repo.struct_fields(&body, &binds);
+        for (field, _) in fields.iter().filter(|(_, embedded)| *embedded) {
+            let inner = self.field(base, &field.go_name).real();
+            if let Some(router) = inner.options().iter().find_map(|v| match &v.k {
+                K::Router(router) => Some(Rc::clone(router)),
+                _ => None,
+            }) {
+                return Some(router);
+            }
+            if let Some(framework) = stdlib::router_type(&field.ty) {
+                return Some(self.log.implied_router(framework));
+            }
+            let inner = if inner.ty.is_unknown() {
+                Val::of(field.ty.clone())
+            } else {
+                inner
+            };
+            if let Some(router) = self.embedded_router(&inner, name, depth + 1) {
+                return Some(router);
+            }
+        }
+        None
+    }
+
     /// The router behind the receiver of a call.
     fn as_router(
         &mut self,
@@ -692,6 +746,9 @@ impl Interp<'_> {
         }
         if let Some(framework) = stdlib::router_type(&base.ty) {
             return Some(self.log.implied_router(framework));
+        }
+        if let Some(router) = self.embedded_router(base, name, 0) {
+            return Some(router);
         }
         // Without a type, the shape of the call has to be convincing.
         if !is_register_name(name) || !matches!(base.k, K::None | K::Extern(_)) {
@@ -748,7 +805,7 @@ impl Interp<'_> {
     /// The framework a file imports, for a router whose type is not known.
     fn guess_framework(&self, n: &Nd) -> &'static str {
         let mut found = "generic";
-        for spec in crate::ast::root(&n.f).all("import_spec") {
+        for spec in GoRepo::imports(&n.f) {
             let path = spec.field_text("path");
             for (part, framework) in [
                 ("gofiber/fiber", "go-fiber"),
@@ -875,6 +932,38 @@ impl Interp<'_> {
                 let index = self.register(router, methods, path, handlers, Stated::default(), n);
                 Some(index.map_or_else(Val::unknown, |i| Val::with(Ty::Unknown, K::Reg(i))))
             }
+            // `app.PartyConfigure("/seeds", new(Seeds))`, whose `Configure` gets
+            // the party.
+            "PartyConfigure" | "API" if router.framework == "go-iris" => {
+                let path = self.group_path(first, n)?;
+                let inner = router_val(self.log.inner(router, &path, Vec::new()));
+                for (part, _) in self.handlers(args, nodes, 1) {
+                    let setup = match part.func() {
+                        Some(_) => Some(part),
+                        None => self.method_value(&part, "Configure"),
+                    };
+                    match setup {
+                        Some(setup) => {
+                            self.apply(env, &setup, vec![inner.clone()], n);
+                        }
+                        None => self.need(None, n, "The source of this part is not available."),
+                    }
+                }
+                Some(if name == "API" { same() } else { inner })
+            }
+            "CreateRoutes" if router.framework == "go-iris" => {
+                let methods = self.methods_of(first);
+                let handlers = self.handlers(args, nodes, 2);
+                self.register(
+                    router,
+                    methods,
+                    args.get(1)?,
+                    handlers,
+                    Stated::default(),
+                    n,
+                );
+                Some(Val::unknown())
+            }
             "HandleMany" => {
                 let methods = self.methods_of(first);
                 let paths = args.get(1).and_then(Val::as_str).unwrap_or("").to_owned();
@@ -895,10 +984,16 @@ impl Interp<'_> {
                 }
                 Some(Val::unknown())
             }
+            "WWW" if router.framework == "go-iris" => {
+                let mut inner = self.log.inner(router, "", Vec::new());
+                inner.host = Some("www.*".to_owned());
+                Some(router_val(inner))
+            }
             "Group" | "Party" | "Route" | "PartyFunc" | "RouteChain" | "Host" | "Domain"
+            | "Subdomain"
                 if (name, router.framework) != ("Host", "go-gorilla-mux") =>
             {
-                let named_host = matches!(name, "Host" | "Domain");
+                let named_host = matches!(name, "Host" | "Domain" | "Subdomain");
                 let has_path = may_be_path(first) && !args.is_empty();
                 let path = if has_path && !named_host {
                     match self.group_path(first, n) {
@@ -1019,6 +1114,45 @@ impl Interp<'_> {
                 Some(self.describe(index, name, args, nodes, n))
             }
             "Name" | "StrictSlash" | "SkipClean" | "UseEncodedPath" | "SetName" => Some(same()),
+            // An Iris application, or a controller application on a party, gives
+            // itself back.
+            "Configure" | "ConfigureContainer" if router.framework == "go-iris" => {
+                for (setup, _) in self.handlers(args, nodes, 0) {
+                    self.apply(env, &setup, vec![same()], n);
+                }
+                Some(same())
+            }
+            "HandleError"
+            | "Register"
+            | "RegisterDependency"
+            | "Clone"
+            | "SortByNumMethods"
+            | "EnableStructDependents"
+            | "SetRegisterRule"
+            | "SetExecutionRules"
+            | "AllowMethods"
+            | "Validator"
+            | "SetControllersNoLog"
+            | "Done"
+            | "UseOnce"
+            | "UseError"
+            | "RegisterView"
+            | "Layout"
+            | "Reset"
+            | "AllowOrigin"
+            | "Compression"
+            | "Health"
+            | "Timeout"
+            | "Middlewares"
+            | "Services"
+            | "EnableStrictMode"
+            | "ResetRouterFilters"
+            | "DoneGlobal"
+            | "Fallback"
+                if router.framework == "go-iris" =>
+            {
+                Some(same())
+            }
             // What a missing page answers is not a route.
             "NoRoute" | "NoMethod" | "NotFound" | "MethodNotAllowed" | "RouteNotFound"
             | "OnErrorCode" | "OnAnyErrorCode" => Some(Val::unknown()),
@@ -1198,18 +1332,21 @@ impl Interp<'_> {
                     }
                     reg.stated = served_files(None, std::mem::take(&mut reg.stated));
                 }
-                if prefix {
+                if prefix && !reg.path.ends_with(":.*}") {
                     reg.path = format!("{}/*", reg.path.trim_end_matches('/'));
                 }
             }
             "Subrouter" => {
-                let (router, path) = {
+                let (router, path, methods) = {
                     let reg = &mut self.log.regs[index];
                     reg.kind = Kind::Dropped;
-                    (reg.router.clone(), reg.path.clone())
+                    (reg.router.clone(), reg.path.clone(), reg.methods.clone())
                 };
                 let mut inner = self.log.inner(&router, "", Vec::new());
                 inner.prefix = path;
+                if !methods.is_empty() {
+                    inner.methods = methods;
+                }
                 return router_val(inner);
             }
             _ => {}
@@ -1361,6 +1498,10 @@ impl Interp<'_> {
             if name == "NewProblem" {
                 return Some(super::iris_mvc::new_problem());
             }
+            // `versioning.NewGroup(party, ">=1")` is the party for that version.
+            if pkg.ends_with("/versioning") && name == "NewGroup" {
+                return Some(first.clone());
+            }
             if pkg.ends_with("/mvc") {
                 return self.mvc_function(env, name, args, nodes, n);
             }
@@ -1427,7 +1568,11 @@ impl Interp<'_> {
             "StripPrefix" | "TimeoutHandler" | "MaxBytesHandler" => {
                 let at = usize::from(name == "StripPrefix");
                 let handler = args.get(at)?.clone();
-                match (inner_router(&handler, 0), first.as_str()) {
+                // `apiPath` with or without what the settings put before it.
+                let known: Vec<Val> = first.options();
+                let mut known = known.iter().filter_map(Val::as_str);
+                let prefix = known.next().filter(|_| known.next().is_none());
+                match (inner_router(&handler, 0), prefix) {
                     (Some((mut router, wraps)), Some(prefix)) => {
                         router.strip = Some(prefix.to_owned());
                         router.wraps = wraps;
@@ -1484,10 +1629,15 @@ impl Interp<'_> {
                 "ListenAndServe" | "ListenAndServeTLS" | "Serve" | "ServeTLS"
             );
             !args.is_empty() && (is_register_name(&name) || query || serves)
+                || self.repo.library_makes_router(&f)
         }) || node
             .all("composite_literal")
             .iter()
             .any(|c| c.field_text("type") == "http.Server");
+        // `group("/seeds", func() { addSeeds(r) })`
+        let found = found
+            || node.is("func_literal")
+                && !self.repo.called_keys(node).is_disjoint(&self.log.lead_keys);
         self.log.registers.insert(node.id(), found);
         found
     }
@@ -1517,175 +1667,66 @@ impl Interp<'_> {
                     ty,
                     ..router_val(self.log.implied_router(framework).as_ref().clone())
                 },
-                None => Val::of(ty),
+                None => self.shared(Val::of(ty)),
             });
         }
         self.call_fn(f, args, site);
     }
 
-    /// Of many functions the ones that call a registration, or call one that
-    /// does. A `Get(key)` of a cache looks like one, so this asks for more: a
-    /// path, a function to register or a file that uses a framework.
-    fn find_leads(&mut self, decls: &[Rc<FnDecl>]) -> HashSet<(usize, u32)> {
-        let own: HashSet<&str> = decls.iter().map(|d| d.name.as_str()).collect();
-        let mut keys: HashSet<String> = HashSet::new();
-        let mut open: Vec<(&Rc<FnDecl>, HashSet<String>)> = Vec::new();
-        let mut found = HashSet::new();
-        for decl in decls {
-            let node = &decl.nd;
-            let takes_router = GoRepo::params(node).iter().any(|(_, ty, _)| {
-                ty.as_ref()
-                    .is_some_and(|t| stdlib::router_type(&self.repo.ty(t, &no_binds())).is_some())
-            });
-            let imports = || {
-                let specs = ast::root(&node.f).all("import_spec");
-                let mut paths = specs.iter().filter_map(|s| s.field("path"));
-                paths.any(|p| ast::string_value(&p).is_some_and(|p| stdlib::is_framework(&p)))
-            };
-            let sure = || {
-                node.all("call_expression").iter().any(|c| {
-                    let args = c.field("arguments").map(|a| a.kids()).unwrap_or_default();
-                    let named = c.field("function").is_some_and(|f| {
-                        f.is("selector_expression") && {
-                            let name = f.field_text("field");
-                            is_register_name(&name) || name == "Query" || name.contains("Serve")
-                        }
-                    });
-                    named
-                        && args.iter().any(|arg| match arg.kind() {
-                            "func_literal" => true,
-                            "identifier" => own.contains(arg.text()),
-                            "selector_expression" => own.contains(arg.field_text("field").as_str()),
-                            _ => arg.text().contains("\"/") || arg.text().contains("`/"),
-                        })
-                })
-            };
-            if takes_router || (self.registers(node) && (imports() || sure())) {
-                keys.insert(decl_key(decl));
-                found.insert(node.id());
-            } else {
-                open.push((decl, self.called_keys(node)));
-            }
-        }
-        loop {
-            let before = open.len();
-            open.retain(|(decl, calls)| {
-                let leads = !calls.is_disjoint(&keys);
-                if leads {
-                    keys.insert(decl_key(decl));
-                    found.insert(decl.nd.id());
-                }
-                !leads
-            });
-            if open.len() == before {
-                return found;
-            }
-        }
-    }
-
-    /// What a function calls, as [`decl_key`] names it.
-    fn called_keys(&self, node: &Nd) -> HashSet<String> {
-        let calls = node.all("call_expression");
-        let targets = calls.iter().filter_map(|c| c.field("function"));
-        targets
-            .map(|f| {
-                if !f.is("selector_expression") {
-                    return format!("{} {}", node.f.pkg, f.text());
-                }
-                let name = f.field_text("field");
-                let base = f.field_text("operand");
-                match self.repo.qualifier(&node.f, &base) {
-                    Some(pkg) if self.repo.is_own(&pkg) => format!("{pkg} {name}"),
-                    _ => format!(".{name}"),
-                }
-            })
-            .collect()
-    }
-
     /// Evaluate every function that leads to a registration, callers first.
     pub fn discover(&mut self) {
-        struct Candidate {
-            decl: Rc<FnDecl>,
-            takes_router: bool,
-            calls: HashSet<String>,
-        }
-        let mut all: Vec<Candidate> = Vec::new();
-        let mut names: HashSet<String> = HashSet::new();
-        for dir in self.repo.own_dirs() {
-            if !self.repo.dir_has(&dir, may_hold_routes) {
-                continue;
-            }
-            let Some(pkg) = self.repo.pkg(&self.repo.dir_key(&dir)) else {
-                continue;
-            };
-            let mut decls: Vec<Rc<FnDecl>> = pkg.funcs.values().map(Rc::clone).collect();
-            decls.extend(pkg.methods.values().flat_map(|m| m.values().map(Rc::clone)));
-            decls.sort_by(|a, b| (&a.nd.f.rel, a.nd.i).cmp(&(&b.nd.f.rel, b.nd.i)));
-            for decl in decls {
-                let takes_router = GoRepo::params(&decl.nd).iter().any(|(_, ty, _)| {
-                    ty.as_ref().is_some_and(|t| {
-                        stdlib::router_type(&self.repo.ty(t, &no_binds())).is_some()
-                    })
-                });
-                if takes_router || self.registers(&decl.nd) {
-                    names.insert(decl.name.clone());
-                }
-                let calls = called_names(&decl.nd);
-                all.push(Candidate {
-                    decl,
-                    takes_router,
-                    calls,
-                });
-            }
-        }
-        let decls: Vec<Rc<FnDecl>> = all.iter().map(|c| Rc::clone(&c.decl)).collect();
-        self.log.leads = self.find_leads(&decls);
-        // Functions that call one of those, directly or not.
-        loop {
-            let more: Vec<String> = all
-                .iter()
-                .filter(|c| !names.contains(&c.decl.name) && !c.calls.is_disjoint(&names))
-                .map(|c| c.decl.name.clone())
-                .collect();
-            if more.is_empty() {
-                break;
-            }
-            names.extend(more);
-        }
-        all.retain(|c| names.contains(&c.decl.name));
-        let called: HashSet<String> = all.iter().flat_map(|c| c.calls.iter().cloned()).collect();
-        self.log.interesting = names;
-        for pass in 0..4 {
+        let (all, starts) = self.repo.candidates();
+        self.log.leads = all.iter().map(|c| c.decl.nd.id()).collect();
+        self.log.lead_keys = all.iter().map(|c| entries::key(&c.decl)).collect();
+        let methods = all.iter().filter(|c| c.decl.recv.is_some());
+        let unclear = methods.map(|c| format!(".{}", c.decl.name));
+        self.log.lead_keys.extend(unclear);
+        let name = |key: &String| {
+            let at = key.rfind([' ', '.']).map_or(0, |i| i + 1);
+            key[at..].to_owned()
+        };
+        let called: HashSet<String> = all.iter().flat_map(|c| c.calls.iter().map(name)).collect();
+        for pass in 0..6 {
             for c in &all {
                 let root = !called.contains(&c.decl.name);
                 let now = match pass {
-                    0 => root && !c.takes_router,
-                    1 => !c.takes_router,
+                    // These run first, and may fill what others go through.
+                    0 => c.decl.name == "init" && c.decl.recv.is_none(),
+                    1 => c.decl.name == "main" && c.decl.recv.is_none(),
+                    2 => root && !c.takes_router,
+                    3 => !c.takes_router,
                     _ => true,
                 };
                 if now {
-                    self.enter(&c.decl);
+                    self.enter(&c.decl, c.adds);
                 }
             }
+            if pass == 0 {
+                self.package_closures(&starts, true);
+            }
+            if pass == 3 {
+                // Functions that `init` kept for later and nothing called.
+                self.log.pending = std::mem::take(&mut self.log.kept);
+                self.run_pending();
+            }
         }
-        self.package_closures();
+        self.package_closures(&starts, false);
     }
 
-    fn enter(&mut self, decl: &Rc<FnDecl>) {
-        if self.log.visited.contains(&decl.nd.id()) {
+    /// Run one function. Of those that only call others nothing is lost when
+    /// they end at a limit without a route: the others are read on their own.
+    fn enter(&mut self, decl: &Rc<FnDecl>, adds: bool) {
+        if self.log.visited.contains(&decl.nd.id()) || !adds && self.dry == 0 {
             return;
         }
         self.refill();
         self.log.implied.clear();
-        let regs = self.log.regs.len();
-        let sure = self.log.leads.contains(&decl.nd.id()) || self.registers(&decl.nd);
-        if !sure {
-            self.steps = self.steps.min(UNSURE_STEPS);
-        }
+        let (regs, needs) = (self.log.regs.len(), self.log.needs.len());
         let recv = decl
             .recv
             .as_ref()
             .map(|(_, ty)| Val::of(Ty::Ptr(Rc::new(named(&decl.nd.f.pkg, ty)))));
+        let recv = recv.map(|r| self.shared(r));
         let f = Rc::new(FnVal {
             node: decl.nd.clone(),
             name: decl.name.clone(),
@@ -1694,17 +1735,51 @@ impl Interp<'_> {
             binds: no_binds(),
             captured: Rc::new(HashMap::new()),
         });
+        self.starting = decl.name == "init" && decl.recv.is_none();
+        let given = if adds { 0 } else { self.limit_dry() };
         self.run_alone(&f, None);
+        if std::mem::take(&mut self.starting) {
+            let kept = std::mem::take(&mut self.log.pending);
+            self.log.kept.extend(kept);
+        }
         self.run_pending();
-        if !sure && self.log.regs.len() == regs && self.cut.take().is_some() {
-            // Nothing is lost here: what it calls is read on its own.
+        if !adds && self.log.regs.len() == regs {
+            let used = given.saturating_sub(self.steps);
+            self.dry = self.dry.saturating_sub(used);
+        }
+        if !adds && self.log.regs.len() == regs && self.cut.take().is_some() {
             for id in std::mem::take(&mut self.entered) {
                 if id != decl.nd.id() {
                     self.log.visited.remove(&id);
                 }
             }
         }
+        self.drop_known(regs, needs);
         self.report_cut(&decl.nd);
+    }
+
+    /// A function that nobody calls gets a router that is not known. What it
+    /// adds is no news when the same lines have added it to a real one: it only
+    /// lacks the prefix there. `regs` and `needs` are the numbers before.
+    fn drop_known(&mut self, regs: usize, needs: usize) {
+        let apps: Vec<u32> = self.log.implied.values().map(|r| r.app).collect();
+        let (known, new) = self.log.regs.split_at(regs);
+        if new.is_empty() && self.log.needs.len() == needs || known.is_empty() {
+            return;
+        }
+        let known: HashSet<(String, u32)> =
+            known.iter().map(|r| (r.file.clone(), r.line)).collect();
+        let mut at = 0;
+        self.log.regs.retain(|r| {
+            at += 1;
+            let unknown = matches!(r.kind, Kind::Route) && apps.contains(&r.router.app);
+            at <= regs || !unknown || !known.contains(&(r.file.clone(), r.line))
+        });
+        let mut at = 0;
+        self.log.needs.retain(|n| {
+            at += 1;
+            at <= needs || !known.contains(&(n.file.clone(), n.line))
+        });
     }
 
     /// Point at the place where an entry stopped at a limit.
@@ -1734,13 +1809,15 @@ impl Interp<'_> {
         }
     }
 
-    /// Closures kept in package variables, as command line tools do.
-    fn package_closures(&mut self) {
+    /// Closures kept in package variables, as command line tools do. Those that
+    /// call what adds routes go first: they are where the program starts, and
+    /// know what it is called with.
+    fn package_closures(&mut self, packages: &HashSet<String>, starts: bool) {
         for dir in self.repo.own_dirs() {
-            if !self.repo.dir_has(&dir, may_hold_routes) {
+            let key = self.repo.dir_key(&dir);
+            if !packages.contains(&key) && !self.repo.dir_has(&dir, may_hold_routes) {
                 continue;
             }
-            let key = self.repo.dir_key(&dir);
             let Some(pkg) = self.repo.pkg(&key) else {
                 continue;
             };
@@ -1756,7 +1833,12 @@ impl Interp<'_> {
                 let Some(value) = decl.value.clone() else {
                     continue;
                 };
-                if self.registers(&value) {
+                let calls = !value.all("func_literal").is_empty()
+                    && !self
+                        .repo
+                        .called_keys(&value)
+                        .is_disjoint(&self.log.lead_keys);
+                if calls == starts && (calls || self.registers(&value)) {
                     self.refill();
                     self.log.implied.clear();
                     self.globals.remove(&(key.clone(), name.clone()));
@@ -1781,6 +1863,10 @@ impl Interp<'_> {
         let key = (node.id(), context);
         if let Some(answer) = known.get(&key) {
             return *answer;
+        }
+        // Handlers do not hand a request on this often.
+        if known.len() > 5_000 {
+            return false;
         }
         // One that calls itself does not pass on for that alone.
         known.insert(key, false);
@@ -1849,9 +1935,22 @@ impl Interp<'_> {
                 }
             }
         }
+        // A comment at a method that is registered in code only documents it.
+        let method = |reg: &Reg| reg.handlers.last()?.0.func().map(|f| f.node.id());
+        let in_code = |reg: &&Reg| reg.kind == Kind::Route && !reg.stated.comment;
+        let in_code: HashSet<(usize, u32)> = self
+            .log
+            .regs
+            .iter()
+            .filter(in_code)
+            .filter_map(method)
+            .collect();
         let mut out: Vec<Route> = Vec::new();
         for (i, reg) in self.log.regs.iter().enumerate() {
             if reg.kind != Kind::Route {
+                continue;
+            }
+            if reg.stated.comment && method(reg).is_some_and(|id| in_code.contains(&id)) {
                 continue;
             }
             let mut handlers = reg.handlers.clone();
@@ -2075,7 +2174,27 @@ pub(crate) fn inner_router(val: &Val, depth: u8) -> Option<(RouterVal, Vec<(Val,
         return None;
     }
     match &val.k {
+        K::Shared(_) => inner_router(&val.real(), depth + 1),
         K::Router(router) => Some((router.as_ref().clone(), router.wraps.clone())),
+        // `if r == nil { r = chi.NewRouter() }`
+        K::OneOf(options) => {
+            let mut routers = options.iter().filter_map(|v| inner_router(v, depth + 1));
+            let first = routers.next()?;
+            let same = routers.all(|(r, _)| r.app == first.0.app);
+            same.then_some(first)
+        }
+        // A server of its own around a router.
+        K::Struct { fields, .. } => {
+            let mut routers = fields.iter().filter_map(|(_, v)| match &v.k {
+                K::Router(router) => Some(router),
+                _ => None,
+            });
+            let first = routers.next()?;
+            if routers.any(|r| r.app != first.app) {
+                return None;
+            }
+            Some((first.as_ref().clone(), first.wraps.clone()))
+        }
         K::Func(f) if f.node.is("func_literal") => {
             // `func(w, r) { ...; next.ServeHTTP(w, r) }`
             for call in f.node.all("call_expression") {
@@ -2164,24 +2283,6 @@ fn statement_start(at: &Nd) -> Nd {
         }
     }
     node
-}
-
-fn decl_key(decl: &FnDecl) -> String {
-    match decl.recv {
-        Some(_) => format!(".{}", decl.name),
-        None => format!("{} {}", decl.nd.f.pkg, decl.name),
-    }
-}
-
-fn called_names(n: &Nd) -> HashSet<String> {
-    n.all("call_expression")
-        .iter()
-        .filter_map(|c| c.field("function"))
-        .map(|f| match f.kind() {
-            "selector_expression" => f.field_text("field"),
-            _ => f.text().to_owned(),
-        })
-        .collect()
 }
 
 /// A quick look at a file's text before it is parsed.

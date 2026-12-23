@@ -13,8 +13,10 @@ use crate::langs::Found;
 use crate::model::{Auth, Op, Request};
 
 fn read(files: &[(&str, &str)]) -> Found {
-    let texts: BTreeMap<String, String> =
-        files.iter().map(|(rel, text)| ((*rel).to_owned(), (*text).to_owned())).collect();
+    let texts: BTreeMap<String, String> = files
+        .iter()
+        .map(|(rel, text)| ((*rel).to_owned(), (*text).to_owned()))
+        .collect();
     let paths: BTreeSet<String> = texts.keys().cloned().collect();
     read_sources(Sources { texts, paths }, Arc::new(AtomicBool::new(false)))
 }
@@ -30,21 +32,41 @@ fn brief(found: &Found, schema: &Value, depth: usize) -> String {
     }
     let many = |key: &str, sep: &str| -> Option<String> {
         let parts = schema.get(key)?.as_array()?;
-        Some(parts.iter().map(|p| brief(found, p, depth + 1)).collect::<Vec<_>>().join(sep))
+        Some(
+            parts
+                .iter()
+                .map(|p| brief(found, p, depth + 1))
+                .collect::<Vec<_>>()
+                .join(sep),
+        )
     };
     let mut out = if let Some(vals) = schema.get("enum").and_then(Value::as_array) {
-        vals.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect::<Vec<_>>().join("/")
-    } else if let Some(parts) = many("anyOf", " or ").or_else(|| many("oneOf", " or ")).or_else(|| many("allOf", " & ")) {
+        vals.iter()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+            .collect::<Vec<_>>()
+            .join("/")
+    } else if let Some(parts) = many("anyOf", " or ")
+        .or_else(|| many("oneOf", " or "))
+        .or_else(|| many("allOf", " & "))
+    {
         parts
     } else if let Some(items) = schema.get("items") {
         format!("[{}]", brief(found, items, depth + 1))
     } else if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-        let needed: Vec<&str> =
-            schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let needed: Vec<&str> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
         let parts: Vec<String> = props
             .iter()
             .map(|(k, v)| {
-                let mark = if needed.contains(&k.as_str()) { "!" } else { "" };
+                let mark = if needed.contains(&k.as_str()) {
+                    "!"
+                } else {
+                    ""
+                };
                 format!("{k}{mark}: {}", brief(found, v, depth + 1))
             })
             .collect();
@@ -52,9 +74,17 @@ fn brief(found: &Found, schema: &Value, depth: usize) -> String {
     } else if let Some(more) = schema.get("additionalProperties").filter(|m| m.is_object()) {
         format!("{{*: {}}}", brief(found, more, depth + 1))
     } else {
-        schema.get("type").and_then(Value::as_str).unwrap_or("?").to_owned()
+        schema
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_owned()
     };
-    if let Some(more) = schema.get("format").or_else(|| schema.get("pattern")).and_then(Value::as_str) {
+    if let Some(more) = schema
+        .get("format")
+        .or_else(|| schema.get("pattern"))
+        .and_then(Value::as_str)
+    {
         out = format!("{out}({more})");
     }
     if schema.get("nullable") == Some(&Value::Bool(true)) {
@@ -68,7 +98,12 @@ fn told(found: &Found, op: &Op) -> String {
     let mut out = format!("{} {}", op.method, op.path);
     for p in &op.params {
         let mark = if p.required { "!" } else { "" };
-        out.push_str(&format!(" {:?}:{}{mark}={}", p.place, p.name, brief(found, &p.schema, 0)));
+        out.push_str(&format!(
+            " {:?}:{}{mark}={}",
+            p.place,
+            p.name,
+            brief(found, &p.schema, 0)
+        ));
     }
     match &op.request {
         Request::None => {}
@@ -76,7 +111,10 @@ fn told(found: &Found, op: &Op) -> String {
         Request::Bodies { bodies, required } => {
             for b in bodies {
                 let mark = if *required { "" } else { "?" };
-                let mime = b.mime.trim_start_matches("application/").trim_start_matches("x-www-form-");
+                let mime = b
+                    .mime
+                    .trim_start_matches("application/")
+                    .trim_start_matches("x-www-form-");
                 out.push_str(&format!(" <{mark} {mime} {}", brief(found, &b.schema, 0)));
             }
         }
@@ -101,7 +139,12 @@ fn told(found: &Found, op: &Op) -> String {
 fn all(found: &Found) -> Vec<String> {
     let mut out: Vec<String> = found.ops.iter().map(|o| told(found, o)).collect();
     out.sort();
-    out.extend(found.needs_look.iter().map(|n| format!("look {}:{} {}", n.file, n.line, n.text)));
+    out.extend(
+        found
+            .needs_look
+            .iter()
+            .map(|n| format!("look {}:{} {}", n.file, n.line, n.text)),
+    );
     out
 }
 
@@ -306,6 +349,7 @@ def tide(request, format=None):
             r##"POST /auth/login/ < ? > 302"##,
             r##"POST /auth/logout/ < ? > 302"##,
             r##"POST /b/{bay}/buoys/{code}/sink Path:bay!=integer Path:code!=string(^[a-z]{3}$) < json {code!: string, depth!: number} < urlencoded {code!: string, depth!: number} < multipart/form-data {code!: string, depth!: number} > 200 json {code!: string, depth!: number} > 400 json object"##,
+            r##"PUT /auth/login/ < ? > 302"##,
         ]
     );
 }
@@ -531,6 +575,9 @@ class GoneBoat(DeleteView):
             r##"POST /boats/new/ < urlencoded {name!: string, sails!: integer} > 200 text/html string > 302"##,
             r##"POST /boats/{pk}/edit/ Path:pk!=integer < urlencoded {built: string(date)|null, code!: string(^[A-Z]+$), name!: string} > 200 json {id!: integer, name!: string} > 200 text/html string > 404 text/html string"##,
             r##"POST /boats/{pk}/gone/ Path:pk!=integer > 302 > 404 text/html string"##,
+            r##"PUT /ask/ < urlencoded {page!: integer, q: string} > 200 text/html string > 302"##,
+            r##"PUT /boats/new/ < urlencoded {name!: string, sails!: integer} > 200 text/html string > 302"##,
+            r##"PUT /boats/{pk}/edit/ Path:pk!=integer < urlencoded {built: string(date)|null, code!: string(^[A-Z]+$), name!: string} > 200 json {id!: integer, name!: string} > 200 text/html string > 404 text/html string"##,
         ]
     );
 }

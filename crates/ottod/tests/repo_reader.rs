@@ -64,6 +64,21 @@ paths:
     let (said, _) = ask(&json!({"spec": spec}));
     assert_eq!(said[0]["spec"]["info"]["title"], "Shop");
 
+    let main = r#"package main
+
+import "net/http"
+
+func main() {
+	http.HandleFunc("/items", items)
+}
+
+func items(w http.ResponseWriter, r *http.Request) {}
+"#;
+    std::fs::write(root.join("main.go"), main).unwrap();
+    let (said, ended_well) = ask(&json!({"go_routes": {"root": root, "files": ["main.go"]}}));
+    assert!(ended_well);
+    assert_eq!(said[0]["go_routes"]["routes"][0]["path"], "/items");
+
     let (said, ended_well) = ask(&json!("nonsense"));
     assert!(said.is_empty() && !ended_well);
 }

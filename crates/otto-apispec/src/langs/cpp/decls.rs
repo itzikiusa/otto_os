@@ -4,15 +4,16 @@
 use std::rc::Rc;
 
 use super::body::carries;
-use super::host::{filters, CppHost, PATTERN};
+use super::host::{filters, is_plain, regex_path, CppHost, PATTERN};
+use super::table;
 use super::text_tokens;
 use crate::langs::tokens::eval::{Interp, Route};
 use crate::langs::tokens::generic::method_name;
 use crate::langs::tokens::lex::{show, split, Dialect, Tok, K};
-use crate::langs::tokens::parse::expr;
 use crate::langs::tokens::out::{text_of, Locals};
+use crate::langs::tokens::parse::expr;
 use crate::langs::tokens::prune::is_path;
-use crate::langs::tokens::syn::{walk_all, Arm, Func, Program, TypeDecl, E, X};
+use crate::langs::tokens::syn::{walk_all, Arm, Func, Kind, Program, Ty, TypeDecl, E, X};
 use crate::langs::tokens::value::{source, V};
 
 pub(super) const RUN_TIME: &str = "The path of this route is only known at run time.";
@@ -22,6 +23,42 @@ pub(super) fn classes(p: &Program) -> Vec<Rc<TypeDecl>> {
     let mut all: Vec<Rc<TypeDecl>> = p.types.values().flatten().cloned().collect();
     all.sort_by_key(|d| (d.file, d.line));
     all
+}
+
+/// The namespace something was declared in.
+fn space(mods: &[Rc<str>]) -> &str {
+    mods.iter()
+        .find_map(|m| m.strip_prefix("in:"))
+        .unwrap_or("")
+}
+
+/// The class a name stands for. Several namespaces may each have one of that
+/// name, so what stands in front of it decides, then what is nearest.
+pub(super) fn class_at(p: &Program, of: &Ty, file: u32) -> Option<Rc<TypeDecl>> {
+    let before = of.path.rsplit_once('.').map_or("", |(before, _)| before);
+    let all = p.types.get(of.name.as_str())?;
+    let fits = |d: &&Rc<TypeDecl>| {
+        let at = space(&d.mods);
+        d.kind == Kind::Struct
+            && at
+                .strip_suffix(before)
+                .is_some_and(|rest| before.is_empty() || rest.is_empty() || rest.ends_with('.'))
+    };
+    let mut found = all.iter().filter(fits);
+    match (found.next(), found.next()) {
+        (Some(one), None) => Some(Rc::clone(one)),
+        _ => p.decl(&of.name, file).cloned(),
+    }
+}
+
+/// A method of exactly this class, or else of what it extends.
+pub(super) fn method_of(p: &Program, d: &TypeDecl, name: &str) -> Option<Rc<Func>> {
+    let own = p
+        .named(name)
+        .filter(|f| f.owner.as_deref() == Some(&*d.name) && space(&f.mods) == space(&d.mods))
+        .find(|f| !f.src.is_empty());
+    // The code may stand in a file that opens the namespace with `using`.
+    own.or_else(|| p.method(&d.name, name)).cloned()
 }
 
 /// The routes of Drogon controllers: `METHOD_ADD`, `ADD_METHOD_TO`,
@@ -58,13 +95,19 @@ pub(super) fn drogon(it: &mut Interp<'_>, host: &CppHost) {
                 (None, Some(a)) => Err(show(a)),
                 (None, None) => Ok(String::new()),
             };
-            if regex {
+            if regex && path.as_ref().is_ok_and(|p| is_plain(p)) {
+                path = regex_path(path);
+            } else if regex {
                 let shown = path.unwrap_or_else(|e| e);
                 it.look(d.file, t.line, format!("{shown} ({})", d.name), PATTERN);
                 continue;
             }
             if prefixed {
-                let space = d.mods.iter().find_map(|m| m.strip_prefix("in:")).unwrap_or("");
+                let space = d
+                    .mods
+                    .iter()
+                    .find_map(|m| m.strip_prefix("in:"))
+                    .unwrap_or("");
                 let mut whole: Vec<&str> = space.split('.').filter(|s| !s.is_empty()).collect();
                 whole.push(&d.name);
                 let prefix = format!("/{}", whole.join("/"));
@@ -77,7 +120,10 @@ pub(super) fn drogon(it: &mut Interp<'_>, host: &CppHost) {
                 });
             }
             let name = match (word, at) {
-                (_, 1) => args.first().and_then(|a| a.iter().rev().find_map(Tok::id)).unwrap_or(""),
+                (_, 1) => args
+                    .first()
+                    .and_then(|a| a.iter().rev().find_map(Tok::id))
+                    .unwrap_or(""),
                 ("PATH_ADD", _) => "asyncHandleHttpRequest",
                 _ => "handleNewMessage",
             };
@@ -90,7 +136,7 @@ pub(super) fn drogon(it: &mut Interp<'_>, host: &CppHost) {
             if socket {
                 methods = vec!["GET".to_owned()];
             }
-            let handler = it.p.method(&d.name, name).cloned();
+            let handler = method_of(it.p, &d, name);
             let handler = handler.map_or(V::Nil, |f| it.fun(&f));
             it.route(
                 node,
@@ -112,7 +158,10 @@ pub(super) fn drogon(it: &mut Interp<'_>, host: &CppHost) {
 pub(super) fn controllers(it: &mut Interp<'_>, host: &CppHost) {
     for d in classes(it.p) {
         let has = it.p.is_a(&d.name, &["ApiController"])
-            && it.p.methods(&d.name).any(|f| f.attr(&["ENDPOINT", "ENDPOINT_ASYNC"]).is_some());
+            && it
+                .p
+                .methods(&d.name)
+                .any(|f| f.attr(&["ENDPOINT", "ENDPOINT_ASYNC"]).is_some());
         if !has || host.added.borrow().contains(&d.name) {
             continue;
         }
@@ -167,9 +216,13 @@ fn named_paths(p: &Program, l: &Locals, x: &X, out: &mut Vec<String>, open: &mut
 fn rest_of_path(body: &[X]) -> Option<String> {
     let mut found = None;
     walk_all(body, &mut |x| {
-        let E::Let(names, _, Some(v)) = &x.e else { return };
+        let E::Let(names, _, Some(v)) = &x.e else {
+            return;
+        };
         let E::Call(f, _) = &v.e else { return };
-        let E::Dot(Some(on), name, _) = &f.e else { return };
+        let E::Dot(Some(on), name, _) = &f.e else {
+            return;
+        };
         if &**name == "substr" && is_path(on) && found.is_none() {
             found = names.first().map(ToString::to_string);
         }
@@ -195,11 +248,20 @@ fn test_in(pat: &[Tok], out: &mut Test, about_path: &mut bool) {
             K::Str if i > 0 => out.methods.extend(method_name(&t.s)),
             K::Id => {
                 let word = t.s.to_ascii_lowercase();
-                *about_path |= ["uri", "url", "path", "target", "resource", "route", "mg_match"]
-                    .iter()
-                    .any(|w| word.contains(w));
-                out.prefix |= ["startswith", "starts_with", "find", "compare", "rfind", "strncmp"]
-                    .contains(&word.as_str());
+                *about_path |= [
+                    "uri", "url", "path", "target", "resource", "route", "mg_match",
+                ]
+                .iter()
+                .any(|w| word.contains(w));
+                out.prefix |= [
+                    "startswith",
+                    "starts_with",
+                    "find",
+                    "compare",
+                    "rfind",
+                    "strncmp",
+                ]
+                .contains(&word.as_str());
                 let verb = word
                     .strip_prefix("http_")
                     .filter(|_| t.s.starts_with("HTTP_"))
@@ -308,7 +370,11 @@ fn find_part(
         }
     }
     if inner.is_empty() || !all.is_empty() {
-        inner = vec![(all, arm.pat.first().map_or(line, |t| t.line), Rc::clone(&arm.body))];
+        inner = vec![(
+            all,
+            arm.pat.first().map_or(line, |t| t.line),
+            Rc::clone(&arm.body),
+        )];
     }
     for (methods, line, body) in inner {
         s.out.push(Part {
@@ -324,15 +390,45 @@ fn find_part(
 
 /// The routes of POCO factories: they look at the address and make a handler.
 pub(super) fn poco(it: &mut Interp<'_>, host: &CppHost) {
-    let factories: Vec<Rc<Func>> = it
-        .p
-        .named("createRequestHandler")
-        .filter(|f| !f.src.is_empty())
-        .cloned()
-        .collect();
-    for f in factories {
+    let factories: Vec<Rc<Func>> =
+        it.p.named("createRequestHandler")
+            .filter(|f| !f.src.is_empty())
+            .cloned()
+            .collect();
+    for mut f in factories {
         let node = host.one(it, "poco");
-        let all = parts(it.p, &f, true);
+        let mut all = parts(it.p, &f, true);
+        let mut table = table::name(&f, false);
+        // It may only hand the address to another method.
+        for _ in 0..4 {
+            if !all.is_empty() || table.is_some() {
+                break;
+            }
+            let Some(next) = made(&f.body()).and_then(|n| own_method(it.p, &f, &n)) else {
+                break;
+            };
+            f = next;
+            all = parts(it.p, &f, true);
+            table = table::name(&f, true);
+        }
+        if let (true, Some(table)) = (all.is_empty(), &table) {
+            let kept = table::entries(it.p, table);
+            for e in &kept {
+                let class = e.class.as_deref().and_then(|c| table::handler(it.p, c));
+                poco_route(
+                    it,
+                    node,
+                    (e.file, e.line),
+                    Vec::new(),
+                    &e.path,
+                    class.as_deref(),
+                );
+            }
+            if kept.is_empty() {
+                it.look(f.file, f.line, table.to_string(), RUN_TIME);
+            }
+            continue;
+        }
         let none = all.is_empty();
         for part in all {
             let class = made(&part.body);
@@ -351,36 +447,46 @@ pub(super) fn poco(it: &mut Interp<'_>, host: &CppHost) {
                     );
                     continue;
                 }
-                poco_route(it, node, &f, part.methods.clone(), path, class.as_deref(), part.line);
+                let at = (f.file, part.line);
+                poco_route(it, node, at, part.methods.clone(), path, class.as_deref());
             }
         }
         if none {
             // Every request goes to the same handler.
             if let Some(class) = made(&f.body()) {
-                poco_route(it, node, &f, Vec::new(), "/*", Some(&*class), f.line);
+                poco_route(it, node, (f.file, f.line), Vec::new(), "/*", Some(&*class));
             }
         }
     }
 }
 
+/// A function that another one of the same class calls by its name.
+fn own_method(p: &Program, f: &Func, name: &str) -> Option<Rc<Func>> {
+    p.named(name)
+        .find(|g| !g.src.is_empty() && g.owner == f.owner && *g.name != *f.name)
+        .cloned()
+}
+
 fn poco_route(
     it: &mut Interp<'_>,
     node: usize,
-    f: &Func,
-    methods: Vec<String>,
+    at: (u32, u32),
+    mut methods: Vec<String>,
     path: &str,
     class: Option<&str>,
-    line: u32,
 ) {
     let handler = class.and_then(|c| it.p.method(c, "handleRequest")).cloned();
+    if let (true, Some(class), Some(f)) = (methods.is_empty(), class, &handler) {
+        methods = table::answered(it.p, class, f);
+    }
     let handler = handler.map_or(V::Nil, |f| it.fun(&f));
     it.route(
         node,
         Route {
             methods,
             path: Ok(path.to_owned()),
-            file: f.file,
-            line,
+            file: at.0,
+            line: at.1,
             handler,
             guards: Vec::new(),
             extra: V::str(class.unwrap_or("")),
@@ -389,7 +495,7 @@ fn poco_route(
 }
 
 /// The class of the object a body returns.
-fn made(body: &[X]) -> Option<String> {
+pub(super) fn made(body: &[X]) -> Option<String> {
     let mut found = None;
     walk_all(body, &mut |x| {
         let E::Return(Some(v)) = &x.e else { return };
@@ -402,8 +508,12 @@ fn made(body: &[X]) -> Option<String> {
                 _ => None,
             },
             E::Make(Some(ty), _) => Some(ty.name.clone()),
-            // `return new HelloHandler;`
-            E::Name(parts, _) => parts.last().map(ToString::to_string),
+            // `return new HelloHandler;`, or a variable that was made before.
+            E::Name(parts, _) => {
+                let name = parts.last();
+                let before = name.and_then(|n| table::set_to(body, n));
+                before.or_else(|| name.map(ToString::to_string))
+            }
             _ => None,
         };
         if found.is_none() {
@@ -421,7 +531,12 @@ pub(super) fn compared(p: &Program, skip: &dyn Fn(&Func) -> bool) -> Vec<Rc<Func
         .filter(|f| {
             f.params.iter().any(|prm| {
                 carries(&prm.ty)
-                    || prm.ty.is(&["mg_http_message", "http_message", "MHD_Connection", "evhttp_request"])
+                    || prm.ty.is(&[
+                        "mg_http_message",
+                        "http_message",
+                        "MHD_Connection",
+                        "evhttp_request",
+                    ])
             }) || p.uses(f.file, &["mg_http_message"]) && uses(&f.src, "mg_http_message")
         })
         .filter(|f| !parts(p, f, false).is_empty())

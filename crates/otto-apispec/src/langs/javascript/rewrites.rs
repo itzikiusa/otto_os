@@ -77,6 +77,12 @@ fn mapped(source: &[Seg], destination: &[Seg], path: &str) -> Option<String> {
     Some(if out.is_empty() { "/".to_owned() } else { out })
 }
 
+/// /:path* and nothing before it.
+fn is_everything(to: &str) -> bool {
+    let rest = to.trim_matches('/');
+    rest.starts_with(':') && !rest.contains('/') && rest.ends_with(['*', '+'])
+}
+
 impl Js {
     /// The operations of the application under the paths of its rewrites.
     pub fn next_rewrites(&self, file: &str, config: &Val, known: &[Op]) -> Vec<Op> {
@@ -86,7 +92,11 @@ impl Js {
             Some(other) => other,
             None => Val::Nothing,
         };
-        if given("redirects").items().iter().any(|r| r.entry("source").is_some()) {
+        if given("redirects")
+            .items()
+            .iter()
+            .any(|r| r.entry("source").is_some())
+        {
             self.notes
                 .borrow_mut()
                 .insert("Redirects of the Next.js configuration are not listed.".to_owned());
@@ -131,7 +141,12 @@ impl Js {
                 Err(code) => {
                     let (rel, line) = place(&destination);
                     let text = format!("{from} -> {code}");
-                    self.look_at(&rel, line, &text, "Where this path leads is only known at run time.");
+                    self.look_at(
+                        &rel,
+                        line,
+                        &text,
+                        "Where this path leads is only known at run time.",
+                    );
                     continue;
                 }
             };
@@ -143,6 +158,13 @@ impl Js {
                 continue;
             }
             let to = to.split('?').next().unwrap_or(&to).to_owned();
+            if from.contains(['*', '+']) || is_everything(&to) {
+                // The same application once more, not routes of its own.
+                self.notes.borrow_mut().insert(format!(
+                    "The Next.js configuration also answers paths of the form {from}, with the routes of {to}; these are not listed again."
+                ));
+                continue;
+            }
             let from = segments(&format!("{own_base}{from}"));
             let to = segments(&format!("{own_base}{to}"));
             for op in known {
@@ -154,8 +176,10 @@ impl Js {
                     continue;
                 }
                 let mut op = op.clone();
-                op.notes
-                    .push(format!("The Next.js configuration leads this path to {}.", op.path));
+                op.notes.push(format!(
+                    "The Next.js configuration leads this path to {}.",
+                    op.path
+                ));
                 op.path = path;
                 op.operation_id = None;
                 out.push(op);
@@ -181,6 +205,9 @@ mod tests {
             Some("/c/{id}")
         );
         assert_eq!(map("/c/:n", "/api/crates/:n", "/api/crates"), None);
-        assert_eq!(map("/feed", "/api/feed", "/api/feed").as_deref(), Some("/feed"));
+        assert_eq!(
+            map("/feed", "/api/feed", "/api/feed").as_deref(),
+            Some("/feed")
+        );
     }
 }

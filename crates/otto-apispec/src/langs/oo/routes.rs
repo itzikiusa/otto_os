@@ -7,7 +7,7 @@ use std::rc::Rc;
 use serde_json::{json, Value};
 
 use super::common::path_names;
-use super::eval::{Args, CallIn, Code, Frame, Host, Obj, Target, Val, Vm};
+use super::eval::{Adding, Args, CallIn, Code, Frame, Host, Obj, Target, Val, Vm};
 use super::handler::{add_reply, untold, with_body, Reading, Throw, JSON, TEXT};
 use super::ir::*;
 use super::program::Program;
@@ -98,6 +98,12 @@ pub(crate) enum Origin {
     /// Injected by the framework.
     Injected,
 }
+
+/// Routers inside each other that are followed from a route to the server.
+const MAX_MOUNTS: usize = 200;
+/// Places one router can be mounted at, over all the routers around it.
+const MAX_WAYS: usize = 200;
+const MANY_WAYS: &str = "The routers around this route are nested too deep or mounted at too many places; not all paths are listed.";
 
 pub(crate) struct Node {
     pub framework: &'static str,
@@ -258,6 +264,24 @@ impl<'p> Web<'p> {
     }
 
     // ---- building ----
+
+    /// The path in front of all routes of a router is worked out at run time:
+    /// where they are is then not known.
+    pub fn unknown_front(&mut self, id: usize, file: &str, line: u32, what: &str) {
+        let reason = "The path before all routes is worked out at run time.";
+        self.need(file, line, what, reason);
+        self.nodes[id].origin = Origin::Orphan;
+    }
+
+    /// The same for a whole application: that part belongs to the address of the
+    /// server, so the routes are listed without it.
+    pub fn open_front(&mut self, file: &str, line: u32, what: &str) {
+        let reason = "All paths start with a part that is worked out at run time; it is left out.";
+        let mut all = self.found.needs_look.iter();
+        if !all.any(|n| n.text == what && n.reason == reason) {
+            self.need(file, line, what, reason);
+        }
+    }
 
     pub fn node(&mut self, framework: &'static str, origin: Origin) -> usize {
         self.nodes.push(Node {
@@ -576,7 +600,7 @@ impl<'p> Web<'p> {
                 }
             }
             for parent in &class.parents {
-                if vm.prog.find_class(&parent.name, &scope).is_some() {
+                if vm.prog.parent_class(&class, parent, &scope).is_some() {
                     continue;
                 }
                 let given = class
@@ -604,7 +628,13 @@ impl<'p> Web<'p> {
             if routes.is_empty() {
                 continue;
             }
-            let ways = self.ways(id, &mut Vec::new());
+            let mut cut = false;
+            let ways = self.ways(id, &mut Vec::new(), &mut cut);
+            if let Some(first) = routes.first().filter(|_| cut) {
+                let (file, line) = (first.op.file.clone(), first.op.line);
+                let text = format!("{} {}", first.op.method, first.op.path);
+                self.need(&file, line, &text, MANY_WAYS);
+            }
             for route in routes {
                 self.emit(route, &ways, &mut ops);
             }
@@ -640,9 +670,13 @@ impl<'p> Web<'p> {
 
     /// Every way a router is reached: the prefix, and the guards on the way with
     /// the prefix they start at. The prefix is `None` when it is not known.
-    fn ways(&self, id: usize, seen: &mut Vec<usize>) -> Vec<Way> {
+    fn ways(&self, id: usize, seen: &mut Vec<usize>, cut: &mut bool) -> Vec<Way> {
         let node = &self.nodes[id];
-        if seen.contains(&id) || seen.len() > 24 {
+        if seen.contains(&id) {
+            return Vec::new();
+        }
+        if seen.len() >= MAX_MOUNTS {
+            *cut = true;
             return Vec::new();
         }
         seen.push(id);
@@ -656,7 +690,11 @@ impl<'p> Web<'p> {
             });
         }
         for mount in &node.mounts {
-            for mut way in self.ways(mount.parent, seen) {
+            for mut way in self.ways(mount.parent, seen, cut) {
+                if out.len() >= MAX_WAYS {
+                    *cut = true;
+                    break;
+                }
                 for guard in &mount.guards {
                     way.guards
                         .push((way.prefix.clone().unwrap_or_default(), guard.clone()));
@@ -742,7 +780,10 @@ impl<'p> Web<'p> {
             reading.absorb(part);
         }
         let (_, names) = to_openapi_path(&colons(&op.framework, &path));
-        let base = (self.base)(self.schemas.prog, &op.framework, &op.file);
+        let mut base = (self.base)(self.schemas.prog, &op.framework, &op.file);
+        if let Some(front) = base.take_if(|b| b.contains("${")) {
+            self.open_front(&op.file, op.line, &front);
+        }
         let full = match base.filter(|_| !way.bare) {
             Some(base) => join(&base, &path),
             None => path.clone(),
@@ -996,19 +1037,32 @@ pub(crate) fn ant_match(pattern: &str, path: &str) -> bool {
             None => pattern == text,
         }
     }
-    fn all(pattern: &[&str], path: &[&str]) -> bool {
-        match (pattern.first(), path.first()) {
-            (None, None) => true,
+    let (pattern, path) = (segments(pattern), segments(path));
+    let (mut p, mut t) = (0, 0);
+    // The last `**` and how far it reaches so far.
+    let mut open: Option<(usize, usize)> = None;
+    loop {
+        match (pattern.get(p), path.get(t)) {
+            (None, None) => return true,
             (Some(&"**"), _) => {
-                all(&pattern[1..], path) || (!path.is_empty() && all(pattern, &path[1..]))
+                open = Some((p, t));
+                p += 1;
             }
             // `{*rest}` and `{proxy+}` take everything that follows.
-            (Some(p), _) if p.starts_with("{*") || p.starts_with("{+") => true,
-            (Some(p), Some(t)) => one(p, t) && all(&pattern[1..], &path[1..]),
-            _ => false,
+            (Some(want), _) if want.starts_with("{*") || want.starts_with("{+") => return true,
+            (Some(want), Some(is)) if one(want, is) => {
+                p += 1;
+                t += 1;
+            }
+            _ => match open.as_mut() {
+                Some((at, taken)) if *taken < path.len() => {
+                    *taken += 1;
+                    (p, t) = (*at + 1, *taken);
+                }
+                _ => return false,
+            },
         }
     }
-    all(&segments(pattern), &segments(path))
 }
 
 /// The name shown for a handler.
@@ -1102,6 +1156,10 @@ impl Host for Web<'_> {
         for d in dialects.iter() {
             d.based(self, vm, frame, parent, args);
         }
+    }
+
+    fn lost(&mut self, val: &Val) {
+        lose(self, val, 0);
     }
 
     fn thrown(&mut self, vm: &Vm<'_>, val: &Val, _line: u32) {
@@ -1213,6 +1271,7 @@ pub(crate) fn run_setup(w: &mut Web<'_>, vm: &Vm<'_>) {
     }
     let triggers: HashSet<&str> = used.iter().flat_map(|d| d.triggers()).copied().collect();
     let plan = Plan::new(prog, &triggers);
+    *vm.adding.borrow_mut() = Some(plan.adding(prog));
 
     for unit in &prog.units {
         if !unit.stmts.is_empty() {
@@ -1225,11 +1284,11 @@ pub(crate) fn run_setup(w: &mut Web<'_>, vm: &Vm<'_>) {
     let mut classes = prog.all_classes();
     classes.retain(|c| !c.is_abstract() && !c.fq.contains('#'));
     for class in &classes {
-        if !plan.called.contains(&class.name) && used.iter().any(|d| d.starts(w, vm, class)) {
+        if !plan.built.contains(&class.name) && used.iter().any(|d| d.starts(w, vm, class)) {
             continue;
         }
         // An object whose constructor adds routes, made by injection.
-        let own = !plan.called.contains(&class.name) && plan.constructs(class);
+        let own = !plan.built.contains(&class.name) && plan.constructs(class);
         if own && !has_anno(&class.annos, CONTROLLERS) {
             vm.make(w, class);
         }
@@ -1259,10 +1318,20 @@ pub(crate) fn run_setup(w: &mut Web<'_>, vm: &Vm<'_>) {
             }
         }
     }
-    plan.fields(w, vm, true);
-    if vm.exhausted() {
-        w.found.truncated = true;
+    // A class some code names, though making an object of it was not seen.
+    for class in &classes {
+        let reached = vm.made.borrow().contains(&class.fq) || {
+            let ran = vm.ran.borrow();
+            class.methods.iter().any(|m| ran.contains(&Rc::as_ptr(m)))
+        };
+        if plan.built.contains(&class.name) && !reached {
+            let _ = used.iter().any(|d| d.starts(w, vm, class));
+        }
     }
+    plan.fields(w, vm, true);
+    // What a handler calls without giving it the request adds none.
+    vm.adding.replace(Some(Adding::default()));
+    vm.refill();
 }
 
 /// Mark the routers in a value made since `first` as not mounted anywhere known.
@@ -1284,7 +1353,21 @@ fn is_main(f: &Func) -> bool {
 fn start(w: &mut Web<'_>, vm: &Vm<'_>, func: &Rc<Func>) -> Val {
     let this = match func.owner.as_ref().and_then(|o| vm.prog.class(o)) {
         Some(class) if func.is("static") => vec![Val::Type(Type::plain(&class.fq))],
-        Some(class) if class.is_abstract() => return Val::Unknown,
+        Some(class) if class.is_abstract() => {
+            // Run for each class below that has no such method of its own.
+            let mut out = Vec::new();
+            for sub in vm.prog.subclasses(&class.fq) {
+                let ty = Type::plain(&sub.fq);
+                let same = |(f, _): &(Rc<Func>, Type)| Rc::ptr_eq(f, func);
+                let found = vm.prog.find_method(&ty, &func.name, func.params.len());
+                if sub.is_abstract() || !found.is_some_and(|f| same(&f)) {
+                    continue;
+                }
+                let this = vec![Val::Obj(vm.injected(&sub, ty))];
+                out.push(vm.execute(w, func, this, Vec::new(), &[], None));
+            }
+            return Val::any(out);
+        }
         Some(class) => {
             let class = Rc::clone(class);
             vec![Val::Obj(vm.injected(&class, Type::plain(&class.fq)))]
@@ -1354,8 +1437,12 @@ fn takes_node(w: &mut Web<'_>, vm: &Vm<'_>, func: &Rc<Func>) -> bool {
 
 /// Which functions take part in adding routes.
 struct Plan {
+    /// Those that no constructor is.
     funcs: Vec<Rc<Func>>,
+    all: HashSet<*const Func>,
     called: HashSet<String>,
+    /// Names that may stand for making an object of a class.
+    built: HashSet<String>,
     interesting: HashSet<String>,
     /// Every plain name in the program.
     mentioned: HashSet<String>,
@@ -1365,12 +1452,17 @@ impl Plan {
     fn new(prog: &Program, triggers: &HashSet<&str>) -> Self {
         let mut called = HashSet::new();
         let mut mentioned = HashSet::new();
+        let mut built = HashSet::new();
         let mut note = |e: &Expr| {
             if let Ex::Name(n) | Ex::Member(_, n) | Ex::Ref(_, n) = &*e.ex {
                 mentioned.insert(n.clone());
             }
             if let Ex::Call(c) = &*e.ex {
                 mentioned.insert(c.name.clone());
+            }
+            // `client.GetBoats()` says nothing about a class named GetBoats.
+            if !matches!(&*e.ex, Ex::Call(c) if c.recv.is_some()) {
+                built.extend(name_of(e));
             }
         };
         let mut all: Vec<(Rc<Func>, HashSet<String>)> = Vec::new();
@@ -1408,16 +1500,38 @@ impl Plan {
             }
         }
         let mut interesting: HashSet<String> = triggers.iter().map(|s| (*s).to_owned()).collect();
+        interesting.extend(handed_code(prog, triggers));
         let mut chosen: HashSet<usize> = HashSet::new();
+        // How many functions have a name, and how many of those are chosen.
+        let mut sharing: HashMap<&str, (usize, usize)> = HashMap::new();
+        for (func, _) in &all {
+            sharing.entry(&func.name).or_default().0 += 1;
+        }
+        // The classes whose method of a name is chosen: `new Parts()` next to
+        // `add` says which `add` it is, however many there are.
+        let mut homes: HashMap<&str, HashSet<&str>> = HashMap::new();
         loop {
             let before = chosen.len();
             for (i, (func, names)) in all.iter().enumerate() {
-                if !chosen.contains(&i) && names.iter().any(|n| interesting.contains(n)) {
-                    chosen.insert(i);
-                    // `get` and the like say nothing about who calls them.
-                    if !triggers.contains(func.name.as_str()) {
-                        interesting.insert(func.name.clone());
-                    }
+                let known = |n: &String| {
+                    let homes = homes.get(n.as_str());
+                    interesting.contains(n)
+                        || homes.is_some_and(|all| all.iter().any(|c| names.contains(*c)))
+                };
+                if chosen.contains(&i) || !names.iter().any(known) {
+                    continue;
+                }
+                chosen.insert(i);
+                if let Some(owner) = &func.owner {
+                    let home = homes.entry(func.name.as_str()).or_default();
+                    home.insert(last_part(owner));
+                }
+                let (of, have) = sharing.entry(&func.name).or_default();
+                *have += 1;
+                // `get` and the like say nothing about who calls them, nor does a
+                // name that mostly stands for something else.
+                if !triggers.contains(func.name.as_str()) && *have * 2 >= *of {
+                    interesting.insert(func.name.clone());
                 }
             }
             if chosen.len() == before {
@@ -1436,9 +1550,12 @@ impl Plan {
             })
             .map(|(_, (f, _))| Rc::clone(f))
             .collect();
+        let all = chosen.iter().map(|i| Rc::as_ptr(&all[*i].0)).collect();
         Self {
             funcs,
+            all,
             called,
+            built,
             interesting,
             mentioned,
         }
@@ -1490,6 +1607,15 @@ impl Plan {
         }
     }
 
+    fn adding(&self, prog: &Program) -> Adding {
+        let mut classes = prog.all_classes();
+        classes.retain(|c| self.constructs(c));
+        Adding {
+            funcs: self.all.clone(),
+            classes: classes.iter().map(|c| c.fq.clone()).collect(),
+        }
+    }
+
     /// Whether making an object of a class adds routes.
     fn constructs(&self, class: &Class) -> bool {
         let mut found = false;
@@ -1497,11 +1623,47 @@ impl Plan {
             found |= name_of(e).is_some_and(|n| self.interesting.contains(&n));
         };
         visit(&class.inits, &mut look);
+        for arg in &class.super_args {
+            visit_expr(&arg.value, &mut look);
+        }
         for ctor in &class.ctors {
+            if let Some(Chain::Own(args) | Chain::Parent(args)) = &ctor.chain {
+                for arg in args {
+                    visit_expr(&arg.value, &mut look);
+                }
+            }
             visit(ctor.body.as_deref().unwrap_or(&[]), &mut look);
         }
         found
     }
+}
+
+/// The names under which classes keep code that adds routes and that the classes
+/// below hand to them: `abstract class Part(val routes: Router.() -> Unit)`.
+fn handed_code(prog: &Program, triggers: &HashSet<&str>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for class in prog.all_classes() {
+        let mut adds = false;
+        for arg in &class.super_args {
+            visit_expr(&arg.value, &mut |e| {
+                adds |= name_of(e).is_some_and(|n| triggers.contains(n.as_str()));
+            });
+        }
+        let Some(scope) = prog.scope_of(&class).filter(|_| adds) else {
+            continue;
+        };
+        for parent in &class.parents {
+            let Some(parent) = prog.parent_class(&class, parent, &scope) else {
+                continue;
+            };
+            let code = parent.fields.iter().filter(|f| {
+                let ty = f.ty.as_ref();
+                ty.is_some_and(|t| t.name.starts_with("fn"))
+            });
+            out.extend(code.map(|f| f.name.clone()));
+        }
+    }
+    out
 }
 
 fn name_of(e: &Expr) -> Option<String> {
@@ -1538,6 +1700,10 @@ fn colons(framework: &str, path: &str) -> String {
             let parts: Vec<String> = path
                 .split('/')
                 .map(|part| match part.strip_prefix(':') {
+                    // The name goes on to the end of the segment: `:order-id`.
+                    Some(name) if framework != "jooby" && name.contains('-') => {
+                        format!("{{{name}}}")
+                    }
                     Some(rest) => format!(":{}", literal_colons(rest)),
                     None => literal_colons(part),
                 })

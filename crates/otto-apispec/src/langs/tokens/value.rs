@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use super::syn::{Arg, Func, Ty, E, X};
+use super::syn::{Arg, Func, Ty, BEFORE, E, X};
 
 #[derive(Clone, Default)]
 pub(crate) enum V {
@@ -112,6 +112,9 @@ impl Scope {
     }
 }
 
+/// A record that stands for the values in its field `items`.
+pub(crate) const FINDER: &str = "finder";
+
 impl V {
     pub fn str(text: &str) -> Self {
         V::Str(Rc::from(text))
@@ -159,6 +162,7 @@ impl V {
             V::List(v) => v.to_vec(),
             V::Map(v) => v.iter().map(|(_, v)| v.clone()).collect(),
             V::Nil | V::Null => Vec::new(),
+            V::Rec(r) if r.tag == FINDER => r.get("items").items(),
             other => vec![other.clone()],
         }
     }
@@ -260,7 +264,10 @@ pub(crate) fn source(x: &X) -> String {
         E::Str(s) => format!("\"{s}\""),
         E::Num(n) => n.to_string(),
         E::Cat(parts) => parts.iter().map(source).collect::<Vec<_>>().join(" + "),
-        E::Name(..) | E::Dot(None, ..) => x.path().unwrap_or_default(),
+        E::Name(..) | E::Dot(None, ..) => {
+            let path = x.path().unwrap_or_default();
+            path.trim_start_matches(BEFORE).to_owned()
+        }
         E::Dot(Some(b), n, _) => format!("{}.{n}", source(b)),
         E::Call(f, args) => {
             let args: Vec<X> = args.iter().map(|a| Rc::clone(&a.v)).collect();
@@ -308,7 +315,15 @@ pub(crate) fn callee(x: &X) -> String {
         }
     }
     // What makes the value says nothing about it.
-    for made in [".new", ".default", ".init", ".create", ".build", ".make", ".middleware"] {
+    for made in [
+        ".new",
+        ".default",
+        ".init",
+        ".create",
+        ".build",
+        ".make",
+        ".middleware",
+    ] {
         if let Some(short) = best.strip_suffix(made) {
             return short.to_owned();
         }

@@ -14,27 +14,43 @@ use crate::model::{any_of, is_unknown_schema, object_schema, unknown_schema};
 pub(super) fn is_node_class(name: &str) -> bool {
     matches!(
         last(name),
-        "SchemaNode" | "Schema" | "MappingSchema" | "SequenceSchema" | "TupleSchema" | "RequestSchema"
+        "SchemaNode"
+            | "Schema"
+            | "MappingSchema"
+            | "SequenceSchema"
+            | "TupleSchema"
+            | "RequestSchema"
     )
 }
+
+/// Gives a setting of a node by its name.
+type Setting<'a> = Box<dyn Fn(&str) -> Option<Val> + 'a>;
 
 impl Py {
     /// A node and whether it has to be sent. None for anything else.
     pub fn colander_node(&self, val: &Val) -> Option<(Value, bool)> {
-        let (schema, setting): (Value, Box<dyn Fn(&str) -> Option<Val> + '_>) = match val {
+        let (schema, setting): (Value, Setting<'_>) = match val {
             Val::Inst(inst) => {
                 let class = Rc::clone(&inst.class);
                 let schema = self.class_schema(&class);
-                (schema, Box::new(move |key| val.entry(key).or_else(|| class.find_fixed(key))))
+                (
+                    schema,
+                    Box::new(move |key| val.entry(key).or_else(|| class.find_fixed(key))),
+                )
             }
             // @colander.instantiate() leaves the object behind.
             Val::Class(class) => {
                 let class = Rc::clone(class);
                 let made = class.decorators.iter().find_map(|(d, _)| {
-                    called(d).filter(|(p, n)| p == "colander" && n == "instantiate").map(|_| d.clone())
+                    called(d)
+                        .filter(|(p, n)| p == "colander" && n == "instantiate")
+                        .map(|_| d.clone())
                 })?;
                 let schema = self.class_schema(&class);
-                (schema, Box::new(move |key| named(&made, key).or_else(|| class.find_fixed(key))))
+                (
+                    schema,
+                    Box::new(move |key| named(&made, key).or_else(|| class.find_fixed(key))),
+                )
             }
             _ => {
                 let (pkg, word) = called(val)?;
@@ -55,7 +71,10 @@ impl Py {
             }
         };
         let mut schema = schema;
-        for check in setting("validator").into_iter().chain(setting("validators")) {
+        for check in setting("validator")
+            .into_iter()
+            .chain(setting("validators"))
+        {
             self.colander_check(&mut schema, &check);
         }
         let text = setting("description").and_then(|d| d.as_str());
@@ -74,9 +93,15 @@ impl Py {
 
     /// The schema of a class of nodes.
     pub fn colander_class(&self, class: &Rc<Class>) -> Value {
-        let list = class.outside_bases().iter().any(|(_, n)| last(n) == "SequenceSchema");
+        let list = class
+            .outside_bases()
+            .iter()
+            .any(|(_, n)| last(n) == "SequenceSchema");
         let kind = class.find_fixed("schema_type");
-        let plain = class.outside_bases().iter().any(|(_, n)| last(n) == "SchemaNode");
+        let plain = class
+            .outside_bases()
+            .iter()
+            .any(|(_, n)| last(n) == "SchemaNode");
         if let (Some(kind), true) = (&kind, plain) {
             let made = self.colander_type(Some(kind), &[]);
             let object = made.get("type") == Some(&json!("object"));
@@ -85,7 +110,12 @@ impl Py {
             }
         }
         let fields = self.colander_fields(class);
-        if list || class.outside_bases().iter().any(|(_, n)| last(n) == "TupleSchema") {
+        if list
+            || class
+                .outside_bases()
+                .iter()
+                .any(|(_, n)| last(n) == "TupleSchema")
+        {
             let parts: Vec<Value> = fields.into_iter().map(|f| f.schema).collect();
             if list {
                 return json!({"type": "array", "items": parts.into_iter().next().unwrap_or_else(unknown_schema)});
@@ -93,8 +123,15 @@ impl Py {
             let count = parts.len();
             return json!({"type": "array", "items": any_of(parts), "minItems": count, "maxItems": count});
         }
-        let needed = fields.iter().filter(|f| f.required).map(|f| f.name.clone()).collect();
-        let mut out = object_schema(fields.into_iter().map(|f| (f.name, f.schema)).collect(), needed);
+        let needed = fields
+            .iter()
+            .filter(|f| f.required)
+            .map(|f| f.name.clone())
+            .collect();
+        let mut out = object_schema(
+            fields.into_iter().map(|f| (f.name, f.schema)).collect(),
+            needed,
+        );
         // unknown = 'raise' and schema_type = lambda: Mapping(unknown='preserve')
         let unknown = class
             .find_method("schema_type")
@@ -135,7 +172,8 @@ impl Py {
         let mut fields = Vec::new();
         let mut needed = Vec::new();
         for node in nodes {
-            let (Some(name), Some((schema, must))) = (node_name(node), self.colander_node(node)) else {
+            let (Some(name), Some((schema, must))) = (node_name(node), self.colander_node(node))
+            else {
                 continue;
             };
             if must {
@@ -198,7 +236,8 @@ impl Py {
                 match class {
                     // Names are what is sent, unless another attribute is named.
                     Some(Val::Class(class)) => {
-                        let by_value = named(typ, "attr").and_then(|a| a.as_str()).as_deref() == Some("value");
+                        let by_value =
+                            named(typ, "attr").and_then(|a| a.as_str()).as_deref() == Some("value");
                         let vals: Vec<Val> = self
                             .enum_values(&class)
                             .into_iter()
@@ -281,5 +320,8 @@ fn node_name(val: &Val) -> Option<String> {
 }
 
 fn is_word(val: &Val, word: &str) -> bool {
-    val.as_call().is_none() && val.ext_name().is_some_and(|(p, n)| p == "colander" && last(&n) == word)
+    val.as_call().is_none()
+        && val
+            .ext_name()
+            .is_some_and(|(p, n)| p == "colander" && last(&n) == word)
 }

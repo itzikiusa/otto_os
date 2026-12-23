@@ -38,7 +38,9 @@ pub fn parse_spec(text: &str) -> Result<Value, ReadError> {
     };
     to_3_0(&mut doc, "");
     let Some(root) = doc.as_object_mut() else {
-        return Err(ReadError::Spec("the file does not hold an object".to_owned()));
+        return Err(ReadError::Spec(
+            "the file does not hold an object".to_owned(),
+        ));
     };
     root.insert("openapi".to_owned(), json!("3.0.3"));
     root.remove("jsonSchemaDialect");
@@ -72,9 +74,34 @@ pub fn parse_spec(text: &str) -> Result<Value, ReadError> {
     Ok(doc)
 }
 
+/// Whether lists and objects in brackets lie in each other deeper than the
+/// parsers go. They say so as well, but YAML only after minutes. A bracket
+/// inside a text rarely stands where a value begins, and does not count then.
+fn nests_too_deeply(text: &str) -> bool {
+    const MOST: usize = 500;
+    let mut depth = 0usize;
+    let mut before = b':';
+    for c in text.bytes() {
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            b'[' | b'{' if matches!(before, b':' | b',' | b'-' | b'[' | b'{') => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth > MOST {
+            return true;
+        }
+        before = c;
+    }
+    false
+}
+
 /// JSON or YAML text as a JSON value.
 pub(crate) fn parse_document(text: &str) -> Result<Value, ReadError> {
     let text = text.trim_start_matches('\u{feff}');
+    if nests_too_deeply(text) {
+        return Err(ReadError::Spec("it nests too deeply".to_owned()));
+    }
     if text.trim_start().starts_with('{') {
         if let Ok(value) = serde_json::from_str(text) {
             return Ok(value);
@@ -343,9 +370,22 @@ fn rewrite_refs(node: &mut Value) {
 }
 
 const SCHEMA_KEYS: &[&str] = &[
-    "type", "format", "items", "default", "enum", "minimum", "maximum", "exclusiveMinimum",
-    "exclusiveMaximum", "minLength", "maxLength", "pattern", "minItems", "maxItems",
-    "uniqueItems", "multipleOf",
+    "type",
+    "format",
+    "items",
+    "default",
+    "enum",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "multipleOf",
 ];
 
 fn schema_of(param: &Value) -> Value {
@@ -422,7 +462,10 @@ fn scheme(old: Value) -> Value {
     match old.get("type").and_then(Value::as_str) {
         Some("basic") => json!({"type": "http", "scheme": "basic"}),
         Some("oauth2") => {
-            let flow = old.get("flow").and_then(Value::as_str).unwrap_or("implicit");
+            let flow = old
+                .get("flow")
+                .and_then(Value::as_str)
+                .unwrap_or("implicit");
             let name = match flow {
                 "accessCode" => "authorizationCode",
                 "application" => "clientCredentials",

@@ -46,8 +46,8 @@ impl Lang for Cpp {
                 None | Some("Object" | "Array") => Basic::Unknown,
                 Some(of) => Basic::Same(Ty::new(of, Vec::new())),
             },
-            "" | "auto" | "void" | "json" | "Value" | "wvalue" | "rvalue" | "value" | "Any" | "fn"
-            | "any" | "variant" | "Var" | "decltype" | "Array" => Basic::Unknown,
+            "" | "auto" | "void" | "json" | "Value" | "wvalue" | "rvalue" | "value" | "Any"
+            | "fn" | "any" | "variant" | "Var" | "decltype" | "Array" => Basic::Unknown,
             _ => Basic::Named,
         }
     }
@@ -73,15 +73,24 @@ impl Lang for Cpp {
         let last = parts.last()?;
         match (&**last, gens.first()) {
             (
-                "make_shared" | "make_unique" | "static_cast" | "dynamic_pointer_cast" | "make_optional"
-                | "cast_to" | "lexical_cast" | "any_cast" | "value_or" | "opt_value" | "get",
+                "make_shared"
+                | "make_unique"
+                | "static_cast"
+                | "dynamic_pointer_cast"
+                | "make_optional"
+                | "cast_to"
+                | "lexical_cast"
+                | "any_cast"
+                | "value_or"
+                | "opt_value"
+                | "get",
                 Some(of),
-            ) => {
-                Some(of.clone())
-            }
+            ) => Some(of.clone()),
             ("string" | "to_string" | "string_view", _) => Some(Ty::new("string", Vec::new())),
             ("stoi" | "atoi", _) => Some(Ty::new("int", Vec::new())),
-            ("stol" | "stoll" | "stoul" | "stoull" | "atol", _) => Some(Ty::new("long", Vec::new())),
+            ("stol" | "stoll" | "stoul" | "stoull" | "atol", _) => {
+                Some(Ty::new("long", Vec::new()))
+            }
             ("stod" | "stof" | "atof", _) => Some(Ty::new("double", Vec::new())),
             ("createShared", _) if parts.len() > 1 && args.is_empty() => {
                 Some(Ty::new(&parts[parts.len() - 2], Vec::new()))
@@ -104,11 +113,17 @@ fn member(p: &Program, base: &X, name: &str, gens: &[Ty], bare: bool) -> Option<
     let from = from.rsplit('.').next().unwrap_or("");
     let of = match name {
         "size" | "length" if bare => "size_t",
-        "get_param_value" | "get_header_value" | "getHeader" | "getCookie" | "get_path_param" | "substr"
-        | "getPathVariable" | "getQueryParameter" => "string",
+        "get_param_value" | "get_header_value" | "getHeader" | "getCookie" | "get_path_param"
+        | "substr" | "getPathVariable" | "getQueryParameter" => "string",
         "getParameter" | "getOptionalParameter" if gens.is_empty() => "string",
         "at" | "get" if matches!(from, "path_params" | "url_params") => "string",
-        "get" | "as" | "getValue" | "optValue" | "convert" | "getParameter" | "getOptionalParameter" => {
+        "get"
+        | "as"
+        | "getValue"
+        | "optValue"
+        | "convert"
+        | "getParameter"
+        | "getOptionalParameter" => {
             return gens.first().cloned();
         }
         _ if bare => return read_as(name, gens),
@@ -135,7 +150,10 @@ fn numbers(d: &TypeDecl) -> Shape {
     Shape::Value(json!({"type": "integer", "enum": all}))
 }
 
-pub(super) fn macros<'t>(toks: &'t [Tok], names: &'t [&str]) -> impl Iterator<Item = (usize, &'t [Tok])> {
+pub(super) fn macros<'t>(
+    toks: &'t [Tok],
+    names: &'t [&str],
+) -> impl Iterator<Item = (usize, &'t [Tok])> {
     toks.iter().enumerate().filter_map(move |(i, t)| {
         let known = t.id().is_some_and(|id| names.contains(&id));
         let args = toks.get(i + 1).filter(|g| known && g.group("("))?;
@@ -166,7 +184,12 @@ fn structure(p: &Program, d: &TypeDecl) -> Shape {
             "NLOHMANN_DEFINE_TYPE_INTRUSIVE_ONLY_SERIALIZE",
         ],
     )
-    .flat_map(|(_, args)| split(args, ",").into_iter().skip(1).filter_map(|a| a[0].id()))
+    .flat_map(|(_, args)| {
+        split(args, ",")
+            .into_iter()
+            .skip(1)
+            .filter_map(|a| a[0].id())
+    })
     .map(Rc::from)
     .collect();
     for f in &d.fields {

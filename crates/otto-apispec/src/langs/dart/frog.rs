@@ -84,7 +84,8 @@ fn collect(p: &Program, f: &Rc<Func>, out: &mut Vec<String>, depth: u8) {
             let mut refuses = false;
             for arm in arms.iter().rev() {
                 if !arm.body.is_empty() || arm.pat.is_empty() {
-                    refuses = arm.body.len() == 1 && arm.body.iter().all(not_allowed);
+                    refuses = arm.body.len() == 1
+                        && arm.body.iter().all(|x| not_allowed(p, f.file, x, 0));
                 }
                 let about = switched || arm.pat.iter().any(|t| t.is("method"));
                 if !about {
@@ -112,7 +113,10 @@ fn collect(p: &Program, f: &Rc<Func>, out: &mut Vec<String>, depth: u8) {
     }
     // The choice may be made in a function that is handed the request.
     for g in calls {
-        let given = g.params.iter().any(|p| p.ty.is(&["RequestContext", "Request"]));
+        let given = g
+            .params
+            .iter()
+            .any(|p| p.ty.is(&["RequestContext", "Request"]));
         if given && !Rc::ptr_eq(&g, f) {
             collect(p, &g, out, depth + 1);
         }
@@ -127,11 +131,27 @@ pub(super) fn on_method(x: &X) -> bool {
     }
 }
 
-fn not_allowed(x: &X) -> bool {
+/// Whether this only answers that the method is not allowed, itself or through a
+/// variable or function of the program.
+fn not_allowed(p: &Program, file: u32, x: &X, depth: u8) -> bool {
     let mut found = false;
     walk_all(std::slice::from_ref(x), &mut |x| match &x.e {
         E::Num(405) => found = true,
         E::Dot(_, name, _) if &**name == "methodNotAllowed" => found = true,
+        E::Name(parts, _) if !found && depth < 4 => {
+            let Some(name) = parts.last() else { return };
+            let owner = parts.len().checked_sub(2).map(|i| &*parts[i]);
+            let kept = p.global(owner, name, file).and_then(|g| g.value.as_ref());
+            let made = p.find(parts, file).map(|f| (f.file, f.body()));
+            found = kept.is_some_and(|x| not_allowed(p, file, x, depth + 1))
+                || made.is_some_and(|(file, body)| match &body[..] {
+                    [one] => match &one.e {
+                        E::Return(Some(v)) => not_allowed(p, file, v, depth + 1),
+                        _ => false,
+                    },
+                    _ => false,
+                });
+        }
         _ => {}
     });
     found

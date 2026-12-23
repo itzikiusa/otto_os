@@ -66,7 +66,11 @@ impl Condition {
         };
         match framework {
             "restify" => Self {
-                versions: texts(options.entry("versions").or_else(|| options.entry("version"))),
+                versions: texts(
+                    options
+                        .entry("versions")
+                        .or_else(|| options.entry("version")),
+                ),
                 header: Some(HEADER.to_owned()),
                 accepts: if options.entry(CANDIDATE).is_some() {
                     texts(options.entry("contentType"))
@@ -97,7 +101,8 @@ impl Condition {
                         .map(|(key, val)| {
                             let rule = added.iter().find_map(|table| {
                                 let named = |v: &Val| {
-                                    v.entry("name").and_then(|n| n.as_str()).as_deref() == Some(&key)
+                                    v.entry("name").and_then(|n| n.as_str()).as_deref()
+                                        == Some(&key)
                                 };
                                 match table.entry(&key) {
                                     Some(rule) => Some(rule),
@@ -119,9 +124,7 @@ impl Condition {
     }
 
     fn is_any(&self) -> bool {
-        self.versions.is_empty()
-            && self.accepts.is_empty()
-            && self.own.is_empty()
+        self.versions.is_empty() && self.accepts.is_empty() && self.own.is_empty()
     }
 
     fn words(&self) -> String {
@@ -159,7 +162,10 @@ impl Js {
             .map(|s| s.items())
             .unwrap_or_default();
         for flat in flats {
-            let framework = flat.chain.last().map_or(flat.root.framework, |r| r.framework);
+            let framework = flat
+                .chain
+                .last()
+                .map_or(flat.root.framework, |r| r.framework);
             let condition = Condition::of(framework, flat.route.options.as_ref(), &added);
             for mut op in self.describe(flat) {
                 op.host = condition.host.clone().or(op.host);
@@ -226,7 +232,9 @@ fn finish(group: Group) -> Op {
                 place: Place::Header,
                 name: header,
                 schema: string_schema(),
-                required: parts.iter().all(|(_, c)| c.needed && !c.versions.is_empty()),
+                required: parts
+                    .iter()
+                    .all(|(_, c)| c.needed && !c.versions.is_empty()),
                 description: Some(text),
             }),
         }

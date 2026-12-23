@@ -381,7 +381,11 @@ impl Interp<'_> {
                 let path = Val::str(path).at(&decl.nd);
                 let any = methods.iter().any(|m: &String| m == "*" || m == "ANY");
                 let methods = if any { Vec::new() } else { methods };
-                self.register(router, Some(methods), &path, handlers, Stated::default(), n);
+                let stated = Stated {
+                    comment: true,
+                    ..Stated::default()
+                };
+                self.register(router, Some(methods), &path, handlers, stated, n);
             }
         }
     }

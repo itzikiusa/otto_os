@@ -2,9 +2,8 @@
 
 use std::rc::Rc;
 
-use serde_json::json;
-
 use super::handler::Handler;
+use super::reply::salvo_error;
 use super::schema::pairs;
 use crate::langs::tokens::lex::{split, Dialect, Tok, K};
 use crate::langs::tokens::out::{
@@ -12,7 +11,7 @@ use crate::langs::tokens::out::{
 };
 use crate::langs::tokens::syn::{Func, Program, Ty};
 use crate::langs::tokens::types::ty;
-use crate::model::{self, Op, Place, Reply, Scheme};
+use crate::model::{Op, Place, Reply, Scheme};
 
 type Set = [(String, Rc<[Tok]>)];
 
@@ -87,12 +86,13 @@ impl Handler<'_, '_> {
         // Salvo names the statuses its types may give.
         if let Some(codes) = get(set, "status_codes") {
             let codes: Vec<i64> = codes.iter().filter_map(|t| t.s.parse().ok()).collect();
-            op.replies.retain(|r| r.status.is_none_or(|s| codes.contains(&s)));
+            op.replies
+                .retain(|r| r.status.is_none_or(|s| codes.contains(&s)));
             for code in &codes {
                 if !op.replies.iter().any(|r| r.status == Some(*code)) {
-                    let mut r = unread(Some(*code));
-                    self.caught(&mut r);
-                    add_reply(&mut op.replies, r);
+                    for r in self.caught(unread(Some(*code))) {
+                        add_reply(&mut op.replies, r);
+                    }
                 }
             }
         }
@@ -102,22 +102,12 @@ impl Handler<'_, '_> {
     /// error of its type may have any status, and a response it is handed may
     /// be filled with anything.
     pub fn by_salvo(&mut self, op: &mut Op, f: &Func) {
-        if f.ret.as_ref().is_some_and(|t| t.find(&["StatusError"]).is_some()) {
-            let word = || json!({"type": "string"});
-            let error = json!({
-                "type": "object",
-                "properties": {
-                    "code": {"type": "integer", "format": "uint16", "minimum": 0},
-                    "name": word(),
-                    "brief": word(),
-                    "detail": word(),
-                    "cause": word(),
-                },
-                "required": ["code", "name", "brief"],
-            });
-            let whole = model::object_schema(vec![("error".to_owned(), error)], vec!["error".to_owned()]);
+        if f.ret
+            .as_ref()
+            .is_some_and(|t| t.find(&["StatusError"]).is_some())
+        {
             for status in ERRORS {
-                add_reply(&mut op.replies, reply(*status, JSON, whole.clone()));
+                add_reply(&mut op.replies, reply(*status, JSON, salvo_error()));
             }
         }
         if f.params.iter().any(|p| p.ty.is(&["Response"])) {

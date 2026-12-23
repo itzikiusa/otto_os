@@ -79,6 +79,53 @@ pub(super) struct Project {
     /// Folder and content of every package.json.
     pub packages: Vec<(String, Value)>,
     pub json: BTreeMap<String, Value>,
+    /// What imports lead to, by the folder of the file and the text.
+    resolved: RefCell<HashMap<(String, String), Target>>,
+}
+
+/// The name of a library behind an address: npm:hono@4, jsr:@hono/hono and
+/// https://deno.land/x/hono@v4.1.0/mod.ts are all hono.
+fn library_name(spec: &str) -> String {
+    let spec = spec.strip_prefix("node:").unwrap_or(spec);
+    let far = [
+        "npm:",
+        "jsr:",
+        "https://deno.land/x/",
+        "https://esm.sh/",
+        "https://cdn.skypack.dev/",
+    ]
+    .iter()
+    .find_map(|start| spec.strip_prefix(start));
+    let Some(far) = far else {
+        return spec.to_owned();
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for (i, part) in far.trim_start_matches('/').split('/').enumerate() {
+        // The version stands behind the name; a scope starts with the same sign.
+        let named = i == 0 || i == 1 && parts[0].starts_with('@');
+        let end = part
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| *c == '@')
+            .map(|(at, _)| at);
+        parts.push(if named {
+            &part[..end.unwrap_or(part.len())]
+        } else {
+            part
+        });
+    }
+    if parts
+        .last()
+        .is_some_and(|p| matches!(*p, "mod.ts" | "mod.js" | "index.ts"))
+    {
+        parts.pop();
+    }
+    match parts.join("/").as_str() {
+        "@hono/hono" => "hono".to_owned(),
+        other => other
+            .strip_prefix("@hono/hono/")
+            .map_or_else(|| other.to_owned(), |rest| format!("hono/{rest}")),
+    }
 }
 
 impl Project {
@@ -107,6 +154,7 @@ impl Project {
             configs: Vec::new(),
             packages,
             json,
+            resolved: RefCell::new(HashMap::new()),
         };
         // The plain name wins over variants such as tsconfig.build.json.
         names.sort_by_key(|n| {
@@ -155,15 +203,22 @@ impl Project {
                 }
             }
         }
-        if let Some(legacy) =
-            options.and_then(|o| o.get("experimentalDecorators")).and_then(Value::as_bool)
+        if let Some(legacy) = options
+            .and_then(|o| o.get("experimentalDecorators"))
+            .and_then(Value::as_bool)
         {
             out.legacy_decorators = legacy;
         }
-        if let Some(base) = options.and_then(|o| o.get("baseUrl")).and_then(Value::as_str) {
+        if let Some(base) = options
+            .and_then(|o| o.get("baseUrl"))
+            .and_then(Value::as_str)
+        {
             out.base = clean_path(&format!("{dir}/{base}"));
         }
-        if let Some(paths) = options.and_then(|o| o.get("paths")).and_then(Value::as_object) {
+        if let Some(paths) = options
+            .and_then(|o| o.get("paths"))
+            .and_then(Value::as_object)
+        {
             let from = out.base.clone().unwrap_or_else(|| dir.clone());
             out.paths = paths
                 .iter()
@@ -190,6 +245,8 @@ impl Project {
             .iter()
             .find(|c| c.dir.is_empty() || rel.starts_with(&format!("{}/", c.dir)))
             .is_some_and(|c| c.legacy_decorators)
+            // The settings may come from a package; this library needs them.
+            || rel.ends_with("ts") && self.depends_on(rel, "reflect-metadata")
     }
 
     /// The nearest package.json above a file.
@@ -223,6 +280,16 @@ impl Project {
     }
 
     pub fn resolve(&self, spec: &str, from: &str) -> Target {
+        let key = (dir_of(from).to_owned(), spec.to_owned());
+        if let Some(known) = self.resolved.borrow().get(&key) {
+            return known.clone();
+        }
+        let target = self.resolve_new(spec, from);
+        self.resolved.borrow_mut().insert(key, target.clone());
+        target
+    }
+
+    fn resolve_new(&self, spec: &str, from: &str) -> Target {
         let spec = spec.split(['?', '!']).next().unwrap_or(spec);
         if spec.starts_with('.') {
             let joined = clean_path(&format!("{}/{spec}", dir_of(from)));
@@ -258,7 +325,8 @@ impl Project {
                 }
             }
             if let Some(base) = &config.base {
-                if let Some(found) = clean_path(&format!("{base}/{spec}")).and_then(|p| self.file(&p))
+                if let Some(found) =
+                    clean_path(&format!("{base}/{spec}")).and_then(|p| self.file(&p))
                 {
                     return Target::File(found);
                 }
@@ -294,7 +362,7 @@ impl Project {
                 dir = dir_of(dir);
             }
         }
-        Target::Library(spec.strip_prefix("node:").unwrap_or(spec).to_owned())
+        Target::Library(library_name(spec))
     }
 
     /// The file a path without a sure ending stands for.
@@ -377,10 +445,7 @@ impl Project {
                     other if rest.is_empty() => first_text(other),
                     _ => None,
                 };
-                if let Some(file) = found
-                    .and_then(|t| at(&t))
-                    .and_then(|p| self.built_file(&p))
-                {
+                if let Some(file) = found.and_then(|t| at(&t)).and_then(|p| self.built_file(&p)) {
                     return Some(file);
                 }
             }
@@ -440,7 +505,11 @@ impl Project {
 
     /// Parse a file and note what it declares, imports and exports.
     pub fn parse(&self, rel: &str, id: usize) -> Option<Module> {
-        let text = self.sources.text(rel)?.to_owned();
+        let text = self
+            .sources
+            .text(rel)
+            .filter(|t| !super::built(t))?
+            .to_owned();
         let lang = if rel.ends_with(".tsx") {
             Lang::Tsx
         } else if rel.ends_with("ts") {
@@ -511,18 +580,17 @@ fn index(item: &Nd, module: &mut Module) {
                     }
                     "namespace_export" => {
                         if let (Some(source), Some(name)) = (&source, kid.kids().first()) {
-                            module.passed_on.insert(
-                                plain_name(name.text()),
-                                (source.clone(), "*".to_owned()),
-                            );
+                            module
+                                .passed_on
+                                .insert(plain_name(name.text()), (source.clone(), "*".to_owned()));
                         }
                     }
                     _ => index(&kid, module),
                 }
             }
             if let Some(source) = source {
-                let named = item.kid("export_clause").is_some()
-                    || item.kid("namespace_export").is_some();
+                let named =
+                    item.kid("export_clause").is_some() || item.kid("namespace_export").is_some();
                 if !named && item.has_token("*") {
                     module.stars.push(source);
                 }
@@ -533,8 +601,11 @@ fn index(item: &Nd, module: &mut Module) {
                 index(&kid, module);
             }
         }
-        "interface_declaration" | "type_alias_declaration" | "class_declaration"
-        | "abstract_class_declaration" | "enum_declaration" => {
+        "interface_declaration"
+        | "type_alias_declaration"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "enum_declaration" => {
             module.types.insert(item.field_text("name"), item.clone());
         }
         _ => {}
@@ -577,7 +648,11 @@ fn index_import(item: &Nd, module: &mut Module) {
                 for spec in kid.kids() {
                     let name = plain_name(&spec.field_text("name"));
                     let alias = spec.field_text("alias");
-                    let local = if alias.is_empty() { name.clone() } else { alias };
+                    let local = if alias.is_empty() {
+                        name.clone()
+                    } else {
+                        alias
+                    };
                     module.imports.insert(local, (source.clone(), name));
                 }
             }
