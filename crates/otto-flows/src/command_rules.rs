@@ -288,6 +288,23 @@ const GIT_SHOWS: &[&str] = &[
     "-z",
 ];
 
+const GIT_STATUS: &[&str] = &[
+    "--branch",
+    "--ignored",
+    "--long",
+    "--porcelain",
+    "--porcelain=",
+    "--short",
+    "--untracked-files=",
+    "-b",
+    "-s",
+    "-sb",
+    "-u",
+    "-uall",
+    "-uno",
+    "-z",
+];
+
 /// Git subcommands that only read, each with the options known to be harmless:
 /// others write a file or start a program, and Git also takes some of them
 /// shortened or bundled. `git grep` is left out: `grep` and `rg` do its work.
@@ -295,25 +312,7 @@ const GIT_READERS: &[(&str, &[&str])] = &[
     ("log", GIT_SHOWS),
     ("diff", GIT_SHOWS),
     ("show", GIT_SHOWS),
-    (
-        "status",
-        &[
-            "--branch",
-            "--ignored",
-            "--long",
-            "--porcelain",
-            "--porcelain=",
-            "--short",
-            "--untracked-files=",
-            "-b",
-            "-s",
-            "-sb",
-            "-u",
-            "-uall",
-            "-uno",
-            "-z",
-        ],
-    ),
+    ("status", GIT_STATUS),
     (
         "rev-parse",
         &[
@@ -1157,7 +1156,7 @@ fn change(
     target.path = real.to_string_lossy().into_owned();
     if own && target.files > 0 {
         let root = scope.own.as_deref().unwrap_or(&real);
-        match uncommitted(&real, root) {
+        match uncommitted(&real, root, scope) {
             Some(files) => target.uncommitted = files,
             None => {
                 held.push(target);
@@ -1220,8 +1219,13 @@ fn contents(path: &Path) -> Result<FlowPermissionTarget, String> {
 
 /// The files at `path` whose content Git does not have; `None` when Git cannot
 /// say. Ignored files are build output and are not counted.
-fn uncommitted(path: &Path, own: &Path) -> Option<u64> {
+fn uncommitted(path: &Path, own: &Path, scope: &Scope) -> Option<u64> {
     let dir = path.ancestors().skip(1).find(|p| p.is_dir())?;
+    // A repository inside the worker's folder may be the worker's own work, and
+    // its config can name programs Git would start here, outside any sandbox.
+    if !checked_out(dir, scope) {
+        return None;
+    }
     let mut git = otto_git_cmd::hardened_std_command();
     git.current_dir(dir)
         // Reading must not touch the index, nor find a repository above.
@@ -1229,7 +1233,7 @@ fn uncommitted(path: &Path, own: &Path) -> Option<u64> {
         .env("GIT_CEILING_DIRECTORIES", own.parent()?)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["status", "--porcelain=v1", "-z", "--no-renames"])
-        .args(["--untracked-files=all", "--ignore-submodules=none", "--"])
+        .args(["--untracked-files=all", "--ignore-submodules=dirty", "--"])
         .arg(path);
     let out = git.output().ok().filter(|o| o.status.success())?;
     let rows = out.stdout.split(|b| *b == 0).filter(|row| row.len() > 3);

@@ -212,6 +212,30 @@ fn a_task_folder_of_several_repositories_keeps_each_of_them() {
     assert!(p.person("rm {own}/../notes").contains("uncommitted"));
 }
 
+/// A repository the worker made could name programs in its config, which Git
+/// would start in Otto's own process, outside the sandbox.
+#[test]
+fn git_is_never_asked_in_a_repository_the_worker_made() {
+    let p = place_();
+    let (inner, ran) = (p.own.join("build/inner"), p.root.join("ran"));
+    std::fs::create_dir_all(&inner).unwrap();
+    git(&inner, &["init", "-q"]);
+    std::fs::write(inner.join("a.txt"), "a").unwrap();
+    std::fs::write(inner.join(".gitattributes"), "* filter=mine\n").unwrap();
+    git(&inner, &["add", "."]);
+    let clean = format!("touch {}; cat", ran.display());
+    git(&inner, &["config", "filter.mine.clean", &clean]);
+    std::fs::write(inner.join("a.txt"), "b").unwrap();
+    for text in [
+        "rm {own}/build/inner/a.txt",
+        "echo x > {own}/build/inner/a.txt",
+        "rm -rf {own}/build",
+    ] {
+        p.person(text);
+        assert!(!ran.exists(), "{text}");
+    }
+}
+
 #[test]
 fn a_link_out_of_the_worktree_is_followed() {
     let p = place_();
