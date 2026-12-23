@@ -3362,6 +3362,27 @@ async fn a_silent_turn_is_stopped_as_stalled_but_background_work_is_no_stall() {
             TurnTerminalStatus::Completed
         ]
     );
+    // Nor is a flow's worker: the run's lead decides about it.
+    let (user, workspace) = ("u1".into(), "w1".into());
+    let flow = rt.create(
+        &user,
+        &workspace,
+        CreateRuntimeSessionReq {
+            title_auto: false,
+            provider: Some(RuntimeProvider::Claude),
+            cwd: Some(cwd.into()),
+            title: None,
+            model: None,
+            access_mode: None,
+            meta: Some(serde_json::json!({"source": "thread_flow"})),
+        },
+    );
+    let flow = flow.await.unwrap();
+    rt.prompt(&flow.id, "silent").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let stops = notices(&host);
+    let stops = (stops.iter()).filter(|n| n.starts_with("Stopped: the agent showed no progress"));
+    assert_eq!(stops.count(), 1);
 }
 
 // Explicit fresh context never creates a second Otto thread or rewrites its history.

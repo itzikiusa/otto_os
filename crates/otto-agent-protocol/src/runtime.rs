@@ -69,7 +69,8 @@ pub use retention::{retain_stamp, RETAIN_UNTIL_KEY};
 pub use selection::check_effort;
 pub use task_stop::{TaskStopAllResp, TaskStopEntry, TaskStopOutcome, TaskStopResp};
 pub use unattended::{
-    Asked, Ended, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT, RESUME_REFUSED,
+    Asked, Ended, OpenWork, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT,
+    RESUME_REFUSED,
 };
 
 use std::collections::HashMap;
@@ -2259,8 +2260,17 @@ fn has_running_tool(st: &State, turn_id: &str) -> bool {
 
 /// When the running turn counts as stalled, if it can: not while it waits
 /// on a person or on background work; longer while one of its tools runs.
+/// Never in a Thread Flow: there the run's lead decides about a silent worker.
 fn stall_deadline(st: &State, cfg: &RuntimeConfig) -> Option<Instant> {
     let turn = st.turn.as_ref().filter(|t| !t.interrupting)?;
+    if st
+        .session
+        .meta
+        .as_ref()
+        .is_some_and(|m| m["source"] == "thread_flow")
+    {
+        return None;
+    }
     if cfg.stall_after.is_zero() || has_pending(st) || !st.session.background_tasks.is_empty() {
         return None;
     }

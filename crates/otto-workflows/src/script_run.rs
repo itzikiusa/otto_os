@@ -170,7 +170,7 @@ pub async fn run_with_min_timeout(
             cache_tag: Some(at.run_id),
             output_cap: TAIL_BYTES,
             log_file: log_file.as_deref(),
-            ..Spec::new(&cwd, command, Duration::from_secs(timeout_s))
+            ..Spec::new(&cwd, command, Some(Duration::from_secs(timeout_s)))
         };
         // Cancel and skip drop this future, which kills the process group.
         let done = verify_command::execute(&spec, std::future::pending()).await;

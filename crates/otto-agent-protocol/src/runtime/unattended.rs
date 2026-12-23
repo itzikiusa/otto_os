@@ -32,6 +32,18 @@ pub const BACKGROUND_LIMIT: Duration = Duration::from_secs(45 * 60);
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVE_STREAM_WINDOW: Duration = Duration::from_secs(120);
 
+/// A command or tool an agent waits for.
+#[derive(Debug, Clone)]
+pub struct OpenWork {
+    /// `None`: a shell command.
+    pub tool: Option<String>,
+    /// The command, or the tool's input; known secrets are masked.
+    pub what: String,
+    /// What it printed so far, when the provider passes it on.
+    pub output: Option<String>,
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
 /// How a wait may end early.
 #[derive(Clone)]
 pub struct TurnOpts {
@@ -845,6 +857,60 @@ impl AgentRuntime {
                     && matches!(item.kind, TurnItemKind::CommandExecution { .. })
             })
         }))
+    }
+
+    /// The agent process of `id`, and the command or tool its turn has waited
+    /// for longest (work it left in the background when there is no other).
+    pub async fn open_work(&self, id: &Id) -> Result<(Option<u32>, Option<OpenWork>)> {
+        let live = self.live(id).await?;
+        let st = live.lock();
+        let Some(proc) = st.proc.as_ref() else {
+            return Ok((None, None));
+        };
+        let turn = st.turn.as_ref().map(|t| &t.id);
+        let tool = (st.proj.items.values())
+            .filter(|i| i.turn_id.as_ref() == turn && i.status == TurnItemStatus::Running)
+            .filter_map(|i| {
+                let (tool, what, output) = match &i.kind {
+                    TurnItemKind::CommandExecution { input, output, .. } => {
+                        (None, input.clone(), output.clone())
+                    }
+                    TurnItemKind::DynamicTool {
+                        tool_name,
+                        input,
+                        output,
+                        ..
+                    } => (Some(tool_name.clone()), input.to_string(), output.clone()),
+                    _ => return None,
+                };
+                Some(OpenWork {
+                    tool,
+                    what,
+                    output,
+                    since: i.started_at.unwrap_or(i.updated_at),
+                })
+            })
+            .min_by_key(|w| w.since);
+        // Beside a turn that works it is nothing the agent waits for.
+        let background = || {
+            if turn.is_some() {
+                return None;
+            }
+            let tasks = st.session.background_tasks.iter();
+            let task = tasks.min_by_key(|t| t.started_at)?;
+            Some(OpenWork {
+                tool: (task.kind != "command").then(|| task.kind.clone()),
+                what: task.label.clone(),
+                output: None,
+                since: task.started_at,
+            })
+        };
+        let mut work = tool.or_else(background);
+        if let Some(work) = &mut work {
+            mask::mask_str(&mut work.what, &st.secrets);
+            mask::mask_opt(&mut work.output, &st.secrets);
+        }
+        Ok((Some(proc.pid), work))
     }
 
     /// What pending approval `request_id` asks; `None` when it is no longer

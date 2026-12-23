@@ -124,7 +124,7 @@ async fn run_command(
         cache_tag: Some(at.run_id),
         output_cap: criteria::VERIFY_OUTPUT_TAIL_BYTES,
         log_file: log.as_deref(),
-        ..Spec::new(at.run_cwd, command, Duration::from_secs(timeout))
+        ..Spec::new(at.run_cwd, command, Some(Duration::from_secs(timeout)))
     };
     // Cancel drops this future, which kills the process group.
     let done = Box::pin(verify_command::execute(&spec, std::future::pending())).await;

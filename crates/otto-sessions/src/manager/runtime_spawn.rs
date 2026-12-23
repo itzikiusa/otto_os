@@ -789,8 +789,10 @@ impl SessionManager {
 /// Thread Flow workers (`source: thread_flow`, every CLI) get an empty
 /// `CDPATH`, so a profile's value cannot send a gate's `cd ui` elsewhere.
 /// Claude Code's Bash tool defaults to a 2-minute timeout (10-minute max),
-/// which kills long builds/tests inside unattended workers: raise both to
-/// 4 hours for Claude workers unless already overridden.
+/// which kills long builds/tests inside unattended workers: raise both to a
+/// week for Claude workers unless already overridden (the run's lead decides
+/// about one that hangs), and never give up a tool that is silent for long,
+/// such as a heavy query, or push it into the background.
 fn apply_flow_cli_env(cli_family: &str, meta: &serde_json::Value, spec: &mut CommandSpec) {
     if meta.get("source").and_then(|v| v.as_str()) != Some("thread_flow") {
         return;
@@ -800,10 +802,16 @@ fn apply_flow_cli_env(cli_family: &str, meta: &serde_json::Value, spec: &mut Com
     if cli_family != "claude" {
         return;
     }
-    const FOUR_HOURS_MS: &str = "14400000";
-    for key in ["BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"] {
+    // Below 2^31 ms, the most a Node timer takes.
+    const WEEK_MS: &str = "604800000";
+    for (key, value) in [
+        ("BASH_DEFAULT_TIMEOUT_MS", WEEK_MS),
+        ("BASH_MAX_TIMEOUT_MS", WEEK_MS),
+        ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0"),
+        ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0"),
+    ] {
         if !spec.env.iter().any(|(k, _)| k == key) {
-            spec.env.push((key.into(), FOUR_HOURS_MS.into()));
+            spec.env.push((key.into(), value.into()));
         }
     }
 }
@@ -956,10 +964,16 @@ mod persona_tests {
         apply_flow_cli_env("claude", &json!({"source": "thread_flow"}), &mut spec);
         assert!(spec
             .env
-            .contains(&("BASH_DEFAULT_TIMEOUT_MS".into(), "14400000".into())));
+            .contains(&("BASH_DEFAULT_TIMEOUT_MS".into(), "604800000".into())));
         assert!(spec
             .env
-            .contains(&("BASH_MAX_TIMEOUT_MS".into(), "14400000".into())));
+            .contains(&("BASH_MAX_TIMEOUT_MS".into(), "604800000".into())));
+        for key in [
+            "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT",
+            "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS",
+        ] {
+            assert!(spec.env.contains(&(key.into(), "0".into())), "{key}");
+        }
 
         // Respects explicit timeout overrides; a profile's CDPATH is emptied.
         let mut custom = mk("claude");
