@@ -21,6 +21,7 @@ mod moonshot;
 pub(crate) mod outcome;
 mod pentest;
 mod record;
+pub(crate) mod repos;
 pub(crate) mod review;
 mod scheduling;
 pub(crate) mod tasks;
@@ -84,6 +85,9 @@ pub(crate) struct Report {
     pub(crate) speedup_target: Option<Value>,
     /// A Security Review agent that will not do its part: `{reason}`.
     pub(crate) declined: Option<Value>,
+    /// The repositories that have to change besides the picked one.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) repos: Vec<repos::RepoDraft>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -298,6 +302,9 @@ pub(crate) struct Repo {
     pub(crate) base_branch: Option<String>,
     #[serde(default)]
     pub(crate) base_sha: Option<String>,
+    /// Why the plan works here too (never for the repository the person picked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
 }
 
 impl Repo {
@@ -336,6 +343,10 @@ impl Repo {
 #[serde(from = "RepoWire", into = "RepoWire")]
 pub(crate) struct RepoCheckpoint {
     pub(crate) repos: BTreeMap<String, Repo>,
+    /// A run whose plan may add repositories (`planner_picks_repos`): the
+    /// folder of the one the person picked. Even alone it has a folder of its
+    /// own, so that nothing the run recorded moves when another joins it.
+    pub(crate) picked: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -343,6 +354,8 @@ pub(crate) struct RepoCheckpoint {
 enum RepoWire {
     Many {
         repos: BTreeMap<String, Repo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picked: Option<String>,
     },
     One {
         root: Option<String>,
@@ -356,8 +369,12 @@ enum RepoWire {
 
 impl From<RepoWire> for RepoCheckpoint {
     fn from(wire: RepoWire) -> Self {
+        let mut home = None;
         let repos = match wire {
-            RepoWire::Many { repos } => repos,
+            RepoWire::Many { repos, picked } => {
+                home = picked;
+                repos
+            }
             RepoWire::One {
                 root,
                 baseline,
@@ -374,12 +391,16 @@ impl From<RepoWire> for RepoCheckpoint {
                         branch: None,
                         base_branch: None,
                         base_sha: None,
+                        reason: None,
                     };
                     (String::new(), repo)
                 })
                 .collect(),
         };
-        Self { repos }
+        Self {
+            repos,
+            picked: home,
+        }
     }
 }
 
@@ -389,6 +410,7 @@ impl From<RepoCheckpoint> for RepoWire {
         if checkpoint.multi() || checkpoint.own_branch() {
             return Self::Many {
                 repos: checkpoint.repos,
+                picked: checkpoint.picked,
             };
         }
         let one = checkpoint.repos.into_values().next();
@@ -492,9 +514,9 @@ impl RepoCheckpoint {
         })
     }
 
-    /// The run's branch per repository, for the run row.
+    /// The run's branch per repository, for the run row: the picked one first.
     pub(crate) fn branches(&self) -> Vec<FlowBranch> {
-        (self.repos.iter())
+        let mut branches: Vec<FlowBranch> = (self.repos.iter())
             .filter_map(|(rel, r)| {
                 Some(FlowBranch {
                     repo: rel.clone(),
@@ -506,9 +528,14 @@ impl RepoCheckpoint {
                         .join(".git")
                         .exists()
                         .then(|| r.root.clone()),
+                    reason: r.reason.clone(),
                 })
             })
-            .collect()
+            .collect();
+        if let Some(picked) = &self.picked {
+            branches.sort_by_key(|b| &b.repo != picked);
+        }
+        branches
     }
 }
 
@@ -592,9 +619,14 @@ pub(crate) async fn drive(
     if !service.admit(id, cancel).await? {
         return Ok(());
     }
-    let repo = prepare(service, &initial.run, cancel).await?;
     let governor = governor::Governor::new(service, id, cancel);
-    let steps = drive_steps(service, id, cancel, &initial, &repo);
+    // The plan may first choose repositories, a turn the budgets hold for too.
+    let steps = async {
+        match Box::pin(prepare(service, &initial, cancel)).await? {
+            Some(repo) => drive_steps(service, id, cancel, &initial, &repo).await,
+            None => Ok(()),
+        }
+    };
     let result = tokio::select! {
         result = steps => result,
         () = governor.watch() => Ok(()),
@@ -607,6 +639,32 @@ pub(crate) async fn drive(
         }
         result => result,
     }
+}
+
+/// Make step `index` the run's current one. `false` when the run stopped or
+/// the step was skipped meanwhile.
+async fn enter(
+    service: &FlowsService,
+    id: &str,
+    index: usize,
+    cancel: &CancelSignal,
+) -> Result<bool> {
+    service
+        .store
+        .change(id, |s, _| {
+            if s.run.status != RunStatus::Running || cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let step = &mut s.steps[index];
+            if step.status == StepStatus::Skipped {
+                return Ok(false);
+            }
+            step.status = StepStatus::Running;
+            step.started_at.get_or_insert_with(Utc::now);
+            s.run.current_step_id = Some(step.id.clone());
+            Ok(true)
+        })
+        .await
 }
 
 async fn drive_steps(
@@ -638,23 +696,7 @@ async fn drive_steps(
         if !service.admit(id, cancel).await? {
             return Ok(());
         }
-        let running = service
-            .store
-            .change(id, |s, _| {
-                if s.run.status != RunStatus::Running || cancel.is_cancelled() {
-                    return Ok(false);
-                }
-                let step = &mut s.steps[index];
-                if step.status == StepStatus::Skipped {
-                    return Ok(false);
-                }
-                step.status = StepStatus::Running;
-                step.started_at.get_or_insert_with(Utc::now);
-                s.run.current_step_id = Some(step.id.clone());
-                Ok(true)
-            })
-            .await?;
-        if !running {
+        if !enter(service, id, index, cancel).await? {
             let latest = service.store.run(id).await?;
             if latest.status == RunStatus::Running && !cancel.is_cancelled() {
                 continue;
@@ -750,11 +792,14 @@ async fn drive_steps(
         .await
 }
 
+/// The run's repositories, each with its worktree there. `None` when the run
+/// stopped while its plan chose them.
 async fn prepare(
-    service: &FlowsService,
-    run: &ThreadFlowRun,
+    service: &Arc<FlowsService>,
+    initial: &FlowRunSnapshot,
     cancel: &CancelSignal,
-) -> Result<RepoCheckpoint> {
+) -> Result<Option<RepoCheckpoint>> {
+    let run = &initial.run;
     let cwd = tokio::fs::canonicalize(&run.cwd)
         .await
         .map_err(|e| Error::Conflict(format!("flow checkout is unavailable: {e}")))?;
@@ -773,7 +818,7 @@ async fn prepare(
                     .await
                     .map_err(|e| Error::Internal(format!("the flow's folder: {e}")))?;
             }
-            return Ok(saved);
+            return Ok(Some(saved));
         }
         let root = git_root(&cwd).await?;
         if saved.one().map(|r| &r.root) != root.as_ref() {
@@ -786,9 +831,20 @@ async fn prepare(
                 repo.check_branch().await?;
             }
         }
-        return Ok(saved);
+        return Ok(Some(saved));
     }
     let root = git_root(&cwd).await?;
+    if let Some(root) = root.as_ref().filter(|root| cwd == Path::new(root))
+        && repos::picks(&run.config)
+    {
+        let Some(change) = repos::choose(service, initial, root, cancel).await? else {
+            return Ok(None);
+        };
+        let mut roots = vec![(repos::folder_name(root, std::iter::empty()), root.clone())];
+        roots.extend((change.repos.iter()).map(|r| (r.name.clone(), r.path.clone())));
+        let cut = own_branches(service, run, &cwd, roots, Some(change), cancel);
+        return Box::pin(cut).await.map(Some);
+    }
     // Outside a repository, the repositories side by side under the folder.
     let roots: Vec<(String, String)> = match root {
         Some(root) => vec![(String::new(), root)],
@@ -804,7 +860,9 @@ async fn prepare(
     // A run that writes works on its own branch; a read-only one reads the
     // checkout as it is, uncommitted edits included.
     if !run.config.read_only && !roots.is_empty() {
-        return Box::pin(own_branches(service, run, &cwd, roots, cancel)).await;
+        return Box::pin(own_branches(service, run, &cwd, roots, None, cancel))
+            .await
+            .map(Some);
     }
     let mut repo = RepoCheckpoint::default();
     for (rel, root) in roots {
@@ -823,6 +881,7 @@ async fn prepare(
             branch: None,
             base_branch: None,
             base_sha: None,
+            reason: None,
         };
         repo.repos.insert(rel, state);
     }
@@ -837,7 +896,7 @@ async fn prepare(
             Ok(())
         })
         .await?;
-    Ok(repo)
+    Ok(Some(repo))
 }
 
 /// The shared context digest of the flow folder `cwd` (when the run asks).
@@ -863,53 +922,53 @@ async fn digest(run: &ThreadFlowRun, cwd: &str, repo: &RepoCheckpoint) -> Result
 /// and check it out in the run's own worktree. Fails here, before any agent
 /// works, when a branch or worktree cannot be made. The person's checkout
 /// is only read (its HEAD and whether it has uncommitted changes).
+///
+/// `chosen`: the plan's choice of repositories, whose first root is the one
+/// the person picked. One of the others that cannot be checked out is left
+/// out with a note.
 async fn own_branches(
     service: &FlowsService,
     run: &ThreadFlowRun,
     cwd: &Path,
     roots: Vec<(String, String)>,
+    mut chosen: Option<FlowPlanChange>,
     cancel: &CancelSignal,
 ) -> Result<RepoCheckpoint> {
     let work = service.worktrees.join(&run.id).join(INTEGRATION_DIR);
-    let name = (run.branch.clone()).unwrap_or_else(|| crate::branch::default_name(&run.id));
-    let mut repo = RepoCheckpoint::default();
+    let mut repo = RepoCheckpoint {
+        picked: (chosen.as_ref()).and_then(|_| roots.first().map(|(rel, _)| rel.clone())),
+        ..RepoCheckpoint::default()
+    };
     let mut dirty = Vec::new();
     for (rel, root) in roots {
-        let checkout = Path::new(&root);
-        let path = at(&work, &rel);
-        // What an attempt that failed half-way left: never the person's.
-        if path.exists() {
-            let _ = crate::token_opt::remove_worktree(checkout, &path).await;
-            let _ = tokio::fs::remove_dir_all(&path).await;
-            crate::branch::prune_own(checkout, &service.worktrees).await;
-        }
-        let (base_sha, base_branch) = match (&run.base_sha, repo.repos.is_empty() && rel.is_empty())
-        {
-            (Some(sha), true) => (sha.clone(), run.base_branch.clone()),
-            _ => crate::branch::resolve_base(checkout, None).await?,
+        let first = repo.repos.is_empty() && (rel.is_empty() || chosen.is_some());
+        let base =
+            (run.base_sha.clone().filter(|_| first)).map(|sha| (sha, run.base_branch.clone()));
+        let (mut state, changes) = match cut(service, run, &rel, &root, base).await {
+            Ok(cut) => cut,
+            Err(error) if !first && let Some(change) = &mut chosen => {
+                tracing::warn!(run_id = %run.id, %root, %error, "adding a repository");
+                change.repos.retain(|r| r.name != rel);
+                change.notes.push(format!(
+                    "Left out: {root} could not be checked out ({}).",
+                    clip(&error.public_message(), 300)
+                ));
+                continue;
+            }
+            Err(error) => return Err(error),
         };
-        let changes = crate::branch::dirty_count(checkout).await.unwrap_or(0);
         if changes > 0 {
             dirty.push(match rel.as_str() {
                 "" => format!("{changes} uncommitted change(s)"),
                 rel => format!("{changes} uncommitted change(s) in {rel}"),
             });
         }
-        let branch = crate::branch::create(checkout, &path, &name, &base_sha).await?;
-        let (head, baseline) = tokio::try_join!(crate::token_opt::head_tree(&path), tree(&path),)?;
-        let state = Repo {
-            root: path.to_string_lossy().into_owned(),
-            baseline,
-            clean_head: Some(head),
-            head_ref: None,
-            checkout: Some(root),
-            branch: Some(branch),
-            base_branch,
-            base_sha: Some(base_sha),
-        };
+        state.reason = (chosen.iter().flat_map(|c| &c.repos))
+            .find(|r| r.name == rel)
+            .map(|r| r.reason.clone());
         repo.repos.insert(rel, state);
     }
-    if repo.multi() {
+    if repo.multi() && repo.picked.is_none() {
         let rels: Vec<&str> = repo.repos.keys().map(String::as_str).collect();
         crate::token_opt::copy_loose(cwd, &work, &rels).await?;
     }
@@ -943,6 +1002,15 @@ async fn own_branches(
             snap.run.worktree_path = Some(folder.to_string_lossy().into_owned());
             snap.run.branches = branches;
             snap.run.branch_notice = notice.clone();
+            if let (Some(home), Some(change)) = (&repo.picked, &chosen) {
+                // Written for the repository; they run beside the others now.
+                for check in &mut snap.checks {
+                    if let Some(command) = &mut check.command {
+                        *command = repos::in_repo(home, command);
+                    }
+                }
+                snap.run.plan_changes.push(change.clone());
+            }
             checkpoint(out, "repo", &repo);
             Ok(())
         })
@@ -957,9 +1025,58 @@ async fn own_branches(
         if let Some(notice) = notice {
             note = format!("{note}\n{notice}");
         }
+        if let Some(change) = &chosen {
+            for r in &change.repos {
+                note = format!("{note}\n+ {} ({}): {}", r.name, r.path, r.reason);
+            }
+            for left in &change.notes {
+                note = format!("{note}\n{left}");
+            }
+        }
         service.notify_root(run, &note).await;
     }
     Ok(repo)
+}
+
+/// Cut the run's branch in the repository at `root` from `base` (its commit
+/// and branch; the checked-out HEAD without one) and check it out as `rel` in
+/// the run's folder. Also returns how many uncommitted changes the person's
+/// checkout has.
+async fn cut(
+    service: &FlowsService,
+    run: &ThreadFlowRun,
+    rel: &str,
+    root: &str,
+    base: Option<(String, Option<String>)>,
+) -> Result<(Repo, usize)> {
+    let name = (run.branch.clone()).unwrap_or_else(|| crate::branch::default_name(&run.id));
+    let checkout = Path::new(root);
+    let path = at(&service.worktrees.join(&run.id).join(INTEGRATION_DIR), rel);
+    // What an attempt that failed half-way left: never the person's.
+    if path.exists() {
+        let _ = crate::token_opt::remove_worktree(checkout, &path).await;
+        let _ = tokio::fs::remove_dir_all(&path).await;
+        crate::branch::prune_own(checkout, &service.worktrees).await;
+    }
+    let (base_sha, base_branch) = match base {
+        Some(base) => base,
+        None => crate::branch::resolve_base(checkout, None).await?,
+    };
+    let changes = crate::branch::dirty_count(checkout).await.unwrap_or(0);
+    let branch = crate::branch::create(checkout, &path, &name, &base_sha).await?;
+    let (head, baseline) = tokio::try_join!(crate::token_opt::head_tree(&path), tree(&path),)?;
+    let state = Repo {
+        root: path.to_string_lossy().into_owned(),
+        baseline,
+        clean_head: Some(head),
+        head_ref: None,
+        checkout: Some(root.to_string()),
+        branch: Some(branch),
+        base_branch,
+        base_sha: Some(base_sha),
+        reason: None,
+    };
+    Ok((state, changes))
 }
 
 struct Stage<'a> {
@@ -1440,6 +1557,9 @@ impl Stage<'_> {
                 crate::token_opt::prepare_worktree(Path::new(&repo.root), &at(path, &rel), &tree)
                     .await?;
             }
+        }
+        if self.repo.picked.is_some() {
+            return Ok(());
         }
         let rels: Vec<&str> = self.repo.repos.keys().map(String::as_str).collect();
         crate::token_opt::copy_loose(Path::new(&self.run.cwd), path, &rels).await
@@ -1924,6 +2044,7 @@ fn has_report_keys(v: &Value) -> bool {
             "stages",
             "triage",
             "declined",
+            "repos",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))

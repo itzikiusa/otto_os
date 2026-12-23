@@ -361,9 +361,9 @@ impl<'a> Governor<'a> {
                         }
                     }
                     if spent * 2 >= budget * 3
-                        && stands_in(a.role)
                         && let (Some(step), Some(title)) = (&step, &step_title)
                         && let Some(job) = a.label.strip_prefix(&format!("{title} · "))
+                        && (stands_in(a.role) || job == super::repos::JOB)
                         && seen.cut.insert(a.id.clone())
                     {
                         acts.push(Act::Cut {
@@ -403,6 +403,9 @@ impl<'a> Governor<'a> {
             snap.run.config.turn_budget(agent.role) / 60
         };
         let summary = match agent.role {
+            AgentRole::Planner => format!(
+                "Looking for other repositories reached its {budget}-min budget and was ended; the run goes on with the picked one. More can be added while it is open."
+            ),
             AgentRole::PlanReviewer => format!(
                 "The plan review reached its {budget}-min budget and was ended; the plan proceeds without it."
             ),

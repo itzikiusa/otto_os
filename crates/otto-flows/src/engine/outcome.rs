@@ -380,11 +380,12 @@ fn branch_lines(branch: Option<&str>, branches: &[FlowBranch]) -> Vec<String> {
 
 /// The paths the run's integrations wrote, from its checkpoints.
 async fn files_changed(service: &FlowsService, id: &str) -> Vec<String> {
-    let mut rels = vec![String::new()];
+    let (mut rels, mut named) = (vec![String::new()], false);
     if let Ok(Some(repo)) = service.store.checkpoint(id, "repo").await
         && let Ok(repo) = serde_json::from_value::<super::RepoCheckpoint>(repo)
     {
         rels = repo.repos.keys().cloned().collect();
+        named = repo.picked.is_some();
     }
     let mut files = Vec::new();
     for rel in rels {
@@ -395,7 +396,10 @@ async fn files_changed(service: &FlowsService, id: &str) -> Vec<String> {
             && let Ok(map) =
                 serde_json::from_value::<std::collections::BTreeMap<String, String>>(value)
         {
-            files.extend(map.into_keys());
+            files.extend(map.into_keys().map(|file| match named {
+                true => format!("{rel}/{file}"),
+                false => file,
+            }));
         }
     }
     files.sort();
@@ -481,6 +485,7 @@ async fn agent_rewrite(service: &FlowsService, snap: &FlowRunSnapshot, md: &str)
         read_only: true,
         detached: false,
         collect_commands: false,
+        git_dirs: Vec::new(),
     };
     let (tx, _rx) = mpsc::unbounded_channel();
     let cancel = CancelSignal::new();
@@ -511,6 +516,7 @@ mod where_tests {
             base_sha: "abc".into(),
             checkout: checkout.into(),
             worktree_path: None,
+            reason: None,
         }
     }
 

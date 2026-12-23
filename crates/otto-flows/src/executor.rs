@@ -42,6 +42,10 @@ pub struct FlowTurn {
     pub read_only: bool,
     pub detached: bool,
     pub collect_commands: bool,
+    /// The git dirs of the repositories checked out in folders of `cwd`,
+    /// which the agent sandbox lets the turn commit to. Empty when `cwd` is
+    /// inside a repository itself.
+    pub git_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -438,6 +442,9 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             Default::default()
         };
         let t = FlowTurn { thread: reuse, ..t };
+        if !t.git_dirs.is_empty() {
+            self.manager.set_git_dirs(&t.cwd, t.git_dirs.clone());
+        }
         let mut new_peer = if t.thread.is_some() || t.detached {
             None
         } else {

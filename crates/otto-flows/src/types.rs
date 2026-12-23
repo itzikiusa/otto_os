@@ -367,6 +367,13 @@ pub struct FlowPresetConfig {
     /// the plan stays with the verifier. Off by default here; Factory turns
     /// it on for its items (`otto_factory::config`).
     pub checks_run_by_daemon: bool,
+    /// The person picks one repository and the plan names the others that must
+    /// change, now or while the run is open. Each works on its own branch in
+    /// its own worktree under `integration/<name>`. Off by default here;
+    /// Factory turns it on for its items. Nothing for a read-only flow, a
+    /// Moonshot, a flow that records behaviour first, a Security Review, or a
+    /// folder that is not a repository's root.
+    pub planner_picks_repos: bool,
     /// How much the run does: Quick, Standard (default) or Deep. Fills in
     /// every budget below that is left `None`.
     pub depth: FlowDepth,
@@ -496,6 +503,7 @@ impl Default for FlowPresetConfig {
             checks: Vec::new(),
             security: None,
             checks_run_by_daemon: false,
+            planner_picks_repos: false,
             depth: FlowDepth::Standard,
             turn_budgets: TurnBudgets::default(),
             run_budget_secs: None,
@@ -727,6 +735,80 @@ pub struct ThreadFlowRun {
     /// changes in their checkout were not included.
     #[serde(default)]
     pub branch_notice: Option<String>,
+    /// Every change to the plan while the run was open, oldest first; the
+    /// first is the planner's choice of repositories (`planner_picks_repos`).
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub plan_changes: Vec<FlowPlanChange>,
+}
+
+// `Requested`: decided at the run's next safe point. `Waiting`: decided, and
+// waits for the person.
+words!(PlanChangeStatus {
+    Requested,
+    Waiting,
+    Applied,
+    Refused
+});
+
+/// A change to a run's plan: who asked and why, what the lead decided, who
+/// agreed, and what it did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowPlanChange {
+    pub id: Id,
+    pub status: PlanChangeStatus,
+    /// Who asked, for a person to read (`Build · Add the endpoint`); several
+    /// when the same change was asked for more than once.
+    #[serde(default)]
+    pub asked_by: Vec<String>,
+    /// The person who asked; unset when an agent did.
+    #[serde(default)]
+    pub user: Option<Id>,
+    pub asked_at: DateTime<Utc>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub evidence: String,
+    /// The repositories asked for, then the ones added.
+    #[serde(default)]
+    pub repos: Vec<FlowPlanRepo>,
+    /// The tasks and checks asked for, in the asker's words.
+    #[serde(default)]
+    pub wants: Vec<String>,
+    #[serde(default)]
+    pub decided_at: Option<DateTime<Utc>>,
+    /// What the lead decided, or why it refused.
+    #[serde(default)]
+    pub decision: String,
+    /// Who agreed to weaken a check or drop a task, when that was needed.
+    #[serde(default)]
+    pub agreed_by: Option<String>,
+    /// What changed, one line each.
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub edited: Vec<String>,
+    #[serde(default)]
+    pub dropped: Vec<String>,
+    /// The checks it added and the ones it dropped.
+    #[serde(default)]
+    pub checks_added: Vec<Id>,
+    #[serde(default)]
+    pub checks_dropped: Vec<Id>,
+    /// What was left out, and why.
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// A repository of a [`FlowPlanChange`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlowPlanRepo {
+    pub path: String,
+    /// Its folder in the run's layout, once it was added.
+    pub name: String,
+    pub reason: String,
+    /// What has to be done there.
+    pub work: String,
 }
 
 /// A repository's branch of an own-branch run.
@@ -743,6 +825,10 @@ pub struct FlowBranch {
     pub checkout: String,
     /// The run's worktree of this repository; `None` once removed.
     pub worktree_path: Option<String>,
+    /// Why the plan works here too; unset for the repository the person
+    /// picked and for a folder that already held several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A file the person attached to the flow's request, stored with the run's

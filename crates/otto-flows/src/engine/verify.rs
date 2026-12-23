@@ -562,7 +562,7 @@ impl Stage<'_> {
                     let blocked = verdict.otto.as_ref().and_then(|o| o.blocked.clone());
                     if verdict.passed
                         && verdict.otto.is_some()
-                        && let (Some(stamp), Some(_)) = (stamp.as_deref(), self.repo.one())
+                        && let Some(stamp) = stamp.as_deref().filter(|_| self.tracks_runs())
                     {
                         checkpoint(out, &self.key(&ran_tree_key(&c.id)), stamp);
                     }

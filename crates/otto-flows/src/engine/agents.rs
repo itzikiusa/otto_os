@@ -458,6 +458,7 @@ impl Stage<'_> {
         } else {
             String::new()
         };
+        let layout = self.layout();
         let delegation = if self.spec.delegate_to_ai || self.run.config.delegate_questions_to_ai {
             "The person delegated routine decisions. Use repository evidence and applicable prior answers, including toolchain versions and PATH in fresh shells. Choose a safe, reversible approach and document it. If an unrelated baseline check fails, record the evidence and leave it failing for Verify. Do not ask the person to choose routine fixes, waive a failure, or approve scope changes. Never treat AI advice as permission. Preserve all approval gates.\n"
         } else {
@@ -469,7 +470,7 @@ impl Stage<'_> {
             "READ-ONLY STEP: Do NOT edit, write, create, or delete any files. Only inspect and return the requested JSON object."
         };
         format!(
-            "Otto Thread Flow | {} | {}\n{scope}{digest}{defensive}{}\nMethod: {}{}\n{}\n\
+            "Otto Thread Flow | {} | {}\n{scope}{digest}{layout}{defensive}{}\nMethod: {}{}\n{}\n\
              Prior answers: {}\n\
              Return one JSON object only with summary (Markdown text) and any requested fields. If blocked, use questions: \
              [{{question,context,options:[string]}}]. Do not use native provider questions for flow clarifications. \
@@ -511,6 +512,39 @@ impl Stage<'_> {
             },
             format_args!("{delegation}{}", job.prompt),
             json!(answers),
+        )
+    }
+
+    /// The git dirs of the repositories checked out in folders of `cwd`, by
+    /// what the run recorded: never by a file an agent could have written.
+    async fn git_dirs(&self, cwd: &Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for (rel, repo) in self.repo.repos.iter().filter(|(rel, _)| !rel.is_empty()) {
+            let Some(checkout) = repo.checkout.as_deref().filter(|_| cwd.join(rel).is_dir()) else {
+                continue;
+            };
+            let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+            if let Ok(dir) = crate::token_opt::git(Path::new(checkout), &args).await {
+                dirs.push(String::from_utf8_lossy(&dir).trim_end().into());
+            }
+        }
+        dirs
+    }
+
+    /// How the folder of a run whose plan may add repositories is laid out.
+    fn layout(&self) -> String {
+        if self.repo.picked.is_none() {
+            return String::new();
+        }
+        let repos: Vec<String> = (self.repo.repos.iter())
+            .map(|(rel, repo)| match &repo.reason {
+                Some(why) if !why.is_empty() => format!("{rel} ({why})"),
+                _ => rel.clone(),
+            })
+            .collect();
+        format!(
+            "Layout: the run's folder holds each of its repositories in a folder of its own: {}. Read a repository's AGENTS.md or CLAUDE.md before working in it. Every path you return starts with its repository's folder, and a check's command runs from the folder above them: start it with `cd <repository> && `.\n",
+            repos.join("; ")
         )
     }
 
@@ -848,6 +882,7 @@ impl Stage<'_> {
         } else {
             None
         };
+        let git_dirs = self.git_dirs(&cwd).await;
         let turn = FlowTurn {
             run: snap.run,
             role: job.role,
@@ -861,6 +896,7 @@ impl Stage<'_> {
             read_only,
             detached: job.detached,
             collect_commands: job.collect_commands,
+            git_dirs,
         };
         let initial_wait = lease.as_ref().map_or(0, |l| l.wait_secs);
         let result = self.monitor(turn, &agent, initial_wait).await;

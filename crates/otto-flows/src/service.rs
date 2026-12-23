@@ -47,6 +47,17 @@ pub struct StartBy {
     pub run_id: Option<Id>,
     /// Factory's settings over the flow, instead of `config_override`.
     pub layers: Option<Box<crate::plan::Layers>>,
+    /// The repositories the plan may add (`planner_picks_repos`): what who
+    /// asks may already work in. `None` = the workspace's own.
+    pub candidates: Option<Vec<RepoCandidate>>,
+}
+
+/// A repository a run's plan may add, stored with the run at its start.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RepoCandidate {
+    pub name: String,
+    /// Its root, canonical.
+    pub path: String,
 }
 
 /// The start request's size rule.
@@ -107,7 +118,7 @@ pub struct FlowsService {
     /// Set once the boot recovery is over (sessions adopted, interrupted runs
     /// settled): only then may something start a run by itself.
     booted: tokio::sync::watch::Sender<bool>,
-    jobs: Mutex<HashMap<Id, CancelSignal>>,
+    pub(crate) jobs: Mutex<HashMap<Id, CancelSignal>>,
     pub(crate) preset_writes: Mutex<()>,
     /// One integration gate per Git root (see [`Self::integrate`]).
     integration: otto_core::keyed_lock::KeyedLocks<String>,
@@ -428,6 +439,11 @@ impl FlowsService {
         )
         .await?;
         crate::plan::measurable(self, &cwd, &config).await?;
+        let candidates = match (crate::engine::repos::picks(&config), by.candidates) {
+            (false, _) => None,
+            (true, Some(given)) => Some(given),
+            (true, None) => Some(self.own_repositories(&workspace, &reach).await),
+        };
         let (branch, base_sha, base_branch) =
             own_branch_request(&cwd, config.read_only, req.branch.take(), req.base.take()).await?;
         let mut resolved = HashMap::new();
@@ -494,20 +510,68 @@ impl FlowsService {
             worktree_path: None,
             branches: Vec::new(),
             branch_notice: None,
+            plan_changes: Vec::new(),
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
         let service = self.clone();
-        let picked = by.picked;
-        tokio::spawn(async move { service.persist_start(run, picked).await })
+        let mut notes = Vec::new();
+        if let Some(folder) = by.picked {
+            checkpoint(&mut notes, PICKED_FOLDER, folder);
+        }
+        if let Some(candidates) = candidates {
+            checkpoint(&mut notes, crate::engine::repos::CANDIDATES, candidates);
+        }
+        tokio::spawn(async move { service.persist_start(run, notes).await })
             .await
             .map_err(|error| Error::Internal(format!("starting Thread Flow: {error}")))?
+    }
+
+    /// The repositories registered in workspace `wid` that a run started with
+    /// `reach` could work in: what its plan may add when the caller did not say.
+    async fn own_repositories(
+        &self,
+        wid: &Id,
+        reach: &crate::api::Reach<'_>,
+    ) -> Vec<RepoCandidate> {
+        let git = otto_state::GitStore::new(self.store.pool.clone());
+        let repos = git.list_repos(wid).await.unwrap_or_else(|error| {
+            tracing::warn!(%wid, %error, "listing the repositories a plan may add");
+            Vec::new()
+        });
+        let mut out: Vec<RepoCandidate> = Vec::new();
+        for repo in repos {
+            let scope = crate::api::checkout_scope(&self.store.pool, wid, &repo.path, reach);
+            if let Ok(path) = scope.await
+                && !out.iter().any(|c| c.path == path)
+            {
+                out.push(RepoCandidate {
+                    name: repo.name,
+                    path,
+                });
+            }
+        }
+        out
+    }
+
+    /// `command` of a check a person or an agent wrote for run `id`, as it runs
+    /// from the run's folder.
+    async fn homed(&self, id: &str, command: Option<String>) -> Result<Option<String>> {
+        let Some(command) = command else {
+            return Ok(None);
+        };
+        Ok(Some(match self.store.checkpoint(id, "repo").await? {
+            Some(repo) => {
+                serde_json::from_value::<crate::engine::RepoCheckpoint>(repo)?.homed(command)
+            }
+            None => command,
+        }))
     }
 
     async fn persist_start(
         self: &Arc<Self>,
         mut run: ThreadFlowRun,
-        picked: Option<String>,
+        notes: Vec<(&'static str, serde_json::Value)>,
     ) -> Result<FlowRunSnapshot> {
         let now = run.created_at;
         let created_root = run.root_session_id.is_none();
@@ -555,10 +619,6 @@ impl FlowsService {
             agents: Vec::new(),
             checks,
         };
-        let mut notes = Vec::new();
-        if let Some(folder) = picked {
-            checkpoint(&mut notes, PICKED_FOLDER, folder);
-        }
         if let Err(error) = self.store.insert(&snap, notes).await {
             if created_root && let Some(id) = &snap.run.root_session_id {
                 self.executor.discard_root(id).await;
@@ -1330,7 +1390,8 @@ impl FlowsService {
             .await
     }
 
-    pub async fn add_check(&self, id: &str, req: AddFlowCheckReq) -> Result<ThreadFlowCheck> {
+    pub async fn add_check(&self, id: &str, mut req: AddFlowCheckReq) -> Result<ThreadFlowCheck> {
+        req.command = self.homed(id, req.command).await?;
         self.store
             .change(id, |snap, _| {
                 ensure_open(snap)?;
@@ -1389,8 +1450,11 @@ impl FlowsService {
         id: &str,
         cid: &str,
         actor: &str,
-        req: UpdateFlowCheckReq,
+        mut req: UpdateFlowCheckReq,
     ) -> Result<ThreadFlowCheck> {
+        if let Some(command) = req.command.take() {
+            req.command = Some(self.homed(id, command).await?);
+        }
         let req_status = req.status.is_some();
         // Run again, even on the same code: Otto's earlier run is no answer.
         let again = req.status == Some(CheckStatus::Pending)
@@ -1935,7 +1999,9 @@ impl FlowsService {
                 "this flow has no branch of its own: it worked in your checkout".into(),
             ));
         }
-        let rel = req.repo.clone().unwrap_or_default();
+        let rel = (req.repo.clone().filter(|r| !r.is_empty()))
+            .or_else(|| repo.only().map(str::to_string))
+            .unwrap_or_default();
         let Some(state) = repo.repos.get(&rel) else {
             let names: Vec<&str> = repo.repos.keys().map(String::as_str).collect();
             return Err(Error::Invalid(format!(

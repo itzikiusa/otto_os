@@ -34,17 +34,21 @@ struct MockFlowExecutor {
 
 /// The ids of the checks a verifier turn was asked to verify.
 fn verifier_ids(prompt: &str) -> Vec<String> {
-    let rows: Vec<Value> = match prompt.find("Checks: [") {
+    (verifier_checks(prompt).iter())
+        .filter_map(|row| row["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The checks a verifier turn was asked to verify, as it reads them.
+fn verifier_checks(prompt: &str) -> Vec<Value> {
+    match prompt.find("Checks: [") {
         Some(at) => serde_json::Deserializer::from_str(&prompt[at + 8..])
             .into_iter()
             .next()
             .and_then(|row: serde_json::Result<Vec<Value>>| row.ok())
             .unwrap_or_default(),
         None => context_items(prompt, "triage-"),
-    };
-    rows.iter()
-        .filter_map(|row| row["id"].as_str().map(str::to_string))
-        .collect()
+    }
 }
 
 /// The run-context files the mock's turns were handed, by path, as read when
@@ -179,6 +183,7 @@ mod factory;
 mod governed;
 mod live;
 mod multirepo;
+mod planner_repos;
 mod record;
 mod security;
 
@@ -203,6 +208,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0315_thread_flow_agent_live.sql"),
         include_str!("../../../otto-state/migrations/0317_thread_flow_outcome.sql"),
         include_str!("../../../otto-state/migrations/0319_thread_flow_agent_usage.sql"),
+        include_str!("../../../otto-state/migrations/0324_thread_flow_plan_changes.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -9856,6 +9862,7 @@ async fn a_run_from_before_own_branches_parks_when_its_checkout_moves() {
         branch: None,
         base_branch: None,
         base_sha: None,
+        reason: None,
     };
     let error = legacy.check_branch().await.unwrap_err();
     let message = error.public_message();

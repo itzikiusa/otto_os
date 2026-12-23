@@ -20,7 +20,7 @@ use crate::types::*;
 
 pub use crate::api::{Reach, refused_folder};
 pub use crate::plan::step_roles;
-pub use crate::service::{INTERRUPTED, StartBy};
+pub use crate::service::{INTERRUPTED, RepoCandidate, StartBy};
 
 /// What `POST /thread-flows/{run}/pull-request` with `dry_run` returns.
 pub async fn pull_request_preview(
@@ -248,6 +248,19 @@ pub fn option_effect(option: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether the plan of a run with `config` may name more repositories.
+pub fn picks_repos(config: &FlowPresetConfig) -> bool {
+    crate::engine::repos::picks(config)
+}
+
+/// `command` as run in the repository checked out in `folder` itself.
+pub fn out_of_folder<'a>(folder: &str, command: &'a str) -> &'a str {
+    let rest = (command.strip_prefix("cd "))
+        .and_then(|c| c.strip_prefix(folder))
+        .and_then(|c| c.trim_start().strip_prefix("&&"));
+    rest.map_or(command, str::trim_start)
+}
+
 /// Where the runs' own worktrees are.
 pub fn worktrees_dir(service: &FlowsService) -> &Path {
     &service.worktrees
@@ -282,19 +295,48 @@ pub struct ChangedFile {
     pub status: char,
 }
 
-/// The run's changes in its (single) repository, from its starting tree. A
-/// run on its own branch: everything on that branch, to the end tree it
-/// recorded, or to the branch itself when it has none (it still works, failed
-/// or was stopped). A run in the person's checkout: the files its
-/// integrations wrote, to its end tree or, while it works, the checkout.
+/// The run's changes, from its starting trees. A run on its own branch:
+/// everything on that branch, to the end tree it recorded, or to the branch
+/// itself when it has none (it still works, failed or was stopped). A run in
+/// the person's checkout: the files its integrations wrote, to its end tree
+/// or, while it works, the checkout. With a folder per repository every path
+/// starts with it.
 #[derive(Debug, Clone)]
 pub struct RunChanges {
+    /// Where Git runs (in the first repository of several).
+    pub root: PathBuf,
+    parts: Vec<Part>,
+    pub files: Vec<ChangedFile>,
+}
+
+/// One repository of a [`RunChanges`].
+#[derive(Debug, Clone)]
+struct Part {
+    /// Its folder in the flow folder; empty when the flow folder is inside it.
+    rel: String,
     /// Where Git runs. For an own branch the person's checkout, whose files
     /// are not the run's: its own worktree goes away when it settles.
-    pub root: PathBuf,
+    root: PathBuf,
     base: String,
     end: Option<String>,
-    pub files: Vec<ChangedFile>,
+}
+
+impl Part {
+    /// `path` (of the run) in this repository.
+    fn own<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.rel.is_empty() {
+            return Some(path);
+        }
+        path.strip_prefix(self.rel.as_str())?.strip_prefix('/')
+    }
+
+    /// `path` of this repository in the run.
+    fn shown(&self, path: &str) -> String {
+        match self.rel.as_str() {
+            "" => path.to_string(),
+            rel => format!("{rel}/{path}"),
+        }
+    }
 }
 
 /// `None` when the run has not looked at its repository yet; an error says
@@ -305,36 +347,53 @@ pub async fn changes(service: &FlowsService, run: &str) -> Result<Option<RunChan
         Some(value) => serde_json::from_value(value)?,
         None => return Ok(None),
     };
-    if repo.multi() {
-        return Err(Error::Conflict(
-            "this run works in several repositories; compare each one's branch in Git".into(),
-        ));
-    }
-    let Some(state) = repo.one() else {
+    if repo.repos.is_empty() {
         return Err(Error::Conflict(
             "the folder is not in Git, so there is nothing to compare its files with".into(),
         ));
+    }
+    let mut recorded = match store.checkpoint(run, FINAL_TREE).await? {
+        Some(value) => split_stamp(&serde_json::from_value::<String>(value)?),
+        None => BTreeMap::new(),
     };
-    let recorded = match store.checkpoint(run, FINAL_TREE).await? {
-        Some(value) => split_stamp(&serde_json::from_value::<String>(value)?).remove(""),
-        None => None,
-    };
-    let base = state.baseline.clone();
-    if let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) {
+    let (mut parts, mut files) = (Vec::new(), Vec::new());
+    for (rel, state) in &repo.repos {
+        let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) else {
+            continue;
+        };
         let root = [checkout, &state.root]
             .into_iter()
             .map(PathBuf::from)
             .find(|dir| dir.join(".git").exists())
             .ok_or_else(|| Error::Conflict(format!("the repository {checkout} is not there")))?;
-        let end = end_of(&root, recorded, branch).await?;
-        let files = numstat(&root, &base, Some(&end), &[]).await?;
-        return Ok(Some(RunChanges {
+        let end = end_of(&root, recorded.remove(rel), branch).await?;
+        let part = Part {
+            rel: rel.clone(),
             root,
-            base,
+            base: state.baseline.clone(),
             end: Some(end),
+        };
+        let changed = numstat(&part.root, &part.base, part.end.as_deref(), &[]).await?;
+        files.extend(changed.into_iter().map(|f| ChangedFile {
+            path: part.shown(&f.path),
+            ..f
+        }));
+        parts.push(part);
+    }
+    if let Some(first) = parts.first() {
+        return Ok(Some(RunChanges {
+            root: first.root.clone(),
+            parts,
             files,
         }));
     }
+    let Some(state) = repo.one() else {
+        return Err(Error::Conflict(
+            "this run works in several repositories; compare each one's branch in Git".into(),
+        ));
+    };
+    let recorded = recorded.remove("");
+    let base = state.baseline.clone();
     let written: BTreeMap<String, String> = match store.checkpoint(run, &written_blobs("")).await? {
         Some(value) => serde_json::from_value(value)?,
         None => BTreeMap::new(),
@@ -345,10 +404,15 @@ pub async fn changes(service: &FlowsService, run: &str) -> Result<Option<RunChan
         true => Vec::new(),
         false => numstat(&root, &base, recorded.as_deref(), &paths).await?,
     };
-    Ok(Some(RunChanges {
-        root,
+    let part = Part {
+        rel: String::new(),
+        root: root.clone(),
         base,
         end: recorded,
+    };
+    Ok(Some(RunChanges {
+        root,
+        parts: vec![part],
         files,
     }))
 }
@@ -374,10 +438,14 @@ pub async fn file_patch(changes: &RunChanges, path: &str) -> Result<Option<Strin
     if !changes.files.iter().any(|f| f.path == path) {
         return Ok(None);
     }
-    let mut args = vec!["diff", "--no-color", "--no-renames", &changes.base];
-    args.extend(changes.end.as_deref());
+    let found = (changes.parts.iter()).find_map(|part| Some((part, part.own(path)?)));
+    let Some((part, path)) = found else {
+        return Ok(None);
+    };
+    let mut args = vec!["diff", "--no-color", "--no-renames", &part.base];
+    args.extend(part.end.as_deref());
     args.extend(["--", path]);
-    let out = git(&changes.root, &args).await?;
+    let out = git(&part.root, &args).await?;
     Ok(Some(String::from_utf8_lossy(&out).into_owned()))
 }
 
@@ -390,16 +458,29 @@ pub async fn end_texts(
     changes: &RunChanges,
     paths: &[String],
 ) -> Result<Option<std::collections::HashMap<String, String>>> {
-    let Some(end) = &changes.end else {
-        return Ok(None);
-    };
     let mut texts = std::collections::HashMap::new();
-    if paths.is_empty() {
-        return Ok(Some(texts));
+    for part in &changes.parts {
+        let Some(end) = &part.end else {
+            return Ok(None);
+        };
+        let own: Vec<&str> = paths.iter().filter_map(|p| part.own(p)).collect();
+        if !own.is_empty() {
+            texts.extend(texts_at(part, end, &own).await?);
+        }
     }
+    Ok(Some(texts))
+}
+
+/// The text of `paths` of one repository at tree `end`, by the run's paths.
+async fn texts_at(
+    part: &Part,
+    end: &str,
+    paths: &[&str],
+) -> Result<std::collections::HashMap<String, String>> {
+    let mut texts = std::collections::HashMap::new();
     let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", end, "--"];
-    args.extend(paths.iter().map(String::as_str));
-    let rows = git(&changes.root, &args).await?;
+    args.extend(paths);
+    let rows = git(&part.root, &args).await?;
     for row in String::from_utf8_lossy(&rows).split_terminator('\0') {
         // "<mode> <type> <blob> <size>\t<path>"
         let Some((meta, path)) = row.split_once('\t') else {
@@ -410,12 +491,12 @@ pub async fn end_texts(
             continue;
         };
         if size.parse().is_ok_and(|n: u64| n <= MAX_EXCERPT_BYTES) {
-            let bytes = git(&changes.root, &["cat-file", "blob", blob]).await?;
+            let bytes = git(&part.root, &["cat-file", "blob", blob]).await?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            texts.insert(path.to_string(), text);
+            texts.insert(part.shown(path), text);
         }
     }
-    Ok(Some(texts))
+    Ok(texts)
 }
 
 /// The files that differ from tree `base` to `end` (the working tree without

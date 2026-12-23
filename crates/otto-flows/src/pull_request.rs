@@ -47,7 +47,7 @@ pub(crate) async fn blocker(ctx: &dyn FlowsCtx, user: &User, id: &str) -> Result
             "The folder is not in Git, so there is no repository to open a pull request in",
         );
     }
-    let Some(state) = repo.repos.get("") else {
+    let Some(state) = repo.only().and_then(|rel| repo.repos.get(rel)) else {
         return why("The run worked in several repositories; open a pull request in each of them");
     };
     let checkout = PathBuf::from(state.checkout.as_ref().unwrap_or(&state.root));
@@ -95,7 +95,9 @@ async fn plan(ctx: &dyn FlowsCtx, user: &User, id: &str, req: &FlowPullRequestRe
             );
         }
     }
-    let rel = req.repo.clone().unwrap_or_default();
+    let rel = (req.repo.clone().filter(|r| !r.is_empty()))
+        .or_else(|| repo.only().map(str::to_string))
+        .unwrap_or_default();
     let Some(state) = repo.repos.get(&rel) else {
         let mut names = String::new();
         for (idx, key) in repo.repos.keys().enumerate() {

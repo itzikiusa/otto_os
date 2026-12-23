@@ -589,11 +589,11 @@ impl Stage<'_> {
 
     /// Passed command checks Otto ran whose linked tasks' files the fixes
     /// since did not change: the regression pass leaves them passed. A check
-    /// without linked tasks, one a fix owns, or with several repositories
-    /// is run again.
+    /// without linked tasks, one a fix owns, or in a folder that held several
+    /// repositories from the start is run again.
     pub(super) async fn unaffected_passes(&self, snap: &FlowRunSnapshot) -> Result<HashSet<Id>> {
         let mut keep = HashSet::new();
-        if self.repo.one().is_none() {
+        if !self.tracks_runs() {
             return Ok(keep);
         }
         let Some(now) = self.stamp().await? else {
@@ -621,14 +621,39 @@ impl Stage<'_> {
                 continue;
             };
             if !diffs.contains_key(&then) {
-                let changed = changed_files(Path::new(&self.run.cwd), &then, &now).await?;
-                diffs.insert(then.clone(), changed);
+                diffs.insert(then.clone(), self.changed_since(&then, &now).await?);
             }
             if !diffs[&then].iter().any(|f| is_owned(f, &owned)) {
                 keep.insert(c.id.clone());
             }
         }
         Ok(keep)
+    }
+
+    /// Whether what a check saw is kept, so that its pass can stand.
+    pub(super) fn tracks_runs(&self) -> bool {
+        self.repo.one().is_some() || self.repo.picked.is_some()
+    }
+
+    /// The files that differ between two stamps, relative to the flow folder.
+    pub(super) async fn changed_since(&self, then: &str, now: &str) -> Result<Vec<String>> {
+        if self.repo.one().is_some() {
+            return changed_files(Path::new(&self.run.cwd), then, now).await;
+        }
+        let then = super::split_stamp(then);
+        let mut changed = Vec::new();
+        for (rel, now) in super::split_stamp(now) {
+            let Some(repo) = self.repo.repos.get(&rel) else {
+                continue;
+            };
+            // One that joined since is seen from where it started.
+            let then = then.get(&rel).unwrap_or(&repo.baseline);
+            if *then != now {
+                let files = changed_files(Path::new(&repo.root), then, &now).await?;
+                changed.extend(files.into_iter().map(|f| format!("{rel}/{f}")));
+            }
+        }
+        Ok(changed)
     }
 }
 
@@ -658,9 +683,13 @@ mod tests {
                 branch: branch.map(Into::into),
                 base_branch: None,
                 base_sha: None,
+                reason: None,
             },
         );
-        RepoCheckpoint { repos }
+        RepoCheckpoint {
+            repos,
+            picked: None,
+        }
     }
 
     #[test]

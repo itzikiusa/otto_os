@@ -125,8 +125,16 @@ impl Stage<'_> {
             path_rule.to_string()
         } else {
             format!(
-                "{path_rule} This folder holds several repositories side by side: {}. Each task works in exactly one: set repo on the task to its folder, and every owned file lies under it (e.g. '{}/src'). Files in this folder outside them are read-only. Name the checks that span services; they run with every repository side by side.",
-                repos.join(", "),
+                "{path_rule} {} Each task works in exactly one: set repo on the task to its folder, and every owned file lies under it (e.g. '{}/src'). Files in this folder outside them are read-only. Name the checks that span services; they run with every repository side by side.",
+                match repos.as_slice() {
+                    [only] => format!(
+                        "This folder holds the run's repository in a folder of its own: {only}."
+                    ),
+                    _ => format!(
+                        "This folder holds several repositories side by side: {}.",
+                        repos.join(", ")
+                    ),
+                },
                 repos[0]
             )
         };
@@ -236,7 +244,7 @@ impl Stage<'_> {
             };
             let Report {
                 summary,
-                tasks,
+                mut tasks,
                 checklist,
                 goal,
                 stages,
@@ -245,6 +253,9 @@ impl Stage<'_> {
             } = receipt.report;
             if attempt == 0 || planned.trim().is_empty() {
                 planned = summary;
+            }
+            for task in &mut tasks {
+                self.homed(task);
             }
             let problem = self.checklist_problem(&checklist);
             match valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos) {
@@ -450,6 +461,10 @@ impl Stage<'_> {
                         summary.push_str(d);
                     }
                 }
+                let added = super::repos::named(&s.run);
+                if !added.is_empty() {
+                    let _ = write!(summary, "\nAlso works in: {added}.");
+                }
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);
                 if s.run.config.pause_after_planning {
@@ -461,7 +476,13 @@ impl Stage<'_> {
                         None,
                         QuestionDraft {
                             question: PAUSE_QUESTION.into(),
-                            context: "Pause after planning is on. Check the goal, tasks and checklist; edit, add or mark checks not relevant, then answer to continue.".into(),
+                            context: {
+                                let mut context = String::from("Pause after planning is on. Check the goal, tasks and checklist; edit, add or mark checks not relevant, then answer to continue.");
+                                if !added.is_empty() {
+                                    let _ = write!(context, "\nBesides the repository you picked, the plan changes: {added}.");
+                                }
+                                context
+                            },
                             options: vec!["Continue".into()],
                         },
                     );
@@ -478,6 +499,24 @@ impl Stage<'_> {
             self.notify_waiting(&[PAUSE_QUESTION]).await;
         }
         self.after_planning(summary).await
+    }
+
+    /// A task planned for the run's only repository, by the paths it has in the
+    /// flow folder.
+    fn homed(&self, planned: &mut PlannedTask) {
+        let Some(home) = self.repo.home() else {
+            return;
+        };
+        planned.repo = home.to_string();
+        for file in &mut planned.task.owned_files {
+            let path = normalize_owned_path(file);
+            if !is_owned(&path, &[home.to_string()]) {
+                *file = match path.as_str() {
+                    "." | "" => home.to_string(),
+                    path => format!("{home}/{path}"),
+                };
+            }
+        }
     }
 
     /// Hold the blueprint step while the person reviews the plan.
@@ -578,7 +617,7 @@ impl Stage<'_> {
         let metric = draft
             .metric
             .and_then(|m| serde_json::from_value::<CheckMetric>(m).ok());
-        let command = draft.command.filter(|c| !c.trim().is_empty());
+        let command = (draft.command.filter(|c| !c.trim().is_empty())).map(|c| self.repo.homed(c));
         let requests: Vec<CheckRequest> = draft
             .requests
             .filter(|_| kind == CheckKind::Api)
