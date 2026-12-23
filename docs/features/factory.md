@@ -62,6 +62,11 @@ that does the work.
      issue, or dismiss it). An optional note is listed in Review and
      mentioned at the last gate, but asks nothing;
    - a check that needs a decision;
+   - a command an agent may not run without permission: the gate shows the
+     whole command, why it was asked and what it would delete, with **Allow
+     once** and **Deny**. With `hands_off`, Otto and an AI of another role
+     decide the safe ones; the log has every decision
+     ([how](thread-flows.md#change-direction));
    - a pause or a daemon restart (resume);
    - a provider limit (the item waits);
    - a conflict;

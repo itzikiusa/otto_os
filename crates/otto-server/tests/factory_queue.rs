@@ -18,6 +18,8 @@ use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Semaphore};
 
+#[path = "factory_queue/permission.rs"]
+mod permission;
 #[path = "factory_queue/safety.rs"]
 mod safety;
 
@@ -42,10 +44,28 @@ struct Agent {
     builds: Mutex<Option<Second>>,
     /// How long a start takes before its run is stored.
     slow: Mutex<Duration>,
+    /// The command every turn asks permission for before anything else.
+    wants: Mutex<Option<&'static str>>,
+    /// Who waits for the answer, and the answers given: by whom, and why not.
+    asked: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    answers: Mutex<Vec<(String, Option<String>)>>,
 }
 
 #[async_trait]
 impl FlowAgentExecutor for Agent {
+    async fn answer_permission(
+        &self,
+        _: &Id,
+        _: &str,
+        by: &str,
+        denied: Option<&str>,
+    ) -> Result<()> {
+        let gone = || Error::NotFound("pending request".into());
+        let asked = self.asked.lock().unwrap().take().ok_or_else(gone)?;
+        let answer = (by.to_string(), denied.map(str::to_string));
+        self.answers.lock().unwrap().push(answer);
+        asked.send(()).map_err(|()| gone())
+    }
     async fn resolve(&self, _: &str, role: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
         assert_ne!(role.model.as_deref(), Some("panics"));
         Ok(role.clone())
@@ -70,13 +90,17 @@ impl FlowAgentExecutor for Agent {
     async fn execute(
         &self,
         turn: FlowTurn,
-        _: mpsc::UnboundedSender<AgentProgress>,
+        progress: mpsc::UnboundedSender<AgentProgress>,
         cancel: CancelSignal,
     ) -> Result<AgentOutput> {
         self.turns
             .lock()
             .unwrap()
             .push((turn.run.id.clone(), turn.cwd.clone()));
+        let wants = *self.wants.lock().unwrap();
+        if let Some(command) = wants {
+            self.ask(command, &progress, &cancel).await?;
+        }
         let builds = *self.builds.lock().unwrap();
         if let Some(second) = builds {
             let reply = build(&turn, second);
@@ -299,6 +323,9 @@ impl Host {
             asks: Default::default(),
             builds: Mutex::default(),
             slow: Mutex::default(),
+            wants: Mutex::default(),
+            asked: Mutex::default(),
+            answers: Mutex::default(),
         });
         let (base, flows, server) = serve(&pool, &dir, &agent).await;
         flows.spawn_recover_stale_runs();

@@ -312,7 +312,9 @@ impl Factory {
             return Ok(out);
         };
         let mut names = HashMap::new();
-        for id in snap.questions.iter().filter_map(|q| q.answered_by.clone()) {
+        let answered = snap.questions.iter().filter_map(|q| q.answered_by.clone());
+        let decided = (snap.run.permissions.iter()).filter_map(|p| p.decided_by.clone());
+        for id in answered.chain(decided) {
             if let std::collections::hash_map::Entry::Vacant(slot) = names.entry(id.clone())
                 && let Some(name) = self.name_of(&id).await
             {
@@ -321,6 +323,8 @@ impl Factory {
         }
         out.stage_info = mapping::stage_info(&snap, &item.cached.derived);
         out.questions = mapping::questions(&snap, &names);
+        out.log.extend(mapping::permission_log(&snap, &names));
+        out.log.sort_by_key(|entry| entry.at);
         out.plan = mapping::plan(&snap);
         out.checks = mapping::checks(&snap);
         out.attempts = mapping::attempts(&snap);

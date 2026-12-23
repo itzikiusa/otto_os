@@ -781,8 +781,27 @@ questions recovered from interrupted turns. The conductor reads earlier
 decisions, and the following turns receive its answer. One shared question
 gets one decision. While AI is deciding, the question appears in Questions
 without an answer form. Otto asks you if no usable answer is available.
-Explicit planning stops, human checks, unresolved failures and permissions
-still require your decision. A direction never counts as approval.
+Explicit planning stops, human checks and unresolved failures still require
+your decision. A direction never counts as approval.
+
+**Permission requests.** Agents run without permission prompts, but their CLI
+still asks for a command its own safety check cannot clear. With **Let AI
+answer questions** on, Otto decides these without you where it is safe:
+
+1. A fixed check in Otto reads the command. Only a command that reads, or that
+   changes files in the task's own worktree or in a temporary folder the agent
+   made itself, goes on. A path that is not certain (a variable, `cd` and a
+   wildcard, a script, `xargs`) is denied, and the agent is told to write it
+   in full.
+2. An AI of another role, never the one that asks, allows it once or denies it
+   with a reason. The agent reads the reason and goes on.
+
+Everything else waits for you: pushing and publishing, other systems, databases
+and containers, credentials, Git's own data (a worktree shares it with your
+repository), any path outside those folders, work that is not committed, and
+whatever the AI cannot judge in time. So does every request when the option is
+off. Only Claude Code tells Otto the exact command, so requests of other CLIs
+always wait for you. The time an agent waits is not counted as work.
 
 ### The history
 

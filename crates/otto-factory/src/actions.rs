@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use otto_core::{Error, Result, domain::User};
+use otto_core::{
+    Error, Result,
+    domain::{User, WorkspaceRole},
+};
 use otto_flows::types::*;
 
 use crate::machine::Mark;
@@ -84,10 +87,13 @@ impl Factory {
             }
             return Err(error);
         }
-        let text = format!("{} → {resolution}", gate.title);
-        (self.store)
-            .log(&item.id, "you", name.as_deref(), &text, Some(gate.stage))
-            .await?;
+        // A permission's own record says it, with the command.
+        if gate.kind != GateKind::Permission || action.id == "stop" {
+            let text = format!("{} → {resolution}", gate.title);
+            (self.store)
+                .log(&item.id, "you", name.as_deref(), &text, Some(gate.stage))
+                .await?;
+        }
         self.sync(&item.id).await?;
         Ok(())
     }
@@ -128,6 +134,26 @@ impl Factory {
                 let run = run_of(item)?;
                 flows
                     .answer(run, &ref_id, &user.id, answer_q(String::new(), true))
+                    .await?;
+            }
+            (GateKind::Permission, a @ ("allow" | "deny" | "deny_note")) => {
+                let run = run_of(item)?;
+                let owner = flows.snapshot(run).await?.run.created_by;
+                // As in the thread itself: its owner or a workspace admin.
+                if owner != user.id && !user.is_root {
+                    let roles = self.ctx.flows_ctx().roles().clone();
+                    let admin = WorkspaceRole::Admin;
+                    if roles.check(user, &item.workspace_id, admin).await.is_err() {
+                        return Err(Error::Forbidden(
+                            "only the person the run works for or a workspace admin can answer \
+                             a permission request"
+                                .into(),
+                        ));
+                    }
+                }
+                let said = answer.as_deref().or(note.as_deref());
+                flows
+                    .answer_permission(run, &ref_id, &user.id, a == "allow", said)
                     .await?;
             }
             (GateKind::ApprovePlan, "approve" | "change") => {

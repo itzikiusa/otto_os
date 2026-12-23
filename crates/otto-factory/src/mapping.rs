@@ -38,6 +38,56 @@ pub fn questions(snap: &FlowRunSnapshot, names: &HashMap<String, String>) -> Vec
         .collect()
 }
 
+/// Each decided permission request: who decided what, on which command, why,
+/// and what an allowed delete held.
+pub fn permission_log(
+    snap: &FlowRunSnapshot,
+    names: &HashMap<String, String>,
+) -> Vec<FactoryLogEntry> {
+    (snap.run.permissions.iter())
+        .filter_map(|p| {
+            let at = p.decided_at?;
+            let who = p.decided_by.as_deref();
+            let (by, name) = match who {
+                Some(BY_AI) => ("agent", None),
+                Some(BY_RULE) | None => ("otto", None),
+                Some(id) => ("you", names.get(id).cloned()),
+            };
+            let verb = match (p.status, who) {
+                (PermissionStatus::Allowed, Some(BY_AI)) => "Allowed once by an AI of another role",
+                (PermissionStatus::Allowed, _) => "Allowed once",
+                (PermissionStatus::Denied, Some(BY_AI)) => "Denied by an AI of another role",
+                (PermissionStatus::Denied, Some(BY_RULE)) => "Denied by Otto's own check",
+                (PermissionStatus::Denied, _) => "Denied",
+                _ => "Permission request withdrawn",
+            };
+            let waited = p.waited_ms(at) / 1000;
+            let mut text = format!("{verb}: {}", p.command);
+            for (label, value) in [
+                ("Asked by", Some(p.asked_by.as_str())),
+                ("Why its CLI asked", p.reason.as_deref()),
+                ("Why", Some(p.why.as_str())),
+            ] {
+                if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                    text += &format!("\n{label}: {value}");
+                }
+            }
+            let held = crate::machine::held(p);
+            if !held.is_empty() {
+                text += &format!("\nWhat was there: {}", held.join("; "));
+            }
+            text += &format!("\nWaited: {waited} s");
+            Some(FactoryLogEntry {
+                at,
+                by: by.into(),
+                by_name: name,
+                text,
+                stage: crate::machine::permission_stage(snap, p),
+            })
+        })
+        .collect()
+}
+
 pub fn task_status(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Pending => "pending",
@@ -266,7 +316,7 @@ pub fn findings(snap: &FlowRunSnapshot, marks: &HashMap<String, Mark>) -> Vec<Fa
         .collect()
 }
 
-fn agent_stage(a: &ThreadFlowAgent) -> FactoryStage {
+pub(crate) fn agent_stage(a: &ThreadFlowAgent) -> FactoryStage {
     match a.role {
         AgentRole::Planner | AgentRole::PlanReviewer | AgentRole::Scanner => FactoryStage::Spec,
         AgentRole::Conductor => FactoryStage::Plan,

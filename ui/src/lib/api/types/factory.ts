@@ -218,7 +218,7 @@ export interface FactoryStageInfo {
   retry_reason?: string | null;
 }
 
-export type FactoryGateKind = 'question' | 'approve_plan' | 'finding' | 'check_decision' | 'open_pr' | 'resume' | 'conflict' | 'limit';
+export type FactoryGateKind = 'question' | 'approve_plan' | 'finding' | 'check_decision' | 'permission' | 'open_pr' | 'resume' | 'conflict' | 'limit';
 export interface FactoryGateAction {
   id: string;
   label: string;
@@ -233,7 +233,7 @@ export interface FactoryGate {
   kind: FactoryGateKind;
   title: string;
   body: string;
-  ref: { type: 'question' | 'finding' | 'check' | 'pr'; id: string } | null;
+  ref: { type: 'question' | 'finding' | 'check' | 'permission' | 'pr'; id: string } | null;
   actions: FactoryGateAction[];
   status: 'open' | 'resolved' | 'expired';
   created_at: string;

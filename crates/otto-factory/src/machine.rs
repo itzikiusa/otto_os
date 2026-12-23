@@ -71,7 +71,11 @@ pub fn is_plan_approval(q: &ThreadFlowQuestion) -> bool {
 pub fn is_record_gate(kind: GateKind) -> bool {
     matches!(
         kind,
-        GateKind::Question | GateKind::ApprovePlan | GateKind::Finding | GateKind::CheckDecision
+        GateKind::Question
+            | GateKind::ApprovePlan
+            | GateKind::Finding
+            | GateKind::CheckDecision
+            | GateKind::Permission
     )
 }
 
@@ -222,6 +226,44 @@ pub fn wanted_gates(
             out.push(g);
         }
     };
+    for p in (run.permissions.iter()).filter(|p| p.status == PermissionStatus::Waiting) {
+        let mut actions = Vec::new();
+        if !p.elsewhere {
+            actions = vec![
+                action(
+                    "allow",
+                    "Allow once",
+                    "primary",
+                    Some("Runs exactly this command, this one time".into()),
+                ),
+                action(
+                    "deny",
+                    "Deny",
+                    "default",
+                    Some("The agent goes on without it".into()),
+                ),
+                answer(action(
+                    "deny_note",
+                    "Deny and say why",
+                    "ghost",
+                    Some("Sends your words to the agent, which goes on without it".into()),
+                )),
+            ];
+        }
+        actions.push(stop(run));
+        push(WantedGate {
+            key: format!("permission:{}", p.id),
+            stage: permission_stage(snap, p).unwrap_or(stage),
+            kind: GateKind::Permission,
+            title: format!("Permission needed: {}", one_line(&p.command, 160)),
+            body: permission_body(p),
+            reference: Some(GateRef {
+                kind: "permission".into(),
+                id: p.id.clone(),
+            }),
+            actions,
+        });
+    }
     for q in snap
         .questions
         .iter()
@@ -585,6 +627,49 @@ pub fn reconcile(stored: &[StoredGate], wanted: &[WantedGate]) -> (Vec<WantedGat
     (insert, expire)
 }
 
+fn one_line(text: &str, most: usize) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    clip(&words.join(" "), most)
+}
+
+/// The stage of the agent that asked.
+pub(crate) fn permission_stage(snap: &FlowRunSnapshot, p: &FlowPermission) -> Option<FactoryStage> {
+    let agent = snap.agents.iter().find(|a| a.id == p.agent_id)?;
+    Some(crate::mapping::agent_stage(agent))
+}
+
+/// What a request would delete or overwrite, one line per path.
+pub(crate) fn held(p: &FlowPermission) -> Vec<String> {
+    (p.holds.iter())
+        .map(|h| {
+            format!(
+                "{}: {} file{}, {} bytes, {} with uncommitted work",
+                h.path,
+                h.files,
+                plural(h.files as usize),
+                h.bytes,
+                h.uncommitted
+            )
+        })
+        .collect()
+}
+
+/// All a person needs to decide: the command is never shortened.
+fn permission_body(p: &FlowPermission) -> String {
+    let mut out = format!("{}\n\nAsked by: {}", p.command, p.asked_by);
+    if let Some(reason) = &p.reason {
+        out += &format!("\nWhy its CLI asks: {reason}");
+    }
+    if !p.why.is_empty() {
+        out += &format!("\nWhy you decide: {}", p.why);
+    }
+    let held = held(p);
+    if !held.is_empty() {
+        out += &format!("\nIt would delete or replace:\n{}", held.join("\n"));
+    }
+    out
+}
+
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -713,7 +798,9 @@ pub fn derive(facts: &ItemFacts, snap: &FlowRunSnapshot, open: &[StoredGate]) ->
         RunStatus::Paused => (FactoryState::Paused, None),
         RunStatus::Queued => (FactoryState::Queued, None),
         RunStatus::Running | RunStatus::WaitingInput if !blocking.is_empty() => {
-            (FactoryState::NeedsYou, None)
+            let asks = blocking.iter().any(|g| g.kind == GateKind::Permission);
+            let text = "Your permission to run a command";
+            (FactoryState::NeedsYou, asks.then(|| text.into()))
         }
         _ if lock_wait => (
             FactoryState::Waiting,

@@ -74,6 +74,7 @@ words!(GateKind {
     ApprovePlan = "approve_plan",
     Finding = "finding",
     CheckDecision = "check_decision",
+    Permission = "permission",
     OpenPr = "open_pr",
     Resume = "resume",
     Conflict = "conflict",
