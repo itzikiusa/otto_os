@@ -96,6 +96,9 @@ Every built-in flow goes through the same stages:
 
 **Understand → Blueprint → Build → Verify → Review → Summary**
 
+Feature, performance, bug-fix, refactor, port and Moonshot flows start
+Understand with [Collect Facts](#collect-facts).
+
 | Stage | What happens |
 |---|---|
 | Understand | A plan, a measured baseline, a reproduction, a scope or an audit, depending on the preset. Scans read and run commands without changing your files. Feature, bug-fix and refactor flows also challenge the plan here. Refactor, port and performance flows then record what the code does now (see [Record and replay](#record-and-replay)). |
@@ -115,6 +118,36 @@ open, and built-in runs include Summary. A looping stage shows its round, such a
 With **Pause after planning** on, the run stops after the blueprint and asks
 you to review the checklist. Edit, add or drop checks, then answer
 **Continue** in Questions.
+
+### Collect Facts
+
+A plan is only as good as what it knows. Before anybody plans, the lead writes
+down what the plan depends on (at most 12 questions), and read-only collectors
+look the answers up: the files, Git history, logs and traces, the production
+settings, the database and the tickets.
+
+- **Every fact has its proof**: a line of a file, a commit, or the query with
+  its result. Otto opens each cited line and commit itself and drops a fact
+  whose quote is not there. Known secrets are masked.
+- **What a collector may do** is fixed. It changes nothing. In a
+  database it may run one statement that reads, whatever your own rules allow,
+  and never one that can show other people's queries or password hashes. No
+  clock ends a slow query. What Otto cannot parse is refused, also when it is
+  harmless; the fact is then not known.
+- **No access is no error.** A source the person cannot read is named as not
+  available, and the run goes on. Only Claude gets these tools: with another
+  provider's collector the enabled Claude does it, or the facts are missing.
+- The **fact sheet** goes to the scanners, the planner, the plan reviewer and
+  the skeptics. What the planner still does not know is looked up once more.
+  What stays unknown is an **open risk** in the plan and the summary; a default
+  in the code never stands in for the production value.
+- When the sheet has the production settings, measurements run with them beside
+  the code's defaults. The summary always says what the test setup cannot show:
+  partitions, data size, network and load.
+
+Every serious confirmed finding gets a task, or a reason that the plan reviewer
+accepts. The summary lists what was left out, why, and the expected gain. Quick
+runs skip Collect Facts, and you can turn the step off in a flow.
 
 ## Built-in presets
 
@@ -380,6 +413,11 @@ about while it goes on running, and somebody decides:
 - **Meanwhile** the other tasks and checks go on. Only a heavy command keeps
   the others of its kind waiting; the question says how many.
 
+The run page shows all of it: **Overview** has what runs now and what ran long
+before, **Questions** has what waits for you, and a work item shows the same
+question as a gate. A round of fixes in Verify starts when the round's commands
+have ended, so a slow one holds that round back.
+
 A database query an agent runs through Otto counts as alive while its server
 says so. Stopping it ends it on the server.
 
@@ -411,7 +449,8 @@ the summary run there.
   is committed as `wip: Otto flow leftovers` and the worktree is removed. The
   branch is never deleted. Resume re-attaches the worktree, or checks the
   branch out again if it was removed.
-- **Several repositories** get one branch and worktree each.
+- **Several repositories** get one branch and worktree each
+  ([how the plan adds them](#several-repositories)).
 - Read-only flows (reviews) keep reading your checkout as it is, uncommitted
   edits included. Runs started before own branches worked in the checkout and
   keep its old guard ("This run started before flows worked on their own
@@ -446,6 +485,23 @@ lists the changed files. Once created, the Summary links the pull request.
 One pull request per run, or per repository (below).
 
 ## Several repositories
+
+**From one repository.** With `planner_picks_repos` on (**The plan can add
+repositories**; off for a flow, on for a Factory item) you start in one
+repository and the plan names the others that must change. An agent only
+proposes: Otto takes a repository when the person the run works for could have
+picked it, it is still the same folder, and it has a commit; anything else is
+left out with a note. At most 12 are added. Read-only flows, Moonshot, Security
+Review and flows that record behaviour first stay in one repository.
+
+**While the run is open** the plan can change as well. An agent that finds
+something missing asks for a repository, a task or a check in its result, at
+most ten times in a run. The lead decides all open requests in one turn between
+two tasks. Dropping a task, or dropping or weakening a check, also needs the
+plan reviewer, and your own checks only you can change. Every change stays on
+the run (`plan_changes`) with who asked, what was decided and what it did.
+
+**From a folder of repositories.**
 
 Start a flow in a folder that is not itself a repository but holds several
 side by side (services, up to three folders down) and it works over all of
@@ -923,6 +979,25 @@ For example, `cargo test -p my_crate --lib` can run independently while
 the project's `heavy.sh` uses the wrapper's own queue. Its wait is internal
 to that process. Otto reports its own lock waits separately.
 
+**What agents share.** Most tokens of a run are input that several agents read
+again. A run saves them where the result stays the same:
+
+- The prompts of one role start with the same bytes, so the provider's cache
+  serves them.
+- When three or more agents read the same code, one of them reads it first and
+  judges nothing. The others start as copies of that conversation (Claude Code
+  and Codex; the other CLIs start fresh).
+- A fix, or a second look at one, goes on in its own earlier conversation while
+  that costs less than a fresh one. Above 250,000 tokens (200,000 for a role
+  that writes no code), a fresh agent starts from a short handover.
+- Reviewers read again only what changed, and a skeptic gets only the fields it
+  needs.
+
+Who judges work never starts from the conversation that made it. A copy or a
+continued conversation has the permissions of its new role, never those of the
+one it came from. A role can run on one of your own accounts of its provider;
+copies are made only within one account.
+
 Checks with the same command share a verifier turn. Large integrated
 checklists can run independent batches in parallel on copies of one Git
 tree. Each batch publishes its results as it finishes. Shared work follows
@@ -942,7 +1017,8 @@ twenty; being quiet never ends it.
 
 - **REST** provides preset CRUD, workspace run listing and start, snapshots,
   pause/resume/cancel/skip, run guidance and rethink
-  (`POST /thread-flows/{run_id}/directions`), question answers, task updates, checks (add with
+  (`POST /thread-flows/{run_id}/directions`), question answers, decisions about
+  what runs long (`POST /thread-flows/{run_id}/waits/{wait_id}/answer`, a person's own), task updates, checks (add with
   `POST /thread-flows/{run_id}/checks`; edit, mark not relevant, reopen or
   decide with `PATCH /thread-flows/{run_id}/checks/{cid}`), evidence files
   (`GET /thread-flows/{run_id}/checks/{cid}/evidence/{round}/{name}`), the

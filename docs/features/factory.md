@@ -17,7 +17,8 @@ that does the work.
 
 ## Walkthrough
 
-1. **Create.** Write the request, then pick where to work, a kind
+1. **Create.** Write the request, then pick the one repository to start from (the
+   plan [adds the others](#several-repositories)), a kind
    (`feature`, `bug`, `performance`, `chore`), a depth and an autonomy. The
    item gets the next `F-<n>` key of the workspace and starts its run, or
    waits for a free slot (`start: false` leaves it `queued` until you start
@@ -49,10 +50,14 @@ that does the work.
    is happening now. The detail shows each stage's summary and time, the
    plan and tasks, the changed files with a per-file diff, the checks (with
    who ran them), the verify rounds, the review findings with the code at
-   each line, the agents with their live activity, the log, and the
-   estimated cost. A stage or task that goes again says which attempt it is
+   each line, the agents with their live activity, the log, the
+   estimated cost, the tokens used (new ones apart from those the cache served)
+   and how long a run like this should take. **Running now** lists each command
+   Otto runs and each agent that takes longer than expected; **Decide** there
+   stops it or lets it go on. A stage or task that goes again says which attempt it is
    on and why ("Attempt 3 of 4, because check … failed"). Plan lists what each
-   task does, its files and what has to pass. Review lists the reviewers of
+   task does, its files and what has to pass, the repositories and why each was
+   added, and every change to the plan since. Review lists the reviewers of
    every round with their scores, also when they found nothing.
 3. **Gates.** When the run needs you, the item turns `needs_you` and
    raises a gate:
@@ -67,6 +72,10 @@ that does the work.
      once** and **Deny**. With `hands_off`, Otto and an AI of another role
      decide the safe ones; the log has every decision
      ([how](thread-flows.md#change-direction));
+   - something that runs long: keep waiting, look closer, stop it and try again
+     (for an agent also with your words), or go on without it, when the run can.
+     Nothing is cut while you have not answered
+     ([how](thread-flows.md#what-runs-long));
    - a pause or a daemon restart (resume);
    - a provider limit (the item waits);
    - a conflict;
@@ -79,7 +88,10 @@ that does the work.
    or pause, resume and stop. A failed item has **Continue**: the failed step
    runs again and finished work is kept. A stopped item cannot be
    resumed, but it can **start over**.
-5. **Ship.** Once the run has finished, "Open pull request…" shows the
+5. **Ship.** A run that changed several repositories gets one pull request per
+   repository, each with its own preview, base branch and files; the item is
+   done when the last one is open, or when you finish without the rest. The
+   text describes the whole run, so edit it to fit. Once the run has finished, "Open pull request…" shows the
    preview: the repository and the base, the branch, the files, files that
    mix your own edits with the run's (these block creation), and who will see
    it. The body says why, what changed, how it was tested (only what ran and
@@ -113,6 +125,26 @@ task: they are reviewed and checked with the rest, and the task says so. It
 asks you first when a file belongs to another task, would be deleted, is
 hidden (CI, hooks, tool settings), or when there are more than ten. You can
 allow the change, have the task built again without it, or stop the item.
+
+## Several repositories
+
+You pick one repository. A first read-only turn compares it with the others
+you could have picked yourself, and names the ones that have to change too,
+each with its reason. Each gets the item's branch in a worktree of its own,
+cut from the item's base branch, or from its own default branch when it has
+none of that name. An item an agent created is held to repositories inside the
+workspace folder.
+
+The plan can still miss one. Any agent may ask for a repository, a task or a
+check when the work shows it, and the lead decides between two tasks. You can
+do the same with **⋯ → Add a repository…**, also while the item is paused, and
+say what has to change there. The new work is built, verified and reviewed like
+the rest, and finished work stays. Some changes always wait for you: whatever
+would push, publish, deploy, touch production or stop tests from counting.
+
+Read-only, performance, refactor and port flows stay in the one repository. To
+keep any other item to it, turn off **The plan can add
+repositories** in **Customize… → Behavior**.
 
 ## Where an item works
 
@@ -158,7 +190,11 @@ Everything a flow sets can be changed for one item: steps, models per role,
 limits, budgets, skills, links, instructions and attachments. The flow comes
 first, then the workspace's defaults, depth, autonomy, the lead you picked,
 and last what the item sets itself. A number you set by hand is never
-overridden by "Quick". The preview uses the same code as the start, so what it
+overridden by "Quick". A role can also run on one of your own named accounts of
+its agent (Settings → Agent accounts); with none chosen it uses the default
+login. An account that is gone or belongs to someone else is refused, when you
+save and again at the start: a run never changes to another login. The workspace's
+settings offer no account, because every member starts items with them. The preview uses the same code as the start, so what it
 shows is what runs.
 
 How an item runs can change until it has a run, also after a start that
@@ -203,7 +239,8 @@ The routes are under `/api/v1`:
 - `/workspaces/{wid}/factory/items`, `…/preview`, `…/repos`, `…/settings`
   and `…/runs` (flow runs started outside Factory)
 - `/factory/items/{id}`, with `…/control`, `…/gates/{gate_id}`,
-  `…/directions`, `…/diff`, `…/pull-request/preview` and `…/pull-request`
+  `…/directions`, `…/repositories`, `…/diff`, `…/pull-request/preview` and
+  `…/pull-request`
 
 See [api.md § Factory](../contracts/api.md#factory). Live updates come as
 `factory_item_updated` on `/ws/events`
@@ -254,11 +291,12 @@ A failed read keeps the last known state.
   `false` leaves every check to agents.
 - Each item's run works on its own branch, `factory/<key>` (e.g.
   `factory/F-12`), in its own worktree: your checkout is not touched.
-- There are no acceptance criteria, risks or time estimates.
+- The expected time comes from the depth, not from the request.
 - Cost is an estimate and is shown with "≈": each turn's own figure where
   the agent CLI reports one, else its tokens at the list price of the model
   that answered (cached tokens at the cache price).
-- A pull request's state is not followed after it opens.
+- A merge or a closed pull request on the host changes what Ship shows, never the
+  item itself.
 - A run removed by Settings → Storage leaves a finished item with its last
   summary. An item that was still open settles as stopped and frees its slot.
 
