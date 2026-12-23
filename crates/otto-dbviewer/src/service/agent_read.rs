@@ -1,4 +1,4 @@
-//! A read an agent waits for has no time limit of Otto's. What ends one is its
+//! A statement an agent waits for has no time limit of Otto's. What ends one is its
 //! caller, who is gone when the agent or its run was stopped, or a lost
 //! connection: that is found by asking the server, never by a clock.
 
@@ -53,6 +53,19 @@ pub(super) fn tries(req: &QueryRequest) -> u32 {
     }
 }
 
+/// What an agent is told about a write whose answer was lost. It is never
+/// repeated: it may have been done.
+pub(super) fn unsettled(req: &QueryRequest, result: Result<QueryResult>) -> Result<QueryResult> {
+    match result {
+        Err(e) if unlimited(req) && dead_session(&e.to_string()) => Err(Error::Upstream(format!(
+            "the connection was lost while this statement ran, so nobody knows whether it was \
+             done; read the data to find out before you run it again: {}",
+            e.public_message()
+        ))),
+        other => other,
+    }
+}
+
 /// What an agent is told when no new try found the server.
 pub(super) fn unreachable(req: &QueryRequest, result: Result<QueryResult>) -> Result<QueryResult> {
     let lost = unlimited(req) && unanswered(req, &result);
@@ -66,7 +79,7 @@ pub(super) fn unreachable(req: &QueryRequest, result: Result<QueryResult>) -> Re
     }
 }
 
-/// Ends the read on the server when nobody waits for it any more.
+/// Ends the statement on the server when nobody waits for it any more.
 pub(super) struct StopWhenDropped {
     read: Option<(Resolved, CancelToken)>,
 }

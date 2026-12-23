@@ -1503,7 +1503,7 @@ fn query_db_routes_to_the_explorer_query_path_without_a_confirmation() {
     assert_eq!(
         call.body.unwrap(),
         json!({"statement":"DELETE FROM t","node":"db:shop","max_rows":QUERY_DB_MAX_ROWS,
-               "mask":true,"timeout_ms":QUERY_DB_TIMEOUT_MS}),
+               "mask":true,"timeout_ms":0}),
         "only the listed fields — a caller's confirm_write never reaches the route"
     );
     let small = route_for(
@@ -1514,11 +1514,45 @@ fn query_db_routes_to_the_explorer_query_path_without_a_confirmation() {
     assert_eq!(small.body.unwrap()["max_rows"], json!(7));
     assert!(route_for("query_db", &json!({"connection_id":"c1"})).is_err());
     assert!(route_for("query_db", &json!({"statement":"SELECT 1"})).is_err());
-    // The self-call outlives the statement's own engine deadline.
-    assert!(
-        call_timeout("query_db", &json!({})).as_millis() > u128::from(QUERY_DB_TIMEOUT_MS),
-        "the engine must stop the statement before the self-call gives up"
-    );
+    // A limit the caller asks for is kept.
+    let asked = json!({"connection_id":"c1","statement":"SELECT 1","timeout_ms":9000});
+    let asked = route_for("query_db", &asked).unwrap();
+    assert_eq!(asked.body.unwrap()["timeout_ms"], json!(9000));
+}
+
+/// The old limits were 30 s for the reads and the REST tools, 75 s for a
+/// statement that may write.
+#[tokio::test]
+async fn a_database_statement_is_not_cut() {
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        if uri.path().contains("/db/") {
+            // The caller's timers see an hour pass.
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+            tokio::time::resume();
+        }
+        axum::Json(json!({"rows": [[7]]}))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let rest = crate::code_mode::rest::RestCatalog::new(|_, _| true);
+    let statement = json!({"connection_id": "c1", "statement": "SELECT 1"});
+    let by_path = json!({"path": {"id": "c1"}, "body": {"statement": "SELECT 1"}});
+    for tool in DB_STATEMENTS {
+        let call = async {
+            match tool.starts_with("rest_") {
+                true => rest.execute(&client, &base, "t", tool, &by_path).await,
+                false => run_tool(&client, &base, "t", tool, &statement).await,
+            }
+        };
+        let budget = call_timeout(tool, &statement);
+        let answer = tokio::time::timeout(budget, call).await;
+        let answer = answer.unwrap_or_else(|_| panic!("{tool} was cut"));
+        assert!(answer.is_ok(), "{tool}: {answer:?}");
+    }
+    server.abort();
 }
 
 #[test]

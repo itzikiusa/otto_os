@@ -912,7 +912,10 @@ optional `node` (e.g. `db:<name>`) scopes the query.
 
 `otto.query_db` is its **writing** sibling: the same arguments (`connection_id` id
 or name, `statement`, `max_rows`, `node`), and the same result shape — rows for a
-read (masked, ≤ 200), the driver's affected-row counts for a write. It is
+read (masked, ≤ 200), the driver's affected-row counts for a write. Neither tool
+has a time limit: a statement ends on the server when its caller gives the call
+up. A write whose connection is lost is never sent again; the answer says that
+nobody knows whether it was done. It is
 `DANGEROUS` and `IRREVERSIBLE`: every call asks a person (the card shows the
 connection and the statement), a category auto-approve rule never covers it, and a
 per-tool rule needs `allow_irreversible`. After the approval it runs through

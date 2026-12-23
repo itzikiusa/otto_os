@@ -1765,6 +1765,29 @@ async fn mysql_a_query_nobody_waits_for_ends_on_the_server() {
     call.abort();
     until_running("given_up", 0).await;
 
+    // A write that is given up is rolled back, and one that is not takes as
+    // long as it needs.
+    let (service, conn, user) = crate::mcp_query::mysql_service(cfg().port).await;
+    let write = |secs: u32| QueryRequest {
+        timeout_ms: Some(0),
+        ..query(&format!(
+            "UPDATE shopdb.otto_rows SET id = -1 WHERE id < 3 AND SLEEP({secs}) = 0"
+        ))
+    };
+    let left = write(600);
+    let service = std::sync::Arc::new(service);
+    let (its, itc, itu) = (service.clone(), conn.clone(), user.clone());
+    let call = tokio::spawn(async move { its.run(&itc, &itu, &left).await });
+    until_running("SLEEP(600)", 1).await;
+    call.abort();
+    until_running("SLEEP(600)", 0).await;
+    let count = query("SELECT COUNT(*) FROM shopdb.otto_rows WHERE id = -1");
+    let rows = driver.run(&cfg(), &count).await.unwrap().rows;
+    assert_eq!(rows, [[json!(0)]]);
+    service.run(&conn, &user, &write(38)).await.unwrap();
+    let rows = driver.run(&cfg(), &count).await.unwrap().rows;
+    assert_eq!(rows, [[json!(2)]], "76 seconds, longer than the old 60");
+
     // A server that takes three seconds to answer a connection.
     let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = slow.local_addr().unwrap().port();

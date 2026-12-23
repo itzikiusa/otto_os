@@ -2051,12 +2051,13 @@ if (value && typeof value.hasNext === 'function' && typeof value.next === 'funct
 }
 
 /// The wall-clock bound for a mongosh script: the request's `timeout_ms` when
-/// set (0 = unset, like every other engine), else `default`.
+/// set (`0` = none, like every other engine), else `default`.
 fn script_timeout(timeout_ms: Option<u64>, default: std::time::Duration) -> std::time::Duration {
-    timeout_ms
-        .filter(|&ms| ms > 0)
-        .map(std::time::Duration::from_millis)
-        .unwrap_or(default)
+    match timeout_ms {
+        Some(0) => otto_core::mcp_budgets::DB_QUERY_CALL_TIMEOUT,
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None => default,
+    }
 }
 
 /// `90s` / `30 minutes` — for the script-timeout message.

@@ -834,7 +834,7 @@ surfaces the tail of both streams as the error.
   died on a variable defined earlier in the file. Select a region first if you
   genuinely want to run only part of it; "Run all" is hidden for scripts because
   the plain Run already is one.
-- Scripts are capped at 30 minutes and 10,000 output lines (truncated badge
+- Scripts are capped at 30 minutes (an agent's have no time limit) and 10,000 output lines (truncated badge
   beyond).
 - `show collections` / `show tables` and `show dbs` / `show databases` run as
   `db.getCollectionNames()` and `db.getMongo().getDBNames()` (mongosh only
@@ -1722,7 +1722,7 @@ execution/cancel/export = `ws editor` (global connections: `Database:Edit`):
 | `POST …/db/schema/children` | lazy-expand a node (`{node}`; Redis `filter`) |
 | `POST …/db/object` | object detail (columns / keys / indexes / DDL / extra; opt-in `approx_row_count`) |
 | `POST …/db/schema-graph` | read-only ERD (`{schema, max_tables?}`; default 60, clamp 1..200) |
-| `POST …/db/query` | run a statement (`RunQueryReq` incl. `max_rows`, `node`, `query_id`, `timeout_ms`, `mask`, `confirm_write`); also the target of the approval-gated MCP writer `otto.query_db` (`mask:true`, ≤ 200 rows, `timeout_ms` 60 s, never `confirm_write`) |
+| `POST …/db/query` | run a statement (`RunQueryReq` incl. `max_rows`, `node`, `query_id`, `timeout_ms`, `mask`, `confirm_write`); also the target of the approval-gated MCP writer `otto.query_db` (`mask:true`, ≤ 200 rows, no time limit, never `confirm_write`) |
 | `POST …/db/cancel` | engine-native cancel of an in-flight `query_id` (204) |
 | `POST …/db/close` | tear down the connection's server-side state — cancel in-flight queries, close the cached driver pool, drop the SSH tunnel; idempotent (`ws viewer`; fired on tab close) |
 | `POST …/db/mcp-query` | read-only query surface for agents over MCP — writes/DDL refused before any driver call, rows capped at 200, masking forced on, no time limit: a query runs until it answers, and is ended on the server when the agent is stopped or gives the call up (`ws viewer`) |

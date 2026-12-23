@@ -3049,7 +3049,8 @@ impl DbViewerService {
         // Without a `query_id` there is nothing to cancel or re-attach to —
         // request-scoped execution (agents over MCP, widgets) stays inline.
         let Some(qid) = req.query_id.clone().filter(|s| !s.is_empty()) else {
-            let stop = read_only.then(|| agent_read::StopWhenDropped::new(&r, &token));
+            let stop = (read_only || agent_read::unlimited(req))
+                .then(|| agent_read::StopWhenDropped::new(&r, &token));
             let result = self
                 .execute_recorded(r, conn_id, user_id, req, &token, record, pre, operations)
                 .await;
@@ -3264,7 +3265,10 @@ impl DbViewerService {
                 .retry_query_on_auth_failure(&mut r, conn_id, user_id, req, is_read_only, token)
                 .await?;
         }
-        let result = agent_read::unreachable(req, result);
+        let result = match is_read_only {
+            true => agent_read::unreachable(req, result),
+            false => agent_read::unsettled(req, result),
+        };
         otto_telemetry::context::measure_result(
             "db.access.check",
             self.query_eligible_post(&r.snap, conn_id, user_id, req, &r, &operations),

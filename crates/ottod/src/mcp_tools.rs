@@ -1360,13 +1360,11 @@ async fn governed_call(ctx: &Ctx, name: &str, args: &Value) -> Result<(Value, bo
             body["profile"] = json!(p);
         }
     }
-    // The daemon first waits up to GOVERNED_WAIT_SECS on a human decision,
-    // then runs the tool with its own per-tool self-call budget (≤ 180 s).
     let v = ctx
         .post_json_within(
             "/mcp/otto-tools/invoke",
             &body,
-            Duration::from_secs(GOVERNED_WAIT_SECS) + otto_core::mcp_budgets::GOVERNED_RUN_BUDGET,
+            governed_budget(&full, args),
         )
         .await?;
     let is_error = matches!(
@@ -1391,6 +1389,15 @@ async fn governed_call(ctx: &Ctx, name: &str, args: &Value) -> Result<(Value, bo
         }
     }
     Ok((v, is_error))
+}
+
+/// How long a governed call may take: the daemon first waits up to
+/// `GOVERNED_WAIT_SECS` on a human decision, then runs the tool with its own
+/// self-call budget: at most 180 s, or none for a database statement.
+fn governed_budget(tool: &str, args: &Value) -> Duration {
+    let short = tool.strip_prefix("otto.").unwrap_or(tool);
+    let run = otto_server::mcp_outward::call_timeout(short, args);
+    Duration::from_secs(GOVERNED_WAIT_SECS) + run.max(otto_core::mcp_budgets::GOVERNED_RUN_BUDGET)
 }
 
 /// Run one of this surface's NATIVE irreversible writers
@@ -1916,6 +1923,50 @@ async fn tell_progress(tx: &tokio::sync::mpsc::UnboundedSender<Value>, token: Va
     }
 }
 
+/// Who answers the requests of [`serve_calls`].
+pub(crate) trait Answers: Send + Sync + 'static {
+    fn answer(&self, msg: Value) -> impl std::future::Future<Output = Option<Value>> + Send;
+    /// After a tool call was answered.
+    fn called(&self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+}
+
+impl Answers for Ctx {
+    async fn answer(&self, msg: Value) -> Option<Value> {
+        handle(self, msg).await
+    }
+
+    async fn called(&self) {
+        self.recheck_listing().await;
+    }
+}
+
+/// The session bridge: [`serve_calls`] until EOF. In-flight calls then get a
+/// bounded drain (6 s), then the audit drain.
+async fn serve<R, W>(ctx: Arc<Ctx>, reader: R, writer: W) -> Result<(), String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    *ctx.notify.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
+    let recovery = tokio::spawn(ctx.clone().restore_listing(ctx.interruptions.subscribe()));
+    let ended = |_| {
+        recovery.abort();
+        ctx.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
+    };
+    let drain = Duration::from_secs(6);
+    let result = serve_calls(ctx.clone(), reader, writer, (tx, rx), drain, ended).await;
+    ctx.drain_audit().await;
+    result
+}
+
+type Lines = (
+    tokio::sync::mpsc::UnboundedSender<Value>,
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+);
+
 /// The JSON-RPC loop: read newline-delimited requests from `reader`, answer
 /// them on `writer`, until EOF.
 ///
@@ -1924,15 +1975,20 @@ async fn tell_progress(tx: &tokio::sync::mpsc::UnboundedSender<Value>, token: Va
 /// slow call no longer queues every other call (and `ping`) behind it. ONE
 /// writer task owns `writer`: each reply is a whole line, never interleaved.
 /// `initialize` / `ping` / the `initialized` notification are answered inline.
-/// At EOF in-flight calls get a bounded drain (6 s), then the audit drain.
-async fn serve<R, W>(ctx: Arc<Ctx>, mut reader: R, writer: W) -> Result<(), String>
+/// At EOF in-flight calls get `drain`, then `ended` runs.
+pub(crate) async fn serve_calls<A, R, W>(
+    ctx: Arc<A>,
+    mut reader: R,
+    writer: W,
+    (tx, mut rx): Lines,
+    drain: Duration,
+    ended: impl FnOnce(()),
+) -> Result<(), String>
 where
+    A: Answers,
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    *ctx.notify.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
-    let recovery = tokio::spawn(ctx.clone().restore_listing(ctx.interruptions.subscribe()));
     let writer_task = tokio::spawn(async move {
         let mut writer = writer;
         while let Some(msg) = rx.recv().await {
@@ -1978,7 +2034,7 @@ where
             }
         };
         if answered_inline(&msg) {
-            if let Some(resp) = handle(&ctx, msg).await {
+            if let Some(resp) = ctx.answer(msg).await {
                 let _ = tx.send(resp);
             }
             continue;
@@ -2006,32 +2062,30 @@ where
             };
             let call = msg["method"] == "tools/call";
             let token = msg["params"]["_meta"]["progressToken"].clone();
-            let answer = async { handle(&ctx, msg).await };
             let resp = tokio::select! {
-                resp = answer => resp,
+                resp = ctx.answer(msg) => resp,
                 () = tell_progress(&tx, token) => None,
             };
             if let Some(resp) = resp {
                 let _ = tx.send(resp);
             }
             if call {
-                ctx.recheck_listing().await;
+                ctx.called().await;
             }
         });
         running.retain(|(_, task)| !task.is_finished());
         running.push((id, task));
     };
-    let _ = tokio::time::timeout(Duration::from_secs(6), async {
+    let _ = tokio::time::timeout(drain, async {
         while inflight.join_next().await.is_some() {}
     })
     .await;
-    recovery.abort();
+    inflight.abort_all();
     // Close the writer's channel (the loop's sender, the tasks' clones are
     // gone, and the notification sender) so it flushes and ends.
     drop(tx);
-    ctx.notify.lock().unwrap_or_else(|p| p.into_inner()).take();
+    ended(());
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
-    ctx.drain_audit().await;
     result
 }
 

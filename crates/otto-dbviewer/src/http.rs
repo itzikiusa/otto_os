@@ -1137,7 +1137,7 @@ async fn run_query(
     Extension(AuthUser(user)): Extension<AuthUser>,
     auth: Option<Extension<otto_core::auth::AuthContext>>,
     Path(id): Path<Id>,
-    Json(req): Json<QueryRequest>,
+    Json(mut req): Json<QueryRequest>,
 ) -> ApiResult<Response> {
     let snap = ctx
         .db()
@@ -1147,6 +1147,10 @@ async fn run_query(
     let conn = snap.connection().clone();
     let auth_ctx = auth.as_ref().map(|Extension(a)| a);
     let track = is_agent_auth(auth_ctx);
+    if track {
+        // No limit but the one it asks for, as over `mcp-query`.
+        req.timeout_ms.get_or_insert(0);
+    }
     let sql_preview: Option<String> = if track {
         Some(req.statement.chars().take(4096).collect())
     } else {

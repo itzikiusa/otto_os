@@ -11,8 +11,9 @@ use std::time::Duration;
 /// Default budget of one upstream daemon request from the bridge.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// `otto_db_query`: a query may take as long as it needs. It ends when its
-/// caller is gone, never by a clock; this only fills in for "no budget".
+/// A database statement (`otto_db_query`, `otto.query_db`, `otto_execute`
+/// around them) may take as long as it needs. It ends when its caller is
+/// gone, never by a clock; this only fills in for "no budget".
 pub const DB_QUERY_CALL_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A text (pod log) fetch: the non-follow logs route runs kubectl with a 60 s
@@ -37,13 +38,13 @@ pub const SHORTEST_CLIENT_CAP: Duration = Duration::from_secs(600);
 
 /// What the governed proxy allows the tool's own run after the approval wait:
 /// the longest per-tool self-call budget (`api_run_automation`, 180 s) plus a
-/// margin.
+/// margin. A database statement gets [`DB_QUERY_CALL_TIMEOUT`] instead.
 pub const GOVERNED_RUN_BUDGET: Duration = Duration::from_secs(190);
 
 /// The per-tool timeout a client is told to allow for Otto's own MCP servers
 /// (`otto`, `otto-browser`): the longest bridge budget plus a minute, so the
 /// bridge (and the daemon behind it) always answers before the client gives up.
-pub const CLIENT_TOOL_TIMEOUT_SECS: u64 = DB_QUERY_CALL_TIMEOUT.as_secs() + 60;
+pub const CLIENT_TOOL_TIMEOUT_SECS: u64 = DB_QUERY_CALL_TIMEOUT.as_secs() + GOVERNED_WAIT_SECS + 60;
 
 /// The per-tool timeout a client is told to allow for a user-configured MCP
 /// server that states none: generous (a downstream Jira/GitHub server may run
@@ -63,6 +64,7 @@ mod tests {
             TEXT_CALL_TIMEOUT,
             SUMMARIZE_CALL_TIMEOUT,
             Duration::from_secs(GOVERNED_WAIT_SECS) + GOVERNED_RUN_BUDGET,
+            Duration::from_secs(GOVERNED_WAIT_SECS) + DB_QUERY_CALL_TIMEOUT,
         ] {
             assert!(client > budget, "{client:?} <= {budget:?}");
         }
