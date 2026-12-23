@@ -113,7 +113,7 @@
   .fw { display: flex; flex-direction: column; gap: var(--sp-4); min-inline-size: 0; font-size: var(--fs-s); }
   .fw-h { margin: 0; font-size: var(--fs-s); font-weight: 600; }
   .fw-row { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-4) var(--sp-5); border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface); min-inline-size: 0; }
-  .fw-row.asks { border-inline-start: 3px solid var(--warning); }
+  .fw-row.asks { border-color: var(--warning); }
   .fw-head { display: flex; align-items: flex-start; gap: var(--sp-3); }
   .fw-head button { flex: none; }
   .fw-what { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; max-block-size: 6em; overflow-y: auto; }
