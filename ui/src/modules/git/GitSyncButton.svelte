@@ -63,7 +63,8 @@
     border-start-end-radius: 0;
     border-end-end-radius: 0;
   }
-  .git-sync-main.refused { color: var(--warning); }
+  /* Not on the accent: the words would be unreadable there. */
+  .git-sync-main.refused:not(.primary) { color: var(--warning); }
   .git-sync-icon { display: inline-grid; place-items: center; flex: none; inline-size: 14px; block-size: 14px; }
   .git-sync-count { font-weight: 600; font-variant-numeric: tabular-nums; }
   .git-sync .git-sync-more {
