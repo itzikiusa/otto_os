@@ -109,7 +109,10 @@ impl Frame {
                 return Ok(None);
             };
             let line = &buf[at..at + end];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let line = match line {
+                [head @ .., b'\r'] => head,
+                whole => whole,
+            };
             at += end + 1;
             let line = std::str::from_utf8(line)
                 .map_err(|_| Error::Upstream("the broker's answer is not STOMP".into()))?;
