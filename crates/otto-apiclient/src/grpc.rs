@@ -25,6 +25,7 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::Status;
 
 use otto_core::api::{ApiResponse, TraceStep};
+use otto_core::k8s_route::OpenRoute;
 use otto_core::Error;
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -171,10 +172,52 @@ fn channel_gates() -> &'static otto_core::keyed_lock::KeyedLocks<String> {
     G.get_or_init(otto_core::keyed_lock::KeyedLocks::new)
 }
 
+/// How a call reaches its server.
+#[derive(Clone, Copy)]
+pub struct Dial<'a> {
+    /// The workspace's opt-in for local/private targets.
+    allow_local: bool,
+    /// An open Kubernetes route: connect to its forwarded port, nowhere else.
+    route: Option<&'a OpenRoute>,
+}
+
+impl From<bool> for Dial<'_> {
+    fn from(allow_local: bool) -> Self {
+        Self {
+            allow_local,
+            route: None,
+        }
+    }
+}
+
+impl<'a> Dial<'a> {
+    pub fn new(allow_local: bool, route: &'a crate::engine::Route) -> Self {
+        Self {
+            allow_local,
+            route: route.cluster(),
+        }
+    }
+
+    /// Part of every cache key: the same address in two clusters is two servers.
+    fn key(&self) -> String {
+        match self.route {
+            Some(route) => format!("{}/{}", route.target.cluster_id, route.target.label()),
+            None => self.allow_local.to_string(),
+        }
+    }
+}
+
 /// A channel to `url`, reused from [`channel_cache`] when one is live, with
 /// single-flight deduplication on cache misses.
-async fn cached_channel(url: &str, allow_local: bool) -> Result<Channel, Error> {
-    let key = format!("{allow_local}\n{url}");
+///
+/// A channel through a cluster is never kept: it would redial its local port
+/// after the forward closed, when that port may belong to another one.
+async fn cached_channel(url: &str, dial: impl Into<Dial<'_>>) -> Result<Channel, Error> {
+    let dial = dial.into();
+    if dial.route.is_some() {
+        return connect_channel(url, dial).await;
+    }
+    let key = format!("{}\n{url}", dial.key());
     if let Some(ch) = lock(channel_cache()).get(&key) {
         return Ok(ch);
     }
@@ -182,18 +225,19 @@ async fn cached_channel(url: &str, allow_local: bool) -> Result<Channel, Error> 
     if let Some(ch) = lock(channel_cache()).get(&key) {
         return Ok(ch);
     }
-    let ch = connect_channel(url, allow_local).await?;
+    let ch = connect_channel(url, dial).await?;
     lock(channel_cache()).put(key, ch.clone());
     Ok(ch)
 }
 
 /// Drop a cached channel after a transport failure so the next call redials.
-fn forget_channel(url: &str, allow_local: bool) {
-    lock(channel_cache()).remove(&format!("{allow_local}\n{url}"));
+fn forget_channel<'a>(url: &str, dial: impl Into<Dial<'a>>) {
+    lock(channel_cache()).remove(&format!("{}\n{url}", dial.into().key()));
 }
 
-fn reflect_key(url: &str, headers: &[KV], allow_local: bool) -> String {
-    let mut parts: Vec<&str> = vec![url, if allow_local { "1" } else { "0" }];
+fn reflect_key<'a>(url: &str, headers: &[KV], dial: impl Into<Dial<'a>>) -> String {
+    let through = dial.into().key();
+    let mut parts: Vec<&str> = vec![url, &through];
     for h in headers {
         parts.push(&h.key);
         parts.push(&h.value);
@@ -207,10 +251,10 @@ fn reflect_key(url: &str, headers: &[KV], allow_local: bool) -> String {
 async fn reflect_pool_cached(
     url: &str,
     headers: &[KV],
-    allow_local: bool,
+    dial: Dial<'_>,
     fresh: bool,
 ) -> Result<DescriptorPool, Error> {
-    let key = reflect_key(url, headers, allow_local);
+    let key = reflect_key(url, headers, dial);
     if !fresh {
         if let Some(pool) = lock(pool_cache()).get(&key) {
             return Ok(pool);
@@ -222,7 +266,7 @@ async fn reflect_pool_cached(
             return Ok(pool);
         }
     }
-    let pool = reflect_pool(url, headers, allow_local).await?;
+    let pool = reflect_pool(url, headers, dial).await?;
     lock(pool_cache()).put(key, pool.clone());
     Ok(pool)
 }
@@ -578,14 +622,15 @@ fn find_method(pool: &DescriptorPool, path: &str) -> Option<MethodDescriptor> {
 /// workspace's explicit opt-in for local/private targets (grpc against a dev
 /// server on localhost is a first-class API-client use case) — honoured by
 /// reflection AND invoke alike.
-pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse, Error> {
+pub async fn invoke(req: GrpcInvokeReq, dial: impl Into<Dial<'_>>) -> Result<ApiResponse, Error> {
+    let dial = dial.into();
     let timeout = effective_grpc_timeout(req.timeout_ms);
     let deadline = tokio::time::Instant::now() + timeout;
     // Descriptors come from the uploaded .proto, or from server reflection when
     // none was provided.
     let pool = tokio::time::timeout_at(deadline, async {
         if req.proto.trim().is_empty() {
-            reflect_pool_cached(&req.url, &req.headers, allow_local, false).await
+            reflect_pool_cached(&req.url, &req.headers, dial, false).await
         } else {
             pool_from_proto_cached(&req.proto).await
         }
@@ -618,9 +663,18 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
         level: "info".into(),
     }];
 
+    if let Some(route) = dial.route {
+        trace.push(TraceStep {
+            label: "Kubernetes".into(),
+            detail: format!("port-forward to {}", route.label()),
+            ms: None,
+            level: "info".into(),
+        });
+    }
+
     // SSRF guard (pinned) + channel build (TLS for https/grpcs) — reused
     // from the channel cache (the reflection above dialled it already).
-    let channel = tokio::time::timeout_at(deadline, cached_channel(&req.url, allow_local))
+    let channel = tokio::time::timeout_at(deadline, cached_channel(&req.url, dial))
         .await
         .map_err(|_| upstream(deadline_status(timeout).to_string()))??;
     trace.push(TraceStep {
@@ -635,7 +689,7 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
         .await
         .map_err(|_| upstream(deadline_status(timeout).to_string()))?
     {
-        forget_channel(&req.url, allow_local);
+        forget_channel(&req.url, dial);
         return Err(upstream(format!("not ready: {e}")));
     }
 
@@ -767,7 +821,7 @@ pub async fn invoke(req: GrpcInvokeReq, allow_local: bool) -> Result<ApiResponse
         Err(status) => {
             let code = status.code();
             if code == tonic::Code::Unavailable {
-                forget_channel(&req.url, allow_local);
+                forget_channel(&req.url, dial);
             }
             trace.push(TraceStep {
                 label: "Completed".into(),
@@ -816,13 +870,13 @@ pub async fn invoke_and_record(
     wid: &otto_core::Id,
     http_headers: &http::HeaderMap,
     req: GrpcInvokeReq,
-    allow_local: bool,
+    dial: Dial<'_>,
     secrets: &[String],
 ) -> Result<ApiResponse, Error> {
     let url = crate::secrets::scrub_str(&req.url, secrets);
     let method_path = req.method.clone();
     let masked_headers = crate::secrets::mask_kv_rows(&json!(req.headers));
-    let request_snapshot = json!({
+    let mut request_snapshot = json!({
         "transport": "grpc",
         "method": "GRPC",
         "grpc_method": method_path,
@@ -831,9 +885,13 @@ pub async fn invoke_and_record(
         "body": crate::secrets::scrub_str(&req.body, secrets),
         "timeout_ms": req.timeout_ms,
     });
+    if let Some(route) = dial.route {
+        request_snapshot["k8s_route"] = json!(route.target);
+        request_snapshot["sent_through"] = json!(route.label());
+    }
     let (source, session_id) = crate::engine::caller_source(http_headers);
     let repo = ctx.repo();
-    match invoke(req, allow_local).await {
+    match invoke(req, dial).await {
         Ok(mut resp) => {
             // Truncate history copy to 64 KB BEFORE to_value + secret scrubbing
             // so large server-stream responses (up to 5 MB) are never serialized
@@ -859,6 +917,7 @@ pub async fn invoke_and_record(
             Ok(resp)
         }
         Err(err) => {
+            let err = explain(dial, err).await;
             let err_text = crate::secrets::scrub_str(&err.to_string(), secrets);
             crate::engine::record_history(
                 ctx,
@@ -879,6 +938,17 @@ pub async fn invoke_and_record(
             .await;
             Err(err)
         }
+    }
+}
+
+/// A failed call, with kubectl's reason when the forward broke under it.
+async fn explain(dial: Dial<'_>, err: Error) -> Error {
+    match (dial.route, err) {
+        (Some(route), Error::Upstream(text)) => match route.failure().await {
+            Some(cause) => upstream(format!("{cause} ({text})")),
+            None => upstream(text),
+        },
+        (_, err) => err,
     }
 }
 
@@ -980,12 +1050,22 @@ fn reflection_pool_v1alpha() -> Result<&'static DescriptorPool, Error> {
 /// resolve it again at connect time, re-opening DNS rebinding. The original authority is kept as the
 /// request origin (`:authority`) and as the TLS server name, so virtual hosts
 /// and certificate verification behave exactly as for the hostname.
-async fn grpc_endpoint(url: &str, allow_local: bool) -> Result<Endpoint, Error> {
+///
+/// Through a cluster route there is nothing to resolve: the dial is pinned to
+/// the forwarded port, and only a URL naming a metadata host is refused.
+async fn grpc_endpoint(url: &str, dial: impl Into<Dial<'_>>) -> Result<Endpoint, Error> {
+    let Dial { allow_local, route } = dial.into();
     let uri = http::Uri::from_str(url).map_err(|e| invalid(format!("bad url: {e}")))?;
     let is_tls = matches!(uri.scheme_str(), Some("https") | Some("grpcs"));
     // allow_local (the workspace opt-in): private targets pass, metadata and
     // the daemon's own listener do not — and the dial is pinned the same way.
-    let resolved = if allow_local {
+    let resolved = if let Some(route) = route {
+        otto_netguard::precheck_url_tunnelled(url).map(|()| {
+            let host = uri.host().unwrap_or_default();
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            (host.to_string(), vec![route.addr])
+        })
+    } else if allow_local {
         otto_netguard::resolve_checked_allow_local(url).await
     } else {
         otto_netguard::resolve_checked(url).await
@@ -997,7 +1077,7 @@ async fn grpc_endpoint(url: &str, allow_local: bool) -> Result<Endpoint, Error> 
         .or_else(|| addrs.first())
         .copied()
         .ok_or_else(|| invalid(format!("host {host} did not resolve")))?;
-    if uri.port_u16().is_none() {
+    if uri.port_u16().is_none() && route.is_none() {
         // `grpc`/`grpcs` have no registered default port in the URL parser.
         addr.set_port(if is_tls { 443 } else { 80 });
     }
@@ -1064,10 +1144,10 @@ fn with_client_tls(endpoint: Endpoint, domain: Option<&str>) -> Result<Endpoint,
         .map_err(|e| upstream(format!("tls config: {e}")))
 }
 
-async fn connect_channel(url: &str, allow_local: bool) -> Result<Channel, Error> {
+async fn connect_channel(url: &str, dial: Dial<'_>) -> Result<Channel, Error> {
     // SSRF guard (pinned, see `grpc_endpoint`) for the reflection target —
     // honouring the workspace allow-local opt-in exactly like invoke does.
-    let endpoint = grpc_endpoint(url, allow_local).await?;
+    let endpoint = grpc_endpoint(url, dial).await?;
     match tokio::time::timeout(Duration::from_secs(20), endpoint.connect()).await {
         Ok(Ok(c)) => Ok(c),
         Ok(Err(e)) => Err(upstream(format!("connect failed: {e}"))),
@@ -1097,18 +1177,18 @@ const REFLECTION_DEADLINE: Duration = Duration::from_secs(20);
 async fn reflect_pool(
     url: &str,
     headers: &[KV],
-    allow_local: bool,
+    dial: impl Into<Dial<'_>>,
 ) -> Result<DescriptorPool, Error> {
-    reflect_pool_with_deadline(url, headers, allow_local, REFLECTION_DEADLINE).await
+    reflect_pool_with_deadline(url, headers, dial, REFLECTION_DEADLINE).await
 }
 
 async fn reflect_pool_with_deadline(
     url: &str,
     headers: &[KV],
-    allow_local: bool,
+    dial: impl Into<Dial<'_>>,
     deadline: Duration,
 ) -> Result<DescriptorPool, Error> {
-    tokio::time::timeout(deadline, reflect_pool_inner(url, headers, allow_local))
+    tokio::time::timeout(deadline, reflect_pool_inner(url, headers, dial.into()))
         .await
         .map_err(|_| {
             upstream(format!(
@@ -1179,14 +1259,13 @@ enum ReflectAttemptErr {
 async fn reflect_pool_inner(
     url: &str,
     headers: &[KV],
-    allow_local: bool,
+    dial: Dial<'_>,
 ) -> Result<DescriptorPool, Error> {
     // Probe standard reflection v1 first; fall back to v1alpha on UNIMPLEMENTED.
-    match reflect_pool_version(url, headers, allow_local, ReflectionVersion::V1).await {
+    match reflect_pool_version(url, headers, dial, ReflectionVersion::V1).await {
         Ok(pool) => Ok(pool),
         Err(ReflectAttemptErr::Unimplemented) => {
-            match reflect_pool_version(url, headers, allow_local, ReflectionVersion::V1Alpha).await
-            {
+            match reflect_pool_version(url, headers, dial, ReflectionVersion::V1Alpha).await {
                 Ok(pool) => Ok(pool),
                 Err(ReflectAttemptErr::Unimplemented) => Err(upstream(
                     "reflection unavailable: server does not implement v1 or v1alpha reflection",
@@ -1201,7 +1280,7 @@ async fn reflect_pool_inner(
 async fn reflect_pool_version(
     url: &str,
     headers: &[KV],
-    allow_local: bool,
+    dial: Dial<'_>,
     version: ReflectionVersion,
 ) -> Result<DescriptorPool, ReflectAttemptErr> {
     use futures_util::stream;
@@ -1222,12 +1301,12 @@ async fn reflect_pool_version(
         })?;
     let path = version.path();
 
-    let channel = cached_channel(url, allow_local)
+    let channel = cached_channel(url, dial)
         .await
         .map_err(ReflectAttemptErr::Other)?;
     let mut client = tonic::client::Grpc::new(channel);
     if let Err(e) = client.ready().await {
-        forget_channel(url, allow_local);
+        forget_channel(url, dial);
         return Err(ReflectAttemptErr::Other(upstream(format!(
             "not ready: {e}"
         ))));
@@ -1245,7 +1324,7 @@ async fn reflect_pool_version(
             return ReflectAttemptErr::Unimplemented;
         }
         if s.code() == tonic::Code::Unavailable {
-            forget_channel(url, allow_local);
+            forget_channel(url, dial);
         }
         ReflectAttemptErr::Other(upstream(format!("{ctx_msg}: {}", s.message())))
     };
@@ -1448,8 +1527,15 @@ pub struct GrpcReflectReq {
 /// `POST /workspaces/{wid}/api-client/grpc/reflect` — list services/methods via
 /// the server's reflection API (no .proto upload).
 /// Always re-reflects (`fresh`), refreshing the cached pool.
-pub async fn reflect(req: &GrpcReflectReq, allow_local: bool) -> Result<GrpcDescribeResp, Error> {
-    let pool = reflect_pool_cached(&req.url, &req.headers, allow_local, true).await?;
+pub async fn reflect(
+    req: &GrpcReflectReq,
+    dial: impl Into<Dial<'_>>,
+) -> Result<GrpcDescribeResp, Error> {
+    let dial = dial.into();
+    let pool = match reflect_pool_cached(&req.url, &req.headers, dial, true).await {
+        Ok(pool) => pool,
+        Err(err) => return Err(explain(dial, err).await),
+    };
     let services = tokio::task::spawn_blocking(move || services_from_pool(&pool))
         .await
         .map_err(|e| upstream(format!("proto reflect describe failed: {e}")))?;

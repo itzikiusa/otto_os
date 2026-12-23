@@ -156,6 +156,7 @@ pub const UPSERT_PRESERVED: &[&str] = &[
     "body_mode",
     "body",
     "ssh_connection_id",
+    "k8s_route",
 ];
 
 /// Fill the fields an update omitted from the STORED request (read raw, as
@@ -1452,6 +1453,7 @@ pub fn route_for(tool: &str, args: &Value) -> Result<SelfCall, Error> {
                 "auth",
                 "extras",
                 "ssh_connection_id",
+                "k8s_route",
             ] {
                 if let Some(value) = args.get(key) {
                     body[key] = value.clone();

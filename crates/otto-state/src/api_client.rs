@@ -18,6 +18,7 @@ use otto_core::domain::{
     ApiAutomation, ApiCollection, ApiEnvironment, ApiHistoryEntry, ApiHistorySourceSummary,
     ApiHistorySummary, ApiRequest,
 };
+use otto_core::k8s_route::ForwardTarget;
 use otto_core::{new_id, Error, Id, Result};
 use sqlx::{QueryBuilder, Row, Sqlite};
 
@@ -55,6 +56,7 @@ pub struct ApiClientRepo {
 // --- inputs -----------------------------------------------------------------
 
 /// Input for [`ApiClientRepo::create_collection`].
+#[derive(Clone)]
 pub struct NewApiCollection {
     pub workspace_id: Id,
     pub name: String,
@@ -63,6 +65,7 @@ pub struct NewApiCollection {
 }
 
 /// Input for [`ApiClientRepo::create_request`] / `update_request`.
+#[derive(Clone)]
 pub struct NewApiRequest {
     /// Pre-generated id for create (None = repo generates one). The route
     /// layer pre-generates ids so Keychain secret refs (`otto.api.request.<id>`)
@@ -81,18 +84,23 @@ pub struct NewApiRequest {
     pub auth: serde_json::Value,
     /// Optional `ssh`-kind connection id to tunnel executions through.
     pub ssh_connection_id: Option<Id>,
+    /// Kubernetes port-forward target to send executions through.
+    pub k8s_route: Option<ForwardTarget>,
     /// Versioned extension object (scripts/docs/settings/…); None = unset.
     pub extras: Option<serde_json::Value>,
     pub position: i64,
 }
 
 /// Input for [`ApiClientRepo::create_environment`].
+#[derive(Clone)]
 pub struct NewApiEnvironment {
     pub workspace_id: Id,
     pub name: String,
     pub variables: serde_json::Value,
     /// Names of variables whose values live in the Keychain (empty = none).
     pub secret_keys: Vec<String>,
+    /// The Kubernetes route of requests that choose none themselves.
+    pub k8s_route: Option<ForwardTarget>,
 }
 
 /// Input for [`ApiClientRepo::create_automation`] / `update_automation`.
@@ -132,12 +140,14 @@ macro_rules! api_collection_cols {
 macro_rules! api_request_cols {
     () => {
         "id, workspace_id, collection_id, name, method, url, headers_json, \
-         query_json, body_mode, body, auth_json, ssh_connection_id, extras_json, position, created_at, updated_at"
+         query_json, body_mode, body, auth_json, ssh_connection_id, k8s_route_json, extras_json, \
+         position, created_at, updated_at"
     };
 }
 macro_rules! api_env_cols {
     () => {
-        "id, workspace_id, name, variables_json, secret_keys_json, is_active, created_at"
+        "id, workspace_id, name, variables_json, secret_keys_json, k8s_route_json, is_active, \
+         created_at"
     };
 }
 macro_rules! api_history_cols {
@@ -163,6 +173,20 @@ fn row_to_collection(r: &sqlx::sqlite::SqliteRow) -> Result<ApiCollection> {
     })
 }
 
+/// The stored route of a request or an environment. One that cannot be read is
+/// an error, never "no route": the request would quietly go direct.
+fn row_route(r: &sqlx::sqlite::SqliteRow) -> Result<Option<ForwardTarget>> {
+    r.get::<Option<String>, _>("k8s_route_json")
+        .map(|s| {
+            serde_json::from_str(&s).map_err(|e| Error::Internal(format!("stored k8s route: {e}")))
+        })
+        .transpose()
+}
+
+fn route_json(route: Option<&ForwardTarget>) -> Result<Option<String>> {
+    Ok(route.map(serde_json::to_string).transpose()?)
+}
+
 fn row_to_request(r: &sqlx::sqlite::SqliteRow) -> Result<ApiRequest> {
     Ok(ApiRequest {
         id: r.get("id"),
@@ -177,6 +201,7 @@ fn row_to_request(r: &sqlx::sqlite::SqliteRow) -> Result<ApiRequest> {
         body: r.get("body"),
         auth: json(&r.get::<String, _>("auth_json"))?,
         ssh_connection_id: r.get("ssh_connection_id"),
+        k8s_route: row_route(r)?,
         extras: match r.get::<Option<String>, _>("extras_json") {
             Some(s) => Some(json(&s)?),
             None => None,
@@ -197,6 +222,7 @@ fn row_to_environment(r: &sqlx::sqlite::SqliteRow) -> Result<ApiEnvironment> {
             Some(s) => serde_json::from_str(&s).unwrap_or_default(),
             None => Vec::new(),
         },
+        k8s_route: row_route(r)?,
         is_active: r.get::<i64, _>("is_active") != 0,
         created_at: ts(&r.get::<String, _>("created_at"))?,
     })
@@ -349,7 +375,16 @@ impl ApiClientRepo {
     }
 
     pub async fn create_collection(&self, c: NewApiCollection) -> Result<ApiCollection> {
-        let id = new_id();
+        Self::insert_collection(&self.pool, new_id(), c).await
+    }
+
+    /// [`Self::create_collection`] under a given id, on a pool or as part of a
+    /// caller's transaction (several rows that must be stored together).
+    pub async fn insert_collection<'e>(
+        db: impl sqlx::Executor<'e, Database = Sqlite>,
+        id: Id,
+        c: NewApiCollection,
+    ) -> Result<ApiCollection> {
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO api_collections (id, workspace_id, name, parent_id, position, created_at)
@@ -361,7 +396,7 @@ impl ApiClientRepo {
         .bind(&c.parent_id)
         .bind(c.position)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(db)
         .await
         .map_err(dberr("create api collection"))?;
         Ok(ApiCollection {
@@ -461,8 +496,8 @@ impl ApiClientRepo {
         LIST_REQUESTS_CALLS.with(|c| c.set(c.get() + 1));
         let mut qb = self.scoped_query(
             "SELECT id, workspace_id, collection_id, name, method, url, headers_json, \
-                    query_json, body_mode, body, auth_json, ssh_connection_id, extras_json, \
-                    position, created_at, updated_at FROM api_requests WHERE ",
+                    query_json, body_mode, body, auth_json, ssh_connection_id, k8s_route_json, \
+                    extras_json, position, created_at, updated_at FROM api_requests WHERE ",
             ws,
         );
         if let Some(cid) = collection_id {
@@ -491,6 +526,7 @@ impl ApiClientRepo {
                     COALESCE(CASE WHEN json_valid(auth_json) \
                                   THEN json_extract(auth_json, '$.type') END, 'none') AS auth_type, \
                     ssh_connection_id IS NOT NULL AS has_ssh, \
+                    k8s_route_json IS NOT NULL AS has_k8s, \
                     (CASE WHEN json_valid(extras_json) \
                           THEN json_type(extras_json, '$.agent') END) IS 'object' AS agent_authored, \
                     updated_at, position \
@@ -520,6 +556,7 @@ impl ApiClientRepo {
                         .flatten()
                         .unwrap_or_else(|| "none".into()),
                     has_ssh: r.get::<bool, _>("has_ssh"),
+                    has_k8s: r.get::<bool, _>("has_k8s"),
                     agent_authored: r.get::<bool, _>("agent_authored"),
                     updated_at: ts(&r.get::<String, _>("updated_at"))?,
                     position: r.get("position"),
@@ -542,14 +579,22 @@ impl ApiClientRepo {
     }
 
     pub async fn create_request(&self, q: NewApiRequest) -> Result<ApiRequest> {
+        Self::insert_request(&self.pool, q).await
+    }
+
+    /// [`Self::create_request`] on a pool or a caller's transaction.
+    pub async fn insert_request<'e>(
+        db: impl sqlx::Executor<'e, Database = Sqlite>,
+        q: NewApiRequest,
+    ) -> Result<ApiRequest> {
         let id = q.id.unwrap_or_else(new_id);
         let now = fmt(Utc::now());
         sqlx::query(
             "INSERT INTO api_requests
                 (id, workspace_id, collection_id, name, method, url, headers_json, query_json,
-                 body_mode, body, auth_json, ssh_connection_id, extras_json, position,
-                 created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 body_mode, body, auth_json, ssh_connection_id, k8s_route_json, extras_json,
+                 position, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&q.workspace_id)
@@ -563,11 +608,12 @@ impl ApiClientRepo {
         .bind(&q.body)
         .bind(q.auth.to_string())
         .bind(&q.ssh_connection_id)
+        .bind(route_json(q.k8s_route.as_ref())?)
         .bind(q.extras.as_ref().map(|v| v.to_string()))
         .bind(q.position)
         .bind(&now)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(db)
         .await
         .map_err(dberr("create api request"))?;
         let now_ts = ts(&now)?;
@@ -584,6 +630,7 @@ impl ApiClientRepo {
             body: q.body,
             auth: q.auth,
             ssh_connection_id: q.ssh_connection_id,
+            k8s_route: q.k8s_route,
             extras: q.extras,
             position: q.position,
             created_at: now_ts,
@@ -608,6 +655,24 @@ impl ApiClientRepo {
         q: NewApiRequest,
         expected: Option<DateTime<Utc>>,
     ) -> Result<ApiRequest> {
+        match Self::replace_request(&self.pool, id, q, expected).await? {
+            Some(saved) => Ok(saved),
+            // Not stored: gone (NotFound, from this read) or saved since.
+            None => Err(self
+                .get_request(id)
+                .await
+                .map_or_else(|e| e, |_| stale_request())),
+        }
+    }
+
+    /// The UPDATE of [`Self::update_request_from`], on a pool or a caller's
+    /// transaction. `None`: the row is gone or was saved since `expected`.
+    pub async fn replace_request<'e>(
+        db: impl sqlx::Executor<'e, Database = Sqlite>,
+        id: &Id,
+        q: NewApiRequest,
+        expected: Option<DateTime<Utc>>,
+    ) -> Result<Option<ApiRequest>> {
         // Never the version it replaces, whatever the clock did in between.
         let now = Utc::now();
         let now = fmt(expected.map_or(now, |v| now.max(v + Duration::microseconds(1))));
@@ -616,7 +681,7 @@ impl ApiClientRepo {
             "UPDATE api_requests SET
                 workspace_id = ?, collection_id = ?, name = ?, method = ?, url = ?, headers_json = ?,
                 query_json = ?, body_mode = ?, body = ?, auth_json = ?, ssh_connection_id = ?,
-                extras_json = ?, updated_at = ?
+                k8s_route_json = ?, extras_json = ?, updated_at = ?
              WHERE id = ? AND (? IS NULL OR replace(updated_at, 'Z', '+00:00') = ?)
              RETURNING *",
         )
@@ -631,22 +696,16 @@ impl ApiClientRepo {
         .bind(&q.body)
         .bind(q.auth.to_string())
         .bind(&q.ssh_connection_id)
+        .bind(route_json(q.k8s_route.as_ref())?)
         .bind(q.extras.as_ref().map(|v| v.to_string()))
         .bind(&now)
         .bind(id)
         .bind(&expected)
         .bind(&expected)
-        .fetch_optional(&self.pool)
+        .fetch_optional(db)
         .await
         .map_err(dberr("update api request"))?;
-        match r {
-            Some(r) => row_to_request(&r),
-            // Not stored: gone (NotFound, from this read) or saved since.
-            None => Err(self
-                .get_request(id)
-                .await
-                .map_or_else(|e| e, |_| stale_request())),
-        }
+        r.as_ref().map(row_to_request).transpose()
     }
 
     pub async fn delete_request(&self, id: &Id) -> Result<()> {
@@ -662,8 +721,8 @@ impl ApiClientRepo {
 
     pub async fn list_environments(&self, ws: &Id) -> Result<Vec<ApiEnvironment>> {
         let mut qb = self.scoped_query(
-            "SELECT id, workspace_id, name, variables_json, secret_keys_json, is_active, created_at \
-             FROM api_environments WHERE ",
+            "SELECT id, workspace_id, name, variables_json, secret_keys_json, k8s_route_json, \
+                    is_active, created_at FROM api_environments WHERE ",
             ws,
         );
         let rows = qb
@@ -687,13 +746,21 @@ impl ApiClientRepo {
     }
 
     pub async fn get_environment(&self, id: &Id) -> Result<ApiEnvironment> {
+        Self::read_environment(&self.pool, id).await
+    }
+
+    /// [`Self::get_environment`] on a pool or a caller's transaction.
+    pub async fn read_environment<'e>(
+        db: impl sqlx::Executor<'e, Database = Sqlite>,
+        id: &Id,
+    ) -> Result<ApiEnvironment> {
         let r = sqlx::query(concat!(
             "SELECT ",
             api_env_cols!(),
             " FROM api_environments WHERE id = ?"
         ))
         .bind(id)
-        .fetch_one(&self.pool)
+        .fetch_one(db)
         .await
         .map_err(dberr("api environment"))?;
         row_to_environment(&r)
@@ -702,8 +769,8 @@ impl ApiClientRepo {
     /// The active environment, if any (the first by name across a reach).
     pub async fn active_environment(&self, ws: &Id) -> Result<Option<ApiEnvironment>> {
         let mut qb = self.scoped_query(
-            "SELECT id, workspace_id, name, variables_json, secret_keys_json, is_active, created_at \
-             FROM api_environments WHERE ",
+            "SELECT id, workspace_id, name, variables_json, secret_keys_json, k8s_route_json, \
+                    is_active, created_at FROM api_environments WHERE ",
             ws,
         );
         let row = qb
@@ -719,19 +786,31 @@ impl ApiClientRepo {
     }
 
     pub async fn create_environment(&self, e: NewApiEnvironment) -> Result<ApiEnvironment> {
-        let id = new_id();
+        Self::insert_environment(&self.pool, new_id(), e).await
+    }
+
+    /// [`Self::create_environment`] under a given id, on a pool or a caller's
+    /// transaction.
+    pub async fn insert_environment<'e>(
+        db: impl sqlx::Executor<'e, Database = Sqlite>,
+        id: Id,
+        e: NewApiEnvironment,
+    ) -> Result<ApiEnvironment> {
         let now = fmt(Utc::now());
         sqlx::query(
-            "INSERT INTO api_environments (id, workspace_id, name, variables_json, secret_keys_json, is_active, created_at)
-             VALUES (?, ?, ?, ?, ?, 0, ?)",
+            "INSERT INTO api_environments
+                (id, workspace_id, name, variables_json, secret_keys_json, k8s_route_json,
+                 is_active, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
         )
         .bind(&id)
         .bind(&e.workspace_id)
         .bind(&e.name)
         .bind(e.variables.to_string())
         .bind(serde_json::to_string(&e.secret_keys).unwrap_or_else(|_| "[]".into()))
+        .bind(route_json(e.k8s_route.as_ref())?)
         .bind(&now)
-        .execute(&self.pool)
+        .execute(db)
         .await
         .map_err(dberr("create api environment"))?;
         Ok(ApiEnvironment {
@@ -740,6 +819,7 @@ impl ApiClientRepo {
             name: e.name,
             variables: e.variables,
             secret_keys: e.secret_keys,
+            k8s_route: e.k8s_route,
             is_active: false,
             created_at: ts(&now)?,
         })
@@ -747,6 +827,17 @@ impl ApiClientRepo {
 
     pub async fn update_environment(
         &self,
+        id: &Id,
+        name: Option<&str>,
+        variables: Option<&serde_json::Value>,
+        secret_keys: Option<&[String]>,
+    ) -> Result<ApiEnvironment> {
+        Self::write_environment(&self.pool, id, name, variables, secret_keys).await
+    }
+
+    /// [`Self::update_environment`] on a pool or a caller's transaction.
+    pub async fn write_environment<'e>(
+        db: impl sqlx::Executor<'e, Database = Sqlite>,
         id: &Id,
         name: Option<&str>,
         variables: Option<&serde_json::Value>,
@@ -766,9 +857,25 @@ impl ApiClientRepo {
         .bind(variables.map(|v| v.to_string()))
         .bind(secret_keys.map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".into())))
         .bind(id)
-        .fetch_one(&self.pool)
+        .fetch_one(db)
         .await
         .map_err(dberr("update api environment"))?;
+        row_to_environment(&r)
+    }
+
+    /// Set or clear (`None`) the route of the requests that choose none.
+    pub async fn set_environment_route(
+        &self,
+        id: &Id,
+        route: Option<&ForwardTarget>,
+    ) -> Result<ApiEnvironment> {
+        let r =
+            sqlx::query("UPDATE api_environments SET k8s_route_json = ? WHERE id = ? RETURNING *")
+                .bind(route_json(route)?)
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(dberr("api environment route"))?;
         row_to_environment(&r)
     }
 
@@ -1112,6 +1219,41 @@ impl ApiClientRepo {
         .map_err(dberr("api request urls"))
     }
 
+    /// The Kubernetes routes a PERSON chose in reach: every environment's, and
+    /// those of saved requests NOT stamped as agent authored. A stored secret
+    /// goes through one of these without asking (secret ↔ route binding).
+    pub async fn known_routes(&self, ws: &Id) -> Result<Vec<ForwardTarget>> {
+        let mut requests = self.scoped_query(
+            "SELECT DISTINCT k8s_route_json FROM api_requests WHERE k8s_route_json IS NOT NULL AND ",
+            ws,
+        );
+        let mut rows: Vec<String> = requests
+            .push(
+                " AND (CASE WHEN json_valid(extras_json) \
+                       THEN json_type(extras_json, '$.agent') END) IS NOT 'object'",
+            )
+            .build_query_scalar()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(dberr("api request routes"))?;
+        let mut environments = self.scoped_query(
+            "SELECT DISTINCT k8s_route_json FROM api_environments \
+             WHERE k8s_route_json IS NOT NULL AND ",
+            ws,
+        );
+        rows.extend(
+            environments
+                .build_query_scalar::<String>()
+                .fetch_all(&self.pool)
+                .await
+                .map_err(dberr("api environment routes"))?,
+        );
+        Ok(rows
+            .iter()
+            .filter_map(|s| serde_json::from_str(s).ok())
+            .collect())
+    }
+
     /// Retention for `ws`'s request history: drop rows older than
     /// `max_age_days` (0 = no age limit), then keep only the newest `max_rows`
     /// (0 = no row cap). Runs after each insert — a runtime cap, no migration;
@@ -1352,6 +1494,7 @@ mod tests {
                 name: "dev".into(),
                 variables: jval!({"a": "1"}),
                 secret_keys: vec![],
+                k8s_route: None,
             })
             .await
             .unwrap();
@@ -1424,6 +1567,7 @@ mod tests {
                 body: String::new(),
                 auth: jval!({"type":"none"}),
                 ssh_connection_id: None,
+                k8s_route: None,
                 extras: None,
                 position: 0,
             })
@@ -1459,6 +1603,7 @@ mod tests {
                     body: "{}".into(),
                     auth: jval!({"type":"none"}),
                     ssh_connection_id: None,
+                    k8s_route: None,
                     extras: None,
                     position: 0,
                 },
@@ -1488,6 +1633,7 @@ mod tests {
                 name: "dev".into(),
                 variables: jval!({"base":"http://localhost"}),
                 secret_keys: Vec::new(),
+                k8s_route: None,
             })
             .await
             .unwrap();
@@ -1497,6 +1643,7 @@ mod tests {
                 name: "prod".into(),
                 variables: jval!({"base":"https://api.test"}),
                 secret_keys: Vec::new(),
+                k8s_route: None,
             })
             .await
             .unwrap();
@@ -1552,6 +1699,7 @@ mod tests {
             body: String::new(),
             auth: jval!({"type":"none"}),
             ssh_connection_id: None,
+            k8s_route: None,
             extras: Some(extras.clone()),
             position: 0,
         };
@@ -1582,6 +1730,7 @@ mod tests {
                     body: String::new(),
                     auth: jval!({"type":"none"}),
                     ssh_connection_id: None,
+                    k8s_route: None,
                     extras: None,
                     position: 0,
                 },
@@ -1621,6 +1770,7 @@ mod tests {
             body: String::new(),
             auth: jval!({"type":"none"}),
             ssh_connection_id: None,
+            k8s_route: None,
             extras: None,
             position: 0,
         };
@@ -1659,6 +1809,7 @@ mod tests {
                 name: "prod".into(),
                 variables: jval!({"base":"https://api.test"}),
                 secret_keys: vec!["api_token".into()],
+                k8s_route: None,
             })
             .await
             .unwrap();
@@ -2077,6 +2228,7 @@ mod tests {
             body: String::new(),
             auth: jval!({}),
             ssh_connection_id: None,
+            k8s_route: None,
             extras,
             position: 0,
         };
@@ -2157,6 +2309,7 @@ mod tests {
                 body: "b".repeat(10_000),
                 auth,
                 ssh_connection_id: None,
+                k8s_route: None,
                 extras,
                 position: if name == "b" { 7 } else { 0 },
             }
@@ -2272,5 +2425,112 @@ mod tests {
         let mut autos = repo.run_automation_ids(&ws).await.unwrap();
         autos.sort();
         assert_eq!(autos, vec!["a1".to_string(), "a2".to_string()]);
+    }
+
+    fn route(name: &str) -> ForwardTarget {
+        serde_json::from_value(jval!({
+            "cluster_id": "c1", "namespace": "shop", "kind": "service",
+            "name": name, "port": 8080
+        }))
+        .unwrap()
+    }
+
+    fn routed_request(
+        ws: &Id,
+        route: Option<ForwardTarget>,
+        extras: Option<serde_json::Value>,
+    ) -> NewApiRequest {
+        NewApiRequest {
+            id: None,
+            workspace_id: ws.clone(),
+            collection_id: None,
+            name: "orders".into(),
+            method: "GET".into(),
+            url: "http://orders.shop.svc/".into(),
+            headers: jval!([]),
+            query: jval!([]),
+            body_mode: "none".into(),
+            body: String::new(),
+            auth: jval!({"type":"none"}),
+            ssh_connection_id: None,
+            k8s_route: route,
+            extras,
+            position: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_keeps_its_kubernetes_route_and_can_drop_it() {
+        let (pool, ws) = setup().await;
+        let repo = ApiClientRepo::new(pool);
+        let saved = repo
+            .create_request(routed_request(&ws, Some(route("orders")), None))
+            .await
+            .unwrap();
+        let read = repo.get_request(&saved.id).await.unwrap();
+        assert_eq!(read.k8s_route, Some(route("orders")));
+        let rows = repo.list_request_summaries(&ws, None).await.unwrap();
+        assert!(rows[0].has_k8s && !rows[0].has_ssh);
+
+        let direct = routed_request(&ws, None, None);
+        let updated = repo.update_request(&saved.id, direct).await.unwrap();
+        assert_eq!(updated.k8s_route, None);
+        let rows = repo.list_request_summaries(&ws, None).await.unwrap();
+        assert!(!rows[0].has_k8s);
+    }
+
+    #[tokio::test]
+    async fn an_environment_route_outlives_other_edits() {
+        let (pool, ws) = setup().await;
+        let repo = ApiClientRepo::new(pool);
+        let env = repo
+            .create_environment(NewApiEnvironment {
+                workspace_id: ws.clone(),
+                name: "staging".into(),
+                variables: jval!({}),
+                secret_keys: vec![],
+                k8s_route: Some(route("ingress")),
+            })
+            .await
+            .unwrap();
+        let renamed = repo
+            .update_environment(&env.id, Some("stage"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(renamed.k8s_route, Some(route("ingress")));
+        let cleared = repo.set_environment_route(&env.id, None).await.unwrap();
+        assert_eq!(cleared.k8s_route, None);
+        assert_eq!(cleared.name, "stage");
+    }
+
+    #[tokio::test]
+    async fn known_routes_are_the_ones_a_person_chose() {
+        let (pool, ws) = setup().await;
+        let repo = ApiClientRepo::new(pool);
+        let by_agent = Some(jval!({"agent": {"session_id": "s1"}}));
+        for new in [
+            routed_request(&ws, Some(route("orders")), None),
+            routed_request(&ws, Some(route("sneaky")), by_agent),
+            routed_request(&ws, None, None),
+        ] {
+            repo.create_request(new).await.unwrap();
+        }
+        let env = repo
+            .create_environment(NewApiEnvironment {
+                workspace_id: ws.clone(),
+                name: "staging".into(),
+                variables: jval!({}),
+                secret_keys: vec![],
+                k8s_route: None,
+            })
+            .await
+            .unwrap();
+        let ingress = route("ingress");
+        repo.set_environment_route(&env.id, Some(&ingress))
+            .await
+            .unwrap();
+        let mut known = repo.known_routes(&ws).await.unwrap();
+        known.sort();
+        assert_eq!(known, [route("ingress"), route("orders")]);
     }
 }

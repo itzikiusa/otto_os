@@ -50,6 +50,70 @@ pub async fn run_saved(
     headers: &HeaderMap,
     req: RunSavedRequestReq,
 ) -> EngineResult<RunSavedRequestResp> {
+    run_saved_within(ctx, wid, id, user, auth, headers, req, None).await
+}
+
+/// `scheme://host[:port]` of an HTTP address; the port only when it is not the
+/// scheme's own.
+pub fn origin_of(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    url.host_str()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
+/// The origin a redirect of `url` with this `Location` leads to; `None` when it
+/// is not an HTTP address.
+pub fn redirect_origin(url: &str, location: &str) -> Option<String> {
+    let next = reqwest::Url::parse(url).ok()?.join(location).ok()?;
+    origin_of(next.as_str())
+}
+
+/// Headers that make a server read another host or method than the address and
+/// the method say.
+pub fn is_override_header(name: &str) -> bool {
+    [
+        "host",
+        "x-http-method",
+        "x-http-method-override",
+        "x-method-override",
+    ]
+    .contains(&name.trim().to_ascii_lowercase().as_str())
+}
+
+/// Hold a send to a GET of the `origin` a person approved, as the request and
+/// its environment are NOW, and to no redirect at all: its own setting is
+/// ignored, so the answer's `Location` is shown and never visited.
+fn hold_to(
+    origin: &str,
+    exec: &mut ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+) -> EngineResult<()> {
+    let same = origin_of(&substitute(&exec.url, vars)).as_deref() == Some(origin);
+    let overrides = enabled_kv(&exec.headers)
+        .iter()
+        .any(|(name, _)| is_override_header(&substitute(name, vars)));
+    let get = exec.method.eq_ignore_ascii_case("GET");
+    if !same || !get || overrides || exec.k8s_route.is_some() {
+        return Err(EngineError::Conflict(format!(
+            "The request no longer is a GET to {origin}, so it was not sent"
+        )));
+    }
+    exec.follow_redirects = Some(false);
+    Ok(())
+}
+
+/// [`run_saved`], held to the `only` origin when one is given ([`hold_to`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_saved_within(
+    ctx: &dyn ApiClientCtx,
+    wid: &Id,
+    id: &Id,
+    user: &User,
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    req: RunSavedRequestReq,
+    only: Option<&str>,
+) -> EngineResult<RunSavedRequestResp> {
     let repo = ctx.repo_for(&user.id).await?;
     let (request, (mut vars, environment, env_blob)) = tokio::try_join!(
         async { repo.get_request(id).await.map_err(EngineError::from) },
@@ -61,6 +125,21 @@ pub async fn run_saved(
         .get("transport")
         .and_then(Value::as_str)
         .unwrap_or("http");
+    if transport == MESSAGE_TRANSPORT && only.is_none() {
+        return run_saved_message(
+            ctx,
+            wid,
+            user,
+            request,
+            vars,
+            environment,
+            env_blob,
+            auth,
+            headers,
+            req,
+        )
+        .await;
+    }
     if transport != "http" {
         return Err(EngineError::Invalid(format!(
             "'{transport}' requests are not runnable through saved execute (HTTP only)"
@@ -69,6 +148,10 @@ pub async fn run_saved(
 
     let mut exec = request_to_execute(&request);
     apply_extras_settings(&extras, &mut exec);
+    choose_route(
+        &mut exec,
+        environment.as_ref().and_then(|env| env.k8s_route.as_ref()),
+    )?;
     let graphql_vars = if exec.body_mode == "graphql" {
         Some(parse_graphql_variables(&extras).map_err(EngineError::Invalid)?)
     } else {
@@ -133,6 +216,10 @@ pub async fn run_saved(
 
     if let Some(gql_vars) = graphql_vars {
         exec.body = json!({"query": exec.body, "variables": gql_vars}).to_string();
+    }
+
+    if let Some(origin) = only {
+        hold_to(origin, &mut exec, &vars)?;
     }
 
     let env_secret_values: Vec<String> = env_blob.values().cloned().collect();
@@ -209,7 +296,7 @@ pub async fn run_saved(
         &exec.auth,
     );
     let resolved_url = api_secrets::scrub_str(&substitute(&exec.url, &vars), &secret_values);
-    let request_snapshot = json!({
+    let mut request_snapshot = json!({
         "request_id": request.id,
         "name": request.name,
         "method": exec.method,
@@ -221,16 +308,18 @@ pub async fn run_saved(
         "auth": api_secrets::redact_auth(&exec.auth),
         "environment_id": req.environment_id,
         "ssh_connection_id": exec.ssh_connection_id,
+        "k8s_route": exec.k8s_route,
     });
     let (source, session_id) = caller_source(headers);
-    let (proxy_res, allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, exec.ssh_connection_id.as_ref(), &user.id),
+    let (route, allow_local) = tokio::join!(
+        open_route(ctx, &exec, &vars, &user.id, !agent),
         workspace_allows_local(ctx, wid),
     );
-    let proxy = match proxy_res {
-        Ok(proxy) => proxy,
+    let route = match route {
+        Ok(route) => route,
+        Err(error) if is_route_refusal(&error) => return Err(saved_run_refusal(error)),
         Err(error) => {
-            let error = api_secrets::scrub_str(&error, &secret_values);
+            let error = api_secrets::scrub_str(&route_error_text(error), &secret_values);
             record_history(
                 ctx,
                 &repo,
@@ -251,13 +340,15 @@ pub async fn run_saved(
             return Err(EngineError::Upstream(error));
         }
     };
-    let mut response = match build_and_send_with(
+    route.record(&mut request_snapshot);
+    let mut response = match build_and_send_captured(
         &jar_scope(wid, &user.id),
         &exec,
         &vars,
-        proxy.as_ref().map(LeasedSocksProxy::url),
+        route.via(),
         allow_local,
         checked.uses_env_secret,
+        BodyCapture::Full,
     )
     .await
     {
@@ -419,6 +510,7 @@ pub(crate) fn adhoc_request_snapshot(req: &ExecuteApiReq, secret_values: &[Strin
         "auth": api_secrets::redact_auth(&req.auth),
         "environment_id": req.environment_id,
         "ssh_connection_id": req.ssh_connection_id,
+        "k8s_route": req.k8s_route,
     })
 }
 
@@ -428,7 +520,7 @@ pub async fn execute_service(
     user: &User,
     auth: &AuthContext,
     headers: &HeaderMap,
-    req: ExecuteApiReq,
+    mut req: ExecuteApiReq,
 ) -> EngineResult<ApiResponse> {
     ctx.require_editor(user, wid).await?;
     let repo = ctx.repo_for(&user.id).await?;
@@ -452,7 +544,10 @@ pub async fn execute_service(
     // An IDE debug request: this Mac only, and it counts as the agent's send.
     let debug = req.debug_session_id.clone();
     if let Some(debug_id) = &debug {
-        if !is_loopback_url(&substitute(&req.url, &vars)) || req.ssh_connection_id.is_some() {
+        if !is_loopback_url(&substitute(&req.url, &vars))
+            || req.ssh_connection_id.is_some()
+            || req.k8s_route.is_some()
+        {
             return Err(EngineError::Invalid(
                 "a debug request goes to this Mac only (http(s) to localhost, 127.0.0.1 or [::1], no tunnel)".into(),
             ));
@@ -463,6 +558,12 @@ pub async fn execute_service(
             )));
         }
     }
+    // This Mac's own app is not in the environment's cluster.
+    let environment_route = environment
+        .as_ref()
+        .and_then(|env| env.k8s_route.as_ref())
+        .filter(|_| debug.is_none());
+    choose_route(&mut req, environment_route)?;
     let agent = is_agent_caller(headers, auth) || debug.is_some();
     let secret_keys: &[String] = environment
         .as_ref()
@@ -561,40 +662,40 @@ pub async fn execute_service(
         exec_req.follow_redirects = Some(false); // a hop could leave this Mac
     }
 
-    // Resolve the optional SSH tunnel and workspace allow-local concurrently;
-    // a tunnel resolution failure flows through the same error/history path as
-    // a network failure below. The leased `Arc<SshTunnel>` stays alive for the
-    // entire duration of `build_and_send_with`.
+    // Open the route (SSH tunnel, cluster) and read the workspace allow-local
+    // concurrently; a route that fails to open flows through the same
+    // error/history path as a network failure below, unless it only asks or
+    // refuses. The route stays alive for the entire send.
     let debug_allows_local = debug.is_some() && !is_agent_credential(auth);
-    let (proxy_res, ws_allow_local) = tokio::join!(
-        resolve_socks_proxy_leased(ctx, req.ssh_connection_id.as_ref(), &user.id),
-        async {
+    let (route, ws_allow_local) =
+        tokio::join!(open_route(ctx, &exec_req, &vars, &user.id, !agent), async {
             if debug_allows_local {
                 true
             } else {
                 workspace_allows_local(ctx, wid).await
             }
-        }
-    );
+        });
     let capture = if agent {
         BodyCapture::PreviewOnly
     } else {
         BodyCapture::Full
     };
-    let send = match proxy_res {
-        Ok(proxy) => {
+    let send = match route {
+        Ok(route) => {
+            route.record(&mut request_snapshot);
             build_and_send_captured(
                 &jar_scope(wid, &user.id),
                 &exec_req,
                 &vars,
-                proxy.as_ref().map(LeasedSocksProxy::url),
+                route.via(),
                 ws_allow_local,
                 credentialed,
                 capture,
             )
             .await
         }
-        Err(msg) => Err(msg),
+        Err(error) if is_route_refusal(&error) => return Err(error),
+        Err(error) => Err(route_error_text(error)),
     };
     match send {
         Ok((mut resp, raw)) => {
@@ -673,5 +774,61 @@ pub async fn execute_service(
             .await;
             Err(EngineError::Upstream(err))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec(over: Value) -> ExecuteApiReq {
+        let mut req = json!({
+            "method": "GET", "url": "{{base}}/orders", "follow_redirects": true,
+        });
+        for (key, value) in over.as_object().unwrap() {
+            req[key] = value.clone();
+        }
+        serde_json::from_value(req).unwrap()
+    }
+
+    #[test]
+    fn a_held_send_is_a_get_to_one_origin_that_follows_nothing() {
+        let vars = json!({"base": "https://a.test"});
+        let vars = vars.as_object().unwrap();
+        let mut ok = exec(json!({}));
+        hold_to("https://a.test", &mut ok, vars).unwrap();
+        assert_eq!(
+            ok.follow_redirects,
+            Some(false),
+            "its own setting is ignored"
+        );
+
+        for over in [
+            json!({"method": "POST"}),
+            json!({"url": "https://b.test/orders"}),
+            json!({"url": "http://a.test/orders"}),
+            json!({"url": "https://a.test:8443/orders"}),
+            json!({"url": "https://a.test@b.test/orders"}),
+            json!({"url": "{{missing}}/orders"}),
+            json!({"headers": [{"key": "Host", "value": "b.test"}]}),
+            json!({"headers": [{"key": "x-http-method-override", "value": "DELETE"}]}),
+        ] {
+            let refused = hold_to("https://a.test", &mut exec(over.clone()), vars);
+            assert!(matches!(refused, Err(EngineError::Conflict(_))), "{over}");
+        }
+    }
+
+    #[test]
+    fn an_origin_leaves_out_the_schemes_own_port() {
+        assert_eq!(
+            origin_of("https://A.test:443/x").as_deref(),
+            Some("https://a.test")
+        );
+        assert_eq!(
+            origin_of("http://a.test:81").as_deref(),
+            Some("http://a.test:81")
+        );
+        assert_eq!(origin_of("ftp://a.test"), None);
+        assert_eq!(origin_of("a.test/x"), None);
     }
 }

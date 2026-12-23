@@ -2273,17 +2273,28 @@ fn router_below(val: &Val) -> Option<(Rc<Router>, String)> {
 /// Lists of middleware inside lists, as one list.
 pub(super) fn flat(args: &[Val]) -> Vec<Val> {
     let mut out = Vec::new();
+    flat_into(args, &mut Vec::new(), &mut out);
+    out
+}
+
+/// A list that is inside itself ends there.
+fn flat_into(args: &[Val], inside: &mut Vec<usize>, out: &mut Vec<Val>) {
     for arg in args {
         match arg {
             Val::List(items) => {
+                if inside.contains(&arg.address()) || inside.len() > 60 || out.len() > MOST_ITEMS {
+                    out.push(Val::opaque(None));
+                    continue;
+                }
+                inside.push(arg.address());
                 let items = items.borrow().clone();
-                out.extend(flat(&items));
+                flat_into(&items, inside, out);
+                inside.pop();
             }
             Val::Nothing | Val::Null | Val::Bool(_) => {}
             other => out.push(other.clone()),
         }
     }
-    out
 }
 
 /// Whether a value is a function or wraps one.

@@ -4,8 +4,10 @@
 
 use std::sync::Arc;
 
+use otto_apiclient::engine::{EngineResult, MessageSend, MessageSent};
 use otto_core::domain::{Connection, User, WorkspaceRole};
 use otto_core::event::Event;
+use otto_core::k8s_route::{OpenRoute, RouteAsk};
 use otto_core::secrets::SecretStore;
 use otto_core::Id;
 use otto_state::ApiClientRepo;
@@ -64,6 +66,18 @@ impl ApiClientCtx for ServerCtx {
             .get(conn_id)
             .await
             .map_err(|_| "SSH tunnel connection not found".to_string())
+    }
+
+    async fn open_k8s_route(&self, ask: RouteAsk<'_>, actor: &Id) -> otto_core::Result<OpenRoute> {
+        let users = otto_state::UsersRepo::new(self.pool.clone());
+        let user = users.get(actor).await?;
+        otto_k8s::K8sService::new(Arc::new(self.clone()))
+            .open_forward(&user, ask)
+            .await
+    }
+
+    async fn send_message(&self, message: MessageSend<'_>) -> EngineResult<MessageSent> {
+        otto_messaging::send_saved(Arc::new(self.clone()), message).await
     }
 
     fn broadcast(&self, event: Event) {

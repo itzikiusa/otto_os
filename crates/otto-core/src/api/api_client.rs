@@ -3,6 +3,7 @@
 //! Split out of `api.rs` by area (re-exported from there, so every path is
 //! still `otto_core::api::*`). Mirrored by `ui/src/lib/api/types/api-client.ts`.
 use super::*;
+pub use crate::k8s_route::ForwardTarget;
 
 // ---------------------------------------------------------------------------
 // API client ("Postman" section). Collection/request/environment routes are
@@ -43,6 +44,10 @@ pub struct UpsertApiRequestReq {
     /// Optional `ssh`-kind connection id to tunnel this request through.
     #[serde(default)]
     pub ssh_connection_id: Option<Id>,
+    /// Send through a Kubernetes cluster by port-forward instead. Never
+    /// together with `ssh_connection_id`.
+    #[serde(default)]
+    pub k8s_route: Option<ForwardTarget>,
     /// Versioned extension object (scripts / docs / settings / GraphQL
     /// variables / transport). Must be a JSON object when present; capped at
     /// 256 KiB. See `ApiRequest::extras`.
@@ -78,6 +83,14 @@ pub struct UpsertApiEnvironmentReq {
     /// lost). A value sent for the new name in `secret_values` still wins.
     #[serde(default)]
     pub secret_renames: std::collections::BTreeMap<String, String>,
+    /// The Kubernetes route of requests that choose none themselves. On
+    /// update, absent keeps the stored one and `null` clears it.
+    #[serde(
+        default,
+        deserialize_with = "de_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub k8s_route: Option<Option<ForwardTarget>>,
 }
 
 /// `POST /workspaces/{wid}/api-client/execute` — run a request through the
@@ -113,6 +126,20 @@ pub struct ExecuteApiReq {
     /// send directly.
     #[serde(default)]
     pub ssh_connection_id: Option<Id>,
+    /// Send through a Kubernetes cluster: Otto port-forwards to this target and
+    /// connects there, keeping the URL's host for the Host header and the TLS
+    /// name check. Never together with `ssh_connection_id`. None = the
+    /// environment's route, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_route: Option<ForwardTarget>,
+    /// The person chose Direct: ignore the environment's route.
+    #[serde(default)]
+    pub send_direct: bool,
+    /// A changing request through a cluster marked production: the target's
+    /// name, typed by a person. Without it the send is refused with `409
+    /// needs_confirm=k8s_prod`. An agent's credential can never confirm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_target: Option<String>,
     /// Confirms sending a stored secret to a host it isn't bound to (a
     /// `$secret` marker is bound to its owning saved request's host; an
     /// environment secret to the hosts of the workspace's human-authored saved
@@ -292,6 +319,11 @@ pub struct StartApiAutomationRunReq {
     pub stop_on_failure: bool,
     #[serde(default)]
     pub dataset: Vec<serde_json::Map<String, Value>>,
+    /// Message connections a person confirmed for this run: production ones
+    /// (and read-only Kafka clusters) refuse a step otherwise. Without them
+    /// the start answers `409 needs_confirm=message`; an agent can't confirm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirm_messages: Vec<Id>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,6 +398,9 @@ pub struct ApiOverviewRequest {
     pub auth_type: String,
     /// Whether execution uses an SSH connection.
     pub has_ssh: bool,
+    /// Whether the request itself goes through a Kubernetes cluster.
+    #[serde(default)]
+    pub has_k8s: bool,
     /// True when `extras.agent` is set (created/edited through an agent session).
     pub agent_authored: bool,
     /// Last saved timestamp.

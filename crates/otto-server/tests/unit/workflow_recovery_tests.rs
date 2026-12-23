@@ -551,6 +551,7 @@ async fn workflow_integration_nodes_use_actor_environment_and_auth() {
             name: "Workflow".into(),
             variables: json!({"endpoint":remote.uri(),"token":"test-token"}),
             secret_keys: vec![],
+            k8s_route: None,
         })
         .await
         .unwrap();

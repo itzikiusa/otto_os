@@ -84,12 +84,13 @@ pub async fn create_request(
     CurrentUser(user): CurrentUser,
     CurrentAuthContext(auth): CurrentAuthContext,
     headers: HeaderMap,
-    Json(req): Json<UpsertApiRequestReq>,
+    Json(mut req): Json<UpsertApiRequestReq>,
 ) -> ApiResult<Json<ApiRequest>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Editor).await?;
     if req.name.trim().is_empty() {
         return Err(Error::Invalid("request name must not be empty".into()).into());
     }
+    req.k8s_route = saved_route(req.k8s_route.take(), req.ssh_connection_id.as_ref())?;
     let mut extras = validate_extras(req.extras.clone())?;
     // Authorship by CREDENTIAL (header or token), not by header alone.
     let author = agent_author(&headers, &auth);
@@ -163,6 +164,7 @@ pub async fn update_request(
     } else {
         existing.workspace_id.clone()
     };
+    req.k8s_route = saved_route(req.k8s_route.take(), req.ssh_connection_id.as_ref())?;
     let incoming_extras = validate_extras(req.extras.clone())?;
     let mut extras = if req.extras.is_none() {
         existing.extras.clone()
@@ -288,6 +290,7 @@ pub(super) fn req_to_new(
         body: req.body,
         auth: normalize_json_object(req.auth),
         ssh_connection_id: req.ssh_connection_id,
+        k8s_route: req.k8s_route,
         extras,
         position,
     }

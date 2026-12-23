@@ -40,6 +40,7 @@ pub mod mcp_profiles;
 pub mod mcp_scope;
 pub mod mcp_servers;
 pub mod memory;
+pub mod message_connections;
 mod migrations;
 pub mod name_themes;
 pub mod notifications;
@@ -146,6 +147,9 @@ pub use mcp_control::{
 pub use mcp_profiles::{McpProfile, McpProfileFields, McpProfileRepo, FULL_PROFILE_ID};
 pub use mcp_servers::{McpServersRepo, NewMcpServer};
 pub use memory::{GovernedImport, MemoriesRepo};
+pub use message_connections::{
+    MessageConnectionFields, MessageConnectionRow, MessageConnectionsRepo,
+};
 pub use notifications::{NewNotice, NoticeAccess, NotificationsRepo};
 pub use personal_agent_delegations::{DelegationsRepo, NewDelegation, PersonalAgentDelegation};
 pub use personal_agents::{

@@ -396,7 +396,7 @@ pub const CHILD_MEMORY_CAP: u64 = 512 * 1024 * 1024;
 /// kill should the parent's timer not fire.
 const CHILD_CPU_SECS: u64 = SCRIPT_TIMEOUT.as_secs() + 5;
 /// Exit status of a child the memory watchdog stopped.
-const CHILD_EXIT_OOM: i32 = 86;
+pub const CHILD_EXIT_OOM: i32 = 86;
 
 static SCRIPT_HOST: OnceLock<PathBuf> = OnceLock::new();
 static SCRIPT_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SCRIPTS);
@@ -451,14 +451,14 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
-/// In the script child only: a thread that exits the process with
+/// In a helper child only: a thread that exits the process with
 /// [`CHILD_EXIT_OOM`] once its peak RSS passes `cap` (polled every 20 ms).
 /// boa has no heap bound and macOS does not enforce `RLIMIT_DATA` on `mmap`,
 /// so this is the bound that holds there; the parent reports the exit as a
 /// memory failure.
-fn spawn_memory_watchdog(cap: u64) {
+pub fn spawn_memory_watchdog(cap: u64) {
     let _ = std::thread::Builder::new()
-        .name("script-mem-watchdog".into())
+        .name("mem-watchdog".into())
         .spawn(move || loop {
             if peak_rss_bytes() > cap {
                 std::process::exit(CHILD_EXIT_OOM);
