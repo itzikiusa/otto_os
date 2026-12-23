@@ -309,17 +309,18 @@ async fn thread_flow_runtime_new_and_reuse_have_the_expected_native_threads() {
     .map(|role| (role, json!({"provider":"claude"})))
     .collect();
     for mode in ["new", "reuse"] {
+        // Said with each step: a thread that goes on is not sent the request again.
         let step = |key| {
             json!({"key":key,"title":key,"kind":"plan","enabled":true,
             "skippable":true,"delegate_to_ai":false,"multi_model":false,"budget_secs":20,
-            "description":""})
+            "description":"OTTO_FAKE: reply {\"summary\":\"settled by runtime\"}"})
         };
         let mut events = ctx.events.subscribe();
         let run = svc.start(ws.id.clone(), user.id.clone(), StartThreadFlowReq {
             cwd: ws.root_path.clone(),
             preset_id: "/feat".into(),
             root_session_id: None, title: Some("Runtime flow".into()), skills: vec![],
-            prompt: "Exercise the real runtime\nOTTO_FAKE: reply {\"summary\":\"settled by runtime\"}".into(),
+            prompt: "Exercise the real runtime".into(),
             external_links: vec![], instructions: String::new(),
             config_override: Some(json!({
                 "roles":roles,"session_mode":mode,"min_free_disk_gb":0,"max_ram_percent":100,
