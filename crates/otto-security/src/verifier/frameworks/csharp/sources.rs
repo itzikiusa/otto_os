@@ -87,6 +87,7 @@ const SOURCE_REQUEST_MEMBERS: &[&str] = &[
     "Url",
     "UrlReferrer",
     "UserAgent",
+    "ContentType",
     "Files",
     "ServerVariables",
     "InputStream",
@@ -163,6 +164,47 @@ pub(crate) fn is_cs_source_param(param_text: &str) -> bool {
         return !param_has_safe_type(after_last_attr);
     }
     param_has_source_type(after_last_attr)
+}
+
+/// Suffixes of types the container supplies, not the request.
+const SERVICE_TYPE_SUFFIXES: &[&str] = &[
+    "Service",
+    "Context",
+    "Manager",
+    "Factory",
+    "Repository",
+    "Logger",
+    "Provider",
+    "Client",
+    "Options",
+    "Handler",
+    "Validator",
+    "Mediator",
+    "Mapper",
+];
+
+/// True when an action binds this parameter from the request: `string name`, `LoginModel model`.
+pub(crate) fn is_cs_action_param(param_text: &str) -> bool {
+    if param_text.contains("Services]") || param_text.contains("Services(") {
+        return false;
+    }
+    let after_attrs = param_text.rsplit(']').next().unwrap_or(param_text);
+    // `string[] names`
+    let after_attrs = if after_attrs.trim().contains(' ') {
+        after_attrs
+    } else {
+        param_text
+    };
+    let Some(ty) = first_type_token(after_attrs) else {
+        return false;
+    };
+    let ty = ty.trim_end_matches('?');
+    let base = ty.split(['<', '[']).next().unwrap_or(ty);
+    let mut first = base.chars();
+    let interface = first.next() == Some('I') && first.next().is_some_and(char::is_uppercase);
+    !param_has_safe_type(after_attrs)
+        && !interface
+        && !SERVICE_TYPE_SUFFIXES.iter().any(|s| base.ends_with(s))
 }
 
 fn first_type_token(after_attrs: &str) -> Option<&str> {

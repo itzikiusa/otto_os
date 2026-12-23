@@ -652,6 +652,33 @@ to the project's folders; it follows runs and targets while the page is open.
 | .NET | Supported NuGet dependency files | Community C# rules |
 | Zig | Package manifests outside Trivy coverage | Focused runtime-safety check |
 
+When a scan includes tests, development dependencies count too, including those in
+pnpm lockfiles. Otto then also matches npm, pnpm, Yarn, Python, Rust and Go lockfiles
+against its own offline list of CVE records that name a package (`otto-advisories`).
+That list is a snapshot shipped with Otto, so it is as old as the installed version.
+For Go, `govulncheck` marks a vulnerable package that your build doesn't contain as
+unreachable. This holds for the build it checked, not for other platforms or build tags.
+
+Otto then reads the code around each source-code finding. It follows request input
+through calls, checks and helpers, and into other files where it can. It drops a
+finding it can prove safe. When a rule matched only the shape of a line, such as a file
+opened with a variable name, a checksum that uses MD5, or a cookie sent with an outgoing
+request, the finding becomes **low confidence** and says why. Low-confidence findings
+stay in the report and its exports. A second engine that follows the data to the same
+line brings the finding back to normal confidence.
+
+Findings in test files, and source rules that are wrong too often on real Go and JavaScript
+projects, are low confidence as well. For Go, a rule of another engine is shown by default only
+with a good record there, or when it covers a serious weakness such as SQL injection. A GitHub
+Action from another owner that is used by tag is shown once per project, at its first use;
+repeats, and GitHub's own actions, are low confidence. The report opens on **Actionable**; choose
+**All** to see everything.
+
+Expect wrong findings on real code. Review a finding before you change anything because
+of it. An empty report means that Otto found nothing, not that the code is safe: it
+doesn't look for every kind of weakness, and input that passes through a library,
+another service or stored data can be lost.
+
 Secret and infrastructure checks can report findings in any project. Trivy
 also provides the optional license check. The existing IDE dependency
 inspector gives you the manifest-level package and update view.
@@ -671,9 +698,17 @@ secret text and snippets before saving findings.
 
 Across projects Otto runs one scan at a time and waits for machine load and
 memory pressure to fall before starting and between scan steps. By default
-the engine runs at background priority with one worker, a sampled 1 GiB RSS limit and a
-180-second timeout per folder. Change the worker count, memory limit or timeout
-in project settings. Cancelling a scan stops the scanner's process group.
+the engine runs at background priority with a sampled 1 GiB RSS limit and a
+600-second time limit for each scanner run. Opengrep gets one worker for every four
+processor cores, up to four and as far as the memory limit allows (256 MiB each); the worker
+count in project settings is the minimum. If the workers together reach the memory limit,
+Opengrep runs once more with the configured count, and if that is still too much, without
+files over 64 KiB. Otto's own code checks read those files in any case. Change the worker count, memory limit or
+timeout in project settings. Cancelling a scan stops the scanner's process group.
+
+Opengrep leaves out minified and bundled JavaScript (files of 8 KiB or more that are almost
+entirely very long lines of code), because its rules run out of time there one after another.
+Otto's own code checks still read those files.
 
 Remote SSH project scans and Java archive scanning are outside the current
 coverage. Java archive scanning requires Trivy's separate Java index download.

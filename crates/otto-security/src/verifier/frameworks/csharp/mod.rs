@@ -27,8 +27,13 @@ mod web;
 use crate::verifier::eval::AbstractValue;
 use crate::verifier::frameworks::FrameworkSinkHit;
 
+pub(crate) use deser_xml_crypto::is_symmetric_cipher;
 pub(crate) use sanitizers::{cs_sanitizer_mask, is_cs_path_normalizer};
-pub(crate) use sources::{is_cs_source_call, is_cs_source_member, is_cs_source_param};
+pub(crate) use sources::{
+    is_cs_action_param, is_cs_source_call, is_cs_source_member, is_cs_source_param,
+};
+pub(crate) use sql_nosql::is_db_connection_type;
+pub(crate) use web::is_unencoded_control;
 
 /// Canonical registry of genuinely modeled C# / .NET frameworks and libraries.
 /// Every entry has active matcher logic (source, sink, safe exemption, or CWE-typed sanitizer).
@@ -299,6 +304,38 @@ const SINK_TOKENS: &[&str] = &[
     ".OrderBy(",
     "AsyncExpression",
     "NCalc",
+    // Property sinks and Razor / Web Forms output
+    "CommandText",
+    "ConnectionString",
+    "Connection(",
+    "Arguments",
+    "FileName",
+    "Filter",
+    "Location",
+    "location",
+    "Transfer(",
+    "WriteLiteral",
+    "WriteRaw",
+    "InnerHtml",
+    "Caption",
+    ".Text =",
+    ".Raw(",
+    "ToHtmlString",
+    "Secure",
+    "HttpOnly",
+    "RSA",
+    "DSACrypto",
+    "Aes",
+    "CreateEncryptor",
+    "CreateDecryptor",
+    "CompileAssembly",
+    "CreateInstance",
+    "Type.GetType",
+    "tring.Format(",
+    "ResourceReader(",
+    "StreamReader(",
+    "StreamWriter(",
+    "XmlTextReader(",
     // Process / Shell / FS / Archive
     "Process.Start",
     "ProcessStartInfo",
@@ -325,7 +362,7 @@ const SINK_TOKENS: &[&str] = &[
     "HttpClient",
     "WebClient",
     "WebRequest",
-    "HttpRequestMessage(",
+    "HttpRequestMessage",
     "RestService",
     "RestClient",
     "RestRequest",
@@ -382,7 +419,6 @@ const SINK_TOKENS: &[&str] = &[
     "DecryptEcb",
     "CipherMode.ECB",
     "MD4Digest",
-    "RipeMD160Digest",
     "Sha1Digest",
     "DesEngine",
     "DesEdeEngine",

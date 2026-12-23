@@ -131,7 +131,7 @@ pub(crate) fn py_framework_sanitizer_mask(
     func_txt: &str,
     mname: &str,
     imports: &HashSet<String>,
-) -> Option<u16> {
+) -> Option<u32> {
     const HTML_ESCAPE_MODS: &[&str] = &[
         "html",
         "markupsafe",

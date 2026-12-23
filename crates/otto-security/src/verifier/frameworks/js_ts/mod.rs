@@ -25,6 +25,7 @@ mod callee;
 mod sanitizers;
 mod sinks_data;
 mod sinks_extra;
+mod sinks_libs;
 mod sinks_web;
 mod sources;
 #[cfg(test)]
@@ -36,7 +37,11 @@ use callee::{method_or, Callee};
 
 pub(crate) use sanitizers::{is_jsts_path_normalizer, jsts_sanitizer_mask};
 pub(crate) use sinks_extra::has_nested_quantifier_redos;
-pub(crate) use sinks_web::{match_jsts_assignment_sink, match_jsts_html_attr_sink};
+pub(crate) use sinks_libs::{element_url_sink, jquery_url_sink, jsx_url_sink};
+pub(crate) use sinks_web::is_fixed_host_url_expr;
+pub(crate) use sinks_web::{
+    match_jsts_assignment_sink, match_jsts_html_attr_sink, sets_one_prototype,
+};
 pub(crate) use sources::{
     is_jsts_source_call, is_jsts_source_member, is_jsts_source_param,
     jsts_source_destructured_bindings,
@@ -236,6 +241,7 @@ pub(crate) fn match_jsts_sink(
     let c = Callee::parse(func_txt);
     let m = method_or(&c, mname);
     sinks_extra::command_sink(&c, m)
+        .filter(|_| !sinks_extra::is_fixed_program_with_arg_list(&c, m, args, raw_call_txt))
         .or_else(|| sinks_extra::code_sink(&c, m, raw_call_txt))
         .or_else(|| sinks_data::sql_sink(&c, m, raw_call_txt))
         .or_else(|| sinks_data::nosql_sink(&c, m, raw_call_txt))
@@ -247,6 +253,7 @@ pub(crate) fn match_jsts_sink(
         .or_else(|| sinks_extra::jwt_sink(&c, m, args, raw_call_txt))
         .or_else(|| sinks_extra::redos_sink(&c, m, args, raw_call_txt))
         .or_else(|| sinks_extra::misc_sink(&c, m, raw_call_txt))
+        .or_else(|| sinks_libs::library_sink(&c, m, args, raw_call_txt))
 }
 
 /// Fast prefilter: false only when `src` cannot contain any sink modeled in this catalog.
@@ -345,13 +352,18 @@ const JSTS_SINK_TOKENS: &[&str] = &[
     "move",
     "link",
     "download(",
-    "attachment(",
     "BUCKET",
     "bucket",
     "Bun.",
     "Deno.",
     // xss / DOM / browser
     ".send(",
+    "status(5",
+    "status: 5",
+    "SERVER_ERROR",
+    "ServerError",
+    "HttpException",
+    ", 500",
     "sendRaw",
     ".write(",
     ".end(",
@@ -431,6 +443,61 @@ const JSTS_SINK_TOKENS: &[&str] = &[
     "xpath",
     "evaluate",
     "parseXml",
+    // smaller libraries, AngularJS, URL attributes and filters
+    "rimraf",
+    "mkdirp",
+    "trustAs",
+    "$apply",
+    "$watch",
+    "$compile",
+    "$parse",
+    "$interpolate",
+    "_compile",
+    "openExternal",
+    "require(",
+    "WebView",
+    "$(",
+    "jQuery(",
+    "angular.element",
+    "createContextualFragment",
+    "SafeString",
+    "HTMLUnsafe",
+    "pipeStdout",
+    "pipeStderr",
+    "pipeAll",
+    "JSDOM",
+    "router.",
+    "render",
+    "where",
+    "distinct",
+    "pdf",
+    "screenshot",
+    "sendMail",
+    "Worker(",
+    "importScripts",
+    "makeDirectory",
+    ".mv(",
+    "href",
+    "$`",
+    "})`",
+    "text",
+    "exec",
+    "prepare",
+    "yaml",
+    "fromURL",
+    ".attr(",
+    ".href",
+    ".src",
+    ".action",
+    ".formaction",
+    ".data",
+    "replace(",
+    "window[",
+    "sql",
+    "QueryString",
+    "Statement",
+    "Expression",
+    "romisify",
 ];
 
 fn jsts_sink_ac() -> &'static aho_corasick::AhoCorasick {

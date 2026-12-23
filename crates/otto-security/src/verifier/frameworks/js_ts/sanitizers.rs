@@ -142,7 +142,7 @@ pub(crate) fn jsts_sanitizer_mask(
     func_txt: &str,
     mname: &str,
     imports: &HashSet<String>,
-) -> Option<u16> {
+) -> Option<u32> {
     let c = Callee::parse(func_txt);
     let m = method_or(&c, mname);
     let recv_l = c.recv_lower();

@@ -4,6 +4,7 @@
 //! Process configuration (`os.environ`, `os.getenv`, `sys.argv`, Django `settings`) is
 //! strictly excluded and never treated as attacker input.
 
+use super::super::super::eval::AbstractValue;
 use super::word_ends;
 
 /// Roots that are process configuration, never attacker input.
@@ -150,6 +151,77 @@ fn has_http_verb_arg(args: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Annotated source parameters
 // ---------------------------------------------------------------------------------------------
+
+/// Text of the decorator's first argument when it is one plain string on that line.
+fn route_text(line: &str) -> Option<&str> {
+    let args = line.split_once('(')?.1.trim_start();
+    let quote = args.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (text, rest) = args[1..].split_once(quote)?;
+    rest.trim_start().starts_with([',', ')']).then_some(text)
+}
+
+/// True when this Flask handler and every other one in the file has routes without parameters, so
+/// `request.path` can only be one of those texts. A blueprint can be mounted below a parameter.
+pub(crate) fn has_only_fixed_routes(dec_txt: &str, source: &str) -> bool {
+    let is_route = |l: &&str| l.starts_with('@') && is_py_route_decorator(l);
+    let fixed = |l: &str| route_text(l).is_some_and(|t| t.starts_with('/') && !t.contains('<'));
+    if source.contains("add_url_rule") || !source.lines().map(str::trim).filter(is_route).all(fixed)
+    {
+        return false;
+    }
+    dec_txt
+        .lines()
+        .map(str::trim)
+        .take_while(|l| !l.starts_with("def ") && !l.starts_with("async def "))
+        .filter(is_route)
+        .all(|l| {
+            let app = l[1..].split('.').next().unwrap_or("");
+            source.contains(&format!("{app} = Flask("))
+                || (app == "app" && !source.contains("app = ") && !source.contains("import app"))
+        })
+}
+
+/// What the client controls in a handler parameter: `<name>` and `{name}` parts of the route, and
+/// for FastAPI also query parameters.
+pub(crate) fn route_param_value(
+    header: &str,
+    name: &str,
+    param_txt: &str,
+    fastapi: bool,
+) -> AbstractValue {
+    if header.is_empty() {
+        return AbstractValue::Unknown;
+    }
+    let (left, default) = param_txt.split_once('=').unwrap_or((param_txt, ""));
+    let typ = left.split_once(':').map_or("", |(_, t)| t.trim());
+    let is_text = typ.is_empty()
+        || typ
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .all(|t| {
+                matches!(
+                    t,
+                    "str" | "Optional" | "None" | "Union" | "List" | "list" | "bytes" | "typing"
+                )
+            });
+    if !is_text || default.contains('(') {
+        return AbstractValue::Unknown;
+    }
+    let one_part = AbstractValue::Tainted.with_sanitized(crate::verifier::url_safety::ONE_SEGMENT);
+    if header.contains(&format!("<{name}>")) || header.contains(&format!("<string:{name}>")) {
+        return one_part;
+    }
+    if header.contains(&format!("<path:{name}>")) || header.contains(&format!("{{{name}:path}}")) {
+        return AbstractValue::Tainted;
+    }
+    if header.contains(&format!("{{{name}}}")) {
+        return one_part;
+    }
+    if fastapi && !typ.is_empty() {
+        return AbstractValue::Tainted;
+    }
+    AbstractValue::Unknown
+}
 
 const PARAM_MARKERS: &[&str] = &[
     "Query",
