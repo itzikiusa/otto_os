@@ -33,9 +33,10 @@ In Agents you can open a **Terminal** session or a **Thread** in a pane. A termi
 - Session names come from your naming theme (Settings → Session Names) when you leave the title blank.
 
 **Views**
-- **Tabs**: one tab per open session. Drag tabs to reorder; middle-click closes. Right-click a tab for Rename, Close others, Close to the right, Close all tabs, Reopen closed tab, Share…, Open in New Window (desktop app) and view switching.
-- **Split panes**: split any pane left/right/up/down, up to 15 panes. Drag any divider (arrow keys, `Home` and `End` also work on a focused divider). Drag a pane by its grip onto another pane's center to swap, or onto an edge to split beside it. Layout presets: Equal columns, Equal rows, One above two, One beside two, Grid (pane ⋯ menu or ⌘K). The layout is remembered per workspace.
-- **Tiled view**: every session in a grid. Up to 15 tiles are live at once; the rest show a light placeholder and only connect when you click **Click to attach**, so opening the grid doesn't wake every suspended agent. Drag tiles to reorder. **Free layout** turns the grid into split panes.
+- **One** shows a tab per open session. Drag tabs to reorder. **×** or a middle-click closes the view; the session keeps running. Right-click a tab for Rename, Close others, Close all tabs, Reopen closed tab, Share…, Open in New Window (desktop app) and **End session…**.
+- **Next that needs you**, beside One and Tiles, counts the sessions waiting for you, says which workspace the next one is in, and opens it.
+- **Split panes**: split any pane left/right/up/down, up to 15 panes. Drag any divider (arrow keys, `Home` and `End` also work on a focused divider). Drag a pane by its grip onto another pane's center to swap, or onto an edge to split beside it. Layout presets: Equal columns, Equal rows, One above two, One beside two, Grid (the page's ⋯ › **Arrange panes**, the pane ⋯ menu or ⌘K). The layout is remembered per workspace.
+- **Tiles**: every session in a grid, from every workspace when **All workspaces** is selected above the list. Point at a tile's header for Terminal or Chat and zoom; they are in its ⋯ too. Up to 15 tiles are live at once; the rest show a light placeholder and only connect when you click **Click to attach**, so opening the grid doesn't wake every suspended agent. Drag tiles to reorder. **Free layout**, in the page's ⋯, turns the grid into split panes.
 - A **Terminal** pane stays a terminal. To open a conversation alongside it, choose **New session** and select **Thread**.
 
 **Terminal**
@@ -59,14 +60,14 @@ In Agents you can open a **Terminal** session or a **Thread** in a pane. A termi
 - Sessions resume on open after a daemon restart. `claude`, `codex` and `agy` conversations resume when their conversation id was captured. A `shell` always comes back as a fresh shell, and an agent you started inside it is resumed with its own resume command.
 - Sessions you start here are never auto-suspended. Background sessions (workflows, reviews, channels…) are suspended after 5 idle minutes to free memory, and the pane header's details chip shows the countdown (hover it, or click it for the full details). **Pin (keep alive)** stops that.
 - **Restart session** respawns the process (resuming the conversation when possible). It's in the pane's ⋯ menu and, while an agent is running, in the sidebar row menu (for a stuck process). If the agent is mid-turn, Otto asks first.
-- Close a tab to only hide it (the session keeps running), **Archive** to stop it and keep its history, or **Delete** to remove it and its history (always confirmed). Closed tabs reopen with `⌘⇧T`.
-- Select many sessions in the sidebar to archive or delete them together. Archived sessions live in the Archived section, where you can restore them.
+- A **×** only closes a view: the session keeps running, and `⌘⇧T` reopens its tab. **End** in the pane header stops the session: archive it to keep its history, or delete it with its history.
+- Choose **Select sessions** in the list's filter menu to archive or delete many together. Archived sessions are under **History** at the bottom of the list, where you can restore them.
 
 **Around the session**
 - Pane ⋯ menu: Rename…, Additional directories…, Hand over to…, Attach issue…, Attach product story… (injects the refined story into the session), Canvas…, Pin, Archive, Delete.
 - Side panel (`⌘J`), beside the focused session: Git, Files, Notes, Activity (the agent's tool calls, commands, file edits and task progress, plus your own notes), Outputs (files, PRs, images and reports the agent produced, with previews), Canvas, Info, Browser and API.
 - **Share…** creates a link to watch (Viewer) or type in (Editor) a session, with an expiry, an optional label and an optional emailed one-time code.
-- Sidebar: search all sessions, filter to **Needs you**, show sessions from all workspaces, sort by recent or drag to a manual order, and see Slack and Telegram sessions in their own groups.
+- The list: search for a session, switch between **All workspaces** and the current one, and press **needs you** or **working** above it to see only those. Sessions sit under their workspace's heading and keep their place while agents work; the filter menu has recent activity, status, a manual order and **Select sessions**. Refresh, usage and adding a workspace are in the page's ⋯. **Slack and Telegram** and **History** are at the bottom.
 - **Update all CLIs** (`⌘U`) runs each provider's update command in a session.
 
 ## Keyboard shortcuts
@@ -77,7 +78,7 @@ In Agents you can open a **Terminal** session or a **Thread** in a pane. A termi
 | `⌘↵` | Start the session from anywhere in the **New session** sheet |
 | `←` `→` `↑` `↓` | Switch between available providers in **New session** (`Home` / `End` for first / last) |
 | `+` / `−` | One more / one less session for the selected provider card |
-| `⌘W` | Close tab (`⌃⇧W` in a browser tab) |
+| `⌘W` | End the session in front, after asking (`⌃⇧W` in a browser tab) |
 | `⌘⇧T` | Reopen closed tab |
 | `⌃Tab` / `⌃⇧Tab` | Next / previous tab |
 | `⌘]` / `⌘[` | Next / previous session |

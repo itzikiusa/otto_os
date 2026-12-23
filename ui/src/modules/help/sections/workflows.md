@@ -65,12 +65,13 @@ A workflow is a graph of steps you build once and run many times. Each step is a
 - **⋯** holds **Runs of this workflow**, **Optimize…**, **Triggers**, **Instructions** (standing rules every step follows, saved and versioned with the graph), **Versions** (every save is a snapshot; **Restore** any of them, **Show older** for more), **Validate**, **Rename…**, **Duplicate** and **Delete workflow…**.
 - **Validate** and **Save** list problems in one line above the canvas: duplicate ids, missing endpoints, cycles, unknown kinds, missing required settings, skills that aren't installed and bad expressions.
 - **Optimize…** drafts a faster version from rules (steps side by side, built-in steps for patterns Otto recognises), shows the time it expects to save from this workflow's own runs, what it checked and Before | After. Nothing changes until you choose **Apply as version N…**; the old version stays in Versions.
-- On a phone the editor is a read-only outline of the steps; tap one to change its settings in a sheet.
+- On a phone the editor is a read-only outline of the steps; tap one to change its settings in a sheet. **Save** is always in the header.
 
 **Running**
 - **Run…** opens a form built from the Start step's inputs (JSON is behind **Input as JSON**), shows what the run will post outside Otto and where the result goes. **Run again…** fills it from an earlier run.
-- **Runs** groups **Needs you**, **Running**, **Failed**, **Completed** and **Canceled**. Search or filter the queue. On desktop, select a run to review it alongside the list. On a phone, tap the row to open the run.
-- New workflow agent threads use **Full access** and can run commands and edit files without asking. Choose **Supervised** or **Auto-accept edits** in the step settings to restrict new threads. Continuing a thread keeps its permissions.
+- **Runs** groups **Needs you**, **Running**, **Failed**, **Finished** and **Canceled**. Each row has the workflow's name and one plain reason. Search the list, or use the filter button for a status or one workflow. On desktop, select a run to review it alongside the list: a failed step is open with its error and log, the steps that didn't run are folded, and **Open full run** has the timeline, notes and exports. On a phone, tap the row to open the run.
+- The **Workflows** tab says what starts each workflow and how its last run ended, with **Edit** and **Run** on the row.
+- New workflow agent threads use **Full access** and can run commands and edit files without asking. Choose **Asks before acting** or **Auto-accept edits** in the step settings to restrict new threads. Continuing a thread keeps its permissions.
 - The run page: one sentence that says what is happening now, a ring of the steps, the facts (who, where, the PR or ticket, which version), the steps in the order they ran with parallel steps grouped and reviewers as named rows.
 - A step opens its read-only **Conversation**, **Output**, **Log** and **Files**; a review step its **Summary** (**Open review**) and **Summarizer**; a reviewer its **Findings**. Step conversations are kept for a day after a run succeeds (a week after it fails), then a summary stays.
 - **Retry step** re-runs the failed step and what follows it; **Retry only this step** (⋯) just the step; **Skip this step** on a running step; **Stop run…** asks first.

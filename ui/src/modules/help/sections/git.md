@@ -14,8 +14,8 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 
 1. In **Git**, choose **Add repository** for your first repository. Choose **Local folder** for an existing checkout, **Browse remote** for an account's repositories or **Clone URL** for a repository address.
 2. To work with pull requests or push over HTTPS, choose **Settings → Git accounts → Add account**. Pick GitHub, Bitbucket or GitLab, enter your username and token, and use **Test connection** to check it.
-3. Open the repository and choose **History**. Select **WIP** in the commit graph to see your working changes.
-4. Review the included files and write a message or choose **Draft with agent**. For a local commit, choose **Commit only** or **Commit**. If you want to publish it too, check the destination before choosing **Commit and push**.
+3. Open the repository and choose **Changes** to see your working changes. The first row in **History** opens the same view.
+4. Review the included files and write a message or choose **Draft with agent**. The commit button names how many files go in and commits on this computer. To publish too, check the destination, then choose **Commit and push** from the arrow beside it. Otto remembers that choice for the repository.
 5. To propose a merge, choose **Pull requests → New pull request**. Check the source and target branches. **Draft message with agent** can fill in the title and description from your branch diff.
 
 ## Everything it can do
@@ -25,7 +25,7 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Add a repository three ways: a local folder, a clone from a URL (the clone folder is remembered), or **Browse remote** under an account's organisation, workspace or group.
 - Switch repositories by selecting a tab. Use **Open a repository** (+) to reopen a repository, add a local folder or clone another repository. On a phone, use the repository title menu or **More actions → Repository**.
 - To remove a repository, right-click its tab, or use its menu on the start page, and choose **Remove from Otto…**. This unregisters it from Otto. Your files stay on disk.
-- Each repository has **History**, **Pull requests** and **Review**. **Resolve conflicts** appears during a conflict. **Focus** brings together work across repositories.
+- Each repository has **Changes**, **History**, **Pull requests** and **Review**. **Resolve conflicts** appears during a conflict. **Focus** brings together work across repositories.
 - **More actions → Auto-fetch** toggles background refresh. Even when paused, opening a repository can trigger a fetch. Fetch leaves the working tree alone.
 - **Remotes**: list, add, change the URL of, and remove remotes.
 - In **Recovery tools**, browse earlier HEAD positions and create a recovery branch, plan an interactive rebase (pick, squash into previous, edit, reorder), or run a bisect. During a bisect, mark each revision **Works (good)**, **Broken (bad)** or **Can’t test (skip)**.
@@ -37,18 +37,22 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Right-click a commit, branch, tag or stash for actions: check out, create a branch or tag here, cherry-pick, revert, merge into, rebase onto, pull, delete local or remote, push or delete a tag, apply or drop a stash, copy SHA or message, start a GitFlow feature, release or hotfix branch, update submodules, and create a pull request.
 - Set a branch as the cleanup base to mark merged branches as safe to delete.
 - Linked worktrees are shown in their own **Worktrees** section. Opening one opens it as its own tab, instead of checking out the branch.
-- **History** and **Blame** for any file, from the ⋯ menu on a diff's file header. History follows renames.
+- **History** and **Blame** for any file, from the ⋯ above a diff. History follows renames.
 
-**Working tree (WIP panel)**
-- Stage, unstage or discard a file, a whole folder, or a whole section.
-- Stage, unstage or discard a single hunk. Select lines in the gutter (shift-click for a range) to stage only those lines.
+**Changes**
+- Check a file to include it. Point at its row for **Discard**, or right-click it (touch and hold on a phone) for every action.
+- **Commit options** also has **Include all**, **Leave all out**, **Group by folder** and the actions that discard many files at once.
+- Above the diff, choose **Unified** or **Side by side**. **Find in diff** (⌘F), wrapping, whitespace, History, Blame and **Pick hunks** are in its ⋯.
+- Each part of a diff names its lines. Choose **Leave this part out** to keep it out of the commit or **Include this part** to add it. **Discard this part** removes the edit. Select lines in the gutter (shift-click for a range) to stage only those lines.
 - Every discard asks first. Discarding a hunk keeps a backup in Recovery for 30 days.
 - **Commit options** includes **Amend the last commit** and **Sign this commit**. **Draft with agent** streams the message into the editor. Each branch keeps its own draft.
 - Choose **Commit options → Review files first** to review one diff at a time. Choose **Done** to return to the commit editor.
+- If leaving a part out fails, Otto puts the staging back as it was and shows the error.
+- After you choose **Commit and push**, the button reads, for example, **Commit 2 files and push**. Choose **Commit only** from its arrow to stop pushing.
 - The shortcut hint shows whether ⌘ Enter or Ctrl Enter will also push. If the reviewed commit or destination changed, review the updated target before retrying.
 - If a commit fails, choose **View report** beside **Commit failed** for the full output. **Back to draft** returns to your message. If you already switched away, look for a notification and return to the original branch.
-- On a branch with no upstream, choose **Publish** to push it for the first time. After that, use **Push**. Check the destination before sending your commits.
-- Use **Pull options** to choose fast-forward only, merge or rebase. **Stash** sets changes aside and **Pop** restores the newest stash. Look in **More actions** for commands that don't fit in the toolbar.
+- The sync button names the next step: **Publish** for a branch with no upstream, **Pull** with the number of incoming commits, **Push** with the number of outgoing ones, or **Fetch**. Check the destination before sending your commits.
+- Use the arrow beside it (**Sync options**) for the other sync actions, and to choose fast-forward only, merge or rebase for a pull. **Stash** sets changes aside; its arrow restores the newest stash or lists them all. Look in **More actions** for commands that don't fit in the toolbar.
 - When a dirty working tree blocks a pull or a branch switch, Otto offers to stash, retry and restore your changes.
 
 **Conflicts**
@@ -58,6 +62,7 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Merge preview checks whether a merge would conflict without changing anything.
 
 **Pull requests**
+- Pull requests open as a table with each one's checks, review state and next step: **Review**, **See failure** or **Merge…**. Select a row to open it, and **All pull requests** to go back.
 - Filter the list by open, merged, declined or all.
 - Creating a pull request pushes the branch first. In **New pull request**, you can choose **Draft message with agent**, **Open as draft** (remembered per repository) and reviewers from the provider's members.
 - The PR page opens with **Conversation**, **Commits** and **Files**. The **AI review** tab appears when you open it from the details pane. You can comment, approve, request changes, decline, edit the title and description, and see CI checks.
@@ -72,9 +77,9 @@ Git is where you work with repositories without leaving Otto. You can stage and 
 - Each lens runs as a real agent session on each provider you choose (claude, codex, agy). **Open** shows its terminal; **Stop** and **Retry** act on one agent. A summarizer merges and ranks the findings.
 - **Configure** edits the review agents: add a lens from your installed review skills or a preset, choose providers and a model, edit the instructions, and save your own presets. The same agents run local reviews.
 - PR mode: **Approve** posts a finding as a PR comment; **Decline** discards it. A merge-readiness banner counts the blockers.
-- Local mode: select findings and choose **Send to agent** to start a fix session.
-- The findings board tracks each finding across runs: **Ask agent to fix**, **Verify resolved**, **Convert to Jira**, **Mark false positive**, **Require human approval**, **Add to repo rule**, **Add regression test**, plus **Accept**, **Waive**, **Approve** and **Reject** in the ⋯ menu.
-- Earlier runs stay under **Past reviews**.
+- Local mode: each finding is listed once. Select some and choose **Send to agent** to start one fix session for them. With none selected, every open finding is sent.
+- The findings board tracks each finding across runs. **Dismiss** records why it is not a problem, and **Fix with agent** starts a fix. **Verify resolved**, **Convert to issue**, **Require human approval**, **Add to repo rules**, **Add regression test**, **Accept** and **Waive** are in the ⋯ menu.
+- A finished local review says which branch it was compared against. Earlier runs stay under **Past reviews**.
 
 **Focus**
 - **Focus** shows your pull requests across all repositories (all open, or opened by you) and your Jira work, with a quick view of each issue.

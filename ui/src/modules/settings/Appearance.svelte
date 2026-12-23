@@ -481,14 +481,15 @@
       </div>
     </div>
     <div class="appearance-row">
-      <h3 class="section-title">Closing a session tab</h3>
+      <h3 class="section-title">Ending a session</h3>
       <p class="hint-line">
-        Closing a tab (×, ⌘W, sidebar ×) ends the session — the same as Archive or Delete from its
-        menu. Choose what happens, or be asked each time. A remembered choice applies without asking —
-        "Always delete" also skips the confirm on a session’s Delete command. Closing or deleting
-        several sessions at once still asks once, naming the count.
+        End (in the pane header, a session’s menu or ⌘W) stops the session — the same as Archive or
+        Delete from its menu. A tab’s × only closes the view. Choose what happens, or be asked each
+        time. A remembered choice applies without asking — "Always delete" also skips the confirm on
+        a session’s Delete command. Ending or deleting several sessions at once still asks once,
+        naming the count.
       </p>
-      <div class="radio-col" role="radiogroup" aria-label="When closing a session tab">
+      <div class="radio-col" role="radiogroup" aria-label="When ending a session">
         <label class="switch-row">
           <input type="radio" name="close-tab-pref" checked={ui.closeTabPref === ''} onchange={() => ui.setCloseTabPref('')} />
           <span>Ask every time (Archive / Delete)</span>
@@ -546,7 +547,6 @@
   }
   .appearance-row .toggle-block > :global(* + *) { border-block-start: 1px solid var(--separator); }
   .appearance-row .segmented { flex-wrap: wrap; }
-  .appearance-row .segmented > button.active { background: var(--accent-soft); color: var(--accent-text); }
   @media (min-width: 641px) {
     .inline-setting {
       display: grid;

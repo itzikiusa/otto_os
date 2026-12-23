@@ -14,7 +14,7 @@ This page covers the first run and the shape of the window. Every other section 
 
 ## Getting started
 
-To find a page, choose **More** in the sidebar or press `⌘K` and type its name.
+To find a page, open its section in the sidebar (and **More** inside it) or press `⌘K` and type its name.
 On a phone, start with **Menu** at the bottom of the screen.
 
 1. **Set the root password.** On first launch a setup wizard asks for a root password (at least 10 characters) and an optional display name. The root account manages users, workspaces and daemon settings.
@@ -35,8 +35,8 @@ On a phone, start with **Menu** at the bottom of the screen.
 ## Everything it can do
 
 **The window**
-- **Sidebar**: frequently used modules appear first. Expand **More** to see the others. Press `⌘1` to show or hide the sidebar. Reorder or hide items in **Settings → Appearance → Sidebar**, or use **Customize sidebar** at the bottom of the expanded sidebar.
-- **Tab bar**: your open sessions and connections. Right-click a tab to close others, close to the right, reopen a closed tab, share a session, open it in a new window, or switch between the tabbed and tiled views.
+- **Sidebar**: pages stand in sections, and the ones you haven't used lately fold under **More** inside each section. Drag a page to the top, or right-click it and choose **Add to Favorites**: favorites stay open on top, and every other section becomes one line that says what is inside. Click the line to open it in place. Drag a favorite down among the other pages to take it out. A row says one live fact, such as **3** waiting on you, **1 working** or **8% left**. Press `⌘1` to show or hide the sidebar. Reorder or hide items in **Settings → Appearance → Sidebar**, or use **Customize sidebar** at the bottom of the expanded sidebar.
+- **Tab bar**: your open sessions and connections. **×** closes a tab's view and leaves its session running. Right-click a tab to close others, reopen a closed tab, share a session, open it in a new window or end it. **One** and **Tiles** switch between tabs and a grid.
 - **Side panel**: an icon rail on the right of every page. Click an icon to open that tab (Git, Files, Notes, Browser, API; beside an agent session also Activity, Outputs, Canvas and Info); click it again to fold back to the rail. In a session, Git and Files follow the session's folder; elsewhere they use the workspace folder, and the folder bar picks another. Press `⌘J` to toggle it. Drag its edge to resize it; double-click the edge to reset.
 - **Status bar**: working agents, the network listener state, the current branch and a clock. The floating bar docks here as a small **Ask Otto** chip.
 - **Floating bar**: the "Type or speak…" pill at the bottom of the window. It's the command bar and Ask Otto in one. See [Command bar](#/walkthroughs/command-bar).
@@ -45,7 +45,7 @@ On a phone, start with **Menu** at the bottom of the screen.
 - A workspace groups sessions, repositories and connections around a folder. Switch workspaces from the sidebar or with ⌘K → "Switch to workspace …". Add one with ⌘K → "New workspace…", or **File → New Workspace…**.
 - New sessions can also run with **No workspace**. They start in your home folder and are listed under "No workspace" in the sidebar.
 - Closing the window or reloading the UI leaves the daemon running. If an agent exits, check its session status before resuming.
-- Choose what closing a tab does in **Settings → Appearance → Closing a session tab**: ask every time, always archive (resumable later) or always delete.
+- Choose what ending a session does in **Settings → Appearance → Ending a session**: ask every time, always archive (resumable later) or always delete.
 
 **Moving around**
 - Press `⌘K` and search for a command such as **Go to IDE**. You can also find modules hidden from your sidebar.
@@ -78,7 +78,7 @@ The full list is in [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts).
 ## Tips and limits
 
 - The daemon listens on `127.0.0.1:7700`, so only your Mac can reach it by default. Reaching Otto from a phone or another computer is opt-in. See [Phone and remote](#/walkthroughs/phone-and-remote).
-- If a module is missing from the sidebar, check **More** or look it up with `⌘K`. If you still cannot open it, ask your workspace admin which features your role can use.
+- If a module is missing from the sidebar, open its section and **More** inside it, or look it up with `⌘K`. If you still cannot open it, ask your workspace admin which features your role can use.
 - Otto starts agent CLIs for you but doesn't install them. Install `claude`, `codex` or another CLI yourself, then press ⌘U to update every installed CLI in one go later.
 - Settings under Appearance are saved per device, so your phone and your Mac can look different.
 - Tokens and passwords are stored in the macOS Keychain, never in Otto's database.

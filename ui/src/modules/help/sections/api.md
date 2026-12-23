@@ -23,15 +23,15 @@ Everything is scoped to the current workspace: collections, requests, environmen
 3. Type a URL, or paste a whole `curl …` command into the URL field (it is imported automatically).
 4. Press **Send** or ⌘↵. The response appears in the pane below.
 5. Press **Save** (⌘S). A new request asks for a name and where to save it: any collection or folder, **No collection**, or a new collection.
-6. To use variables, open **Environment ▾** in the page header → **New environment…**, add `base_url` and friends, then write `{{base_url}}/users` in the URL.
+6. To use variables, open the environment button beside the page title → **New environment…**, add `base_url` and friends, then write `{{base_url}}/users` in the URL.
 
 ## Everything it can do
 
 **Layout**
-- Page header: **Environment ▾** (always visible), **Import…**, **Sync with Git…** and **New request**.
-- Left pane with three views: **Collections**, **Automations** and **History**. The choice is remembered on this device.
+- Page header: the environment button beside the title, **New request**, and ⋯ with **Automations**, **Import…**, **Sync with Git…** and **Customize view**, which pins any of them to the toolbar.
+- Left pane with three views: **Requests**, **Automations** and **History**. The choice is remembered on this device.
 - Main area: request tabs, each with the editor above the response. Environments and an open automation appear as an extra tab.
-- Tabs show the method, the name (or `METHOD /path`) and a dot while there are unsaved changes. Open tabs survive an app restart on this device.
+- Tabs show the method, the name (or `METHOD /path`) and a dot while there are unsaved changes. Double-click a tab to rename the request. Where it is saved, **Save** and its ⋯ sit at the end of the tabs. Open tabs survive an app restart on this device.
 - Drag the dividers to resize the sidebar and the editor/response split; double-click a divider to reset it.
 - On a phone, the list and the editor are two screens with a back button.
 - The same editor also lives in the Side panel's **API** tab (on every page except this one), sharing the same draft as the page.
@@ -51,20 +51,22 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - **Settings** — timeout (empty means 60 seconds), follow redirects (up to 10), verify TLS certificates, and **Send through** an SSH tunnel from your Connections for IP-restricted APIs. The **Allow private addresses** workspace switch lives here too.
 
 **Variables**
-- Under the URL, every `{{variable}}` the request uses is listed with what it resolves to: a value, *secret*, *generated* or *not set*. Unset variables are highlighted and sent as typed.
+- A `{{variable}}` in the URL is green when it has a value and amber when it doesn't. Hover it to see the value and where it comes from.
+- When a variable has no value, a line under the URL lets you type one and choose **Set**. It goes into the active environment, or into this session if there is none. Unset variables are sent as typed.
+- ⋯ next to Save → **Variables used** lists all of them (a value, *secret*, *generated* or *not set*), with copy, override and edit for each.
 - Built-in generated values: `{{$guid}}` / `{{$randomUUID}}`, `{{$timestamp}}`, `{{$isoTimestamp}}` and `{{$randomInt}}` (0–999).
 - **Session variables…** (⋯ menu) are temporary values that override the environment and are cleared when Otto restarts. Scripts set them with `pm.environment.set()`.
 
 **Environments**
-- Switch the active one from **Environment ▾**, or open **Manage environments…** to edit them in the main area.
+- Switch the active one from the environment button beside the title, choose **Look inside** to see its values without leaving the request, or open **Manage environments…** to edit them in the main area.
 - A variables table with a **Secret** toggle per row. Secret values move to the macOS Keychain on save and show masked afterwards.
 - ⋯ on an environment: **Rename…**, **Secure plaintext secrets…** (moves every plaintext credential in the workspace into the Keychain) and **Delete…**.
 
 **Response viewer**
-- Status, time and size chips, plus **Copy** for the body as shown.
-- **Body** in **Pretty**, **Raw**, **Tree** and **Preview**. Pretty takes a JSONPath filter such as `$.data[0].id`; Tree has **Find a key or value**, and right-click on a node copies its JSONPath or value. Preview renders HTML in a sandboxed frame and shows images.
-- **Headers**, **Cookies** (when the response set any), **Timeline** (request, waiting, redirects, download) and **Tests** (passed/failed plus the script console).
-- ⋯ menu: **Add to Docs as example**, **Download response…** and **Send to an agent…**.
+- Status, time and size, plus **Copy** for the body as shown.
+- **Body** with one menu for **Pretty**, **Raw**, **Tree**, **Preview** and **Wrap lines**. The magnifier beside it opens the search field. Pretty takes a JSONPath filter such as `$.data[0].id`; Tree has **Find a key or value**, and right-click on a node copies its JSONPath or value. Preview renders HTML in a sandboxed frame and shows images.
+- **Headers**, **Cookies** (when the response set any), **Timeline** (request, waiting, redirects, download), **Tests** (passed/failed plus the script console) and **Diff** (against a pinned response or the previous send).
+- ⋯ menu: **Pin as baseline**, **Add to Docs as example**, **Download response…** and **Send to an agent…**.
 - A failed send explains what happened. A blocked private address offers **Allow private addresses…**; a timeout links to the Settings tab.
 
 **SSE and WebSocket connections**
@@ -75,9 +77,10 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - Up to four streams can be connecting or connected at once. Starting a fifth disconnects the oldest. Closing a tab ends its stream. Switching workspaces closes all streams. The console displays the latest 500 messages.
 
 **Request menu (⋯ next to Save)**
-- Duplicate, Save as a copy…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Session variables…, Cookie jar… and Delete request….
+- Rename…, Duplicate, Save as a copy…, Move to…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Variables used, Session variables…, Cookie jar… and Delete request….
 
 **Collections**
+- Each request takes one line; hover it for the full address. The filter button beside **Find** shows one method only.
 - Search requests, create collections and nested folders, and right-click (or ⋯) for **New request here**, **New folder…**, **Export as OpenAPI**, **Rename…** and **Delete…**. Deleting a collection keeps its requests as **Ungrouped**.
 
 **Import and Git sync**
@@ -124,12 +127,12 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - Interactive scripts run in a sandboxed worker for up to 5 seconds. They are not a security sandbox; only run scripts you trust.
 - Automation datasets are limited to 1 MiB and 1,000 requests per run.
 - History keeps response bodies. Set a retention limit if you call APIs that return sensitive data.
-- Unset `{{variables}}` are sent literally. Check the variables line before you send.
+- Unset `{{variables}}` are sent literally. Check for amber in the URL and the line under it before you send.
 
 ## Related
 
 - [Connections](#/walkthroughs/connections)
 - [Git](#/walkthroughs/git)
 - [Agents](#/walkthroughs/agents)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)

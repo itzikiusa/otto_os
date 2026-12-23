@@ -3,14 +3,14 @@ id: connections
 title: Connections
 group: Infrastructure
 route: connections
-summary: One tree for every saved SSH host, database, Kafka cluster and custom CLI, and the place you open them.
+summary: One list for every saved SSH host, database, Kafka cluster and custom CLI, and the place you open them.
 ---
 
 ## What it's for
 
 Connections is the hub for everything Otto can reach on your behalf. SSH
 hosts, MySQL, PostgreSQL, Redis, MongoDB and ClickHouse databases, Kafka
-clusters and custom command-line tools all live in one shared, foldered tree.
+clusters and custom command-line tools all live in one shared list with folders.
 Define a host, its credentials and its SSH tunnel once, and the same profile
 feeds a terminal session, the [Database Explorer](#/walkthroughs/database) and
 the [Message Brokers](#/walkthroughs/brokers) viewer.
@@ -21,12 +21,14 @@ Opening a row takes you to the right tool:
 - **SSH and custom profiles** open a live terminal as a tab on this page.
 - **Kafka clusters** open the cluster viewer as a tab on this page.
 
+**All | Open** in the header moves between the list and what you have open.
+
 Database Explorer and Message Brokers have no sidebar entries of their own.
 You reach them from here, and the sidebar keeps Connections highlighted.
 
 ## Getting started
 
-1. Choose a workspace and open **Connections** in the sidebar. Only the owner can create connections.
+1. Choose a workspace and open **Connections** in the sidebar. Only the owner can create connections, except Kafka clusters.
 2. Choose **New connection**. On the empty page this opens the setup dialog directly. In the header menu, choose **Database…**, **SSH host…** or **Custom CLI…**.
 3. If you see the kind picker, choose a kind such as **MySQL** or **PostgreSQL**, or use **Paste a connection URI** and choose **Continue**.
 4. Enter a name, choose an **Environment** (`dev`, `staging` or `prod`) and fill in the fields for your connection. Check the kind before saving. You can’t change it later.
@@ -42,17 +44,18 @@ For Kafka, choose **Add a Kafka cluster** on the empty page or **New connection 
 
 - Type a name, host, kind, environment or section path in **Search connections**. Use ↑ and ↓ to highlight a match. Check the target below the search field before pressing Enter to open it.
 - On a phone or tablet, tap **Details** on the highlighted search result to inspect it without connecting. With a keyboard, move from the search field to **Details** with Tab, then press Enter. Closing the sheet keeps your place in the list.
-- Use **Filter** to narrow the list by kind or section. Clear a filter with the × on its chip. If nothing matches, **Clear** resets both the search and filters.
+- Pick an environment beside the search field. Use **More filters** next to it to narrow the list by kind or section. Clear a filter with the × on its chip. If nothing matches, **Clear** resets both the search and filters.
 - Choose **Pin** in the details pane or **⋯ → Pin to top** on a row. Pinning a profile affects the shared list. Pinning a Kafka cluster applies to this device.
 - Choose **New connection → New section…**. In a section's **⋯** menu, choose **Add sub-section…**, **Rename…** or **Move into**. Choose **Top level** to move a nested section out of its parent.
 - In a profile or cluster's **⋯** menu, choose **Move to section** and pick a destination. **Ungrouped** takes it out of its current section.
+- You can also drag a section's heading, or a Kafka cluster's row, onto another section. Drop it on **Ungrouped** to move it back out. **Open now** and **Pinned** take no drops.
 - **Delete…** on a section removes its sub-sections too. Their connections move to **Ungrouped**.
 
 ### Opening things
 
 - Click or tap a row once to open it. Use its info button to inspect the target and last check without connecting.
-- Pinned targets come first, followed by recent connections. Choose **Sort by name** to return recent items to their folders. Press `/` to search, ↑ or ↓ to select and Enter to open.
-- Use **All connections** to return from the workbench. Under **Open sessions**, choose a session to resume it. **Current** marks the active target. **Draft** means a query differs from its saved or last run text. The highlighted search result can be a different profile.
+- **Open now** comes first, then **Pinned**, then your folders. Each connection is listed once. A row says when you last used it, how long it has been connected, or why its last test failed. For a list by last use, choose **More filters → Sort by → Last used**. Press `/` to search, ↑ or ↓ to select and Enter to open.
+- Use **All connections** to return from the workbench. Use the search button beside **Open** to list **Open sessions**, then choose a session to resume it. **Current** marks the active target. **Draft** means a query differs from its saved or last run text. The highlighted search result can be a different profile.
 - **Tabs.** Database connections, Kafka clusters and terminals share one tab
   strip. A tab shows its folder name, a spinner while connecting and a red dot
   if the connection failed.
@@ -65,8 +68,7 @@ For Kafka, choose **Add a Kafka cluster** on the empty page or **New connection 
   - For a database, choose **Open** for the workbench or **Open beside agents (split)** to work alongside an agent. The desktop app also offers **Open in New Window**.
   - For SSH, choose **Open terminal** or **Browse files (SFTP)**.
   - Manage profiles with **Edit**, **Duplicate without password**, **Move to section**, **Access…** or **Delete…**.
-- **Right-click a Kafka row** for **Open**, **Open in Message Brokers page**,
-  **Edit…** and **Remove…**.
+- **Right-click a Kafka row** for **Open**, **Show details**, **Test**, **Edit…**, **Move to section** and **Remove…**.
 
 ### The connection form
 
@@ -154,7 +156,8 @@ keys.
 
 - **Who can do what.** Connections appears when you have the Connections or
   Database feature.
-- Only the owner (root) can create or import connections, test unsaved settings or
+- Editors can add Kafka clusters and sections.
+- Only the owner (root) can create or import other connections, test unsaved settings or
   change credentials, host settings and environment. Users granted
   configure access can still rename a profile or move it between folders.
 - Opening an SSH or custom terminal needs the connection's `shell` access.
@@ -188,5 +191,5 @@ keys.
 - [Message Brokers](#/walkthroughs/brokers)
 - [Agents](#/walkthroughs/agents)
 - [Settings](#/walkthroughs/settings)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)

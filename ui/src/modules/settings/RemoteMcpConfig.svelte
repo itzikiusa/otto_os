@@ -37,7 +37,7 @@
 
 <script lang="ts">
   import { daemonStatus } from './daemonStatus.svelte';
-  import { mcpApi } from '../../lib/api/mcp';
+  import { mcpApi } from '../../lib/api/mcpConfig';
   import { ws, SCRATCH_WORKSPACE_ID } from '../../lib/stores/workspace.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { toasts } from '../../lib/toast.svelte';
@@ -81,7 +81,7 @@
       client = 'claude';
       target = '';
     } catch {
-      error = 'Couldn’t enable remote MCP. Check MCP → External servers for an existing entry and verify secret storage before retrying.';
+      error = 'Couldn’t enable remote MCP. Check MCP → Connections for an existing entry and verify secret storage before retrying.';
     } finally {
       saving = false;
     }
@@ -120,7 +120,7 @@
               </select>
             </label>
             <p>New sessions in this workspace can run this direct MCP server. The remote Mac enforces permissions and approvals. Local MCP policies do not apply.</p>
-            <p>On the remote Mac, open <strong>MCP → Tools</strong>. Turn on <strong>Let external clients use these tools</strong>, then choose <strong>Connect an external client → New token</strong>. Limit access to the tools this workspace needs.</p>
+            <p>On the remote Mac, open <strong>MCP → Access</strong>. Under <strong>Outside clients</strong>, turn on <strong>Let external clients use these tools</strong>, then open <strong>MCP → Connections → Connect a client → New token</strong>. Limit access to the tools this workspace needs.</p>
             <label>
               Remote MCP token
               <input type="password" class="input" aria-label="Remote MCP token" autocomplete="off" spellcheck="false" disabled={saving || !workspace} bind:value={secret} />
@@ -128,7 +128,7 @@
             {#if daemonStatus.secretsUnencrypted}
               <p class="warning">This Mac stores secrets in plaintext. Turn on encryption in Trust &amp; safety before saving a token.</p>
             {/if}
-            <p>Otto saves the token in this Mac’s secret store. Manage it in MCP → External servers. Forgetting this computer leaves the workspace server enabled.</p>
+            <p>Otto saves the token in this Mac’s secret store. Manage it in MCP → Connections. Forgetting this computer leaves the workspace server enabled.</p>
             <p class="error" role="alert">{error}</p>
           {:else}
             <p>Create a workspace before attaching a remote server. You can also select a standalone client above.</p>
@@ -149,7 +149,7 @@
               <button class="btn small" type="button" onclick={() => void copyWithToast(zsh, 'zsh command')}>Copy zsh command</button>
             </div>
           </li>
-          <li>On the remote Mac, open <strong>MCP → Tools</strong>. Turn on <strong>Let external clients use these tools</strong>, then choose <strong>Connect an external client → New token</strong>. Grant only the tools you need.</li>
+          <li>On the remote Mac, open <strong>MCP → Access</strong>. Under <strong>Outside clients</strong>, turn on <strong>Let external clients use these tools</strong>, then open <strong>MCP → Connections → Connect a client → New token</strong>. Grant only the tools you need.</li>
           <li>Paste the token at the Terminal prompt and press Return. Start <code dir="ltr">{client}</code> from that shell and check <code dir="ltr">/mcp</code>.</li>
         </ol>
         <pre dir="ltr">{config}</pre>

@@ -45,13 +45,13 @@ You can also press `?` anywhere outside a text field to open the shortcut sheet 
 | `⌘⇧←` / `⌘⇧→` | Go back / forward through the pages you visited (not while typing in a field) |
 | `⌘\` | Open or close the side-by-side pane |
 | `⌥-click` | On a sidebar item: open it side by side |
-| `⌥↑` / `⌥↓` | In the sidebar: move a Favorite up / down (any row while customizing) |
+| `⌥↑` / `⌥↓` | In the sidebar or its collapsed rail: move a Favorite up / down (any row while customizing) |
 | `⌘F` | Find: in the focused terminal or query editor, else in the active session's terminal, otherwise on the page |
 | `⌘⇧R` | Reload the UI. Sessions keep running in the daemon |
 | `⌘U` / `⌘⇧U` | Update all installed agent CLIs (asks first; not in a text field) |
 | `⌘⇧S` | Take a snip: capture a screen region and annotate it |
 | `⌘⇧B` | Broadcast a message to your sessions |
-| `⌘⇧A` | Open the cross-workspace triage bar (approvals and waiting sessions) |
+| `⌘⇧A` | Open the cross-workspace triage bar (approvals, waiting sessions and workflow runs) |
 
 **Command bar**
 

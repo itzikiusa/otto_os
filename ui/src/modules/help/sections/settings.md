@@ -57,7 +57,7 @@ the explanation of how to switch themes.
 - Floating bar mode: Auto, Always full, Docked or Hidden (Hidden makes ⌘K open
   the command palette sheet instead). Desktop window only.
 - **Isolate sessions to this device** — show only sessions started here.
-- What closing a session tab does: ask every time, always archive, or always
+- What ending a session does: ask every time, always archive, or always
   delete.
 - Database Explorer auto-vertical: per engine (MongoDB, MySQL, PostgreSQL,
   ClickHouse, Redis), open results in the Vertical view when they have more than
@@ -118,8 +118,8 @@ the explanation of how to switch themes.
 - Slack, Telegram and inbound webhook integrations for the current workspace.
   Tokens and webhook keys are stored in the Keychain.
 
-**MCP Servers** — moved to [MCP Control Plane](#/walkthroughs/mcp)
-- Every MCP server now lives on the MCP Control Plane's Servers page, native
+**MCP Servers** — moved to [MCP](#/walkthroughs/mcp)
+- Every MCP server now lives on MCP's Servers page, native
   (written into `.mcp.json` for the agent CLI, not governed) or governed
   (through Otto's gateway). The old Settings link opens it there; the
   Connections MCP switch is "Give sessions … Otto's read-only tools" on its Tools page.
@@ -297,6 +297,6 @@ Global shortcuts are listed in [Keyboard shortcuts](#/walkthroughs/keyboard-shor
 - [Plugins](#/walkthroughs/plugins)
 - [Snipping tool](#/walkthroughs/snip)
 - [Browser](#/walkthroughs/browser)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Insights](#/walkthroughs/insights)
 - [Database Explorer](#/walkthroughs/database)
