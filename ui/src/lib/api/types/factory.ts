@@ -466,6 +466,8 @@ export interface FactoryPreviewLimits {
   verify_fix_rounds: number;
   run_budget_secs: number | null;
   run_budget_tokens: number | null;
+  /** How long the run is expected to work; null when a time budget is set. */
+  expected_secs?: number | null;
   max_total_tokens: number | null;
   reasons: string[];
 }

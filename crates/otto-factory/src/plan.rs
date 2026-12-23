@@ -330,6 +330,7 @@ impl Factory {
             verify_fix_rounds: config.verify_fix_rounds,
             run_budget_secs,
             run_budget_tokens,
+            expected_secs: hooks::expected_secs(config),
             max_total_tokens: config.max_total_tokens,
             reasons,
         }

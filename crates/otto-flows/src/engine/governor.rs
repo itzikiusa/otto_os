@@ -175,26 +175,59 @@ fn near_the_cap(
         return None;
     }
     s.run.metrics.budget_near = budget;
+    let note = format!(
+        "⏳ This run has {what} left. At the end of it the run pauses with everything saved; Resume gives it as much again."
+    );
+    Some(what_first(
+        s,
+        note,
+        format!("The run has {what} left"),
+        "so that what is done by then is useful by itself",
+        "the run pauses at the end of its budget and a person can give it more",
+    ))
+}
+
+/// Once, when a run without a time budget works longer than its depth lets
+/// expect. Nothing pauses.
+fn past_expected(s: &mut FlowRunSnapshot) -> Option<(ThreadFlowRun, String)> {
+    let expected = s.run.config.expected_secs();
+    let m = &mut s.run.metrics;
+    m.expected_secs = expected;
+    let expected = expected.filter(|e| !m.expected_passed && m.wall_secs >= *e)?;
+    m.expected_passed = true;
+    let long = format!("longer than the {} min expected of it", expected / 60);
+    Some(what_first(
+        s,
+        format!("⏳ This run works {long}. It goes on: it has no time budget."),
+        format!("The run works {long}"),
+        "so that the most useful result comes first",
+        "the run has no time budget and goes on until all of it is done",
+    ))
+}
+
+/// Ask the lead which of the tasks that have not started come first.
+fn what_first(
+    s: &mut FlowRunSnapshot,
+    mut note: String,
+    reason: String,
+    aim: &str,
+    end: &str,
+) -> (ThreadFlowRun, String) {
     let open: Vec<String> = (s.tasks.iter())
         .filter(|t| t.status == TaskStatus::Pending)
         .map(|t| format!("{}. {}", t.seq, t.title))
         .collect();
-    let mut note = format!(
-        "⏳ This run has {what} left. At the end of it the run pauses with everything saved; Resume gives it as much again."
-    );
     if !open.is_empty() && plan_change::allowed(&s.run.config) {
-        let mut change = repos::asked(
-            format!("The run has {what} left and not every task was started"),
-            Vec::new(),
-        );
-        change.wants = vec![
-            "Order: which open tasks are finished first, so that what is done by then is useful by itself. Refuse this when the order is right already. Nothing asked for is dropped: the run pauses at the end of its budget and a person can give it more.".into(),
-        ];
+        let reason = format!("{reason} and not every task was started");
+        let mut change = repos::asked(reason, Vec::new());
+        change.wants = vec![format!(
+            "Order: which open tasks are finished first, {aim}. Refuse this when the order is right already. Nothing asked for is dropped: {end}."
+        )];
         change.evidence = format!("Not started: {}", open.join("; "));
         plan_change::register(&mut s.run, "Otto".into(), change);
         note.push_str(" The lead decides which open tasks come first.");
     }
-    Some((s.run.clone(), note))
+    (s.run.clone(), note)
 }
 
 pub(crate) struct Governor<'a> {
@@ -289,7 +322,8 @@ impl<'a> Governor<'a> {
                     );
                     return Ok(None);
                 }
-                let near = near_the_cap(s, wall_cap, wall_limit, (token_cap, fresh, token_limit));
+                let near = near_the_cap(s, wall_cap, wall_limit, (token_cap, fresh, token_limit))
+                    .or_else(|| past_expected(s));
                 // Blocking questions: the lead answers at the deadline.
                 let mut answered = false;
                 for q in s

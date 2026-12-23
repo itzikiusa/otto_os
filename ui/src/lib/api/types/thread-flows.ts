@@ -92,13 +92,13 @@ export interface FlowPresetConfig {
   security?: SecurityRunConfig | null;
   /** Otto runs command checks itself, sandboxed like a session (default false: opt-in). */
   checks_run_by_daemon?: boolean;
-  /** quick | standard | deep (default standard); fills every budget left null. */
+  /** quick | standard | deep (default standard). */
   depth?: FlowDepth;
-  /** Per-role turn budgets in seconds; null = the depth's default, 0 = none. */
+  /** How long a turn of a role is expected to take, in seconds; null or 0 = unknown. It ends nothing. */
   turn_budgets?: Partial<Record<'planner' | 'plan_reviewer' | 'builder' | 'verifier' | 'reviewer' | 'summary', number | null>>;
-  /** Wall-time budget in seconds; null = the depth's default, 0 = none. */
+  /** Wall-time budget in seconds; null or 0 = none. */
   run_budget_secs?: number | null;
-  /** Fresh-token budget (uncached input + output); null = the depth's default, 0 = none. */
+  /** Fresh-token budget (uncached input + output); null or 0 = none. */
   run_budget_tokens?: number | null;
   /** Seconds a blocking question waits before the lead answers; null or 0 = waits for the person (default). */
   question_auto_answer_secs?: number | null;
@@ -205,7 +205,13 @@ export interface FlowRunMetrics {
   budget_base_wall_secs?: number | null;
   /** Fresh tokens at the last budget hit; the next cap is this plus one budget. */
   budget_base_tokens?: number | null;
-  /** Agents whose turn reached its role's budget. */
+  /** The budget (the first is 1) whose near end the run has told. */
+  budget_near?: number;
+  /** How long the run is expected to work, when no budget says how long it may. */
+  expected_secs?: number | null;
+  /** The run has told that it works longer than that. Nothing paused. */
+  expected_passed?: boolean;
+  /** Agents whose turn reached its role's budget (only older builds wrote it). */
   budget_exhausted_agents?: Id[];
 }
 

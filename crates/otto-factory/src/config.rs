@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn a_depth_fills_the_budgets_nobody_named() {
+    fn a_depth_sets_no_budget_and_leaves_one_that_is_set() {
         use otto_flows::factory_hooks::budgets;
         let flow = (otto_flows::presets::builtins().into_iter())
             .find(|p| p.id == "feature-implementation")
@@ -265,16 +265,16 @@ mod tests {
             run_budget_secs: Some(7200),
             ..FactorySettings::default()
         };
-        for (depth, secs, tokens) in [
-            (FactoryDepth::Quick, 3600, 5_000_000),
-            (FactoryDepth::Standard, 10_800, 20_000_000),
-            (FactoryDepth::Deep, 28_800, 60_000_000),
+        for depth in [
+            FactoryDepth::Quick,
+            FactoryDepth::Standard,
+            FactoryDepth::Deep,
         ] {
-            assert_eq!(run(depth, &none, json!({})), (Some(secs), Some(tokens)));
+            assert_eq!(run(depth, &none, json!({})), (None, None));
             // A limit somebody set is neither raised nor lowered.
-            assert_eq!(run(depth, &capped, json!({})), (Some(7200), Some(tokens)));
+            assert_eq!(run(depth, &capped, json!({})), (Some(7200), None));
             let own = json!({"run_budget_tokens": 9_000_000});
-            assert_eq!(run(depth, &none, own), (Some(secs), Some(9_000_000)));
+            assert_eq!(run(depth, &none, own), (None, Some(9_000_000)));
         }
     }
 

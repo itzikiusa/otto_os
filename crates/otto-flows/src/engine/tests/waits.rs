@@ -307,6 +307,19 @@ async fn a_check_stopped_before_says_so_when_it_hangs_again() {
 }
 
 #[tokio::test]
+async fn a_lead_that_looks_twice_waits_with_the_normal_gap() {
+    let (exec, prompts) = scripted(plan(&["sleep 5"]), |_, _| {
+        Turn::Reply(says("look", "I still cannot tell"))
+    });
+    let r = run(exec, json!({})).await;
+    let end = r.end().await;
+    assert_eq!(check(&end, "Check 0").status, CheckStatus::Passed);
+    // Each closer look is one more question; without a gap there are dozens.
+    let asked = prompts.lock().unwrap().len();
+    assert!((2..=6).contains(&asked), "{asked}");
+}
+
+#[tokio::test]
 async fn in_a_run_that_asks_the_person_the_person_decides() {
     let (exec, prompts) = scripted(plan(&["echo here; sleep 600"]), |_, _| {
         Turn::Fail("not asked")
@@ -493,6 +506,41 @@ async fn near_its_budget_the_run_says_so_and_at_it_pauses_with_everything_saved(
         end.run.error_message
     );
     assert!(end.checks.iter().all(|c| c.status == CheckStatus::Passed));
+}
+
+/// Nobody set a budget: past the time its depth lets expect the run says so
+/// once, the lead decides what comes first, and nothing pauses.
+#[tokio::test]
+async fn past_its_expected_time_a_run_without_a_budget_goes_on() {
+    let (exec, _) = scripted(plan(&["sleep 4", "true"]), |_, _| {
+        Turn::Reply(says("wait", "fine"))
+    });
+    let r = run(
+        exec.clone(),
+        json!({"max_worktrees": 1, "max_parallel_agents": 1}),
+    )
+    .await;
+    let late = r.svc.store.change(&r.id, |snap, _| {
+        snap.run.metrics.wall_secs = 3 * 3600;
+        snap.run.metrics.tokens_out = 90_000_000;
+        Ok(())
+    });
+    late.await.unwrap();
+    let end = settled(&r.svc, &r.id, &ENDS).await;
+    let m = &end.run.metrics;
+    assert_eq!(
+        end.run.status,
+        RunStatus::Completed,
+        "{:?}",
+        end.run.error_message
+    );
+    assert_eq!((m.budget_hits, m.budget_near), (0, 0));
+    assert_eq!((m.expected_secs, m.expected_passed), (Some(3 * 3600), true));
+    let notes = exec.notes.lock().unwrap();
+    let told = notes
+        .iter()
+        .filter(|n| n.contains("than the 180 min expected"));
+    assert_eq!(told.count(), 1, "{notes:?}");
 }
 
 #[tokio::test]

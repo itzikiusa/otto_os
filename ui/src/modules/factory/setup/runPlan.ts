@@ -5,7 +5,7 @@ import type { FactoryPreview, FactoryValueSource, FlowPresetConfig } from '../..
 import { flowStepWord } from '../../../lib/flowWords.ts';
 import { formatCount } from '../../../lib/metric-format.ts';
 import { plural } from '../../../lib/plural.ts';
-import { DEPTH_FILL, durationWords, fieldLabel, ROLE_INFO } from '../flowFields.ts';
+import { DEPTH_EXPECTED_SECS, durationWords, fieldLabel, ROLE_INFO } from '../flowFields.ts';
 
 export interface PlanTeamRow { role: string; label: string; model: string; effort: string | null; /** Who decided it; '' = not recorded. */ source: FactoryValueSource | '' }
 export interface PlanLimit { key: string; label: string; value: string; note?: string; /** More worktrees would let more agents build: the number that matches. */ raiseWorktrees?: number }
@@ -27,7 +27,7 @@ const rounds = (n: number): string => (n === 0 ? 'None' : String(n));
 const time = (secs: number | null | undefined): string => (secs ? durationWords(secs) : 'No limit');
 const tokens = (n: number | null | undefined): string => (n ? formatCount(n) : 'No limit');
 
-interface Numbers { agents: number; effective: number; reasons: string[]; worktrees: number; review: number; verify: number; secs: number | null; tokens: number | null; cap: number | null }
+interface Numbers { agents: number; effective: number; reasons: string[]; worktrees: number; review: number; verify: number; secs: number | null | undefined; expected: number; tokens: number | null | undefined; cap: number | null }
 function limitRows(n: Numbers, readOnly: boolean): PlanLimit[] {
   const fewer = n.effective < n.agents;
   const row = (key: string, value: string, note?: string): PlanLimit => ({ key, label: fieldLabel(key), value, note });
@@ -37,14 +37,13 @@ function limitRows(n: Numbers, readOnly: boolean): PlanLimit[] {
     row('max_worktrees', readOnly ? 'None, it only reads' : n.worktrees ? String(n.worktrees) : 'None'),
     row('review_fix_iterations', rounds(n.review)),
     row('verify_fix_rounds', rounds(n.verify)),
-    row('run_budget_secs', time(n.secs)),
+    row('run_budget_secs', time(n.secs), n.secs ? undefined : `Expected: up to ${durationWords(n.expected)}`),
     row('run_budget_tokens', tokens(n.tokens), n.cap ? `Hard cap ${formatCount(n.cap)}, cached tokens included` : undefined),
   ];
 }
 
 export function planFromPreview(p: FactoryPreview): RunPlan {
   const l = p.limits;
-  const fill = DEPTH_FILL[p.config.depth ?? 'standard'];
   return {
     steps: p.steps.map((s) => flowStepWord(s.title)),
     team: p.team.map((t) => ({
@@ -56,7 +55,7 @@ export function planFromPreview(p: FactoryPreview): RunPlan {
     })),
     limits: limitRows({
       agents: l.parallel_agents, effective: l.effective_parallel_agents, reasons: l.reasons, worktrees: l.worktrees, review: l.review_fix_iterations, verify: l.verify_fix_rounds,
-      secs: l.run_budget_secs ?? fill.run_budget_secs, tokens: l.run_budget_tokens ?? fill.run_budget_tokens, cap: l.max_total_tokens,
+      secs: l.run_budget_secs, expected: l.expected_secs ?? DEPTH_EXPECTED_SECS[p.config.depth ?? 'standard'], tokens: l.run_budget_tokens, cap: l.max_total_tokens,
     }, p.config.read_only),
     warnings: p.warnings,
   };
@@ -70,7 +69,6 @@ const STEP_ROLES: Record<string, readonly string[]> = {
 
 /** A started run: its settings are fixed, so they are read from its config. */
 export function planFromConfig(c: FlowPresetConfig, changes: readonly string[], modelWords: (a: FlowPresetConfig['roles']['planner'] | null | undefined) => string): RunPlan {
-  const fill = DEPTH_FILL[c.depth ?? 'standard'];
   const mine = (path: string): boolean => changes.some((k) => k === path || k.startsWith(`${path}.`));
   const working = new Set(['planner', ...c.steps.filter((x) => x.enabled).flatMap((x) => (x.key === 'collect_facts' ? ['collector'] : (STEP_ROLES[x.kind] ?? [])))]);
   return {
@@ -83,7 +81,7 @@ export function planFromConfig(c: FlowPresetConfig, changes: readonly string[], 
     }),
     limits: limitRows({
       agents: c.max_parallel_agents, effective: c.max_parallel_agents, reasons: [], worktrees: c.max_worktrees, review: c.review_fix_iterations, verify: c.verify_fix_rounds,
-      secs: c.run_budget_secs ?? fill.run_budget_secs, tokens: c.run_budget_tokens ?? fill.run_budget_tokens, cap: c.max_total_tokens,
+      secs: c.run_budget_secs, expected: DEPTH_EXPECTED_SECS[c.depth ?? 'standard'], tokens: c.run_budget_tokens, cap: c.max_total_tokens,
     }, c.read_only),
     warnings: [],
   };

@@ -367,7 +367,7 @@ Notes:
   `explain:true` is still blocked. The UI requires a typed confirmation before sending
   `confirm_write`. An agent credential's `confirm_write` never lifts the guard (S6-304), so
   for an agent caller (e.g. the approval-gated MCP writer `otto.query_db`, which posts here
-  with `mask:true`, `max_rows ≤ 200`, `timeout_ms:60000` and no `confirm_write`) the same
+  with `mask:true`, `max_rows ≤ 200`, `timeout_ms:0` = no time limit and no `confirm_write`) the same
   `409 write_blocked:` message names the setting instead of a confirmation: `… so an agent
   cannot write to it; a person can run the write in the Database Explorer, or turn off
   Read-only / set an environment other than Production in the connection's settings`. On an
@@ -8684,11 +8684,11 @@ The configuration of a run is, later wins:
    when it has no such one). `deep` only raises: at least 4 agents, 4
    worktrees, 3 review-fix and 4 verify-fix rounds and 2 discovery passes. A
    flow's own lower or higher number stands; `standard` leaves them all. The
-   depth also is the run's engine depth: it fills the budgets that neither the
-   flow, the workspace nor the item names (whole run: `quick` 60 min and 5M
-   tokens, `standard` 3 h and 20M, `deep` 8 h and 60M; also the turn budgets
-   and the checks per task), and `quick` plans with one lead and no plan
-   reviewers. A budget somebody named is never raised or lowered;
+   depth also is the run's engine depth: it sets the checks per task where
+   nothing names them and says how long the run is expected to work
+   (`limits.expected_secs`: `quick` 1 h, `standard` 3 h, `deep` 8 h), and
+   `quick` plans with one lead and no plan reviewers. It sets no budget, and
+   one somebody named is never raised or lowered;
 4. the workspace's `max_parallel_agents`, which only lowers;
 5. `autonomy`;
 6. `provider` / `model` (the lead);
@@ -8979,8 +8979,8 @@ the run's other providers), `explore_on_miss` and
 builder, verifier, reviewer, summary}` seconds, each `null` or `0` = unknown:
 how long you expect one turn to take; it ends nothing, a longer turn is asked
 about, see "What runs long"), `run_budget_secs` and
-`run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
-20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` or
+`run_budget_tokens` (seconds of work and fresh tokens after which the run
+pauses; `null` or `0` = none), `question_auto_answer_secs` (`null` or
 `0` = wait for the person, the default; a number of seconds lets the lead
 answer after it; a run with `delegate_questions_to_ai` answers at once), `max_checks_per_task` (checks an agent has to judge that the plan may give one task; `null` = 2 / 4 / 8 by depth) and `checks` (default `[]`, at
 most 100): a preset's standing checks, each `{title, detail?, kind, priority,
@@ -9040,8 +9040,10 @@ include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 running with no blocking question open; waiting on a person, paused and
 parked time do not count), `budget_hits`, `budget_base_wall_secs` and
 `budget_base_tokens` (the usage at the last budget hit; `null` before one),
-`budget_near` and `budget_exhausted_agents` (only builds that ended turns by
-the clock wrote it).
+`budget_near`, `expected_secs` (how long the run is expected to work by its
+depth: 1 h / 3 h / 8 h; `null` when a time budget is set), `expected_passed`
+(the run has told that it works longer; nothing paused) and
+`budget_exhausted_agents` (only builds that ended turns by the clock wrote it).
 
 **What runs long.** No check, query, command or turn has a time limit.
 `run.waits[]` (`FlowWait`) lists what the run waits for now, and what it

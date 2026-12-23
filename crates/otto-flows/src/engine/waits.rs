@@ -275,11 +275,15 @@ impl Stage<'_> {
             return Ok(None);
         };
         for answer in row.answers.iter().skip(held.heard) {
+            let before = (held.heard.checked_sub(1)).map(|i| &row.answers[i]);
+            // A lead that looked closer and still cannot tell waits: asked
+            // again at once it would only say so again.
+            let looked = before.is_some_and(|b| b.word == WaitWord::Look) && answer.by == BY_AI;
             held.heard += 1;
             held.lead = None;
             held.asked_at = None;
             match answer.word {
-                WaitWord::Wait => {
+                word if word == WaitWord::Wait || (word == WaitWord::Look && looked) => {
                     let again = (answer.look_again_minutes)
                         .filter(|m| m.is_finite() && *m > 0.0)
                         .map(|m| pace.minute.mul_f64(m.min(100_000.0)));
@@ -288,7 +292,7 @@ impl Stage<'_> {
                     self.edit_wait(&id, |w| w.look_again_secs = Some(at.as_secs()))
                         .await?;
                 }
-                WaitWord::Look => {
+                WaitWord::Wait | WaitWord::Look => {
                     let more = match sight.pid {
                         Some(pid) => signs::closer(pid, sight.kind != WaitKind::Command).await,
                         None => "Its processes are not known here.".into(),

@@ -247,7 +247,11 @@ of machine time and no agent turn; the evidence says **Run by Otto · 6s**
   exit code and output; afterwards Otto runs only the failed checks again
   (plus passes whose tasks' files a fix changed). A failing check is also
   run once on the starting tree: if it fails there in the same way, and never
-  passed in this run, it is marked pre-existing, not charged to the change. A
+  passed in this run, it is marked pre-existing, not charged to the change.
+  Lines that look new get one short turn of a light model, because logs carry
+  times, ports and process ids: it says which of them are a new failure.
+  Without its answer they count as new, and the fixer reads that nobody judged
+  them. A
   check for something a task adds fails there too, which says nothing.
 - **Blocked.** When the command could not start (not installed), the sandbox
   denied it, or it needs network, a running service or a variable — and no
@@ -298,15 +302,18 @@ question: **Fix more** or **Accept as known issue**.
 
 ## Depth, budgets and stopped runs
 
-Every preset has a **depth**: Quick, Standard (default) or Deep. Depth sets
-the run's whole budget and how many checks an agent has to judge a task carries
-(a check decided by its command is cheap and not counted):
+Every preset has a **depth**: Quick, Standard (default) or Deep. Depth says how
+long the run is expected to work and how many checks an agent has to judge a
+task carries (a check decided by its command is cheap and not counted):
 
-| | Run | Judged checks per task |
+| | Expected time | Judged checks per task |
 |---|---|---|
-| Quick | 1 h · 5 M tokens | 2 |
-| Standard | 3 h · 20 M tokens | 4 |
-| Deep | 8 h · 60 M tokens | 8 |
+| Quick | 1 h | 2 |
+| Standard | 3 h | 4 |
+| Deep | 8 h | 8 |
+
+The expected time is no limit. A run that works longer says so once, the lead
+decides which of the tasks that have not started come first, and it goes on.
 
 The plan is fitted to that number before you are asked to approve it: repeats
 are merged, then the least important are left out and named in the Blueprint
@@ -321,14 +328,14 @@ one that checks it; the task has no checker of its own before the merge.
 Quick also runs one lead (no extra planners, no Plan Review step, no
 blueprint coverage reviewer), one fix round and one review pass. Any value
 can be set on the preset (`run_budget_secs`, `run_budget_tokens`,
-`max_checks_per_task`; `0` turns a budget off).
+`max_checks_per_task`).
 
-- **Run budget.** Only the time the run works counts: time it waits for
+- **Run budget.** A run pauses at a time or token budget only when you set one,
+  on the run, its preset or in the Factory's settings. Only the time the run works counts: time it waits for
   your answer, or is paused, does not. When it is reached the run is parked
   with "Budget reached" and its result, everything saved. Resume grants one
   full budget more. At four fifths of it the run says so, and the lead decides
-  which of the tasks that have not started come first. A run with a budget of 0
-  has none.
+  which of the tasks that have not started come first. Empty or 0 is no budget.
 - **Questions.** A blocking question waits for you. A preset or run can set
   `question_auto_answer_secs`: the question then shows "auto-answers in N
   min" and the lead answers with its recommended option after that time,
@@ -348,7 +355,7 @@ can be set on the preset (`run_budget_secs`, `run_budget_tokens`,
 
 ### What runs long
 
-The run's budget is the only time limit. A slow test suite, a query of several
+The budget you set for the whole run is the only time limit. A slow test suite, a query of several
 minutes or a long turn is normal and is never cut. What seems to hang is asked
 about while it goes on running, and somebody decides:
 
@@ -820,7 +827,8 @@ answer questions** on, Otto decides these without you where it is safe:
    changes files in the task's own worktree or in a temporary folder the agent
    made itself, goes on. A path that is not certain (a variable, `cd` and a
    wildcard, a script, `xargs`) is denied, and the agent is told to write it
-   in full.
+   in full. The check knows the plain spellings of a command, on purpose:
+   what it does not know goes on to the AI or to you.
 2. An AI of another role, never the one that asks, allows it once or denies it
    with a reason. The agent reads the reason and goes on.
 
@@ -829,7 +837,8 @@ and containers, credentials, Git's own data (a worktree shares it with your
 repository), any path outside those folders, work that is not committed, and
 whatever the AI cannot judge in time. So does every request when the option is
 off. Only Claude Code tells Otto the exact command, so requests of other CLIs
-always wait for you. The time an agent waits is not counted as work.
+always wait for you. The time an agent waits is not counted as work. What you write when you stop a
+run at a request stays with that request.
 
 ### The history
 

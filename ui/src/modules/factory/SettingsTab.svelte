@@ -72,8 +72,8 @@
   const LIMITS: readonly FieldMeta[] = [
     { key: 'max_running_items', group: 'limits', label: 'Work items running at once', hint: 'More wait in the queue and start by themselves, oldest first.', kind: 'count', min: 1, max: 20, def: 3 },
     { key: 'max_parallel_agents', group: 'limits', label: 'Most agents per work item', hint: 'A cap over every flow’s own number.', kind: 'count', min: 1, max: 32, nullable: true, nullWord: 'Each flow’s own', def: null },
-    { key: 'run_budget_secs', group: 'limits', label: 'Time for a whole run', hint: 'The run pauses with its result when it has worked this long.', kind: 'minutes', min: 0, max: 100_000, zeroWord: 'no limit', nullable: true, nullWord: 'By depth', def: null },
-    { key: 'run_budget_tokens', group: 'limits', label: 'New tokens for a whole run', hint: 'Input not served from cache, plus output.', kind: 'tokens', min: 0, zeroWord: 'no limit', nullable: true, nullWord: 'By depth', def: null },
+    { key: 'run_budget_secs', group: 'limits', label: 'Time for a whole run', hint: 'The run pauses with its result when it has worked this long.', kind: 'minutes', min: 0, max: 100_000, zeroWord: 'no limit', nullable: true, nullWord: 'No limit', def: null },
+    { key: 'run_budget_tokens', group: 'limits', label: 'New tokens for a whole run', hint: 'Input not served from cache, plus output.', kind: 'tokens', min: 0, zeroWord: 'no limit', nullable: true, nullWord: 'No limit', def: null },
   ];
   const wrong = $derived(LIMITS.find((f) => draft && fieldProblem(f, (draft as unknown as Record<string, unknown>)[f.key])));
   const START: FieldMeta = { key: 'auto_start', group: 'limits', label: 'Start new items by themselves', hint: 'Off: every new item waits until you press Start.', kind: 'toggle', def: true };

@@ -275,6 +275,12 @@ pub fn worktrees_dir(service: &FlowsService) -> &Path {
     &service.worktrees
 }
 
+/// How long a run is expected to work; `None` when a budget says how long it
+/// may.
+pub fn expected_secs(config: &FlowPresetConfig) -> Option<u64> {
+    config.expected_secs()
+}
+
 /// The run's time and token budgets as the engine applies them (`None` =
 /// none).
 pub fn budgets(config: &FlowPresetConfig) -> (Option<u64>, Option<u64>) {

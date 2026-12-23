@@ -654,6 +654,8 @@ pub struct PreviewLimits {
     pub verify_fix_rounds: u32,
     pub run_budget_secs: Option<u64>,
     pub run_budget_tokens: Option<u64>,
+    /// How long it is expected to work, without a time budget.
+    pub expected_secs: Option<u64>,
     pub max_total_tokens: Option<u64>,
     /// Why fewer agents work at once than the settings ask for.
     pub reasons: Vec<String>,

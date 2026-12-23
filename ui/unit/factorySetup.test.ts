@@ -77,7 +77,7 @@ test('arrow keys wrap, pages stop at the ends', () => {
   assert.equal(moveIndex('ArrowDown', 0, 0), null);
 });
 
-test('How it will run: fewer agents say why, empty budgets say the depth’s', () => {
+test('How it will run: fewer agents say why, an empty budget is no limit', () => {
   const p = planFromPreview({
     config: { depth: 'standard', read_only: false }, steps: [{ key: 'plan', title: 'Plan', kind: 'plan', roles: [] }],
     team: [{ role: 'planner', label: 'Planner', provider: 'claude', provider_name: 'Claude', model: 'opus', model_label: 'Opus', effort: 'high', source: 'item' }],
@@ -90,7 +90,8 @@ test('How it will run: fewer agents say why, empty budgets say the depth’s', (
   assert.equal(by.max_worktrees.value, '4');
   assert.equal(by.review_fix_iterations.value, 'None');
   assert.equal(by.verify_fix_rounds.value, '1');
-  assert.equal(by.run_budget_secs.value, '3 h');
+  assert.equal(by.run_budget_secs.value, 'No limit');
+  assert.equal(by.run_budget_secs.note, 'Expected: up to 3 h');
   assert.equal(by.run_budget_tokens.value, 'No limit');
   assert.deepEqual(p.team[0], { role: 'planner', label: 'Planner', model: 'Claude · Opus', effort: 'high', source: 'item' });
 });
@@ -104,7 +105,8 @@ test('a started run reads its own settings', () => {
   assert.equal(team.verifier.model, 'claude', 'the verifier falls back to the skeptic');
   assert.equal(team.implementer.source, '', 'who chose it is not recorded, so nothing is claimed');
   assert.equal(team.lens_reviewer, undefined, 'a role without a step does not work');
-  assert.equal(p.limits.find((l) => l.key === 'run_budget_secs')!.value, '1 h');
+  const time = p.limits.find((l) => l.key === 'run_budget_secs')!;
+  assert.deepEqual([time.value, time.note], ['No limit', 'Expected: up to 1 h']);
 });
 
 test('addresses name their view', () => {

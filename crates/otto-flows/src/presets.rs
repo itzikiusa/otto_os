@@ -532,8 +532,8 @@ pub(crate) fn unknown_key(patch: &Value, applied: &FlowPresetConfig) -> Result<O
 /// The budgets and caps a depth implies when the preset leaves them unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DepthDefaults {
-    pub run_secs: u64,
-    pub run_tokens: u64,
+    /// How long such a run is expected to work. It ends nothing.
+    pub expected_secs: u64,
     pub checks_per_task: usize,
     pub verify_fix_rounds: u32,
     pub review_fix_iterations: u32,
@@ -545,23 +545,20 @@ pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
     match depth {
         // One lead, no plan reviewers, the standard gate, one review pass.
         FlowDepth::Quick => DepthDefaults {
-            run_secs: 60 * MIN,
-            run_tokens: 5_000_000,
+            expected_secs: 60 * MIN,
             checks_per_task: 2,
             verify_fix_rounds: 1,
             review_fix_iterations: 1,
         },
         FlowDepth::Standard => DepthDefaults {
-            run_secs: 3 * 60 * MIN,
-            run_tokens: 20_000_000,
+            expected_secs: 3 * 60 * MIN,
             checks_per_task: 4,
             verify_fix_rounds: 2,
             review_fix_iterations: 2,
         },
         // Every reviewer and pass.
         FlowDepth::Deep => DepthDefaults {
-            run_secs: 8 * 60 * MIN,
-            run_tokens: 60_000_000,
+            expected_secs: 8 * 60 * MIN,
             checks_per_task: 8,
             verify_fix_rounds: 3,
             review_fix_iterations: 3,
@@ -585,16 +582,19 @@ impl FlowPresetConfig {
         secs.filter(|s| *s > 0)
     }
 
-    /// The run's wall-time budget in seconds; 0 = none.
+    /// The run's wall-time budget in seconds, when somebody set one; 0 = none.
     pub(crate) fn run_budget_secs(&self) -> u64 {
-        self.run_budget_secs
-            .unwrap_or(depth_defaults(self.depth).run_secs)
+        self.run_budget_secs.unwrap_or(0)
     }
 
-    /// The run's fresh-token budget; 0 = none.
+    /// The run's fresh-token budget, when somebody set one; 0 = none.
     pub(crate) fn run_budget_tokens(&self) -> u64 {
-        self.run_budget_tokens
-            .unwrap_or(depth_defaults(self.depth).run_tokens)
+        self.run_budget_tokens.unwrap_or(0)
+    }
+
+    /// How long a run without a time budget is expected to work.
+    pub(crate) fn expected_secs(&self) -> Option<u64> {
+        (self.run_budget_secs() == 0).then(|| depth_defaults(self.depth).expected_secs)
     }
 
     /// Seconds before the lead answers a blocking question; `None` = never

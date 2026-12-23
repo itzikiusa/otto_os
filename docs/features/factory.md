@@ -31,9 +31,9 @@ that does the work.
      review-fix rounds, four verify-fix rounds and two discovery passes. A
      flow that already asks for more keeps its own numbers.
 
-   Depth also fills the budgets nobody set: 60 minutes and 5M tokens for
-   `quick`, 3 hours and 20M for `standard`, 8 hours and 60M for `deep`. A
-   budget set on the flow, the workspace or the item is a limit and stands.
+   Depth also says how long the run is expected to work: 1 hour for `quick`,
+   3 for `standard`, 8 for `deep`. That is no limit. A run pauses only at a
+   time or token budget set on the flow, the workspace or the item.
 
    Autonomy:
    - `ask_every_gate` pauses after planning for your approval;

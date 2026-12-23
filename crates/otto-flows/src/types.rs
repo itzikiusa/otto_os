@@ -399,17 +399,17 @@ pub struct FlowPresetConfig {
     /// Moonshot, a flow that records behaviour first, a Security Review, or a
     /// folder that is not a repository's root.
     pub planner_picks_repos: bool,
-    /// How much the run does: Quick, Standard (default) or Deep. Fills in
-    /// every budget below that is left `None`.
+    /// How much the run does: Quick, Standard (default) or Deep.
     pub depth: FlowDepth,
     /// Per-role turn budgets in seconds; `None` = the depth's default,
     /// `Some(0)` = no budget.
     pub turn_budgets: TurnBudgets,
-    /// The run's wall-time budget in seconds; `None` = the depth's default,
-    /// `Some(0)` = none. Reaching it parks the run with its result.
+    /// The run's wall-time budget in seconds; `None` or `Some(0)` = none.
+    /// Reaching it parks the run with its result. Without one the depth only
+    /// says how long the run is expected to work.
     pub run_budget_secs: Option<u64>,
     /// The run's budget of fresh tokens (input not served from cache, plus
-    /// output); `None` = the depth's default, `Some(0)` = none.
+    /// output); `None` or `Some(0)` = none.
     pub run_budget_tokens: Option<u64>,
     /// Seconds a blocking question waits for a person before the lead
     /// answers it with its recommendation; `None` or `Some(0)` = wait for the
@@ -584,6 +584,11 @@ pub struct FlowRunMetrics {
     pub budget_base_tokens: Option<u64>,
     /// The budget (the first is 1) whose near end the run has told.
     pub budget_near: u32,
+    /// How long the run is expected to work, when no budget says how long it
+    /// may. Longer pauses nothing.
+    pub expected_secs: Option<u64>,
+    /// The run has told that it works longer than that.
+    pub expected_passed: bool,
     /// Agents whose turn reached its role's budget. Only builds that ended
     /// turns by the clock wrote it.
     pub budget_exhausted_agents: Vec<Id>,

@@ -509,7 +509,7 @@ fn questions_that_weaken_checks_or_reach_outward_wait_for_the_person() {
 fn depth_defaults_and_quick_shape() {
     use crate::presets::{depth_defaults, shape_for_depth};
     let standard = depth_defaults(FlowDepth::Standard);
-    assert_eq!(standard.run_secs, 3 * 3600);
+    assert_eq!(standard.expected_secs, 3 * 3600);
     let quick = depth_defaults(FlowDepth::Quick);
     assert!(quick.checks_per_task < standard.checks_per_task);
     let mut config = crate::presets::builtins()
@@ -518,6 +518,15 @@ fn depth_defaults_and_quick_shape() {
         .unwrap()
         .config;
     assert_eq!(config.turn_expected(AgentRole::Implementer), None);
+    // Only a person sets a budget; the depth says what to expect.
+    assert_eq!(
+        (config.run_budget_secs(), config.run_budget_tokens()),
+        (0, 0)
+    );
+    assert_eq!(config.expected_secs(), Some(3 * 3600));
+    config.run_budget_secs = Some(600);
+    assert_eq!(config.expected_secs(), None);
+    config.run_budget_secs = None;
     config.turn_budgets.builder = Some(1200);
     assert_eq!(config.turn_expected(AgentRole::Fixer), Some(1200));
     assert_eq!(
