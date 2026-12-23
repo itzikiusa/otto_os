@@ -32,6 +32,13 @@ const COLLECTOR_SECS: u64 = 20 * 60;
 /// The sheet's size in a prompt.
 const SHEET_BYTES: usize = 32_000;
 
+/// For the turns that measure when the settings collector found something.
+const PRODUCTION_SETTINGS: &str = "PRODUCTION SETTINGS: the fact sheet gives the values production runs with. Measure each workload twice, with the code defaults and with those values, set in the test setup only, and name the two apart (<metric>_default and <metric>_production, one command printing both). Never measure against production itself. Say what this setup cannot show: partitions and replicas, data size and distribution, network and load.";
+const NO_SETTINGS: &str = "PRODUCTION SETTINGS: none are known. Label every number as measured with the code defaults, never as production's, and say what this setup cannot show: partitions and replicas, data size and distribution, network and load.";
+/// The summary's section on that, and what stands in for a missing one.
+pub(super) const CANNOT_SHOW: &str = "What the measurements cannot show";
+pub(super) const CANNOT_SHOW_NOTE: &str = "The report does not say. The numbers come from a test setup: its partitions, data size, network and load can differ from production's.";
+
 /// What a collector reads.
 #[derive(Clone, Copy, PartialEq)]
 enum Reach {
@@ -446,6 +453,38 @@ impl Stage<'_> {
             })
             .await?;
         Ok(kept.then_some(summary))
+    }
+
+    /// Whether the fact sheet gives settings production runs with; `None`
+    /// without a sheet or in a run that measures nothing.
+    pub(super) async fn knows_settings(&self) -> Result<Option<bool>> {
+        if !self.measures() {
+            return Ok(None);
+        }
+        let saved = self.service.store.checkpoint(&self.run.id, SHEET).await?;
+        let Some(saved) = saved.filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let sheet: Sheet = serde_json::from_value(saved)?;
+        let settings = |s: &Section| s.collector == "settings" && s.facts() > 0;
+        Ok(Some(sheet.sections.iter().any(settings)))
+    }
+
+    /// What a turn that measures, or plans how to, does about them.
+    pub(super) async fn production_rule(&self) -> Result<&'static str> {
+        Ok(match self.knows_settings().await? {
+            Some(true) => PRODUCTION_SETTINGS,
+            Some(false) => NO_SETTINGS,
+            None => "",
+        })
+    }
+
+    /// Whether the run compares numbers.
+    pub(super) fn measures(&self) -> bool {
+        let config = &self.run.config;
+        config.capture_before_after
+            || config.speedup_target.is_some()
+            || crate::presets::category(&self.run.preset_id) == PresetCategory::Performance
     }
 
     /// Whether the run has its facts collected.

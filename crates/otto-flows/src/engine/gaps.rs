@@ -87,7 +87,7 @@ impl Gaps {
     pub(super) fn told(&self) -> String {
         let mut out = String::new();
         if !self.risks.is_empty() {
-            out.push_str("\n\n## Open risks\nNobody could establish these:");
+            out.push_str("\n\n## Open risks: not established\nThe run depends on these and nobody could read them:");
         }
         for risk in &self.risks {
             let _ = write!(out, "\n- {}", clip(risk.what.trim(), 400));
@@ -181,15 +181,19 @@ fn left<'a>(plan: &'a Blueprint, f: &ThreadFlowFinding) -> Option<&'a LeftOut> {
 
 impl Stage<'_> {
     /// What the blueprint's prompt says about the above.
-    pub(super) fn gap_rules(&self, snap: &FlowRunSnapshot) -> String {
+    pub(super) async fn gap_rules(&self, snap: &FlowRunSnapshot) -> Result<String> {
         let mut out = String::new();
+        let production = self.production_rule().await?;
+        if !production.is_empty() {
+            let _ = writeln!(out, "{production}");
+        }
         if self.collects_facts() {
             let _ = writeln!(out, "{UNKNOWNS}");
         }
         if !self.run.config.read_only && confirmed(snap).next().is_some() {
             let _ = writeln!(out, "{LEFT_OUT}");
         }
-        out
+        Ok(out)
     }
 
     /// The serious findings `plan` leaves out for a reason the plan reviewer

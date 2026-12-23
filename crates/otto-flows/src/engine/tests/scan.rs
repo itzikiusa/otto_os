@@ -93,6 +93,69 @@ async fn one_root_cause_from_two_scanners_is_one_finding() {
     }
 }
 
+/// Runs a performance flow whose settings collector finds `value` or not.
+async fn measured_with(value: Option<&'static str>) -> (Vec<FlowTurn>, String) {
+    let executor = MockFlowExecutor::new(move |turn, _| {
+        if turn.prompt.contains("FACT QUESTIONS") {
+            return json!({"collect": [{"collector": "settings", "questions": ["limit?"]}]});
+        }
+        if turn.prompt.contains("# Collector: production settings") {
+            let facts =
+                value.map(|v| json!({"fact": v, "proof": "SELECT v FROM c", "quote": "50"}));
+            return json!({"answers": [{"q": 1, "facts": facts.into_iter().collect::<Vec<_>>(), "not_found": []}]});
+        }
+        match turn.role {
+            AgentRole::Planner => {
+                json!({"tasks": [], "checklist": [{"kind": "inspect", "title": "Read it"}]})
+            }
+            AgentRole::Summarizer => {
+                json!({"summary": "done", "comparison": [{"metric": "p95", "baseline": 2, "after": 1, "improved": true}]})
+            }
+            _ => json!({"summary": "done"}),
+        }
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step(FACTS_STEP, StepKind::Scan),
+        step("perf_scan", StepKind::Scan),
+        step("tasks", StepKind::TaskList),
+        step("summary", StepKind::FinalSummary),
+    ];
+    let patch = json!({"capture_before_after": true, "max_parallel_agents": 1});
+    let run = svc
+        .start("w".into(), "u".into(), request(&repo, steps, patch))
+        .await
+        .unwrap();
+    let done = until(&svc, &run.run.id, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap().clone();
+    (calls, done.run.summary_markdown.unwrap())
+}
+
+#[tokio::test]
+async fn a_measuring_run_uses_the_production_settings_and_says_what_it_cannot_show() {
+    for (value, told) in [
+        (Some("limit is 50"), "Measure each workload twice"),
+        (None, "none are known"),
+    ] {
+        let (calls, summary) = measured_with(value).await;
+        let has = |role: AgentRole, words: &str| {
+            (calls.iter()).any(|t| t.role == role && !t.otto_tools && t.prompt.contains(words))
+        };
+        assert!(has(AgentRole::Scanner, told), "{told}");
+        assert!(has(AgentRole::Planner, told), "{told}");
+        assert!(has(
+            AgentRole::Summarizer,
+            "What the measurements cannot show"
+        ));
+        assert!(
+            summary.contains("## What the measurements cannot show"),
+            "{summary}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn scanners_start_from_the_facts_when_there_are_some() {
     let executor = MockFlowExecutor::new(|turn, _| {

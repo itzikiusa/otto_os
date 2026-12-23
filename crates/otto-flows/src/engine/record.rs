@@ -142,8 +142,13 @@ impl Stage<'_> {
             || crate::presets::category(&self.run.preset_id) == PresetCategory::Performance;
         let ottod = self.service.ottod.to_string_lossy();
         let prompt = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             record_prompt(&ottod, bench),
+            match bench && self.knows_settings().await? == Some(true) {
+                true =>
+                    "Record each hot-path case with the code defaults and, where the program takes the setting, once more with the production value the fact sheet gives.",
+                false => "",
+            },
             self.prior_summaries().await?
         );
         let call = Call::new(AgentRole::Scanner, "record", &prompt)

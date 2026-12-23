@@ -1325,6 +1325,11 @@ impl Stage<'_> {
         } else {
             "Produce a concrete plan or diagnosis based on evidence in the repository. Describe risks and verification."
         };
+        let prompt = match self.spec.key.as_str() {
+            "security_scan" => prompt.to_string(),
+            _ => format!("{prompt} {}", self.production_rule().await?),
+        };
+        let prompt = prompt.trim_end();
         // Non-security Scan steps (e.g. baseline performance measurement, bug
         // reproduction, coverage scan) need shell/tool access when the flow is
         // not read-only; read-only security scans stay confined without a shell.
@@ -1806,13 +1811,20 @@ impl Stage<'_> {
         } else {
             ""
         };
+        let limits = match self.measures() && !self.run.config.read_only && !quick {
+            true => format!(
+                "Add a section \"{}\": partitions and replicas, data size and distribution, network and load, as far as they differ from production, and whether each number was measured with production settings or with the code defaults.",
+                facts::CANNOT_SHOW
+            ),
+            false => String::new(),
+        };
         let shape = if quick {
             "Write a final summary in Markdown of a small change: at most 120 words, nothing said twice. Sections: What changed (at most 4 bullets, each a file and what it now does); Tested (what ran and its result, in one or two lines); Open (only when a check failed or did not run, or a finding stands). The records below hold all you need to say it."
         } else {
             "Write a final summary in Markdown, including what was verified, what remains, and any limits. Use these sections: Goal; What changed; Checklist (each check with its status, priority and evidence); Skipped or not relevant (each with who decided and why); Findings and what became of each (fixed, refuted, accepted as a known issue, open); Review (each round's score per lens, labelled as the reviewers' own opinion, and why review stopped as the prior phases say); Measurements (baseline against after, from the measured checks); Open risks (skipped checks, known issues, anything unverified). Report only what the records below show; leave out a section with nothing in it."
         };
         let prompt = format!(
-            "{shape} {perf}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
+            "{shape} {perf} {limits}\nGoal: {}\nPrior phases:\n{previous}\nChecklist: {checks}\nFindings:\n{}\nMeasured:\n{}\nReview scores:\n{}",
             snap.run.goal.as_deref().unwrap_or(&snap.run.prompt),
             findings,
             json!(measured),
@@ -1847,6 +1859,16 @@ impl Stage<'_> {
             format!("{goals}\n\n{summary}")
         } else {
             summary
+        };
+        let silent =
+            !summary.contains(facts::CANNOT_SHOW) && (!measured.is_empty() || !rows.is_empty());
+        let summary = match !limits.is_empty() && silent {
+            true => format!(
+                "{summary}\n\n## {}\n{}",
+                facts::CANNOT_SHOW,
+                facts::CANNOT_SHOW_NOTE
+            ),
+            false => summary,
         };
         let summary = summary + &gaps::told(self.service, &self.run.id).await?;
         // The pull request carries this tree: the run's work as it ended.

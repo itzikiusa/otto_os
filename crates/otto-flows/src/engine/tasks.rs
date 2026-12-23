@@ -179,7 +179,7 @@ impl Stage<'_> {
              {COVERAGE}\n{READABLE}\n{LADDER}"
             )
         };
-        let gaps = self.gap_rules(&snap);
+        let gaps = self.gap_rules(&snap).await?;
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \

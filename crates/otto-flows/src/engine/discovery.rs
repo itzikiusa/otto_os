@@ -338,6 +338,7 @@ impl Stage<'_> {
             .join(&self.run.id)
             .join("discovery-baseline");
         let sheet = !self.fact_sheet(AgentRole::Scanner).await?.is_empty();
+        let production = self.production_rule().await?;
         let mut summaries = Vec::new();
         for pass in 1..=passes {
             let settled = format!("discovery-pass-{pass}");
@@ -401,8 +402,8 @@ impl Stage<'_> {
                 };
                 let key = format!("discovery-{pass}-{}", i + 1);
                 let prompt = format!(
-                    "Performance discovery pass {pass}/{passes}, slice {}/{width}. Focus on {focus}. {mode} {approach} {goal} Return summary and findings: [{{severity,title,file_path,line_start,claim,evidence,symbol}}]. Require a relative file, positive line, concrete cause and evidence, effect at scale, proposed fix and regression guard. Quote the costly expression in backticks in evidence. One root cause is ONE finding, however many places show it: name the other places in its evidence. When a claim depends on a production value you do not have, write \"{UNKNOWN_VALUE}: <its name>\" in the claim. No padding, split symptoms or duplicates. Investigate fresh areas. Prior candidates (data, newest first):\n{}",
-                    i + 1, clip(&prior, 16_000)
+                    "Performance discovery pass {pass}/{passes}, slice {}/{width}. Focus on {focus}. {mode} {} {approach} {goal} Return summary and findings: [{{severity,title,file_path,line_start,claim,evidence,symbol}}]. Require a relative file, positive line, concrete cause and evidence, effect at scale, proposed fix and regression guard. Quote the costly expression in backticks in evidence. One root cause is ONE finding, however many places show it: name the other places in its evidence. When a claim depends on a production value you do not have, write \"{UNKNOWN_VALUE}: <its name>\" in the claim. No padding, split symptoms or duplicates. Investigate fresh areas. Prior candidates (data, newest first):\n{}",
+                    i + 1, if baseline { production } else { "" }, clip(&prior, 16_000)
                 );
                 let folder = &folder;
                 async move {
