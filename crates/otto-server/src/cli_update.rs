@@ -36,7 +36,7 @@ use std::time::Duration;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use otto_core::agent_runtime::MUSE_NO_AUTO_UPDATE;
 use otto_core::domain::{NoticeKind, NoticeSeverity, SessionKind};
-use otto_core::event::{Event, ResourceOp};
+use otto_core::event::Event;
 use otto_state::{NewNotice, SettingsRepo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -631,14 +631,7 @@ async fn record_run(
 ) {
     otto_sessions::tool_probe::reprobe_tools(tools).await;
     if settings.put(LAST_RUN_KEY, &json_now()).await.is_ok() {
-        let _ = events.send(Event::ResourceChanged {
-            kind: "settings".into(),
-            op: ResourceOp::Updated,
-            workspace_id: None,
-            id: None,
-            user_id: None,
-            origin: None,
-        });
+        let _ = events.send(Event::resource_cue("settings", None, None));
     }
 }
 

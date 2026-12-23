@@ -70,14 +70,10 @@ impl otto_phone::PhoneCtx for ServerCtx {
         Box::pin(ServerCtx::audit(self, entry))
     }
     fn devices_changed(&self, owner: &otto_core::Id) {
-        let _ = self.events.send(otto_core::event::Event::ResourceChanged {
-            kind: "phone".into(),
-            op: otto_core::event::ResourceOp::Updated,
-            workspace_id: None,
-            id: None,
-            user_id: Some(owner.clone()),
-            origin: None,
-        });
+        let _ = self.events.send(otto_core::event::Event::resource_cue_for(
+            "phone",
+            owner.clone(),
+        ));
     }
 }
 
@@ -95,14 +91,9 @@ impl otto_storage::StorageCtx for ServerCtx {
         Box::pin(ServerCtx::audit(self, entry))
     }
     fn changed(&self) {
-        let _ = self.events.send(otto_core::event::Event::ResourceChanged {
-            kind: "storage".into(),
-            op: otto_core::event::ResourceOp::Updated,
-            workspace_id: None,
-            id: None,
-            user_id: None,
-            origin: None,
-        });
+        let _ = self
+            .events
+            .send(otto_core::event::Event::resource_cue("storage", None, None));
     }
 }
 

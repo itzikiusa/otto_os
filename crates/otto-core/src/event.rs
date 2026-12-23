@@ -25,12 +25,30 @@ impl Event {
     /// a change a watcher brought in): the workspace's viewers re-read it.
     /// A write through the API needs none — its route sends one.
     pub fn resource_updated(kind: &str, workspace_id: &Id, id: &Id) -> Self {
+        Self::resource_cue(kind, Some(workspace_id.clone()), Some(id.clone()))
+    }
+
+    /// [`Event::resource_updated`] for a change that has no id to name, or no
+    /// workspace either: then it reaches everyone and must name neither.
+    pub fn resource_cue(kind: &str, workspace_id: Option<Id>, id: Option<Id>) -> Self {
         Event::ResourceChanged {
             kind: kind.into(),
             op: ResourceOp::Updated,
-            workspace_id: Some(workspace_id.clone()),
-            id: Some(id.clone()),
+            workspace_id,
+            id,
             user_id: None,
+            origin: None,
+        }
+    }
+
+    /// The same cue for one person's windows only.
+    pub fn resource_cue_for(kind: &str, owner: Id) -> Self {
+        Event::ResourceChanged {
+            kind: kind.into(),
+            op: ResourceOp::Updated,
+            workspace_id: None,
+            id: None,
+            user_id: Some(owner),
             origin: None,
         }
     }

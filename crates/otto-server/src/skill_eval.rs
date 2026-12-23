@@ -1214,6 +1214,19 @@ fn emit(ctx: &ServerCtx, ws_id: &Id, eval_id: &Id, status: &str) {
     });
 }
 
+/// Store a round's score and show it in the open report.
+async fn record_iter_score(
+    ctx: &ServerCtx,
+    ws_id: &Id,
+    eval_id: &Id,
+    iter_id: &Id,
+    score: f64,
+) -> Result<()> {
+    (ctx.skill_evals_store.set_iter_score(iter_id, score)).await?;
+    emit(ctx, ws_id, eval_id, "running");
+    Ok(())
+}
+
 /// Post a notification when a run finishes (done/error/cancelled).
 async fn notify_complete(ctx: &ServerCtx, eval_id: &Id, skill: &str, status: SkillEvalStatus) {
     let eval = ctx.skill_evals_store.get_eval(eval_id).await.ok();
@@ -1525,10 +1538,7 @@ async fn run_skill_eval_core(
         } else {
             scores.iter().sum::<f64>() / scores.len() as f64
         };
-        ctx.skill_evals_store
-            .set_iter_score(&iter_id, iter_score)
-            .await?;
-        emit(ctx, &ws.id, eval_id, "running");
+        record_iter_score(ctx, &ws.id, eval_id, &iter_id, iter_score).await?;
         history.push((iter, skill_body.clone(), iter_score));
 
         // --- 2b. Multi-signal scoring (tests/lint/diff/review → proof) -------

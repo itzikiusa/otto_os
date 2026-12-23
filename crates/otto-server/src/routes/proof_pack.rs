@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use otto_core::domain::WorkspaceRole;
-use otto_core::event::{Event, ResourceOp};
+use otto_core::event::Event;
 use otto_core::finding::{
     Finding, FindingStatus, ReviewProofPack, ReviewProofPackEntry, ReviewProofPackExport,
     ReviewProofPackSummary,
@@ -191,14 +191,9 @@ async fn remember_verified(ctx: &ServerCtx, ws: &str, who: &str, pack: &ReviewPr
         }
     }
     if saved {
-        let _ = ctx.events.send(Event::ResourceChanged {
-            kind: "memory".into(),
-            op: ResourceOp::Updated,
-            workspace_id: Some(otto_core::Id::from(ws)),
-            id: None,
-            user_id: None,
-            origin: None,
-        });
+        let _ = ctx
+            .events
+            .send(Event::resource_cue("memory", Some(ws.into()), None));
     }
 }
 

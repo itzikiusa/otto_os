@@ -82,9 +82,10 @@ impl EchoClock {
     pub(crate) fn input_written(&self, data: &[u8]) {
         let stamp = self.now_us() + 1;
         self.last_input_us.store(stamp, Ordering::Relaxed);
-        // A pasted line break is inside the paste's brackets, not at the end.
+        // Only reads what was sent; prompts are submitted by otto-sessions. A
+        // pasted line break is inside the paste's brackets, not at the end.
         // Shift+Enter comes as ESC CR.
-        if data.ends_with(b"\r") && !data.ends_with(b"\x1b\r") {
+        if matches!(data, [.., b'\r']) && !matches!(data, [.., b'\x1b', b'\r']) {
             self.last_enter_us.store(stamp, Ordering::Relaxed);
         }
         let _ = self
@@ -186,7 +187,7 @@ mod tests {
         c.output();
         let at = c.last_input_at().expect("input recorded");
         assert!(c.last_enter_at().is_none(), "a letter");
-        c.input_written(b"\x1b[200~one\rtwo\x1b[201~");
+        c.input_written(b"one\rtwo\x1b[201~");
         assert!(c.last_enter_at().is_none(), "a pasted line break");
         c.input_written(b"\x1b\r");
         assert!(c.last_enter_at().is_none(), "Shift+Enter");

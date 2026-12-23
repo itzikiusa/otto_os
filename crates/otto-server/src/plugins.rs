@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 
 use otto_core::auth::AuthUser;
-use otto_core::event::{Event, ResourceOp};
+use otto_core::event::Event;
 use otto_core::Error;
 use otto_state::{NewPlugin, PluginRecord, PluginsRepo};
 
@@ -557,14 +557,7 @@ impl PluginManager {
                         last_errors.lock().unwrap_or_else(|e| e.into_inner()).insert(owner, cause);
                         // No request made this change: tell open Plugins pages.
                         if let Some(events) = events {
-                            let _ = events.send(Event::ResourceChanged {
-                                kind: "plugin".into(),
-                                op: ResourceOp::Updated,
-                                workspace_id: None,
-                                id: None,
-                                user_id: None,
-                                origin: None,
-                            });
+                            let _ = events.send(Event::resource_cue("plugin", None, None));
                         }
                     }
                 }
