@@ -365,7 +365,7 @@ its id — see [MCP](./mcp-control-plane.md#33-the-outward-tool-catalog--every-o
 
 - **Reads are enabled by default** so an agent can immediately inspect existing
   jobs. The five **write** tools are marked `DANGEROUS` and are **off by default** —
-  an admin enables them once in the Otto Server tab.
+  an admin enables them once under **MCP → Access**.
 - Each dangerous call is **human-approval-gated** when
   `mcp_require_approval_dangerous` is on (the default). For `create`/`update`, the
   approval prompt surfaces a one-line summary of *the recurring job's name, cadence,
