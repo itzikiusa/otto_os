@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use otto_agent_protocol::{
-    AgentRuntime,
+    AgentRuntime, OpenWork,
     runtime::Asked,
     step_runner::{DaemonStepHost, ThreadStepRunner},
 };
@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::engine::Ended;
 use crate::types::{AgentRole, FlowRoleAssignment, ThreadFlowRun};
 
 #[derive(Debug, Clone)]
@@ -113,6 +114,9 @@ pub struct AgentOutput {
     pub question: Option<String>,
     /// Commands the thread ran in this turn (collected for gate turns).
     pub commands: Vec<ObservedCommand>,
+    /// The decision that ended the turn.
+    #[serde(skip)]
+    pub told: Option<Ended>,
 }
 
 /// A command the daemon saw a thread run, with its outcome.
@@ -178,6 +182,11 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
 
     async fn command_running(&self, _id: &Id) -> bool {
         false
+    }
+
+    /// The process of thread `id`, and the command or tool it waits for.
+    async fn open_work(&self, _id: &Id) -> (Option<u32>, Option<OpenWork>) {
+        (None, None)
     }
 
     /// Answer permission request `request` of thread `id` for `by`: allow it
@@ -696,6 +705,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         }
         let error = outcome.error.filter(|_| native_question.is_none());
         Ok(AgentOutput {
+            told: None,
             session_id: settled,
             model: outcome.model,
             usage: outcome.usage,
@@ -728,6 +738,10 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
         )
         .await
         .is_ok_and(|result| result.unwrap_or(false))
+    }
+
+    async fn open_work(&self, id: &Id) -> (Option<u32>, Option<OpenWork>) {
+        self.runtime.open_work(id).await.unwrap_or_default()
     }
 
     async fn answer_permission(

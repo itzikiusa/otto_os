@@ -71,6 +71,8 @@ struct OttoRun {
     lock_wait_secs: f64,
     timed_out: bool,
     blocked: Option<String>,
+    /// Why it was given up, and who decided that.
+    given_up: Option<(String, Id)>,
 }
 
 impl Stage<'_> {
@@ -573,8 +575,18 @@ impl Stage<'_> {
                     {
                         checkpoint(out, &self.key(&ran_tree_key(&c.id)), stamp);
                     }
+                    let given_up = verdict.otto.as_ref().and_then(|o| o.given_up.clone());
                     c.status = if verdict.passed {
                         CheckStatus::Passed
+                    } else if let Some((why, by)) = given_up {
+                        // Neither passed nor a fixer's problem.
+                        c.decision = Some(CheckDecision {
+                            decision: CheckDecisionKind::Skip,
+                            note: format!("{NOT_VERIFIED}{why}"),
+                            by,
+                            at: now,
+                        });
+                        CheckStatus::Skipped
                     } else if let Some(needs) = blocked {
                         // Not a fixer's problem: the person decides.
                         c.triage = Some(CheckTriage {
@@ -681,7 +693,9 @@ impl Stage<'_> {
                 continue;
             }
             let mut verdict = otto_verdict(r);
-            if baseline && !r.passed && r.blocked.is_none() && !r.timed_out {
+            if r.given_up.is_some() {
+                // It says nothing, so there is nothing to compare.
+            } else if baseline && !r.passed && r.blocked.is_none() && !r.timed_out {
                 let before = match base.get(&r.command) {
                     Some(before) => before,
                     None => {
@@ -1369,6 +1383,7 @@ fn otto_verdict(r: &Ran) -> Verdict {
         format!("run by Otto in {:.0} s{again}", r.duration_secs)
     };
     let summary = match (r.exit_code, &r.blocked) {
+        _ if let Some(why) = &r.given_up => format!("{NOT_VERIFIED}{why} ({took})."),
         _ if r.passed => format!("The command passed ({took})."),
         (Some(code), Some(needs)) => format!(
             "Blocked: needs {needs}. The command exited {code} in Otto's sandboxed run ({took})."
@@ -1376,6 +1391,10 @@ fn otto_verdict(r: &Ran) -> Verdict {
         _ if r.timed_out => format!("The command timed out and Otto stopped it ({took})."),
         (Some(code), None) => format!("The command failed with exit {code} ({took})."),
         (None, _) => format!("The command failed ({took})."),
+    };
+    let summary = match &r.ran_as {
+        Some(other) => format!("{summary} Ran in its place: `{}`.", clip(other, 500)),
+        None => summary,
     };
     Verdict {
         passed: r.passed,
@@ -1391,6 +1410,7 @@ fn otto_verdict(r: &Ran) -> Verdict {
             lock_wait_secs: r.lock_wait_secs,
             timed_out: r.timed_out,
             blocked: r.blocked.clone(),
+            given_up: (r.given_up.clone()).zip(r.given_up_by.clone()),
         }),
         preexisting: false,
         not_the_tasks: false,

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -6,8 +7,9 @@ use otto_core::{Error, Id, Result, cancel_signal::CancelSignal, new_id};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+use super::waits::{self, Ended, Look, Sight};
 use super::{QuestionDraft, Receipt, Report, Stage, parse_report, permission};
-use crate::executor::{AgentOutput, AgentProgress, FlowTurn};
+use crate::executor::{AgentOutput, AgentProgress, FlowTurn, ObservedCommand};
 use crate::heavy_lock::AcquireHeavyLockReq;
 use crate::service::{answer_question, checkpoint, park};
 use crate::token_opt::clip;
@@ -28,8 +30,6 @@ pub(super) struct Call<'a> {
     collect_commands: bool,
     delta_only: bool,
     thread: Option<Id>,
-    /// Its own active-time budget instead of the step's.
-    budget_secs: Option<u64>,
     /// A read-only turn that may read through Otto's governed tools.
     otto_tools: bool,
 }
@@ -44,6 +44,8 @@ enum FollowUp {
     Retry,
     /// A person's message ran after the turn: its reply is not the report.
     Report,
+    /// The turn, or what it waited for, was stopped by a decision.
+    Told(String),
 }
 
 const MAX_FORMAT_RETRIES: u32 = 1;
@@ -84,7 +86,6 @@ impl<'a> Call<'a> {
             collect_commands: false,
             delta_only: false,
             thread: None,
-            budget_secs: None,
             otto_tools: false,
         }
     }
@@ -155,11 +156,6 @@ impl<'a> Call<'a> {
     /// Bring back the commands the turn ran.
     pub(super) fn collect(mut self) -> Self {
         self.collect_commands = true;
-        self
-    }
-
-    pub(super) fn budget(mut self, secs: u64) -> Self {
-        self.budget_secs = Some(secs);
         self
     }
 
@@ -234,6 +230,15 @@ impl Stage<'_> {
             prior_commands.append(&mut output.commands);
             if output.session_id.is_some() {
                 thread.clone_from(&output.session_id);
+            }
+            if let Some(told) = output.told.take().filter(|_| output.error.is_some()) {
+                if told.kind == WaitKind::Turn && told.word == WaitWord::Without {
+                    return self
+                        .cut_short(&job, &key, told, output, prior_commands)
+                        .await;
+                }
+                follow_up = Some(FollowUp::Told(told_worker(&told)));
+                continue;
             }
             if let Some(error) = output.error.take() {
                 let class = output.error_class.as_deref();
@@ -374,6 +379,162 @@ impl Stage<'_> {
         }
     }
 
+    /// The run goes on without the rest of a turn: what it left in its folder
+    /// stands, with a report that says so.
+    async fn cut_short(
+        &self,
+        job: &Call<'_>,
+        key: &str,
+        told: Ended,
+        output: AgentOutput,
+        commands: Vec<ObservedCommand>,
+    ) -> Result<Option<Receipt>> {
+        let who = match told.by.as_str() {
+            BY_AI => "the run's lead",
+            _ => "a person",
+        };
+        let minutes = told.after.as_secs().div_ceil(60);
+        let ended = format!("was ended by {who} after {minutes} min ({})", told.why);
+        if job.collects() {
+            return Err(Error::Upstream(format!("the collector {ended}")));
+        }
+        let summary = match job.role {
+            AgentRole::Planner => format!(
+                "Looking for other repositories {ended}; the run goes on with the picked one. More can be added while it is open."
+            ),
+            AgentRole::PlanReviewer => {
+                format!("The plan review {ended}; the plan proceeds without it.")
+            }
+            AgentRole::Summarizer => {
+                let snap = self.service.store.snapshot(&self.run.id).await?;
+                let stop = super::outcome::Stop {
+                    status: RunStatus::Completed,
+                    reason: format!("The summarizer {ended}; this is the run's record."),
+                    resume: String::new(),
+                };
+                super::outcome::build(&snap, Vec::new(), &stop).1
+            }
+            _ => format!("The turn {ended}. Its work is kept in its folder and was not reported."),
+        };
+        let receipt = Receipt {
+            report: Report {
+                summary,
+                ..Report::default()
+            },
+            session: output.session_id,
+            completed_commands: (commands.iter().filter(|c| c.passed))
+                .map(|c| c.command.clone())
+                .collect(),
+            commands,
+        };
+        let saved = self
+            .service
+            .store
+            .change(&self.run.id, |snap, out| {
+                let live = self.live(snap);
+                if live {
+                    checkpoint(out, key, &receipt);
+                }
+                Ok(live)
+            })
+            .await?;
+        Ok(saved.then_some(receipt))
+    }
+
+    /// Whether the run can go on when this turn ends without its report.
+    fn spare(&self, agent: &ThreadFlowAgent) -> bool {
+        let job = agent.label.rsplit(" · ").next().unwrap_or_default();
+        matches!(
+            agent.role,
+            AgentRole::Implementer
+                | AgentRole::Fixer
+                | AgentRole::PlanReviewer
+                | AgentRole::Summarizer
+        ) || job == super::repos::JOB
+            || job.starts_with(super::facts::COLLECTOR)
+    }
+
+    /// Looks after `agent`'s turn, for a task of its own: a store write of it
+    /// must not wait for the turn's other work.
+    fn minded(
+        &self,
+        agent: ThreadFlowAgent,
+        shown: Arc<Mutex<Shown>>,
+    ) -> impl Future<Output = Ended> + Send + 'static {
+        let (service, run) = (self.service.clone(), self.run.clone());
+        let (step, spec) = (self.step.clone(), self.spec.clone());
+        let (repo, cancel) = (self.repo.clone(), self.cancel.clone());
+        async move {
+            let stage = Stage {
+                service: &service,
+                run: &run,
+                step: &step,
+                spec: &spec,
+                repo: &repo,
+                cancel: &cancel,
+                deciding: otto_core::keyed_lock::KeyedLocks::new(),
+            };
+            let (stage, agent) = (&stage, &agent);
+            let look: Look<'_> = Box::new(move || {
+                let now = shown.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                Box::pin(stage.sight(agent, now))
+            });
+            stage.mind(agent.id.clone(), Some(agent), look).await
+        }
+    }
+
+    /// What `agent` does now: the command, query or tool it waits for, else
+    /// its turn. `None` while it waits for the lock or a person.
+    async fn sight(&self, agent: &ThreadFlowAgent, now: Shown) -> Option<Sight> {
+        // Shorter ones come and go; they are part of the turn.
+        const SHORT: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+        if now.waits {
+            return None;
+        }
+        let (pid, open) = match &now.session {
+            Some(thread) => self.service.executor.open_work(thread).await,
+            None => (None, None),
+        };
+        let quiet = now.heard.elapsed();
+        let open = open.and_then(|work| {
+            let since = Utc::now().signed_duration_since(work.since);
+            Some((since.to_std().ok().filter(|s| *s >= SHORT)?, work))
+        });
+        let turn = Sight {
+            key: format!("turn:{}", agent.label),
+            kind: WaitKind::Turn,
+            what: agent.label.clone(),
+            elapsed: now.work.elapsed().saturating_sub(now.locked),
+            quiet,
+            tail: String::new(),
+            pid,
+            alive: false,
+            spare: self.spare(agent),
+            other: true,
+        };
+        Some(match open {
+            None => turn,
+            Some((elapsed, work)) => {
+                let what = match &work.tool {
+                    Some(tool) => format!("{tool}: {}", work.what),
+                    None => work.what,
+                };
+                Sight {
+                    key: format!("tool:{}", super::check_runner::short_hash(&what)),
+                    kind: WaitKind::Tool,
+                    // The daemon asks the database server itself.
+                    alive: (work.tool.as_deref()).is_some_and(|t| t.ends_with("otto_db_query")),
+                    what,
+                    elapsed,
+                    quiet: quiet.min(elapsed),
+                    tail: work.output.unwrap_or_default(),
+                    spare: true,
+                    ..turn
+                }
+            }
+        })
+    }
+
     /// The next turn's prompt. A fresh thread has no context, so it gets the
     /// full brief (which carries prior answers); the same thread gets only
     /// the follow-up.
@@ -389,11 +550,18 @@ impl Stage<'_> {
         };
         if !same_thread {
             let mut prompt = self.prompt(job, snap);
-            if let FollowUp::Format { error, excerpt } = next {
-                prompt.push_str("\n\n");
-                prompt.push_str(&format_correction(error));
-                prompt.push_str(" Previous reply excerpt:\n");
-                prompt.push_str(excerpt);
+            match next {
+                FollowUp::Format { error, excerpt } => {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(&format_correction(error));
+                    prompt.push_str(" Previous reply excerpt:\n");
+                    prompt.push_str(excerpt);
+                }
+                FollowUp::Told(note) => {
+                    prompt.push_str("\n\n");
+                    prompt.push_str(note);
+                }
+                _ => {}
             }
             return prompt;
         }
@@ -409,6 +577,7 @@ impl Stage<'_> {
                 json!(self.answers(job, snap)),
             ),
             FollowUp::Retry => "Your previous turn was interrupted by a transient provider error. Continue this step and return the requested JSON object only.".into(),
+            FollowUp::Told(note) => note.clone(),
             FollowUp::Report => "A person wrote to you in this thread during this step. Finish the step with what they asked for in mind, then return the requested JSON object only, covering what they asked for too.".into(),
         }
     }
@@ -880,7 +1049,7 @@ impl Stage<'_> {
             worktree_path: job.cwd.map(|p| p.to_string_lossy().into_owned()),
             status: AgentStatus::Queued,
             activity: "Queued".into(),
-            budget_secs: job.budget_secs.unwrap_or(self.step.budget_secs),
+            budget_secs: self.step.budget_secs,
             active_secs: 0,
             lock_wait_secs: 0,
             tokens_in: 0,
@@ -1026,7 +1195,10 @@ impl Stage<'_> {
         tokio::pin!(running);
         // Waiting on a decision is not work.
         let mut work = WorkClock::new(Duration::from_secs(initial_wait));
-        let judges = agent.label.ends_with(&format!(" · {}", permission::JOB));
+        // A turn that decides about another one is not asked about itself.
+        let judges = [permission::JOB, waits::JOB]
+            .iter()
+            .any(|job| agent.label.ends_with(&format!(" · {job}")));
         let mut asked: Vec<Id> = Vec::new();
         let decider_cancel = CancelSignal::new();
         let (to_decide, requests) = mpsc::unbounded_channel();
@@ -1041,18 +1213,26 @@ impl Stage<'_> {
         let mut live = LiveState::default();
         let mut line = String::new();
         let mut throttle = watchdog::LineThrottle::default();
-        let mut exit_error = None;
         let mut last_resource = Instant::now();
         let mut last_progress = Instant::now();
         let mut stop_deadline = None;
         let mut stream_open = true;
         // A live wait on a person (approval) outlasts later activity events.
         let mut waiting_input = false;
-        let period = if agent.budget_secs > 0 {
-            watchdog::LIVE_TICK.min(Duration::from_secs(agent.budget_secs))
-        } else {
-            watchdog::LIVE_TICK
-        };
+        let period = watchdog::LIVE_TICK;
+        let shown = Arc::new(Mutex::new(Shown {
+            session: session.clone(),
+            heard: Instant::now(),
+            waits: false,
+            work,
+            locked: Duration::ZERO,
+        }));
+        let (mut heard, mut locked) = (Instant::now(), 0);
+        let mut minding = tokio::task::JoinSet::new();
+        if !judges {
+            minding.spawn(self.minded(agent.clone(), shown.clone()));
+        }
+        let mut told = None;
         let mut clock = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         self.progress(
@@ -1066,8 +1246,21 @@ impl Stage<'_> {
         )
         .await?;
         let result = loop {
+            *shown.lock().unwrap_or_else(|e| e.into_inner()) = Shown {
+                session: session.clone(),
+                heard,
+                waits: waiting_input || locked == u64::MAX,
+                work,
+                locked: Duration::from_secs(locked),
+            };
             tokio::select! {
             output = &mut running => break output,
+            Some(ended) = minding.join_next(), if told.is_none() && !child_cancel.is_cancelled() => {
+                let Ok(ended) = ended else { continue };
+                told = Some(ended);
+                child_cancel.cancel();
+                stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
+            }
             () = async {
                 if let Some(deadline) = stop_deadline { tokio::time::sleep_until(deadline).await; }
                 else { std::future::pending::<()>().await; }
@@ -1083,6 +1276,7 @@ impl Stage<'_> {
                 stop_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(15));
             },
             event = rx.recv(), if stream_open => {
+                heard = Instant::now();
                 let state_change = !matches!(&event, Some(AgentProgress::Activity(_) | AgentProgress::Live(_)));
                 let (status, text) = match event {
                     Some(AgentProgress::Started(id)) => {
@@ -1166,14 +1360,13 @@ impl Stage<'_> {
                 let current = state.agents.iter().find(|a| a.id == agent.id).unwrap_or(agent);
                 let status = current.status;
                 let elapsed = work.elapsed();
-                let active = watchdog::active_secs(elapsed, current.lock_wait_secs);
                 let now = Instant::now();
                 let mut stalled = false;
-                if agent.budget_secs > 0 && active >= agent.budget_secs {
-                    exit_error = Some("agent exceeded its active-time budget".into());
-                    stop_deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(15));
-                    child_cancel.cancel();
-                } else if matches!(status, AgentStatus::WaitingLock | AgentStatus::WaitingInput) {
+                locked = match status {
+                    AgentStatus::WaitingLock => u64::MAX,
+                    _ => current.lock_wait_secs,
+                };
+                if matches!(status, AgentStatus::WaitingLock | AgentStatus::WaitingInput) {
                     // Waiting on the lock or a person is not silence.
                     quiet.progress(now);
                 } else {
@@ -1201,7 +1394,7 @@ impl Stage<'_> {
                     }
                 }
                 live.quiet_secs = quiet.quiet(now).as_secs();
-                if exit_error.is_none() && !stalled {
+                if !stalled {
                     // A live line held back by the throttle goes out now.
                     let held = (status == AgentStatus::Running && throttle.flush(&live.key(&line), now)).then(|| line.clone());
                     self.beat(&agent.id, &session, held, status, false, elapsed, Some(&live)).await;
@@ -1236,9 +1429,13 @@ impl Stage<'_> {
             ..AgentOutput::default()
         });
         output.session_id = output.session_id.or(session);
-        if exit_error.is_some() {
-            output.error = exit_error;
+        minding.shutdown().await;
+        self.waited(&agent.id).await;
+        // A decision about a turn that ended by itself is void.
+        if let Some(told) = told.filter(|_| output.error.is_some() || output.reply.is_empty()) {
+            output.error = Some(format!("Stopped by a decision: {}", clip(&told.why, 250)));
             output.error_class = None;
+            output.told = Some(told);
         }
         let accepted = self.settle(agent, &output, work.elapsed()).await?;
         if !accepted {
@@ -1363,7 +1560,9 @@ impl Stage<'_> {
                 if accepted {
                     // Stalled is never a kill: a stalled turn that still
                     // finished cleanly reads Done.
-                    a.status = if a.status == AgentStatus::Stalled && output.error.is_some() {
+                    a.status = if output.told.is_some() {
+                        AgentStatus::Cancelled
+                    } else if a.status == AgentStatus::Stalled && output.error.is_some() {
                         AgentStatus::Stalled
                     } else if output.error.is_some() {
                         AgentStatus::Failed
@@ -1419,6 +1618,7 @@ impl Stage<'_> {
 }
 
 /// The time a turn worked: its waits on a decision are left out.
+#[derive(Clone, Copy)]
 struct WorkClock {
     started: Instant,
     before: Duration,
@@ -1447,6 +1647,45 @@ impl WorkClock {
     fn elapsed(&self) -> Duration {
         let held = self.held + self.since.map_or(Duration::ZERO, |s| s.elapsed());
         (self.started.elapsed() + self.before).saturating_sub(held)
+    }
+}
+
+/// What the monitor knows of its turn, for who looks after it.
+#[derive(Clone)]
+struct Shown {
+    session: Option<Id>,
+    /// Its last sign of anything.
+    heard: Instant,
+    /// It waits for the lock or a person.
+    waits: bool,
+    work: WorkClock,
+    /// Waited for the lock meanwhile.
+    locked: Duration,
+}
+
+/// What a worker reads after its turn, or what it waited for, was stopped.
+fn told_worker(told: &Ended) -> String {
+    let how = match told.how.trim() {
+        "" => String::new(),
+        how => format!(" Do this: {}", clip(how, 2_000)),
+    };
+    let who = match told.by.as_str() {
+        BY_AI => "The run's lead",
+        _ => "A person",
+    };
+    let why = clip(&told.why, 2_000);
+    let minutes = told.after.as_secs().div_ceil(60);
+    let what = clip(&told.what, 1_000);
+    match (told.kind, told.word) {
+        (WaitKind::Tool, WaitWord::Without) => format!(
+            "{who} stopped this after {minutes} min: {what}\nWhy: {why}\nDo not run it again. Go on without it, and report what it would have shown as not verified, with this reason.{how} Continue the step and return the requested JSON object only."
+        ),
+        (WaitKind::Tool, _) => format!(
+            "{who} stopped this after {minutes} min: {what}\nWhy: {why}\nRun it again.{how} Continue the step and return the requested JSON object only."
+        ),
+        _ => format!(
+            "{who} interrupted your turn after {minutes} min. Why: {why}{how}\nContinue the step and return the requested JSON object only."
+        ),
     }
 }
 

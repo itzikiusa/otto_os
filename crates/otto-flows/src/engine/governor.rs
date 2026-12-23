@@ -1,23 +1,18 @@
-//! The run's governor, beside the step loop: turn budgets per role, the
-//! run's wall-time and token budget, and the deadline on blocking questions.
+//! The run's governor, beside the step loop: the run's wall-time and token
+//! budget, and the deadline on blocking questions.
 //!
-//! A turn at 80% of its role's budget is told to wrap up; at 100% to stop
-//! and report what is left (its task gets a follow-up). A builder, plan
-//! reviewer or summarizer still running at 150% is ended: its checkpoint
-//! gets a stand-in report so the step continues with the work its worktree
-//! holds, and the run is re-driven instead of failing.
-use std::collections::HashSet;
+//! No turn, check or query has a limit of its own (see `waits`); the run's
+//! budget is the one there is. Near it the run says so and the lead decides
+//! what is finished first; at it the run is parked with everything saved, and
+//! Resume gives it one more. A run without one goes on until it is done.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use otto_core::{Id, cancel_signal::CancelSignal};
-use serde_json::json;
-use tokio::sync::Mutex;
+use otto_core::cancel_signal::CancelSignal;
 
-use super::{Receipt, Report};
-use crate::service::{FlowsService, answer_question, checkpoint, park};
+use super::{plan_change, repos};
+use crate::service::{FlowsService, answer_question, park};
 use crate::types::*;
 
 pub(crate) const TICK: Duration = if cfg!(test) {
@@ -25,13 +20,6 @@ pub(crate) const TICK: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(5)
 };
-
-pub(crate) const WRAP_UP: &str = "Thread Flow: this turn is at 80% of its time budget. Wrap up: commit what works, then return your JSON report with what is done and what is left.";
-pub(crate) const STOP_NOW: &str = "Thread Flow: this turn reached its time budget. Stop now and return your JSON report: what works, and what is left as a follow-up. Unreported work is kept in your folder.";
-/// The checkpoint marking a task whose builder ran out of its budget.
-pub(crate) fn followup_key(task: &str) -> String {
-    format!("followup:{task}")
-}
 
 /// The pause-after-planning gate: a person's review, never auto-answered.
 const PAUSE_QUESTION: &str = "Review the checklist, then continue";
@@ -162,35 +150,57 @@ pub(crate) fn budget_limits(m: &FlowRunMetrics, wall_cap: u64, token_cap: u64) -
     (wall, tokens)
 }
 
-/// Roles whose cut turn can stand on a stand-in report.
-fn stands_in(role: AgentRole) -> bool {
-    matches!(
-        role,
-        AgentRole::Implementer | AgentRole::Fixer | AgentRole::PlanReviewer | AgentRole::Summarizer
-    )
-}
-
-#[derive(Default)]
-struct Seen {
-    nudged: HashSet<Id>,
-    stopped: HashSet<Id>,
-    cut: HashSet<Id>,
+/// Once per budget, at four fifths of it: what to tell the person. The lead is
+/// asked what is finished first when tasks have not started yet.
+fn near_the_cap(
+    s: &mut FlowRunSnapshot,
+    wall_cap: u64,
+    wall_limit: u64,
+    (token_cap, fresh, token_limit): (u64, u64, u64),
+) -> Option<(ThreadFlowRun, String)> {
+    let wall = s.run.metrics.wall_secs;
+    let left = |cap: u64, used: u64, limit: u64| {
+        let left = limit.saturating_sub(used);
+        (cap > 0 && left <= cap / 5).then_some(left)
+    };
+    let what = match left(wall_cap, wall, wall_limit) {
+        Some(left) => format!("{} of its {} min", left.div_ceil(60), wall_cap / 60),
+        None => {
+            let left = left(token_cap, fresh, token_limit)?;
+            format!("{left} of its {token_cap} fresh tokens")
+        }
+    };
+    let budget = s.run.metrics.budget_hits + 1;
+    if s.run.metrics.budget_near >= budget {
+        return None;
+    }
+    s.run.metrics.budget_near = budget;
+    let open: Vec<String> = (s.tasks.iter())
+        .filter(|t| t.status == TaskStatus::Pending)
+        .map(|t| format!("{}. {}", t.seq, t.title))
+        .collect();
+    let mut note = format!(
+        "⏳ This run has {what} left. At the end of it the run pauses with everything saved; Resume gives it as much again."
+    );
+    if !open.is_empty() && plan_change::allowed(&s.run.config) {
+        let mut change = repos::asked(
+            format!("The run has {what} left and not every task was started"),
+            Vec::new(),
+        );
+        change.wants = vec![
+            "Order: which open tasks are finished first, so that what is done by then is useful by itself. Refuse this when the order is right already. Nothing asked for is dropped: the run pauses at the end of its budget and a person can give it more.".into(),
+        ];
+        change.evidence = format!("Not started: {}", open.join("; "));
+        plan_change::register(&mut s.run, "Otto".into(), change);
+        note.push_str(" The lead decides which open tasks come first.");
+    }
+    Some((s.run.clone(), note))
 }
 
 pub(crate) struct Governor<'a> {
     service: &'a Arc<FlowsService>,
     id: &'a str,
     cancel: &'a CancelSignal,
-    redrive: AtomicBool,
-    seen: Mutex<Seen>,
-}
-
-enum Act {
-    Notify(Id, &'static str),
-    Cut {
-        agent: Box<ThreadFlowAgent>,
-        key: String,
-    },
 }
 
 impl<'a> Governor<'a> {
@@ -203,15 +213,7 @@ impl<'a> Governor<'a> {
             service,
             id,
             cancel,
-            redrive: AtomicBool::new(false),
-            seen: Mutex::new(Seen::default()),
         }
-    }
-
-    /// A turn was cut with a stand-in report: the step's error is not the
-    /// run's, and the run is driven again.
-    pub(crate) fn redrive(&self) -> bool {
-        self.redrive.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn watch(&self) {
@@ -235,17 +237,14 @@ impl<'a> Governor<'a> {
 
     async fn tick(&self, secs: u64) -> otto_core::Result<()> {
         let now = Utc::now();
-        let mut seen = self.seen.lock().await;
-        let seen = &mut *seen;
-        let acts = self
+        let near = self
             .service
             .store
-            .change(self.id, |s, out| {
-                let mut acts = Vec::new();
+            .change(self.id, |s, _| {
                 if !matches!(s.run.status, RunStatus::Running | RunStatus::WaitingInput)
                     || self.cancel.is_cancelled()
                 {
-                    return Ok(acts);
+                    return Ok(None);
                 }
                 let cfg = s.run.config.clone();
                 // Only time the run works counts: waiting on a person (an
@@ -288,8 +287,9 @@ impl<'a> Governor<'a> {
                             "Budget reached: {used}. Resume grants one more budget and continues from the last finished turn; every worktree is kept."
                         )),
                     );
-                    return Ok(acts);
+                    return Ok(None);
                 }
+                let near = near_the_cap(s, wall_cap, wall_limit, (token_cap, fresh, token_limit));
                 // Blocking questions: the lead answers at the deadline.
                 let mut answered = false;
                 for q in s
@@ -340,129 +340,11 @@ impl<'a> Governor<'a> {
                 if answered {
                     crate::service::settle_answered(s);
                 }
-                // Turn budgets.
-                let step = s.run.current_step_id.clone();
-                let step_title = step
-                    .as_ref()
-                    .and_then(|id| s.steps.iter().find(|st| &st.id == id))
-                    .map(|st| st.title.clone());
-                for a in s.agents.iter().filter(|a| {
-                    a.finished_at.is_none()
-                        && matches!(a.status, AgentStatus::Running | AgentStatus::Stalled)
-                }) {
-                    let budget = cfg.turn_budget(a.role) * 1000;
-                    let Some(session) = a.session_id.clone() else {
-                        continue;
-                    };
-                    if budget == 0 {
-                        continue;
-                    }
-                    let spent = (now - a.started_at).num_milliseconds().max(0) as u64;
-                    let asked = s.run.permissions.iter().filter(|p| p.agent_id == a.id);
-                    let waited: u64 = asked.map(|p| p.waited_ms(now)).sum();
-                    let spent = spent.saturating_sub(a.lock_wait_secs * 1000 + waited);
-                    if spent * 10 >= budget * 8 && seen.nudged.insert(a.id.clone()) {
-                        acts.push(Act::Notify(session.clone(), WRAP_UP));
-                    }
-                    if spent >= budget && seen.stopped.insert(a.id.clone()) {
-                        acts.push(Act::Notify(session.clone(), STOP_NOW));
-                        if !s.run.metrics.budget_exhausted_agents.contains(&a.id) {
-                            s.run.metrics.budget_exhausted_agents.push(a.id.clone());
-                        }
-                        if let Some(task) = &a.task_id
-                            && matches!(a.role, AgentRole::Implementer | AgentRole::Fixer)
-                        {
-                            checkpoint(out, &followup_key(task), json!(a.id));
-                        }
-                    }
-                    if spent * 2 >= budget * 3
-                        && let (Some(step), Some(title)) = (&step, &step_title)
-                        && let Some(job) = a.label.strip_prefix(&format!("{title} · "))
-                        && (stands_in(a.role) || job == super::repos::JOB)
-                        && seen.cut.insert(a.id.clone())
-                    {
-                        acts.push(Act::Cut {
-                            agent: Box::new(a.clone()),
-                            key: format!("{step}:{job}"),
-                        });
-                    }
-                }
-                Ok(acts)
+                Ok(near)
             })
             .await?;
-        for act in acts {
-            match act {
-                Act::Notify(session, text) => {
-                    self.service.executor.notify_thread(&session, text).await;
-                }
-                Act::Cut { agent, key } => self.cut(*agent, &key).await?,
-            }
-        }
-        Ok(())
-    }
-
-    /// End `agent`'s turn, keeping its work: its checkpoint gets a stand-in
-    /// report unless the turn already settled one.
-    async fn cut(&self, agent: ThreadFlowAgent, key: &str) -> otto_core::Result<()> {
-        if self
-            .service
-            .store
-            .checkpoint(self.id, key)
-            .await?
-            .is_some_and(|v| !v.is_null())
-        {
-            return Ok(());
-        }
-        let budget = {
-            let snap = self.service.store.snapshot(self.id).await?;
-            snap.run.config.turn_budget(agent.role) / 60
-        };
-        let summary = match agent.role {
-            AgentRole::Planner => format!(
-                "Looking for other repositories reached its {budget}-min budget and was ended; the run goes on with the picked one. More can be added while it is open."
-            ),
-            AgentRole::PlanReviewer => format!(
-                "The plan review reached its {budget}-min budget and was ended; the plan proceeds without it."
-            ),
-            AgentRole::Summarizer => {
-                let snap = self.service.store.snapshot(self.id).await?;
-                let stop = super::outcome::Stop {
-                    status: RunStatus::Completed,
-                    reason: format!(
-                        "The summarizer reached its {budget}-min budget; this is the run's record."
-                    ),
-                    resume: String::new(),
-                };
-                super::outcome::build(&snap, Vec::new(), &stop).1
-            }
-            _ => format!(
-                "Turn budget ({budget} min) reached: the turn was ended and its work kept in its folder. What is left moves to a follow-up task."
-            ),
-        };
-        let receipt = Receipt {
-            report: Report {
-                summary,
-                ..Report::default()
-            },
-            session: agent.session_id.clone(),
-            completed_commands: Vec::new(),
-            commands: Vec::new(),
-        };
-        self.service
-            .store
-            .change(self.id, |s, out| {
-                checkpoint(out, key, &receipt);
-                if let Some(a) = s.agents.iter_mut().find(|a| a.id == agent.id) {
-                    a.activity = "Turn budget reached: ended, work kept".into();
-                }
-                Ok(())
-            })
-            .await?;
-        self.redrive.store(true, Ordering::SeqCst);
-        if let Some(session) = &agent.session_id {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(10), self.service.executor.stop(session))
-                    .await;
+        if let Some((run, note)) = near {
+            self.service.notify_root(&run, &note).await;
         }
         Ok(())
     }

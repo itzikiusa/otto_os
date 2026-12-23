@@ -532,12 +532,6 @@ pub(crate) fn unknown_key(patch: &Value, applied: &FlowPresetConfig) -> Result<O
 /// The budgets and caps a depth implies when the preset leaves them unset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DepthDefaults {
-    pub planner: u64,
-    pub plan_reviewer: u64,
-    pub builder: u64,
-    pub verifier: u64,
-    pub reviewer: u64,
-    pub summary: u64,
     pub run_secs: u64,
     pub run_tokens: u64,
     pub checks_per_task: usize,
@@ -551,12 +545,6 @@ pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
     match depth {
         // One lead, no plan reviewers, the standard gate, one review pass.
         FlowDepth::Quick => DepthDefaults {
-            planner: 10 * MIN,
-            plan_reviewer: 0,
-            builder: 15 * MIN,
-            verifier: 8 * MIN,
-            reviewer: 8 * MIN,
-            summary: 3 * MIN,
             run_secs: 60 * MIN,
             run_tokens: 5_000_000,
             checks_per_task: 2,
@@ -564,26 +552,14 @@ pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
             review_fix_iterations: 1,
         },
         FlowDepth::Standard => DepthDefaults {
-            planner: 10 * MIN,
-            plan_reviewer: 5 * MIN,
-            builder: 20 * MIN,
-            verifier: 8 * MIN,
-            reviewer: 8 * MIN,
-            summary: 3 * MIN,
             run_secs: 3 * 60 * MIN,
             run_tokens: 20_000_000,
             checks_per_task: 4,
             verify_fix_rounds: 2,
             review_fix_iterations: 2,
         },
-        // Every reviewer and pass, each still time-boxed.
+        // Every reviewer and pass.
         FlowDepth::Deep => DepthDefaults {
-            planner: 20 * MIN,
-            plan_reviewer: 15 * MIN,
-            builder: 40 * MIN,
-            verifier: 15 * MIN,
-            reviewer: 15 * MIN,
-            summary: 5 * MIN,
             run_secs: 8 * 60 * MIN,
             run_tokens: 60_000_000,
             checks_per_task: 8,
@@ -594,18 +570,19 @@ pub(crate) fn depth_defaults(depth: FlowDepth) -> DepthDefaults {
 }
 
 impl FlowPresetConfig {
-    /// The turn budget of `role` in seconds; 0 = none.
-    pub(crate) fn turn_budget(&self, role: AgentRole) -> u64 {
-        let d = depth_defaults(self.depth);
+    /// How long the person expects a turn of `role` to take, in seconds, when
+    /// they said so. It ends no turn: the lead is asked about a longer one.
+    pub(crate) fn turn_expected(&self, role: AgentRole) -> Option<u64> {
         let b = &self.turn_budgets;
-        match role {
-            AgentRole::Planner | AgentRole::Scanner => b.planner.unwrap_or(d.planner),
-            AgentRole::PlanReviewer => b.plan_reviewer.unwrap_or(d.plan_reviewer),
-            AgentRole::Implementer | AgentRole::Fixer => b.builder.unwrap_or(d.builder),
-            AgentRole::Skeptic => b.verifier.unwrap_or(d.verifier),
-            AgentRole::TaskReviewer | AgentRole::LensReviewer => b.reviewer.unwrap_or(d.reviewer),
-            AgentRole::Summarizer | AgentRole::Conductor => b.summary.unwrap_or(d.summary),
-        }
+        let secs = match role {
+            AgentRole::Planner | AgentRole::Scanner => b.planner,
+            AgentRole::PlanReviewer => b.plan_reviewer,
+            AgentRole::Implementer | AgentRole::Fixer => b.builder,
+            AgentRole::Skeptic => b.verifier,
+            AgentRole::TaskReviewer | AgentRole::LensReviewer => b.reviewer,
+            AgentRole::Summarizer | AgentRole::Conductor => b.summary,
+        };
+        secs.filter(|s| *s > 0)
     }
 
     /// The run's wall-time budget in seconds; 0 = none.

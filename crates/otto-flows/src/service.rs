@@ -130,6 +130,8 @@ pub struct FlowsService {
     /// The sandbox and login `PATH` Otto runs command checks with; without
     /// it every check goes to the verifier agent.
     checks: std::sync::OnceLock<Arc<dyn crate::engine::CheckHost>>,
+    /// When something that runs long is asked about.
+    pace: std::sync::OnceLock<crate::engine::Pace>,
 }
 
 impl FlowsService {
@@ -155,6 +157,7 @@ impl FlowsService {
             resource_notices: std::sync::Mutex::default(),
             security: std::sync::OnceLock::new(),
             checks: std::sync::OnceLock::new(),
+            pace: std::sync::OnceLock::new(),
         });
         service.watch_lock();
         service
@@ -524,6 +527,7 @@ impl FlowsService {
             branch_notice: None,
             plan_changes: Vec::new(),
             permissions: Vec::new(),
+            waits: Vec::new(),
         };
         // Once session creation begins, the run and its thread must settle
         // together even if the HTTP caller disconnects.
@@ -862,9 +866,14 @@ impl FlowsService {
                     }
                 }
             }
-            // A stopped run always leaves a result.
+            // A stopped run always leaves a result; a failed one's is put in
+            // better words later, however long that takes.
             if let Err(error) = crate::engine::outcome::record(&self, &id, stop).await {
                 tracing::warn!(%id, %error, "writing a stopped Thread Flow's result");
+            }
+            // The engine's tests script every turn; this is a real summarizer's.
+            if !cfg!(test) {
+                tokio::spawn(crate::engine::outcome::rewrite(self.clone(), id.clone()));
             }
             self.lock.remove_run(&id);
             let _ = self.lock_metrics(&id).await;
@@ -1453,6 +1462,8 @@ impl FlowsService {
                     evidence: Vec::new(),
                     triage: None,
                     decision: None,
+                    expected_secs: None,
+                    expected_why: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -1774,6 +1785,41 @@ impl FlowsService {
                 if let Some(p) = snap.run.permissions.iter_mut().find(|p| p.id == pid) {
                     p.settle(status, Some(by), note.unwrap_or_default());
                 }
+                Ok(())
+            })
+            .await
+    }
+
+    /// A decision about wait `wid` of run `id`, by its lead or by a person,
+    /// who may also decide before anybody asked. What runs is told by the
+    /// engine that looks after it; the first decision that ends it counts.
+    /// The caller checks that a person may act in the run.
+    pub async fn answer_wait(&self, id: &str, wid: &str, answer: FlowWaitAnswer) -> Result<()> {
+        if answer.reason.trim().is_empty() {
+            return Err(Error::Invalid("a reason is required".into()));
+        }
+        self.store
+            .change(id, |snap, _| {
+                let wait = (snap.run.waits.iter_mut())
+                    .find(|w| w.id == wid)
+                    .ok_or_else(|| Error::NotFound("flow wait".into()))?;
+                let by_lead = matches!(answer.by.as_str(), BY_AI | BY_RULE);
+                if wait.ended_at.is_some()
+                    || wait.stopped().is_some()
+                    || (by_lead && wait.asked_at.is_none())
+                {
+                    return Err(Error::Conflict("this wait is already over".into()));
+                }
+                let now = Utc::now();
+                let elapsed = now.signed_duration_since(wait.started_at).num_seconds();
+                wait.answers.push(FlowWaitAnswer {
+                    at: now,
+                    elapsed_secs: elapsed.max(0) as u64,
+                    last_line: wait.last_line.clone(),
+                    ..answer
+                });
+                wait.asked_at = None;
+                wait.asks_person = false;
                 Ok(())
             })
             .await
@@ -2497,6 +2543,12 @@ pub(crate) fn park(snap: &mut FlowRunSnapshot, status: RunStatus, reason: Option
     for p in snap.run.permissions.iter_mut().filter(|p| p.open()) {
         p.settle(PermissionStatus::Withdrawn, None, "The run stopped first");
     }
+    snap.run.waits.retain_mut(|w| {
+        if w.ended_at.is_none() {
+            crate::engine::end_wait(w);
+        }
+        !w.answers.is_empty()
+    });
     for agent in &mut snap.agents {
         if agent.finished_at.is_none()
             && matches!(
@@ -2671,6 +2723,15 @@ impl FlowsService {
     /// Let Otto run command checks itself (`engine/check_runner.rs`).
     pub fn set_check_host(&self, host: Arc<dyn crate::engine::CheckHost>) {
         let _ = self.checks.set(host);
+    }
+
+    pub(crate) fn pace(&self) -> crate::engine::Pace {
+        self.pace.get().copied().unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pace(&self, pace: crate::engine::Pace) {
+        let _ = self.pace.set(pace);
     }
 
     pub(crate) fn check_host(&self) -> Option<&Arc<dyn crate::engine::CheckHost>> {

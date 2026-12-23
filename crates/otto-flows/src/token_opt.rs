@@ -27,13 +27,13 @@ fn command(cwd: &Path) -> tokio::process::Command {
 }
 
 async fn output(cmd: &mut tokio::process::Command) -> Result<std::process::Output> {
-    output_within(cmd, 45).await
+    output_within(cmd, GIT_SECS).await
 }
 
-/// Worktree checkouts and patch application touch every file of a large
-/// repository; give them longer than a metadata query. `hardened_command`
-/// sets `kill_on_drop`, so a timeout also stops the child.
-const CHECKOUT_SECS: u64 = 180;
+/// No work is cut because a repository is large or the disk is busy: this only
+/// ends a git command that never comes back. `hardened_command` sets
+/// `kill_on_drop`, so it also stops the child.
+const GIT_SECS: u64 = 60 * 60;
 
 async fn output_within(
     cmd: &mut tokio::process::Command,
@@ -180,7 +180,7 @@ async fn git_prefix(cwd: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> 
         .stdout
         .take()
         .ok_or_else(|| Error::Internal("no git output pipe".into()))?;
-    tokio::time::timeout(Duration::from_secs(45), async {
+    tokio::time::timeout(Duration::from_secs(GIT_SECS), async {
         let mut bytes = Vec::new();
         (&mut stdout)
             .take(limit as u64 + 1)
@@ -868,7 +868,7 @@ pub(crate) async fn prepare_worktree(cwd: &Path, target: &Path, base: &str) -> R
                     .args(["worktree", "add", "--force", "--detach", "--"])
                     .arg(target)
                     .arg(&start),
-                CHECKOUT_SECS,
+                GIT_SECS,
             )
             .await?,
         )?;
@@ -876,13 +876,13 @@ pub(crate) async fn prepare_worktree(cwd: &Path, target: &Path, base: &str) -> R
     checked(
         output_within(
             command(target).args(["read-tree", "--reset", "-u", base]),
-            CHECKOUT_SECS,
+            GIT_SECS,
         )
         .await?,
     )?;
     // A reused checkout may hold an abandoned attempt's untracked files;
     // ignored build output stays (warm caches).
-    checked(output_within(command(target).args(["clean", "-fdq"]), CHECKOUT_SECS).await?)?;
+    checked(output_within(command(target).args(["clean", "-fdq"]), GIT_SECS).await?)?;
     Ok(())
 }
 
@@ -892,7 +892,7 @@ pub(crate) async fn remove_worktree(root: &Path, target: &Path) -> Result<()> {
             command(root)
                 .args(["worktree", "remove", "--force", "--"])
                 .arg(target),
-            CHECKOUT_SECS,
+            GIT_SECS,
         )
         .await?,
     )?;
@@ -1069,7 +1069,7 @@ pub(crate) async fn apply_patch(cwd: &Path, args: &[&str], patch: Vec<u8>) -> Re
         write.map_err(|e| Error::Upstream(e.to_string()))?;
         Ok::<_, Error>(out)
     };
-    let applied = tokio::time::timeout(Duration::from_secs(CHECKOUT_SECS), apply)
+    let applied = tokio::time::timeout(Duration::from_secs(GIT_SECS), apply)
         .await
         .map_err(|_| Error::Upstream("integrating flow slice timed out".into()))?;
     applied?;
@@ -1215,7 +1215,7 @@ pub(crate) async fn git_output(
 
 /// [`git`] with a checkout's time budget.
 pub(crate) async fn git_slow(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    checked(git_output(cwd, args, CHECKOUT_SECS).await?)
+    checked(git_output(cwd, args, GIT_SECS).await?)
 }
 
 /// Stage everything in worktree `cwd` but private artifacts (`.env`, keys,
@@ -1227,7 +1227,7 @@ pub(crate) async fn stage_all(cwd: &Path) -> Result<()> {
                 .env_remove("GIT_LITERAL_PATHSPECS")
                 .args(["add", "-A", "--", "."])
                 .args(private_excludes()),
-            CHECKOUT_SECS,
+            GIT_SECS,
         )
         .await?,
     )?;

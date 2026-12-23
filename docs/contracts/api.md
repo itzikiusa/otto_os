@@ -8976,9 +8976,9 @@ the run's other providers), `explore_on_miss` and
 `keep_only_measured_wins` (default false), `min_gain_pct` (0..=1000, default
 5), `explore_rounds` (0..=20, default 4), `depth` (`quick` | `standard` |
 `deep`, default `standard`), `turn_budgets` (`{planner, plan_reviewer,
-builder, verifier, reviewer, summary}` seconds, each `null` = the depth's
-default and `0` = none; Standard: 600, 300, 1200, 480, 480, 180; Quick has no
-plan reviewer and a 900 s builder; Deep doubles), `run_budget_secs` and
+builder, verifier, reviewer, summary}` seconds, each `null` or `0` = unknown:
+how long you expect one turn to take; it ends nothing, a longer turn is asked
+about, see "What runs long"), `run_budget_secs` and
 `run_budget_tokens` (`null` = the depth's default: 1 h / 3 h / 8 h and 5 M /
 20 M / 60 M fresh tokens; `0` = none), `question_auto_answer_secs` (`null` or
 `0` = wait for the person, the default; a number of seconds lets the lead
@@ -9011,9 +9011,9 @@ model of the planner's provider when that is known and enabled, for Claude
 `description`. Kinds are `plan`, `plan_review`, `scan`, `task_list`,
 `implement`, `task_review`, `summary`, `full_review`, `verify_findings`,
 `fix_loop`, `final_summary`, and `verify_gate`. `default_step_budget_secs` and
-each step's `budget_secs` take 0..=604800 seconds of active agent time. A step
-budget of 0 uses the default, and a default of 0 (the factory value) is
-unlimited. Built-in presets still at the old factory 600 s budgets are lifted to
+each step's `budget_secs` take 0..=604800 seconds of active agent time: how
+long one turn of the step is expected to take, 0 = unknown. No turn is ended by
+them. Built-in presets still at the old factory 600 s budgets are lifted to
 0 on startup and after a state restore; any other value is kept. Resuming a run
 started under the 600 s default lifts its unfinished 600 s steps the same way.
 
@@ -9039,16 +9039,34 @@ include `tokens_in`, `tokens_out`, `tokens_cached`, `tokens_saved_estimate`,
 `heavy_lock_queue_depth`, `resources`, `wall_secs` (seconds the run worked:
 running with no blocking question open; waiting on a person, paused and
 parked time do not count), `budget_hits`, `budget_base_wall_secs` and
-`budget_base_tokens` (the usage at the last budget hit; `null` before one)
-and `budget_exhausted_agents`.
+`budget_base_tokens` (the usage at the last budget hit; `null` before one),
+`budget_near` and `budget_exhausted_agents` (only builds that ended turns by
+the clock wrote it).
 
-**Governed runs.** Beside the step loop the daemon enforces each role's turn
-budget: at 80% the agent's thread gets a wrap-up note, at 100% a stop-and-
-report note (the agent is listed in `budget_exhausted_agents`; a builder's
-integrated task then gets one `Follow-up: …` task), and a builder, plan
-reviewer or summarizer still running at 150% is ended with a stand-in report
-for its turn, keeping its folder, and the run continues (a plan review that
-times out lets the plan proceed with a note). Reaching the run budget parks
+**What runs long.** No check, query, command or turn has a time limit.
+`run.waits[]` (`FlowWait`) lists what the run waits for now, and what it
+waited for with a decision: `{id, owner, key, kind, what, agent_id, task_id,
+started_at, ended_at, expected_secs, expected_from, asked_at, facts, last_line,
+asks_person, look_again_secs, answers[]}`. `kind` is `command` (a check's
+command Otto runs), `turn` (an agent's turn) or `tool` (the command, query or
+tool an agent waits for). `expected_secs` comes from evidence and is null when
+unknown: an earlier attempt of the run, its starting tree, earlier runs in the
+folder, or a check's `expected_secs` with `expected_why` (the plan's estimate and
+its reason). Something clearly over that time, or without output and CPU, gets a
+question (`asked_at`, `facts`): to the lead with `delegate_questions_to_ai`, else
+to the person (`asks_person`). `answers[]` holds `{word, reason, how,
+look_again_minutes, by, at, elapsed_secs, last_line}`; `word` is `wait`, `look`,
+`again` or `without`, `by` a user id, `ai` or `otto`. No answer means that it goes
+on, and the next question comes later than the last. A check stopped with
+`without`, or decided only by another command that passed in its place, becomes
+`skipped` with a decision whose note starts `Not verified: `, never `passed`.
+`facts`, `last_line`, the reasons and the `what` of a `tool` are for whoever may
+open the run's threads, like the command of a permission request.
+
+**Governed runs.** The run budget is the one limit. At four fifths of it the
+root thread is told and, when tasks have not started, the lead is asked which
+come first (a plan change `asked_by` `Otto`; `metrics.budget_near` counts the
+budgets this was told for). Reaching the run budget parks
 the run (`paused`, `error_message` starting `Budget reached:`); each Resume
 grants one full budget from the usage at that hit. By default a blocking
 question waits for the person. With `question_auto_answer_secs` set (or

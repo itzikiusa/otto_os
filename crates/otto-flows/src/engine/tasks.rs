@@ -186,7 +186,7 @@ impl Stage<'_> {
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
              tasks: [{{title (short, in the imperative: it becomes the commit subject), description (what to do and how to test it), owned_files: [string], read_first: [files to read before editing], notes: the part of the plan this task implements (decisions, interfaces, pitfalls), checks: [0-based indexes into checklist that this task must make pass], group: the service the task belongs to, or its feature slice when the work is in one service}}], \
-             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it}}], \
+             checklist: [{{title: what must be true, detail: how to judge it, kind: command|api|ui|metric|inspect|human, priority: high|medium|low, command: one command whose exit code is the verdict (no pipes or chaining), how: the procedure, expect: the expected fields or look, skill: the skill it comes from, metric: {{name, baseline, target, unit, direction: lower|higher}}, {API_REQUESTS}, method: shape|static|test|formal|runtime|loop|judgment, why_judgment: for a judgment check, why no tool can decide it, expected_minutes: how long the command takes, only when something in the repository or the fact sheet tells (it is no limit), expected_why: what tells}}], \
              preset_checks: [{{id, tasks: [0-based task indexes], relevant: bool, reason}}], \
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
@@ -671,6 +671,11 @@ impl Stage<'_> {
             .skill
             .filter(|skill| self.run.skills.contains(skill))
             .map_or_else(|| "plan".to_string(), |skill| format!("skill:{skill}"));
+        // An estimate without a reason is a guess: the time stays unknown.
+        let expected = (draft.expected_minutes.as_ref())
+            .and_then(|m| m.as_f64().or_else(|| m.as_str()?.trim().parse().ok()))
+            .filter(|m| (0.0..=100_000.0).contains(m) && !draft.expected_why.trim().is_empty())
+            .map(|m| (m * 60.0).ceil().max(1.0) as u64);
         let now = Utc::now();
         Some(ThreadFlowCheck {
             id: new_id(),
@@ -700,6 +705,8 @@ impl Stage<'_> {
             evidence: Vec::new(),
             triage: None,
             decision: None,
+            expected_secs: expected,
+            expected_why: expected.map(|_| clip(draft.expected_why.trim(), 300).to_string()),
             created_at: now,
             updated_at: now,
         })

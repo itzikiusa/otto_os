@@ -31,8 +31,13 @@ mod record;
 pub(crate) mod repos;
 pub(crate) mod review;
 mod scheduling;
+mod signs;
 pub(crate) mod tasks;
 mod verify;
+mod waits;
+
+pub use waits::Ended;
+pub(crate) use waits::{Pace, end as end_wait};
 
 pub use check_runner::CheckHost;
 pub(crate) use check_runner::asked_again_key;
@@ -200,6 +205,10 @@ pub(crate) struct CheckDraft {
     /// Why no tool can decide a `judgment` check.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) why_judgment: String,
+    /// How long the command should take, when the plan knows it, and from what.
+    pub(crate) expected_minutes: Option<Value>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) expected_why: String,
     /// The coverage turn: 0-based task indexes, and the existing check this
     /// one replaces (a repair turn: changes).
     #[serde(deserialize_with = "crate::types::lenient_strings")]
@@ -678,17 +687,9 @@ pub(crate) async fn drive(
             None => Ok(()),
         }
     };
-    let result = tokio::select! {
+    tokio::select! {
         result = steps => result,
         () = governor.watch() => Ok(()),
-    };
-    match result {
-        // A turn the governor ended with a stand-in report: drive again.
-        Err(error) if governor.redrive() => {
-            tracing::info!(run_id = %id, %error, "re-driving a Thread Flow after a turn budget cut");
-            Ok(())
-        }
-        result => result,
     }
 }
 
@@ -811,18 +812,9 @@ async fn steps_in_order(
             Some((plan, _)) if plan == index => Some(depth::ONE_STEP.to_string()),
             _ => stage.run().await?,
         };
-        let Some(mut summary) = ran else {
+        let Some(summary) = ran else {
             return Ok(());
         };
-        match stage.spec.kind {
-            StepKind::Implement if stage.add_followups().await? > 0 => {
-                let Some(more) = stage.run().await? else {
-                    return Ok(());
-                };
-                summary = format!("{summary}\nFollow-ups: {more}");
-            }
-            _ => {}
-        }
         // A question the recorder asked meanwhile holds the run, not its end.
         if recorder.busy() && stage.when_runnable().await?.is_none() {
             return Ok(());

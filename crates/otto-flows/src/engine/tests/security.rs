@@ -538,6 +538,7 @@ fn the_export_is_sarif_2_1_0_with_verdicts_and_suppressed_dismissals() {
             error_message: None, created_by: "u".into(), created_at: now, updated_at: now, finished_at: None,
             goal: None, pull_requests: vec![], review_scores: vec![], attachments: vec![], directions: vec![], outcome: None, branch: None, base_branch: None, base_sha: None, worktree_path: None, branches: vec![], branch_notice: None, plan_changes: vec![],
  permissions: Vec::new(),
+ waits: Vec::new(),
         }).unwrap(),
         "steps": [], "tasks": [], "questions": [], "findings": [], "agents": [],
     }))

@@ -23,8 +23,9 @@ use crate::types::*;
 
 /// The job of the turn that decides; its own requests are denied.
 pub(super) const JOB: &str = "permission";
-/// How long the decider may take before the request waits for the person.
-const BUDGET_SECS: u64 = if cfg!(test) { 1 } else { 180 };
+/// After this long the person sees the request too, and may answer first. The
+/// decider goes on.
+const SHOWN_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 180 });
 /// Requests of one agent denied without a person before a person sees the
 /// next one: it is not finding another way.
 const MOST_DENIED: usize = 5;
@@ -45,7 +46,7 @@ enum Next {
 
 /// The reply when it is one JSON object and nothing else (a code fence around
 /// it is fine): an object quoted from the request is not an answer.
-fn only_object(reply: &str) -> Option<Value> {
+pub(super) fn only_object(reply: &str) -> Option<Value> {
     let text = reply.trim();
     let text = match text.strip_prefix("```") {
         Some(rest) => rest
@@ -200,12 +201,33 @@ impl Stage<'_> {
             let why = format!("{denied} requests of this agent were denied already. {why}");
             return Ok(Next::Person(why.trim().into(), holds));
         }
-        let why = match self.judge(ask, agent, &holds).await {
+        let answer = async {
+            let mut judge = std::pin::pin!(self.judge(ask, agent, &holds));
+            tokio::select! {
+                answer = &mut judge => return Ok::<_, Error>(answer),
+                () = tokio::time::sleep(SHOWN_AFTER) => {}
+            }
+            let why = "An AI is still deciding; you may answer first".into();
+            self.leave_to_person(ask, why, holds.clone()).await?;
+            loop {
+                tokio::select! {
+                    answer = &mut judge => return Ok(answer),
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+                let run = self.service.store.run(&self.run.id).await?;
+                let mut rows = run.permissions.iter().rev();
+                if !(rows.find(|p| p.request_id == ask.request)).is_some_and(FlowPermission::open) {
+                    // The person was first: this changes nothing any more.
+                    return Ok(Some(Answer::Person("Answered".into())));
+                }
+            }
+        };
+        let why = match answer.await? {
             Some(Answer::Allow(why)) => why,
             Some(Answer::Deny(why)) => return Ok(Next::Deny(BY_AI, why)),
             Some(Answer::Person(why)) => return Ok(Next::Person(why, holds)),
             None => {
-                let why = "The AI that decides gave no clear answer in time".into();
+                let why = "The AI that decides gave no clear answer".into();
                 return Ok(Next::Person(why, holds));
             }
         };
@@ -350,13 +372,10 @@ impl Stage<'_> {
         let job = Call::new(role, JOB, "")
             .assignment(who)
             .isolated(Some(cwd.as_ref()))
-            .delta(true)
-            .budget(BUDGET_SECS);
-        let turn = self.execute(&job, prompt, snap, None);
-        let limit = Duration::from_secs(BUDGET_SECS + 30);
-        let output = match tokio::time::timeout(limit, turn).await {
-            Ok(Ok(Some(output))) if output.error.is_none() && !output.person_turn => output,
-            Ok(Err(error)) => {
+            .delta(true);
+        let output = match self.execute(&job, prompt, snap, None).await {
+            Ok(Some(output)) if output.error.is_none() && !output.person_turn => output,
+            Err(error) => {
                 tracing::warn!(run_id = %self.run.id, %error, "the permission decider failed");
                 return None;
             }
@@ -452,9 +471,8 @@ impl Stage<'_> {
         self.service
             .store
             .change(&self.run.id, |snap, _| {
-                let row = (snap.run.permissions.iter_mut().rev()).find(|p| {
-                    p.request_id == ask.request && p.status == PermissionStatus::Deciding
-                });
+                let mut rows = snap.run.permissions.iter_mut().rev();
+                let row = rows.find(|p| p.request_id == ask.request && p.open());
                 Ok(row.map(edit).is_some())
             })
             .await

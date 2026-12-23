@@ -27,8 +27,6 @@ pub(super) const COLLECTOR: &str = "facts-";
 /// The collectors' instructions, tested as they are.
 const BRIEFS: &str = include_str!("collector-briefs.md");
 const MAX_QUESTIONS: usize = 12;
-/// What a collector may take before the run goes on without it.
-const COLLECTOR_SECS: u64 = 20 * 60;
 /// The sheet's size in a prompt.
 const SHEET_BYTES: usize = 32_000;
 
@@ -713,7 +711,6 @@ impl Stage<'_> {
         let cwd = self.subdir(&folder);
         let mut call = Call::new(AgentRole::Scanner, &key, &prompt)
             .assignment(role)
-            .budget(COLLECTOR_SECS)
             .otto_tools(otto);
         if let Some(stamp) = &stamp {
             if let Err(error) = (self.ready_checkout(&folder, self.workspace(&folder, stamp))).await

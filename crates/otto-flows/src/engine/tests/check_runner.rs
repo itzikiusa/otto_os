@@ -532,6 +532,78 @@ async fn every_command_gets_its_own_temp_folder() {
 }
 
 /// The sandbox lets a command write there even when it allows nothing else.
+/// Another command may take a hanging one's place in the sandbox, but its pass
+/// does not pass the check, and one that reaches out is not run.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn another_command_in_a_checks_place_decides_only_a_failure() {
+    use crate::engine::Ended;
+    use crate::engine::check_runner::{Runner, Watched};
+    use otto_automation::verify_command::Pulse;
+
+    struct Lead(&'static str);
+    impl Watched for Lead {
+        fn watch<'a>(
+            &'a self,
+            _: &'a Id,
+            _: &'a str,
+            running: &'a str,
+            _: &'a Pulse,
+            other: bool,
+        ) -> futures_util::future::BoxFuture<'a, Ended> {
+            assert!(other);
+            Box::pin(async move {
+                if running != "sleep 1.5" {
+                    return std::future::pending().await;
+                }
+                Ended {
+                    kind: WaitKind::Command,
+                    what: running.into(),
+                    after: Duration::ZERO,
+                    word: WaitWord::Again,
+                    why: "it hangs".into(),
+                    how: self.0.into(),
+                    by: BY_AI.into(),
+                }
+            })
+        }
+        fn over<'a>(&'a self, _: &'a Id) -> futures_util::future::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+    let cwd = tempfile::tempdir().unwrap();
+    let policy = otto_sandbox::SandboxPolicy {
+        writable_roots: Vec::new(),
+        deny_read: Vec::new(),
+        network: otto_sandbox::NetworkPolicy::None,
+        mach_services: None,
+        trailing_rules: Vec::new(),
+    };
+    for (how, passed, given_up, code) in [
+        ("true", false, true, Some(0)),
+        ("exit 3", false, false, Some(3)),
+    ] {
+        let lead = Lead(how);
+        let runner = Runner {
+            cwd: cwd.path(),
+            sandbox: Some(&policy),
+            path: std::env::var("PATH").ok(),
+            run_id: "run",
+            lock: None,
+            watch: Some(&lead),
+        };
+        let jobs = [("sleep 1.5".to_string(), false)];
+        let ran = (runner.run(jobs, std::future::pending::<()>).await).unwrap();
+        let ran = &ran["sleep 1.5"];
+        assert_eq!(
+            (ran.passed, ran.given_up.is_some(), ran.exit_code),
+            (passed, given_up, code)
+        );
+        assert_eq!(ran.ran_as.as_deref(), Some(how));
+    }
+    assert!(!crate::command_rules::repeatable("git push origin main"));
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_sandbox_allows_the_commands_own_temp_folder() {
@@ -549,10 +621,7 @@ async fn the_sandbox_allows_the_commands_own_temp_folder() {
         path: std::env::var("PATH").ok(),
         run_id: "run",
         lock: None,
-        timeouts: (
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_secs(30),
-        ),
+        watch: None,
     };
     let own = "touch \"$TMPDIR/x\"";
     let other = format!("touch {}/x", cwd.path().canonicalize().unwrap().display());

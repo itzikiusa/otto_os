@@ -206,6 +206,7 @@ mod record;
 mod scan;
 mod security;
 mod stuck_tasks;
+mod waits;
 
 /// An in-memory database with the Thread Flow migrations.
 async fn flow_pool() -> sqlx::SqlitePool {
@@ -230,6 +231,7 @@ async fn flow_pool() -> sqlx::SqlitePool {
         include_str!("../../../otto-state/migrations/0319_thread_flow_agent_usage.sql"),
         include_str!("../../../otto-state/migrations/0324_thread_flow_plan_changes.sql"),
         include_str!("../../../otto-state/migrations/0325_thread_flow_permissions.sql"),
+        include_str!("../../../otto-state/migrations/0326_thread_flow_waits.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
     }
@@ -4001,57 +4003,6 @@ async fn resuming_a_run_started_under_the_600s_default_lifts_its_legacy_caps() {
 }
 
 #[tokio::test]
-async fn a_budget_stop_resumes_with_the_failed_and_legacy_step_caps_lifted() {
-    let mut executor = MockFlowExecutor::new(|_, _| json!({"summary":"done"}));
-    Arc::get_mut(&mut executor).unwrap().hold_call = Some(1);
-    let (svc, _, fs) = setup(executor.clone()).await;
-    let mut plan = step("plan", StepKind::Plan);
-    plan.budget_secs = 1;
-    let mut summary = step("summary", StepKind::Summary);
-    summary.budget_secs = 600;
-    let mut last = step("final", StepKind::FinalSummary);
-    last.budget_secs = 900;
-    let started = svc
-        .start(
-            "w".into(),
-            "u".into(),
-            request(fs.path(), vec![plan, summary, last], json!({})),
-        )
-        .await
-        .unwrap();
-    let id = &started.run.id;
-    // The held agent outlives its own 1 s budget and is stopped.
-    let failed = until(&svc, id, RunStatus::Failed).await;
-    assert!(
-        failed
-            .run
-            .error_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("plan · planner-0: agent exceeded its active-time budget"),
-        "{:?}",
-        failed.run.error_message
-    );
-    let resumed = svc
-        .control(
-            id,
-            ControlFlowReq {
-                action: ControlAction::Resume,
-                step_key: None,
-                reason: None,
-                adopt_reply: false,
-            },
-        )
-        .await
-        .unwrap();
-    let budgets: Vec<_> = resumed.steps.iter().map(|s| s.budget_secs).collect();
-    assert_eq!(budgets, [0, 0, 900]);
-    let done = until(&svc, id, RunStatus::Completed).await;
-    assert!(done.steps.iter().all(|s| s.status == StepStatus::Completed));
-    assert_eq!(executor.calls.lock().unwrap().len(), 4);
-}
-
-#[tokio::test]
 async fn oversized_audit_payloads_are_clipped_and_superseded_checkpoints_pruned() {
     let (svc, _, fs) = setup(MockFlowExecutor::new(|_, _| json!({"summary":"ok"}))).await;
     let run = svc
@@ -5337,6 +5288,8 @@ fn check_row(run_id: &str, seq: usize, kind: CheckKind) -> ThreadFlowCheck {
         evidence: Vec::new(),
         triage: None,
         decision: None,
+        expected_secs: None,
+        expected_why: None,
         created_at: now,
         updated_at: now,
     }

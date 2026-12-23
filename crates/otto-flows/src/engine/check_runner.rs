@@ -4,14 +4,17 @@
 //!
 //! A command runs through otto-automation's `verify_command` (the one runner
 //! of the workflow `script`/`check` nodes): `/bin/sh -c` in its own process
-//! group — the whole group is killed on timeout, on cancel and when the
-//! future is dropped (a daemon shutdown included) — the daemon's environment
+//! group — the whole group is killed on cancel and when the future is dropped
+//! (a daemon shutdown included) — the daemon's environment
 //! scrubbed, `PATH` from the cached login shell, and the Seatbelt profile a
 //! session of the verifier's provider gets in that folder (the host's
 //! `SessionManager::process_sandbox_policy`, the same decision and profile as
 //! a session spawn). When the person turned the process sandbox off for
 //! sessions, the command runs unconfined exactly as an agent would; it never
 //! runs with more than an agent's privileges.
+//!
+//! No clock ends a command. The run's lead (or the person) is asked about one
+//! that seems to hang, see [`super::waits`].
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,25 +23,25 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use futures_util::{StreamExt, stream};
-use otto_automation::verify_command::{self, End, Spec};
+use futures_util::future::{BoxFuture, join_all};
+use otto_automation::verify_command::{self, End, Pulse, Spec};
 use otto_core::{Id, Result, new_id};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+use super::waits::Ended;
 use super::{RepoCheckpoint, Stage};
 use crate::heavy_lock::HeavyLockManager;
 use crate::service::checkpoint;
 use crate::token_opt::is_owned;
 use crate::types::*;
 
-/// A light command's time limit.
-pub(crate) const LIGHT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// A heavy (shared-resource) command's time limit.
-pub(crate) const HEAVY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Light commands Otto runs at once, daemon-wide.
 const LIGHT_PARALLEL: usize = 2;
 static LIGHT: Semaphore = Semaphore::const_new(LIGHT_PARALLEL);
+/// A light command counts for `LIGHT_PARALLEL` this long; a longer one goes on
+/// beside the next, so that it holds up no other check.
+const LIGHT_SLOT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 * 60 });
 /// Bytes of each stream kept in memory (the newest).
 const CAPTURE_BYTES: usize = 64 * 1024;
 /// The stored output: its first `HEAD_BYTES` and the rest from its end.
@@ -84,6 +87,7 @@ pub(crate) struct Ran {
     pub(crate) command: String,
     pub(crate) exit_code: Option<i32>,
     pub(crate) passed: bool,
+    #[serde(default)]
     pub(crate) timed_out: bool,
     /// Redacted; at most `TAIL_BYTES` (head and tail).
     pub(crate) output_tail: String,
@@ -107,6 +111,32 @@ pub(crate) struct Ran {
     /// said more than was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lines: Option<Vec<String>>,
+    /// Stopped by a decision, or decided by another command: why it says
+    /// nothing about the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) given_up: Option<String>,
+    /// Who decided that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) given_up_by: Option<Id>,
+    /// The other command that ran in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ran_as: Option<String>,
+}
+
+/// Who looks after a running command, and may decide to stop it.
+pub(crate) trait Watched: Sync {
+    /// Resolves only with a decision that ends `running`. `command` is the
+    /// check's own; `other`: another one may take its place.
+    fn watch<'a>(
+        &'a self,
+        owner: &'a Id,
+        command: &'a str,
+        running: &'a str,
+        pulse: &'a Pulse,
+        other: bool,
+    ) -> BoxFuture<'a, Ended>;
+    /// `owner` ended.
+    fn over<'a>(&'a self, owner: &'a Id) -> BoxFuture<'a, ()>;
 }
 
 impl Ran {
@@ -130,6 +160,7 @@ impl Ran {
     /// The command itself decided, not its surroundings.
     fn settled(&self) -> bool {
         self.exit_code.is_some()
+            && self.given_up.is_none()
             && !self.timed_out
             && !self.needs_setup
             && self.blocked.is_none()
@@ -145,8 +176,7 @@ pub(crate) struct Runner<'a> {
     pub(crate) run_id: &'a str,
     /// The heavy-command lock, when the run uses it.
     pub(crate) lock: Option<&'a Arc<HeavyLockManager>>,
-    /// `(light, heavy)` time limits.
-    pub(crate) timeouts: (Duration, Duration),
+    pub(crate) watch: Option<&'a dyn Watched>,
 }
 
 impl Runner<'_> {
@@ -175,16 +205,26 @@ impl Runner<'_> {
         }
         let (heavy, light): (Vec<_>, Vec<_>) = distinct.into_iter().partition(|(_, h)| *h);
         let stop = &stop;
-        let light = stream::iter(light)
-            .map(|(command, _)| async move {
-                let Ok(_slot) = LIGHT.acquire().await else {
-                    return (command, None);
+        let light = join_all(light.into_iter().map(|(command, _)| async move {
+            let slot = tokio::select! {
+                slot = LIGHT.acquire() => slot,
+                () = stop() => return (command, None),
+            };
+            let ran = async {
+                let mut ran = std::pin::pin!(self.one(&command, false, stop));
+                let done = tokio::select! {
+                    ran = &mut ran => Some(ran),
+                    () = tokio::time::sleep(LIGHT_SLOT) => None,
                 };
-                let ran = self.one(&command, false, stop).await;
-                (command, ran)
-            })
-            .buffer_unordered(LIGHT_PARALLEL)
-            .collect::<Vec<_>>();
+                drop(slot);
+                match done {
+                    Some(ran) => ran,
+                    None => ran.await,
+                }
+            };
+            let ran = ran.await;
+            (command, ran)
+        }));
         let heavy = async {
             let mut out = Vec::new();
             for (command, _) in heavy {
@@ -257,20 +297,58 @@ impl Runner<'_> {
         });
         let cwd = self.cwd.to_string_lossy();
         let tag = format!("flow-{}", self.run_id);
-        let timeout = if heavy {
-            self.timeouts.1
-        } else {
-            self.timeouts.0
+        let mut running = command.to_string();
+        let done = loop {
+            let (pulse, owner) = (Pulse::default(), new_id());
+            let spec = Spec {
+                env: &env,
+                sandbox: sandbox.as_ref(),
+                cache_tag: Some(&tag),
+                output_cap: CAPTURE_BYTES,
+                pulse: Some(&pulse),
+                ..Spec::new(&cwd, &running, None)
+            };
+            let mut ended = None;
+            let told = async {
+                match self.watch {
+                    // Another command only where the sandbox holds it in.
+                    Some(watch) => {
+                        let other = sandbox.is_some();
+                        watch.watch(&owner, command, &running, &pulse, other).await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            let done = verify_command::execute(&spec, async {
+                tokio::select! {
+                    () = stop() => {}
+                    word = told => ended = Some(word),
+                }
+            })
+            .await;
+            if let Some(watch) = self.watch {
+                watch.over(&owner).await;
+            }
+            // A decision about a command that ended by itself is void.
+            let Some(ended) = ended.filter(|_| matches!(done.end, End::Canceled)) else {
+                break done;
+            };
+            let how = ended.how.trim();
+            if ended.word == WaitWord::Again {
+                // Nothing in it may reach another system or lose work.
+                if sandbox.is_some() && crate::command_rules::repeatable(how) && !how.is_empty() {
+                    running = how.to_string();
+                }
+                continue;
+            }
+            ran.given_up = Some(ended.why);
+            ran.given_up_by = Some(ended.by);
+            break done;
         };
-        let spec = Spec {
-            env: &env,
-            sandbox: sandbox.as_ref(),
-            cache_tag: Some(&tag),
-            output_cap: CAPTURE_BYTES,
-            ..Spec::new(&cwd, command, timeout)
-        };
-        let done = verify_command::execute(&spec, stop()).await;
         drop(lease);
+        if running != command {
+            ran.ran_as = Some(running);
+        }
         ran.at = Utc::now();
         ran.duration_secs = done.duration_ms as f64 / 1000.0;
         let output = otto_core::redact::redact_text(&done.output).value;
@@ -289,8 +367,16 @@ impl Runner<'_> {
                 }
             }
             End::TimedOut => ran.timed_out = true,
+            End::Canceled if ran.given_up.is_some() => {}
             End::Canceled => return None,
             End::Failed(why) => ran.not_run = Some(why),
+        }
+        if ran.passed && ran.ran_as.is_some() {
+            // It says less than the check's own command would.
+            ran.passed = false;
+            ran.given_up =
+                Some("its command was stopped, and only another one passed in its place".into());
+            ran.given_up_by = Some(BY_AI.into());
         }
         Some(ran)
     }
@@ -516,7 +602,7 @@ impl Stage<'_> {
             path: host.login_path(),
             run_id: &self.run.id,
             lock: self.run.config.use_heavy_lock.then_some(&self.service.lock),
-            timeouts: (LIGHT_TIMEOUT, HEAVY_TIMEOUT),
+            watch: Some(self),
         };
         let Some(ran) = runner.run(todo, || self.stopped()).await else {
             return Ok(Pass::Stopped);
@@ -565,22 +651,36 @@ impl Stage<'_> {
         let Some(base) = self.repo.baseline() else {
             return Ok(None);
         };
-        let key = format!("otto-baseline-{}", short_hash(command.trim()));
+        let key = baseline_key(command.trim());
         if let Some(prior) = self.prior(&key).await? {
             // An earlier build kept only whether it failed.
-            return Ok(serde_json::from_value(prior).ok());
+            let ran: Option<Ran> = serde_json::from_value(prior).ok();
+            return Ok(ran.filter(Ran::settled));
         }
         let path = (self.service.worktrees.join(&self.run.id))
             .join(format!("otto-baseline-{}", self.step.step_order));
-        let ran = self.on_tree(&base, &path, command, heavy).await?;
+        let ran = self.once_on_tree(&base, &path, command, heavy).await?;
+        // One that was given up stays unknown; it is not tried every round.
+        let ran = ran.filter(|r| r.settled() || r.given_up.is_some());
         if let Some(ran) = &ran {
             self.mark(&key, serde_json::json!(ran)).await?;
         }
-        Ok(ran)
+        Ok(ran.filter(Ran::settled))
     }
 
     /// How `command` ends on the tree `stamp`, checked out at `path`.
     pub(super) async fn on_tree(
+        &self,
+        stamp: &str,
+        path: &Path,
+        command: &str,
+        heavy: bool,
+    ) -> Result<Option<Ran>> {
+        let ran = self.once_on_tree(stamp, path, command, heavy).await?;
+        Ok(ran.filter(Ran::settled))
+    }
+
+    async fn once_on_tree(
         &self,
         stamp: &str,
         path: &Path,
@@ -598,7 +698,7 @@ impl Stage<'_> {
         let Pass::Ran(mut ran) = self.run_commands(&cwd, Some(stamp), vec![job]).await? else {
             return Ok(None);
         };
-        Ok(ran.remove(command.trim()).filter(Ran::settled))
+        Ok(ran.remove(command.trim()))
     }
 
     /// Passed command checks Otto ran whose linked tasks' files the fixes
@@ -671,7 +771,12 @@ impl Stage<'_> {
     }
 }
 
-fn short_hash(text: &str) -> String {
+/// The checkpoint of `command` on the run's starting tree.
+pub(super) fn baseline_key(command: &str) -> String {
+    format!("otto-baseline-{}", short_hash(command))
+}
+
+pub(super) fn short_hash(text: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(text)
         .iter()
@@ -737,7 +842,7 @@ mod tests {
             path: None,
             run_id: "run",
             lock: None,
-            timeouts: (Duration::from_secs(20), Duration::from_secs(20)),
+            watch: None,
         }
     }
 
@@ -791,20 +896,81 @@ mod tests {
         assert!(lock.status().holder.is_none(), "the lock is released");
     }
 
+    /// Stops every `sleep 30` once: `words` are its decisions, in order.
+    struct Lead(std::sync::Mutex<Vec<(WaitWord, &'static str)>>);
+
+    impl Watched for Lead {
+        fn watch<'a>(
+            &'a self,
+            _: &'a Id,
+            _: &'a str,
+            running: &'a str,
+            _: &'a Pulse,
+            _: bool,
+        ) -> BoxFuture<'a, Ended> {
+            Box::pin(async move {
+                if !running.contains("sleep 30") {
+                    return std::future::pending().await;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let (word, how) = self.0.lock().unwrap().remove(0);
+                Ended {
+                    kind: WaitKind::Command,
+                    what: running.into(),
+                    after: Duration::from_millis(300),
+                    word,
+                    why: "it hangs".into(),
+                    how: how.into(),
+                    by: BY_AI.into(),
+                }
+            })
+        }
+
+        fn over<'a>(&'a self, _: &'a Id) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
     #[tokio::test]
-    async fn a_timeout_kills_the_process_group() {
+    async fn a_decision_stops_the_process_group_and_the_check_says_nothing() {
         let dir = tempfile::tempdir().unwrap();
+        // A second `again` runs the same command: without a sandbox another
+        // one is refused.
+        let lead = Lead(std::sync::Mutex::new(vec![
+            (WaitWord::Again, "touch other"),
+            (WaitWord::Without, ""),
+        ]));
         let r = Runner {
-            timeouts: (Duration::from_millis(300), Duration::from_millis(300)),
+            watch: Some(&lead),
             ..runner(dir.path())
         };
         let start = Instant::now();
-        let ran = run(&r, &[("(sleep 2; touch late) & sleep 30", false)]).await;
-        let ran = &ran["(sleep 2; touch late) & sleep 30"];
-        assert!(ran.timed_out && !ran.passed && ran.exit_code.is_none());
+        let ran = run(
+            &r,
+            &[("echo here; (sleep 2; touch late) & sleep 30", false)],
+        )
+        .await;
+        let ran = &ran["echo here; (sleep 2; touch late) & sleep 30"];
+        assert!(!ran.passed && ran.exit_code.is_none() && !ran.timed_out);
+        assert_eq!(ran.given_up.as_deref(), Some("it hangs"));
+        assert!(ran.output_tail.contains("here") && !ran.settled());
         assert!(start.elapsed() < Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(2300)).await;
         assert!(!dir.path().join("late").exists(), "no orphan survived");
+        assert!(!dir.path().join("other").exists(), "ran unconfined");
+    }
+
+    /// Two that hang do not keep the others of this Mac waiting.
+    #[tokio::test]
+    async fn long_commands_do_not_hold_up_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = runner(dir.path());
+        let mut jobs = vec![("sleep 20; true", false), ("sleep 20; :", false)];
+        jobs.extend([("touch one", false), ("touch two", false)]);
+        let jobs = jobs.iter().map(|(c, h)| (c.to_string(), *h));
+        let stop = || tokio::time::sleep(Duration::from_secs(5));
+        assert!(r.run(jobs, stop).await.is_none());
+        assert!(dir.path().join("one").exists() && dir.path().join("two").exists());
     }
 
     #[tokio::test]

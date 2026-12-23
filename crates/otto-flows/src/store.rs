@@ -90,6 +90,7 @@ row!(ThreadFlowRun, "thread_flow_runs", "created_at DESC, id DESC";
     directions_json: Json => directions, outcome_json: Json => outcome, branch, base_branch,
     base_sha, worktree_path, branches_json: Json => branches, branch_notice,
     plan_changes_json: Json => plan_changes, permissions_json: Json => permissions,
+    waits_json: Json => waits,
 );
 
 row!(ThreadFlowStep, "thread_flow_steps", "step_order, id";
@@ -110,6 +111,7 @@ row!(ThreadFlowCheck, "thread_flow_checks", "seq, id";
     metric_json: Json => metric, requests_json: Json => requests, method, source, task_ids_json: Json => task_ids, status, attempts,
     rounds_allowed, preexisting: Bool, evidence_json: Json => evidence,
     triage_json: Json => triage, decision_json: Json => decision, created_at, updated_at,
+    expected_secs, expected_why,
 );
 
 row!(ThreadFlowQuestion, "thread_flow_questions", "created_at, id";
@@ -513,11 +515,13 @@ impl Store {
                     if (
                         &after.run.prompt,
                         &after.run.permissions,
+                        &after.run.waits,
                         &after.run.config,
                         &after.run.context_digest,
                     ) != (
                         &before.run.prompt,
                         &before.run.permissions,
+                        &before.run.waits,
                         &before.run.config,
                         &before.run.context_digest,
                     ) {
@@ -572,6 +576,24 @@ impl Store {
             .map(serde_json::from_str)
             .transpose()
             .map_err(Error::from)
+    }
+
+    /// The longest `command` took to end when Otto ran it for a check of an
+    /// earlier run in the same folder, in seconds.
+    pub async fn took(&self, run: &ThreadFlowRun, command: &str) -> Result<Option<f64>> {
+        sqlx::query_scalar(
+            "SELECT max(json_extract(e.value, '$.duration_secs'))
+             FROM thread_flow_runs r JOIN thread_flow_checks c ON c.run_id = r.id, json_each(c.evidence_json) e
+             WHERE r.workspace_id = ? AND r.cwd = ? AND r.id <> ? AND trim(c.command) = ?
+             AND json_extract(e.value, '$.run_by') = 'otto' AND json_extract(e.value, '$.exit_code') IS NOT NULL",
+        )
+        .bind(&run.workspace_id)
+        .bind(&run.cwd)
+        .bind(&run.id)
+        .bind(command)
+        .fetch_one(self.pool.reader())
+        .await
+        .map_err(db)
     }
 
     /// The latest value of every checkpoint of `run` whose key starts with
@@ -639,6 +661,7 @@ fn run_header(run: &ThreadFlowRun) -> Value {
             "prompt",
             // Not every receiver may read the commands.
             "permissions",
+            "waits",
             "config",
             "context_digest",
             "summary_markdown",

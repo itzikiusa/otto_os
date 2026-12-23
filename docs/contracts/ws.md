@@ -2381,9 +2381,9 @@ workspace with the Agents View grant. A client can subscribe to that topic and m
 the full changed row for `step`, `task`, `question`, `finding`, `agent` and
 `check` (a `ThreadFlowCheck`).
 The example abbreviates the task row. The `run` payload is a lean header: the
-`ThreadFlowRun` without `prompt`, `permissions`, `config`, `context_digest`,
+`ThreadFlowRun` without `prompt`, `permissions`, `waits`, `config`, `context_digest`,
 `summary_markdown`, `comparison` and `metrics` (status, current step, error,
-timestamps, `directions` and `review_scores` stay); when `prompt`, `permissions`, `config` or
+timestamps, `directions` and `review_scores` stay); when `prompt`, `permissions`, `waits`, `config` or
 `context_digest` changed it carries `"_clipped": true`, so clients refetch the snapshot. The
 command of a permission request is in no `permissions` event: the snapshot shows it to those who may
 read it. An agent's live line (`activity` of an `agent` row) still names the command it runs or ran

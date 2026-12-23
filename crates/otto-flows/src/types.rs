@@ -475,6 +475,8 @@ impl PresetCheck {
             evidence: Vec::new(),
             triage: None,
             decision: None,
+            expected_secs: None,
+            expected_why: None,
             created_at: now,
             updated_at: now,
         }
@@ -580,7 +582,10 @@ pub struct FlowRunMetrics {
     /// Fresh tokens at the last budget hit: the next token cap is this plus
     /// one budget.
     pub budget_base_tokens: Option<u64>,
-    /// Agents whose turn reached its role's budget.
+    /// The budget (the first is 1) whose near end the run has told.
+    pub budget_near: u32,
+    /// Agents whose turn reached its role's budget. Only builds that ended
+    /// turns by the clock wrote it.
     pub budget_exhausted_agents: Vec<Id>,
 }
 
@@ -771,11 +776,115 @@ pub struct ThreadFlowRun {
     /// decided it.
     #[serde(default, deserialize_with = "null_or_default")]
     pub permissions: Vec<FlowPermission>,
+    /// What the run waits for now, and what it waited for longer than
+    /// expected, with every decision about it.
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub waits: Vec<FlowWait>,
 }
 
 impl ThreadFlowRun {
+    /// Leaves out what only a reader who may open its threads sees.
     pub fn hide_permissions(&mut self) {
         self.permissions.iter_mut().for_each(FlowPermission::hide);
+        self.waits.iter_mut().for_each(FlowWait::hide);
+    }
+}
+
+// `Command`: a check's command, which Otto runs. `Turn`: an agent's turn.
+// `Tool`: the command, database query or tool an agent waits for.
+words!(WaitKind {
+    Command,
+    Turn,
+    Tool
+});
+// `Look`: look closer, then decide. `Again`: stop it and run it again, also in
+// another way. `Without`: stop it and go on without it.
+words!(WaitWord {
+    Wait,
+    Look,
+    Again,
+    Without
+});
+
+/// Something a run waits for. It is never ended by a clock: once it takes
+/// longer than expected or shows no sign of life, the run's lead (or the
+/// person, in a run that asks them) decides.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowWait {
+    pub id: Id,
+    /// The attempt that runs it: an agent's id, or one of Otto's own.
+    pub owner: Id,
+    /// The same thing in every attempt.
+    pub key: String,
+    pub kind: WaitKind,
+    pub what: String,
+    #[serde(default)]
+    pub agent_id: Option<Id>,
+    #[serde(default)]
+    pub task_id: Option<Id>,
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// `None`: unknown.
+    #[serde(default)]
+    pub expected_secs: Option<u64>,
+    /// Where the expected time comes from.
+    #[serde(default)]
+    pub expected_from: String,
+    /// The open question: since when, and what is known.
+    #[serde(default)]
+    pub asked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub facts: String,
+    /// The last line it had printed then.
+    #[serde(default)]
+    pub last_line: String,
+    /// The question waits for a person.
+    #[serde(default)]
+    pub asks_person: bool,
+    /// It is not asked about before it has run this long.
+    #[serde(default)]
+    pub look_again_secs: Option<u64>,
+    #[serde(default)]
+    pub answers: Vec<FlowWaitAnswer>,
+}
+
+/// One decision about a [`FlowWait`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlowWaitAnswer {
+    pub word: WaitWord,
+    pub reason: String,
+    /// How to run it again: another command, or what to do instead.
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub look_again_minutes: Option<f64>,
+    /// A person's id, [`BY_AI`] or [`BY_RULE`].
+    pub by: Id,
+    pub at: DateTime<Utc>,
+    /// How long it had run then, and the last line it had printed.
+    pub elapsed_secs: u64,
+    #[serde(default)]
+    pub last_line: String,
+}
+
+impl FlowWait {
+    /// Whether it was stopped by a decision, and which.
+    pub fn stopped(&self) -> Option<&FlowWaitAnswer> {
+        (self.answers.last()).filter(|a| matches!(a.word, WaitWord::Again | WaitWord::Without))
+    }
+
+    fn hide(&mut self) {
+        if self.kind == WaitKind::Tool {
+            self.what.clear();
+        }
+        self.facts.clear();
+        self.last_line.clear();
+        for answer in &mut self.answers {
+            answer.reason.clear();
+            answer.how.clear();
+            answer.last_line.clear();
+        }
     }
 }
 
@@ -1192,6 +1301,9 @@ pub struct CheckTriage {
     pub risk: String,
 }
 
+/// How the note of a check begins whose command was given up while it ran.
+pub(crate) const NOT_VERIFIED: &str = "Not verified: ";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckDecision {
     pub decision: CheckDecisionKind,
@@ -1236,6 +1348,12 @@ pub struct ThreadFlowCheck {
     pub evidence: Vec<CheckEvidence>,
     pub triage: Option<CheckTriage>,
     pub decision: Option<CheckDecision>,
+    /// How long its command should take, as the planner knows it, and from
+    /// what. Never a limit.
+    #[serde(default)]
+    pub expected_secs: Option<u64>,
+    #[serde(default)]
+    pub expected_why: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
