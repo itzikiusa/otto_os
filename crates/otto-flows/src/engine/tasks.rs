@@ -179,10 +179,7 @@ impl Stage<'_> {
              {COVERAGE}\n{READABLE}\n{LADDER}"
             )
         };
-        let unknowns = match self.collects_facts() {
-            true => format!("{}\n", super::gaps::RULE),
-            false => String::new(),
-        };
+        let gaps = self.gap_rules(&snap);
         let base_prompt = format!(
             "PLANNING ONLY — DO NOT edit, create, or delete any files. Write the blueprint for this run: its goal, the tasks for downstream implementer agents, the verification checklist, and the stages the run needs. Return one JSON object: \
              {{summary, goal: one sentence stating the outcome, \
@@ -192,7 +189,7 @@ impl Stage<'_> {
              stages: {{build: {{run: bool, reason}}, task_review: {{run: bool, reason}}, review: {{run: bool, reason}}, lenses: [string]}}}}.\n\
              {path_rule} A file or subtree can be assigned to only one task. Scope prerequisite and shared work to the same owner. Tasks run at the same time from the same starting point and each task's own checks are verified on its worktree before it is merged, so no task may depend on another task's work: a check that needs several tasks' work is listed in the checks of every one of them (it is then verified after they are merged). Only set tasks to [] if there is genuinely no work to implement.\n\
              {rules}\n\
-             {preset_rule}{moonshot}{unknowns}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
+             {preset_rule}{moonshot}{gaps}Stages: build is false when nothing needs changing; task_review is true when the tasks are risky enough to deserve a review each; review is false only for trivial changes. Give a one-line reason for each stage you drop. lenses lists the review lenses that apply to this change, chosen from: {}.\n{previous}\nVerified findings: {}",
             self.run.config.review_lenses.join(", "),
             clip(&json!(findings).to_string(), 10000),
         );

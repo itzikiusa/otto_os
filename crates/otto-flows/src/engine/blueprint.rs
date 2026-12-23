@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::gaps::Unknown;
+use super::gaps::{LeftOut, Unknown};
 use super::{CheckDraft, PlannedTask, PresetLink, Report, Stage, StageChoices};
 use crate::token_opt::context_file;
 
@@ -21,6 +21,7 @@ pub(super) struct Blueprint {
     pub(super) stages: Option<StageChoices>,
     pub(super) preset_checks: Vec<PresetLink>,
     pub(super) unknowns: Vec<Unknown>,
+    pub(super) left_out: Vec<LeftOut>,
 }
 
 impl Blueprint {
@@ -32,6 +33,7 @@ impl Blueprint {
             stages: report.stages,
             preset_checks: report.preset_checks,
             unknowns: report.unknowns,
+            left_out: report.left_out,
         }
     }
 
@@ -69,6 +71,10 @@ impl Blueprint {
         }
         if !fix.unknowns.is_empty() {
             self.unknowns = fix.unknowns;
+        }
+        for entry in fix.left_out {
+            self.left_out.retain(|e| e.finding != entry.finding);
+            self.left_out.push(entry);
         }
         self.without(&dropped);
         self.goal = fix.goal.or(self.goal);

@@ -117,6 +117,12 @@ pub(crate) struct Report {
     /// A blueprint: what it depends on without knowing it.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) unknowns: Vec<gaps::Unknown>,
+    /// The confirmed findings it leaves alone, and those of them whose
+    /// reason the plan reviewer refuses.
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) left_out: Vec<gaps::LeftOut>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub(crate) refused: Vec<gaps::Refused>,
 }
 
 /// A blueprint task: the task plus what its worker should know.
@@ -139,6 +145,9 @@ pub(crate) struct PlannedTask {
     /// The repository's folder, when the flow folder holds several.
     #[serde(deserialize_with = "null_as_default")]
     pub(crate) repo: String,
+    /// The confirmed findings it fixes, by id.
+    #[serde(deserialize_with = "crate::types::lenient_strings")]
+    pub(crate) findings: Vec<String>,
     /// A repair turn: the index of the task this one changes, or removes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) replaces: Option<Value>,
@@ -2145,6 +2154,8 @@ fn has_report_keys(v: &Value) -> bool {
             "change",
             "collect",
             "answers",
+            "refused",
+            "left_out",
         ]
         .iter()
         .any(|k| obj.contains_key(*k))
