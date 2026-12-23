@@ -132,6 +132,30 @@ fn restart_cut(st: &State, since: u32) -> bool {
         .is_some_and(|t| t.ordinal > since && t.id == cut)
 }
 
+/// What a pending approval asks ([`AgentRuntime::asked`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    /// The tool and its input: exactly what runs when it is allowed. `None`
+    /// when the provider does not give both. The input may hold a secret:
+    /// never store or show it.
+    pub call: Option<(String, serde_json::Value)>,
+    /// All of it, for a person to read; secrets the thread knows are masked.
+    pub shown: String,
+    /// It holds a secret the thread knows.
+    pub secret: bool,
+    /// Why the provider asks, in its own words.
+    pub reason: Option<String>,
+}
+
+/// A tool call in words: the whole command, or the tool and what it is given.
+fn call_text(tool: &str, input: &serde_json::Value) -> String {
+    match (input["command"].as_str(), input["file_path"].as_str()) {
+        (Some(command), _) => command.to_string(),
+        (None, Some(path)) => format!("{tool} {path}"),
+        _ => format!("{tool} {input:#}"),
+    }
+}
+
 /// One request waiting on a person: `(thread, request)` and what to show.
 struct Wait {
     key: (Id, Id),
@@ -821,6 +845,37 @@ impl AgentRuntime {
                     && matches!(item.kind, TurnItemKind::CommandExecution { .. })
             })
         }))
+    }
+
+    /// What pending approval `request_id` asks; `None` when it is no longer
+    /// pending.
+    pub async fn asked(&self, id: &Id, request_id: &str) -> Option<Asked> {
+        let live = self.live(id).await.ok()?;
+        let st = live.lock();
+        (st.proj.requests.get(request_id)).filter(|r| r.status == RuntimeRequestStatus::Pending)?;
+        let item = (st.proj.request_items.get(request_id)).and_then(|i| st.proj.items.get(i))?;
+        let TurnItemKind::ApprovalRequest { prompt, reason, .. } = &item.kind else {
+            return None;
+        };
+        let call = st.proc.as_ref().and_then(|proc| {
+            let native = proc.request_ids.native(request_id).ok()?;
+            let (tool, input) = proc.driver.asked_call(native)?;
+            Some((tool.to_string(), input.clone()))
+        });
+        let text = match &call {
+            Some((tool, input)) => call_text(tool, input),
+            None => prompt.clone().or(item.title.clone()).unwrap_or_default(),
+        };
+        let mut shown = text.clone();
+        mask::mask_str(&mut shown, &st.secrets);
+        let mut reason = reason.clone();
+        mask::mask_opt(&mut reason, &st.secrets);
+        Some(Asked {
+            call,
+            secret: shown != text,
+            shown,
+            reason,
+        })
     }
 
     /// Whether this thread or an open descendant has active work. A streaming

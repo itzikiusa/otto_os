@@ -1528,6 +1528,27 @@ impl StructuredDriver for ClaudeDriver {
         Ok(step)
     }
 
+    fn decline(&mut self, request_id: &str, why: &str) -> Result<DriverStep, DriverError> {
+        if self.asked_call(request_id).is_none() {
+            return self.respond(request_id, ApprovalDecision::Decline);
+        }
+        let p = self
+            .pending
+            .remove(request_id)
+            .ok_or_else(|| DriverError(format!("unknown request {request_id}")))?;
+        let mut result = Self::permission_result(&p, ApprovalDecision::Decline);
+        result["message"] = json!(why);
+        let mut step = DriverStep::default();
+        step.write(Self::control_success(&p.cli_request_id, result));
+        Ok(step)
+    }
+
+    fn asked_call(&self, request_id: &str) -> Option<(&str, &Value)> {
+        (self.pending.get(request_id))
+            .filter(|p| p.tool_name != "AskUserQuestion" && p.tool_name != ELICITATION)
+            .map(|p| (p.tool_name.as_str(), &p.input))
+    }
+
     fn respond_question(
         &mut self,
         request_id: &str,
@@ -2273,6 +2294,15 @@ mod tests {
         let r: Value = serde_json::from_str(&s.writes[0]).unwrap();
         assert_eq!(r["response"]["response"]["behavior"], "deny");
         assert!(r["response"]["response"].get("interrupt").is_none());
+        // A reason goes back to the agent; the call is what the CLI sent.
+        feed(&mut d, ask.clone());
+        let (tool, input) = d.asked_call("claude-r1").unwrap();
+        assert_eq!((tool, &input["file_path"]), ("Write", &json!("/w/a.txt")));
+        let s = d.decline("claude-r1", "Use a full path").unwrap();
+        let r: Value = serde_json::from_str(&s.writes[0]).unwrap();
+        assert_eq!(r["response"]["response"]["behavior"], "deny");
+        assert_eq!(r["response"]["response"]["message"], "Use a full path");
+        assert!(d.asked_call("claude-r1").is_none());
         feed(&mut d, ask);
         let s = d.respond("claude-r1", ApprovalDecision::Cancel).unwrap();
         let r: Value = serde_json::from_str(&s.writes[0]).unwrap();

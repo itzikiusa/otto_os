@@ -69,7 +69,7 @@ pub use retention::{retain_stamp, RETAIN_UNTIL_KEY};
 pub use selection::check_effort;
 pub use task_stop::{TaskStopAllResp, TaskStopEntry, TaskStopOutcome, TaskStopResp};
 pub use unattended::{
-    Ended, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT, RESUME_REFUSED,
+    Asked, Ended, SettledTurn, TurnOpts, AUTO_TURN_GRACE, BACKGROUND_LIMIT, RESUME_REFUSED,
 };
 
 use std::collections::HashMap;
@@ -1611,6 +1611,22 @@ impl AgentRuntime {
         request_id: &str,
         decision: ApprovalDecision,
     ) -> Result<()> {
+        self.respond_why(id, request_id, decision, None).await
+    }
+
+    /// Deny a pending request and tell the agent why.
+    pub async fn decline(&self, id: &Id, request_id: &str, why: &str) -> Result<()> {
+        self.respond_why(id, request_id, ApprovalDecision::Decline, Some(why))
+            .await
+    }
+
+    async fn respond_why(
+        &self,
+        id: &Id,
+        request_id: &str,
+        decision: ApprovalDecision,
+        why: Option<&str>,
+    ) -> Result<()> {
         let live = self.live(id).await?;
         let mut st = live.lock();
         let pending = st
@@ -1640,10 +1656,11 @@ impl AgentRuntime {
             return Err(Error::Conflict("the agent process exited".into()));
         };
         let native_id = proc.request_ids.native(request_id)?.to_string();
-        let step = proc
-            .driver
-            .respond(&native_id, decision)
-            .map_err(|e| Error::Conflict(e.0))?;
+        let step = match why {
+            Some(why) => proc.driver.decline(&native_id, why),
+            None => proc.driver.respond(&native_id, decision),
+        }
+        .map_err(|e| Error::Conflict(e.0))?;
         resolve_request(
             &self.inner,
             &live,

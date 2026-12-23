@@ -780,6 +780,19 @@ pub trait StructuredDriver: Send + 'static {
         decision: ApprovalDecision,
     ) -> Result<DriverStep, DriverError>;
 
+    /// Deny a pending request and tell the agent why, so it can go on another
+    /// way. A protocol with no place for a reason only denies.
+    fn decline(&mut self, request_id: &str, _why: &str) -> Result<DriverStep, DriverError> {
+        self.respond(request_id, ApprovalDecision::Decline)
+    }
+
+    /// The exact tool call a pending request waits on: its name and input as
+    /// the provider sent them, which is what runs when it is allowed. `None`
+    /// when the protocol does not give both.
+    fn asked_call(&self, _request_id: &str) -> Option<(&str, &serde_json::Value)> {
+        None
+    }
+
     fn respond_question(
         &mut self,
         _request_id: &str,
