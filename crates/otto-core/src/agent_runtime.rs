@@ -2450,6 +2450,10 @@ pub struct RuntimePromptReq {
     /// turn, no pending request, no queued message) is in the way.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_background: bool,
+    /// So many bytes at the start of `text` are the same for every agent of
+    /// this one's role ([`crate::economy::Prompt`]). Set by the daemon only.
+    #[serde(skip)]
+    pub shared_len: usize,
 }
 
 /// How a message sent while a turn runs is delivered.

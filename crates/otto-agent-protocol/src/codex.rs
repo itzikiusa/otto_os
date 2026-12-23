@@ -139,6 +139,9 @@ pub struct CodexDriver {
     /// plan mode hands them back.
     #[serde(default)]
     developer_instructions: Option<String>,
+    /// Context limit and copy asked for at launch.
+    #[serde(skip)]
+    tuning: otto_core::economy::Tuning,
     /// Skills from `skills/list`: name → path (`/name` runs one).
     #[serde(default)]
     skills: HashMap<String, String>,
@@ -200,6 +203,7 @@ impl CodexDriver {
             plan: false,
             plan_before_start: None,
             developer_instructions: None,
+            tuning: Default::default(),
             skills: HashMap::new(),
             skills_req: None,
             effort: None,
@@ -311,11 +315,24 @@ impl CodexDriver {
         if let Some(m) = &self.model {
             params["model"] = json!(m);
         }
+        if let Some(limit) = self.tuning.context_limit {
+            params["config"] = json!({"model_auto_compact_token_limit": limit});
+        }
         let (method, params) = match &self.resume {
             Some(tid) => {
                 params["threadId"] = json!(tid);
                 params["excludeTurns"] = json!(true);
                 ("thread/resume", params)
+            }
+            // A copy of a conversation under this thread's own folder,
+            // approvals and sandbox, never the source's.
+            None if self.tuning.fork.is_some() => {
+                params["threadId"] = json!(self.tuning.fork);
+                params["excludeTurns"] = json!(true);
+                if let Some(own) = &self.developer_instructions {
+                    params["developerInstructions"] = json!(own);
+                }
+                ("thread/fork", params)
             }
             _ => ("thread/start", params),
         };
@@ -1525,6 +1542,14 @@ impl StructuredDriver for CodexDriver {
             tail_args: vec!["app-server".into()],
             env: Vec::new(),
         }
+    }
+
+    fn tune(&mut self, tuning: &otto_core::economy::Tuning) {
+        self.tuning = tuning.clone();
+    }
+
+    fn forks(&self) -> bool {
+        true
     }
 
     /// Otto's context rides `-c developer_instructions=…`; a plan-mode turn

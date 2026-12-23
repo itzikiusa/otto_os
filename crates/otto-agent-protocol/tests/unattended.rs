@@ -217,6 +217,27 @@ impl Rig {
             .unwrap()
             .id
     }
+
+    /// A thread that asks to start as a copy of `source`.
+    async fn copy(
+        &self,
+        user: &str,
+        cwd: &std::path::Path,
+        p: RuntimeProvider,
+        source: &Id,
+    ) -> Result<Id> {
+        let req = CreateRuntimeSessionReq {
+            title_auto: false,
+            provider: Some(p),
+            cwd: Some(cwd.display().to_string()),
+            title: None,
+            model: None,
+            access_mode: None,
+            meta: Some(json!({"source": "workflow", "run_id": "r1", "fork_of": source})),
+        };
+        let made = self.rt.create(&user.into(), &"w1".into(), req).await?;
+        Ok(made.id)
+    }
 }
 
 fn script(verbs: &[&str]) -> RuntimePromptReq {
@@ -676,6 +697,7 @@ impl Rig {
             title: "WF test · step · run abc123".into(),
             meta: json!({"source": "workflow", "run_id": "r1", "node_id": "n1"}),
             prompt: prompt.into(),
+            shared_len: 0,
             images: Vec::new(),
             files: Vec::new(),
             continue_thread: None,
@@ -1547,5 +1569,61 @@ async fn step_access_applies_to_fresh_threads_only() {
         let (out, _) = run(&runner, next).await;
         assert_eq!(out.error, None);
         assert_eq!(rig.rt.get(&id).await.unwrap().access_mode, mode);
+    }
+}
+
+/// A copy starts from the source's conversation under its own id; one that
+/// may not, or cannot, is refused and never starts without the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_thread_starts_as_a_copy_only_of_its_own_persons_conversation() {
+    for p in [RuntimeProvider::Claude, RuntimeProvider::Codex] {
+        let rig = Rig::new(true).await;
+        let source = rig.thread(p).await;
+        let hello = script(&["reply hello"]);
+        let done = (rig.rt).run_turn(&source, &hello, opts(), |_| {}).await;
+        assert_eq!(done.unwrap().ended, Ended::Settled);
+        let native = |id: Id| {
+            let rt = rig.rt.clone();
+            async move { rt.get(&id).await.unwrap().native_thread_id }
+        };
+        let from = native(source.clone()).await.unwrap();
+        let copy = rig.copy("u1", &rig.root, p, &source).await.unwrap();
+        let done = (rig.rt).run_turn(&copy, &hello, opts(), |_| {}).await;
+        assert_eq!(done.unwrap().ended, Ended::Settled, "{p:?}");
+        let own = native(copy.clone()).await.unwrap();
+        assert_ne!(own, from, "{p:?}: its own conversation");
+        assert_eq!(native(source.clone()).await.unwrap(), from);
+        // A restart goes on with the copy, not from the source again.
+        rig.rt.shutdown().await;
+        let rt = rig.again();
+        let done = rt.run_turn(&copy, &hello, opts(), |_| {}).await;
+        assert_eq!(done.unwrap().ended, Ended::Settled, "{p:?}");
+        assert_eq!(rt.get(&copy).await.unwrap().native_thread_id, Some(own));
+        let rig = Rig { rt, ..rig };
+
+        sqlx::query("INSERT INTO users (id, username, password_hash, display_name, is_root, created_at) VALUES ('u2', 'v', 'x', 'V', 0, '')")
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        let elsewhere = rig.root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let other = match p {
+            RuntimeProvider::Claude => RuntimeProvider::Codex,
+            _ => RuntimeProvider::Claude,
+        };
+        for (what, user, cwd, provider, fork) in [
+            ("another person", "u2", &rig.root, p, &source),
+            ("another folder", "u1", &elsewhere, p, &source),
+            ("another provider", "u1", &rig.root, other, &source),
+            ("no such thread", "u1", &rig.root, p, &"gone".to_string()),
+        ] {
+            let refused = rig.copy(user, cwd, provider, fork).await.unwrap_err();
+            let said = refused.public_message();
+            assert!(
+                said.contains("cannot start as a copy"),
+                "{p:?}, {what}: {said}"
+            );
+        }
+        rig.rt.shutdown().await;
     }
 }

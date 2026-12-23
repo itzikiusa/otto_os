@@ -36,6 +36,9 @@ pub struct StepTurn {
     /// Engine-owned: `{source, run_id, node_id, node_kind, wf_name, cwd, attempt, work}`.
     pub meta: Value,
     pub prompt: String,
+    /// So many bytes at the start of `prompt` are the same for every agent of
+    /// the role ([`otto_core::economy::Prompt`]); 0 = nothing to share.
+    pub shared_len: usize,
     /// Attachments the step's first prompt carries (a Thread Flow's request
     /// images and PDFs); a provider that cannot take them gets their names.
     pub images: Vec<PromptImage>,

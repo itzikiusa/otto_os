@@ -134,6 +134,50 @@ fn switch_to(st: &mut State, sw: Switch, h: ContextHandoff, model: Option<String
 }
 
 impl AgentRuntime {
+    /// What `session`'s meta asks of its provider. A copy only ever starts from
+    /// a thread of the same person, folder and login on the same provider, and
+    /// only before this thread's own first conversation: a restarted or reset
+    /// one is never sent back to the source.
+    pub(super) async fn tuning(
+        &self,
+        live: &Arc<Live>,
+        session: &RuntimeSession,
+        forks: bool,
+    ) -> Result<otto_core::economy::Tuning> {
+        use otto_core::economy::{Tuning, FORK_META_KEY};
+        let mut tuning = Tuning::of(session.meta.as_ref());
+        let source = (session.meta.as_ref())
+            .and_then(|m| m.get(FORK_META_KEY))
+            .and_then(serde_json::Value::as_str);
+        let unused = {
+            let st = live.lock();
+            st.session.native_thread_id.is_none() && st.proj.turns.is_empty()
+        };
+        let Some(source) = source.filter(|_| unused) else {
+            return Ok(tuning);
+        };
+        match self.get(&source.to_string()).await {
+            Ok(from)
+                if forks
+                    && from.native_thread_id.is_some()
+                    && from.created_by == session.created_by
+                    && from.workspace_id == session.workspace_id
+                    && from.cwd == session.cwd
+                    && from.provider_slug() == session.provider_slug()
+                    && from.account_id() == session.account_id() =>
+            {
+                tuning.fork = from.native_thread_id;
+            }
+            // Its prompt leaves out what the source holds: never start without.
+            _ => {
+                return Err(Error::Invalid(
+                    "this thread cannot start as a copy of that conversation".into(),
+                ))
+            }
+        }
+        Ok(tuning)
+    }
+
     /// Caller holds `prompt_lock`. Taking the old proc under the state lock also
     /// prevents its pump from starting background work after the idle check.
     /// With `switch`, the new process runs on that provider.
@@ -488,6 +532,7 @@ pub(super) fn with_handoff(st: &State, req: &RuntimePromptReq) -> Option<Runtime
     }
     Some(RuntimePromptReq {
         text: handoff::prompt_text(h, &req.text),
+        shared_len: 0,
         ..req.clone()
     })
 }

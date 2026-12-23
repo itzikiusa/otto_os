@@ -184,6 +184,9 @@ pub struct ClaudeDriver {
     session_id: Option<String>,
     #[serde(default)]
     resumed: bool,
+    /// Cache lifetime, context limit and copy asked for at launch.
+    #[serde(skip)]
+    tuning: otto_core::economy::Tuning,
     next_req: u64,
     init_req: Option<String>,
     turn_id: Option<String>,
@@ -276,6 +279,7 @@ impl ClaudeDriver {
             fresh_session_id: uuid::Uuid::new_v4().to_string(),
             session_id: None,
             resumed: false,
+            tuning: Default::default(),
             next_req: 0,
             init_req: None,
             turn_id: None,
@@ -348,7 +352,14 @@ impl ClaudeDriver {
         }
     }
 
-    fn user_line(req: &RuntimePromptReq) -> String {
+    /// `mark`: the text's common start gets a cache entry of its own, which
+    /// the next agent of the role reads. The CLI uses three of the four the
+    /// API allows. A mark has to live as long as the CLI's own, so there is
+    /// none unless Otto chose that lifetime.
+    fn user_line(
+        req: &RuntimePromptReq,
+        mark: Option<otto_core::economy::CacheLifetime>,
+    ) -> String {
         let mut content: Vec<Value> = req
             .images
             .iter()
@@ -357,8 +368,14 @@ impl ClaudeDriver {
         content.extend(req.files.iter().map(|f| {
             json!({"type": "document", "title": f.name, "source": {"type": "base64", "media_type": f.mime, "data": f.data_base64}})
         }));
-        if !req.text.is_empty() {
-            content.push(json!({"type": "text", "text": req.text}));
+        let shared = mark.zip(req.text.split_at_checked(req.shared_len));
+        match shared.filter(|(_, (start, rest))| !start.trim().is_empty() && !rest.is_empty()) {
+            Some((life, (start, rest))) => content.extend([
+                json!({"type": "text", "text": start, "cache_control": {"type": "ephemeral", "ttl": life.word()}}),
+                json!({"type": "text", "text": rest}),
+            ]),
+            None if !req.text.is_empty() => content.push(json!({"type": "text", "text": req.text})),
+            None => {}
         }
         json!({
             "type": "user",
@@ -1339,7 +1356,26 @@ impl StructuredDriver for ClaudeDriver {
         }
         let mut env: Vec<(String, String)> =
             vec![("CLAUDE_CODE_ENTRYPOINT".into(), "sdk-ts".into())];
-        match &ctx.resume {
+        if let Some(cache) = self.tuning.cache {
+            let (name, value) = cache.claude_env();
+            env.push((name.into(), value.into()));
+        }
+        if let Some(limit) = self.tuning.context_limit {
+            env.push(("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), limit.to_string()));
+        }
+        let fork = ctx
+            .resume
+            .is_none()
+            .then_some(())
+            .and(self.tuning.fork.as_ref());
+        if fork.is_some() {
+            args.extend([
+                "--fork-session".into(),
+                "--session-id".into(),
+                self.fresh_session_id.clone(),
+            ]);
+        }
+        match ctx.resume.as_ref().or(fork) {
             Some(id) => {
                 args.extend(["--resume".into(), id.clone()]);
                 // Claude Code connects MCP servers in the background; on a
@@ -1359,6 +1395,14 @@ impl StructuredDriver for ClaudeDriver {
             tail_args: Vec::new(),
             env,
         }
+    }
+
+    fn tune(&mut self, tuning: &otto_core::economy::Tuning) {
+        self.tuning = tuning.clone();
+    }
+
+    fn forks(&self) -> bool {
+        true
     }
 
     fn adopt_spec(&mut self, spec: &mut LaunchSpec) {

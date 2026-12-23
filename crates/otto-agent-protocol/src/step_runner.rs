@@ -19,6 +19,7 @@ use otto_core::agent_runtime::{
     WaitReason, ERROR_CLASS_AUTH, PROVIDER_SLUG_META_KEY,
 };
 use otto_core::cancel_signal::CancelSignal;
+use otto_core::economy::{CacheLifetime, CACHE_META_KEY};
 use otto_core::{Error, Id, Result};
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -341,6 +342,8 @@ impl ThreadStepRunner {
         if let Some(m) = meta.as_object_mut() {
             if t.read_only {
                 m.insert("read_only".into(), Value::Bool(true));
+                m.entry(CACHE_META_KEY)
+                    .or_insert_with(|| CacheLifetime::of_turn(false).word().into());
             }
             if let Some(key) = key {
                 m.insert(
@@ -391,6 +394,7 @@ impl ThreadStepRunner {
             req.model = t.model.clone();
         }
         if first {
+            req.shared_len = t.shared_len;
             req.effort = t.effort.clone().filter(|e| !e.trim().is_empty());
         }
         if first && !(t.images.is_empty() && t.files.is_empty()) {

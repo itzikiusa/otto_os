@@ -667,6 +667,16 @@ pub trait StructuredDriver: Send + 'static {
         false
     }
 
+    /// What the session's meta asks for (cache lifetime, context limit, a copy
+    /// of another conversation); called before `launch`.
+    fn tune(&mut self, _tuning: &otto_core::economy::Tuning) {}
+
+    /// Whether this provider can start a conversation as a copy of another
+    /// ([`otto_core::economy::Tuning::fork`]).
+    fn forks(&self) -> bool {
+        false
+    }
+
     /// The host finished `launch`'s spec (context injection, MCP, sandbox):
     /// a driver may take what it delivers over the protocol out of it. Runs
     /// on a blocking thread, so it may read files.

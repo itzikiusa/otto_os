@@ -1128,6 +1128,8 @@ impl AgentRuntime {
             access_mode: session.access_mode,
             mcp_servers: Vec::new(),
         };
+        let tuning = self.tuning(live, &session, driver.forks()).await?;
+        driver.tune(&tuning);
         let mut spec = driver.launch(&ctx);
         let builtin_target = self
             .inner

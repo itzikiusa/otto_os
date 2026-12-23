@@ -499,7 +499,14 @@ pub fn main() {
                 eprintln!("API Error: Connection error.");
                 fake_io::exit(1);
             }
-            id
+            // A copy keeps the source and works under its own id.
+            match arg_after(&args, "--session-id") {
+                Some(copy) if args.iter().any(|a| a == "--fork-session") => {
+                    let _ = std::fs::write(store.join(&copy), b"");
+                    copy
+                }
+                _ => id,
+            }
         }
         None => {
             let id = arg_after(&args, "--session-id").unwrap_or_else(|| "fake-session".into());
