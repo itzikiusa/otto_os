@@ -1,7 +1,8 @@
 <script lang="ts">
-  // On-demand Morning Briefing (X9/X10): lazily mounted only when opted into from Home.
-  import TimezoneList from '../../lib/pick/TimezoneList.svelte';
-  import { onDestroy, tick, untrack } from 'svelte';
+  // Home's Catch up: what changed since the last visit, in Home's one row style
+  // (HomeRow). Mounted, and its sources read, only while its tab is open. A
+  // source is mentioned only when it didn't answer in full.
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { lightMode, lightRouteAllowed } from '../../lib/lightMode.svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -13,7 +14,7 @@
   import { runtimeWaiting } from '../../lib/stores/runtimeAttention.svelte';
   import { nowMinute } from '../../lib/stores/now.svelte';
   import { listedSession } from '../../lib/paletteSessions';
-  import Icon from '../../lib/components/Icon.svelte';
+  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { liveQuery } from '../../lib/live';
@@ -21,18 +22,21 @@
   import { BRIEFING_LIVE, briefingCue } from './briefing/live';
   import { settleReviews } from './briefing/reviewStatus';
   import { QuietReads, settleSource } from './quietReads';
+  import HomeFold from './HomeFold.svelte';
+  import HomeRow from './HomeRow.svelte';
+  import { homeTime } from './homeTime.svelte';
   import { today } from './today.svelte';
   import {
     composeBriefing,
     defaultBriefingPrefs,
     formatBriefingTime,
-    isValidClock,
-    isValidTimezone,
     readBriefingPrefs,
     writeBriefingPrefs,
+    type BriefingCategory,
     type BriefingItem,
     type BriefingPrefs,
     type BriefingSourceId,
+    type BriefingTone,
   } from './briefingModel';
   import {
     emptySnapshots,
@@ -47,9 +51,6 @@
     openBriefingTarget,
   } from './briefing/sources';
 
-  interface Props { onclose: () => void }
-  let { onclose }: Props = $props();
-
   const SNOOZE_MS = 15 * 60_000;
   let rootEl = $state<HTMLElement>();
   let refreshBtn = $state<HTMLButtonElement>();
@@ -57,18 +58,15 @@
   let busySource = $state<BriefingSourceId | 'all' | ''>('');
   let actionError = $state('');
   let statusNotice = $state('');
-  let prefError = $state('');
   let lastRefreshedAt = $state(0);
 
   const scope = $derived({ user: auth.me?.id ?? '', workspace: ws.currentId ?? '' });
   const scopeKey = $derived(`${scope.user}:${scope.workspace}`);
 
-  let prefs = $state<BriefingPrefs>(defaultBriefingPrefs());
+  let saved = $state<BriefingPrefs>(defaultBriefingPrefs());
+  // Time zone and quiet hours are Home's, shared with Timeline (homeTime).
+  const prefs = $derived<BriefingPrefs>({ ...saved, timezone: homeTime.timezone, quietHours: homeTime.quietHours });
   let sinceAt = $state(Date.now() - 24 * 60 * 60 * 1000);
-  let tzDraft = $state('UTC');
-  let quietEnabledDraft = $state(false);
-  let quietStartDraft = $state('22:00');
-  let quietEndDraft = $state('08:00');
   let snap = $state(emptySnapshots());
 
   let runSeq = 0;
@@ -226,7 +224,7 @@
       if (mine === runSeq && scopeKey === expected) {
         lastRefreshedAt = Date.now();
         loading = false;
-        if (announce) statusNotice = 'Morning briefing refreshed.';
+        if (announce) statusNotice = 'Catch up refreshed.';
       }
     } finally {
       if (mine === runSeq && scopeKey === expected) {
@@ -244,7 +242,7 @@
       runSeq++;
       loading = true;
       busySource = 'all';
-      actionError = statusNotice = prefError = '';
+      actionError = statusNotice = '';
       snap = emptySnapshots();
       owed = new Set();
       reads.reset();
@@ -252,11 +250,7 @@
       const loaded = readBriefingPrefs(currentScope, now);
       sinceAt = loaded.lastOpenedAt ?? (now - 24 * 60 * 60 * 1000);
       const stamped: BriefingPrefs = { ...loaded, lastOpenedAt: now };
-      prefs = stamped;
-      tzDraft = stamped.timezone;
-      quietEnabledDraft = stamped.quietHours.enabled;
-      quietStartDraft = stamped.quietHours.start;
-      quietEndDraft = stamped.quietHours.end;
+      saved = stamped;
       if (currentScope.user && currentScope.workspace) writeBriefingPrefs(currentScope, stamped, now);
       if (key && currentScope.workspace) void loadAll(false);
       else { loading = false; busySource = ''; }
@@ -310,7 +304,7 @@
       actionError = 'Couldn’t save briefing preference on this device.';
       return false;
     }
-    prefs = next;
+    saved = next;
     actionError = '';
     statusNotice = announcement;
     return true;
@@ -366,280 +360,181 @@
     if (err && scopeKey === expected) actionError = err;
   }
 
-  function savePreferences(e: Event): void {
-    e.preventDefault();
-    const tz = tzDraft.trim();
-    if (!isValidTimezone(tz)) { prefError = 'Enter a valid IANA timezone (for example, UTC or America/New_York).'; return; }
-    if (quietEnabledDraft && (!isValidClock(quietStartDraft) || !isValidClock(quietEndDraft))) { prefError = 'Quiet hours must use 24-hour HH:MM times.'; return; }
-    prefError = '';
-    updatePrefs({ ...prefs, timezone: tz, quietHours: { enabled: quietEnabledDraft, start: quietStartDraft, end: quietEndDraft } }, 'Briefing preferences saved on this device.');
-  }
-
   const reviewScope = $derived(snap.reviews.data.scope);
   const hasUncheckedRepos = $derived(
     Boolean(reviewScope && (reviewScope.checkedPrRepos < reviewScope.totalPrRepos || reviewScope.checkedLocalRepos < reviewScope.totalLocalRepos)),
   );
 
-  const badgeToneOf = (status: string): 'ok' | 'warn' | 'bad' | 'neutral' =>
-    status === 'ok' ? 'ok' : status === 'error' ? 'bad' : status === 'stale' || status === 'unavailable' || status === 'partial' ? 'warn' : 'neutral';
   const statusWord = (status: string): string =>
-    status === 'ok' ? 'Ready' : status === 'partial' ? 'Partial' : status === 'stale' ? 'Stale' : status === 'unavailable' ? 'Unavailable' : 'Failed';
+    status === 'partial' ? 'Partial' : status === 'stale' ? 'Stale' : status === 'unavailable' ? 'Unavailable' : 'Failed';
+  /** Only what a person may have to act on: a source that answered says nothing. */
+  const unsettledSources = $derived(briefing.sources.filter((s) => s.status !== 'ok' && s.status !== 'disabled'));
+
+  const ICONS: Record<BriefingCategory, IconName> = {
+    approval: 'shield', waiting: 'terminal', review: 'pr', build: 'pipeline', incident: 'warning',
+    routine: 'clock', receipt: 'send', insight: 'gauge', completed: 'check', usage: 'chart',
+  };
+  const toneOf = (tone: BriefingTone) => (tone === 'bad' ? 'danger' : tone === 'warn' ? 'warning' : tone === 'ok' ? 'success' : '') as 'danger' | 'warning' | 'success' | '';
 </script>
+
+{#snippet row(item: BriefingItem, buttons: Snippet<[BriefingItem]>, until = 0)}
+  <HomeRow icon={ICONS[item.category]} tone={toneOf(item.tone)} says={item.badge} title={item.title} onclick={() => void reviewItem(item)}>
+    {#snippet marks()}
+      {#if until}<Badge tone="neutral" label={'Until ' + formatBriefingTime(until, prefs.timezone)} />{/if}
+      {#if item.sinceLastVisit && item.group === 'actionable'}<Badge tone="info" label="New" />{/if}
+      {#if item.stale}<Badge tone="warn" label="Stale" />{/if}
+    {/snippet}
+    {#snippet sub()}
+      <span class="mb-text" dir="auto">{item.detail}</span>
+      {#if item.group !== 'usage'}
+        <span class="mb-text">{item.evidence}{item.at ? `, ${formatBriefingTime(item.at, prefs.timezone)}` : ''}</span>
+      {/if}
+    {/snippet}
+    {#snippet actions()}{@render buttons(item)}{/snippet}
+  </HomeRow>
+{/snippet}
+{#snippet review(item: BriefingItem)}
+  <button type="button" class="btn small ghost" title="Snooze 15 min" aria-label={'Snooze ' + item.title + ' for 15 minutes'} onclick={() => void snoozeItem(item)}>Snooze</button>
+  <button type="button" class="btn small ghost" aria-label={'Dismiss ' + item.title} onclick={() => void dismissItem(item)}>Dismiss</button>
+  <button type="button" class="btn small" data-briefing-action="review" aria-label={'Review ' + item.title} onclick={() => void reviewItem(item)}>Review</button>
+{/snippet}
+{#snippet openUsage(item: BriefingItem)}
+  <button type="button" class="btn small" aria-label={'Open Usage for ' + item.title} onclick={() => void reviewItem(item)}>Open Usage</button>
+{/snippet}
+{#snippet inspect(item: BriefingItem)}
+  <button type="button" class="btn small" aria-label={'Inspect ' + item.title} onclick={() => void reviewItem(item)}>Inspect</button>
+{/snippet}
+{#snippet showNow(item: BriefingItem)}
+  <button type="button" class="btn small" aria-label={'Show ' + item.title + ' now'} onclick={() => void restoreSnoozed(item)}>Show now</button>
+{/snippet}
+{#snippet restore(item: BriefingItem)}
+  <button type="button" class="btn small" aria-label={'Restore ' + item.title} onclick={() => void restoreDismissed(item)}>Restore</button>
+{/snippet}
 
 <section bind:this={rootEl} class="mb" data-card="briefing" data-testid="morning-briefing" aria-labelledby="briefing-heading">
   <header class="mb-head">
-    <div class="mb-title-col">
-      <div class="mb-title-row">
-        <h3 id="briefing-heading">Morning briefing</h3>
-        <Badge tone="neutral" label="On-demand" />
-        {#if briefing.inQuietHours}<Badge tone="info" label="Quiet hours" />{/if}
-      </div>
-      <p class="mb-meta">
-        <span>Since {formatBriefingTime(sinceAt, prefs.timezone)}</span>
-        <span aria-hidden="true">·</span>
-        <span>{prefs.timezone}</span>
-        {#if lastRefreshedAt}<span aria-hidden="true">·</span><span>Updated {formatBriefingTime(lastRefreshedAt, prefs.timezone)}</span>{/if}
-      </p>
+    <div class="mb-when">
+      <h3 id="briefing-heading">Since {formatBriefingTime(sinceAt, prefs.timezone)}</h3>
+      <p>{prefs.timezone}{lastRefreshedAt ? `, updated ${formatBriefingTime(lastRefreshedAt, prefs.timezone)}` : ''}</p>
+      {#if briefing.inQuietHours}<Badge tone="info" label="Quiet hours" />{/if}
     </div>
-    <div class="mb-head-actions">
-      <button bind:this={refreshBtn} type="button" class="btn small" disabled={busySource === 'all'} onclick={() => void loadAll(true)}>
-        <Icon name="refresh" size={12} />{busySource === 'all' ? 'Refreshing…' : 'Refresh'}
-      </button>
-      <button type="button" class="icon-btn" title="Close morning briefing" aria-label="Close morning briefing" onclick={onclose}>
-        <Icon name="x" size={14} />
-      </button>
-    </div>
+    <button bind:this={refreshBtn} type="button" class="btn small ghost" disabled={busySource === 'all'} onclick={() => void loadAll(true)}>
+      <Icon name="refresh" size={12} />{busySource === 'all' ? 'Refreshing…' : 'Refresh'}
+    </button>
   </header>
 
   <p class="sr-only" role="status">{statusNotice}</p>
   {#if actionError}<p class="mb-error" use:announceShown={actionError}>{actionError}</p>{/if}
 
   {#if loading && !lastRefreshedAt}
-    <LoadState what="morning briefing" variant="compact" loading empty />
+    <LoadState what="what changed" variant="compact" loading empty />
   {:else}
-    <div class="mb-sources" role="region" aria-label="Briefing sources">
-      {#each briefing.sources.filter((s) => s.status !== 'disabled') as src (src.id)}
-        <div class="mb-src" data-briefing-source={src.id} data-status={src.status}>
-          <span class="mb-src-name">{src.label}</span>
-          <Badge tone={badgeToneOf(src.status)} label={statusWord(src.status)} />
-          {#if src.status === 'partial'}
-            {#if src.detail}<span class="mb-src-detail" dir="auto">{src.detail}</span>{/if}
-            {#if src.id === 'reviews'}
-              {#if hasUncheckedRepos}
-                <button type="button" class="btn small ghost" disabled={busySource === 'all' || busySource === 'reviews'} onclick={() => void retrySource('reviews', true)}>
-                  {busySource === 'reviews' ? 'Checking…' : 'Check all repos'}
-                </button>
+    {#if unsettledSources.length}
+      <div class="mb-sources" role="region" aria-label="Catch up sources">
+        {#each unsettledSources as src (src.id)}
+          <div class="mb-src" data-briefing-source={src.id} data-status={src.status}>
+            <Badge tone={src.status === 'error' ? 'bad' : 'warn'} label={`${src.label}: ${statusWord(src.status)}`} />
+            {#if src.status === 'partial'}
+              {#if src.detail}<span class="mb-text" dir="auto">{src.detail}</span>{/if}
+              {#if src.id === 'reviews'}
+                {#if hasUncheckedRepos}
+                  <button type="button" class="btn small ghost" disabled={busySource === 'all' || busySource === 'reviews'} onclick={() => void retrySource('reviews', true)}>
+                    {busySource === 'reviews' ? 'Checking…' : 'Check all repos'}
+                  </button>
+                {/if}
+                <button type="button" class="btn small ghost" onclick={() => router.go('git')}>Open Git</button>
               {/if}
-              <button type="button" class="btn small ghost" onclick={() => router.go('git')}>Open Git</button>
+            {:else if src.retryable}
+              <LoadState
+                variant="compact"
+                what={src.label}
+                loading={busySource === src.id}
+                error={src.detail || `${src.label} is ${src.status}.`}
+                empty={false}
+                onretry={() => void retrySource(src.id)}
+              />
+            {:else if src.detail}
+              <span class="mb-text" dir="auto">{src.detail}</span>
             {/if}
-          {:else if src.retryable && src.status !== 'ok'}
-            <LoadState
-              variant="compact"
-              what={src.label}
-              loading={busySource === src.id}
-              error={src.detail || `${src.label} is ${src.status}.`}
-              empty={false}
-              onretry={() => void retrySource(src.id)}
-            />
-          {:else if src.detail}
-            <span class="mb-src-detail" dir="auto">{src.detail}</span>
-          {/if}
-        </div>
-      {/each}
-    </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
 
-    <div class="mb-block" data-briefing-section="actionable">
-      <h4 class="mb-sub">Needs review <span class="mb-count">{briefing.actionable.length}</span></h4>
+    <div data-briefing-section="actionable">
+      <h4>Needs review{briefing.actionable.length ? ` (${briefing.actionable.length})` : ''}</h4>
       {#if briefing.actionable.length === 0}
         {#if briefing.cleanSlate}
           <p class="mb-quiet">Nothing unresolved needs your review in this workspace.</p>
         {:else}
-          <p class="mb-degraded" data-testid="briefing-incomplete-note">
-            No actionable items were returned in the checked scope, but one or more sources are partial, unavailable, stale, or failed. Check the remaining scope or retry those sources before assuming a clean slate.
+          <p class="mb-quiet mb-degraded" data-testid="briefing-incomplete-note">
+            Nothing to review in what was checked, but not every source answered in full. Retry the sources above before you count on it.
           </p>
         {/if}
       {:else}
-        <ul class="mb-list">
+        <ul>
           {#each briefing.actionable as item (item.id)}
-            <li class="mb-row" data-briefing-item={item.id}>
-              <div class="mb-row-main">
-                <div class="mb-row-top">
-                  <strong class="mb-row-title" dir="auto">{item.title}</strong>
-                  <Badge tone={item.tone} label={item.badge} />
-                  {#if item.sinceLastVisit}<Badge tone="info" label="New" />{/if}
-                  {#if item.stale}<Badge tone="warn" label="Stale" />{/if}
-                </div>
-                <p class="mb-row-detail" dir="auto">{item.detail}</p>
-                <p class="mb-row-ev">
-                  <span>{item.evidence}</span>
-                  {#if item.at}<span aria-hidden="true">·</span><span>{formatBriefingTime(item.at, prefs.timezone)}</span>{/if}
-                </p>
-              </div>
-              <div class="mb-row-actions">
-                <button type="button" class="btn small" data-briefing-action="review" aria-label={'Review ' + item.title} onclick={() => void reviewItem(item)}>Review</button>
-                <button type="button" class="btn small ghost" aria-label={'Snooze ' + item.title + ' for 15 minutes'} onclick={() => void snoozeItem(item)}>Snooze 15 min</button>
-                <button type="button" class="btn small ghost" aria-label={'Dismiss ' + item.title} onclick={() => void dismissItem(item)}>Dismiss</button>
-              </div>
-            </li>
+            <li data-briefing-item={item.id}>{@render row(item, review)}</li>
           {/each}
         </ul>
       {/if}
     </div>
 
-    {#if briefing.usage.length > 0}
-      <div class="mb-block" data-briefing-section="usage">
-        <h4 class="mb-sub">Remaining usage &amp; quota</h4>
-        <ul class="mb-list">
-          {#each briefing.usage as u (u.id)}
-            <li class="mb-row" data-briefing-usage={u.id}>
-              <div class="mb-row-main">
-                <div class="mb-row-top">
-                  <strong class="mb-row-title" dir="auto">{u.title}</strong>
-                  <Badge tone={u.tone} label={u.badge} />
-                </div>
-                <p class="mb-row-detail" dir="auto">{u.detail}</p>
-              </div>
-              <div class="mb-row-actions">
-                <button type="button" class="btn small ghost" aria-label={'Open Usage for ' + u.title} onclick={() => void reviewItem(u)}>Open Usage</button>
-              </div>
-            </li>
-          {/each}
-        </ul>
+    {#if briefing.completed.length > 0}
+      <div data-briefing-section="completed">
+        <HomeFold title="Completed and resolved ({briefing.completed.length})">
+          <ul>
+            {#each briefing.completed as item (item.id)}
+              <li data-briefing-completed={item.id}>{@render row(item, inspect)}</li>
+            {/each}
+          </ul>
+        </HomeFold>
       </div>
     {/if}
 
-    {#if briefing.completed.length > 0}
-      <details class="mb-fold" data-briefing-section="completed">
-        <summary>Completed &amp; resolved overnight ({briefing.completed.length})</summary>
-        <ul class="mb-list">
-          {#each briefing.completed as item (item.id)}
-            <li class="mb-row" data-briefing-completed={item.id}>
-              <div class="mb-row-main">
-                <div class="mb-row-top">
-                  <strong class="mb-row-title" dir="auto">{item.title}</strong>
-                  <Badge tone={item.tone} label={item.badge} />
-                </div>
-                <p class="mb-row-detail" dir="auto">{item.detail}</p>
-                <p class="mb-row-ev">
-                  <span>{item.evidence}</span>
-                  {#if item.at}<span aria-hidden="true">·</span><span>{formatBriefingTime(item.at, prefs.timezone)}</span>{/if}
-                </p>
-              </div>
-              <div class="mb-row-actions">
-                <button type="button" class="btn small ghost" aria-label={'Inspect ' + item.title} onclick={() => void reviewItem(item)}>Inspect</button>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      </details>
+    {#if briefing.usage.length > 0}
+      <div data-briefing-section="usage">
+        <HomeFold title="Remaining usage and quota ({briefing.usage.length})">
+          <ul>
+            {#each briefing.usage as u (u.id)}
+              <li data-briefing-usage={u.id}>{@render row(u, openUsage)}</li>
+            {/each}
+          </ul>
+        </HomeFold>
+      </div>
     {/if}
 
     {#if briefing.snoozed.length > 0 || briefing.dismissed.length > 0}
-      <details class="mb-fold" data-briefing-section="triage">
-        <summary>Snoozed &amp; dismissed ({briefing.snoozed.length + briefing.dismissed.length})</summary>
-        <ul class="mb-list">
-          {#each briefing.snoozed as row (row.item.id)}
-            <li class="mb-row" data-briefing-snoozed={row.item.id}>
-              <div class="mb-row-main">
-                <div class="mb-row-top">
-                  <strong class="mb-row-title" dir="auto">{row.item.title}</strong>
-                  <Badge tone="neutral" label={'Until ' + formatBriefingTime(row.until, prefs.timezone)} />
-                </div>
-                <p class="mb-row-ev">{row.item.evidence}</p>
-              </div>
-              <div class="mb-row-actions">
-                <button type="button" class="btn small" aria-label={'Show ' + row.item.title + ' now'} onclick={() => void restoreSnoozed(row.item)}>Show now</button>
-              </div>
-            </li>
-          {/each}
-          {#each briefing.dismissed as item (item.id)}
-            <li class="mb-row" data-briefing-dismissed={item.id}>
-              <div class="mb-row-main">
-                <div class="mb-row-top">
-                  <strong class="mb-row-title" dir="auto">{item.title}</strong>
-                  <Badge tone="neutral" label="Dismissed" />
-                </div>
-                <p class="mb-row-ev">{item.evidence}</p>
-              </div>
-              <div class="mb-row-actions">
-                <button type="button" class="btn small" aria-label={'Restore ' + item.title} onclick={() => void restoreDismissed(item)}>Restore</button>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      </details>
+      <div data-briefing-section="triage">
+        <HomeFold title="Snoozed and dismissed ({briefing.snoozed.length + briefing.dismissed.length})">
+          <ul>
+            {#each briefing.snoozed as held (held.item.id)}
+              <li data-briefing-snoozed={held.item.id}>{@render row(held.item, showNow, held.until)}</li>
+            {/each}
+            {#each briefing.dismissed as item (item.id)}
+              <li data-briefing-dismissed={item.id}>{@render row(item, restore)}</li>
+            {/each}
+          </ul>
+        </HomeFold>
+      </div>
     {/if}
-
-    <details class="mb-fold mb-prefs">
-      <summary>Timezone &amp; quiet hours</summary>
-      <form class="mb-pref-form" onsubmit={savePreferences}>
-        <p class="mb-pref-note">Briefings are on-demand only on this device. Otto never sends automatic messages or starts agent runs when you open or refresh a briefing.</p>
-        <div class="mb-pref-grid">
-          <label class="mb-field">
-            <span>Timezone (IANA)</span>
-            <input type="text" class="input" dir="ltr" bind:value={tzDraft} placeholder="UTC" list="mb-tz-list" />
-          </label>
-          <TimezoneList id="mb-tz-list" />
-          <label class="mb-check">
-            <input type="checkbox" bind:checked={quietEnabledDraft} />
-            <span>Mark quiet hours</span>
-          </label>
-          {#if quietEnabledDraft}
-            <label class="mb-field">
-              <span>Quiet start (HH:MM)</span>
-              <input type="text" class="input" dir="ltr" bind:value={quietStartDraft} placeholder="22:00" />
-            </label>
-            <label class="mb-field">
-              <span>Quiet end (HH:MM)</span>
-              <input type="text" class="input" dir="ltr" bind:value={quietEndDraft} placeholder="08:00" />
-            </label>
-          {/if}
-        </div>
-        {#if prefError}<p class="mb-error" use:announceShown={prefError}>{prefError}</p>{/if}
-        <div class="mb-pref-actions"><button type="submit" class="btn small">Save preferences</button></div>
-      </form>
-    </details>
   {/if}
 </section>
 
 <style>
-  .mb { display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-5); border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); min-inline-size: 0; }
-  .mb-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
-  .mb-title-col { display: flex; flex-direction: column; gap: var(--sp-1); min-inline-size: 0; flex: 1 1 200px; }
-  .mb-title-row { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
-  .mb-title-row h3 { margin: 0; font-size: var(--fs-l); font-weight: 600; color: var(--text); }
-  .mb-meta { margin: 0; display: flex; flex-wrap: wrap; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--text-dim); }
-  .mb-head-actions { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
+  .mb { display: flex; flex-direction: column; gap: var(--sp-6); min-inline-size: 0; }
+  .mb-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
+  .mb-when { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); min-inline-size: 0; }
+  h3, h4 { margin: 0; font-size: var(--fs-m); font-weight: 600; color: var(--text); }
+  .mb-when p { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
   .mb-error { margin: 0; font-size: var(--fs-s); color: var(--danger); overflow-wrap: anywhere; }
-  .mb-sources { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); }
-  .mb-src { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; padding: var(--sp-1) var(--sp-2); font-size: var(--fs-xs); color: var(--text); min-inline-size: 0; }
-  .mb-src-name { font-weight: 500; }
-  .mb-src-detail { color: var(--text-dim); overflow-wrap: anywhere; }
-  .mb-block { display: flex; flex-direction: column; gap: var(--sp-3); min-inline-size: 0; }
-  .mb-sub { margin: 0; display: flex; align-items: baseline; gap: var(--sp-2); font-size: var(--fs-m); font-weight: 600; color: var(--text); }
-  .mb-count { font-size: var(--fs-s); font-weight: 500; color: var(--text-dim); font-variant-numeric: tabular-nums; }
-  .mb-quiet { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
-  .mb-degraded { margin: 0; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); font-size: var(--fs-s); color: var(--warning); overflow-wrap: anywhere; }
-  .mb-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
-  .mb-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); min-inline-size: 0; }
-  .mb-row-main { display: flex; flex-direction: column; gap: var(--sp-1); flex: 1 1 220px; min-inline-size: 0; }
-  .mb-row-top { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; min-inline-size: 0; }
-  .mb-row-title { font-size: var(--fs-s); font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
-  .mb-row-detail, .mb-row-ev { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; }
-  .mb-row-ev { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
-  .mb-row-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; margin-inline-start: auto; }
-  .mb-fold { border: 1px solid var(--border); border-radius: var(--radius-m); padding: var(--sp-3); background: var(--surface-2); }
-  .mb-fold summary { cursor: pointer; font-size: var(--fs-s); font-weight: 600; color: var(--text); }
-  .mb-fold .mb-list { margin-block-start: var(--sp-3); }
-  .mb-pref-form { display: flex; flex-direction: column; gap: var(--sp-3); margin-block-start: var(--sp-3); }
-  .mb-pref-note { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); }
-  .mb-pref-grid { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; }
-  .mb-field { display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-dim); flex: 1 1 140px; min-inline-size: 0; }
-  .mb-check { display: inline-flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-s); color: var(--text); min-block-size: 32px; }
-  .mb-pref-actions { display: flex; justify-content: flex-start; }
+  .mb-sources { display: flex; flex-direction: column; gap: var(--sp-3); }
+  .mb-src { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; font-size: var(--fs-s); color: var(--text-dim); min-inline-size: 0; }
+  .mb-text { min-inline-size: 0; overflow-wrap: anywhere; }
+  .mb-quiet { margin: 0; padding-block: var(--sp-5); font-size: var(--fs-m); color: var(--text-dim); }
+  .mb-degraded { color: var(--warning); overflow-wrap: anywhere; }
+  ul { list-style: none; margin: 0; padding: 0; }
   @media (max-width: 640px), (pointer: coarse) {
-    .mb { padding: var(--sp-4); }
-    .mb button, .mb summary, .mb input { min-block-size: var(--hit-min); }
-    .mb-row-actions { margin-inline-start: 0; inline-size: 100%; }
+    .mb button { min-block-size: 44px; }
   }
 </style>

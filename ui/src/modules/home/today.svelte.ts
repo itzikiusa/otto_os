@@ -3,11 +3,12 @@ import { formatTime } from '../../lib/intlCache.ts';
 // you, what is running, what is next, what you touched recently. Built from
 // data Otto already has (no new endpoints):
 //
-//   Needs you  pending MCP approvals · sessions and threads waiting on input (one row each).
+//   Needs you  pending MCP approvals · sessions, workflow runs and threads waiting on
+//              the person (one row each).
 //              Notices (a re-login, a failure) are the bell's Alerts, not needs-you:
 //              they count nowhere as needs-you, so Home, the status bar and the
 //              Agents badge give one number.
-//   Running    working agent sessions and threads · in-flight workflow runs
+//   Working    working agent sessions and threads · in-flight workflow runs
 //   Up next    scheduled-task runs due in the next 24 h — forward-looking only.
 //              Notices live in the bell.
 //   Recent     Design Hall artifacts, workspace tasks and device history (HomeRecent)
@@ -18,7 +19,7 @@ import { formatTime } from '../../lib/intlCache.ts';
 import { api } from '../../lib/api/client';
 import { mcpCpApi } from '../../lib/api/mcp';
 import type { IconName } from '../../lib/components/Icon.svelte';
-import type { DesignArtifact, McpApproval, ScheduledTask } from '../../lib/api/types';
+import type { ActiveWorkflowRun, DesignArtifact, McpApproval, ScheduledTask } from '../../lib/api/types';
 import { untrack } from 'svelte';
 import { loadErrorText } from '../../lib/loadError';
 import { router } from '../../lib/router.svelte';
@@ -27,9 +28,10 @@ import { resourceAccess } from '../../lib/stores/resource-access.svelte';
 import { ws } from '../../lib/stores/workspace.svelte';
 import { toasts } from '../../lib/toast.svelte';
 import { plural } from '../../lib/plural';
+import { agentThreadNames, plainThreadTitle } from '../../lib/personalAgentBadges';
 import { runtimeWaiting } from '../../lib/stores/runtimeAttention.svelte';
 import { runtimeWorking } from '../../lib/stores/runtimeWorking.svelte';
-import { homeWorkflowRun } from './homeWorkflowRun';
+import { homeWorkflowRun, stepText } from './homeWorkflowRun';
 import { threadRoute, threadSessions, unlistedWaiting } from './homeThreads';
 import { livePoll, type Poller } from './boxes/poll';
 import type { LiveEvent } from '../../lib/live';
@@ -56,6 +58,16 @@ export interface TodayRow {
   kind?: string;
   /** Keep provider searches stable when a working session starts waiting. */
   provider?: string;
+  /** A personal agent's thread: whose, what it is about as far as its row says,
+   *  and the agent that handed the work over. */
+  agent?: string;
+  about?: string;
+  lead?: string | null;
+  /** How many things the row stands for, when it is not one. */
+  count?: number;
+  /** A workflow run's place ("Step 3 of 8") and the step it is on. */
+  step?: string;
+  current?: string;
   open: () => void;
 }
 
@@ -63,7 +75,7 @@ export function filterWork(rows: TodayRow[], query: string): TodayRow[] {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) return rows;
   return rows.filter(row => {
-    const text = [row.title, row.project, row.detail, row.word, row.kind, row.provider].join(' ').toLowerCase();
+    const text = [row.title, row.about, row.project, row.detail, row.word, row.kind, row.provider].join(' ').toLowerCase();
     return terms.every(term => text.includes(term));
   });
 }
@@ -72,19 +84,56 @@ const POLL_MS = 60_000;
 /** Scheduled runs due within this window show under Up next. */
 const UP_NEXT_MS = 24 * 60 * 60 * 1000;
 
+/** A folder the daemon made and named by an id: nothing a person knows it by. */
+const ID_FOLDER = /^(?:[0-9A-Z]{26}|[0-9a-f]{8}-[0-9a-f-]{27})$/;
+
 /** A session's folder name, for its row's project badge. */
 function folderName(cwd: string | null | undefined): string | null {
-  return cwd ? cwd.replace(/\/+$/, '').split('/').pop() || null : null;
+  const name = cwd ? cwd.replace(/\/+$/, '').split('/').pop() || null : null;
+  return name && ID_FOLDER.test(name) ? null : name;
+}
+
+/** What a session's or a thread's row is called and where it works. A personal
+ *  agent's thread goes by the agent; its folder is the agent's own. */
+function naming(title: string, cwd: string | null | undefined, named: ReturnType<typeof agentThreadNames> | undefined): Pick<TodayRow, 'title' | 'project' | 'agent' | 'about' | 'lead'> {
+  return named ? { title: named.agent, project: null, agent: named.agent, about: named.about, lead: named.lead } : { title, project: folderName(cwd) };
 }
 
 function timeOfDay(iso: string): string {
   return formatTime(iso, { hour: '2-digit', minute: '2-digit' });
 }
 
+/** Home's one list, seen three ways: what waits now, what changed since the
+ *  last visit, and everything in order of time. */
+export type HomeView = 'now' | 'catchup' | 'timeline';
+
+/** A run as a glance row, waiting or working. */
+function runRow(r: ActiveWorkflowRun): TodayRow {
+  const { waiting, word, attention, progress } = homeWorkflowRun(r);
+  return {
+    id: `run:${r.run_id}`,
+    title: r.workflow_name,
+    detail: [
+      waiting ? 'Awaiting approval' : 'Workflow',
+      progress,
+      r.current_step,
+    ].filter(Boolean).join(' · '),
+    icon: 'split',
+    tone: attention ? 'warning' : 'working',
+    word: waiting ? 'Approval' : word,
+    kind: 'Workflow',
+    step: stepText(r),
+    current: r.current_step ?? '',
+    at: r.started_at,
+    open: () => router.go(`workflows/${encodeURIComponent(r.workflow_id)}/runs/${encodeURIComponent(r.run_id)}`),
+  };
+}
+
 class TodayStore {
   // Home unmounts on every trip into a session. Keep the current inbox view
   // for the return trip only in this window, never in storage or the route.
   workQuery = $state('');
+  view = $state<HomeView>('now');
   expanded = $state<Record<string, boolean>>({});
   approvals: McpApproval[] = $state.raw([]);
   designs: DesignArtifact[] = $state.raw([]);
@@ -102,6 +151,10 @@ class TodayStore {
   /** The last fetch had a failing source — the cards say so (with Retry)
    *  instead of passing a broken backend off as "nothing here". */
   failed = $state(false);
+  /** What a waiting thread asks for, and what an agent was asked to do, by
+   *  thread id. Filled in by threadSays.svelte.ts, which loads when needed. */
+  asks = $state.raw<Record<string, string>>({});
+  tasks = $state.raw<Record<string, string>>({});
   /** Per-approval in-flight decision state for inline Approve / Deny on Home. */
   deciding: Record<string, 'approve' | 'deny'> = $state.raw({});
   /** Per-approval inline failure copy when a decision POST fails. */
@@ -130,6 +183,7 @@ class TodayStore {
     this.viewer = auth.me?.id;
     if (switchedWorkspace || switchedViewer) {
       this.workQuery = '';
+      this.view = 'now';
       this.expanded = {};
     }
     this.seq++;
@@ -238,27 +292,30 @@ class TodayStore {
     for (const s of this.waiting) {
       rows.push({
         id: `session:${s.id}`,
-        title: s.title,
+        ...naming(s.title, s.cwd, agentThreadNames(s.meta, s.title)),
         detail: 'Waiting for your input',
         provider: s.provider,
         icon: 'terminal',
         tone: 'warning',
         word: 'Needs you',
-        project: folderName(s.cwd),
         at: s.last_active_at,
         open: () => ws.navigateToSession(s.id),
       });
     }
+    // A run that waits for an approval, or is stuck until someone decides, is
+    // the person's to answer, not work.
+    for (const r of ws.activeWorkflowRuns) {
+      if (homeWorkflowRun(r).needsYou) rows.push(runRow(r));
+    }
     for (const s of this.waitingThreads) {
       rows.push({
         id: `thread:${s.id}`,
-        title: s.title,
+        ...naming(s.title, s.cwd, agentThreadNames(s.meta, s.title)),
         detail: 'Thread · waiting for your input',
         provider: s.provider,
         icon: 'threads',
         tone: 'warning',
         word: 'Needs you',
-        project: folderName(s.cwd),
         at: s.last_active_at,
         open: () => router.go(threadRoute(s.id)),
       });
@@ -272,7 +329,7 @@ class TodayStore {
       const atIso = dt && !Number.isNaN(dt.getTime()) ? dt.toISOString() : undefined;
       rows.push({
         id: `thread:${w.id}`,
-        title: w.title || 'A thread',
+        ...naming(plainThreadTitle(w.title) || 'A thread', null, runtimeWorking.row(w.id)?.named),
         detail: 'Thread · waiting for your approval or answer',
         icon: 'threads',
         tone: 'warning',
@@ -287,6 +344,7 @@ class TodayStore {
     if (more > 0) {
       rows.push({
         id: 'threads:waiting',
+        count: more,
         title: `${plural(more, 'thread')} waiting on you`,
         detail: 'Threads',
         icon: 'threads',
@@ -299,19 +357,21 @@ class TodayStore {
     return rows;
   });
 
+  /** The things behind those rows: one row can stand for several threads. */
+  needsCount: number = $derived(this.needs.reduce((sum, r) => sum + (r.count ?? 1), 0));
+
   running: TodayRow[] = $derived.by(() => {
     const rows: TodayRow[] = ws.foregroundActive
       // A session that needs you is listed there only (one place per session).
       .filter((s) => ws.statusMap[s.id] === 'working' && ws.needsYou[s.id] !== true)
       .map((s) => ({
         id: `session:${s.id}`,
-        title: s.title,
+        ...naming(s.title, s.cwd, agentThreadNames(s.meta, s.title)),
         detail: s.provider === 'shell' ? 'Terminal' : `Agent · ${s.provider}`,
         provider: s.provider,
         icon: 'terminal' as IconName,
         tone: 'working' as const,
         word: 'Working',
-        project: folderName(s.cwd),
         at: s.last_active_at,
         open: () => ws.navigateToSession(s.id),
       }));
@@ -319,37 +379,28 @@ class TodayStore {
     for (const s of [...threads, ...runtimeWorking.list(ws.needsYou)]) {
       rows.push({
         id: `thread:${s.id}`,
-        title: s.title,
+        ...naming(s.title, s.cwd, 'named' in s ? s.named : 'meta' in s ? agentThreadNames(s.meta, s.title) : undefined),
         detail: `Thread · ${s.provider}`,
         provider: s.provider,
         icon: 'threads',
         tone: 'working',
         word: 'Working',
-        project: folderName(s.cwd),
         at: s.last_active_at,
         open: () => router.go(threadRoute(s.id)),
       });
     }
     for (const r of ws.activeWorkflowRuns) {
-      const { isRunning, waiting, word, attention, progress } = homeWorkflowRun(r);
-      if (!isRunning) continue;
-      rows.push({
-        id: `run:${r.run_id}`,
-        title: r.workflow_name,
-        detail: [
-          waiting ? 'Awaiting approval' : 'Workflow',
-          progress,
-          r.current_step,
-        ].filter(Boolean).join(' · '),
-        icon: 'split',
-        tone: attention ? 'warning' : 'working',
-        word: waiting ? 'Approval' : word,
-        kind: 'Workflow',
-        at: r.started_at,
-        open: () => router.go(`workflows/${encodeURIComponent(r.workflow_id)}/runs/${encodeURIComponent(r.run_id)}`),
-      });
+      const { isRunning, needsYou } = homeWorkflowRun(r);
+      if (isRunning && !needsYou) rows.push(runRow(r));
     }
     return rows;
+  });
+
+  /** The threads whose row says too little on its own: they ask for something,
+   *  or work on what another agent handed over. */
+  unsaid = $derived({
+    asking: this.needs.filter((r) => r.id.startsWith('thread:')).map((r) => r.id.slice('thread:'.length)),
+    leads: [...new Set([...this.needs, ...this.running].map((r) => r.lead).filter((id): id is string => !!id))],
   });
 
   /** What happens next, soonest first: scheduled-task runs due within UP_NEXT_MS. */

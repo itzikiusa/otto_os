@@ -22,7 +22,7 @@
   onMount(() => today.start());
   onDestroy(() => today.stop());
 
-  const count = $derived(today.needs.length);
+  const count = $derived(today.needsCount);
   const label = $derived(needsYouLinkLabel(count));
 </script>
 
@@ -35,6 +35,7 @@
   onclick={() => {
     // This link promises every request in its count, even after a filtered visit.
     today.workQuery = '';
+    today.view = 'now';
     router.go('home');
   }}
 >
