@@ -5,7 +5,9 @@
   import { inventory, speedGoal, type GraphTarget } from './factoryModel';
   import { linkedLimit } from './flowCapacity.svelte';
   import { durationLabel, needsYou, runMeta, type MonitorTab } from './flowModel';
+  import { canEditIn } from '../factoryAccess';
   import FlowLiveTurns from './FlowLiveTurns.svelte';
+  import FlowWaits from './FlowWaits.svelte';
 
   let { snap, monitor, change }: {
     snap: FlowRunSnapshot;
@@ -75,6 +77,7 @@
         {:else if info.active.length}<button type="button" class="text-link" title="View the timeline through the last update" onclick={() => change('graph', { kind: 'timeline' })}>{durationLabel(info.elapsed)} elapsed</button>{/if}
       </div>
       <FlowLiveTurns {snap} {info} ongraph={(id) => graph('task', id)} />
+      <FlowWaits runId={run.id} waits={run.waits} canEdit={canEditIn(run.workspace_id)} />
       {#if !info.active.length}
         <p>{status}</p>
         {#if stopped}<button type="button" class="btn small" onclick={() => change('report')}>Read report</button>{/if}

@@ -26,7 +26,6 @@ import type {
 } from '../../../lib/api/types';
 import type { IconName } from '../../../lib/components/Icon.svelte'; import { getCollator } from '../../../lib/intlCache.ts';
 import { plural } from '../../../lib/plural.ts'; import { safeJsonClone } from '../../../lib/safeJson.ts';
-
 /** A badge tone; each maps to one token pair in FlowBadge.svelte. */
 export type Tone = 'neutral' | 'info' | 'warning' | 'accent' | 'danger' | 'success' | 'muted';
 export interface StatusMeta {
@@ -355,7 +354,7 @@ export type MonitorTab = 'overview' | 'checklist' | 'tasks' | 'agents' | 'questi
 export function monitorAlerts(s: FlowRunSnapshot, seen: number | undefined): { checks: number; questions: number; newFindings: number; ended: boolean } {
   return {
     checks: (s.checks ?? []).filter(needsYou).length,
-    questions: s.questions.filter((q) => q.status === 'open' && q.blocking !== false).length,
+    questions: s.questions.filter((q) => q.status === 'open' && q.blocking !== false).length + (s.run.waits ?? []).filter((w) => w.asks_person && !w.ended_at).length,
     newFindings: Math.max(0, s.findings.length - (seen ?? 0)),
     ended: !runIsLive(s.run.status),
   };

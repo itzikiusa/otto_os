@@ -19,30 +19,42 @@
   import { pagePollWhileVisible } from '../../lib/pagePoll.svelte';
   import type { FactoryItemDetail, FactoryPrRef, FlowRunSnapshot } from '../../lib/api/types';
   import { prStateOnHost } from './factoryModel';
-  import { bringHome } from './factoryRun';
+  import { bringHome, shipRepos } from './factoryRun';
 
   interface Props {
     item: FactoryItemDetail;
     run?: FlowRunSnapshot | null;
     canEdit: boolean;
+    /** Open the pull request sheet for one repository of the run. */
+    onopen?: (repo: string) => void;
   }
-  let { item, run = null, canEdit }: Props = $props();
+  let { item, run = null, canEdit, onopen }: Props = $props();
   const isPageActive = usePageActive();
-  let onHost = $state.raw<{ url: string; state: FactoryPrRef['state'] } | null>(null);
-  const prState = $derived(item.pr && onHost?.url === item.pr.url ? onHost.state : item.pr?.state);
-  const following = $derived(item.pr && prState !== 'merged' && prState !== 'closed' ? item.pr.url : null);
+  /** By the pull request's address. */
+  let onHost = $state.raw<Record<string, FactoryPrRef['state']>>({});
+  const stateOf = (pr: FactoryPrRef): FactoryPrRef['state'] => onHost[pr.url] ?? pr.state;
+  const prState = $derived(item.pr ? stateOf(item.pr) : undefined);
+  const rows = $derived(shipRepos(item));
+  /** Every pull request with the registered repository it was opened in. */
+  const prs = $derived(
+    rows.length
+      ? rows.flatMap((r) => (r.pr ? [{ pr: r.pr, repoId: run?.run.pull_requests?.find((p) => p.url === r.pr!.url)?.repo_id ?? null }] : []))
+      : item.pr ? [{ pr: item.pr, repoId: item.repo_id }] : [],
+  );
+  const live = $derived(prs.filter(({ pr }) => stateOf(pr) !== 'merged' && stateOf(pr) !== 'closed'));
+  const following = $derived(live.map((x) => x.pr.url).join(' '));
   $effect(() => {
     if (!following) return;
     const poll = untrack(() => pagePollWhileVisible(() => readHost(), { ms: 120_000 }, isPageActive));
     return () => poll.stop();
   });
   async function readHost(): Promise<boolean> {
-    const { pr, repo_id } = item;
-    if (!pr) return true;
-    const host = repo_id ? await gitApi.prs.get(repo_id, pr.number).catch(() => null) : null;
-    if (!host) return false;
-    onHost = { url: pr.url, state: prStateOnHost(pr, host) };
-    return true;
+    const read = await Promise.all(live.map(async ({ pr, repoId }) => {
+      const host = repoId ? await gitApi.prs.get(repoId, pr.number).catch(() => null) : null;
+      if (host) onHost = { ...onHost, [pr.url]: prStateOnHost(pr, host) };
+      return !!host;
+    }));
+    return read.every(Boolean);
   }
   const STATE = { open: 'Open', draft: 'Draft', merged: 'Merged', closed: 'Closed' } as const;
   const gated = $derived(item.gates.some((g) => g.status === 'open' && g.kind === 'open_pr'));
@@ -52,6 +64,11 @@
   /** The work stays where it is: it is finished without a pull request, or none can be opened. */
   const here = $derived(finished || (gated && item.pull_request?.can_open === false));
   const repo = $derived(run?.run.cwd ?? null);
+  /** How to bring one repository of several into its checkout. */
+  function commandsFor(repo: string): ReturnType<typeof bringHome> | null {
+    const b = finished ? run?.run.branches?.find((x) => x.repo === repo) : undefined;
+    return b ? bringHome(b.checkout, b.branch, b.base_branch) : null;
+  }
   const commands = $derived(here && item.branch && repo ? bringHome(repo, item.branch, item.changes.base ?? run?.run.base_branch ?? null) : null);
 </script>
 
@@ -63,18 +80,49 @@
   </div>
 {/snippet}
 
+{#snippet card(pr: FactoryPrRef)}
+  {@const now = stateOf(pr)}
+  <div class="pr-card">
+    <StatusGlyph status={now === 'merged' ? 'success' : now === 'closed' ? 'idle' : 'running'} size={16} />
+    <div class="pr-text">
+      <button type="button" class="link" onclick={() => void openExternal(pr.url)}>#{pr.number} {pr.title}</button>
+      <span class="dim">{STATE[now]}</span>
+    </div>
+  </div>
+{/snippet}
+
 <div class="ship" data-testid="view-ship">
   {#if item.folder}
     <p>There is no pull request: this folder is not in Git.</p>
     <p class="dim">Agents change the files in <code class="mono" dir="ltr">{shortenHomePath(item.folder)}</code> directly, so what they did is already there.</p>
+  {:else if rows.length}
+    <p class="dim">The run changed {rows.length} repositories. Each gets its own pull request.</p>
+    <ul class="repos" data-testid="ship-repos">
+      {#each rows as r (r.repo)}
+        {@const home = r.pr ? null : commandsFor(r.repo)}
+        <li data-testid="ship-repo-{r.repo}">
+          <h3 dir="auto">{r.name}</h3>
+          {#if r.pr}
+            {@render card(r.pr)}
+          {:else}
+            {#if r.can_open && canEdit && onopen}
+              <div><button type="button" class="btn small" data-testid="ship-open-{r.repo}" onclick={() => onopen(r.repo)}>Open pull request…</button></div>
+            {:else}
+              <p class="dim" dir="auto">{r.reason ?? (canEdit ? 'No pull request.' : 'It waits for someone who can open the pull request.')}</p>
+            {/if}
+            {#if home}
+              <div class="cmds">
+                {@render command(`See what it changes in ${r.name}`, home.look, `ship-cmd-look-${r.repo}`)}
+                {@render command(`Bring it into the branch you have checked out in ${r.name}`, home.merge, `ship-cmd-merge-${r.repo}`)}
+              </div>
+            {/if}
+          {/if}
+        </li>
+      {/each}
+    </ul>
+    <p class="dim">Otto does not merge. Merge them in your Git host or the Git page.</p>
   {:else if item.pr}
-    <div class="pr-card">
-      <StatusGlyph status={prState === 'merged' ? 'success' : prState === 'closed' ? 'idle' : 'running'} size={16} />
-      <div class="pr-text">
-        <button type="button" class="link" onclick={() => item.pr && void openExternal(item.pr.url)}>#{item.pr.number} {item.pr.title}</button>
-        <span class="dim">{STATE[prState ?? item.pr.state]}</span>
-      </div>
-    </div>
+    {@render card(item.pr)}
     <p class="dim">Otto does not merge. Merge it in your Git host or the Git page.</p>
   {:else}
     {#if here}
@@ -100,6 +148,9 @@
   .ship { display: flex; flex-direction: column; gap: var(--sp-5); font-size: var(--fs-m); max-inline-size: var(--read-col); }
   .ship p { margin: 0; }
   .dim { color: var(--text-dim); }
+  .repos { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-6); }
+  .repos li { display: flex; flex-direction: column; gap: var(--sp-3); min-inline-size: 0; }
+  .repos h3 { margin: 0; font-size: var(--fs-m); font-weight: 600; }
   .cmds, .cmd { display: flex; flex-direction: column; gap: var(--sp-4); min-inline-size: 0; }
   .cmd { gap: var(--sp-2); }
   .cmd-line { display: flex; gap: var(--sp-2); align-items: center; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-s); background: var(--surface-2); }

@@ -1,7 +1,7 @@
 // Factory's pure model: queue grouping, default stage, cost/time words, rev guard.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { costLabel, defaultView, groupQueue, filterItems, isNewer, itemWord, nowLine, overLimit, shownStages, stageStatusWord, startActions, stoppedLine, trackText, upsertRow, workTime, workTimeTitle, slotLine, queueReason, asksYou, queueGroup } from '../src/modules/factory/factoryModel.ts';
+import { costLabel, defaultView, tokensLabel, tokensTitle, groupQueue, filterItems, isNewer, itemWord, nowLine, overLimit, shownStages, stageStatusWord, startActions, stoppedLine, trackText, upsertRow, workTime, workTimeTitle, slotLine, queueReason, asksYou, queueGroup } from '../src/modules/factory/factoryModel.ts';
 import { agentTime, agentTitle, checkRunBy, checkWord, quietLabel, reportMarkdown } from '../src/lib/components/run/runFormat.ts';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
@@ -18,6 +18,15 @@ test('default view: result when finished, else the gate stage, else the running 
   assert.equal(defaultView({ ...base, state: 'running' }), 'build');
   assert.equal(defaultView({ ...base, state: 'needs_you', gates: [{ status: 'open', stage: 'review' }] } as never), 'review');
   assert.equal(defaultView({ ...base, state: 'done', result: {} } as never), 'result');
+});
+
+test('tokens: the new ones apart from what the cache served, over every role', () => {
+  const role = (over: object) => ({ step_id: null, role: 'planner', agents: 1, fresh_input: 0, cache_write: 0, cache_write_1h: 0, cache_read: 0, output: 0, model_calls: 0, ...over }) as never;
+  const spent = [role({ fresh_input: 1000, cache_write: 200_000, cache_read: 4_000_000, output: 9000, model_calls: 12 }), role({ fresh_input: 500, output: 500 })];
+  assert.equal(tokensLabel(spent), '211k new, 4M cached');
+  assert.equal(tokensTitle(spent), 'Input: 1.5k fresh, 200k kept in the cache, 4M read from it. Output: 9.5k. 12 requests to the model.');
+  assert.equal(tokensLabel([]), '');
+  assert.equal(tokensLabel(undefined), '');
 });
 
 test('cost and agent time words are honest', () => {

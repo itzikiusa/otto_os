@@ -5,6 +5,8 @@
 import type { WordTone } from '../../lib/statusWords.ts';
 import { formatDuration } from '../../lib/components/run/runFormat.ts';
 import { formatCount, formatUsd } from '../../lib/metric-format.ts';
+import { plural } from '../../lib/plural.ts';
+import type { FlowSpend } from '../../lib/api/types/thread-flows.ts';
 import type {
   FactoryAutonomy,
   FactoryControlAction,
@@ -347,6 +349,21 @@ export function costTitle(c: FactoryCost | null | undefined): string {
   if (c.usd == null) return `${tokens}. No price is known for this model.`;
   return `${c.estimated ? 'Estimated from token counts' : 'Exact cost'}: ${formatUsd(c.usd)} (${tokens})`;
 }
+
+/** "211k new, 4M cached": what its agents used, the new tokens apart from what the cache served. */
+export function tokensLabel(spent: readonly FlowSpend[] | null | undefined): string {
+  const t = tokenSums(spent);
+  const fresh = t.fresh_input + t.cache_write + t.output;
+  return fresh || t.cache_read ? `${formatCount(fresh)} new, ${formatCount(t.cache_read)} cached` : '';
+}
+export function tokensTitle(spent: readonly FlowSpend[] | null | undefined): string {
+  const t = tokenSums(spent);
+  const calls = t.model_calls ? ` ${plural(t.model_calls, 'request')} to the model.` : '';
+  return `Input: ${formatCount(t.fresh_input)} fresh, ${formatCount(t.cache_write)} kept in the cache, ${formatCount(t.cache_read)} read from it. Output: ${formatCount(t.output)}.${calls}`;
+}
+const TOKENS = ['fresh_input', 'cache_write', 'cache_read', 'output', 'model_calls'] as const;
+const tokenSums = (spent: readonly FlowSpend[] | null | undefined): Record<(typeof TOKENS)[number], number> =>
+  Object.fromEntries(TOKENS.map((k) => [k, (spent ?? []).reduce((n, s) => n + (s[k] ?? 0), 0)])) as Record<(typeof TOKENS)[number], number>;
 
 /** "About 20–40 min · ≈$2.00–$5.00", or "No estimate yet". */
 export function estimateLabel(e: FactoryEstimate | null | undefined): string {

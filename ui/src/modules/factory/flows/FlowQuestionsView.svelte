@@ -10,6 +10,8 @@
   import { toastError } from '../../../lib/toastError';
   import { canEditIn } from '../factoryAccess';
   import FlowBadge from './FlowBadge.svelte';
+  import FlowWaits from './FlowWaits.svelte';
+  import { asksYou } from './flowWaits';
   import { questionMeta } from './flowModel';
   import { threadFlows } from './threadFlowsStore.svelte';
   import { pollWhileVisible } from '../../../lib/poll';
@@ -67,7 +69,10 @@
     q.status === 'answered_ai' ? 'AI conductor' : !q.answered_by || q.answered_by === auth.me?.id ? 'You' : q.answered_by;
 </script>
 
-{#if snap.questions.length === 0}
+<FlowWaits runId={snap.run.id} waits={snap.run.waits} canEdit={canEditIn(snap.run.workspace_id)} asking />
+{#if snap.questions.length === 0 && snap.run.waits?.some(asksYou)}
+  <!-- The decision above is all there is. -->
+{:else if snap.questions.length === 0}
   <EmptyState icon="help" title="No questions" body={snap.run.config.delegate_questions_to_ai ? 'The conductor answers clarifying questions for this run; they show here when asked.' : 'Agents ask here when they need a decision from you.'} />
 {:else}
   <ul class="fqv" data-testid="flow-questions">

@@ -6,11 +6,16 @@
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Markdown from '../agents/conversation/Markdown.svelte'; // ui-guards: allow — shared chat markdown
   import type { FactoryItemDetail, FlowRunSnapshot } from '../../lib/api/types';
-  import { expected } from './factoryRun';
+  import Badge from '../../lib/components/Badge.svelte';
+  import { shortenHomePath } from '../../lib/homePath';
+  import { expected, planChangeRow } from './factoryRun';
   import TaskList from './TaskList.svelte';
 
   let { item, run = null }: { item: FactoryItemDetail; run?: FlowRunSnapshot | null } = $props();
   const planned = $derived(!!item.plan.approach || item.plan.tasks.length > 0);
+  /** Several repositories: which, and why the plan added each. */
+  const repos = $derived((run?.run.branches?.length ?? 0) > 1 ? run!.run.branches! : []);
+  const changes = $derived((run?.run.plan_changes ?? []).map(planChangeRow));
   /** A check of one task shows with that task. */
   const whole = $derived(item.checks.filter((c) => c.task_ids.length !== 1 || !item.plan.tasks.some((t) => t.id === c.task_ids[0])));
 </script>
@@ -23,6 +28,12 @@
       <section class="block">
         <h2 class="h">Approach</h2>
         <Markdown md={item.plan.approach} emoji={false} />
+      </section>
+    {/if}
+    {#if repos.length}
+      <section class="block" data-testid="plan-repos">
+        <h2 class="h">Repositories</h2>
+        <ul class="checks">{#each repos as r (r.repo)}<li><span dir="auto">{r.repo}</span><code class="mono" dir="ltr">{shortenHomePath(r.checkout)}</code><span class="expect" dir="auto">{r.reason ?? 'The one you picked'}</span></li>{/each}</ul>
       </section>
     {/if}
     {#if item.plan.tasks.length}
@@ -38,6 +49,21 @@
           {#each whole as c (c.id)}
             {@const what = expected(run, c.id)}
             <li><span dir="auto">{c.title}</span>{#if c.command}<code class="mono" dir="ltr">{c.command}</code>{/if}{#if what}<span class="expect" dir="auto">{what}</span>{/if}</li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+    {#if changes.length}
+      <section class="block" data-testid="plan-changes">
+        <h2 class="h">Changes to the plan</h2>
+        <ul class="checks">
+          {#each changes as c (c.id)}
+            <li>
+              <span dir="auto">{c.why || 'The planner’s choice'}</span> <Badge tone={c.tone === 'success' ? 'ok' : c.tone === 'warning' ? 'warn' : 'neutral'} label={c.word} />
+              {#if c.who}<span class="expect" dir="auto">Asked by {c.who}</span>{/if}
+              {#each c.did as x, i (i)}<span class="expect" dir="auto">{x}</span>{/each}
+              {#if c.decision}<span class="expect" dir="auto">{c.decision}</span>{/if}
+            </li>
           {/each}
         </ul>
       </section>
