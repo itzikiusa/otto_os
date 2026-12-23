@@ -131,6 +131,26 @@ test('a detect that resolves before the repo list keeps the detected primary', a
   assert.equal(JSON.stringify(git.repos.map((r: any) => r.id).sort()), '["R1","R2"]');
 });
 
+test('reading the same workspace again keeps a detected repository that another workspace has', async () => {
+  const { git, calls, find } = fixture();
+  const last = () => calls.filter((c) => c.url === '/workspaces/w2/repos').at(-1)!.result;
+  void git.loadRepos('w2');
+  last().resolve([]);
+  await flush();
+  void git.detectFor('w2', '/shared');
+  find('/workspaces/w2/repos/detect').resolve({ ...A, workspace_id: 'w1' });
+  await flush();
+  void git.loadRepos('w2', true); // a commit made the lists read again
+  last().resolve([]);
+  await flush();
+  assert.equal(git.primary?.id, 'A');
+  // Another workspace doesn't inherit it.
+  void git.loadRepos('w3');
+  find('/workspaces/w3/repos').resolve([]);
+  await flush();
+  assert.equal(git.primary, null);
+});
+
 test('a failed repo load surfaces an error and retries on demand', async () => {
   const { git, calls, find } = fixture();
   void git.loadRepos('w1');

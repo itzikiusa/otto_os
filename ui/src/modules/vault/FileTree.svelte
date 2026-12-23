@@ -605,23 +605,10 @@
   .ft-row {
     position: relative;
     gap: 4px;
-    border-radius: 0;
-    border-block-end: 1px solid var(--separator);
     user-select: none;
     white-space: nowrap;
   }
-  .ft-row::before {
-    content: '';
-    position: absolute;
-    inset-block: 0;
-    inset-inline-start: 8px;
-    inline-size: calc(var(--side-depth) * 16px);
-    background: repeating-linear-gradient(90deg, transparent 0 7px, var(--separator) 7px 8px, transparent 8px 16px);
-    pointer-events: none;
-  }
   .ft-row.reserved .name { color: var(--text-dim); font-style: italic; }
-  .ft-row.selected { background: var(--accent-soft); box-shadow: none; }
-  .ft-row.selected .name, .ft-row.selected .chev, .ft-row.selected > :global(svg) { color: var(--accent-text); }
   .ft-row.selected .name { font-weight: 600; }
   .ft-row.drag-over { outline: 1px dashed var(--accent-text); outline-offset: -1px; background: var(--accent-soft); }
   .chev { display: inline-flex; flex-shrink: 0; color: var(--text-dim); transition: transform var(--dur-fast); width: 12px; }

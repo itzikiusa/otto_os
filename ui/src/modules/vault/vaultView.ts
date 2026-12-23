@@ -7,7 +7,7 @@ export const vaultView = {
     { id: 'daily-note', label: 'Daily note' },
     { id: 'right-panel', label: 'Note details' },
   ],
-  defaultActions: ['new-note', 'right-panel'],
+  defaultActions: ['new-note'],
   views: [
     { id: 'note', label: 'Note' },
     { id: 'graph', label: 'Graph' },

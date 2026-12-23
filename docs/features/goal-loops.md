@@ -220,7 +220,7 @@ A goal is ordinary workflow steps, so you can use them on the canvas:
 - `otto.control_workflow_run` pauses or resumes any workflow run and can set
   a goal's new budget totals on resume. Off by default, approval-gated.
 
-See [MCP control plane](./mcp-control-plane.md).
+See [MCP](./mcp-control-plane.md).
 
 ## Older goal loops
 
@@ -302,4 +302,4 @@ workflow, so its steps wait for the same machine places as other agents.
   kinds.
 - [AI code review](./code-review.md) — **Run agent to fix…** starts a goal.
 - [Insights](./insights.md) — **Hand off as a goal…**.
-- [MCP control plane](./mcp-control-plane.md) — the goal tools.
+- [MCP](./mcp-control-plane.md) — the goal tools.

@@ -130,6 +130,8 @@
   function retryLoad(): void {
     loadAttempt += 1;
   }
+  // What the body adds to the title ("Usage, 7 days"); '' = nothing.
+  let note = $state('');
   // Bumped by the header’s refresh button; each box body re-fetches on change.
   let tick = $state(0);
 
@@ -314,7 +316,7 @@
       <span class="grip" draggable="true" ondragstart={onDragStart} ondragend={onDragEnd} title="Drag to reorder" aria-hidden="true"><Icon name="grip" size={12} /></span>
     {/if}
     <span class="hb-icon"><Icon name={def.icon} size={13} /></span>
-    <span class="hb-title ellipsis">{def.label}</span>
+    <span class="hb-title ellipsis">{def.label}{note ? `, ${note}` : ''}</span>
     <button class="icon-btn" onclick={() => (tick += 1)} title="Refresh {def.label}" aria-label="Refresh {def.label}"><Icon name="refresh" size={12} /></button>
     <button class="icon-btn" bind:this={zoomBtn} onclick={() => home.toggleZoom(box.id)} title={zoomed ? 'Exit zoom' : 'Zoom in'} aria-label={zoomed ? 'Exit zoom' : 'Zoom in'} aria-keyshortcuts={zoomed ? 'Escape' : undefined}>
       <Icon name={zoomed ? 'minimize' : 'maximize'} size={12} />
@@ -323,7 +325,7 @@
   </header>
   <div class="hb-body">
     {#if Body && bodyActivated}
-      <Body {box} {viewId} {zoomed} {tick} active={effectiveActive} />
+      <Body {box} {viewId} {zoomed} {tick} active={effectiveActive} onnote={(text: string) => (note = text)} />
     {:else if loadFailed}
       <LoadState what="this widget" variant="compact" error={loadFailed} empty={true} onretry={retryLoad} />
     {:else if hasLoader}

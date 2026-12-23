@@ -97,7 +97,7 @@ export function handleMenu(id: string): void {
       break;
     case 'session-kill':
       // "End Session" — the same outcome as closing its tab, so it honours
-      // Settings → Appearance "Closing a session tab" (ask / archive /
+      // Settings → Appearance "Ending a session" (ask / archive /
       // delete). It used to hard-DELETE the session with no confirm.
       // Only on the Agents page: elsewhere the "active" session is hidden
       // behind Git / Vault / Settings and ending it would be a surprise.

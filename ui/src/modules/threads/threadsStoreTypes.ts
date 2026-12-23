@@ -2,7 +2,8 @@ import { safeJsonParse } from '../../lib/safeJson.ts';
 // Shared types and localStorage persistence helpers for threadsStore.svelte.ts.
 
 export type ThreadsLayoutMode = 'single' | 'split' | 'grid';
-export type ThreadsInspectorTab = 'files' | 'changes' | 'pr' | 'side' | 'connections' | 'browser' | 'subagent';
+/** The right panel's view: Changes, Files and Browser are tabs; the rest open from More. */
+export type ThreadsInspectorTab = 'changes' | 'files' | 'browser' | 'more' | 'side' | 'pr' | 'connections' | 'tasks' | 'subagent';
 
 export interface OpenFileTab {
   path: string;

@@ -1,52 +1,17 @@
 <script lang="ts" generics="M extends { id: string; label?: string; icon?: IconName; group?: SidebarGroupId }">
-  // The ONE "More" row under the sidebar's shown modules (lib/sidebarMore.ts):
-  // in the Navigator it expands the rest in place (remembered per device in
-  // stores/navUsage); in the collapsed Rail it opens a grouped, labelled menu
-  // anchored to the More icon (no 15 mystery icons dumped inline).
-  import { untrack, type Snippet } from 'svelte';
+  // The Rail's ONE "More" (lib/sidebarMore.ts): the pages not used lately, in a
+  // grouped, labelled menu anchored to its icon (no 15 mystery icons dumped
+  // inline). The expanded Navigator folds them inside their sections instead.
   import Icon, { type IconName } from '../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
-  import { navBadge } from '../lib/navBadge';
+  import { foldedFact, navFact } from '../lib/navFact';
   import { SIDEBAR_GROUPS, type SidebarGroupId } from '../lib/sidebar';
-  import { navUsage } from '../lib/stores/navUsage.svelte';
   import { navClick } from '../lib/stores/sidePane.svelte';
 
-  let { modules, row, active = '', rail = false }: { modules: M[]; row: Snippet<[M]>; active?: string; rail?: boolean } = $props();
-  const open = $derived(navUsage.moreOpen);
+  let { modules, active = '' }: { modules: M[]; active?: string } = $props();
   const hasActive = $derived(modules.some((m) => m.id === active));
-  const moreBadge = $derived.by(() => {
-    let needs = 0;
-    let working = 0;
-    for (const m of modules) {
-      const b = navBadge(m.id);
-      if (b?.tone === 'needs') needs += b.count;
-      else if (b) working += b.count;
-    }
-    if (needs > 0) return { tone: 'needs' as const, count: needs };
-    if (working > 0) return { tone: 'working' as const, count: working };
-    return null;
-  });
-
-  // In the expanded Navigator, landing on a module inside More reveals it in place.
-  $effect(() => {
-    const id = active;
-    if (!rail && untrack(() => modules.some((m) => m.id === id))) navUsage.revealMore();
-  });
-
-  const railStatus = $derived(
-    moreBadge?.tone === 'needs'
-      ? `, ${moreBadge.count} needing attention`
-      : moreBadge?.tone === 'working'
-        ? `, ${moreBadge.count} running`
-        : '',
-  );
-  const label = $derived(
-    rail
-      ? `More modules (${modules.length}${railStatus})`
-      : open
-        ? 'Show fewer modules'
-        : `Show ${modules.length} more modules`,
-  );
+  const fact = $derived(foldedFact(modules.map((m) => m.id)));
+  const label = $derived(`More modules (${modules.length}${fact?.spoken ?? ''})`);
 
   function openRailMenu(e: MouseEvent): void {
     const byGroup = new Map<string, M[]>();
@@ -70,13 +35,12 @@
         items.push({ label: gLabel, disabled: true });
       }
       for (const m of list) {
-        const b = navBadge(m.id);
         const modLabel = m.label ?? m.id;
         items.push({
           label: modLabel,
           icon: m.icon,
           checked: active === m.id,
-          hint: b?.title,
+          hint: navFact(m.id)?.title,
           action: () => navClick(e, m.id, modLabel),
         });
       }
@@ -86,45 +50,27 @@
       filterPlaceholder: 'Filter modules…',
     });
   }
-
-  function onToggle(e: MouseEvent): void {
-    if (rail) openRailMenu(e);
-    else navUsage.toggleMore();
-  }
 </script>
 
 {#if modules.length > 0}
-  <div class="sm" class:rail data-testid="sidebar-more">
+  <div class="sm" data-testid="sidebar-more">
     <button
       type="button"
       class="sm-toggle"
-      class:active={rail && hasActive}
-      aria-expanded={rail ? undefined : open}
-      aria-haspopup={rail ? 'menu' : undefined}
+      class:active={hasActive}
+      aria-haspopup="menu"
       aria-label={label}
       title={label}
       data-testid="sidebar-more-toggle"
-      onclick={onToggle}
+      onclick={openRailMenu}
     >
-      {#if rail}
-        <Icon name="more" size={16} />
-        {#if moreBadge?.tone === 'needs'}
-          <span class="sm-badge" aria-hidden="true">{moreBadge.count}</span>
-        {:else if moreBadge}
-          <span class="sm-dot" aria-hidden="true"></span>
-        {/if}
-      {:else}
-        <Icon name="more" size={16} />
-        <span class="sm-label ssh-title">More</span>
-        <span class="ssh-count">{modules.length}</span>
-        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+      <Icon name="more" size={16} />
+      {#if fact?.tone === 'needs' && fact.count > 0}
+        <span class="sm-badge" aria-hidden="true">{fact.count}</span>
+      {:else if fact}
+        <span class="sm-dot" class:warn={fact.tone === 'needs'} aria-hidden="true"></span>
       {/if}
     </button>
-    {#if !rail && open}
-      {#each modules as m (m.id)}
-        {@render row(m)}
-      {/each}
-    {/if}
   </div>
 {/if}
 
@@ -132,28 +78,24 @@
   .sm {
     display: flex;
     flex-direction: column;
-    margin-block-start: var(--sp-4);
+    align-items: center;
+    inline-size: 34px;
+    margin-block-start: var(--sp-2);
     padding-block-start: var(--sp-2);
     border-block-start: 1px solid var(--separator);
-  }
-  .sm.rail {
-    align-items: center;
-    margin-block-start: var(--sp-2);
-    inline-size: 34px;
   }
   .sm-toggle {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 6px;
-    inline-size: 100%;
-    block-size: 30px;
-    padding-inline: 8px 6px;
+    justify-content: center;
+    inline-size: 34px;
+    block-size: 32px;
+    padding: 0;
     border: none;
     border-radius: var(--radius-m);
     background: transparent;
     color: var(--text-dim);
-    text-align: start;
     cursor: pointer;
     transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
   }
@@ -165,13 +107,7 @@
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
-  .sm.rail .sm-toggle {
-    justify-content: center;
-    inline-size: 34px;
-    block-size: 32px;
-    padding: 0;
-  }
-  .sm.rail .sm-toggle.active {
+  .sm-toggle.active {
     background: var(--sel-fill);
     box-shadow: var(--sel-edge);
     color: var(--text);
@@ -204,9 +140,7 @@
     background: var(--status-working);
     box-shadow: 0 0 0 2px var(--bg-sidebar);
   }
-  .sm-label {
-    flex: 1;
-  }
+  .sm-dot.warn { background: var(--badge-solid-needs); }
   @media (pointer: coarse) {
     .sm-toggle {
       min-block-size: var(--hit-min);

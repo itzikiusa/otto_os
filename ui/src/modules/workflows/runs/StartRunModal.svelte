@@ -18,7 +18,7 @@
   import { loadErrorText } from '../../../lib/loadError';
   import { announceShown } from '../../../lib/announce.svelte';
   import { router } from '../../../lib/router.svelte';
-  import { elapsed } from '../../../lib/statusWords';
+  import { roughSpan } from './runTime';
   import type { ReviewMode, RunWorkflowReq, Workflow, WorkflowRun, WorkflowValidationIssue } from '../../../lib/api/types';
   import { graphSideEffects } from '../sideEffects';
   import { resultDestinations } from '../runInput';
@@ -396,7 +396,7 @@
     {/if}
   </form>
   {#snippet footer()}
-    <span class="sr-usual">{#if typicalMs}<Icon name="clock" size={12} />Usually about {elapsed(typicalMs)}{/if}</span>
+    <span class="sr-usual">{#if typicalMs}<Icon name="clock" size={12} />Usually about {roughSpan(typicalMs)}{/if}</span>
     <button type="button" class="btn" onclick={onclose} disabled={busy}>Cancel</button>
     <button type="button" class="btn primary" data-testid="wf-start-run" title="Run (⌘↵)" disabled={!wf || busy} onclick={() => void run()}>
       <Icon name="play" size={12} />{busy ? 'Starting…' : 'Run'}

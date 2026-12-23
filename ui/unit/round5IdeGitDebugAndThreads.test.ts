@@ -71,6 +71,7 @@ const { computeMinimalTextUpdate } = loadSource(
       saveEditorState() {},
     },
     './cm-outside-text.ts': { outsideText: cmState.Annotation.define() },
+    './cm-token-theme.ts': { tokenTheme: () => [] },
     './makefilePath.ts': makefilePath,
   },
 );

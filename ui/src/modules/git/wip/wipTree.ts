@@ -29,13 +29,14 @@ export function splitPath(path: string): { name: string; dir: string } {
   return i === -1 ? { name: path, dir: '' } : { name: path.slice(i + 1), dir: path.slice(0, i) };
 }
 
-/** git's status letter per kind (VS Code / GitHub Desktop convention). */
+/** The status letter per kind. A new file reads "A" whether or not git knows it
+ *  yet; the word behind the letter tells the two apart. */
 export const KIND_LETTER: Record<FileChange['kind'], string> = {
   modified: 'M',
   added: 'A',
   deleted: 'D',
   renamed: 'R',
-  untracked: 'U',
+  untracked: 'A',
   conflicted: '!',
 };
 /** The word behind the letter — the badge's tooltip and accessible name, so
@@ -236,8 +237,65 @@ export function listRows(changes: FileChange[], byPath = false): Row[] {
   return files.map((f) => ({ node: f, depth: 0, key: `f:${f.change.path}` }));
 }
 
+/** Up to this many changed files are plain rows in one list; more are grouped. */
+export const PLAIN_MAX = 20;
+
+export interface PlainRow {
+  /** The path, or the path and its side when two rows share it. */
+  id: string;
+  file: TFile;
+  /** The side the row's own actions use. */
+  section: WipSection;
+  /** Some parts are included, some are not: one row, its box half checked. */
+  mixed: boolean;
+  /** The folder, when another row has the same file name. */
+  dir: string;
+}
+
+/** Every change as one row, by file name. The order doesn't depend on what is
+ *  included, so a row stays under the pointer when its box is clicked. */
+export function plainRows(staged: FileChange[], unstaged: FileChange[], untracked: FileChange[]): PlainRow[] {
+  const open = new Set(unstaged.map((c) => c.path));
+  const both = new Set(staged.filter((c) => open.has(c.path)).map((c) => c.path));
+  const rows: PlainRow[] = [];
+  const names = new Map<string, number>(), ids = new Set<string>();
+  const add = (changes: FileChange[], section: WipSection): void => {
+    for (const { node, key } of listRows(changes)) {
+      const file = node as TFile, path = file.change.path;
+      if (section === 'staged' && both.has(path)) continue; // its unstaged side is the row
+      const id = ids.has(key) ? `${path}\0${section}` : path;
+      ids.add(key);
+      names.set(file.name, (names.get(file.name) ?? 0) + 1);
+      rows.push({ id, file, section, mixed: both.has(path), dir: '' });
+    }
+  };
+  add(staged, 'staged');
+  add(unstaged, 'unstaged');
+  add(untracked, 'untracked');
+  for (const r of rows) if (names.get(r.file.name)! > 1) r.dir = r.file.dir;
+  return rows.sort((a, b) => collator.compare(a.file.name, b.file.name) || collator.compare(a.file.dir, b.file.dir));
+}
+
+/** The rows a click acts on: its own, or with Shift every row from the last
+ *  one clicked. Only those the action changes. */
+export function plainPick(rows: readonly PlainRow[], id: string, anchor: string | null, shift: boolean, stage: boolean): string[] {
+  const to = rows.findIndex((r) => r.id === id);
+  const from = shift && anchor !== null ? rows.findIndex((r) => r.id === anchor) : -1;
+  if (to < 0) return [];
+  const span = from < 0 ? [rows[to]] : rows.slice(Math.min(from, to), Math.max(from, to) + 1);
+  return [...new Set(span.filter((r) => (stage ? r.section !== 'staged' : r.section === 'staged' || r.mixed)).map((r) => r.file.change.path))];
+}
+
+/** A half-included file's lines: both sides together. */
+export function addCounts(a: LineCount | undefined, b: LineCount | undefined): LineCount | undefined {
+  if (!a || !b) return a ?? b;
+  if (a.added == null || b.added == null) return a; // binary
+  return { added: a.added + b.added, deleted: (a.deleted ?? 0) + (b.deleted ?? 0), incomplete: a.incomplete || b.incomplete };
+}
+
 /** `+12 −3` line counts per path, from a `summary=true` diff. */
-export type LineCounts = Map<string, { added: number | null; deleted: number | null; incomplete?: boolean }>;
+export type LineCount = { added: number | null; deleted: number | null; incomplete?: boolean };
+export type LineCounts = Map<string, LineCount>;
 
 /** Status may group a whole untracked folder as one row, while a working
  * summary names every file inside. Roll up only the status paths, never

@@ -2,6 +2,7 @@
   import { formatNumber } from '../../lib/intlCache'; import { loadErrorText } from '../../lib/loadError';
   import LoadState from '../../lib/components/LoadState.svelte';
   import DiffFileActions from './DiffFileActions.svelte';
+  import DiffPlainToolbar from './DiffPlainToolbar.svelte';
   import DiffAiFindingCard from './DiffAiFindingCard.svelte';
   import { aiOverlayCountForFile, aiOverlayForFile, aiOverlayForLine, buildAiOverlayIndex, type AiOverlayItem, type DiffAiOverlayData } from './diffAiOverlay';
   import { plural } from '../../lib/plural';
@@ -23,6 +24,7 @@
     composerDraftKey, dispatchDiffKeydown, fileNavDelta,
     lineTapRow, onComposerKeydown, revealComposer, stageErrorToast,
   } from './diff-dom';
+  import { hunkAction, hunkRange } from './hunkLabel';
   import { buildBlockLayout, buildFileBlock, fileMatchesFast, hunkRowNear, type FileBlock } from './diffBlockLayout';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { codeWrap } from '../../lib/stores/codeWrap.svelte';
@@ -30,14 +32,14 @@
   const DiffPrToolbarLazy = lazyComponent(() => import('./DiffPrToolbar.svelte'));
   import { viewport } from '../../lib/stores/viewport.svelte';
   import './diff-pr.css';
-  import type { DiffResp, FileDiff, DiffLine, Hunk, HunkOp, PrComment, StageHunkResp } from '../../lib/api/types';
+  import type { DiffResp, FileDiff, DiffLine, Hunk, HunkOp, PrComment, StageHunkReq, StageHunkResp } from '../../lib/api/types';
   import { refocusRow } from '../../lib/diff/diffRowFocus';
   import { langFromPath, ensureHljs, onHljsLanguageLoaded } from '../../lib/hl';
   import { api, isAbortError } from '../../lib/api/client';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import { router } from '../../lib/router.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
+  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
   import { copyWithToast } from '../../lib/clipboard';
   import { focusFirstField } from '../../lib/inlineEdit';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
@@ -87,15 +89,14 @@
     onResolveComment?: (threadId: string, resolved: boolean) => Promise<void>;
     /** Repo this diff belongs to — enables the per-file ⋯ History/Blame menu. */
     repoId?: string;
-    /**
-     * WIP mode: per-hunk Stage/Unstage/Discard + line selection. `target` is the
-     * diff this viewer is rendering, so the hunk indices the buttons send match
-     * the raw diff the server rebuilds the patch from. Requires `repoId`.
-     */
+    /** WIP mode: include / leave out / discard a hunk or picked lines. `target` is the diff
+     *  rendered here, so the hunk indices match the raw diff the server rebuilds the patch
+     *  from. `apply` sends the action itself. Requires `repoId`. */
     wip?: {
       target: 'worktree' | 'staged';
       onapplied: (r: StageHunkResp, shown: DiffResp, path: string, target: string) => void;
       onbusy?: (busy: boolean) => void;
+      apply?: (req: StageHunkReq, hunk: Hunk) => Promise<StageHunkResp>;
     };
     /**
      * Lazy hunks (see `diff-load.ts`): files the server sent without hunks
@@ -108,6 +109,9 @@
      *  re-fetched diff with the same key keeps viewed marks, expansions and
      *  the open composer for paths that still exist (a push re-fetches). */
     stateKey?: string;
+    /** The host's own header names the one file shown (its switch and menu use
+     *  `tools()`): no toolbar, no file row, no card around the lines. */
+    bare?: boolean;
     /** Host actions before PR filters or after the local diff controls. */
     toolbarLead?: Snippet;
     /** PR mode: persist "Viewed" marks in localStorage under this key. A mark
@@ -130,6 +134,7 @@
     wip,
     loadFile,
     stateKey,
+    bare = false,
     toolbarLead,
     viewedStorageKey,
     canIgnoreWs = false,
@@ -150,6 +155,7 @@
   /** Whitespace-only changes left out (diff-load.ts; the host re-reads its diff). */
   let ignoreWs = $state(untrack(() => (prMode ? prIgnoreWhitespace() : localWs.get())));
   function toggleWs(): void { ignoreWs = !ignoreWs; (prMode ? setPrIgnoreWhitespace : localWs.set)(ignoreWs); }
+  const wipRanges = $derived(!prMode && canIgnoreWs); // the working tree reads "Lines 41 to 52"
   const wsNoStage = $derived(!prMode && canIgnoreWs && ignoreWs); // a -w patch can't be staged by hunk index
   const candidates = $derived(prMode && hideTests ? diff.files.filter((f) => !isTestPath(f.path)) : diff.files);
   const hiddenTests = $derived(diff.files.length - candidates.length);
@@ -390,7 +396,7 @@
     const st = vs, split = effMode === 'split', canLoad = !!loadFile;
     const out: FileBlock[] = [], next = new Map<string, FileBlock>(), files = reader && !search ? filteredFiles.filter((f) => f.path === reader) : filteredFiles;
     for (let fi = 0; fi < files.length; fi++) {
-      const file = files[fi], eff = st.loaded.get(file.path) ?? file, collapsed = st.overrides[file.path] ?? defaultCollapsed(file);
+      const file = files[fi], eff = st.loaded.get(file.path) ?? file, collapsed = !bare && (st.overrides[file.path] ?? defaultCollapsed(file));
       const fc = prMode ? commentIdx.get(file.path) : undefined, composer = st.composer && st.composer.path === file.path ? st.composer : null;
       const uncapped = st.uncapped.get(file.path), loadError = st.errors.get(file.path), forceFull = st.full.has(file.path);
       const deps = [eff, collapsed, fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad];
@@ -400,7 +406,7 @@
         : buildFileBlock(
             file.path,
             deps,
-            buildFileRows({ file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad }),
+            buildFileRows({ file, eff, collapsed, first: fi === 0, split, fc, uncapped, composer, loadError, forceFull, canLoad }).filter((r) => !bare || r.kind !== 'file'),
             mob,
             measured,
           );
@@ -827,14 +833,15 @@
     selRaw = { for: diff, s: lines.size === 0 ? null : { path, hunk: hi, lines, anchor: li } };
   }
 
-  /** "Stage hunk" → "Stage 4 lines" once lines inside THIS hunk are picked. */
-  function selLabel(verb: string, path: string, hi: number): string {
-    const n = sel !== null && sel.path === path && sel.hunk === hi ? sel.lines.size : 0;
-    return n > 0 ? `${verb} ${plural(n, 'line')}` : `${verb} hunk`;
+  /** "Include this part" → "Include 4 lines" once lines inside THIS hunk are picked. */
+  function selLabel(op: HunkOp, path: string, hi: number): string {
+    return hunkAction(op, sel !== null && sel.path === path && sel.hunk === hi ? sel.lines.size : 0);
   }
 
   async function applyHunk(file: FileDiff, hi: number, hunk: Hunk, op: HunkOp): Promise<void> {
     if (!wip || !repoId || applying) return;
+    const { fingerprint } = file; // how git sees that the file changed since; without it nothing is sent
+    if (!fingerprint) return void toasts.info('Refresh this diff first', 'Otto can’t tell whether the file changed since it was shown, so nothing was done.');
     const shown = diff, owner = wip, id = repoId;
     const picked =
       sel !== null && sel.path === file.path && sel.hunk === hi && sel.lines.size > 0
@@ -843,10 +850,10 @@
     applying = true;
     try {
       if (op === 'discard') {
-        const what = picked ? plural(picked.length, 'changed line') : 'this whole hunk';
+        const what = picked ? plural(picked.length, 'changed line') : 'this whole part';
         const ok = await confirmer.ask(
           `Discard ${what}? This rewrites the working file and cannot be undone from the file — a backup is kept in Recovery for 30 days.`,
-          { title: picked ? 'Discard lines' : 'Discard hunk', confirmLabel: 'Discard', danger: true },
+          { title: picked ? 'Discard lines' : 'Discard this part', confirmLabel: 'Discard', danger: true },
         );
         if (!ok) return;
         // The diff changed under the dialog: the pick and the hunk index may no
@@ -857,15 +864,13 @@
         }
       }
       owner.onbusy?.(true);
-      const r = await api.post<StageHunkResp>(`/repos/${id}/stage-hunk`, {
-        path: file.path,
-        hunk_index: hi,
-        hunk_header: hunk.header,
-        fingerprint: file.fingerprint,
-        lines: picked,
-        op,
+      const req: StageHunkReq = {
+        path: file.path, fingerprint,
+        hunk_index: hi, hunk_header: hunk.header,
+        lines: picked, op,
         confirm: op === 'discard' ? true : undefined,
-      });
+      };
+      const r = await (owner.apply?.(req, hunk) ?? api.post<StageHunkResp>(`/repos/${id}/stage-hunk`, req));
       if (diff === shown) selRaw = { for: null, s: null };
       owner.onapplied(r, shown, file.path, owner.target);
       if (op === 'discard' && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('otto:git-worktree-discarded', { detail: { repoId: id, paths: [file.path] } }));
@@ -877,18 +882,34 @@
     }
   }
 
-  /** File header ⋯ — History / Blame for the working-tree diff (`repoId` set; local HEAD is the revision). */
-  function fileToolsMenu(e: MouseEvent, file: FileDiff, ideRoute: string | null): void {
-    if (!repoId) return;
-    ctxMenu.show(e, [
-      ...(viewport.isMobile ? [
+  /** History / Blame (`repoId` set; local HEAD is the revision), with the path and the IDE where the row has no button for them. */
+  function fileItems(file: FileDiff, ideRoute: string | null, all: boolean): MenuItem[] {
+    if (!repoId) return [];
+    return [
+      ...(all ? [
         { label: 'Copy path', icon: 'copy' as const, action: () => void copyWithToast(file.path, 'Path') },
         ...(ideRoute ? [{ label: 'Open in IDE', icon: 'ide' as const, action: () => router.go(ideRoute) }] : []),
       ] : []),
       { label: 'History', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'history', repoId, path: file.path }) },
       { label: 'Blame', icon: 'note', action: () => gitBridge.openFileTool({ kind: 'blame', repoId, path: file.path, line: readingLine(layout.rowAtIdx(layout.rowAt(view.top + 1)), file) }) },
       { label: 'Copy as patch', icon: 'copy', disabled: !(vs.loaded.get(file.path) ?? file).hunks.length, action: () => void copyWithToast(filePatch(vs.loaded.get(file.path) ?? file), 'Patch') },
-    ]);
+    ];
+  }
+  function fileToolsMenu(e: MouseEvent, file: FileDiff, ideRoute: string | null): void {
+    if (repoId) ctxMenu.show(e, fileItems(file, ideRoute, viewport.isMobile));
+  }
+  /** For a `bare` host's header: the layout switch (null where only one fits) and the menu rows. */
+  export function tools() {
+    return {
+      split: isMobile ? null : mode === 'split',
+      setSplit: (on: boolean): void => { mode = on ? 'split' : 'unified'; },
+      items: (ideRoute: string | null): MenuItem[] => [
+        ...(isMobile ? [] : [{ label: 'Wrap long lines', checked: wrapLines, hint: 'W', action: toggleWrap }]),
+        ...(canIgnoreWs ? [{ label: 'Hide whitespace changes', checked: ignoreWs, hint: 'I', title: 'While they are hidden, parts can’t be included or left out', action: toggleWs }] : []),
+        { separator: true },
+        ...(diff.files[0] ? fileItems(diff.files[0], ideRoute, true) : []),
+      ],
+    };
   }
 
   // ── ⌘F over the whole diff (lib/findProviders.ts) ──────────────────────
@@ -901,7 +922,7 @@
     registerFindProvider({
       root: () => bodyEl ?? null,
       count: () => layout.n,
-      text: (i) => { const r = layout.rowAtIdx(i); return r ? findTextOf(r) : ''; },
+      text: (i) => { const r = layout.rowAtIdx(i); return !r ? '' : r.kind === 'hunk' && wipRanges ? hunkRange(r.hunk.header) : findTextOf(r); },
       reveal: async (i) => {
         const b = bodyEl;
         if (!b || i >= layout.n) return;
@@ -1088,6 +1109,8 @@
 <div
   class="diff-root"
   class:pr={prMode}
+  class:bare
+  class:one-num={!prMode}
   class:nowrap={!wrapLines}
   bind:this={rootEl}
   {@attach (el) => { el.addEventListener('keydown', onDiffKeydown); return () => el.removeEventListener('keydown', onDiffKeydown); }}
@@ -1209,22 +1232,20 @@
         {#if aiFileItems.length > 0}{@render aiCards(aiFileItems)}{/if}
       </div>
     {:else if r.kind === 'hunk'}
-      <div class="drow inf hunk-header mono" dir="ltr" data-rk={r.key} use:measure={[r.key, i]}>
-        <span>{r.hunk.header}</span>
+      <div class="drow inf hunk-header mono" class:plain={wipRanges} dir="ltr" data-rk={r.key} use:measure={[r.key, i]}>
+        <span title={r.hunk.header}>{wipRanges ? hunkRange(r.hunk.header) : r.hunk.header}</span>
         {#if wip && repoId}
-          {@const w = wip}
-          <span class="grow"></span>
+          {@const op = wip.target === 'staged' ? 'unstage' : 'stage'}
+          {#if !wipRanges}<span class="grow"></span>{/if}
           <button
-            class="hunk-btn"
-            disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to stage parts of a file' : undefined}
-            onclick={() => void applyHunk(r.eff, r.hi, r.hunk, w.target === 'staged' ? 'unstage' : 'stage')}
-          >{selLabel(w.target === 'staged' ? 'Unstage' : 'Stage', r.file.path, r.hi)}</button>
-          {#if w.target === 'worktree'}
+            class="hunk-btn" disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to include parts of a file' : undefined}
+            onclick={() => void applyHunk(r.eff, r.hi, r.hunk, op)}
+          >{selLabel(op, r.file.path, r.hi)}</button>
+          {#if op === 'stage'}
             <button
-              class="hunk-btn danger"
-              disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to discard parts of a file' : undefined}
+              class="hunk-btn danger" disabled={applying || wsNoStage} title={wsNoStage ? 'Show whitespace changes to discard parts of a file' : undefined}
               onclick={() => void applyHunk(r.eff, r.hi, r.hunk, 'discard')}
-            >{selLabel('Discard', r.file.path, r.hi)}</button>
+            >{selLabel('discard', r.file.path, r.hi)}</button>
           {/if}
         {/if}
       </div>
@@ -1239,8 +1260,11 @@
         data-rk={r.key}
         use:measure={[r.key, i]}
       >
-        {@render gut('old', r.line.old_line, r.line.new_line, act, wip ? 'select' : 'comment', picked)}
-        {@render gut('new', r.line.new_line, r.line.old_line, act, wip ? 'select' : 'comment', picked)}
+        <!-- A pull request keeps both numbers: comments and the agent's line pick name a side. -->
+        {#if prMode}
+          {@render gut('old', r.line.old_line, r.line.new_line, act, 'comment')}
+          {@render gut('new', r.line.new_line, r.line.old_line, act, 'comment')}
+        {:else}{@render gut(r.line.new_line == null ? 'old' : 'new', r.line.new_line ?? r.line.old_line, null, act, 'select', picked)}{/if}
         <span class="sign" data-find-skip>{sign(r.line)}</span>
         <span class="code mono">{@render codeText(r.line.content, lang, r.key, lineWords(vs.loaded.get(r.file.path) ?? r.file, r.hi, r.line))}</span>
         {#if showAiOverlay && aiIdx}{@const aiItems = aiOverlayForLine(aiIdx, r.file.path, r.line.new_line, r.line.old_line)}{#if aiItems.length > 0}{@render aiCards(aiItems)}{/if}{/if}
@@ -1340,41 +1364,10 @@
         onsearchall={searchCapped && searchLeft > 0 && searchAllFor !== search ? () => (searchAllFor = search) : undefined}
         {aiCount} aiOpen={showAiOverlay} ontoggleai={() => (showAiOverlay = !showAiOverlay)}
       />{:else}<div class="diff-toolbar" aria-hidden="true"></div>{/if}
-    {:else}
-    <div class="diff-toolbar">
-      <span class="diff-stats">
-        {#if search}
-          <span>{matchCount} / {plural(diff.files.length, 'file')}</span>
-        {:else if diff.files.length !== 1}
-          {plural(diff.files.length, 'file')}
-        {/if}
-        <!-- One file: its own header already names it with its counts. -->
-        {#if diff.files.length !== 1}<span class="add">+{totals.add}</span> <span class="del">−{totals.del}</span>{/if}
-        {#if diff.truncated || (lazyCount > 0 && !loadFile)}
-          <span class="diff-note" title="The diff is too large to send at once; open a file to load its lines.">
-            Large diff — some files load on demand
-          </span>
-        {/if}
-      </span>
-      <span class="grow"></span>
-      <div class="toolbar-search-wrap">
-          <input dir="auto" class="toolbar-search input" class:has-match-count={!!search} type="text" placeholder={diff.files.length === 1 ? 'Find in diff' : 'Search files & diff…'} bind:value={rawSearch} aria-label="Search files and diff content"
-            onkeydown={(e) => { if (e.key === 'Escape' && rawSearch) { e.preventDefault(); rawSearch = ''; search = ''; } }} />
-          {#if search}<span class="toolbar-match-count">{matchCount} match{matchCount === 1 ? '' : 'es'}</span>{/if}
-          {#if rawSearch}<button type="button" class="toolbar-search-clear" aria-label="Clear search" title="Clear search" onclick={() => { rawSearch = ''; search = ''; }}><Icon name="x" size={12} /></button>{/if}
-        </div>
-      {#if diff.files.length > 1}<button class="btn small ghost" onclick={() => setAllCollapsed(!allCollapsed)} title={allCollapsed ? 'Expand every file (only the rows on screen render)' : 'Collapse every file'}>{allCollapsed ? 'Expand all' : 'Collapse all'}</button>{/if}
-      {#if !isMobile}
-        <div class="segmented" role="group" aria-label="Diff layout">
-          <button class:active={mode === 'unified'} aria-pressed={mode === 'unified'} onclick={() => (mode = 'unified')}>Unified</button>
-          <button class:active={mode === 'split'} aria-pressed={mode === 'split'} onclick={() => (mode = 'split')}>Side by side</button>
-        </div>
-        <button class="icon-btn" aria-pressed={wrapLines} aria-label="Wrap long lines" title={wrapLines ? 'Long lines wrap (w) — click to scroll them sideways instead' : 'Long lines scroll sideways (w) — click to wrap them'} onclick={toggleWrap}><Icon name="wrap" size={14} /></button>
-      {/if}
-      {#if canIgnoreWs}<button class="icon-btn" aria-pressed={ignoreWs} aria-label="Hide whitespace changes" title={ignoreWs ? 'Whitespace-only changes hidden, hunk staging off (i) — click to show them' : 'Hide whitespace-only changes (i)'} onclick={toggleWs}><Icon name="format" size={14} /></button>{/if}
-      {@render toolbarLead?.()}
-    </div>
-
+    {:else if !bare}
+      <DiffPlainToolbar fileCount={diff.files.length} searching={!!search} {matchCount} add={totals.add} del={totals.del} largeNote={!!diff.truncated || (lazyCount > 0 && !loadFile)}
+        bind:rawSearch onclear={() => { rawSearch = ''; search = ''; }} {allCollapsed} onfold={() => setAllCollapsed(!allCollapsed)} {isMobile} bind:mode {wrapLines} ontogglewrap={toggleWrap}
+        canWs={canIgnoreWs} {ignoreWs} ontogglews={toggleWs} lead={toolbarLead} />
     {/if}
 
     {#if hiddenJumpPath && search}
@@ -1426,35 +1419,17 @@
 
 <style>
   .diff-root { display: flex; flex-direction: column; min-height: 0; }
-  .toolbar-search-wrap { position: relative; display: flex; align-items: center; }
-  .toolbar-search { font-size: var(--fs-xs); height: 26px; padding-block: 0; padding-inline: 8px 28px; width: 180px; }
-  .toolbar-search.has-match-count { padding-inline-end: 96px; }
   .diff-hidden-jump { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); font-size: var(--fs-xs); color: var(--text-dim); }
-  .toolbar-match-count { position: absolute; inset-inline-end: 24px; font-size: var(--fs-xs); color: var(--text-dim); pointer-events: none; white-space: nowrap; }
-  .toolbar-search-clear { position: absolute; inset-inline-end: 4px; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); cursor: pointer; padding: 0; }
-  .toolbar-search-clear:hover { background: var(--hover); color: var(--text); }
   .diff { display: flex; flex-direction: column; gap: 10px; flex: 1; min-width: 0; }
   .diff-toolbar { display: flex; align-items: center; gap: 10px; }
-  .diff-stats { font-size: var(--fs-s); color: var(--text-dim); display: inline-flex; gap: 8px; align-items: center; }
-  /* The +/− stats only — a diff row also carries `.add` / `.del`, and these
+  /* The file row's +/− only — a diff row also carries `.add` / `.del`, and these
      made added code green and bold over its syntax colours. */
-  :is(.diff-stats, .dfile-head) .add {
-    color: var(--success);
-    font-weight: 600;
-    font-size: var(--fs-xs);
-  }
-  :is(.diff-stats, .dfile-head) .del {
-    color: var(--danger);
-    font-weight: 600;
-    font-size: var(--fs-xs);
-  }
+  .dfile-head :is(.add, .del) { font-weight: 600; font-size: var(--fs-xs); }
+  .dfile-head .add { color: var(--success); }
+  .dfile-head .del { color: var(--danger); }
   .diff-empty {
     padding: 24px;
     text-align: center;
-  }
-  .diff-note {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
   }
   /* ── Windowed body. Each file still reads as one bordered card, drawn by
      its rows: the header row owns the top edge, in-file rows the side edges
@@ -1569,6 +1544,7 @@
     border-bottom: 1px solid var(--border);
   }
   .dtable {
+    isolation: isolate; /* the pinned numbers stay below the pinned bars */
     font-size: var(--fs-xs);
     line-height: 1.55;
   }
@@ -1623,6 +1599,18 @@
     .hunk-header:has(.hunk-btn) { flex-wrap: wrap; }
     .hunk-btn { min-block-size: 44px; padding-inline: 10px; font-size: var(--fs-s); }
   }
+  /* Changes: the range as plain words and its actions as links after it. The
+     height is the one the window assumes for the row. */
+  .hunk-header.plain { gap: 14px; min-block-size: 22px; padding-block: 0; padding-inline: 14px; color: var(--text-dim); background: none; border-block: 0; }
+  .plain .hunk-btn { padding-inline: 0; border: 0; }
+  .plain .hunk-btn.danger:not(:hover, :focus-visible) { color: var(--text-dim); }
+  .plain .hunk-btn:hover:not(:disabled) { background: none; text-decoration: underline; }
+  .bare .diff { gap: 0; }
+  .bare .diff-body { margin-block-start: 8px; }
+  .bare :is(.inf, .dtable, .drow-end) { border: 0; background: none; }
+  .bare .gut { border-inline-end: 0; }
+  .bare .dline.add .sign { color: var(--success); }
+  .bare .dline.del .sign { color: var(--danger); }
   .hunk-btn:hover:not(:disabled) {
     background: var(--accent-soft);
   }
@@ -1688,10 +1676,7 @@
       max-width: 100%;
     }
     .diff-toolbar { flex-wrap: wrap; gap: 8px; }
-    .toolbar-search-wrap { flex: 1; min-width: 120px; }
-    .diff-stats { font-size: var(--fs-m); }
-    :is(.diff-stats, .dfile-head) :is(.add, .del) { font-size: var(--fs-m); }
-    .toolbar-search { font-size: var(--fs-m); height: 32px; width: 100%; }
+    .dfile-head :is(.add, .del) { font-size: var(--fs-m); }
     .dfile-head { font-size: var(--fs-m); padding: 8px 12px; min-height: 40px; }
     .dfile-path { font-size: var(--fs-m); }
     .hunk-header { font-size: var(--fs-s); padding: 4px 12px; }
@@ -1718,6 +1703,7 @@
     /* Narrower mobile gutters; the code cell wraps. (Split-vrow is never
        reached on mobile — effMode forces unified.) */
     .dtable .vrow { grid-template-columns: 30px 30px 13px 1fr; }
+    .one-num .dtable .dline { grid-template-columns: 34px 13px 1fr; }
     .vrow .code { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
 
     /* ── Touch targets (no hover on touch → affordances must be persistent). ── */
@@ -1748,11 +1734,15 @@
   .hunk-cap-btn { font-size: var(--fs-xs); color: var(--text-dim); }
   .hunk-cap-btn:hover { color: var(--text); }
   .vrow { display: grid; grid-template-columns: 42px 42px 16px 1fr; align-items: start; }
-  .dline { contain: layout style; }
+  .one-num .dline { grid-template-columns: 46px 16px 1fr; }
+  /* No layout containment here: it makes the browser round each row's edges on its
+     own, so two tinted rows overlapped or parted by a pixel (a line through the block). */
+  .dline { contain: style; }
   .vrow .gut { display: block; width: auto; min-width: 0; align-self: stretch; }
   .vrow.dline.add { background: color-mix(in srgb, var(--success) 11%, transparent); }
   .vrow.dline.del { background: color-mix(in srgb, var(--danger) 10%, transparent); }
   .split-vrow { grid-template-columns: 42px 1fr 42px 1fr; }
+  .split-vrow .code.half { align-self: stretch; } /* the tint fills the row when the other half wraps to more lines */
   .split-vrow .code.half.add { background: color-mix(in srgb, var(--success) 11%, transparent); }
   .split-vrow .code.half.del { background: color-mix(in srgb, var(--danger) 10%, transparent); }
   .split-vrow .code.half.void { background: color-mix(in srgb, var(--text-dim) 6%, transparent); }

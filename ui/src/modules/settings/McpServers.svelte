@@ -21,11 +21,11 @@
 </script>
 
 <div class="settings-section">
-  <PageHeader title={sectionLabel('mcp-servers')} subtitle="Now in the MCP Control Plane" />
+  <PageHeader title={sectionLabel('mcp-servers')} subtitle="Now on the MCP page" />
   <PageBody width="readable">
     <EmptyState
       icon="server"
-      title="MCP servers live in the MCP Control Plane"
+      title="MCP servers live on the MCP page"
       body="Add, edit, enable and remove every MCP server there, native or governed."
       actionLabel="Open MCP servers"
       onaction={() => router.replace(to)}

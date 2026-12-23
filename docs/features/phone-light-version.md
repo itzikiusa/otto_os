@@ -38,7 +38,8 @@ affected. Turning light on from a page it hides goes to Threads.
   home-screen launch) goes to `#/threads`.
 - **⌘K "Go to"** lists only the six (plus Settings and Message Brokers, which
   is part of Connections).
-- Connections keeps its own views (`#/database`, `#/brokers`); Settings and
+- Connections keeps its own view of what is open (`#/database`; `#/brokers`
+  links lead there); Settings and
   Help guides still open.
 
 ## Hidden modules

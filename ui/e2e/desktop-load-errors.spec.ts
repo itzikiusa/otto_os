@@ -35,6 +35,7 @@ test.beforeEach(async ({ page }, testInfo) => {
   await page.addInitScript((id) => {
     localStorage.setItem('otto_workspace', id as string);
     localStorage.setItem('otto_rail_expanded', '0');
+    localStorage.setItem('otto.schedule.view', 'list'); // the probe is paused: not in the week
   }, wsId);
 });
 

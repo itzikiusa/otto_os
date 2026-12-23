@@ -107,7 +107,7 @@ test('GFM markdown: one DOM parse, output identical to the old triple-parse path
 
 test('vault graph: at most one graph request per 20 s while idle', async ({ page }) => {
   await openPage(page, 'vault');
-  await page.locator('button[title="Graph view"]').click();
+  await page.getByRole('tab', { name: 'Graph', exact: true }).click();
   await expect(page.locator('.center canvas')).toBeVisible({ timeout: 15_000 });
   await page.waitForTimeout(1500);
   const log = requestLog(page, /\/vault\/vaults\/\d+\/graph/);

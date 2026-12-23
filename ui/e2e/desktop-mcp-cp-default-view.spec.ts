@@ -1,9 +1,10 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
+import { openEveryTool } from './mcp-catalog-fixture';
 
-// Desktop coverage for the simplified MCP Control Plane shell: Otto is the
-// landing view, the remaining capabilities live on stable sub-routes, and the
-// session switch updates one workspace without flattening the settings map.
+// Desktop coverage for the MCP shell: Requests is the landing view, the other
+// capabilities live on stable sub-routes, and the session switch updates one
+// workspace without flattening the settings map.
 
 let base = '';
 let workspaceA = '';
@@ -40,12 +41,12 @@ async function attached(ctx: APIRequestContext, workspaceId: string): Promise<bo
   return ((await response.json()) as { attached: boolean }).attached;
 }
 
-test('landing says what waits on you; Tools holds Otto’s server and catalog', async ({ page }) => {
+test('landing says what waits on you; Access holds Otto’s server and catalog', async ({ page }) => {
   // Nothing pending here, whatever another spec left waiting on the shared daemon.
   await page.route(/\/api\/v1\/mcp\/approvals\?.*status=pending/, (route) => route.fulfill({ json: [] }));
   await page.route('**/api/v1/mcp/approvals/count?status=pending', route => route.fulfill({ json: { count: 0 } }));
   await page.goto('/#/mcp');
-  await expect(page.locator('[data-testid="mcp-nav-home"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('[data-testid="mcp-nav-requests"]')).toHaveAttribute('aria-selected', 'true');
   const summary = page.getByTestId('mcp-summary');
   await expect(summary).toContainText('Nothing waits on you.', { timeout: 30_000 });
   await expect(summary.getByTestId('mcp-sum-tools')).toContainText(/Agents may use \d+ of Otto’s \d+ tools; \d+ of them can change things\./);
@@ -53,16 +54,16 @@ test('landing says what waits on you; Tools holds Otto’s server and catalog', 
   await summary.getByTestId('mcp-sum-tools').getByRole('button', { name: 'Review tools' }).click();
 
   await expect(page.locator('.otto')).toBeVisible({ timeout: 30_000 });
-  await expect(page.locator('[data-testid="mcp-nav-otto"]')).toHaveAttribute('aria-selected', 'true');
+  await expect(page.locator('[data-testid="mcp-nav-access"]')).toHaveAttribute('aria-selected', 'true');
+  await openEveryTool(page, 'sessions');
   await expect(page.locator('input[data-testid="mcp-session-attach"]')).toBeVisible();
   await expect(page.locator('[data-testid="mcp-sessions-panel"]')).toBeVisible();
-  await expect(page.locator('[data-testid="mcp-tool-catalog"] .grp-name', { hasText: 'Workflows' })).toBeVisible();
+  await expect(page.getByTestId('mcp-cat-Workflows')).toBeVisible();
 
   await expect(page.locator('[data-testid="mcp-expose-panel"]')).toHaveCount(0);
-  const expose = page.locator('[data-testid="mcp-expose-toggle"]');
-  await expect(expose).toContainText('Connect an external client');
-  await expect(expose).toHaveAttribute('aria-expanded', 'false');
-  await expose.click();
+  await page.getByTestId('mcp-nav-connections').click();
+  await expect(page.getByTestId('mcp-clients-row')).toContainText('Connect a client');
+  await page.getByTestId('mcp-clients-row').locator('button').first().click();
   await expect(page.locator('[data-testid="mcp-expose-panel"]')).toBeVisible();
   await expect(page.locator('[data-testid="mcp-http-url"]')).toContainText('/api/v1/mcp/http');
 });
@@ -87,6 +88,7 @@ test('session attach writes the per-workspace map', async ({ page }) => {
     expect(seed.ok(), `seed settings → ${seed.status()} ${await seed.text()}`).toBeTruthy();
 
     await page.goto('/#/mcp/otto');
+    await openEveryTool(page, 'sessions');
     const toggle = page.locator('input[data-testid="mcp-session-attach"]');
     await expect(toggle).toBeChecked({ timeout: 30_000 });
     await toggle.uncheck();
@@ -149,7 +151,7 @@ test('pending badge reads the pending count and the audit log pages', async ({ p
   const serversAsked = new Promise<void>((resolve) => { answerServers = resolve; });
   await page.route('**/api/v1/workspaces/*/mcp/servers', async (route) => { await serversAsked; await route.continue(); });
   await page.goto('/#/mcp/activity');
-  await expect(page.getByTestId('mcp-nav-home').locator('.otab-count')).toHaveText('7', { timeout: 30_000 });
+  await expect(page.getByTestId('mcp-nav-requests').locator('.otab-count')).toHaveText('7', { timeout: 30_000 });
   const audit = page.locator('[data-testid="mcp-audit"]');
   await expect(audit.locator('.count')).toHaveText('200+ rows');
   await expect(audit.locator('.arow')).toHaveCount(200);
@@ -160,7 +162,8 @@ test('pending badge reads the pending count and the audit log pages', async ({ p
   const servers = page.waitForResponse('**/api/v1/workspaces/*/mcp/servers');
   answerServers();
   await (await servers).finished();
-  await expect(page.getByTestId('mcp-nav-servers').locator('.otab-count')).toBeVisible();
+  // The answer has reached the page before the rows are read again.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   await expect(audit.locator('.arow')).toHaveCount(200);
   await expect(audit.locator('.arow').last()).toContainText('otto.tool_202');
   await window.getByRole('button', { name: 'Newer' }).click();

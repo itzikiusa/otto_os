@@ -10,7 +10,7 @@
   --bp-tablet-max: 1024px;
   --chrome-row-h: 46px;
   --chrome-control-h: 28px;
-  --chrome-title-size: 14px;
+  --chrome-title-size: var(--fs-l);
   --detail-title-size: 20px;
   /* Mobile chrome sizing tokens, reused by BottomNav / Drawer / the mobile top
      bar so heights stay consistent across the touch shell. */
@@ -409,11 +409,12 @@ textarea.input {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  height: 27px;
+  height: 28px;
   padding: 0 8px;
-  border-radius: var(--radius-s);
-  border: 1px solid var(--control-border);
-  background: var(--surface-2);
+  /* Quiet: a filled field. The transparent border shows in forced colors. */
+  border-radius: var(--radius-m);
+  border: 1px solid transparent;
+  background: var(--field-fill);
   color: var(--text-dim);
   transition: border-color var(--dur-fast) ease-out, box-shadow var(--dur-fast) ease-out;
 }
@@ -434,6 +435,25 @@ textarea.input {
 }
 .input-group input::placeholder {
   color: var(--text-dim);
+}
+/* A bare search field gets the same quiet fill and its own magnifier. (A field
+   with an <Icon> of its own before it keeps only that one.) */
+input.input[type='search']:is(*, :focus) {
+  border-radius: var(--radius-m);
+  background-color: var(--field-fill);
+}
+input.input[type='search']:not(:focus) {
+  border-color: transparent;
+}
+input.input[type='search']:not(svg ~ *):is(*, :focus) {
+  padding-inline-start: 28px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23808090' stroke-width='1.4' stroke-linecap='round'%3E%3Cpath d='M7 2.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9Zm3.4 7.9 3.1 3.1'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: left 9px center;
+  background-size: 14px;
+}
+input.input[type='search']:dir(rtl) {
+  background-position: right 9px center;
 }
 
 .checkbox-row {
@@ -622,6 +642,9 @@ textarea,
   flex: 1;
   min-width: 0;
   display: flex;
+  /* What scrolls also clips: room for the selected tab's edge, as in <Tabs>. */
+  padding: 2px;
+  margin: -2px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -651,6 +674,19 @@ textarea,
   flex: none;
   padding-block: 0 8px;
   padding-inline: 8px;
+}
+/* Under tabs the field needs its own gap to the header's line. */
+.side-pane-head.views + .side-pane-search {
+  padding-block-start: 8px;
+}
+/* A search row that also holds the pane's filter button and ⋯ (ListPane menuAt="search"). */
+.side-pane-search.with-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.side-pane-search.with-tools > .icon-btn {
+  flex: none;
 }
 /* The ONE list-pane search field (design.md §7.15), the quiet field: a 30 px
    filled box with no border, the search glyph, a bare input and at most one
@@ -1116,11 +1152,12 @@ textarea,
   border: 0;
 }
 
+/* The one switch: a grey track, the selected part raised and light. <Tabs>
+   draws the same look for tab strips. */
 .segmented {
   display: inline-flex;
-  background: var(--bg);
-  border: 1px solid var(--separator);
-  border-radius: var(--radius-s);
+  background: var(--field-fill);
+  border-radius: var(--radius-m);
   padding: 2px;
   gap: 2px;
 }
@@ -1135,7 +1172,7 @@ textarea,
 .segmented > button {
   border: none;
   background: transparent;
-  height: 22px;
+  height: 24px;
   padding: 0 10px;
   border-radius: var(--radius-s);
   font-size: var(--fs-s);
@@ -1151,37 +1188,33 @@ textarea,
 .segmented > button[aria-pressed='true'],
 .segmented > button[aria-selected='true'],
 .segmented > button[aria-checked='true'] {
-  background: var(--surface-2);
+  background: var(--sel-fill);
   color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--separator);
+  font-weight: 600;
+  box-shadow: var(--sel-edge);
 }
 .segmented > button:disabled {
   opacity: var(--disabled-opacity);
   cursor: default;
 }
 
-/* Tabs in shared chrome use the same neutral pills and fixed control geometry. */
-:is(.page-header-bar .otabs, .side-pane-head .otabs) .otab {
-  min-block-size: var(--chrome-control-h);
-  padding-block: 0;
-  padding-inline: 8px;
-  margin-block-end: 0;
-  border: 0;
-  border-radius: var(--radius-s);
+/* Tabs in shared chrome: the row sets the height, and both sizes read the
+   same. (The repeated class outranks Tabs' own .small rules.) */
+:is(.page-header-bar, .side-pane-head) .otabs.otabs.otabs {
+  --tab-h: 24px;
+  min-block-size: 0;
+  padding-inline: 0;
+}
+:is(.page-header-bar, .side-pane-head) .otabs.otabs .otab {
+  padding-inline: 10px;
   font-size: var(--fs-s);
-  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
-}
-:is(.page-header-bar .otabs, .side-pane-head .otabs) .otab:hover:not(:disabled) {
-  background: var(--hover);
-}
-:is(.page-header-bar .otabs, .side-pane-head .otabs) .otab.on {
-  background: var(--sel-fill);
-  box-shadow: var(--sel-edge);
 }
 @media (pointer: coarse) {
-  :is(.page-header-bar .otabs, .side-pane-head .otabs) .otab {
+  :is(.page-header-bar, .side-pane-head) .otabs.otabs.otabs {
+    --tab-h: 28px;
+  }
+  :is(.page-header-bar, .side-pane-head) .otabs .otab {
     min-block-size: var(--hit-min);
   }
 }
@@ -1879,9 +1912,18 @@ html[dir='rtl'] {
 @media (forced-colors: active) {
   :focus-visible,
   .input:focus,
-  .input-group:focus-within {
+  .input-group:focus-within,
+  .side-search:focus-within {
     outline: 2px solid Highlight;
     outline-offset: 1px;
+  }
+  .segmented,
+  .side-search {
+    border: 1px solid ButtonText;
+  }
+  :is(.segmented > :is(.active, [aria-pressed='true'], [aria-selected='true'], [aria-checked='true']), .side-row.selected, .nav-item.active, .rail-btn.active):not(:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 }
 

@@ -98,7 +98,7 @@ test('api: docs runs + refine turns land in the persisted runs list', async () =
 
 test('ui: a run survives a full page reload as history and reopens', async ({ page }) => {
   await openPage(page, 'vault');
-  await page.locator('button[title^="Docs agent"]').click();
+  await page.getByRole('tab', { name: 'Docs agent', exact: true }).click();
 
   const panel = page.locator('.docs-agents');
   await expect(panel).toBeVisible({ timeout: 15_000 });
@@ -133,7 +133,7 @@ test('ui: a run survives a full page reload as history and reopens', async ({ pa
 
 test('ui: refine turns appear in the runs history with the note path', async ({ page }) => {
   await openPage(page, 'vault');
-  await page.locator('button[title^="Docs agent"]').click();
+  await page.getByRole('tab', { name: 'Docs agent', exact: true }).click();
   const panel = page.locator('.docs-agents');
   await expect(panel).toBeVisible({ timeout: 15_000 });
   // The refine turn recorded by the API test above is in the list.
@@ -328,7 +328,7 @@ test('ui: review history survives reload and exposes nested retry controls', asy
   );
 
   await openPage(page, 'vault');
-  await page.locator('button[title^="Docs agent"]').click();
+  await page.getByRole('tab', { name: 'Docs agent', exact: true }).click();
   const panel = page.locator('.docs-agents');
   await expect(panel.locator('.runs-section')).toContainText('REVIEW-HISTORY exhausted', {
     timeout: 15_000,

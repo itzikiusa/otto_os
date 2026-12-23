@@ -81,7 +81,7 @@ test('thread drafts, attachments and permissions stay with their owner; mobile c
   await expect(beta).toBeVisible();
   await expect(beta.getByTestId('runtime-composer')).toHaveValue('');
   await expect(beta.getByTestId('runtime-images')).toHaveCount(0);
-  await expect(beta.getByTestId('runtime-access')).toContainText('Supervised');
+  await expect(beta.getByTestId('runtime-access')).toContainText('Asks before acting');
   await beta.getByTestId('runtime-composer').fill('Beta message');
   await beta.getByTestId('runtime-send').click();
   await expect.poll(() => sent.length).toBe(1);

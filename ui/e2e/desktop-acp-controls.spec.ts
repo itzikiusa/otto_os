@@ -53,17 +53,17 @@ test('same-provider model and access changes follow live confirmations, without 
   const composer = page.getByTestId('runtime-composer');
   await composer.fill('/permissions');
   await page.getByTestId('runtime-send').click();
-  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Supervised' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Asks before acting' }).click();
   expect(posts).toHaveLength(0);
   await update(page, 5, ['medium'], 'medium', { model: null, access_mode: 'full-access' });
   await expect(chip).not.toHaveAccessibleName(/live[- ]model/i);
-  await expect(access).toContainText('Supervised');
+  await expect(access).toContainText('Asks before acting');
   await page.getByTestId('threads-thread-menu').click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
   await page.locator('.ctx-submenu').getByRole('menuitem', { name: 'Agent setup…' }).click();
   const setup = page.getByTestId('agent-setup');
   await expect(setup.locator('dl[aria-label="Session settings"]')).toContainText('Full access');
-  await expect(setup.getByTestId('pending-agent-setup')).toContainText('Supervised');
+  await expect(setup.getByTestId('pending-agent-setup')).toContainText('Asks before acting');
   await expect(setup).not.toContainText('live-model');
   await page.keyboard.press('Escape');
   expect(posts).toHaveLength(0);
@@ -74,7 +74,7 @@ test('same-provider model and access changes follow live confirmations, without 
   expect(posts[0]).not.toHaveProperty('model');
   await update(page, 6, ['medium'], 'medium', { model: 'picked', access_mode: 'approval-required' });
   await expect(chip).toHaveAccessibleName(/picked/i);
-  await expect(access).toContainText('Supervised');
+  await expect(access).toContainText('Asks before acting');
 });
 
 test('a live ACP menu and its next prompt use only effective reasoning levels', async ({ page }) => {

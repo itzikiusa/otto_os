@@ -271,7 +271,7 @@
                   {:else if item.provider}
                     <ProviderIcon provider={item.provider} size={14} />
                   {:else}
-                    <Icon name={item.kind === 'thread' ? 'threads' : 'terminal'} size={14} />
+                    <Icon name={item.kind === 'thread' ? 'threads' : item.kind === 'workflow' ? 'split' : 'terminal'} size={14} />
                   {/if}
                 </span>
                 <span class="triage-copy">

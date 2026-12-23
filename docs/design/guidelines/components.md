@@ -111,12 +111,14 @@ Use semantic tabs to switch content, and a segmented control to select a value.
   neither; keep a destructive action out of such a group.
 - Tab counts go after the label in `--text-dim` (`Pending 3`), not in a
   coloured bubble, unless the count means "needs you" (then use `--warning`).
-- Selection is shown by the surface lift of `.segmented > .active`. Don't use
-  the accent colour, and **never green** (green means success).
+- Selection has one look, in `Tabs` and in `.segmented`: a `--field-fill` track,
+  the selected part on `--sel-fill` + `--sel-edge` at weight 600. Both draw it
+  themselves, so a page adds no selection style of its own. Don't use the accent
+  colour, and **never green** (green means success).
 - **Keyboard:** tablists support ←/→ (visual direction, so RTL flips) and
   Home/End between tabs, with a roving tabindex (`lib/tabKeys.ts`).
 
-Use [Tabs](../../../ui/src/lib/components/Tabs.svelte) for in-pane views. Keep unrelated controls in its trailing slot. Closable document tabs use their own strip.
+Use [Tabs](../../../ui/src/lib/components/Tabs.svelte) for in-pane views. Keep unrelated controls in its trailing slot. For open documents, the parts of one document (Params · Body · Headers) and a slim toolbar row (the IDE's bottom row) use `variant="pill"`: only the selected tab is filled, without a track; pass `value={null}` while nothing is selected. Closable document tabs use their own strip.
 
 ## 4. Chips, badges and status
 

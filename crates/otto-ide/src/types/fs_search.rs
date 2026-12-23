@@ -203,6 +203,29 @@ impl IdeGitBaseResp {
     }
 }
 
+/// One changed file of `GET /ide/fs/git-changes`, in the shape of a repository status row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeGitChange {
+    /// Relative to `repo_root`.
+    pub path: String,
+    pub orig_path: Option<String>,
+    /// `modified` | `added` | `deleted` | `renamed` | `untracked` | `conflicted`
+    pub kind: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    /// Git's index and worktree letters, `.` for unchanged.
+    pub xy: String,
+}
+
+/// `GET /ide/fs/git-changes`: the default answer means "not in a repository".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeGitChangesResp {
+    pub in_repo: bool,
+    pub repo_root: Option<String>,
+    pub changes: Vec<IdeGitChange>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdeFileReadResp {
     pub path: String,

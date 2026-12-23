@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { closeWindows, liveApi, openWindow, prove, text, type Api, type Win } from './live-proof';
 import { daemonDataDir } from './insightsSeed';
 import { apiCtx, seedVaultDir, tempDir } from './seed';
-import { routeUsage, USAGE_STATUS } from './usage-page-fixture';
+import { routeUsage, usageMore, USAGE_STATUS } from './usage-page-fixture';
 import { cannedLimits, isLimitsUrl } from './usage-remaining-fixture';
 
 // IDE, MCP, Vault, Product, Browser, Design Hall, Settings, Skills Eval and
@@ -262,7 +262,7 @@ async function openUsage(browser: Browser): Promise<{ a: Win; saved: { retention
   await a.page.route('**/api/v1/usage/status', (r) => r.fulfill({ json: { ...USAGE_STATUS, ...saved } }));
   await a.page.route(isLimitsUrl, (r) => r.fulfill({ json: { ...limits.body, generated_at: new Date().toISOString() } }));
   await a.page.evaluate(() => { location.hash = '#/usage'; });
-  await expect(a.page.getByTestId('usage-details')).toBeVisible({ timeout: 30_000 });
+  await expect(a.page.getByTestId('usage-spend')).toBeVisible({ timeout: 30_000 });
   return { a, saved, limits };
 }
 
@@ -271,9 +271,7 @@ test('Usage: budgets and storage settings saved elsewhere, with and without type
   const cap = (usd: number): Promise<unknown> => api.put('/usage/budgets', { ...original, window_days: 30, workspaces: [{ workspace_id: ws, monthly_usd: usd }], providers: [] });
   try {
     const { a, saved } = await openUsage(browser);
-    const details = a.page.getByTestId('usage-details');
-    const row = details.locator('.budget').filter({ hasText: 'Live pages' });
-    await expect(details.getByText('Edit budgets')).toBeVisible({ timeout: 30_000 });
+    const row = a.page.getByTestId('usage-remaining').locator('.budget').filter({ hasText: 'Live pages' });
     await prove({
       row: 'final, budgets', what: 'PUT /usage/budgets', a,
       change: () => cap(40),
@@ -283,7 +281,7 @@ test('Usage: budgets and storage settings saved elsewhere, with and without type
     const sheet = a.page.getByRole('dialog', { name: 'Budgets' });
     const usd = sheet.getByLabel('Cap in US dollars');
     const open = async (): Promise<void> => {
-      await details.getByText('Edit budgets').click({ timeout: 30_000 });
+      await usageMore(a.page, 'Budgets…');
       await expect(usd).toBeVisible();
     };
     await open();
@@ -312,7 +310,7 @@ test('Usage: budgets and storage settings saved elsewhere, with and without type
 
     const days = a.page.getByLabel('Keep history for (days)');
     const openStorage = async (): Promise<void> => {
-      await a.page.getByTitle('Storage and retention settings').click({ timeout: 30_000 });
+      await usageMore(a.page, 'Storage and retention…');
       await expect(days).toBeVisible();
     };
     await openStorage();

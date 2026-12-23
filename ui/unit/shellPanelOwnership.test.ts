@@ -60,7 +60,7 @@ test('session tab menu resolves Close tabs after against the anchor after anothe
   const closed: string[][] = [];
   const ws = { openTabs: ['x', 'a', 'b', 'c'], recentlyClosed: [] };
   const c = componentFunctions(tabBar, ['tabMenu', 'tidy'], {
-    ws, tabsEl: null, DB_PANE_ID: 'db', notSession: () => true,
+    ws, tabsEl: null, CLOSE_VIEW: 'Close this view', DB_PANE_ID: 'db', notSession: () => true,
     closeMany(ids: string[]) { closed.push([...ids]); },
   });
   const menu = c.tabMenu('a', 1);

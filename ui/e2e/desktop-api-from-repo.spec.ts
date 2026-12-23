@@ -1,13 +1,15 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
-import { openPage } from './helpers';
+import { openApiHeaderMenu, openPage } from './helpers';
 
 // API from a repository:
 //   • Import… → Repository reads a folder and shows a review; nothing is saved
 //     until "Create collection"
-//   • the collection opens beside its code, with the checks and the table
+//   • the collection opens beside its code, with the checks and the table; its
+//     row is marked and the tab has its name
+//   • the new environment is chosen when none was, and never replaces one
 //   • "Update from repo" lists what changed before it applies it and never
 //     deletes a request
 //   • trying refuses a production environment, and needs a tick when neither
@@ -40,9 +42,28 @@ test.beforeEach(async ({ page }, testInfo) => {
   }, ws);
 });
 
+/** The active environment is shared by every page of this daemon. Here it is
+ *  `active` or none, and choosing another one is only noted, not saved. */
+async function ownEnvironment(page: Page, active: string | null): Promise<string[]> {
+  const chosen: string[] = [];
+  await page.route(/\/api-client\/environments$/, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    const list = (await response.json()) as { id: string; is_active: boolean }[];
+    await route.fulfill({ response, json: list.map((env) => ({ ...env, is_active: env.id === active })) });
+  });
+  await page.route(/\/api-client\/environments\/[^/]+\/activate$/, (route) => {
+    chosen.push(route.request().url().split('/').at(-2)!);
+    return route.fulfill({ json: {} });
+  });
+  return chosen;
+}
+
 test('reads a folder, reviews it, saves it, then follows the code', async ({ page }) => {
+  const chosen = await ownEnvironment(page, null);
   await openPage(page, 'api');
-  await page.getByRole('button', { name: 'Import…' }).dispatchEvent('click');
+  await openApiHeaderMenu(page);
+  await page.getByRole('menuitem', { name: 'Import…', exact: true }).dispatchEvent('click');
   await page.getByRole('dialog').getByRole('tab', { name: 'Repository' }).click();
   await page.getByRole('button', { name: 'Choose a repository…' }).click();
 
@@ -52,17 +73,30 @@ test('reads a folder, reviews it, saves it, then follows the code', async ({ pag
   await dialog.getByRole('button', { name: 'Read it' }).click();
 
   // The review, before anything exists.
+  await expect(dialog.getByRole('heading', { name: /^Add the repository “/ })).toBeVisible({ timeout: 30_000 });
   await expect(dialog.getByText('2 routes', { exact: true })).toBeVisible({ timeout: 30_000 });
   await expect(dialog.getByText('Started from openapi.yaml in the repository.')).toBeVisible();
   await expect(page.locator('.tree').getByText(NAME)).toHaveCount(0);
   await dialog.getByLabel('Collection name').fill(NAME);
   await dialog.getByLabel('Environment name').fill(`Production ${RUN}`);
-  await dialog.getByLabel('Address').fill('https://api.example.com');
+  const address = dialog.getByLabel('Address');
+  await address.fill('https://orders.eu-west-1.staging.internal.example.com/v1');
+  expect(await address.evaluate((el) => el.scrollWidth - el.clientWidth), 'the whole address shows').toBeLessThanOrEqual(0);
+  await address.fill('https://api.example.com');
   await dialog.getByRole('button', { name: 'Create collection' }).click();
 
   // The collection beside its code.
   await expect(page.getByRole('heading', { name: NAME })).toBeVisible({ timeout: 15_000 });
   expect(page.url()).toContain('#/api/repo/');
+  // Its row in the list says where it comes from.
+  await expect(page.locator('.tree').getByRole('img', { name: 'Read from a repository' })).toHaveCount(1);
+  const marked = page.locator('.tree').getByRole('treeitem', { selected: true });
+  await expect(marked).toHaveCount(1);
+  await expect(marked).toContainText(NAME);
+  await expect(page.locator('.req-tab.active')).toHaveText(NAME);
+  // No environment was chosen: the new one is.
+  await expect(page.getByRole('button', { name: /^Environment: Production/ })).toBeVisible();
+  expect(chosen).toHaveLength(1);
   await expect(page.getByText('The spec is valid and every example matches its schema')).toBeVisible();
   await page.getByRole('tab', { name: /^All/ }).click();
   const table = page.getByRole('table', { name: 'Requests' });
@@ -107,4 +141,30 @@ test('reads a folder, reviews it, saves it, then follows the code', async ({ pag
   await expect(send).toBeDisabled();
   await dialog.getByLabel('I checked: api.example.com is not production').check();
   await expect(send).toBeEnabled();
+});
+
+test('saving a collection keeps the environment the person chose', async ({ page }) => {
+  const { ctx, base } = await apiCtx();
+  const mine = await ctx.post(`${base}/api/v1/workspaces/${ws}/api-client/environments`, { data: { name: `Mine ${RUN}` } });
+  expect(mine.ok()).toBe(true);
+  const chosen = await ownEnvironment(page, (await mine.json()).id as string);
+  await ctx.dispose();
+  await openPage(page, 'api');
+  const environment = page.getByRole('button', { name: `Environment: Mine ${RUN}` });
+  await expect(environment).toBeVisible();
+
+  // The header has the button beside New request, and neither is the primary one.
+  const add = page.getByRole('button', { name: 'Add a repository…', exact: true });
+  await expect(page.locator('.page-header-bar .btn.primary')).toHaveCount(0);
+  await add.click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('tab', { name: 'Folder' }).click();
+  await dialog.getByLabel('Folder', { exact: true }).and(page.locator('input')).fill(dir);
+  await dialog.getByRole('button', { name: 'Read it' }).click();
+  await dialog.getByLabel('Collection name').fill(`Second ${RUN}`);
+  await dialog.getByLabel('Environment name').fill(`Staging ${RUN}`);
+  await dialog.getByRole('button', { name: 'Create collection' }).click();
+  await expect(page.getByRole('heading', { name: `Second ${RUN}` })).toBeVisible({ timeout: 15_000 });
+  await expect(environment).toBeVisible();
+  expect(chosen).toEqual([]);
 });

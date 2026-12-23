@@ -28,8 +28,8 @@
 {/snippet}
 {#snippet toggle(key: 'persistent' | 'mandatory', label: string, hint: string)}
   <div class="toggle">
-    <Switch checked={m[key]} {label} onchange={(on) => onchange({ [key]: on })} />
     <div><div>{label}</div><p>{hint}</p></div>
+    <Switch checked={m[key]} {label} onchange={(on) => onchange({ [key]: on })} />
   </div>
 {/snippet}
 
@@ -67,8 +67,8 @@
 
 <style>
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); gap: 0 12px; }
-  .toggle { display: flex; gap: 10px; align-items: flex-start; font-size: var(--fs-m); color: var(--text); }
-  .toggle p { margin: 2px 0 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
+  .toggle { display: flex; gap: 10px; align-items: center; justify-content: space-between; font-size: var(--fs-m); color: var(--text); }
+  .toggle p { margin: 2px 0 0; font-size: var(--fs-xs); line-height: 1.45; color: var(--text-dim); }
   .show { align-self: flex-start; }
   @media (max-width: 640px), (pointer: coarse) { .show, .grid input { min-block-size: 44px; } }
 </style>

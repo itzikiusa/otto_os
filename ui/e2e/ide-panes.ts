@@ -4,7 +4,7 @@ import { expect, type Page } from '@playwright/test';
 // is the page and a file is pushed over it with "‹ Files"; ⋯ › "Terminal and
 // tools" fills the content with the bottom dock (its chevron goes back); the
 // agent is a Detail pane (a full-width sheet). On a workbench (tablet,
-// desktop) every pane is on screen: nothing to do.
+// desktop) the panes share the screen: only a closed agent or dock is opened.
 export type IdePane = 'files' | 'editor' | 'tools' | 'agent';
 
 async function stacked(page: Page): Promise<boolean> {
@@ -14,6 +14,8 @@ async function stacked(page: Page): Promise<boolean> {
 export async function idePane(page: Page, pane: IdePane): Promise<void> {
   if (!(await stacked(page))) {
     if (pane === 'agent' && !(await page.getByTestId('ide-agent').isVisible())) await page.getByTestId('ide-toggle-agent').click();
+    // The workbench's panel tabs are in the bottom row; the closed dock takes no room.
+    if (pane === 'tools' && !(await page.getByTestId('ide-bottom-dock').isVisible())) await page.getByTestId('ide-tab-terminal').click();
     return;
   }
   const header = page.getByTestId('page-header').first();

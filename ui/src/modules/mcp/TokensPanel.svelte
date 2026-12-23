@@ -5,7 +5,7 @@
   import { toastError } from '../../lib/toastError';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { mcpTokensApi } from '../../lib/api/mcp';
+  import { mcpTokensApi } from '../../lib/api/mcpTokens';
   import { api, ApiError, baseUrl } from '../../lib/api/client';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';

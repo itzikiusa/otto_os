@@ -760,7 +760,7 @@
   .runs { display: flex; flex-direction: column; gap: 2px; }
   .run-row { text-align: start; height: 28px; padding: 0 8px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-s); cursor: pointer; }
   .run-row:hover { background: var(--hover); }
-  .run-row.sel { background: var(--accent-soft); }
+  .run-row.sel { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .runs-actions { display: flex; gap: 6px; margin-top: 4px; }
   @media (max-width: 640px) { .auto { padding: 12px 14px 24px; } .sub { padding-inline-start: 0; } }
 </style>

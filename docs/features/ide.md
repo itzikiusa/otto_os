@@ -206,11 +206,34 @@ Every IDE subsystem operates over a unified `IdeTargetSpec`:
   copy. If the file cannot be read, use **Retry** after the connection returns.
   Recovery uses limited storage on this device. Large files and sensitive paths
   may have no recovery copy, and signing out clears stored drafts.
-- **Open a changed file from a folder.** Select the changed-files dot, or
-  press Shift+F10 on the folder and choose **Show changed files…**. Search by
-  path, including an earlier name if Git supplied it. Open a file in the
-  editor or choose **Show in Git** for a deletion. The list reflects loaded
-  Git status and flags truncated results.
+- **See where the changes are.** A closed folder with changes says so on its own
+  row, right after its name: the one changed file's path (`api/handler.go`), or
+  how many there are (`4 changed`). A closed project folder shows this in place
+  of its dimmed path, which moves to the tooltip. Only the deepest closed folder
+  carries the mark. Once a file has a row of its own, the row shows the change
+  and nothing above repeats it. A deleted file has no row, so the nearest open
+  folder names it.
+  - **Go there.** Click the mark. The tree opens down to every changed file below
+    that folder and the first one opens at its first changed line, also in a
+    project folder you never opened. A deleted file shows its diff. With more
+    than 50 files the searchable list opens instead.
+  - **The whole project.** The line above the tree gives the total (`3 changed in
+    2 repositories`); click it to go to the first change, then to the next.
+    Otto checks closed project folders in the background, two at a time and the
+    ones on screen first. Until all are checked the line reads `so far` and
+    counts what is left. Folders that could not be read are listed as
+    `not checked`, with **Check again**.
+  - **Next change** and **Previous change** (⌘K) step through the changed places
+    of the open file, then go on to the next changed file. They have no keys.
+  - **The list.** Press Shift+F10 on the folder and choose **Show changed
+    files…**. Search by path, including an earlier name if Git supplied it. Open
+    a file in the editor or choose **Show in Git** for a deletion.
+  - **Limits.** A folder of repositories is looked into one level deep, up to 60
+    folders. Git's untracked list can be cut short (`5+ changed`). Closed
+    repositories beyond the 32 Otto watches refresh every few minutes. Remote SSH
+    projects refresh when you return to the window, after a save and every
+    minute. The marks follow Settings › Appearance › **Show Git status badges in
+    Project tree**.
 - **Preview Go Mod Tidy and check module checksums.** Right-click the local `go.mod` in the project tree
   and choose **Preview Go Mod Tidy…**. Go reads the saved files and may
   download dependencies. The preview shows proposed changes without editing
@@ -289,9 +312,36 @@ active:
 - **Standard preset window & debug keys:** `⌘B` project explorer, `⌘J` tool dock,
   `` ⌃` `` terminal, `⇧⌘H` replace in path; `F5` debug / continue, `⌃F5` run, `⇧F5`
   stop, `⇧⌘F5` restart, `F9` breakpoint, `F10` / `F11` / `⇧F11` step over / into / out.
-- **Status strip & run target:** a 22 px strip under the dock (desktop) shows the
-  branch, problem counts, `Ln, Col` (opens Go to line), language, line endings and
-  the language-server state. **Current file** is the default run/debug target; a
+- **Header:** the project button (projects, workspaces, folders, SSH hosts), the
+  branch of the open file's repository (ahead / behind, `*` for uncommitted changes;
+  opens the branch menu), a search field for Search everywhere, the run group, and
+  icons for **Debug**, **Security** (with its number of findings), **Agent** and ⋯.
+  Key hints follow the chosen keymap. In a narrow window search is an icon.
+- **Run group:** the target button lists targets, **Edit configurations…**, SDKs and
+  environment. **Stop** takes the place of **Run** while something runs or is being
+  debugged; the target menu's **Run another** starts a second one beside it.
+- **Filter the files:** the funnel over the tree, `⌘F` in it, or simply typing on a row
+  opens the filter; `Esc` clears it, a second `Esc` puts it away. On a phone it always
+  shows. **Select Opened File** appears beside the funnel while the pointer or the focus is
+  in the pane.
+- **Open files:** one row with the tabs and the active file's ⋯ (contextual tools such as
+  JSON formatting and the selection's **Agent** / **Edit** / **Wrap** join it). Back /
+  Forward, the splits and the list of open tabs appear at its end on hover or focus.
+- **Problems:** one line per problem. Hover or focus a row for **Apply Quick Fix**, copy and
+  **Ask Agent**, which its ⋯ lists too. The funnel in the panel's title row filters by
+  severity, file and text; ⋯ beside it holds next / previous, **Group by file** and
+  **Clear diagnostics**.
+- **Bottom row:** the tool panels (**Terminal**, **Problems**, **Git**, **Run**, and
+  the others while in use) under the explorer and the editor. A click opens the
+  panel, ✕ in its title row closes it, and **+** lists every panel: picking one
+  opens it, unticking one takes it off the row; it also maximizes the panel. Then the
+  open file's path and the symbol around the cursor (a folder lists its files, a symbol
+  its siblings). On the
+  right, `Ln, Col` opens Go to line, the indentation text opens indentation, soft
+  wrap and line endings (`CRLF` or `Mixed` is written out when it is not `LF`), and
+  the language opens its server (state, restart, trust) and settings. Agents working
+  and sessions that need you show here too. A phone keeps its **Tools** page.
+- **Run target:** **Current file** is the default run/debug target; a
   configuration wins once you pick it. The breakpoint list is the project tree's
   **Breakpoints** tab (the debugger's ⋯ › Breakpoints opens it).
 - **Navigation & agent keys (both presets):** `⌘G` Go to Line[:Column] (while the
@@ -428,7 +478,7 @@ secret environment variable values stored in the macOS Keychain via
   second Stop is `kill`: no graceful `terminate`, a short `disconnect` that
   ends the debuggee, then its processes are killed. A remote (SSH) run's `ssh`
   is killed at the first Stop, as before.
-- **Services** (bottom dock, shown while the project has run configurations):
+- **Services** (**+** in the bottom row; it stays there once opened):
   every run configuration of the open project (saved and detected), one row each
   with its kind and state — Running, Debugging, Paused, Stopping…, Exited (code),
   Stopped — and Run / Debug, or Stop / Restart while it runs. Several services
@@ -1169,8 +1219,8 @@ IDE and `⌘K` opens the app's command bar, so a `⌘K V` chord can't exist.
   recipe lines as shell with the Makefile references inside still coloured.
   A trailing `\` carries a line's kind to the next.
 - A Makefile has no debugger, folds or diagnostics, so its editor drops those
-  gutters: the text starts next to the line numbers, with one narrow column for
-  a ▶ on each target that runs `make <target>` in the file's folder (`-f` for a
+  gutters: the text starts next to the line numbers, with one narrow column
+  before them for a ▶ on each target that runs `make <target>` in the file's folder (`-f` for a
   file make would not pick by itself) in the Run panel.
 - **Structure** lists a Makefile's targets, then its variables. ⌘-click or Go to
   definition (⌘B / F12) on a reference, a prerequisite or a `$(call name)` jumps
@@ -1204,6 +1254,8 @@ IDE and `⌘K` opens the app's command bar, so a `⌘K V` chord can't exist.
   a language server keeps the breakpoint / ▶ column and the lint column; every
   other file (config, data, prose, plain text) drops them by default, so its
   text starts next to the line numbers (only a fold column when it folds).
+  Breakpoints and ▶ stand before the line numbers; folds, warnings and change
+  marks stand between the numbers and the code.
 - Every language colours what scrolls into view in the same frame (no plain
   lines filled in later), and the time from opening a file to its screen being
   coloured is recorded as `ui.highlight` in Diagnostics.
@@ -1265,7 +1317,7 @@ spec's `env` expands `${VAR}` from it, never from the daemon).
 ### 14b. Python console
 
 A REPL on the same kernels the notebooks use: the dock's **Python Console** tab
-(⌘K › Open Python console, or the dock's ⋯). It runs on the project's Jupyter
+(⌘K › Open Python console, or **+** in the bottom row). It runs on the project's Jupyter
 kernel (ipykernel of the project venv) or, without ipykernel, on the built-in one;
 the select switches between them. Nothing starts until code runs.
 
@@ -1339,6 +1391,7 @@ Full schemas and route tables live in [`docs/contracts/api.md`](../contracts/api
 
 - Target, Named Projects, Multi-Folder, FS, Local History, Search & Gutter:
   `GET /ide/fs/tree`, `GET /ide/fs/file`, `PUT /ide/fs/file`,
+  `GET /ide/fs/git-changes` (a remote project's change marks),
   `POST /ide/fs/mutate`, `POST /ide/fs/complete`, `GET /ide/history/list`,
   `GET /ide/history/entry`, `POST /ide/history/restore`,
   `POST /ide/history/snapshot`, `GET /ide/projects`, `POST /ide/projects`,

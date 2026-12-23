@@ -33,8 +33,8 @@ test('the words keep the sidebar tones', () => {
   assert.equal(wordTone('Question'), 'warning');
   assert.equal(wordTone('Failed'), 'danger');
   assert.equal(wordTone('Done'), 'success');
-  assert.equal(wordTone('Working 18s'), null);
-  assert.equal(wordTone('5m'), null);
+  assert.equal(wordTone('Working 18 s'), null);
+  assert.equal(wordTone('5 min'), null);
 });
 
 test('the order the bar opened with holds while it is open', () => {

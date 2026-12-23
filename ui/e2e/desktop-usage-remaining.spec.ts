@@ -1,4 +1,4 @@
-// Usage ▸ Remaining (GET /usage/limits): how much of each subscription limit
+// Usage ▸ What’s left (GET /usage/limits): how much of each subscription limit
 // is left per provider login, from the files the CLIs already write. A real
 // Codex rollout in the isolated daemon's fixture dir drives the loaded state;
 // canned responses drive stale / reset / error / empty, which one daemon root
@@ -38,17 +38,17 @@ test.describe('usage remaining limits (desktop)', () => {
     const section = remaining(page);
     await expect(section).toBeVisible();
     // At the top of the page body, above the token stat cards.
-    await expect(section.getByRole('heading', { name: 'Remaining' })).toBeVisible();
+    await expect(section.getByRole('heading', { name: 'What’s left' })).toBeVisible();
 
     const row = section.getByTestId('limits-row-codex:default');
     await expect(row).toContainText('Default Codex login');
     await expect(row).toContainText('Pro');
-    await expect(row).toContainText(/updated (just now|\d+ min ago)/);
+    await expect(row).toContainText(/Read (just now|\d+ min ago)/);
     await expect(row).toContainText('Credits: 62,500');
     const fiveHour = row.getByRole('meter', { name: /5-hour/ });
     await expect(fiveHour).toHaveAttribute('aria-valuenow', '87');
-    await expect(row.getByTestId('limits-window-primary')).toContainText(/87% left · resets in 2 h \d+ min/);
-    await expect(row.getByTestId('limits-window-secondary')).toContainText(/59% left · resets in 3 d \d+ h/);
+    await expect(row.getByTestId('limits-window-primary')).toContainText(/87% left\s*Resets in 2 h \d+ min/);
+    await expect(row.getByTestId('limits-window-secondary')).toContainText(/59% left\s*Resets in 3 d \d+ h/);
     await expect(row.getByTestId('limits-stale')).toHaveCount(0);
 
     const claudeRow = section.locator('[data-testid^="limits-row-claude:"]').first();
@@ -67,9 +67,9 @@ test.describe('usage remaining limits (desktop)', () => {
     const row = remaining(page).getByTestId('limits-row-codex:account:acc-work');
     await expect(row).toHaveAttribute('data-status', 'stale');
     await expect(row.getByTestId('limits-stale')).toBeVisible();
-    await expect(row).toContainText('read 5 h ago');
+    await expect(row).toContainText('Read 5 h ago');
     // The weekly percent carries its age, never a bare "8% left".
-    await expect(row.getByTestId('limits-window-secondary')).toContainText('8% left 5 h ago');
+    await expect(row.getByTestId('limits-window-secondary')).toContainText(/8% left\s*Resets in .*\. Read 5 h ago/);
     // The 5-hour window reset after the reading: no percent at all.
     const reset = row.getByTestId('limits-window-primary');
     await expect(reset).toContainText('Reset since the last reading');
@@ -125,9 +125,9 @@ test.describe('usage remaining limits (desktop)', () => {
     await sw.click();
     await page.getByRole('dialog').getByRole('button', { name: 'Turn on' }).click();
     // PUT the switch, then one check; the row shows the CLI's numbers.
-    await expect(row.getByTestId('limits-window-seven_day')).toContainText('39% left · resets in 2 d');
-    await expect(row.getByTestId('limits-window-seven_day_fable')).toContainText('77% left · resets in 2 d');
-    await expect(row.getByTestId('limits-window-seven_day_fable')).toContainText('not in effect now');
+    await expect(row.getByTestId('limits-window-seven_day')).toContainText(/39% left\s*Resets in 2 d/);
+    await expect(row.getByTestId('limits-window-seven_day_fable')).toContainText(/77% left\s*Not in effect now\. Resets in 2 d/);
+    await expect(row.getByTestId('limits-window-seven_day_fable')).toContainText('Not in effect now');
     await expect(row.getByTestId('limits-window-five_hour')).toHaveCount(0);
     expect(calls.filter((c) => !c.startsWith('GET'))).toEqual([
       'PUT /api/v1/usage/limits/claude-check',
@@ -157,7 +157,7 @@ test.describe('usage remaining limits (desktop)', () => {
     await page.reload();
     const stale = remaining(page).getByTestId('limits-row-claude:account:acc-max');
     await expect(stale.getByTestId('limits-stale')).toBeVisible();
-    await expect(stale.getByTestId('limits-window-seven_day')).toContainText('39% left 2 h ago');
+    await expect(stale.getByTestId('limits-window-seven_day')).toContainText(/39% left\s*Resets in .*\. Read 2 h ago/);
   });
 
   test('no logins at all is a calm empty state, not an error', async ({ page }) => {

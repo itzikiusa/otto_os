@@ -1079,7 +1079,7 @@
               <span class="run-row-text">
                 {r.kind === 'refine' ? `${r.note_path} — ${r.prompt}` : r.prompt}
               </span>
-              <span class="run-row-when" title={fmtLocalDateTime(r.started_at)}>{rel(r.started_at)}</span>
+              <span class="run-row-when" title={fmtLocalDateTime(r.started_at)}>{rel(r.started_at, { long: true })}</span>
             </button>
             {#if !isActive(r)}
               <button
@@ -1706,7 +1706,7 @@
     padding: 4px 8px; cursor: pointer; text-align: start; min-width: 0; color: var(--text); font-size: var(--fs-s); flex: 1;
   }
   .run-row:hover { background: var(--hover); }
-  .run-row.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .run-row.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .run-row-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
   .run-row-when { flex: none; font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; }
   .kind-chip { flex: none; font-size: var(--fs-xs); font-weight: 600; letter-spacing: .06em; color: var(--text-dim); border: 1px solid var(--border); border-radius: 999px; padding: 1px 6px; }

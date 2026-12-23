@@ -2,7 +2,6 @@
   // A collection next to the code it was read from: how much of it is checked,
   // what needs a look, what the last update changed.
   import EmptyState from '../../../lib/components/EmptyState.svelte';
-  import Icon from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
   import RelTime from '../../../lib/components/RelTime.svelte';
   import Tabs from '../../../lib/components/Tabs.svelte';
@@ -18,7 +17,7 @@
   import RepoTable from './RepoTable.svelte';
   import RepoTryDialog from './RepoTryDialog.svelte';
   import { repoBase, repoLinks } from './repoLinks.svelte';
-  import { checkLines, environmentLine, needsLook, shortCommit } from './repoModel';
+  import { collectionLines, needsLook, shortCommit } from './repoModel';
 
   interface Props { id: Id; onclose: () => void }
   let { id, onclose }: Props = $props();
@@ -67,11 +66,7 @@
   const lookCount = $derived(looks.length + (data?.report.needs_look.length ?? 0));
   const tab = $derived<Tab>(chosen ?? (lookCount ? 'look' : 'all'));
   const news = $derived(!!data?.commit_now && data.commit_now !== data.commit);
-  const lines = $derived(data ? [
-    ...checkLines(data.report, rows),
-    environmentLine(data),
-    ...(looks.length ? [{ id: 'unread' as const, ok: false, text: `${looks.length} ${looks.length === 1 ? 'request needs' : 'requests need'} a look` }] : []),
-  ] : []);
+  const lines = $derived(data ? collectionLines(data) : []);
 
   async function update(): Promise<void> {
     if (busy) return;
@@ -96,21 +91,21 @@
             {#if news}<p class="news">The folder is now at <code>{shortCommit(data.commit_now)}</code>.</p>{/if}
           </div>
           <div class="acts">
-            <button class="btn ghost" onclick={() => (sheet = 'spec')}><Icon name="file" size={13} />OpenAPI file</button>
+            <button class="btn ghost" onclick={() => (sheet = 'spec')}>OpenAPI file</button>
             {#if apiClient.home.canEdit}
-              <button class="btn" onclick={() => (sheet = 'try')}><Icon name="send" size={13} />Try…</button>
-              <button class="btn" class:primary={news} onclick={() => void update()} disabled={busy}><Icon name="refresh" size={13} />{busy ? 'Starting…' : 'Update from repo'}</button>
+              <button class="btn" onclick={() => (sheet = 'try')}>Try…</button>
+              <button class="btn" class:primary={news} onclick={() => void update()} disabled={busy}>{busy ? 'Starting…' : 'Update from repo'}</button>
             {/if}
           </div>
         </header>
         <RepoChecks {lines} />
         <RepoGaps {data} onchanged={() => void load()} />
-        <Tabs size="s" label="Requests" value={tab} onchange={(t) => (chosen = t)} idBase={uid} tabs={[
+        <Tabs label="Requests" value={tab} onchange={(t) => (chosen = t)} idBase={uid} tabs={[
           { id: 'look', label: 'Needs a look', count: lookCount },
           { id: 'changed', label: 'Changed', count: changed.length },
           { id: 'all', label: 'All', count: rows.length },
         ]} />
-        <div role="tabpanel" id="{uid}-panel-{tab}" aria-labelledby="{uid}-tab-{tab}">
+        <div class="rows" role="tabpanel" id="{uid}-panel-{tab}" aria-labelledby="{uid}-tab-{tab}">
           {#if tab === 'look'}
             <RepoLooks looks={data.report.needs_look} root={data.root_path} />
             {#if looks.length}<RepoTable rows={looks} root={data.root_path} />{:else if !lookCount}<p class="none">Nothing needs a look.</p>{/if}
@@ -132,14 +127,18 @@
 {/if}
 
 <style>
-  .view { container: repo-view / inline-size; flex: 1; min-block-size: 0; overflow-y: auto; padding: 16px 20px 32px; }
+  .view { container: repo-view / inline-size; flex: 1; min-block-size: 0; overflow-y: auto; padding: 14px 16px 24px; background: var(--surface); }
   header { display: flex; gap: 12px; align-items: flex-start; margin-block-end: 12px; }
   .who { flex: 1; min-inline-size: 0; }
-  h2 { margin: 0; font-size: var(--fs-xl); font-weight: 600; }
+  h2 { margin: 0; font-size: var(--fs-l); font-weight: 600; }
   header p { margin: 4px 0 0; font-size: var(--fs-s); color: var(--text-dim); line-height: 1.5; }
   header .news { color: var(--text); }
   code { font-family: var(--font-mono); font-size: var(--fs-s); }
   .acts { display: flex; gap: 8px; flex-wrap: wrap; }
-  .none { padding: 16px 8px; margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
+  /* The switch starts where the text and the table do. */
+  .view :global(.otabs) { padding-inline: 0; }
+  .rows { margin-block-start: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; }
+  .none { padding: 16px 12px; margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
   @container repo-view (max-width: 620px) { header { flex-direction: column; } }
+  @media (max-width: 640px), (pointer: coarse) { .acts button { min-block-size: 44px; } }
 </style>

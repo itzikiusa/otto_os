@@ -1,13 +1,13 @@
 <!--
-  The agent's Routines, the body of the page's Detail pane beside its chat
-  (a full-width sheet on a phone) — one calm scroll:
+  The Routines tab of the panel beside an agent's chat (AgentPanel.svelte; a
+  full-width sheet on a phone) — one calm scroll:
   · a pending "update instructions?" proposal (only when there is one);
   · Routines — what it runs on a schedule, in plain words and local time,
     with the next run on the same line; ⋯ per routine (Run now, Pause, Edit,
     Delete); "Add routine" opens the form (or ask the agent in chat);
-  · Now — only while something runs (runs, threads, hand-offs).
-  Past runs are in History; who it is, personality, model, memory, Slack and
-  rules live in Settings.
+  · Now — only while something runs that the conversation doesn't show.
+  Past runs are in the Runs tab; who it is, personality, model, Slack and
+  rules in Setup.
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
@@ -26,8 +26,8 @@
   import { routineLabel, runBadge } from '../../lib/personalAgentBadges';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { browserTz, routineWhen, scheduleForDays, workdays } from './cadence';
-  import { nextRunWords } from './agentHome';
+  import { browserTz, routineLine, routineWhen, scheduleForDays, workdays } from './cadence';
+  import { nextRunParts } from './agentHome';
   import RoutineForm from './RoutineForm.svelte';
   import { confirmResume, confirmRoutineRun } from './routineDelivery';
   import type {
@@ -48,12 +48,15 @@
   const running = $derived(runs.filter((r) => r.status === 'running'));
   /** A run event can land before the runs list refetches: say so anyway. */
   const runStarting = $derived(!!personalAgents.runningByAgent[agent.id] && running.length === 0);
-  /** Busy threads that are not a running run's own thread (listed above). */
+  /** Handed-over work under way: a card in the conversation, with its own Stop. */
+  const handedIds = $derived(new Set((personalAgents.delegationsByAgent[agent.id] ?? []).filter((d) => d.status === 'running').map((d) => d.id)));
+  /** Busy threads shown nowhere else: not a running run's own (listed above),
+   *  nor handed-over work unless it waits for an approval. */
   const runThreadIds = $derived(new Set(running.map((r) => r.session_id).filter(Boolean)));
   const busyThreads = $derived(
     personalAgents
       .threadsOf(agent.id, false)
-      .filter((t) => (t.status === 'working' || t.status === 'starting' || t.status === 'awaiting_permission') && !runThreadIds.has(t.id) && !t.meta?.run_id),
+      .filter((t) => (t.status === 'working' || t.status === 'starting' || t.status === 'awaiting_permission') && !runThreadIds.has(t.id) && !t.meta?.run_id && (t.status === 'awaiting_permission' || !handedIds.has(t.id))),
   );
 
   $effect(() => {
@@ -253,10 +256,10 @@
     const { [agent.id]: _gone, ...rest } = personalAgents.routineDrafts;
     personalAgents.routineDrafts = rest;
   }
-  /** "Sun–Thu at 09:00 · next Tomorrow, 09:00" — one line when all is well. */
+  /** "Sun to Thu, 09:00. Next tomorrow" — one line when all is well. */
   function whenLine(s: PersonalAgentSchedule): string {
     const next = warnLine(s) ? null : nextOf(s);
-    return next ? `${when(s)} · next ${nextRunWords(next)}` : when(s);
+    return routineLine(when(s), next ? nextRunParts(next) : null);
   }
   /** At most this many routines before "Show all". */
   const ROUTINE_CAP = 4;
@@ -339,12 +342,6 @@
     {/if}
 
     <section class="sp-sec" data-testid="pa-routines">
-      <div class="sp-sec-head">
-        <h3>Routines</h3>
-        {#if isOwner}
-          <button type="button" class="btn small" data-testid="pa-add-routine" onclick={() => (form = 'new')}><Icon name="plus" size={12} />Add routine</button>
-        {/if}
-      </div>
       {#if personalAgents.schedulesLoading[agent.id] && schedules.length === 0}
         <Skeleton rows={2} height={40} label="routines" />
       {:else}
@@ -395,6 +392,9 @@
         {/if}
         {/if}
       {/if}
+      {#if isOwner}
+        <button type="button" class="btn small ghost sp-add" data-testid="pa-add-routine" onclick={() => (form = 'new')}><Icon name="plus" size={12} />Add routine</button>
+      {/if}
     </section>
 
     {#if running.length > 0 || busyThreads.length > 0 || runStarting}
@@ -406,7 +406,7 @@
           {/if}
           {#each running as r (r.id)}
             <li class="sp-item">
-              <span class="sp-item-main static"><span class="spinner" aria-hidden="true"></span><span class="sp-item-t"><span class="ellipsis">{runName(r)}</span><span class="sp-dim">started <RelTime iso={r.started_at} /></span></span></span>
+              <span class="sp-item-main static"><span class="spinner" aria-hidden="true"></span><span class="sp-item-t"><span class="ellipsis">{runName(r)}</span><span class="sp-dim">started <RelTime long iso={r.started_at} /></span></span></span>
               {#if canEdit}<button type="button" class="btn small" onclick={() => void stopRun(r)}>Stop</button>{/if}
             </li>
           {/each}
@@ -441,12 +441,11 @@
   .sp-dim { margin: 0; color: var(--text-dim); font-size: var(--fs-s); }
   .sp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
   .sp-routine {
-    display: flex; align-items: center; gap: 6px; padding-block: 6px; padding-inline: 10px 6px; border: 1px solid var(--border);
-    border-radius: var(--radius-m); background: var(--bg);
+    display: flex; align-items: center; gap: 6px; padding-block: 8px; border-block-end: 1px solid var(--separator);
   }
   .sp-routine.off strong { color: var(--text-dim); }
   .sp-routine-main {
-    flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 1px; font-size: var(--fs-s);
+    flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 1px; font-size: var(--fs-m);
     padding: 2px 4px; margin: -2px -4px; border: 0; border-radius: var(--radius-m); background: transparent;
     color: inherit; font-family: inherit; text-align: start; cursor: pointer;
   }
@@ -467,7 +466,7 @@
   .sp-item-t { display: flex; flex-direction: column; min-inline-size: 0; font-size: var(--fs-s); }
   .sp-row { display: flex; gap: 6px; align-items: center; }
   .sp-row > :global(.input) { flex: 1; min-inline-size: 0; }
-  .sp-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .sp-add { align-self: flex-start; margin-inline-start: -8px; }
   .sp-routine-t { display: flex; align-items: center; gap: 6px; min-inline-size: 0; }
   .sp-card { border: 1px solid var(--accent-line); border-radius: var(--radius-m); padding: 10px; background: var(--accent-faint); }
   .sp-card h3 { color: var(--text); text-transform: none; letter-spacing: 0; font-size: var(--fs-m); }

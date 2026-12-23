@@ -1,13 +1,26 @@
 // The shared status vocabulary (lib/statusWords.ts): one word + tone per state.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { inboxClass, resourceWord, sessionWord, statusWord, wordTone } from '../src/lib/statusWords.ts';
+import { elapsed, inboxClass, sessionWord, statusWord, wordTone } from '../src/lib/statusWords.ts';
+import { durationText, elapsedText } from '../src/lib/durationText.ts';
+import { resourceWord } from '../src/lib/resourceWords.ts';
+
+test('one way to write a length of time: "14 s", "2 min 14 s", "1 min", "2 h 47 min"', () => {
+  assert.equal(elapsed(240_000, { long: true }), '4 min');
+  assert.equal(elapsed(10_020_000, { long: true }), '2 h 47 min');
+  assert.equal(elapsedText(0), '0 s');
+  assert.equal(elapsedText(134_900), '2 min 14 s');
+  assert.equal(elapsedText(60_000), '1 min');
+  assert.equal(elapsedText(3_600_000), '1 h');
+  assert.equal(durationText(820), '820 ms');
+  assert.equal(durationText(Number.NaN), '');
+});
 
 test('every word has exactly one tone; Working and the calm words have none', () => {
   for (const w of ['Approval', 'Question', 'Needs you', 'Limited', 'Needs sign-in']) assert.equal(wordTone(w), 'warning', w);
   for (const w of ['Failed', 'Can’t connect']) assert.equal(wordTone(w), 'danger', w);
   for (const w of ['Done', 'Connected']) assert.equal(wordTone(w), 'success', w);
-  for (const w of ['Working', 'Working 18s', 'Idle', 'Quiet', 'Stopped', 'Reachable', 'Not checked', null, '']) assert.equal(wordTone(w), '', String(w));
+  for (const w of ['Working', 'Working 18 s', 'Idle', 'Quiet', 'Stopped', 'Reachable', 'Not checked', null, '']) assert.equal(wordTone(w), '', String(w));
 });
 
 test('a session row always says a word: needs you, failed, limited, working, done, idle, stopped', () => {
@@ -16,7 +29,7 @@ test('a session row always says a word: needs you, failed, limited, working, don
   assert.equal(sessionWord({ key: 'idle' }, { kinds: ['question'] }).word, 'Question');
   assert.deepEqual(sessionWord({ key: 'failed', label: 'Failed' }), { word: 'Failed', tone: 'danger' });
   assert.deepEqual(sessionWord({ key: 'failed', label: 'Limited' }), { word: 'Limited', tone: 'warning' });
-  assert.equal(sessionWord({ key: 'working' }, { workingSince: 1_000, now: 19_000 }).word, 'Working 18s');
+  assert.equal(sessionWord({ key: 'working' }, { workingSince: 1_000, now: 19_000 }).word, 'Working 18 s');
   assert.equal(sessionWord({ key: 'working' }).word, 'Working');
   assert.deepEqual(sessionWord({ key: 'idle' }, { unread: true }), { word: 'Done', tone: 'success' });
   assert.equal(sessionWord({ key: 'idle' }).word, 'Idle');

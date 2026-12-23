@@ -4,7 +4,7 @@ Claude Code can connect directly over HTTPS on your LAN. For the paired stdio br
 
 ## Claude Code on a developer Mac without Otto
 
-1. On the host, open **Settings → Daemon**. Enable the network listener on a trusted LAN and restart if prompted. Under **MCP → Tools**, enable external clients and issue each developer a scoped token. Send tokens through a secure channel.
+1. On the host, open **Settings → Daemon**. Enable the network listener on a trusted LAN and restart if prompted. Under **MCP → Access → Outside clients**, let external clients in, then issue each developer a scoped token under **MCP → Connections → Connect a client**. Send tokens through a secure channel.
 2. Under **Settings → Daemon**, choose **Copy certificate**. Expand **Use Claude Code directly on the LAN**. Select the reachable address if several appear, then choose **Copy MCP configuration**. The current daemon supplies the public certificate and active port, even when saved settings are pending restart.
 3. On the developer Mac, save the public certificate as plain text in `~/otto-lan.pem`, including the BEGIN and END lines. Compare the SHA-256 fingerprint with the host owner before using it. Run `openssl x509 -in ~/otto-lan.pem -noout -fingerprint -sha256` and ignore differences in case and colon separators.
 4. In the trusted project root, paste the configuration into `.mcp.json`. If it exists, merge the new entry under `mcpServers`. Keep the literal `${OTTO_REMOTE_TOKEN}` reference. Never put a token in project files.
@@ -30,7 +30,7 @@ In a client address, `localhost` and `127.0.0.1` mean the computer running
 that client. They do not name a different Otto host. A refusal from
 `localhost` says nothing about whether that other Mac is reachable.
 
-On the Otto host open **MCP → Tools → Connect an external client →
+On the Otto host open **MCP → Connections → Connect a client →
 Connection troubleshooting**. Choose the client transport to see which
 computer to check. For a paired bridge, compare **Settings → Remote
 computers** on the client with **Settings → Daemon** on the host. If you
@@ -53,7 +53,7 @@ the tool check. Each phase keeps its own elapsed time. Switching back to
 initialization restores the time you entered for that phase. Reloading the
 page clears the whole report.
 
-Before repeating an interrupted action, check **MCP → Activity** and
+Before repeating an interrupted action, check **MCP → Requests** and
 the destination. The action may already have finished. Check pending
 approvals separately.
 
@@ -117,7 +117,7 @@ disconnected.
    reopened, then run `/mcp verbose` again. Look for `connected` and the
    expected tool names. If it still says `failed`, check the
    [client setup](#check-a-shared-setup) before continuing.
-4. Before repeating any interrupted action, check **MCP → Activity**, pending
+4. Before repeating any interrupted action, check **MCP → Requests**, pending
    approvals and the destination.
 
 Each trial resumed its original saved conversation by ID. A new helper
@@ -163,7 +163,7 @@ request travels before restarting anything:
 
 - **No automatic replay of interrupted tool calls.** Neither the local
   `ottod mcp-tools` catalog retry loop nor the paired remote bridge repeats an
-  interrupted `tools/call`. Check **MCP → Activity**, pending approvals and
+  interrupted `tools/call`. Check **MCP → Requests**, pending approvals and
   the destination before repeating a write.
 - **Transport and protocol boundaries.** `POST /api/v1/mcp/http` is
   request/response only (`GET /api/v1/mcp/http` returns `405`; there is no
@@ -213,14 +213,14 @@ Keep addresses, configuration files and raw logs out of shared notes.
 
 1. On the Mac hosting the tools, open **Settings → Daemon**. Enable the network listener only on a trusted network, restart the daemon if prompted, and find its HTTPS address and SHA-256 certificate fingerprint.
 2. On the Mac running the agent, open **Settings → Remote computers**. Pair the HTTPS address. Compare the entire fingerprint with the one displayed on the host Mac before trusting it.
-3. On the host Mac, open **MCP → Tools** and turn on **Let external clients use these tools**. Enable only the tools you want to share.
+3. On the host Mac, open **MCP → Access → Outside clients** and turn on **Let external clients use these tools**. Enable only the tools you want to share.
 4. On the agent Mac choose **MCP setup** for the paired computer. Select the workspace option or a standalone client.
 
 ## Start sessions from Otto
 
-In the desktop app, the local owner can choose **Otto workspace · Claude Code and Codex** in **MCP setup**. Select a trusted workspace. On the host Mac, choose **MCP Control Plane → Tools → Connect an external client → New token** and grant only the access that workspace needs. Paste the token into the masked field on the agent Mac and choose **Enable for workspace**. Start a new session and check `/mcp`. There is no shell export or configuration file to edit for this path.
+In the desktop app, the local owner can choose **Otto workspace · Claude Code and Codex** in **MCP setup**. Select a trusted workspace. On the host Mac, choose **MCP → Connections → Connect a client → New token** and grant only the access that workspace needs. Paste the token into the masked field on the agent Mac and choose **Enable for workspace**. Start a new session and check `/mcp`. There is no shell export or configuration file to edit for this path.
 
-This adds a **Direct** server to the selected workspace. The host Mac governs tool access, approvals and audit. The local MCP gateway does not intercept the calls. Other supported native agents in the same workspace may also receive this server. Otto uses its existing secret store and private launcher files. Disable or remove the entry in **MCP → External servers** before forgetting a computer. Revoke the remote token to cut off already running sessions. To change a certificate, disable the old server, verify the new fingerprint and set up the new entry.
+This adds a **Direct** server to the selected workspace. The host Mac governs tool access, approvals and audit. The local MCP gateway does not intercept the calls. Other supported native agents in the same workspace may also receive this server. Otto uses its existing secret store and private launcher files. Disable or remove the entry in **MCP → Connections** before forgetting a computer. Revoke the remote token to cut off already running sessions. To change a certificate, disable the old server, verify the new fingerprint and set up the new entry.
 
 ## Start a standalone client
 
@@ -230,7 +230,7 @@ On the agent Mac choose **Copy configuration** to copy the server entry without 
 read -rs 'OTTO_REMOTE_MCP_TOKEN_0123456789ABCDEF?Remote MCP token ' && export OTTO_REMOTE_MCP_TOKEN_0123456789ABCDEF && echo
 ```
 
-On the host open **MCP Control Plane → Tools → Connect an external client → New token**. Grant only the tools, write permissions and workspaces the agent needs. Copy the token when shown, paste it at the hidden prompt and press Return. This credential is separate from your browser session and local Otto token.
+On the host open **MCP → Connections → Connect a client → New token**. Grant only the tools, write permissions and workspaces the agent needs. Copy the token when shown, paste it at the hidden prompt and press Return. This credential is separate from your browser session and local Otto token.
 
 Keep secrets out of project files, shell history and command arguments. A shell export applies only to that shell and its children. A separately launched desktop app or managed session needs the variable supplied by its own launcher.
 

@@ -25,15 +25,25 @@
   } from '../../lib/api/types';
   import McpPill from './McpPill.svelte';
   import PolicyForm from './PolicyForm.svelte';
+  import { policyTouches } from './serverRules';
   import { normalizePolicyTrace, traceOutcomeTone, type McpEvaluateWithTrace } from './policyTrace';
 
   interface Props {
     wsId: string;
     servers: McpServerDetail[];
+    /** On a server's own page: the rules that can decide its calls. The whole
+     *  ruleset (export, import) stays with every server's. */
+    server?: McpServerDetail;
+    /** A rule was added, changed or removed here. */
+    onsaved?: () => void;
   }
-  let { wsId, servers }: Props = $props();
+  let { wsId, servers, server, onsaved }: Props = $props();
 
   let policies = $state.raw<McpPolicy[]>([]);
+  const visible = $derived.by(() => {
+    const own = server;
+    return own ? policies.filter((p) => policyTouches(p, own)) : policies;
+  });
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
@@ -98,6 +108,7 @@
       await mcpCpApi.cpDeletePolicy(p.id);
       if (destroyed) return;
       toasts.success('Policy deleted', p.name);
+      onsaved?.();
       if (wsId === targetWs) await load();
     } catch (e) {
       if (!destroyed) toastError('Couldn’t delete', e);
@@ -188,7 +199,10 @@
     void wsId;
     evalSeq++;
     evaluating = false;
-    if (!servers.some((s) => s.id === evalServerId)) {
+    if (server) {
+      if (evalServerId !== server.id) evalResult = null;
+      evalServerId = server.id;
+    } else if (!servers.some((s) => s.id === evalServerId)) {
       evalServerId = servers[0]?.id ?? '';
       evalResult = null;
     }
@@ -229,11 +243,13 @@
 
 <div class="pol">
   <div class="bar">
-    <span class="count">{plural(policies.length, 'rule')}</span>
+    <span class="count">{plural(visible.length, 'rule')}</span>
     <span class="grow"></span>
+    {#if !server}
     <button class="btn small" onclick={() => void exportJson()}><Icon name="arrowDown" size={13} /> Export</button>
     <button class="btn small" onclick={() => (importOpen = !importOpen)}><Icon name="arrowUp" size={13} /> Import</button>
-    <button class="btn small" class:primary={policies.length > 0} onclick={openNew}><Icon name="plus" size={13} /> New policy</button>
+    {/if}
+    <button class="btn small" class:primary={!server && policies.length > 0} onclick={openNew}><Icon name="plus" size={13} /> New policy</button>
   </div>
 
   {#if importOpen}
@@ -264,10 +280,12 @@
     <div class="eval-row">
       <Icon name="gauge" size={14} />
       <span class="el">Evaluate</span>
+      {#if !server}
       <select aria-label="Server to evaluate" bind:value={evalServerId}>
         {#if servers.length === 0}<option value="">No servers</option>{/if}
         {#each servers as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
       </select>
+      {/if}
       <input dir="ltr" aria-label="Tool name to evaluate" bind:value={evalTool} placeholder="tool name" class="mono" />
       <button
         class="btn small"
@@ -278,7 +296,8 @@
         {evaluating ? '…' : 'Preview decision'}
       </button>
       {#if evalResult}
-        <McpPill kind="decision" value={evalResult.policy_decision === 'allow' ? 'allowed' : evalResult.policy_decision} />
+        {@const verdict = evalResult.final_decision ?? evalResult.policy_decision}
+        <McpPill kind="decision" value={verdict === 'allow' ? 'allowed' : verdict} />
         <McpPill kind="risk" value={evalResult.risk_label} small />
         <McpPill kind="injection" value={evalResult.injection_risk} small />
         {#if evalResult.reason}<span class="reason">{evalResult.reason}</span>{/if}
@@ -303,7 +322,7 @@
   {#if removedNotice}
     <Notice title="Rule deleted" ondismiss={() => (removedNotice = false)}>The rule you were editing was deleted elsewhere.</Notice>
   {/if}
-  <LoadState what="policies" {loading} error={loadError} empty={policies.length === 0} onretry={() => void load()}>
+  <LoadState what="policies" {loading} error={loadError} empty={visible.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}
       <EmptyState icon="split" title="No policy rules yet" body="Without rules, calls fall through to allowlists and per-tool permission." actionLabel="Create a policy" onaction={openNew} />
     {/snippet}
@@ -317,7 +336,7 @@
         <span>On</span>
         <span></span>
       </div>
-      {#each policies as p (p.id)}
+      {#each visible as p (p.id)}
         <div class="prow">
           <div class="pname">
             <span class="nm">{p.name}</span>
@@ -345,7 +364,8 @@
     {wsId}
     policy={editing}
     onclose={() => (formOpen = false)}
-    onsaved={() => void load()}
+    {server}
+    onsaved={() => { onsaved?.(); void load(); }}
   />
 {/if}
 

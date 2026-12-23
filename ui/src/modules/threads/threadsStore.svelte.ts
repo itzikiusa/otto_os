@@ -69,7 +69,7 @@ class ThreadsStore {
   /** Bumped to bring Thread details' "Agents & tasks" into view. */
   agentsTasksReveal = $state(0);
   showAgentsTasks(): void {
-    this.setInspectorOpen(true);
+    this.setInspectorTab('tasks');
     this.agentsTasksReveal += 1;
   }
   collapseNav = $state(true);
@@ -140,7 +140,7 @@ class ThreadsStore {
       p.inspectorTab === 'changes' ||
       p.inspectorTab === 'side' ||
       p.inspectorTab === 'pr' ||
-      p.inspectorTab === 'browser' || p.inspectorTab === 'connections'
+      p.inspectorTab === 'browser' || p.inspectorTab === 'connections' || p.inspectorTab === 'tasks' || p.inspectorTab === 'more'
     ) {
       this.inspectorTab = p.inspectorTab;
     }
@@ -537,7 +537,6 @@ class ThreadsStore {
     if (question.trim()) this.sideAsk = { mainId, question: question.trim() };
     this.inspectorTab = 'side';
     this.setInspectorOpen(true);
-    threadsChrome.addSurface('side');
     this.save();
   }
 
@@ -633,7 +632,6 @@ class ThreadsStore {
       } else {
         this.inspectorTab = tab;
         this.setInspectorOpen(true);
-        threadsChrome.addSurface(tab);
       }
     } else {
       this.setInspectorOpen(!this.inspectorVisible);
@@ -641,10 +639,12 @@ class ThreadsStore {
     this.save();
   }
 
+  /** Out of one of the panel's More views, back to their list. */
+  leaveInspectorTab(tab: ThreadsInspectorTab): void { if (this.inspectorTab === tab) this.inspectorTab = 'more'; }
+
   setInspectorTab(tab: ThreadsInspectorTab): void {
     this.inspectorTab = tab;
     this.setInspectorOpen(true);
-    threadsChrome.addSurface(tab);
     this.save();
   }
 
@@ -679,7 +679,6 @@ class ThreadsStore {
     };
     this.inspectorTab = 'files';
     this.setInspectorOpen(true);
-    threadsChrome.addSurface('files');
     this.save();
   }
 

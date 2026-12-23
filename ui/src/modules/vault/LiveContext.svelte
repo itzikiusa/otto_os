@@ -81,7 +81,10 @@
   import { matchByName, matchRepos, norm, workloadRouteKind, type EntityHints } from './structuredNote';
   import { monitorPath, resourcesPath } from '../../lib/k8s/viewState';
 
-  let { hints, wsId }: { hints: EntityHints; wsId: string } = $props();
+  // `quiet` (the reading view): nothing at all until something matches, then one
+  // line that opens the cards. The full card shows every state.
+  let { hints, wsId, quiet = false }: { hints: EntityHints; wsId: string; quiet?: boolean } = $props();
+  let expanded = $state(false);
 
   interface WorkloadHit { cluster: K8sMonitorOverviewRow['cluster']; row: K8sMonitorWorkloadRow }
   interface RepoHit { repo: RepoDirectoryEntry; status: RepoStatusResp | null; prs: number | null }
@@ -267,6 +270,10 @@
   const key = $derived(`${wsId}|${JSON.stringify(hints)}`);
   $effect(() => {
     void key;
+    expanded = false;
+  });
+  $effect(() => {
+    void key;
     if (!visible) return;
     untrack(() => void load());
   });
@@ -275,6 +282,16 @@
   const total = $derived(
     ctx ? ctx.workloads.length + ctx.repos.length + ctx.connections.length + ctx.collections.length + ctx.dashboards.length : 0,
   );
+
+  const line = $derived(ctx ? [
+    ...(ctx.workloads.length ? [plural(ctx.workloads.length, 'workload')] : []),
+    ...(ctx.repos.length ? [plural(ctx.repos.length, 'repository', 'repositories')] : []),
+    ...(ctx.connections.length ? [plural(ctx.connections.length, 'connection')] : []),
+    ...(ctx.collections.length ? [plural(ctx.collections.length, 'API collection')] : []),
+    ...(ctx.dashboards.length ? [plural(ctx.dashboards.length, 'dashboard')] : []),
+    ...(ctx.failed.length ? [`couldn’t read ${ctx.failed.join(', ')}`] : []),
+  ].join(' · ') : '');
+  const unwell = $derived((ctx?.workloads ?? []).filter((h) => health(h.row) !== 'ok').length);
 
   function health(r: K8sMonitorWorkloadRow): 'ok' | 'warn' | 'bad' {
     if (r.pods > 0 && r.ready === 0) return 'bad';
@@ -296,10 +313,20 @@
   }
 </script>
 
-<section class="live" aria-label="Live context" aria-busy={loading} bind:this={host} data-testid="vault-live-context">
+<section class="live" class:bare={quiet && !expanded} aria-label="Live context" aria-busy={loading} bind:this={host} data-testid="vault-live-context">
+  {#if quiet && !expanded}
+    {#if line}
+      <button type="button" class="line" aria-expanded="false" onclick={() => (expanded = true)}>
+        <Icon name="radar" size={13} /><span class="line-name">Live context</span><span class="line-text">{line}</span>
+        {#if unwell}<Badge tone="warn" label={`${unwell} not healthy`} />{/if}
+        <Icon name="chevronRight" size={12} />
+      </button>
+    {/if}
+  {:else}
   <h4>
     <Icon name="radar" size={13} /> Live context
-    {#if updatedAt && !loading}<span class="updated">Updated {rel(updatedAt)}</span>{/if}
+    {#if quiet}<button type="button" class="hide" onclick={() => (expanded = false)}>Hide</button>{/if}
+    {#if updatedAt && !loading}<span class="updated">Updated {rel(updatedAt, { long: true })}</span>{/if}
     {#if ctx || loading}
       <button type="button" class="refresh" title="Refresh live context" aria-label="Refresh live context" disabled={loading} onclick={refresh}>
         {#if loading}<span class="spinner lc-spin" role="img" aria-label="Refreshing live context"></span>{:else}<Icon name="refresh" size={12} />{/if}
@@ -390,10 +417,20 @@
       {/each}
     </div>
   {/if}
+  {/if}
 </section>
 
 <style>
-  .live { margin-block-start: 12px; }
+  .live { margin-block-end: 18px; font-size: var(--fs-s); }
+  .live.bare { margin: 0; }
+  .line {
+    display: flex; align-items: center; gap: 8px; margin-block-end: 18px; inline-size: 100%; min-block-size: 30px; padding-inline: 10px;
+    border: 0; border-radius: var(--radius-m); background: var(--field-fill); color: var(--text-dim); font: inherit; text-align: start; cursor: pointer;
+  }
+  .line:hover { background: var(--hover); }
+  .line-name { flex: none; font-weight: 500; color: var(--text); }
+  .line-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hide { padding: 0; border: 0; background: none; color: var(--accent-text); font: inherit; font-weight: 400; text-transform: none; letter-spacing: normal; cursor: pointer; }
   h4 {
     display: flex;
     align-items: center;
@@ -438,6 +475,9 @@
   .head { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .t { font-weight: 600; font-size: var(--fs-s); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
   .sub { font-size: var(--fs-xs); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (pointer: coarse), (max-width: 640px) {
+    .line, .hide { min-block-size: var(--hit-min); }
+  }
   .stats { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: var(--fs-xs); color: var(--text-dim); }
   .warnText { color: var(--warning); }
   .acts { display: flex; flex-wrap: wrap; gap: 6px; margin-block-start: 2px; }

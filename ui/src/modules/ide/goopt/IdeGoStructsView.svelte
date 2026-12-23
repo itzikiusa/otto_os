@@ -106,7 +106,7 @@
   .gs-sum { margin: 0; padding: 6px 10px; font-size: var(--fs-xs); color: var(--text-dim); }
   .gs-row { display: flex; align-items: center; gap: 8px; inline-size: 100%; padding-inline: 10px; border: 0; background: transparent; color: var(--text); font-size: var(--fs-xs); text-align: start; cursor: pointer; }
   .gs-row:hover { background: var(--hover); }
-  .gs-row.sel { background: var(--accent-soft); }
+  .gs-row.sel { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .gs-name { font-weight: 600; flex-shrink: 0; }
   .gs-file { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
   .gs-save { flex-shrink: 0; font-variant-numeric: tabular-nums; color: var(--success); }

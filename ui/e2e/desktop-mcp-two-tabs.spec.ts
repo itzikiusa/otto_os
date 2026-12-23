@@ -1,7 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { apiCtx, seedWorkspace } from './seed';
+import { openEveryTool } from './mcp-catalog-fixture';
 import { taskEvidence, taskTheme } from './task-evidence';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openThreadPanel } from './helpers';
 
 test.use({ serviceWorkers: 'block' });
 
@@ -53,11 +54,7 @@ function makeGovernedServer(id: string, workspaceId: string, name: string) {
 async function openMcpSheet(page: Page, url: string, threadId: string) {
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   await expect(page.getByTestId('runtime-thread-' + threadId)).toBeVisible({ timeout: 25_000 });
-  const details = page.getByTestId('details-mcp').first();
-  const toggle = page.getByTestId('open-side-panel');
-  await expect(details.or(toggle).first()).toBeVisible();
-  if (!(await details.isVisible())) await toggle.click();
-  await details.click();
+  await (await openThreadPanel(page, 'more')).getByTestId('details-mcp').click();
   const sheet = page.getByRole('dialog', { name: 'MCP servers', exact: true });
   await expect(sheet).toBeVisible();
   return sheet;
@@ -589,8 +586,10 @@ test('Two simultaneous MCP Control Plane tabs (?win=) keep workspace tool lists 
     const panelA = tabA.getByTestId('mcp-sessions-panel');
     const panelB = tabB.getByTestId('mcp-sessions-panel');
 
-    await expect(tabA.getByTestId('page-header')).toContainText('Project Harbor', { timeout: 20_000 });
-    await expect(tabB.getByTestId('page-header')).toContainText('Project Summit', { timeout: 20_000 });
+    await expect(tabA.getByTestId('mcp-every-tool')).toContainText('Give sessions in Project Harbor', { timeout: 20_000 });
+    await expect(tabB.getByTestId('mcp-every-tool')).toContainText('Give sessions in Project Summit', { timeout: 20_000 });
+    await openEveryTool(tabA, 'seen');
+    await openEveryTool(tabB, 'seen');
 
     // Tab A: built-in tools not attached + gateway tool list unavailable (503).
     await expect(tabA.getByTestId('mcp-builtin-tools')).toContainText('Built-in tools: not attached');
@@ -622,13 +621,13 @@ test('Two simultaneous MCP Control Plane tabs (?win=) keep workspace tool lists 
 
     // Reload Tab A and confirm it stays pinned to Project Harbor (no workspace bleed from Tab B).
     await tabA.reload();
-    await expect(tabA.getByTestId('page-header')).toContainText('Project Harbor', { timeout: 20_000 });
+    await expect(tabA.getByTestId('mcp-every-tool')).toContainText('Give sessions in Project Harbor', { timeout: 20_000 });
     await expect(tabA.getByTestId('mcp-builtin-tools')).toContainText('Built-in tools: not attached');
     await expect(panelA).toContainText('Gateway tools from governed external servers: 1');
     await expect(panelA).toContainText('harbor.read_manifest');
 
     // Tab B remains completely independent on Project Summit.
-    await expect(tabB.getByTestId('page-header')).toContainText('Project Summit');
+    await expect(tabB.getByTestId('mcp-every-tool')).toContainText('Give sessions in Project Summit');
     await expect(tabB.getByTestId('mcp-builtin-tools')).toContainText('Built-in tools: attached');
     await expect(panelB).toContainText('Gateway tools from governed external servers: 2');
     await expect(panelB).toContainText('summit.list_dashboards');

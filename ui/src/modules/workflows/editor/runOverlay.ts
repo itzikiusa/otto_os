@@ -5,7 +5,7 @@
 // page's (runs/runWords.ts), so a step reads the same in both places.
 import type { IconName } from '../../../lib/components/Icon.svelte';
 import type { ActiveWorkflowRun, NodeRunState, NodeStatus, WorkflowGraph, WorkflowRun } from '../../../lib/api/types';
-import { elapsed } from '../../../lib/statusWords.ts';
+import { roughSpan } from '../runs/runTime.ts';
 import { fallbackState, runWord, stepDuration, stepWord, type StepGlyph } from '../runs/runWords.ts';
 
 export type OverlayTone = '' | 'success' | 'warning' | 'danger';
@@ -46,7 +46,7 @@ export function nodeOverlay(n: NodeRunState, opts: { now: number; kind?: string;
   const needsYou = running && (n.phase === 'needs_you' || opts.approvalNodeId === n.node_id);
   const started = n.started_at ? Date.parse(n.started_at) : NaN;
   const time = n.duration_ms != null && !running ? stepDuration(n.duration_ms)
-    : running && Number.isFinite(started) && opts.now >= started ? elapsed(opts.now - started) : '';
+    : running && Number.isFinite(started) && opts.now >= started ? roughSpan(opts.now - started) : '';
   const line = running
     ? (n.phase === 'waiting' ? (n.wait?.text ?? '') : needsYou ? (n.attention?.text ?? 'Waiting for your approval') : activityLine(n))
     : n.status === 'error' ? firstLine(n.brief) || firstLine(n.error) : firstLine(n.brief);
@@ -92,7 +92,7 @@ export function initialOverlayRun(
   return live[0]?.run_id ?? null;
 }
 
-/** A run picker row: "Failed · 3h ago" (the caller passes `ago`). */
+/** A run picker row: "Failed · 3 h ago" (the caller passes `ago`). */
 export function runPickLabel(r: Pick<WorkflowRun, 'status' | 'overview' | 'started_at'>, now: number, ago: (iso: string) => string): string {
   const { word } = runBannerWord({ ...r, waiting_approval: false }, now);
   return `${word.replace(/(\s·)?\s+\d.*$/, '')} · started ${ago(r.started_at)}`;

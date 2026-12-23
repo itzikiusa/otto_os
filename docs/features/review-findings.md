@@ -170,7 +170,9 @@ of `critical`/`high` severity. The Review panel's merge-readiness banner (see
 
 `FindingsBoard.svelte` mounts inside both the PR **ReviewPanel** and the
 **LocalReviewPanel** for a completed review (`reviewId` + `workspaceId`). It loads
-`GET /reviews/{id}/findings` and renders one expandable card per finding:
+`GET /reviews/{id}/findings` and renders one expandable card per finding. On the local **Review** tab the board
+is the only list: each finding appears once, and **Send to agent** hands the
+selected findings (or every open one) to a new session.
 
 - **Header chips** — severity chip (red for `critical`/`high`), the workflow
   `status` chip, a `regressed` chip when applicable, a `needs approval` chip when
@@ -181,8 +183,9 @@ of `critical`/`high` severity. The Review panel's merge-readiness banner (see
   `jira_key` (linked to `jira_url` when present).
 - **Expanded detail** — the `evidence`, `agent_reasoning_summary`, and
   `suggested_fix` blocks, then the **Timeline** (the `FindingEvent` list, fetched
-  via `GET /findings/{id}`), then the **action bar** (§6).
-- **Filters + counts** — pill filters by `status` (the 6 values) and `severity`
+  via `GET /findings/{id}`).
+- **Actions** (§6) — on every card, expanded or not.
+- **Filters + counts** — **Filter** shows pill filters by `status` (the 6 values) and `severity`
   (the 5 values), each with a live count; a header count and a **Proof Pack**
   button (§7).
 
@@ -191,25 +194,26 @@ under *this* review changes, and once after the event socket was down.
 
 ---
 
-## 6. The 7 action buttons (+ overflow)
+## 6. The 7 actions (+ dispositions)
 
-`FindingActions.svelte` renders the per-finding action bar. Each button is
+`FindingActions.svelte` renders the per-finding action bar: **Dismiss** and **Fix
+with agent** inline (**Verify resolved** takes its place once there is nothing
+left to fix), everything else in the ⋯ menu. Each action is
 **disabled per the legal status transition** (mirroring `can_transition`), and
 agent-backed actions return `{finding, session_id?}` so the spawned session is
-openable in **Agents**. The seven headline buttons:
+openable in **Agents**. The seven actions:
 
-| Button | Endpoint | Effect | Enabled when |
+| Action | Endpoint | Effect | Enabled when |
 |---|---|---|---|
-| **Ask agent to fix** | `POST /findings/{id}/fix` | `open\|accepted → accepted`, spawns a fix agent in a worktree; async stamps `fixed` on commit (sets `fix_session_id`) | `status ∈ {open, accepted}` |
+| **Fix with agent** | `POST /findings/{id}/fix` | `open\|accepted → accepted`, spawns a fix agent in a worktree; async stamps `fixed` on commit (sets `fix_session_id`) | `status ∈ {open, accepted}` |
 | **Verify resolved** | `POST /findings/{id}/verify` | spawns a verify agent and runs the finding's `linked_test` (Rust/cargo) in the fix worktree; passes only if ≥1 test ran and passed → `accepted\|fixed\|verified → verified`. No linked test / 0 tests run / non-Rust test = "Not verified" with the reason (`note`) | `status ∈ {accepted, fixed, verified}` |
-| **Convert to Jira** | `POST /findings/{id}/jira` | creates a Jira issue, stores `jira_key`/`jira_url` (inline project-key input) | `jira_key` not set |
-| **Mark false positive** | `POST /findings/{id}/false-positive` | `→ false_positive` | `status ∈ {open, accepted, fixed, verified}` |
+| **Convert to issue…** | `POST /findings/{id}/jira` | creates a Jira issue, stores `jira_key`/`jira_url` (inline project-key input) | `jira_key` not set |
+| **Dismiss** (asks for a reason) | `POST /findings/{id}/false-positive` | `→ false_positive` | `status ∈ {open, accepted, fixed, verified}` |
 | **Require human approval** | `POST /findings/{id}/require-approval` | sets the human-approval gate; **status unchanged** | gate not already set |
-| **Add to repo rule** | `POST /findings/{id}/repo-rule` | generalizes the finding into a durable **repo rule** (Context Engine), links `repo_rule_id` | `repo_rule_id` not set |
+| **Add to repo rules** | `POST /findings/{id}/repo-rule` | generalizes the finding into a durable **repo rule** (Context Engine), links `repo_rule_id` | `repo_rule_id` not set |
 | **Add regression test** | `POST /findings/{id}/regression-test` | spawns an agent to add a guard test; sets `linked_test` | `linked_test` not set |
 
-An **overflow menu** (`⋯`) holds the disposition moves that don't need a dedicated
-button:
+The **⋯ menu** also holds the other disposition moves:
 
 - **Accept** → `POST /findings/{id}/accept` (`open → accepted`).
 - **Waive** → `POST /findings/{id}/waive` `{reason?}` (`→ waived`); enabled for
@@ -416,8 +420,8 @@ Tables created/changed:
 
 | Symptom | Likely cause / fix |
 |---|---|
-| "Ask agent to fix" is disabled | Only legal from `open`/`accepted`. **Accept** (overflow) an `open` finding first, or it's already `fixed`/`verified`. |
-| "Verify resolved" disabled | Only from `accepted`/`fixed`/`verified`. Fix or accept it first. |
+| "Fix with agent" is missing or disabled | Only legal from `open`/`accepted`. **Accept** (overflow) an `open` finding first, or it's already `fixed`/`verified`. |
+| "Verify resolved" is missing or disabled | Only from `accepted`/`fixed`/`verified`. Fix or accept it first. |
 | A closed finding shows a `regressed` chip | It reappeared in a later review run after being `resolved`/`declined`; the engine flipped `state` to `regressed`. Re-triage it. |
 | `seen ×N` keeps climbing but status won't change | Re-detection bumps `occurrence_count` and **never resets your `status`** by design — your triage is sticky across re-reviews. |
 | "Convert to Jira" → 400 `invalid` | No Jira account is configured. Connect one under Settings → Issue Accounts ([`./jira-confluence.md`](./jira-confluence.md)). |

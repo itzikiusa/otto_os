@@ -2,13 +2,15 @@
   import { rowMenu } from '../lib/rowMenu';
   import { newScratchSession } from './workspaceActions';
   // Expanded 240px navigator: workspace switcher, quick jump, pinned Now block,
-  // foldable macOS source-list sections, and one footer row.
-  import { navBadge, type NavBadge } from '../lib/navBadge';
+  // Favorites, the other sections (one line each until opened), and one footer row.
+  import { foldedFact, navFact, type NavFact } from '../lib/navFact';
+  import NavFactMark from './NavFactMark.svelte';
+  import { SidebarDrag } from './sidebarDrag.svelte';
+  import { sectionStartsOpen } from '../lib/sidebarMore';
   import Badge from '../lib/components/Badge.svelte';
   import NavWorkspace from './NavWorkspace.svelte';
   import NavNowSlot from './NavNowSlot.svelte';
   import NavFoot from './NavFoot.svelte';
-  import SidebarMore from './SidebarMore.svelte';
   import { navUsage } from '../lib/stores/navUsage.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import NotificationBell from './NotificationBell.svelte';
@@ -97,36 +99,46 @@
 
   const activeId = $derived(activeNavId(router.parts));
   const isActive = (id: string): boolean => activeId === id;
-  const split = $derived(ui.sidebarEditMode ? { sections, more: [] } : navUsage.split(sections));
+  type DrawnSection = SidebarSection & { rest: SidebarModule[] };
+  // Each section with the pages not used lately apart (lib/sidebarMore.ts).
+  const drawn = $derived<DrawnSection[]>(ui.sidebarEditMode ? sections.map((s) => ({ ...s, rest: [] })) : navUsage.fold(sections));
+  /** Favorites on top: the other sections stand under "Everything else". */
+  const pinsOnTop = $derived(favIds.length > 0);
   const activeGroup = $derived.by(() => {
-    if (split.more.some((m) => m.id === activeId)) return null;
     if (favSet.has(activeId) && resolved.some((m) => m.id === activeId)) return FAVORITES_ID;
     return resolved.find((m) => m.id === activeId)?.group ?? null;
   });
+  /** The page on screen is one that folds inside its section. */
+  const activeInRest = $derived(drawn.some((s) => s.group.id === activeGroup && s.rest.some((m) => m.id === activeId)));
+  const names = (mods: SidebarModule[]): string => mods.map((m) => m.label.replace(/ \(Beta\)$/, '')).join(', ');
 
-  function groupBadge(sec: SidebarSection): NavBadge | null {
-    let needs = 0;
-    let working = 0;
-    for (const m of sec.modules) {
-      const b = navBadge(m.id);
-      if (b?.tone === 'needs') needs += b.count;
-      else if (b) working += b.count;
-    }
-    if (needs > 0) return { count: needs, tone: 'needs', title: `${needs} waiting on you`, spoken: `, ${needs} waiting on you` };
-    return working > 0 ? { count: working, tone: 'working', title: `${working} running`, spoken: `, ${working} running` } : null;
-  }
-
-  function rowTitle(m: SidebarModule, b: NavBadge | null): string {
+  function rowTitle(m: SidebarModule, b: NavFact | null): string {
     return `${m.label}${b ? ` · ${b.title}` : ''}${sidePane.supported ? ` — ${SPLIT_HINT}` : ''}`;
   }
 
   // ── Section fold state ──────────────────────────────────────────────────
   $effect(() => {
     const g = activeGroup;
-    if (g) untrack(() => ui.setSidebarGroupCollapsed(g, false));
+    const inRest = activeInRest;
+    if (g) untrack(() => {
+      ui.setSidebarGroupCollapsed(g, false);
+      if (inRest && !pinsOnTop) navUsage.setMore(g, true);
+    });
   });
   const sectionPinned = (sec: SidebarSection): boolean => ui.sidebarEditMode || sec.group.id === activeGroup;
-  const sectionOpen = (sec: SidebarSection): boolean => sectionPinned(sec) || !ui.sidebarCollapsedGroups.includes(sec.group.id);
+  function sectionOpen(sec: DrawnSection): boolean {
+    if (sectionPinned(sec)) return true;
+    const id = sec.group.id;
+    if (id === FAVORITES_ID) return !ui.sidebarCollapsedGroups.includes(id);
+    return sectionStartsOpen({ id, shown: sec.modules.length, favorites: pinsOnTop, collapsed: ui.sidebarCollapsedGroups, opened: ui.sidebarOpenedGroups });
+  }
+  /** The unused pages keep a line of their own inside an open section, except
+   *  under Favorites or where nothing else is in it: opening it shows them all. */
+  const restFolds = (sec: DrawnSection): boolean => !pinsOnTop && sec.modules.length > 0 && sec.rest.length > 0;
+  function sectionRows(sec: DrawnSection): SidebarModule[] {
+    if (ui.sidebarEditMode || sec.group.id === FAVORITES_ID) return sec.modules;
+    return agentsLast(restFolds(sec) ? sec.modules : [...sec.modules, ...sec.rest]);
+  }
 
   // ── Scroll-aware edge masks + keep active row in view ───────────────────
   let scrollEl = $state<HTMLDivElement>();
@@ -165,85 +177,10 @@
   function showAllHidden(): void { for (const id of [...ui.sidebarHidden]) ui.toggleSidebarHidden(id); }
 
   // ── Reordering ─────────────────────────────────────────────────────────
-  let dragId = $state<string | null>(null);
-  let dragOverId = $state<string | null>(null);
-  let dropSide = $state<'before' | 'after'>('before');
-  let favEmptyOver = $state(false);
-
-  function canDrop(from: string | null, to: string): boolean {
-    if (!from || from === to) return false;
-    if (isFav(to)) return true;
-    return !isFav(from) && sameGroup(from, to);
-  }
-  function onDragStart(e: DragEvent, id: string): void {
-    dragId = id;
-    e.dataTransfer?.setData('text/plain', id);
-    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
-  }
-  function onDragOver(e: DragEvent, id: string): void {
-    if (!canDrop(dragId, id)) return;
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    dragOverId = id;
-    dropSide = dropSideFor(dragId!, id);
-  }
-  function onDragLeave(id: string): void {
-    if (dragOverId === id) dragOverId = null;
-  }
-  function onDrop(e: DragEvent, id: string): void {
-    e.preventDefault();
-    const from = dragId;
-    dragId = null;
-    dragOverId = null;
-    if (!from || !canDrop(from, id)) return;
-    if (isFav(id)) {
-      if (isFav(from)) {
-        const next = reorderAmong(ui.sidebarFavorites, from, id);
-        if (next) ui.setSidebarFavorites(next);
-      } else ui.addSidebarFavorite(from, id);
-    } else ui.reorderSidebar(resolved.map((m) => m.id), from, id);
-  }
-  function onFavEmptyDragOver(e: DragEvent): void {
-    if (!dragId) return;
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    favEmptyOver = true;
-  }
-  function onFavEmptyDrop(e: DragEvent): void {
-    e.preventDefault();
-    const from = dragId;
-    dragId = null;
-    dragOverId = null;
-    favEmptyOver = false;
-    if (from) ui.addSidebarFavorite(from);
-  }
-  function onDragEnd(): void {
-    dragId = null;
-    dragOverId = null;
-    favEmptyOver = false;
-  }
-  function dropSideFor(from: string, to: string): 'before' | 'after' {
-    const list = isFav(to) ? favIds : resolved.map((m) => m.id);
-    const a = list.indexOf(from);
-    return a >= 0 && a < list.indexOf(to) ? 'after' : 'before';
-  }
-  function favRowProps(id: string): Record<string, unknown> {
-    if (ui.sidebarEditMode || viewport.isPhone || !isFav(id)) return {};
-    return {
-      draggable: true,
-      'aria-keyshortcuts': 'Alt+ArrowUp Alt+ArrowDown',
-      ondragstart: (e: DragEvent) => onDragStart(e, id),
-      ondragover: (e: DragEvent) => onDragOver(e, id),
-      ondragleave: () => onDragLeave(id),
-      ondrop: (e: DragEvent) => onDrop(e, id),
-      ondragend: onDragEnd,
-      onkeydown: (e: KeyboardEvent) => {
-        if (!e.altKey || e.metaKey || e.ctrlKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
-        e.preventDefault();
-        moveFavorite(id, e.key === 'ArrowUp' ? -1 : 1, `[data-nav-id="${CSS.escape(id)}"]`);
-      },
-    };
-  }
+  const drag = new SidebarDrag(() => ({ favorites: favIds, modules: resolved }));
+  /** Any row drags outside Customize too; a phone scrolls instead. */
+  const rowProps = (id: string): Record<string, unknown> =>
+    ui.sidebarEditMode || viewport.isPhone ? {} : drag.rowProps(id, () => refocus(`[data-nav-id="${CSS.escape(id)}"]`));
 
   function refocus(selector: string, fallback?: string): void {
     const root = scrollEl;
@@ -266,19 +203,13 @@
     refocus(moveBtn(m.label, delta < 0 ? 'up' : 'down'), moveBtn(m.label, delta < 0 ? 'down' : 'up'));
   }
   function toggleFavorite(id: string): void {
-    ui.toggleSidebarFavorite(id);
+    navUsage.toggleFavorite(id);
     refocus(`[data-testid="sidebar-fav-${CSS.escape(id)}"]`);
   }
   function moveFavorite(id: string, delta: -1 | 1, focusSel?: string, fallback?: string): void {
-    const next = moveAmong(ui.sidebarFavorites, id, delta, isFav);
-    if (next) ui.setSidebarFavorites(next);
+    drag.moveFavorite(id, delta);
     if (focusSel) refocus(focusSel, fallback);
   }
-  function sameGroup(a: string | null, b: string): boolean {
-    const ga = resolved.find((m) => m.id === a)?.group;
-    return ga != null && ga === resolved.find((m) => m.id === b)?.group;
-  }
-
   // ── Sections: order ─────────────────────────────────────────────────────
   const movableSections = $derived(sections.filter((s) => s.group.id !== FAVORITES_ID).map((s) => s.group.id as string));
   function canMoveSection(id: string, delta: -1 | 1): boolean {
@@ -318,6 +249,19 @@
     const next = reorderAmong(resolveGroupOrder(ui.sidebarGroupOrder).map((g) => g.id as string), from, id);
     if (next) ui.setSidebarGroupOrder(next);
   }
+  const area = (id: string): 'favorites' | 'rest' => (id === FAVORITES_ID ? 'favorites' : 'rest');
+  function onSectionOver(e: DragEvent, id: string): void {
+    if (secDragId) onSecDragOver(e, id);
+    else drag.zoneOver(e, area(id), id);
+  }
+  function onSectionDrop(e: DragEvent, id: string): void {
+    if (secDragId) onSecDrop(e, id);
+    else drag.zoneDrop(e, area(id));
+  }
+  function onSectionLeave(id: string): void {
+    if (secDragOverId === id) secDragOverId = null;
+    drag.zoneLeave(id);
+  }
   function onSecDragEnd(): void {
     secDragId = null;
     secDragOverId = null;
@@ -326,7 +270,7 @@
   // ── Context menus ───────────────────────────────────────────────────────
   function favoriteMenuItems(m: SidebarModule): MenuItem[] {
     if (!isFav(m.id)) {
-      return [{ label: 'Add to Favorites', icon: 'star', action: () => ui.addSidebarFavorite(m.id) }];
+      return [{ label: 'Add to Favorites', icon: 'star', action: () => navUsage.addFavorite(m.id) }];
     }
     const i = favIds.indexOf(m.id);
     return [
@@ -348,7 +292,7 @@
     const home: MenuItem = { label: `Open ${m.label} main page`, icon: 'home', action: () => router.go(moduleHome(m.id)) };
     ctxMenu.show(e, [home, { separator: true }, ...splitItems(m), ...favoriteMenuItems(m), { separator: true }, customizeItem()]);
   }
-  function sectionMenu(e: MouseEvent, sec: SidebarSection): void {
+  function sectionMenu(e: MouseEvent, sec: DrawnSection): void {
     const id = sec.group.id;
     const open = sectionOpen(sec);
     const items: MenuItem[] = [
@@ -356,7 +300,7 @@
         label: open ? 'Collapse section' : 'Expand section',
         icon: open ? 'chevronRight' : 'chevronDown',
         disabled: sectionPinned(sec),
-        action: () => ui.toggleSidebarGroup(id),
+        action: () => navUsage.setSection(id, !open),
       },
     ];
     if (id !== FAVORITES_ID) {
@@ -457,27 +401,38 @@
             </div>
           {/if}
         </div>
-        {#if favIds.length === 0}
-          <div
-            role="presentation"
-            class="fav-drop-empty"
-            class:over={favEmptyOver}
-            ondragover={onFavEmptyDragOver}
-            ondragleave={() => (favEmptyOver = false)}
-            ondrop={onFavEmptyDrop}
-          >
-            <Icon name="star" size={12} />
-            <span>Drop here or star a row to pin to Favorites</span>
-          </div>
-        {/if}
+      {/if}
+      {#if favIds.length === 0 && (ui.sidebarEditMode || drag.live)}
+        <div
+          role="presentation"
+          class="fav-drop-empty"
+          class:over={drag.zone === FAVORITES_ID}
+          ondragover={(e) => drag.zoneOver(e, 'favorites', FAVORITES_ID)}
+          ondragleave={() => drag.zoneLeave(FAVORITES_ID)}
+          ondrop={(e) => drag.zoneDrop(e, 'favorites')}
+          data-testid="sidebar-fav-drop"
+        >
+          <Icon name="star" size={12} />
+          <span>{ui.sidebarEditMode ? 'Drop here or star a row to pin to Favorites' : 'Drop here to keep it in Favorites'}</span>
+        </div>
       {/if}
 
-      {#each split.sections as sec (sec.group.id)}
+      {#each drawn as sec, si (sec.group.id)}
         {@const open = sectionOpen(sec)}
         {@const pinned = sectionPinned(sec)}
         {@const fav = sec.group.id === FAVORITES_ID}
         {@const secMovable = ui.sidebarEditMode && !fav}
-        {@const gBadge = !open ? groupBadge(sec) : null}
+        {#if si === 1 && pinsOnTop && !ui.sidebarEditMode}
+          <div
+            role="presentation"
+            class="rest-head"
+            class:drop-zone={drag.zone === 'rest'}
+            ondragover={(e) => drag.zoneOver(e, 'rest', 'rest')}
+            ondragleave={() => drag.zoneLeave('rest')}
+            ondrop={(e) => drag.zoneDrop(e, 'rest')}
+            data-testid="sidebar-everything-else"
+          >Everything else</div>
+        {/if}
         <div
           class="nav-group"
           class:favorites={fav}
@@ -488,9 +443,10 @@
           aria-label={sec.group.label}
           data-testid={`sidebar-group-${sec.group.id}`}
           data-open={open}
-          ondragover={secMovable ? (e) => onSecDragOver(e, sec.group.id) : undefined}
-          ondragleave={secMovable ? () => { if (secDragOverId === sec.group.id) secDragOverId = null; } : undefined}
-          ondrop={secMovable ? (e) => onSecDrop(e, sec.group.id) : undefined}
+          class:drop-zone={drag.zone === sec.group.id}
+          ondragover={(e) => onSectionOver(e, sec.group.id)}
+          ondragleave={() => onSectionLeave(sec.group.id)}
+          ondrop={(e) => onSectionDrop(e, sec.group.id)}
         >
           <div
             role="presentation"
@@ -504,19 +460,21 @@
             {/if}
             <button type="button" use:rowMenu
               class="group-head"
+              class:fold-line={!fav}
               class:pinned
               aria-expanded={open}
-              onclick={() => !pinned && ui.toggleSidebarGroup(sec.group.id)}
+              onclick={() => !pinned && navUsage.setSection(sec.group.id, !open)}
               oncontextmenu={(e) => sectionMenu(e, sec)}
               title={pinned ? undefined : open ? `Hide ${sec.group.label}` : `Show ${sec.group.label}`}
               data-testid={`sidebar-group-head-${sec.group.id}`}
             >
+              {#if !fav && !ui.sidebarEditMode}{@render chevron(open)}{/if}
               <span class="group-label ssh-title">{sec.group.label}</span>
-              {#if fav}<span class="group-star" aria-hidden="true"><Icon name="star" size={12} /></span>{/if}
               {#if !open}
-                {#if gBadge}{@render badge(gBadge)}{:else}<span class="group-cnt ssh-count" aria-hidden="true">{sec.modules.length}</span>{/if}
+                {#if !fav}<span class="group-names ellipsis">{names(sectionRows(sec).concat(restFolds(sec) ? sec.rest : []))}</span>{/if}
+                <NavFactMark fact={foldedFact([...sec.modules, ...sec.rest].map((m) => m.id))} />
               {/if}
-              {#if !pinned}
+              {#if fav && !pinned}
                 <span class="group-chev reveal-on-hover"><Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} /></span>
               {/if}
             </button>
@@ -544,7 +502,7 @@
             {/if}
           </div>
           {#if open}
-            {#each ui.sidebarEditMode || fav ? sec.modules : agentsLast(sec.modules) as m, i (m.id)}
+            {#each sectionRows(sec) as m, i (m.id)}
               {#if ui.sidebarEditMode}
                 {@render editRow(m, i === 0, i === sec.modules.length - 1)}
               {:else if m.id === 'agents'}
@@ -553,14 +511,38 @@
                 {@render simpleRow(m)}
               {/if}
             {/each}
+            {#if restFolds(sec)}
+              {@const more = navUsage.more.includes(sec.group.id)}
+              <div data-testid={`sidebar-more-${sec.group.id}`}>
+                <button
+                  type="button"
+                  class="group-head fold-line"
+                  aria-expanded={more}
+                  onclick={() => navUsage.setMore(sec.group.id, !more)}
+                  title={more ? 'Show fewer' : `Show ${sec.rest.length} more in ${sec.group.label}`}
+                  data-testid={`sidebar-more-toggle-${sec.group.id}`}
+                >
+                  {@render chevron(more)}
+                  <span class="group-label ssh-title">More</span>
+                  {#if !more}
+                    <span class="group-names ellipsis">{names(sec.rest)}</span>
+                    <NavFactMark fact={foldedFact(sec.rest.map((m) => m.id))} />
+                  {/if}
+                </button>
+                {#if more}{#each sec.rest as m (m.id)}{@render simpleRow(m)}{/each}{/if}
+              </div>
+            {/if}
           {/if}
         </div>
       {/each}
-      <SidebarMore modules={split.more} row={simpleRow} active={activeId} />
     </div>
   </div>
   <NavFoot {extras} />
 </nav>
+{#snippet chevron(open: boolean)}
+  <span class="group-chev" aria-hidden="true"><Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} /></span>
+{/snippet}
+
 {#snippet sideMark(id: string)}
   {#if sidePane.active && sidePane.key === id}
     <span class="side-mark" role="img" title="Open in the side pane" aria-label="Open in the side pane" data-testid={`side-mark-${id}`}>
@@ -570,25 +552,25 @@
 {/snippet}
 
 {#snippet simpleRow(m: SidebarModule)}
-  {@const b = navBadge(m.id)}
+  {@const b = navFact(m.id)}
   <button type="button" use:rowMenu
     class="nav-item t-{m.group}"
     class:active={isActive(m.id)}
     aria-current={isActive(m.id) ? 'page' : undefined}
-    class:drop-before={dragOverId === m.id && dropSide === 'before'}
-    class:drop-after={dragOverId === m.id && dropSide === 'after'}
-    class:dragging={dragId === m.id}
+    class:drop-before={drag.overId === m.id && drag.side === 'before'}
+    class:drop-after={drag.overId === m.id && drag.side === 'after'}
+    class:dragging={drag.id === m.id}
     data-nav-id={m.id}
     aria-busy={navPending.id === m.id || undefined}
     title={rowTitle(m, b)}
     onclick={(e) => navClick(e, m.id, m.label)}
     oncontextmenu={(e) => moduleMenu(e, m)}
-    {...favRowProps(m.id)}
+    {...rowProps(m.id)}
   >
     <Icon name={m.icon} size={16} />
     {@render label(m)}
     {@render sideMark(m.id)}
-    {@render badge(b)}
+    <NavFactMark fact={b} />
   </button>
 {/snippet}
 
@@ -598,15 +580,15 @@
     role="presentation"
     class="edit-row reveal-host t-{m.group}"
     class:hidden-row={isHidden(m.id)}
-    class:dragging={dragId === m.id}
-    class:drop-before={dragOverId === m.id && dropSide === 'before'}
-    class:drop-after={dragOverId === m.id && dropSide === 'after'}
+    class:dragging={drag.id === m.id}
+    class:drop-before={drag.overId === m.id && drag.side === 'before'}
+    class:drop-after={drag.overId === m.id && drag.side === 'after'}
     draggable={true}
-    ondragstart={(e) => onDragStart(e, m.id)}
-    ondragover={(e) => onDragOver(e, m.id)}
-    ondragleave={() => onDragLeave(m.id)}
-    ondrop={(e) => onDrop(e, m.id)}
-    ondragend={onDragEnd}
+    ondragstart={(e) => drag.start(e, m.id)}
+    ondragover={(e) => drag.over(e, m.id)}
+    ondragleave={() => drag.leave(m.id)}
+    ondrop={(e) => drag.drop(e, m.id)}
+    ondragend={() => drag.end()}
     oncontextmenu={(e) => ctxMenu.show(e, favoriteMenuItems(m))}
     onkeydown={(e) => {
       if (!e.altKey || e.metaKey || e.ctrlKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
@@ -668,17 +650,6 @@
   </div>
 {/snippet}
 
-{#snippet badge(b: NavBadge | null)}
-  {#if b}
-    <span class="sr-only">{b.spoken}</span>
-    {#if b.tone === 'needs'}
-      <span class="bd needs" aria-hidden="true" title={b.title}>{b.count}</span>
-    {:else}
-      <span class="bd run" aria-hidden="true" title={b.title}><span class="spinner nav-ring"></span>{b.count}</span>
-    {/if}
-  {/if}
-{/snippet}
-
 {#snippet label(m: SidebarModule)}
   {#if m.label.endsWith(' (Beta)')}
     <span class="grow ellipsis">{m.label.slice(0, -7)}</span><span class="sr-only"> (</span><Badge variant="outline" label="Beta" /><span class="sr-only">)</span>
@@ -688,12 +659,12 @@
 {/snippet}
 
 {#snippet agentsBlock(m: SidebarModule)}
-  {@const b = navBadge('agents')}
+  {@const b = navFact('agents')}
   <div
     class="nav-item-row agents-row"
-    class:drop-before={dragOverId === m.id && dropSide === 'before'}
-    class:drop-after={dragOverId === m.id && dropSide === 'after'}
-    class:dragging={dragId === m.id}
+    class:drop-before={drag.overId === m.id && drag.side === 'before'}
+    class:drop-after={drag.overId === m.id && drag.side === 'after'}
+    class:dragging={drag.id === m.id}
   >
     <button type="button" use:rowMenu
       class="nav-item t-{m.group}"
@@ -713,26 +684,24 @@
         { separator: true },
         customizeItem(),
       ])}
-      {...favRowProps(m.id)}
+      {...rowProps(m.id)}
     >
       <Icon name="terminal" size={16} />
       <span class="grow ellipsis">Agents</span>
       {@render sideMark('agents')}
-      {@render badge(b)}
+      <NavFactMark fact={b} />
     </button>
   </div>
 {/snippet}
 
 <style>
   .navigator { --nav-label-inset: 10px; inline-size: 100%; max-inline-size: 100%; min-inline-size: 0; block-size: 100%; display: flex; flex-direction: column; border-inline-end: 1px solid var(--separator); position: relative; font-variant-numeric: tabular-nums; }
-  .nav-search, .nav-item, .group-head, .edit-row, .navigator :global(.ws-switch), .navigator :global(.sm-toggle), .navigator :global(.now-h), .navigator :global(.now-row), .navigator :global(.now-more), .navigator :global(.me) { display: flex; align-items: center; justify-content: flex-start; text-align: start; }
-  :is(.nav-search, .nav-item, .edit-row) > .grow, .group-label, .navigator :global(.ws-text), .navigator :global(.sm-label), .navigator :global(.me-t) { flex: 1; min-width: 0; text-align: start; }
+  .nav-search, .nav-item, .group-head, .edit-row, .navigator :global(.ws-switch), .navigator :global(.now-h), .navigator :global(.now-row), .navigator :global(.now-more), .navigator :global(.me) { display: flex; align-items: center; justify-content: flex-start; text-align: start; }
+  :is(.nav-search, .nav-item, .edit-row) > .grow, .group-label, .navigator :global(.ws-text), .navigator :global(.me-t) { flex: 1; min-width: 0; text-align: start; }
   .navigator :global(.ws-switch) { gap: var(--sp-3); block-size: 40px; margin-block-start: 6px; border: 1px solid var(--separator); border-radius: var(--radius-s); background: transparent; box-shadow: none; transition: background var(--dur-fast) var(--ease-out); }
   .navigator :global(.ws-switch:hover) { background: var(--hover); box-shadow: none; }
   .navigator :global(.ws-tile) { inline-size: var(--sp-8); block-size: var(--sp-8); border-radius: var(--radius-s); box-shadow: none; }
-  .navigator :global(.sm-toggle) { padding-inline-start: 10px; gap: 10px; }
   .navigator :global(.now-h) { padding-inline-start: var(--nav-label-inset); }
-  .navigator :global(.now-more) { padding-inline-start: calc(var(--nav-label-inset) - var(--sp-2)); }
   .navigator :global(.me) { padding-inline-start: var(--sp-2); }
   .navigator.snap-collapse { opacity: 0.72; }
   .rail-resize {
@@ -824,31 +793,16 @@
   .nav-item:hover { background: var(--hover); }
   .nav-item:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
   .nav-search > :global(svg) { flex-shrink: 0; color: var(--text-dim); }
+  /* The name before the fact's word: NavFactMark drops the word when both do not fit. */
+  .nav-item > .grow { flex: 1 1 auto; }
   .nav-item > :global(svg), .edit-row > :global(svg) { flex-shrink: 0; color: currentColor; }
   .t-work { --t: var(--tint-work); } .t-automate { --t: var(--tint-automate); } .t-build { --t: var(--tint-build); } .t-infra { --t: var(--tint-infra); } .t-insight { --t: var(--tint-insight); }
   .nav-item.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    box-shadow: none;
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
     font-weight: 600;
   }
   .side-mark { display: inline-flex; flex-shrink: 0; color: var(--text-dim); }
-  .bd {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    min-inline-size: 18px;
-    block-size: 18px;
-    padding-inline: 4px;
-    border-radius: 999px;
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    line-height: 1;
-  }
-  .bd.needs { background: var(--badge-needs-bg); color: var(--badge-needs-text); }
-  .bd.run { gap: 4px; min-inline-size: 0; padding-inline: 2px; color: var(--text-dim); font-weight: 500; }
   .navigator :global(.nav-ring) {
     --spinner-size: 12px;
     border-color: var(--run-track);
@@ -856,7 +810,17 @@
     animation-duration: 1.1s;
   }
   /* ── Sections (macOS source-list headers) ───────────────────────────── */
-  .nav-group + .nav-group { margin-block-start: 8px; }
+  .nav-group[data-open='true'] + .nav-group { margin-block-start: 8px; }
+  .rest-head {
+    margin-block-start: 12px;
+    padding-block: 6px;
+    padding-inline: var(--nav-label-inset) 6px;
+    border-radius: var(--radius-s);
+    color: var(--text-dim);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+  }
+  .drop-zone { background: var(--accent-soft); border-radius: var(--radius-s); }
   .group-head {
     gap: 6px;
     inline-size: 100%;
@@ -886,9 +850,13 @@
     .group-head-row .move-action:last-child { margin-inline-end: 24px; }
   }
   .sec-grip { position: absolute; inset-inline-start: var(--sp-4); display: grid; place-items: center; color: var(--text-dim); cursor: grab; }
-  .group-star { display: grid; place-items: center; flex-shrink: 0; color: var(--text-dim); }
-  .group-cnt { flex-shrink: 0; }
-  .group-chev { display: grid; place-items: center; }
+  .group-chev { display: grid; place-items: center; flex-shrink: 0; }
+  /* One line per section: what it is called, then what is in it. */
+  .group-head.fold-line { gap: 8px; }
+  .fold-line .group-chev { inline-size: 16px; }
+  .fold-line .group-label { flex: 0 1 auto; color: var(--text); font-size: var(--fs-m); font-weight: 500; }
+  .group-names { flex: 1; min-inline-size: 0; font-size: var(--fs-s); text-align: start; }
+  .sec-grip + .group-head { padding-inline-start: 28px; }
   .group-head[aria-expanded='false'] .group-chev { opacity: 1; }
   /* ── Sidebar edit mode ──────────────────────────────────────────────── */
   .edit-hint {
@@ -965,11 +933,12 @@
   .edit-row.dragging, .nav-item.dragging, .nav-item-row.dragging, .nav-group.sec-dragging { opacity: 0.5; }
   .edit-actions { display: flex; align-items: center; flex-shrink: 0; }
   .star-toggle.on { color: var(--accent-text); }
-  .star-toggle.on :global(svg path), .group-star :global(svg path) { fill: currentColor; }
+  .star-toggle.on :global(svg path) { fill: currentColor; }
   .edit-row.hidden-row { opacity: var(--disabled-opacity); }
   .edit-row .grip { display: grid; place-items: center; color: var(--text-dim); cursor: grab; flex-shrink: 0; }
   @media (pointer: coarse), (max-width: 640px) {
     .navigator :global(.ws-switch) { min-block-size: 44px; }
     .nav-item { block-size: auto; min-block-size: 44px; font-size: var(--fs-l); }
+    .group-head { min-block-size: 44px; }
   }
 </style>

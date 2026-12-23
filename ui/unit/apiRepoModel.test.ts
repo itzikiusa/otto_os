@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  changeWords, checkLines, countsLine, defaultPicks, documentedOnly, environmentLine, justEnded, parsePlace,
+  changeWords, checkLines, collectionLines, countsLine, defaultPicks, documentedOnly, environmentLine, justEnded, parsePlace,
   mayTry, placeLabel, placeRoute, readLine, readNotes, resultWords, routeText, shapes, stateWords, stepState,
 } from '../src/modules/api/repo/repoModel.ts';
 
@@ -52,6 +52,32 @@ test('a route only the documentation has is not called a place in the code', () 
   assert.match(both[0].text, /^1 place in the code may hold a route/);
   assert.match(both[1].text, /^2 documented routes were not found/);
   assert.equal(new Set(both.map((l) => l.id)).size, both.length);
+});
+
+test('an unreadable place and a request to look at are two lines', () => {
+  const code = { file: 'src/a.py', line: 4, text: 'add(path)', reason: 'The path is made while it runs' };
+  const lines = collectionLines({
+    report: report({ needs_look: [code] }), operations: [row(), row({ key: 'POST /orders', method: 'POST', state: 'look' })],
+    environment_name: 'Staging', missing_vars: [],
+  } as any);
+  // The list is keyed by id: two of one kind take the page down.
+  assert.equal(new Set(lines.map((l) => l.id)).size, lines.length);
+  assert.match(lines[0].text, /^1 place in the code may hold a route/);
+  assert.equal(lines.at(-1)?.text, '2 things need a look: 1 request and 1 place in the code');
+});
+
+test('the line about what needs a look has the number of the tab', () => {
+  const place = { file: 'src/a.py', line: 4, text: 'add(path)', reason: 'The path is made while it runs' };
+  const documented = { file: 'openapi.yaml', line: null, text: 'GET /old', reason: 'Documented, but not found in the code' };
+  const last = (needs_look: unknown[], requests: number): string | undefined => collectionLines({
+    report: report({ needs_look }), operations: Array.from({ length: requests }, (_, i) => row({ key: `GET /${i}`, state: 'look' })),
+    environment_name: 'Staging', missing_vars: [],
+  } as any).at(-1)?.text;
+  assert.equal(last([], 1), '1 request needs a look');
+  assert.equal(last([], 2), '2 requests need a look');
+  assert.equal(last([place, place, documented], 1), '4 things need a look: 1 request, 2 places in the code and 1 documented route');
+  // Only places: their own line says it.
+  assert.equal(last([place], 0), 'Address and login set up for Staging');
 });
 
 test('the environment line names what is still to fill in', () => {

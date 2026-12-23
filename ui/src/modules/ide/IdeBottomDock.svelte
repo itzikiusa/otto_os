@@ -1,9 +1,9 @@
 <script lang="ts">
   import { createRafCoalescer } from '../../lib/rafCoalesce';
-  import { projectSecurity } from './security/projectSecurity.svelte';
   // Collapsible, height-resizable (120px..85vh), maximizable IDE Bottom Tool Dock
-  // hosting Terminal, Problems, Git and Run, plus Debug, Usages and DB Watch while they
-  // are in use (`ideDockTabs.svelte.ts`).
+  // hosting the open tool panel under a title row. Its tabs sit in the page's bottom row
+  // (editor/IdeStatusStrip); `ideDockModel` decides which. Closed, it stays mounted out of
+  // sight: it also arms DB Watch and follows the project.
   // `stack` (a phone's Tools, picked from ⋯ › a tool window): open, fills the
   // content, no resizer, Terminal first, and picking a tab never writes the
   // workbench's persisted "dock open" preference; its chevron goes back to
@@ -11,8 +11,7 @@
   import { setContext, untrack } from 'svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import Tabs, { type TabItem } from '../../lib/components/Tabs.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import Tabs from '../../lib/components/Tabs.svelte';
   import { startMouseDrag } from '../../lib/dragCursor';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { ideDbWatchPort } from '../../lib/uiCommands/ideDbWatchPort';
@@ -25,15 +24,11 @@
   import { ideDockPrefs } from './debug/ideDockPrefs.svelte';
   import { consoleHooks } from './console/ideConsoleOpen';
   import { ideDbWatch } from './dbwatch/ideDbWatchState.svelte';
-  import { ideDevices } from './devices/ideDevicesState.svelte';
   import { ideGit } from './git/ideGitController.svelte';
-  import { IDE_DOCK_ON_DEMAND, ideDockOrder, ideDockTabMemory, ideDockTabVisible } from './ideDockTabs.svelte';
-  import { ide, type IdeBottomTab } from './ideStore.svelte';
-  import { ideFindInPath } from './search/ideFindInPathState.svelte';
-  import { isGoProject } from './goopt/ideGoOptModel';
+  import { ideDockModel } from './ideDockModel.svelte';
+  import { ideDockTabMemory } from './ideDockTabs.svelte';
+  import { ide } from './ideStore.svelte';
   import { dockMaxFor, ideLayout } from './shell/ideLayout.svelte';
-
-  type DockTab = IdeBottomTab | 'git';
 
   const IdeDbWatchPanelLazy = lazyComponent(() => import('./dbwatch/IdeDbWatchPanel.svelte'));
   const IdeDevicesPanelLazy = lazyComponent(() => import('./devices/IdeDevicesPanel.svelte'));
@@ -49,8 +44,6 @@
   const IdeMacroPanelLazy = lazyComponent(() => import('./rust/IdeMacroPanel.svelte'));
   const IdeServicesPanelLazy = lazyComponent(() => import('./services/IdeServicesPanel.svelte'));
   const IdeGoOptPanelLazy = lazyComponent(() => import('./goopt/IdeGoOptPanel.svelte'));
-  // Go Optimization is offered for Go projects only.
-  const goProject = $derived(isGoProject(ide.treeRootEntries.map((e) => e.name), ide.activePath));
 
   interface Props {
     defaultHeight?: number;
@@ -85,12 +78,11 @@
   const maxTargetH = $derived(Math.min(dockMax, Math.max(460, Math.round(winH * 0.78))));
 
   let dockHeight = $state(loadPaneWidth(LS_DOCK_H, 300, DOCK_MIN, 760));
-  let maximized = $state(false);
 
   const effectiveHeight = $derived(
-    Math.max(DOCK_MIN, Math.min(dockMax, maximized ? maxTargetH : dockHeight)),
+    Math.max(DOCK_MIN, Math.min(dockMax, ideDockModel.maximized ? maxTargetH : dockHeight)),
   );
-  const activeDockTab = $derived(ide.activeBottomTab as DockTab);
+  const activeDockTab = $derived(ideDockModel.active);
 
   $effect(() => {
     void ide.target.root;
@@ -130,13 +122,13 @@
   });
 
   function setDockHeight(next: number): void {
-    maximized = false;
+    ideDockModel.maximized = false;
     dockHeight = Math.max(DOCK_MIN, Math.min(dockMax, Math.round(next)));
     savePaneWidth(LS_DOCK_H, dockHeight);
   }
 
   function resetDockHeight(): void {
-    maximized = false;
+    ideDockModel.maximized = false;
     dockHeight = Math.max(DOCK_MIN, Math.min(dockMax, defaultHeight));
     savePaneWidth(LS_DOCK_H, dockHeight);
   }
@@ -144,7 +136,7 @@
   function startDockDrag(e: MouseEvent): void {
     const startY = e.clientY;
     const startH = effectiveHeight;
-    maximized = false;
+    ideDockModel.maximized = false;
     startMouseDrag(e, {
       cursor: 'row-resize',
       onMove: (ev) => {
@@ -153,113 +145,6 @@
       },
       onEnd: () => savePaneWidth(LS_DOCK_H, dockHeight),
     });
-  }
-
-  const debugCount = $derived.by((): string | number | undefined => {
-    const st = ide.activeDebug?.state;
-    if (st === 'paused') return 'paused';
-    if (st === 'running' || st === 'starting') return 'live';
-    if (ide.allBreakpoints.length > 0) return ide.allBreakpoints.length;
-    return undefined;
-  });
-
-  const runCount = $derived.by((): string | number | undefined => {
-    const r = ide.activeRun;
-    if (!r) return undefined;
-    if (r.status === 'running') return 'live';
-    if (r.tests.length > 0) {
-      const failed = r.tests.filter((t) => t.status === 'failed').length;
-      const passed = r.tests.filter((t) => t.status === 'passed').length;
-      return failed > 0 ? `${failed} failed` : `${passed}/${r.tests.length}`;
-    }
-    return r.status;
-  });
-
-  const allDockTabs = $derived<readonly TabItem<DockTab>[]>(ideDockOrder<TabItem<DockTab>>([
-    { id: 'debug', label: 'Debug', icon: 'bug', count: debugCount, testid: 'ide-tab-debug' },
-    { id: 'run', label: stack ? 'Run' : 'Run & tests', icon: 'play', count: runCount, testid: 'ide-tab-run' },
-    { id: 'services', label: 'Services', icon: 'server', testid: 'ide-tab-services' },
-    {
-      id: 'git',
-      label: 'Git',
-      icon: 'branch',
-      count: ideGit.totalChangeCount > 0 ? ideGit.totalChangeCount : undefined,
-      testid: 'ide-dock-tab-git',
-    },
-    {
-      id: 'problems',
-      label: 'Problems',
-      icon: 'warning',
-      count: (ide.problems.length + projectSecurity.problems.length) || undefined,
-      testid: 'ide-tab-problems',
-    },
-    {
-      id: 'usages',
-      label: 'Usages',
-      icon: 'search',
-      count: ide.usages.length > 0 ? ide.usages.length : undefined,
-      testid: 'ide-tab-usages',
-    },
-    {
-      id: 'find',
-      label: 'Find',
-      icon: 'search',
-      count: ideFindInPath.results.length > 0 ? ideFindInPath.results.length : undefined,
-      testid: 'ide-tab-find',
-    },
-    {
-      id: 'dbwatch',
-      label: 'DB Watch',
-      icon: 'db',
-      count: ideDbWatch.changeBadgeCount,
-      testid: 'ide-tab-dbwatch',
-    },
-    {
-      id: 'devices',
-      label: 'Devices',
-      icon: 'phone',
-      count: ideDevices.bootedDevices.length > 0 ? ideDevices.bootedDevices.length : undefined,
-      testid: 'ide-tab-devices',
-    },
-    { id: 'terminal', label: 'Terminal', icon: 'terminal', testid: 'ide-tab-terminal' },
-    { id: 'console', label: 'Python Console', icon: 'code', testid: 'ide-tab-console' },
-    { id: 'sql', label: 'SQL', icon: 'db', testid: 'ide-tab-sql' },
-    { id: 'macro', label: 'Macro Expansion', icon: 'code', testid: 'ide-tab-macro' },
-    ...(goProject ? [{ id: 'goopt' as const, label: 'Go Optimization', icon: 'gauge' as const, testid: 'ide-tab-goopt' }] : []),
-  ]));
-
-  /** Does an on-demand tool hold something right now (a session, a result, an armed watch)? */
-  function tabHasContent(id: DockTab): boolean {
-    if (id === 'debug') return Boolean(ide.activeDebug);
-    if (id === 'usages') return ide.usages.length > 0 || ide.usagesLoading;
-    if (id === 'find') return ideFindInPath.results.length > 0 || ideFindInPath.query.length > 0;
-    if (id === 'dbwatch') return Boolean(ideDbWatch.watch || ideDbWatch.pendingTarget || ideDbWatch.prodWaiting);
-    if (id === 'devices') return ideDevices.hasMobileContext;
-    if (id === 'services') return ide.runConfigs.length > 0;
-    if (id === 'console' || id === 'sql' || id === 'macro' || id === 'goopt') return false;
-    return true;
-  }
-
-  function isTabShown(id: DockTab): boolean {
-    return ideDockTabVisible(id, {
-      hidden: ideDockPrefs.hiddenDockTabs,
-      shown: ideDockTabMemory.shown,
-      used: ideDockTabMemory.used,
-      hasContent: tabHasContent(id),
-      active: false,
-    });
-  }
-
-  const dockTabs = $derived(
-    allDockTabs.filter(
-      // A live-session guest follows the host's debugger; its other tools have no guest routes.
-      (t) => (!ide.collabIsGuest || t.id === 'debug') && (t.id === activeDockTab || isTabShown(t.id)),
-    ),
-  );
-
-  function onTabSelect(tab: DockTab): void {
-    if (stack) ide.activeBottomTab = tab as IdeBottomTab;
-    else ide.openBottomTab(tab as IdeBottomTab);
   }
 
   // The stacked Tools pane opens on the terminal unless a run, debug session
@@ -273,59 +158,6 @@
     });
   });
 
-  /** The dock's one ⋯: which tools sit on the strip, plus height. An on-demand tool ticked
-   *  here stays; unticking any tool hides it until it is opened again. */
-  function openDockViewMenu(e: MouseEvent): void {
-    const allIds = allDockTabs.map((t) => t.id);
-    const items: MenuItem[] = allDockTabs.map((t) => {
-      const visible = t.id === activeDockTab || isTabShown(t.id);
-      return {
-        label: t.label,
-        checked: visible,
-        action: () => {
-          const onDemand = IDE_DOCK_ON_DEMAND.includes(t.id);
-          if (visible) {
-            if (onDemand) ideDockTabMemory.setShown(t.id, false);
-            if (!ideDockPrefs.isDockTabHidden(t.id)) ideDockPrefs.toggleDockTabHidden(t.id, allIds);
-            if (activeDockTab === t.id && ideDockPrefs.isDockTabHidden(t.id)) {
-              const next = allDockTabs.find((x) => x.id !== t.id && isTabShown(x.id));
-              if (next) onTabSelect(next.id);
-            }
-          } else {
-            ideDockPrefs.ensureDockTabVisible(t.id);
-            if (onDemand) ideDockTabMemory.setShown(t.id, true);
-          }
-        },
-      };
-    });
-    items.push({ separator: true });
-    if (!stack) {
-      items.push({
-        label: maximized ? 'Restore dock height' : 'Maximize dock height',
-        icon: maximized ? 'minimize' : 'maximize',
-        action: () => {
-          ide.toggleBottomDock(true);
-          maximized = !maximized;
-        },
-      });
-    }
-    items.push({
-      label: 'Reset visible tabs',
-      icon: 'refresh',
-      disabled: ideDockPrefs.hiddenDockTabs.length === 0 && ideDockTabMemory.shown.length === 0,
-      action: () => {
-        ideDockPrefs.resetDockTabs();
-        ideDockTabMemory.reset();
-      },
-    });
-    ctxMenu.show(e, items);
-  }
-
-  function onHeaderClickCapture(e: MouseEvent): void {
-    if (open) return;
-    const hitTab = (e.target as HTMLElement | null)?.closest('[role="tab"]');
-    if (hitTab) ide.toggleBottomDock(true);
-  }
 </script>
 
 <svelte:window onresize={() => (winH = window.innerHeight)} />
@@ -335,7 +167,7 @@
   class="dock-shell"
   class:is-open={open}
   class:stack
-  hidden={stack && !stackShowing}
+  hidden={!dockVisible}
   aria-label="IDE bottom tool dock"
   data-testid="ide-bottom-dock"
   style:block-size={open && !stack ? `${effectiveHeight}px` : undefined}
@@ -361,46 +193,29 @@
     ></div>
   {/if}
 
-  <div class="dock-header" role="presentation" onclickcapture={onHeaderClickCapture}>
-    <Tabs
-      tabs={dockTabs}
-      value={activeDockTab}
-      onchange={onTabSelect}
-      label="IDE tool panels"
-      idBase={open ? 'ide-dock' : undefined}
-      size="s"
-      testid="ide-dock-tabs"
-    >
-      {#snippet trailing()}
-        <button
-          type="button"
-          class="icon-btn dock-act"
-          aria-label="Dock options"
-          title="Tool windows and dock height"
-          onclick={openDockViewMenu}
-          data-testid="ide-dock-view-menu"
-        >
-          <Icon name="more" size={12} />
-        </button>
-        {#if stack}
+  {#if stack}
+    <div class="dock-header">
+      <Tabs tabs={ideDockModel.tabs} value={activeDockTab} onchange={ideDockModel.select} label="IDE tool panels" idBase="ide-dock" size="s" testid="ide-dock-tabs">
+        {#snippet trailing()}
+          <button type="button" class="icon-btn dock-act" aria-label="More panels" title="More panels" aria-haspopup="menu" onclick={ideDockModel.openMenu} data-testid="ide-dock-view-menu">
+            <Icon name="more" size={12} />
+          </button>
           <button type="button" class="icon-btn dock-act" aria-label="Back to the editor" title="Back to the editor" onclick={() => (ideLayout.pane = 'editor')} data-testid="ide-dock-close-tools">
             <Icon name="chevronDown" size={13} />
           </button>
-        {:else}
-          <button
-            type="button"
-            class="icon-btn dock-act"
-            aria-expanded={ide.bottomDockOpen}
-            aria-label={ide.bottomDockOpen ? 'Collapse bottom dock' : 'Expand bottom dock'}
-            title={ide.bottomDockOpen ? 'Collapse bottom dock' : 'Expand bottom dock'}
-            onclick={() => ide.toggleBottomDock()}
-          >
-            <Icon name={ide.bottomDockOpen ? 'chevronDown' : 'chevronUp'} size={13} />
-          </button>
-        {/if}
-      {/snippet}
-    </Tabs>
-  </div>
+        {/snippet}
+      </Tabs>
+    </div>
+  {:else if open}
+    <div class="dock-title">
+      <h2>{ideDockModel.title.name}</h2>
+      <span class="dock-detail">{ideDockModel.title.detail}</span>
+      {@render ideDockModel.titleTools?.()}
+      <button type="button" class="icon-btn dock-act" aria-label="Close panel" title="Close panel" onclick={() => ide.toggleBottomDock(false)} data-testid="ide-dock-close">
+        <Icon name="x" size={12} />
+      </button>
+    </div>
+  {/if}
 
   {#if open}
     <div
@@ -453,7 +268,11 @@
   .dock-resizer:hover::after, .dock-resizer:focus-visible::after { background: var(--accent-text); }
   .dock-header { flex-shrink: 0; min-inline-size: 0; block-size: 32px; min-block-size: 32px; max-block-size: 32px; overflow: hidden; }
   .dock-header :global(.otabs) { block-size: 32px; min-block-size: 32px; }
+  .dock-title { flex: none; display: flex; align-items: center; gap: 8px; block-size: 32px; padding-inline: 14px 6px; }
+  .dock-title h2 { margin: 0; font-size: var(--fs-s); font-weight: 600; white-space: nowrap; }
+  .dock-detail { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-dim); }
   .dock-act { block-size: 22px; inline-size: 22px; }
+  @media (pointer: coarse) { .dock-title { block-size: 40px; } .dock-title .dock-act { block-size: var(--hit-min); inline-size: var(--hit-min); } }
   .dock-body { flex: 1; min-block-size: 0; min-inline-size: 0; display: flex; flex-direction: column; overflow: hidden; }
   /* Honor the native hidden state as the lazy stylesheet takes over from
      browser defaults. Keep the terminal mounted across pane switches. */

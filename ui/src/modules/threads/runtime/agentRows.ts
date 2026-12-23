@@ -4,6 +4,7 @@
 // effort · status · elapsed · one-line result · Open. Pure helpers
 // (unit/runtimeWorkLog.test.ts).
 import type { TurnItem } from '../../../lib/api/types';
+import { elapsedText } from '../../../lib/durationText.ts';
 import { openedTarget } from './timeline';
 
 export interface ThreadCall {
@@ -43,10 +44,9 @@ export function threadCall(item: TurnItem): ThreadCall | null {
   };
 }
 
-/** "12s", "2m 5s" from a start to an end (or now). */
-export function elapsedBetween(startIso: string | null, endMs: number): string | null {
+/** "12 s", "2 min 5 s" from a start to an end (or now). */
+export function elapsedBetween(startIso: string | null | undefined, endMs: number): string | null {
   if (!startIso) return null;
-  const s = Math.max(0, Math.floor((endMs - Date.parse(startIso)) / 1000));
-  if (!Number.isFinite(s)) return null;
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+  const ms = endMs - Date.parse(startIso);
+  return Number.isFinite(ms) ? elapsedText(ms) : null;
 }

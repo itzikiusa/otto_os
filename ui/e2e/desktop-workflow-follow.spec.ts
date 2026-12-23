@@ -79,7 +79,7 @@ test('two agents in parallel: the Now strip, Follow live, quiet-for, and Pause n
   await expect(header).toContainText('184k tokens');
   await expect(page.getByTestId('wf-run-orbit')).toHaveCount(0);
   // Quiet for 5m on the quiet agent, in the rail and the strip; the busy one is not quiet.
-  await expect(page.locator('[data-testid="wf-step"][data-node-id="b"]').locator('..').getByTestId('wf-quiet')).toContainText('Quiet for 5m');
+  await expect(page.locator('[data-testid="wf-step"][data-node-id="b"]').locator('..').getByTestId('wf-quiet')).toContainText('Quiet for 5 min');
   await expect(now.locator('[data-quiet="true"]')).toHaveCount(1);
   // The rail's activity line is the agent's words.
   await expect(page.locator('[data-testid="wf-step"][data-node-id="a"]').getByTestId('wf-step-line')).toHaveText('Running cargo test -p otto-server');

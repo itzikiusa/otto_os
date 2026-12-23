@@ -275,8 +275,8 @@
   .open-strip-head input { padding-inline: var(--sp-4); border-radius: var(--radius-m); background: var(--surface); border: 1px solid var(--border); min-block-size: 34px; flex: 1; min-inline-size: 0; }
   .open-strip-list { max-block-size: 56dvh; padding-inline: var(--sp-4); overflow-y: auto; }
   .open-tab { border-block-end: 1px solid var(--separator); }
-  .open-tab[aria-selected=true] { background: var(--accent-soft); }
-  .open-tab:hover, .open-tab:focus-within { background: var(--surface-2); }
+  .open-tab:hover, .open-tab:focus-within { background: var(--hover); }
+  .open-tab[aria-selected=true] { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .open-tab-main { flex: 1; flex-wrap: wrap; min-inline-size: 0; background: none; border: none; font: inherit; color: var(--text); text-align: start; padding: var(--sp-4); cursor: pointer; }
   .open-tab-main[aria-current], .is-connected .open-tab-glyph { color: var(--accent-text); }
   .session-info { display: grid; flex: 1 1 100px; min-inline-size: 0; overflow-wrap: anywhere; gap: var(--sp-1); }

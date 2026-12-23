@@ -562,6 +562,7 @@ test('GitToolbar.pullMenu refuses to open when noRemote is true', () => {
     NO_REMOTE: 'Add a remote first',
     ctxMenu: { showAt: (target: unknown) => { assert.equal(target, anchor); shown++; } },
     pullModeItems: () => [],
+    syncItems: () => [],
     doFetch() {},
     doPull() {},
   });

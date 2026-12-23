@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 import {
   expectAccessible,
   expectContentHasHeight,
@@ -254,6 +255,7 @@ async function openFileFromTree(page: Page, ...segments: string[]): Promise<void
   if ((await filesTab.count()) > 0 && (await filesTab.first().getAttribute('aria-selected')) !== 'true') {
     await filesTab.first().click();
   }
+  await expandTreeRoot(page);
   for (let i = 0; i < segments.length; i++) {
     const relPath = segments.slice(0, i + 1).join('/');
     const item = tree
@@ -768,7 +770,8 @@ test.describe('Desktop IDE — Agent Dock, Inline Edit, Multi-Language Debug & L
     await saveShot(page, '20-ide-terminal-live-pty.png');
 
     // Kill terminal cleanly via UI button
-    await termPanel.getByRole('button', { name: 'Kill active terminal' }).click();
+    await termPanel.getByRole('button', { name: 'Kill focused terminal' }).click();
+    await page.getByRole('dialog', { name: 'Close terminal' }).getByRole('button', { name: 'Close terminal', exact: true }).click();
     await expect(termPanel).toContainText('No open terminal', { timeout: 10_000 });
   });
 
@@ -854,7 +857,8 @@ test.describe('Desktop IDE — Agent Dock, Inline Edit, Multi-Language Debug & L
       await expect(page.getByTestId('ide-agent-pty-send-context')).toBeVisible();
 
       // Click `Open in Threads` -> navigates cleanly to `#/threads/<id>`
-      await page.getByTestId('ide-agent-open-in-threads').click();
+      await page.getByRole('button', { name: 'AI coding agent actions' }).click();
+      await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Open in Threads' }).click();
       await expect.poll(() => page.url(), { timeout: 10_000 }).toContain(`#/threads/${ptySessionId}`);
       await ctx.delete(`${apiBase}/api/v1/sessions/${ptySessionId}`).catch(() => {});
     } finally {

@@ -1444,11 +1444,11 @@
 
             <div class="sec-bar">
               <h5>Value</h5>
-              <div class="seg" role="group" aria-label="Value view mode">
-                <button type="button" class="seg-btn" class:active={viewMode === 'pretty'} aria-pressed={viewMode === 'pretty'} onclick={() => (viewMode = 'pretty')}>Pretty</button>
-                <button type="button" class="seg-btn" class:active={viewMode === 'tree'} aria-pressed={viewMode === 'tree'} disabled={!selectedJson.ok} title={selectedJson.ok ? 'Interactive JSON tree' : 'Value is not JSON'} onclick={() => (viewMode = 'tree')}>Tree</button>
-                <button type="button" class="seg-btn" class:active={viewMode === 'raw'} aria-pressed={viewMode === 'raw'} onclick={() => (viewMode = 'raw')}>Raw</button>
-                <button type="button" class="seg-btn" class:active={viewMode === 'hex'} aria-pressed={viewMode === 'hex'} onclick={() => (viewMode = 'hex')}>Hex</button>
+              <div class="segmented" role="group" aria-label="Value view mode">
+                <button type="button" aria-pressed={viewMode === 'pretty'} onclick={() => (viewMode = 'pretty')}>Pretty</button>
+                <button type="button" aria-pressed={viewMode === 'tree'} disabled={!selectedJson.ok} title={selectedJson.ok ? 'Interactive JSON tree' : 'Value is not JSON'} onclick={() => (viewMode = 'tree')}>Tree</button>
+                <button type="button" aria-pressed={viewMode === 'raw'} onclick={() => (viewMode = 'raw')}>Raw</button>
+                <button type="button" aria-pressed={viewMode === 'hex'} onclick={() => (viewMode = 'hex')}>Hex</button>
               </div>
               <button
                 type="button"
@@ -1691,18 +1691,18 @@
         <div class="produce-opts">
           <div class="mode-group">
             <span class="dim-label">Key</span>
-            <div class="seg" role="group" aria-label="Key mode">
-              <button type="button" class="seg-btn" class:active={pKeyMode === 'absent'} aria-pressed={pKeyMode === 'absent'} onclick={() => (pKeyMode = 'absent')} title="Omit key (null)">Absent</button>
-              <button type="button" class="seg-btn" class:active={pKeyMode === 'value'} aria-pressed={pKeyMode === 'value'} onclick={() => (pKeyMode = 'value')} title="Send string or base64 key">Value</button>
-              <button type="button" class="seg-btn" class:active={pKeyMode === 'empty'} aria-pressed={pKeyMode === 'empty'} onclick={() => (pKeyMode = 'empty')} title="Send present 0-byte key">Empty</button>
+            <div class="segmented" role="group" aria-label="Key mode">
+              <button type="button" aria-pressed={pKeyMode === 'absent'} onclick={() => (pKeyMode = 'absent')} title="Omit key (null)">Absent</button>
+              <button type="button" aria-pressed={pKeyMode === 'value'} onclick={() => (pKeyMode = 'value')} title="Send string or base64 key">Value</button>
+              <button type="button" aria-pressed={pKeyMode === 'empty'} onclick={() => (pKeyMode = 'empty')} title="Send present 0-byte key">Empty</button>
             </div>
           </div>
           <div class="mode-group">
             <span class="dim-label">Value</span>
-            <div class="seg" role="group" aria-label="Value mode">
-              <button type="button" class="seg-btn" class:active={pValueMode === 'payload'} aria-pressed={pValueMode === 'payload'} onclick={() => (pValueMode = 'payload')}>Payload</button>
-              <button type="button" class="seg-btn" class:active={pValueMode === 'empty'} aria-pressed={pValueMode === 'empty'} onclick={() => { pValueMode = 'empty'; pValueErr = null; }} title="Present zero-byte payload (not a tombstone)">Empty (0 B)</button>
-              <button type="button" class="seg-btn" class:active={pValueMode === 'tombstone'} aria-pressed={pValueMode === 'tombstone'} onclick={() => { pValueMode = 'tombstone'; pValueErr = null; }} title="Null value (Kafka delete marker)">Tombstone</button>
+            <div class="segmented" role="group" aria-label="Value mode">
+              <button type="button" aria-pressed={pValueMode === 'payload'} onclick={() => (pValueMode = 'payload')}>Payload</button>
+              <button type="button" aria-pressed={pValueMode === 'empty'} onclick={() => { pValueMode = 'empty'; pValueErr = null; }} title="Present zero-byte payload (not a tombstone)">Empty (0 B)</button>
+              <button type="button" aria-pressed={pValueMode === 'tombstone'} onclick={() => { pValueMode = 'tombstone'; pValueErr = null; }} title="Null value (Kafka delete marker)">Tombstone</button>
             </div>
           </div>
           {#if pKeyMode === 'value'}
@@ -1943,30 +1943,6 @@
     color: var(--text);
     background: var(--hover);
   }
-  .seg {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .seg-btn {
-    padding: 2px 8px;
-    border: none;
-    border-inline-end: 1px solid var(--border);
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .seg-btn:last-child { border-inline-end: none; }
-  .seg-btn:hover:not(:disabled) { color: var(--text); background: var(--hover); }
-  .seg-btn.active {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    font-weight: 600;
-  }
-  .seg-btn:disabled { opacity: var(--disabled-opacity); cursor: not-allowed; }
   .paused-btn {
     border-color: var(--warning);
     color: var(--warning);
@@ -2060,7 +2036,7 @@
   tr.tw-spacer { cursor: default; }
   tr.tw-spacer td { padding: 0; border: 0; }
   .msg-list tbody tr:not(.tw-spacer):hover { background: color-mix(in srgb, var(--text-dim) 8%, transparent); }
-  .msg-list tbody tr.sel { background: var(--accent-soft); }
+  .msg-list tbody tr.sel { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .key { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
   .nowrap { white-space: nowrap; }
   .pos-cell { width: 56px; padding: 4px 8px; }

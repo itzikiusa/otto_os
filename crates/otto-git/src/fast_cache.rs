@@ -255,14 +255,9 @@ fn hash_global_git_configs(h: &mut DefaultHasher) {
 }
 
 /// Pure-FS stamp for `push_target` and `pull_mode`: covers `HEAD` (and its
-/// symbolic target ref), optional extra ref (e.g., the branch's remote
-/// tracking ref), `packed-refs`, repo `.git/config`, worktree config (if
-/// present), and global git config files.
-pub(crate) fn config_head_stamp(
-    root: &Path,
-    git_bin: &Path,
-    extra_ref: Option<&str>,
-) -> Option<u64> {
+/// symbolic target ref), `packed-refs`, repo `.git/config`, worktree config
+/// (if present), and global git config files.
+pub(crate) fn config_head_stamp(root: &Path, git_bin: &Path) -> Option<u64> {
     let (git_dir, common_dir) = resolve_git_dirs(root)?;
     let mut h = DefaultHasher::new();
     git_bin.hash(&mut h);
@@ -285,15 +280,6 @@ pub(crate) fn config_head_stamp(
         }
     }
 
-    if let Some(r) = extra_ref.filter(|s| !s.is_empty()) {
-        r.hash(&mut h);
-        let ref_path = common_dir.join(r);
-        file_stamp(&ref_path).hash(&mut h);
-        if let Ok(b) = std::fs::read(&ref_path) {
-            b.hash(&mut h);
-        }
-    }
-
     file_stamp(&common_dir.join("packed-refs")).hash(&mut h);
     file_stamp(&common_dir.join("config")).hash(&mut h);
     if git_dir != common_dir {
@@ -302,6 +288,19 @@ pub(crate) fn config_head_stamp(
     file_stamp(&common_dir.join("refs").join("heads")).hash(&mut h);
     file_stamp(&common_dir.join("refs").join("remotes")).hash(&mut h);
     hash_global_git_configs(&mut h);
+    Some(h.finish())
+}
+
+/// Stamp of one loose ref (a push's remote tracking ref); its packed value is
+/// under [`config_head_stamp`]'s `packed-refs`.
+pub(crate) fn loose_ref_stamp(root: &Path, name: &str) -> Option<u64> {
+    let (_, common_dir) = resolve_git_dirs(root)?;
+    let mut h = DefaultHasher::new();
+    if !name.is_empty() {
+        let ref_path = common_dir.join(name);
+        file_stamp(&ref_path).hash(&mut h);
+        std::fs::read(&ref_path).ok().hash(&mut h);
+    }
     Some(h.finish())
 }
 
@@ -476,7 +475,8 @@ pub(crate) type PushTargetFull = (PushTarget, String, Option<String>, bool);
 struct PushTargetEntry {
     tick: u64,
     stamp: u64,
-    tracking_ref: Option<String>,
+    /// [`loose_ref_stamp`] of the value's tracking ref; None = it has none.
+    tracking_stamp: Option<u64>,
     value: PushTargetFull,
 }
 
@@ -485,35 +485,46 @@ fn push_target_cache() -> &'static Mutex<HashMap<(PathBuf, PathBuf), PushTargetE
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn get_push_target_cached(root: &Path, git_bin: &Path) -> Option<PushTargetFull> {
+/// A miss returns the stamp to hand to [`put_push_target_cached`]: it is taken
+/// here, BEFORE the target is computed, so a checkout meanwhile leaves an entry
+/// that no longer matches instead of the old branch's target under the new HEAD.
+pub(crate) fn get_push_target_cached(
+    root: &Path,
+    git_bin: &Path,
+) -> std::result::Result<PushTargetFull, Option<u64>> {
+    let Some(stamp) = config_head_stamp(root, git_bin) else {
+        return Err(None);
+    };
     let key = (root.to_path_buf(), git_bin.to_path_buf());
-    let (tracking_ref, cached_stamp) = {
-        let map = push_target_cache()
+    let entry = {
+        let mut map = push_target_cache()
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let entry = map.get(&key)?;
-        (entry.tracking_ref.clone(), entry.stamp)
+        map.get_mut(&key).filter(|e| e.stamp == stamp).map(|e| {
+            e.tick = next_tick();
+            (e.tracking_stamp, e.value.clone())
+        })
     };
-    let current_stamp = config_head_stamp(root, git_bin, tracking_ref.as_deref())?;
-    if current_stamp != cached_stamp {
-        return None;
+    // The tracking ref is read outside the lock, like every other stamp.
+    match entry {
+        Some((tracking_stamp, value))
+            if tracking_stamp == value.2.as_deref().and_then(|r| loose_ref_stamp(root, r)) =>
+        {
+            Ok(value)
+        }
+        _ => Err(Some(stamp)),
     }
-    let mut map = push_target_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let entry = map.get_mut(&key)?;
-    if entry.stamp == current_stamp {
-        entry.tick = next_tick();
-        return Some(entry.value.clone());
-    }
-    None
 }
 
-pub(crate) fn put_push_target_cached(root: &Path, git_bin: &Path, value: &PushTargetFull) {
-    let tracking_ref = value.2.clone();
-    let Some(stamp) = config_head_stamp(root, git_bin, tracking_ref.as_deref()) else {
-        return;
-    };
+/// `stamp` is the miss's; `tracking_stamp` was taken before the tracking ref
+/// was read.
+pub(crate) fn put_push_target_cached(
+    root: &Path,
+    git_bin: &Path,
+    stamp: u64,
+    tracking_stamp: Option<u64>,
+    value: &PushTargetFull,
+) {
     let key = (root.to_path_buf(), git_bin.to_path_buf());
     let mut map = push_target_cache()
         .lock()
@@ -532,7 +543,7 @@ pub(crate) fn put_push_target_cached(root: &Path, git_bin: &Path, value: &PushTa
         PushTargetEntry {
             tick: next_tick(),
             stamp,
-            tracking_ref,
+            tracking_stamp,
             value: value.clone(),
         },
     );
@@ -557,7 +568,7 @@ pub(crate) fn get_pull_mode_cached(
     root: &Path,
     git_bin: &Path,
 ) -> std::result::Result<Option<PullMode>, Option<u64>> {
-    let Some(stamp) = config_head_stamp(root, git_bin, None) else {
+    let Some(stamp) = config_head_stamp(root, git_bin) else {
         return Err(None);
     };
     let key = (root.to_path_buf(), git_bin.to_path_buf());

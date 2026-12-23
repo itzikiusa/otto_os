@@ -334,6 +334,14 @@ class IdeGitController {
     return this.findKnownRepoForPath(clean);
   }
 
+  /** What is known about a folder without asking: a repository with its status read, none there, or nothing yet. */
+  rootState(path: string): 'checked' | 'none' | 'unknown' {
+    const p = normSlash(path);
+    const repo = this.repoByRoot[p] ?? this.repos.find((r) => normSlash(r.path) === p);
+    if (repo) return git.statusById[repo.id] ? 'checked' : 'unknown';
+    return this.nonRepoRoots.has(p) ? 'none' : 'unknown';
+  }
+
   /** Sync active/expanded roots without flooding 35+ requests on cold multi-repo project open. */
   syncVisibleRoots(opts: { probeAll?: boolean } = {}): void {
     if (ide.target.kind !== 'local' || !ide.target.root) return;

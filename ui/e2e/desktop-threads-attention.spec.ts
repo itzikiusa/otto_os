@@ -236,7 +236,7 @@ test('a failed turn is one calm block', async ({ page }) => {
   // Said once: no raw error row, no "0ms", no second "Agent stopped · Revive" line.
   await expect(thread.locator('[data-item-type="error"]')).toHaveCount(0);
   await expect(thread.getByTestId('runtime-closed')).toHaveCount(0);
-  expect(await thread.locator('.rt-col').innerText()).not.toMatch(/\b0ms\b/);
+  expect(await thread.locator('.rt-col').innerText()).not.toMatch(/\b0 ?ms\b/);
   await expect(failed.getByTestId('runtime-turn-resend')).toHaveCount(1);
   await expect(failed.getByTestId('runtime-turn-edit')).toHaveCount(1);
   expect(await thread.getByTestId('runtime-turn-revive').count()).toBeLessThanOrEqual(1);

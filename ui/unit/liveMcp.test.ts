@@ -95,7 +95,7 @@ test('stats and tools: a change told during the first load is read after it', as
     loading: true, generation: 1, stats: 'old', loadError: null, mcpCpApi: { cpStats: async () => { reads++; return 'new'; } }, ...later,
   });
   const tools = componentFunctions(mcp('ToolsTab'), ['refreshTools'], {
-    selectedServerId: 's', loading: true, destroyed: false, toolsGeneration: 1, busyTool: {}, loadError: null, tools: [],
+    wsId: 'w', selectedServerId: 's', loading: true, destroyed: false, toolsGeneration: 1, busyTool: {}, loadError: null, tools: [],
     mcpCpApi: { cpTools: async () => { reads++; return [row('t')]; } }, ...later,
   });
   await stats.refreshQuietly();
@@ -129,7 +129,7 @@ test('tools: another window\'s switch arrives; one flipped here during the read 
   const answers: ReturnType<typeof deferred<any>>[] = [];
   const timers: (() => void)[] = [];
   const view = componentFunctions(mcp('ToolsTab'), ['refreshTools'], {
-    selectedServerId: 's', loading: false, toolsGeneration: 1, busyTool: {}, loadError: null,
+    wsId: 'w', selectedServerId: 's', loading: false, toolsGeneration: 1, busyTool: {}, loadError: null,
     tools: [{ id: 't', enabled: true }],
     mcpCpApi: { cpTools: () => { const d = deferred<any>(); answers.push(d); return d.promise; } },
     setTimeout: (fn: () => void) => timers.push(fn),

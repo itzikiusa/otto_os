@@ -1,10 +1,13 @@
 // What the inbox rows need beyond a runtime thread's row (threadInbox.ts):
 // the kinds of its pending requests (Approval vs Question) and when its
-// running turn started ("Working 18s"). Kept from the live runtime events;
+// running turn started ("4 min"). Kept from the live runtime events;
 // a thread waiting or working before this tab saw its events is read once
 // from its event replay (newest turn only, compact). This window only.
+// The same events say what a waiting thread asks for and what a working one
+// does right now.
 import { api } from '../../lib/api/client';
-import type { RuntimeEvent, RuntimeReplay } from '../../lib/api/types';
+import type { RuntimeEvent, RuntimeReplay, RuntimeRequest, TurnItem } from '../../lib/api/types';
+import { workingOn, type WaitingRequest } from '../../lib/sessionRow';
 import { onLive } from '../../lib/live';
 import { runtimeThreads } from './runtime/runtimeThreads.svelte';
 import { mcpAsks } from './runtime/mcpAsksStore.svelte';
@@ -16,6 +19,10 @@ class InboxLive {
   kinds = $state<Record<string, Record<string, string>>>({});
   /** session → epoch ms its running turn started. */
   since = $state<Record<string, number>>({});
+  /** session → request id → what it asks (the prompt arrives on its own item). */
+  private asks = $state<Record<string, Record<string, Partial<WaitingRequest>>>>({});
+  /** session → what its running turn does ("editing files"). */
+  private doing = $state<Record<string, string>>({});
   // Newest live status for each requested row. A late replay cannot
   // restore a question already answered on another device.
   private read = new Map<string, number>();
@@ -29,6 +36,10 @@ class InboxLive {
 
   fold(ev: RuntimeEvent): void {
     const id = ev.session_id;
+    if (ev.type === 'turn_item.updated') {
+      if (ev.sequence > (this.read.get(id) ?? -1)) this.foldItem(id, ev.turn_item);
+      return;
+    }
     if (ev.type !== 'runtime_request.updated' && ev.type !== 'provider_turn.updated'
       && ev.type !== 'turn.terminal' && ev.type !== 'session.closed' && ev.type !== 'session.deleted') return;
     if (ev.sequence <= (this.read.get(id) ?? -1)) return;
@@ -37,15 +48,39 @@ class InboxLive {
       const r = ev.runtime_request;
       const { [r.id]: _drop, ...rest } = this.kinds[id] ?? {};
       this.kinds[id] = r.status === 'pending' ? { ...rest, [r.id]: r.kind } : rest;
+      this.foldAsk(id, r);
     } else if (ev.type === 'provider_turn.updated') {
       const t = ev.provider_turn;
       const at = t.started_at ? Date.parse(t.started_at) : NaN;
       if ((t.status === 'running' || t.status === 'pending') && Number.isFinite(at)) this.since[id] = at;
-      else if (t.completed_at) delete this.since[id];
+      else if (t.completed_at) {
+        delete this.since[id];
+        delete this.doing[id];
+      }
     } else {
       delete this.since[id];
       delete this.kinds[id];
+      delete this.asks[id];
+      delete this.doing[id];
     }
+  }
+
+  private foldAsk(id: string, r: RuntimeRequest): void {
+    const { [r.id]: known, ...rest } = this.asks[id] ?? {};
+    if (r.status === 'pending') this.asks[id] = { ...rest, [r.id]: { ...known, kind: r.kind, question: r.questions?.[0]?.prompt ?? r.question_title ?? null } };
+    else if (known) this.asks[id] = rest;
+  }
+
+  /** Runs for every streamed piece: writes only when the words change. */
+  private foldItem(id: string, item: TurnItem): void {
+    if (item.type === 'approval_request') {
+      if ((item.status !== 'waiting' && item.status !== 'pending') || !item.prompt || this.asks[id]?.[item.request_id]?.prompt === item.prompt) return;
+      this.asks[id] = { ...this.asks[id], [item.request_id]: { ...this.asks[id]?.[item.request_id], prompt: item.prompt } };
+      return;
+    }
+    if (item.parent_item_id) return;
+    const words = item.status === 'running' || item.status === 'pending' ? workingOn(item) : null;
+    if (words && this.doing[id] !== words) this.doing[id] = words;
   }
 
   /** When `id`'s running turn started (epoch ms): from its live events, else
@@ -65,6 +100,21 @@ class InboxLive {
     return mcpAsks.waiting(id) ? [...kinds, 'permission'] : kinds;
   }
 
+  /** `id`'s oldest pending request, for lib/sessionRow.ts `sessionWants`
+   *  (null when unknown); an MCP approval card says which tool it would use. */
+  requestOf(id: string): WaitingRequest | null {
+    for (const [rid, kind] of Object.entries(this.kinds[id] ?? {})) return { ...this.asks[id]?.[rid], kind };
+    if (!mcpAsks.waiting(id)) return null;
+    const card = mcpAsks.pending(id)[0];
+    if (card?.kind === 'human_ask') return { kind: 'question', question: card.title };
+    return { kind: 'tool', prompt: card?.tool?.replace(/^otto\./, '').replace(/[_.]+/g, ' ') };
+  }
+
+  /** What `id`'s running turn does, as far as this tab saw its events. */
+  doingOf(id: string): string | null {
+    return this.doing[id] ?? null;
+  }
+
   /** Read a waiting / working thread's newest turn once, when this tab has
    *  not seen its events (a reload). Called from a row, never in a derive. */
   ensure(id: string): void {
@@ -82,7 +132,11 @@ class InboxLive {
     if (status !== 'awaiting_permission') {
       if (!this.read.has(id)) return;
       delete this.kinds[id];
-      if (status !== 'working' && status !== 'starting') delete this.since[id];
+      delete this.asks[id];
+      if (status !== 'working' && status !== 'starting') {
+        delete this.since[id];
+        delete this.doing[id];
+      }
       this.read.set(id, seq);
       return;
     }
@@ -117,11 +171,17 @@ class InboxLive {
         if (seq < Math.max(visit.get(id) ?? -1, expected)) return;
         delete this.kinds[id];
         delete this.since[id];
+        delete this.asks[id];
+        delete this.doing[id];
         if (r.kind === 'events') {
           visit.set(id, -1);
           for (const ev of r.events) this.fold(ev);
         } else {
-          for (const q of r.snapshot.runtime_requests ?? []) if (q.status === 'pending') this.kinds[id] = { ...this.kinds[id], [q.id]: q.kind };
+          for (const q of r.snapshot.runtime_requests ?? []) if (q.status === 'pending') {
+            this.kinds[id] = { ...this.kinds[id], [q.id]: q.kind };
+            this.foldAsk(id, q);
+          }
+          for (const item of r.snapshot.turn_items ?? []) this.foldItem(id, item);
           const running = (r.snapshot.turns ?? []).find((t) => t.status === 'running' || t.status === 'pending');
           if (running?.started_at) this.since[id] = Date.parse(running.started_at);
         }
@@ -150,6 +210,8 @@ class InboxLive {
         this.refresh.clear();
         this.kinds = {};
         this.since = {};
+        this.asks = {};
+        this.doing = {};
       }
     };
   }

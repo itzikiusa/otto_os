@@ -1413,7 +1413,7 @@
     {:else if tab.error}<span class="qe-acc-count err">Error</span>
     {:else if tab.result}<span class="qe-acc-count">{plural(tab.result.stats.row_count, 'row')} · {tab.result.stats.duration_ms} ms</span>{/if}
   {/snippet}
-  <div class="qe-edit" class:writing={viewport.navDrawer && !resultsOpen} class:visual class:qe-collapsed={viewport.navDrawer && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl} onmousedowncapture={openTableAtPoint}>
+  <div class="qe-edit" class:writing={!output || (viewport.navDrawer && !resultsOpen)} class:visual class:qe-collapsed={viewport.navDrawer && !editorOpen} style="height: {Math.max(editorH, minEditorH)}px" bind:this={editHostEl} onmousedowncapture={openTableAtPoint}>
     {#if visual}{#key tab.uid}<LazyMount lazy={QueryBuilderLazy} what="the visual builder" variant="panel" props={{ tab, onsql: () => database.setTabMode('sql') }} />{/key}{/if}
     <!-- Kept mounted (hidden) in Visual mode, so ⌘Z in SQL mode reaches the builder's text. -->
     <div class="qe-cm" hidden={visual}>
@@ -1443,9 +1443,9 @@
     </div>
   </div>
 
-  <!-- A focusable separator is the ARIA window-splitter widget (paneResizer adds ↑/↓, Home/End). -->
+  <!-- A focusable separator is the ARIA window-splitter widget (paneResizer adds ↑/↓, Home/End). Before the first run it and the results are hidden, not unmounted: the grid keeps other tabs' state. -->
   <div
-    class="qe-splitter"
+    class="qe-splitter" class:qe-collapsed={!output}
     class:resizing
     role="separator"
     aria-orientation="horizontal"
@@ -1460,7 +1460,7 @@
     <span class="resize-label">Resize</span>
   </div>
 
-  <div class="qe-results" class:qe-collapsed={viewport.navDrawer && !resultsOpen}>
+  <div class="qe-results" class:qe-collapsed={!output || (viewport.navDrawer && !resultsOpen)}>
     {#if planShown && database.queryPlan}
       <div class="qe-plan" class:standalone={planOnly}>
         <LazyMount lazy={PlanViewLazy} what="the query plan" variant="panel" props={{ plan: database.queryPlan, onclose: () => database.closePlan() }} />

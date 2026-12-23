@@ -105,6 +105,9 @@ class WorkspaceStore {
    *  {@link getSession} instead of an O(n) `.find`. Rows are immutable
    *  (`$state.raw`; every update replaces the array), so no deep proxies. */
   sessionById: Map<Id, Session> = $derived(new Map(this.sessions.map((s) => [s.id, s] as const)));
+  /** Foreground sessions from other workspaces visible to this identity. */
+  otherWsSessions: Session[] = $state.raw([]);
+  otherWsSessionById: Map<Id, Session> = $derived(new Map(this.otherWsSessions.map((s) => [s.id, s] as const)));
   getSession(id: Id | null | undefined): Session | null { return id ? (this.sessionById.get(id) ?? null) : null; }
   /** The loaded row for `id` across current, scratch, and other workspaces. */
   getAnySession(id: Id | null | undefined): Session | null {
@@ -260,9 +263,10 @@ class WorkspaceStore {
     return (w ? w.my_role : this.myRole) !== 'viewer';
   }
 
-  activeSessionId: Id | null = $derived(this.panes[this.focusedPane] ?? null);
+  guestId: Id | null = $state(null); // the focused tile when it is another workspace's (focusTile)
+  activeSessionId: Id | null = $derived(this.guestId ?? this.panes[this.focusedPane] ?? null);
 
-  activeSession: Session | null = $derived(this.getSession(this.activeSessionId));
+  activeSession: Session | null = $derived(this.getAnySession(this.activeSessionId));
 
   /** Active (non-archived) sessions. */
   activeSessions: Session[] = $derived(this.buckets.active);
@@ -311,9 +315,6 @@ class WorkspaceStore {
     if (on) void this.refreshOtherSessions();
   }
 
-  /** Foreground sessions from other workspaces visible to this identity. */
-  otherWsSessions: Session[] = $state.raw([]);
-  otherWsSessionById: Map<Id, Session> = $derived(new Map(this.otherWsSessions.map((s) => [s.id, s] as const)));
   otherWsLoaded = $state(false); // refreshOtherSessions answered once (either way) for this identity
   otherWsStale = $state(false);
   private otherWsLoadedAt = 0;
@@ -692,7 +693,7 @@ class WorkspaceStore {
     if (this.tabsKey === key && !this.tabsHydrated) return;
     if (this.tabsKey !== key || !this.currentId) {
       this.tabRefs = [];
-      this.maximizedId = null;
+      this.maximizedId = this.guestId = null;
       if (layout.panes.length) layout.reset();
     }
     this.tabsKey = key;
@@ -1096,7 +1097,7 @@ class WorkspaceStore {
       return;
     }
     // Opening a session counts as attending to it — drop any "needs you" flag.
-    this.clearNeedsYou(id);
+    this.guestId = null; this.clearNeedsYou(id);
     if (!this.openTabsSet.has(id)) {
       this.tabRefs = [...this.tabRefs, ref];
       if (!this.tabsHydrated) this.pendingTabs = [...this.pendingTabs, ref];
@@ -1129,7 +1130,7 @@ class WorkspaceStore {
   /** Push the Agents or Threads route so Back and Forward walk session
    *  history. App's route effect then calls {@link openSession} once. */
   navigateToSession(id: Id): void {
-    router.go(sessionRoute(this.sessionById.get(id), id, this.sessionById));
+    this.guestId = null; router.go(sessionRoute(this.sessionById.get(id), id, this.sessionById));
   }
 
   /**
@@ -1322,10 +1323,10 @@ class WorkspaceStore {
   }
 
   /**
-   * User-facing tab close: every close gesture (× button, middle-click, ⌘W,
-   * context menu, mobile bar, sidebar ×) funnels here. Closing a session's tab
-   * ENDS the session — the same outcome as Archive / Delete from its menu — so
-   * a session can never linger running behind a closed tab. The user picks
+   * End a session: the End button, "End session…" in a menu, ⌘W, Delete on a
+   * focused tab and the mobile bar funnel here (an × only closes the view,
+   * {@link closeTab}). The outcome is the same as Archive / Delete from its
+   * menu. The user picks
    * Archive (stop, history kept, resumable) or Delete (stop, history gone) in
    * a confirm dialog with a "remember my choice" checkbox (reset in Settings →
    * Appearance); once remembered, a single close applies it without asking.
@@ -1415,11 +1416,11 @@ class WorkspaceStore {
       const del = pref === 'delete';
       const what = !many
         ? del
-          ? `Closing this tab stops “${name}” and permanently deletes its transcript. Usage may keep the title and time.`
-          : `Closing this tab archives “${name}”: it stops and keeps its history (resumable from the Archived list).`
+          ? `This stops “${name}” and permanently deletes its transcript. Usage may keep the title and time.`
+          : `This archives “${name}”: it stops and keeps its history (resumable from the Archived list).`
         : del
-          ? `Closing these tabs permanently deletes ${n} sessions and their transcripts. Usage may keep titles and times.`
-          : `Closing these tabs archives ${n} sessions: they stop and keep their history (resumable from the Archived list).`;
+          ? `This permanently deletes ${n} sessions and their transcripts. Usage may keep titles and times.`
+          : `This archives ${n} sessions: they stop and keep their history (resumable from the Archived list).`;
       const ok = await confirmer.ask(
         `${what}${busyNote}\n\nYour remembered choice is “Always ${pref}” — change it in Settings → Appearance.`,
         {
@@ -1431,10 +1432,10 @@ class WorkspaceStore {
       return ok ? pref : null;
     }
     const message = many
-      ? `Closing these tabs stops ${n} sessions. Archive lets you resume them later. Delete permanently removes the transcripts. Usage may keep titles and times.`
-      : `Closing this tab stops “${name}”. Archive lets you resume it later. Delete permanently removes the transcript. Usage may keep the title and time.`;
+      ? `This stops ${n} sessions. Archive lets you resume them later. Delete permanently removes the transcripts. Usage may keep titles and times.`
+      : `This stops “${name}”. Archive lets you resume it later. Delete permanently removes the transcript. Usage may keep the title and time.`;
     const picked = await confirmer.choose(message + busyNote, {
-      title: many ? `Close ${n} sessions?` : 'Close session?',
+      title: many ? `End ${n} sessions?` : 'End session?',
       options: [
         { label: many ? `Archive ${n} sessions` : 'Archive session', value: 'archive', kind: 'primary' },
         { label: many ? `Delete ${n} sessions` : 'Delete session', value: 'delete', kind: 'danger' },
@@ -1446,10 +1447,10 @@ class WorkspaceStore {
     return picked.value;
   }
 
-  /** Tooltip for a session tab's × (and the split pane ×): says what closing
-   *  it will actually do under the current remembered preference. */
-  closeTabTitle(id: Id, noun: 'tab' | 'session' = 'tab'): string {
-    const base = `Close ${noun} (⌘W)`;
+  /** Tooltip for a session's End button: says what ending it will actually
+   *  do under the current remembered preference. */
+  endTitle(id: Id): string {
+    const base = 'End session (⌘W)';
     if (!this.isEndable(id)) return base;
     if (ui.closeTabPref === 'archive') return `${base} — archives the session (resumable)`;
     if (ui.closeTabPref === 'delete') return `${base} — deletes the session and transcript`;
@@ -1614,7 +1615,12 @@ class WorkspaceStore {
 
   toggleMaximize(id: Id): void {
     this.maximizedId = this.maximizedId === id ? null : id;
-    if (this.maximizedId) this.openSession(id);
+    if (this.maximizedId) this.focusTile(id);
+  }
+
+  focusTile(id: Id): void {
+    if (this.sessionById.has(id) || !this.otherWsSessionById.has(id)) return this.openSession(id);
+    this.guestId = id; this.clearNeedsYou(id); this.unread = { ...this.unread, [id]: false };
   }
 
   /** Delete: remove the session entirely (PTY killed, row + history gone). */

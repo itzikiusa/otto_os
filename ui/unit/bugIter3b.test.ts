@@ -836,21 +836,17 @@ test('graphActions.resetTo aborts on repo switch across choose and undo catches 
   assert.equal(errors.length, 1);
 });
 
-test('Brokers clusterActions and overviewMetricsFeed encode cluster IDs', async () => {
+test('The Kafka viewer and overviewMetricsFeed encode cluster IDs', async () => {
   const calls: string[] = [];
   const fakeApi = {
     get: async (u: string) => { calls.push(u); return { brokers: [] }; },
     post: async (u: string) => { calls.push(u); return { ok: true, broker_count: 1, cluster_id: 'c' }; },
   };
-  const ca = loadSource(src('modules/brokers/clusterActions.ts'), {
-    '../../lib/api/client': { api: fakeApi },
-    '../../lib/toast.svelte': { toasts: { success: () => {}, error: () => {} } },
-    '../../lib/toastError': { toastError: () => {} },
-    '../../lib/confirm.svelte': { confirmer: { ask: async () => true } },
-    '../../lib/stores/brokers.svelte': { brokers: { removeCluster: async () => {} } },
-    '../../lib/plural': { plural: (n: number, s: string) => `${n} ${s}` },
+  const viewer = componentFunctions(src('modules/brokers/ClusterViewer.svelte'), ['testConn'], {
+    cluster: { id: 'cl/1#a', name: 'Prod' }, probeSeq: 0, testing: false, lastLatencyMs: null, tunnelState: 'idle', tunnelError: null,
+    api: fakeApi, connectionList: { recordCheck() {} }, toasts: { success() {}, error() {} }, toastError() {}, loadErrorText: String,
   });
-  await (ca.testConn as (c: { id: string; name: string }) => Promise<void>)({ id: 'cl/1#a', name: 'Prod' });
+  await viewer.testConn();
 
   const feed = loadSource(src('modules/brokers/overviewMetricsFeed.ts'), {
     '../../lib/api/client': { api: fakeApi },

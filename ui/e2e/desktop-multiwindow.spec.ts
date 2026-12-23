@@ -76,7 +76,7 @@ test('view-mode change in w2 does not leak into the main window key', async ({ p
   // Toggle tiled view through the real toolbar if present; fall back to the
   // store call through the module registry is intentionally avoided — the
   // toolbar is the user path. The button carries an aria-label.
-  const tiled = page.locator('button[aria-label="Tiled view"]').first();
+  const tiled = page.getByTestId('agents-view-tiles');
   if (await tiled.isVisible().catch(() => false)) {
     await tiled.click();
     await expect

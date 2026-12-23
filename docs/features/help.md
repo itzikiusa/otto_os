@@ -51,8 +51,8 @@ installed UI:
 | **Report / Group / Occurrence** | Saved **IDE → Security** scan snapshot (`Report`), grouping by rule/package (`Group`), and individual recorded finding location (`Occurrence`). **Insights** saves periodic narrative reports across agents. |
 | **Review states** | **Open**, **In progress**, **Not relevant**, **False positive** (subset of **Not relevant**), plus **Confirmed**, **Deferred**, **Accepted risk**, and **Duplicate** in **Review history**. |
 
-To find a page that does not appear in the sidebar, open **More** or press
-⌘K and search for its name. On a phone, open **Menu** first. The Getting
+To find a page that does not appear in the sidebar, open its section (and
+**More** inside it) or press ⌘K and search for its name. On a phone, open **Menu** first. The Getting
 started guide includes these four paths.
 
 1. **First project & file:** Sidebar **IDE** (or `⌘K` → **Go to IDE**) → project switcher / file tree / `⇧⇧` Search everywhere.

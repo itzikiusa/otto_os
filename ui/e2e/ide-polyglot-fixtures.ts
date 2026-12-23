@@ -443,7 +443,8 @@ export async function createPolyglotSeed(): Promise<PolyglotWorkspaceSeed> {
     });
     await daemonCall(c.ctx, c.base, c.token, 'POST', '/ide/run-configs', {
       target,
-      id: 'py-settlement-debug',
+      // Ids are global to the daemon, which the specs of one run share.
+      id: `py-settlement-debug-${ws.id}`,
       name: 'Python Settlement Debug',
       runner: 'python',
       command: 'python3',

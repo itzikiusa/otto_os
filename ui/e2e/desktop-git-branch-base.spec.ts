@@ -105,7 +105,7 @@ test('large intentional change can be canceled, committed and published to the r
     const url = new URL(res.url());
     return url.pathname.endsWith('/diff') && url.searchParams.get('path') === 'generated.txt';
   });
-  await page.goto(`/#/git/${id}/graph`);
+  await page.goto(`/#/git/${id}/changes`);
   const diff = await preview;
   expect(diff.status()).toBe(200);
   expect(await diff.json()).toMatchObject({
@@ -116,7 +116,7 @@ test('large intentional change can be canceled, committed and published to the r
   await expect(previewPanel).toContainText(/132[^0-9]?096 added/);
   await expect(previewPanel).toContainText('too large to preview');
   await expectFullyInViewport(page, previewPanel);
-  await expect(page.locator('.wp-diff').getByRole('button', { name: /Pick hunks|Load anyway|Stage hunk|Discard hunk|Unstage hunk/ })).toHaveCount(0);
+  await expect(page.locator('.wp-diff').getByRole('button', { name: /Pick hunks|Load anyway|this part/ })).toHaveCount(0);
   await page.screenshot({ path: info.outputPath('large-preview.png'), animations: 'disabled' });
   const card = page.getByTestId('commit-card');
   const summary = card.getByLabel('Commit summary');
@@ -125,7 +125,7 @@ test('large intentional change can be canceled, committed and published to the r
   const commit = page.getByRole('dialog', { name: /Large commit/ });
   for (const action of ['Cancel', 'Commit anyway']) {
     // Publication is an explicit second action below.
-    await card.getByRole('button', { name: 'Commit only', exact: true }).click();
+    await card.locator('.wc-commit').click();
     await expect(commit).toContainText('128 MiB', { timeout: 20000 });
     await expectFullyInViewport(page, commit);
     if (action === 'Cancel') await page.screenshot({ path: info.outputPath('commit.png') });
@@ -134,7 +134,7 @@ test('large intentional change can be canceled, committed and published to the r
     if (action === 'Cancel') {
       expect(git('rev-parse', 'HEAD')).toBe(before);
       await expect(summary).toHaveValue('Refresh generated dataset');
-      await expect(card.getByRole('button', { name: 'Commit only', exact: true })).toBeEnabled();
+      await expect(card.locator('.wc-commit')).toBeEnabled();
       await expect(page.getByTestId('commit-failure')).toHaveCount(0);
       await expect(page.getByText('Couldn’t commit the changes', { exact: true })).toHaveCount(0);
       await page.screenshot({ path: info.outputPath('commit-canceled.png'), animations: 'disabled' });
@@ -211,7 +211,7 @@ test('a summary-only preview remains read-only and does not hide the next regula
   const pane = page.locator('.wip-panel .wp-diff');
   const readOnly = page.getByRole('region', { name: 'Read-only change summary' });
   await expect(readOnly).toContainText('100 added · 12 deleted');
-  await expect(pane.getByRole('button', { name: /hunk|Load anyway/i })).toHaveCount(0);
+  await expect(pane.getByRole('button', { name: /hunk|this part|Load anyway/i })).toHaveCount(0);
   await page.locator('.wp-name', { hasText: 'regular.txt' }).click();
   await expect(pane).toContainText('regular file content');
   await expect(readOnly).toHaveCount(0);

@@ -105,6 +105,9 @@ function showTool(ctx: IdeActionCtx, tab: 'git' | 'dbwatch' | 'devices' | 'termi
 /** The language server's hierarchy at the focused (or first) editor's caret, in the Usages dock (ideEditorWindowEvents.ts). */
 const openHierarchy = (kind: 'call' | 'type'): void => void window.dispatchEvent(new CustomEvent('otto:ide-hierarchy', { detail: { kind } }));
 
+/** Through the open file's changed places, then on to the next changed file (Git, against the last commit). */
+const goToChange = (delta: 1 | -1): void => void import('../git/ideTreeChangeNav').then((m) => m.stepToChange(delta));
+
 const NEXT_KEYMAP = { jetbrains: 'standard', standard: 'vim', vim: 'jetbrains' } as const;
 const KEYMAP_NAME = { jetbrains: 'JetBrains', standard: 'Standard', vim: 'Vim' } as const;
 
@@ -143,6 +146,9 @@ export const IDE_ACTIONS: readonly IdeAction[] = [
   // Navigate & tabs
   { id: 'back', title: 'Navigate back', group: 'Navigate', icon: 'chevronLeft', homes: ['search'], shortcut: 'navigateBack', run: () => void navigateIdeBack() },
   { id: 'forward', title: 'Navigate forward', group: 'Navigate', icon: 'chevronRight', homes: ['search'], shortcut: 'navigateForward', run: () => void navigateIdeForward() },
+  // No keys of their own: found in ⌘K and the quick open.
+  { id: 'nextChange', title: 'Next change', group: 'Navigate', icon: 'chevronDown', homes: PS, keywords: 'git modified diff hunk changed file', disabled: noTarget, run: () => goToChange(1) },
+  { id: 'prevChange', title: 'Previous change', group: 'Navigate', icon: 'chevronUp', homes: PS, keywords: 'git modified diff hunk changed file', disabled: noTarget, run: () => goToChange(-1) },
   { id: 'switchHeaderSource', title: 'Switch header / source', group: 'Navigate', icon: 'swap', homes: PS, shortcut: 'switchHeaderSource', keywords: 'cpp c header source hpp clangd', disabled: noFile, run: () => void ide.switchHeaderSource() },
   { id: 'reveal', title: 'Reveal active file in project tree', group: 'Navigate', icon: 'target', homes: PS, disabled: noFile, run: () => void ide.revealInProjectTree(ide.focusedPath ?? undefined) },
   { id: 'save', title: 'Save file', group: 'Tabs', icon: 'download', homes: ['search'], shortcut: 'save', disabled: noFile, run: () => void ide.saveFile(ide.focusedPath ?? undefined) },

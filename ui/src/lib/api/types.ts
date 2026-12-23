@@ -32,6 +32,7 @@ export * from './types/git-merge';
 export * from './types/git-commit';
 export * from './types/goal-loops';
 export * from './types/ide';
+export * from './types/ide-git';
 export * from './types/scratch-mockups';
 export * from './types/ide-notebooks';
 export * from './types/ide-db-watch';
@@ -74,6 +75,7 @@ export * from './types/vault';
 export * from './types/workflows';
 export * from './types/live-line';
 export * from './types/workflow-reach';
+export * from './types/workflow-starts';
 
 /** Optional params on steps that launch a new workflow agent thread. */
 export interface WorkflowThreadOptions {

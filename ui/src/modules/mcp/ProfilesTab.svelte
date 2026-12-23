@@ -35,7 +35,8 @@
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SideRow from '../../lib/components/side/SideRow.svelte';
 
-  let { refreshKey = 0 }: { refreshKey?: number } = $props();
+  /** `onback`: back to the tools the profiles are made of. */
+  let { refreshKey = 0, onback }: { refreshKey?: number; onback?: () => void } = $props();
 
   const isAdmin = $derived(auth.can('mcp', 'admin'));
   let selectedId = $state<string | null>(null);
@@ -205,12 +206,16 @@
       error={mcpProfiles.error}
       onretry={() => void reload()}
     >
+      {#if onback}
+        <!-- A way out, not a profile: a button above the list, never its first row. -->
+        <button type="button" class="btn small back" data-testid="mcp-profiles-back" onclick={onback}><Icon name="chevronLeft" size={12} />Back to tools</button>
+      {/if}
       {#if profiles.length > 0}
         <div class="prof-search-wrap">
           <input
             type="search"
             dir="auto"
-            class="prof-search"
+            class="input prof-search"
             bind:value={profileQuery}
             placeholder="Filter profiles…"
             aria-label="Filter profiles"
@@ -245,7 +250,7 @@
     <p class="muted small intro">
       A profile is a named slice of Otto’s MCP tools. Sessions pick one or more when they start (the
       default is preselected) and see only those tools; outside agents can attach a single profile.
-      Profiles only narrow — permissions, the Tools checklist and approvals still apply.
+      Profiles only narrow — permissions, the switches in Access and approvals still apply.
     </p>
       {#if removedNotice}
         <Notice title="Profile deleted" ondismiss={() => (removedNotice = false)}>The profile you had open was deleted elsewhere.</Notice>
@@ -276,7 +281,7 @@
           <h4 class="sec">Connect from outside</h4>
           <p class="muted small">
             Attach an external Claude Code or Codex as <strong>{cfg.label}</strong> only. Mint a token under
-            <em>Tools → Connect an external client</em> and replace the placeholder.{selected.locked ? ' Full is the plain all-tools connection.' : ''}
+            <a href="#/mcp/connections/clients">Connections → Connect a client</a> and replace the placeholder.{selected.locked ? ' Full is the plain all-tools connection.' : ''}
           </p>
           <Tabs label="Config format" size="s" tabs={CONFIG_TABS} value={configTab} onchange={(id) => (configTab = id)} />
           <div class="snippet" data-testid="mcp-profile-config">
@@ -312,21 +317,14 @@
     gap: 12px;
     padding: 18px 20px 32px;
   }
+  .back { margin: 6px 8px 0; }
+  @media (pointer: coarse) { .back { min-block-size: 44px; } }
   .prof-search-wrap {
     padding: 6px 8px;
     border-bottom: 1px solid var(--border);
   }
   .prof-search {
-    width: 100%;
-    box-sizing: border-box;
-    height: 28px;
-    padding: 0 8px;
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
+    inline-size: 100%;
   }
   .prof-empty {
     padding: 10px 12px;

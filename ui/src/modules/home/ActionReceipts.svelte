@@ -8,6 +8,9 @@
   import { changed, receipts, confirmResult } from '../../lib/receipts/store';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { usePageActive } from '../../lib/pageActive.svelte';
+  import type { IconName } from '../../lib/components/Icon.svelte';
+  import HomeFold from './HomeFold.svelte';
+  import HomeRow from './HomeRow.svelte';
   import { today } from './today.svelte';
 
   let rows = $state.raw<Receipt[]>([]);
@@ -23,6 +26,7 @@
     const feature = kind === 'build' ? 'ci' : kind === 'jira' ? 'product' : kind === 'workflow' ? 'workflows' : 'git';
     return auth.can(feature, 'view') && (!lightMode.active || lightRouteAllowed(feature));
   }
+  const iconOf = (row: Receipt): IconName => row.target.kind === 'build' ? 'pipeline' : row.target.kind === 'jira' ? 'ticket' : row.target.kind === 'workflow' ? 'split' : 'pr';
   const visible = $derived(rows.filter(allowed));
   const unknown = $derived(visible.filter(unsettled).length);
   $effect(() => { today.unconfirmed = unknown; return () => { today.unconfirmed = 0; }; });
@@ -70,41 +74,32 @@
 </script>
 
 {#if visible.length}
-  <details class="receipts">
-    <summary>Action receipts ({visible.length}){#if unknown}{' · '}{unknown} to check{/if}</summary>
+  <HomeFold title={`Action receipts (${visible.length})${unknown ? ` · ${unknown} to check` : ''}`} class="receipts" open={!!today.expanded.receipts} ontoggle={(open) => (today.expanded.receipts = open)}>
     {#if unavailable}
       <LoadState variant="compact" what="saved receipts" error="Device storage unavailable." empty onretry={() => revision++} />
     {/if}
-    {#if temporary}<span>Unstored actions stay in this window until it reloads.</span>{/if}
-    {#if error}<p use:announceShown={error}>{error}</p>{/if}
+    {#if temporary}<p>Unstored actions stay in this window until it reloads.</p>{/if}
+    {#if error}<p class="failure" use:announceShown={error}>{error}</p>{/if}
     {#each visible as row (row.id)}
-      <div class="entry">
-        <div class="subject">
-          <strong>{verbs[row.target.kind]}</strong>
-          <span dir="auto">{describe(row)}</span>
+      <HomeRow icon={iconOf(row)} tone={unsettled(row) ? 'warning' : ''} title={verbs[row.target.kind]} tip={describe(row)}>
+        {#snippet sub()}
+          <span class="what" dir="auto">{describe(row)}</span>
           <span class:uncertain={unsettled(row)}>{outcomes[row.state]} · {formatDateTime(row.at)}</span>
-        </div>
-        <div class="actions">
-          <button class="btn small" disabled={!!busy} onclick={() => open(row)}>Open destination</button>
+        {/snippet}
+        {#snippet actions()}
+          <button type="button" class="btn small" disabled={!!busy} onclick={() => open(row)}>Open destination</button>
           {#if unsettled(row)}
-            <button class="btn small" disabled={!!busy} onclick={() => reconcile(row)}>Record result…</button>
+            <button type="button" class="btn small" disabled={!!busy} onclick={() => reconcile(row)}>Record result…</button>
           {/if}
-        </div>
-      </div>
+        {/snippet}
+      </HomeRow>
     {/each}
-  </details>
+  </HomeFold>
 {/if}
 
 <style>
-  .receipts { background: var(--surface); border-radius: var(--radius-l); padding: var(--sp-4); }
-  summary { cursor: pointer; font-weight: 600; font-size: var(--fs-m); }
-  .entry, .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
-  .entry { padding-block-start: var(--sp-4); }
-  .subject { flex: 1 1 200px; min-inline-size: 0; overflow-wrap: anywhere; display: grid; gap: var(--sp-1); }
-  span { font-size: var(--fs-s); color: var(--text-dim); }
+  p { margin: 0; padding-block: var(--sp-3); font-size: var(--fs-s); color: var(--text-dim); }
+  .failure { color: var(--danger); }
+  .what { overflow-wrap: anywhere; }
   .uncertain { color: var(--warning); }
-  p { color: var(--danger); }
-  @media (max-width: 640px), (pointer: coarse) {
-    button, summary { min-block-size: 44px; }
-  }
 </style>

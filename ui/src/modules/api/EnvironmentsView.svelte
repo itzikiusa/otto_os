@@ -329,7 +329,7 @@
 >
   {#snippet list()}
     {#snippet searchBox()}
-      <label class="input-group">
+      <label class="side-search">
         <Icon name="search" size={12} />
         <input dir="auto" type="search" aria-label="Find an environment or variable name" placeholder="Environment or variable" bind:value={search}
           onkeydown={e => {

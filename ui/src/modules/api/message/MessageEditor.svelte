@@ -13,7 +13,7 @@
   import { safeJsonParseResult } from '../../../lib/safeJson';
   import { apiClient, withMessage } from '../../../lib/stores/apiClient.svelte';
   import { toasts } from '../../../lib/toast.svelte';
-  import VarChipsBar from '../VarChipsBar.svelte';
+  import MissingVariable from '../MissingVariable.svelte';
   import MessageFields from './MessageFields.svelte';
   import MessageOptions from './MessageOptions.svelte';
 
@@ -38,7 +38,7 @@
   const shown = $derived(tabs.some((t) => t.id === part) ? part : 'message');
   // The body is scanned on its own: it can be long, and most edits aren't in it.
   const bodyNames = $derived(varNames(draft.body));
-  const vars = $derived(messageVars(m, bodyNames, apiClient.runtimeVars, apiClient.activeEnv));
+  const missing = $derived(messageVars(m, bodyNames, apiClient.runtimeVars, apiClient.activeEnv).filter((v) => v.kind === 'missing'));
 
   // A field the queue has no use for hides, unless it holds something.
   const fifo = $derived(isFifo(m));
@@ -68,8 +68,13 @@
 {/snippet}
 
 <div class="message" class:compact data-testid="message-editor">
-  {#if vars.length > 0}<VarChipsBar usedVars={vars} env={apiClient.activeEnv} canEdit={apiClient.home.canEdit} />{/if}
-  <Tabs label="Message parts" {tabs} value={shown} onchange={(id) => (part = id)} idBase="api-msg" />
+  <MissingVariable blocks {missing} env={apiClient.activeEnv} canEdit={apiClient.home.canEdit} />
+  <Tabs variant="pill" label="Message parts" {tabs} value={shown} onchange={(id) => (part = id)} idBase="api-msg">
+    <!-- Beside the parts, as the tools of a response's body: the row below has no room for it. -->
+    {#snippet trailing()}
+      {#if shown === 'message' && m.body_format === 'json'}<button type="button" class="btn ghost small format" onclick={format}>Format JSON</button>{/if}
+    {/snippet}
+  </Tabs>
   <div class="body" role="tabpanel" id="api-msg-panel-{shown}" aria-labelledby="api-msg-tab-{shown}">
     {#if shown === 'message'}
       {#if kind === 'kafka'}
@@ -86,29 +91,27 @@
         </div>
       {/if}
       <div class="bar">
-        <label>Format
-          <select class="input" value={m.body_format} onchange={(e) => set({ body_format: e.currentTarget.value as MessageBodyFormat })}>
+        <span class="pair"><label for="{uid}-format">Format</label>
+          <select id="{uid}-format" class="input fit" style:--chars={m.body_format === 'base64' ? 22 : 4} value={m.body_format} onchange={(e) => set({ body_format: e.currentTarget.value as MessageBodyFormat })}>
             <option value="json">JSON</option><option value="text">Text</option>{#if kind !== 'sqs'}<option value="base64">Base64 (sent as bytes)</option>{/if}
           </select>
-        </label>
+        </span>
         {#if kind === 'activemq'}
-          <label>Arrives as
-            <select class="input" value={m.jms_type} onchange={(e) => set({ jms_type: e.currentTarget.value as 'text' | 'bytes' })}>
+          <span class="pair"><label for="{uid}-jms">Arrives as</label>
+            <select id="{uid}-jms" class="input" value={m.jms_type} onchange={(e) => set({ jms_type: e.currentTarget.value as 'text' | 'bytes' })}>
               <option value="text">TextMessage</option><option value="bytes">BytesMessage</option>
             </select>
-          </label>
+          </span>
         {/if}
-        <label title={'{{$index}} is the number of the copy, from 1'}>Copies
-          <input class="input copies" type="number" min="1" max={MAX_COPIES} step="1" value={m.count} oninput={(e) => set({ count: num(e.currentTarget.value) ?? 1 })} />
-        </label>
-        <span class="space"></span>
-        {#if m.body_format === 'json'}<button type="button" class="btn ghost small" onclick={format}>Format JSON</button>{/if}
+        <span class="pair" title={'{{$index}} is the number of the copy, from 1'}><label for="{uid}-copies">Copies</label>
+          <input id="{uid}-copies" class="input copies" type="number" min="1" max={MAX_COPIES} step="1" value={m.count} oninput={(e) => set({ count: num(e.currentTarget.value) ?? 1 })} />
+        </span>
       </div>
       {#if m.count > 1}<p class="help">Sends {m.count} copies, one after the other, and stops at the first one that isn’t confirmed. Use <code>{'{{$index}}'}</code> for the number of the copy.</p>{/if}
       {#if compact}
         <textarea dir="ltr" class="input mono area" aria-label="Message body" value={draft.body} spellcheck="false" oninput={(e) => setBody(e.currentTarget.value)}></textarea>
       {:else}
-        <div class="editor"><LazyCodeEditor lsp={false} wrap highlightLineLimit={20000} path={m.body_format === 'json' ? 'message.json' : 'message.txt'} content={draft.body} {root} language={m.body_format === 'json' ? 'json' : ''} readOnly={false} onchange={setBody} /></div>
+        <div class="editor"><LazyCodeEditor tokens lsp={false} wrap highlightLineLimit={20000} path={m.body_format === 'json' ? 'message.json' : 'message.txt'} content={draft.body} {root} language={m.body_format === 'json' ? 'json' : ''} readOnly={false} onchange={setBody} /></div>
       {/if}
     {:else if shown === 'fields'}
       <p class="help">{fields.hint}</p>
@@ -126,12 +129,13 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 0 12px; }
   .grid :global(.field) { margin-block-end: 0; }
   .bar { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
-  .bar label { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
-  .bar label > :is(select, input) { inline-size: auto; }
-  .bar label > .copies { inline-size: 72px; }
-  .space { flex: 1; }
+  .pair { display: inline-flex; align-items: center; gap: 8px; font-size: var(--fs-s); color: var(--text-dim); }
+  .pair > :is(select, input) { inline-size: auto; }
+  /* As wide as the chosen word, not as the longest option. */
+  .pair > .fit { inline-size: calc(var(--chars) * 1ch + 48px); }
+  .pair > .copies { inline-size: 72px; }
   .help { margin: 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
   .area { inline-size: 100%; min-block-size: 120px; font-size: var(--fs-s); }
   .editor { block-size: 240px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
-  @media (max-width: 640px), (pointer: coarse) { .bar :is(select, input, button), .grid input { min-block-size: 44px; } }
+  @media (max-width: 640px), (pointer: coarse) { .bar :is(select, input), .grid input, .format { min-block-size: 44px; } }
 </style>

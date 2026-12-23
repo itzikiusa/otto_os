@@ -2,8 +2,9 @@
   import { safeJsonParseResult } from '../../lib/safeJson';
   import { getDateTimeFormat } from '../../lib/intlCache';
   import { toastError } from '../../lib/toastError';
-  // The approval queue — dangerous tool calls and `otto.ask_human_approval`
-  // requests waiting on a human. Shows the redacted args (never the full/secret
+  // The approval queue of the Requests tab — dangerous tool calls and
+  // `otto.ask_human_approval` requests waiting on a human. A card says the
+  // decision in words; the redacted args are one click away (never the full/secret
   // values; the server binds the hash of the FULL args). Approve/Deny with the
   // card's one optional note (Deny does not ask a second time). The requester
   // cannot approve their own DIRECT request (enforced server-side) — but a request raised by their own agent session /
@@ -14,17 +15,18 @@
   // without a manual reload. "Approve & always allow…" on an `otto.*` tool
   // call opens the auto-approve rule form prefilled with that tool and the
   // requesting session (else its workspace), then approves this request.
-  import { tick } from 'svelte';
+  import { tick, type Snippet } from 'svelte';
+  import { router } from '../../lib/router.svelte';
+  import { argsLine } from './mcpHome';
+  import { requestHeading } from './requestWords';
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import AgentByline from '../../lib/components/AgentByline.svelte';
   import ApprovalActions from '../../lib/components/ApprovalActions.svelte';
-  import ApprovalOutcome from '../../lib/components/ApprovalOutcome.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import RelTime from '../../lib/components/RelTime.svelte';
-  import { runStateLabel, sentenceCase } from '../../lib/labels';
+  import { sentenceCase } from '../../lib/labels';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { mcpCpApi } from '../../lib/api/mcp';
@@ -36,6 +38,7 @@
   import { rel } from '../../lib/stores/now.svelte';
   import type { McpApproval, McpApprovalCursor, McpAutoApproveList } from '../../lib/api/types';
   import McpPill from './McpPill.svelte';
+  import ApprovalDecided from './ApprovalDecided.svelte';
   import AutoApproveForm from './AutoApproveForm.svelte';
   import { mcpCpExtraApi } from './cp-api';
   import NeedsYouLink from '../home/LazyNeedsYouLink.svelte';
@@ -47,6 +50,7 @@
   import SlackMessage from './SlackMessage.svelte';
   import SlackAsMeOffer from './SlackAsMeOffer.svelte';
   import SlackRuleCheck from './SlackRuleCheck.svelte';
+  import WorkflowChanges from './WorkflowChanges.svelte';
   import type { MemberEntry } from '../../lib/api/types';
 
   let {
@@ -59,6 +63,7 @@
     pendingNextCursor,
     ondecided,
     refreshKey = 0,
+    calm,
   }: {
     server?: string;
     servers?: readonly { id: string; name: string }[];
@@ -71,6 +76,8 @@
     pendingNextCursor?: McpApprovalCursor | null;
     ondecided?: () => void;
     refreshKey?: number;
+    /** Shown when nothing waits, in place of the plain empty state. */
+    calm?: Snippet;
   } = $props();
 
   const APPR_TIME_FMT = getDateTimeFormat(undefined, {
@@ -376,6 +383,27 @@
     }
   });
 
+  // A link can name one request (#/mcp/home/<id>, from Home and Needs you).
+  // Wait for a fresh first page and consume the link once, so a retry or a tab
+  // change cannot bring it back.
+  $effect(() => {
+    const [module, section, wanted] = router.parts;
+    if (module !== 'mcp' || (section !== 'home' && section !== 'requests') || !wanted || !pendingApprovals) return;
+    const found = pendingApprovals.some((a) => a.id === wanted);
+    router.replace('mcp/requests');
+    if (!found) {
+      toasts.info('This request is no longer in the pending list.');
+      return;
+    }
+    showAll = false;
+    focusedId = wanted;
+    void tick().then(() => {
+      const el = queueEl?.querySelector<HTMLElement>(`[data-approval-id="${CSS.escape(wanted)}"]`);
+      el?.scrollIntoView({ block: 'nearest' });
+      el?.focus({ preventScroll: true });
+    });
+  });
+
   // Codex UX #124: scope J/K/A/D triage shortcuts strictly to when focus is
   // inside the ApprovalsTab queue container (never global window listeners
   // that could approve/deny while typing or interacting elsewhere).
@@ -423,14 +451,14 @@
 >
   <div class="bar">
     {#if server}<button type="button" class="btn small" onclick={onback}>Back to servers</button>{/if}
-    <h2>Approvals{server ? ' · ' + (servers?.find(s => s.id === server)?.name ?? server) : ''}</h2>
+    <h2>{showAll ? 'All requests' : 'Waiting for you'}{server ? ' · ' + (servers?.find(s => s.id === server)?.name ?? server) : ''}</h2>
     {#if !loading && !loadError}
       <Badge tone={!showAll && displayCount > 0 ? 'warn' : 'neutral'}>
         <span class="num">{displayCount} {server && hasMore ? 'loaded' : showAll ? 'total' : 'pending'}</span>
       </Badge>
     {/if}
     {#if pendingIds.length > 0}
-      <span class="kbd-hint" data-testid="mcp-approvals-kbd" aria-label="Keyboard shortcuts when queue is focused: J and K select, A approves, D denies">
+      <span class="kbd-hint" data-testid="mcp-approvals-kbd" aria-label="Keyboard shortcuts: J and K select while the queue is focused, A approves and D denies the request that has the focus">
         <kbd>J</kbd>/<kbd>K</kbd> select · <kbd>A</kbd> approve · <kbd>D</kbd> deny (when focused)
       </span>
     {/if}
@@ -447,9 +475,12 @@
   <!-- One wrapper owns every state: skeleton on first load, inline error + Retry,
        and — when a REFRESH fails with approvals on screen — the stale bar, so a
        security queue never silently shows old data as current. -->
+  <div class="state" data-testid={loadError && !approvals.length ? 'mcp-outage' : undefined}>
   <LoadState what="approvals" {loading} error={loadError} empty={approvals.length === 0} onretry={() => void load()}>
     {#snippet emptyView()}
+      {#if calm && !server && !showAll}{@render calm()}{:else}
       <EmptyState variant="panel" icon="check" title={server && hasMore ? 'No match on the pages loaded so far' : showAll ? 'No approvals yet' : 'No pending approvals'} />
+      {/if}
     {/snippet}
     <div class="list">
       {#each approvals as a (a.id)}
@@ -459,12 +490,13 @@
           class="ap-card"
           class:triage-focus={a.status === 'pending' && a.id === focusedId}
           data-approval-id={a.id}
+          data-testid="mcp-approval"
           tabindex="-1"
           onfocusin={() => { if (a.status === 'pending') focusedId = a.id; }}
         >
           <div class="chead">
             <span class="chip">{a.kind === 'human_ask' ? 'Human ask' : 'Tool call'}</span>
-            <span class="title">{a.title}</span>
+            <h3 class="title" title={a.title} dir="auto">{requestHeading(a)}</h3>
             {#if a.risk_label}<McpPill kind="risk" value={a.risk_label} small />{/if}
             <McpPill kind="status" value={a.status} small />
             <span class="grow"></span>
@@ -472,7 +504,7 @@
           </div>
           <div class="meta">
             {#if a.server_name || a.tool}
-              <span class="route mono">{a.server_name ?? '—'}{a.tool ? ` → ${a.tool}` : ''}</span>
+              <span class="route mono" dir="ltr">{a.server_id || !a.tool ? `${a.server_name ?? '—'}${a.tool ? ' → ' : ''}` : ''}{argsLine(a)}</span>
             {/if}
             {#if a.requested_by_session_id}
               {@const sid = a.requested_by_session_id}
@@ -496,23 +528,14 @@
           {#if post}
             <SlackMessage {post} raw={prettyArgs(a.args_redacted_json)} />
           {:else if workflow}
-            <div class="workflow-changes" data-testid="workflow-changes">
-              <p class="detail">{workflow.message}</p>
-              <strong>{workflow.diff.name} · version {workflow.diff.expected_version}</strong>
-              <span class="by">{workflow.diff.workflow_id}</span>
-              {#each workflow.diff.changes as change}
-                <p class="detail"><strong>{change.node_name || change.node_id}</strong>
-                  {change.node_name ? '(' + change.node_id + ')' : ''} · {change.field}</p>
-                <span class="by">Before</span>
-                <pre class="args">{change.old ?? '(unset)'}</pre>
-                <span class="by">After</span>
-                <pre class="args">{change.new}</pre>
-              {/each}
-            </div>
+            <WorkflowChanges {workflow} />
           {:else}
             {#if a.detail}<p class="detail">{a.detail}</p>{/if}
             {#if a.args_redacted_json && a.args_redacted_json !== '{}'}
-              <pre class="args">{prettyArgs(a.args_redacted_json)}</pre>
+              <details class="raw">
+                <summary>Raw arguments</summary>
+                <pre class="args">{prettyArgs(a.args_redacted_json)}</pre>
+              </details>
             {/if}
           {/if}
           {#if a.tool && a.workspace_id && slackBotTool(a.tool) && auth.can('mcp', 'admin') &&
@@ -556,28 +579,14 @@
                 {/snippet}
               </ApprovalActions>
             </div>
-          {:else if a.status === 'approved' || a.status === 'denied' || a.status === 'consumed'}
-            <!-- `consumed` = approved and then used by the call. -->
-            <div class="decided" title={a.decided_by ?? undefined}>
-              <ApprovalOutcome outcome={a.status === 'denied' ? 'denied' : 'approved'} by={a.decided_by ? who(a.decided_by) : null} at={a.decided_at} note={a.decision_note} />
-            </div>
-          {:else if a.status === 'expired'}
-            <div class="decided">
-              <ApprovalOutcome outcome="expired" at={a.expires_at ?? a.decided_at} note={a.decision_note} />
-            </div>
           {:else}
-            <!-- Canceled (or a state this build doesn't know): the same one-line
-                 outcome shape as ApprovalOutcome — word · by · when · note. -->
-            <div class="decided outcome-line">
-              <span title={a.decided_by ?? undefined}>{runStateLabel(a.status)}{a.decided_by ? ` by ${who(a.decided_by)}` : ''}</span>
-              {#if a.decided_at}<span aria-hidden="true">·</span><RelTime iso={a.decided_at} />{/if}
-              {#if a.decision_note}<span aria-hidden="true">·</span><span class="note">“{a.decision_note}”</span>{/if}
-            </div>
+            <ApprovalDecided approval={a} {who} />
           {/if}
         </div>
       {/each}
     </div>
   </LoadState>
+  </div>
   {#if !loading && !loadError && hasMore}
     <div class="more-bar">
       <button class="btn small" disabled={loadingMore} onclick={() => void loadMore()}>
@@ -606,6 +615,9 @@
 {/if}
 
 <style>
+  .state {
+    display: contents;
+  }
   .appr {
     display: flex;
     flex-direction: column;
@@ -653,7 +665,19 @@
     gap: 8px;
     flex-wrap: wrap;
   }
+  .raw {
+    margin-block-start: var(--sp-4);
+    font-size: var(--fs-s);
+  }
+  .raw summary {
+    inline-size: fit-content;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
   .title {
+    margin: 0;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
     font-size: var(--fs-m);
     font-weight: 600;
   }
@@ -679,12 +703,6 @@
     margin: 8px 0 0;
     font-size: var(--fs-m);
     color: var(--text);
-  }
-  .workflow-changes {
-    overflow-wrap: anywhere;
-  }
-  .workflow-changes .args {
-    margin-block: 4px 8px;
   }
   .args {
     margin: 8px 0 0;
@@ -727,20 +745,6 @@
     outline: 2px solid var(--accent-text);
     outline-offset: 2px;
   }
-  .decided {
-    margin-top: 8px;
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .outcome-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 4px 6px;
-  }
-  .outcome-line .note {
-    overflow-wrap: anywhere;
-  }
   .kbd-hint {
     font-size: var(--fs-xs);
     color: var(--text-dim);
@@ -768,5 +772,11 @@
   }
   @media (max-width: 640px) {
     .kbd-hint { display: none; }
+    .actions { flex-wrap: wrap; }
+    .actions .note { flex-basis: 100%; }
+  }
+  @media (pointer: coarse) {
+    .actions :global(.btn),
+    .raw summary { min-block-size: 44px; align-content: center; }
   }
 </style>

@@ -249,7 +249,7 @@ test('100k mixed turns and 10k inbox — warm requests, seeks, visible click, id
       // A cross-device event can legitimately invalidate a list. Focusing a
       // different thread must never rebuild all 500 summaries on every click.
       expect(counts.timelineRows).toBeGreaterThan(0);
-      expect(counts.inboxSections ?? 0).toBeLessThan(8);
+      expect(counts.workspaceSections ?? 0).toBeLessThan(8);
     }
     if (profile && cdp) writeFileSync(profile, JSON.stringify((await cdp.send('Profiler.stop')).profile));
     record('warmClickLayoutMs', dist(clicks.map((x) => x.layoutMs)));

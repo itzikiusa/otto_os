@@ -92,6 +92,34 @@ test('buildTriageItems aggregates approvals and waiting sessions across ALL work
   assert.equal(items[3].route, 'threads/s-2');
 });
 
+test('workflow runs that wait are in the list, running ones are not; an agent thread goes by the agent', () => {
+  const run = (id: string, extra: object) => ({
+    run_id: id, workflow_id: 'w/1', workspace_id: 'ws-a', workflow_name: 'Release check', status: 'running',
+    nodes_total: 2, nodes_done: 1, started_at: '2026-11-19T10:00:00Z', ...extra,
+  }) as any;
+  const thread = (id: string, name: string, workspace_id: string, at: string) => ({
+    id, title: `Agent: ${name}`, provider: 'claude', workspace_id, archived: false, last_active_at: at,
+    meta: { surface: 'threads', source: 'personal_agent', personal_agent: `agent-${name}`, personal_agent_name: name },
+  }) as any;
+  const items = buildTriageItems({
+    approvals: [],
+    sessions: [thread('t-1', 'Scout', 'ws-a', '2026-11-19T12:00:00Z')],
+    // Another workspace keeps only the slim copy of a row.
+    otherWsSessions: [compactTriageSession(thread('t-2', 'Iris', 'ws-b', '2026-11-19T11:00:00Z'))],
+    needsYou: { 't-1': true, 't-2': true },
+    runtimeWaiting: [],
+    runs: [run('r1', { waiting_approval: true, current_step: 'Publish' }), run('r2', { overview: { state: 'running', attention: [] } })],
+    workspaces: [{ id: 'ws-a', name: 'Alpha' }] as any,
+    currentWorkspaceId: 'ws-a',
+  });
+  assert.deepEqual(items.map((i) => [i.kind, i.title, i.route]), [
+    ['thread', 'Scout', 'threads/t-1'],
+    ['thread', 'Iris', 'threads/t-2'],
+    ['workflow', 'Release check', 'workflows/w%2F1/runs/r1'],
+  ]);
+  assert.equal(items[2].detail, 'Workflow · waiting at Publish');
+});
+
 test('triageKeyIntent maps J/K/arrows/A/D/Enter/R and ignores modified or composing events', () => {
   assert.equal(triageKeyIntent({ key: 'j' }), 'next');
   assert.equal(triageKeyIntent({ key: 'ArrowDown' }), 'next');

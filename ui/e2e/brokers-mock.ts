@@ -54,13 +54,16 @@ export async function mockBrokersApi(page: Page, clusterId: string): Promise<voi
       truncated: false,
     })),
   );
-  await page.route(new RegExp(`${c}/groups$`), (r) =>
-    r.fulfill(json([
+  // The Groups tab reads one catalog (`?view=catalog`); other readers the plain list.
+  await page.route(new RegExp(`${c}/groups(\\?.*)?$`), (r) => {
+    const groups = [
       { group_id: 'billing', state: 'Stable', protocol_type: 'consumer', members: 2, total_lag: 1500, lag_pending: false },
       { group_id: 'orders-sink', state: 'Stable', protocol_type: 'consumer', members: 1, total_lag: 0, lag_pending: false },
       { group_id: 'audit', state: 'Empty', protocol_type: 'consumer', members: 0, total_lag: 12, lag_pending: false },
-    ])),
-  );
+    ];
+    const catalog = new URL(r.request().url()).searchParams.get('view') === 'catalog';
+    return r.fulfill(json(catalog ? { generation: 1, seq: 1, lag_pending: false, groups } : groups));
+  });
   await page.route(new RegExp(`${c}/groups/[^/]+$`), (r) => {
     const id = decodeURIComponent(new URL(r.request().url()).pathname.split('/').pop() ?? '');
     return r.fulfill(json({
@@ -73,10 +76,16 @@ export async function mockBrokersApi(page: Page, clusterId: string): Promise<voi
       total_lag: 1,
     }));
   });
-  await page.route(new RegExp(`${c}/schema-registry/subjects$`), (r) =>
-    r.fulfill(json([
-      { subject: 'orders-value', version: 3, id: 11, schema_type: 'AVRO', schema: JSON.stringify({ type: 'record', name: 'Order', fields: [{ name: 'id', type: 'long' }, { name: 'status', type: 'string' }] }) },
-      { subject: 'payments-value', version: 1, id: 7, schema_type: 'JSON', schema: JSON.stringify({ type: 'object', properties: { amount: { type: 'number' } } }) },
-    ])),
+  // Subjects come in pages without their schema; the open one reads its latest version.
+  const subjects = [
+    { subject: 'orders-value', version: 3, id: 11, schema_type: 'AVRO', schema: JSON.stringify({ type: 'record', name: 'Order', fields: [{ name: 'id', type: 'long' }, { name: 'status', type: 'string' }] }) },
+    { subject: 'payments-value', version: 1, id: 7, schema_type: 'JSON', schema: JSON.stringify({ type: 'object', properties: { amount: { type: 'number' } } }) },
+  ];
+  await page.route(new RegExp(`${c}/schema-registry/subjects(\\?.*)?$`), (r) =>
+    r.fulfill(json({ items: subjects.map(({ schema: _schema, ...s }) => s), total: subjects.length, offset: 0, limit: 100 })),
   );
+  await page.route(new RegExp(`${c}/schema-registry/subjects/[^/]+/versions/latest$`), (r) => {
+    const name = decodeURIComponent(new URL(r.request().url()).pathname.split('/').at(-3) ?? '');
+    return r.fulfill(json(subjects.find((s) => s.subject === name) ?? {}));
+  });
 }

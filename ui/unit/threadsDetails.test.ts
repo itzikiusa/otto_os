@@ -1,8 +1,8 @@
-// The thread details card (threadDetails.ts): one git action that follows the
-// checkout's state, and where the card may float.
+// A thread's details (threadDetails.ts): what Changes says, and one git action
+// that follows the checkout's state.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cardFloats, changeStats, gitAction, workingLineTotals, type GitActionState } from '../src/modules/threads/threadDetails.ts';
+import { changeStats, gitAction, panelFoot, workingLineTotals, type GitActionState } from '../src/modules/threads/threadDetails.ts';
 
 test('details show changed files when a working summary excludes uncounted text from line totals', () => {
   const text = { path: 'a.txt', old_path: null, is_binary: false, hunks: [], added: 8, deleted: 2 };
@@ -45,14 +45,14 @@ test('new local work comes before the open pull request; nothing to do says so',
   assert.equal(gitAction({ ...S, branch: null, upstream: null }).kind, 'none');
 });
 
-test('the card floats only beside one conversation with a full reading column left', () => {
-  const base = { centerWidth: 1284, compact: false, rightPanel: false, panes: 1, altView: false };
-  assert.equal(cardFloats(base), true);
-  // 1440 with the sidebar open leaves ~1123 px: it floats there.
-  assert.equal(cardFloats({ ...base, centerWidth: 1123 }), true);
-  assert.equal(cardFloats({ ...base, centerWidth: 1103 }), false);
-  assert.equal(cardFloats({ ...base, rightPanel: true }), false);
-  assert.equal(cardFloats({ ...base, compact: true }), false);
-  assert.equal(cardFloats({ ...base, panes: 2 }), false);
-  assert.equal(cardFloats({ ...base, altView: true }), false);
+test('the panel ends with the thread’s details: rows, or one line when they are off, and none under a file', () => {
+  for (const tab of ['changes', 'browser', 'more', 'tasks', 'subagent', 'pr', 'side', 'connections']) {
+    assert.equal(panelFoot(tab, '/w/otto', true), 'rows', tab);
+    assert.equal(panelFoot(tab, '/w/otto', false), 'line', tab);
+  }
+  // A file reads full height, whatever the setting.
+  assert.equal(panelFoot('files', '/w/otto', true), null);
+  assert.equal(panelFoot('files', '/w/otto', false), null);
+  // No folder known: no empty card.
+  for (const none of [null, undefined, '']) assert.equal(panelFoot('changes', none, true), null);
 });

@@ -912,7 +912,7 @@ activity and still consumes its active-time allowance.
   those tools always ask you first. A flow's verifier runs an API check's requests
   with `otto.run_flow_api_check` (its own run's checks only, loopback only). A Security Review's threads send their test cases with `otto.security_run_cases` (their own run only; Otto sends within the confirmed set-up). Workspace-pinned tokens supply the workspace
   constraint on run-ID calls.
-  [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP Control Plane](./mcp-control-plane.md)
+  [Thread Flows REST and MCP contract](../contracts/api.md#thread-flows) · [MCP](./mcp-control-plane.md)
 
 ## Troubleshooting
 

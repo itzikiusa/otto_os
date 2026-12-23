@@ -109,7 +109,7 @@ async function openScene(page: Page, title: string): Promise<void> {
 }
 
 async function askAi(page: Page, prompt: string): Promise<void> {
-  await page.getByRole('button', { name: 'Ask Otto', exact: true }).click();
+  await page.getByRole('button', { name: 'Ask Otto about this scene', exact: true }).click();
   await page.getByPlaceholder(/ask for a diagram or a change/i).fill(prompt);
   await page.getByRole('button', { name: 'Send' }).click();
 }
@@ -233,7 +233,7 @@ test('Excalidraw mode: Ask AI → the agent writes canvas.json (on disk) + rende
   await openScene(page, 'Ex Ask');
   await expect(page.locator('.excali .excalidraw').first()).toBeVisible({ timeout: 30_000 });
 
-  await page.getByRole('button', { name: 'Ask Otto', exact: true }).click();
+  await page.getByRole('button', { name: 'Ask Otto about this scene', exact: true }).click();
   await page.getByPlaceholder(/ask for a diagram or a change/i).fill('order flow with a decision');
   await page.getByRole('button', { name: 'Send' }).click();
 
@@ -281,7 +281,7 @@ test('Mermaid mode: Ask AI → the agent writes canvas.mermaid (on disk) + rende
   await openScene(page, 'Mmd Ask');
   await expect(page.locator('.board').first()).toBeVisible({ timeout: 30_000 });
 
-  await page.getByRole('button', { name: 'Ask Otto', exact: true }).click();
+  await page.getByRole('button', { name: 'Ask Otto about this scene', exact: true }).click();
   await page.getByPlaceholder(/ask for a diagram or a change/i).fill('order flow');
   await page.getByRole('button', { name: 'Send' }).click();
 
@@ -528,7 +528,7 @@ test('provider: changing the agent persists (PUT) on the scene', async ({ page }
 
   await openScene(page, 'Provider Scene');
   await expect(page.locator('.excali .excalidraw').first()).toBeVisible({ timeout: 30_000 });
-  await page.getByRole('button', { name: 'Ask Otto', exact: true }).click();
+  await page.getByRole('button', { name: 'Ask Otto about this scene', exact: true }).click();
   const select = page.locator('.assistant select.provider');
   // Only present when >1 provider is available.
   if (await select.count()) {

@@ -222,7 +222,7 @@ pub(super) fn keywords(key: &str) -> &'static str {
         "ui_git_push" => "remote upstream branch",
         "ui_git_stage" => "git add files modified changes index",
         "ui_git_status" => "current view working tree changes check",
-        "ui_git_tab" => "graph prs review focus branch history repo",
+        "ui_git_tab" => "graph changes prs review focus branch history repo",
         "ui_home_go_to_view" => "space select page",
         "ui_home_state" => "dashboard widgets current layout",
         "ui_ide_debug_control" => "step continue pause resume breakpoint execution paused",

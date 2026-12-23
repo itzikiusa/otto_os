@@ -1,4 +1,4 @@
-import { expect, type APIRequestContext } from '@playwright/test';
+import { expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { validateMcpApprovalFixture } from './mcp-fixture-contract';
 import type { McpOttoServerStatus } from '../src/lib/api/types/mcp';
 import { apiCtx } from './seed';
@@ -36,4 +36,25 @@ export async function enableMcpFixtureCatalog(ctx: APIRequestContext, base: stri
     data: { enabled: true, tools: [...new Set([...enabled, ...REQUIRED_TOOLS])] },
   });
   expect(patched.ok(), `enable fixture catalog → ${patched.status()} ${await patched.text()}`).toBeTruthy();
+}
+
+/** One line of "For every tool" in MCP → Access, opened: the pane beside the
+ *  list, a sheet behind its button where there is no room for it. */
+export async function openEveryTool(page: Page, line: 'sessions' | 'outside' | 'code' | 'seen'): Promise<Locator> {
+  const summary = page.getByTestId(`mcp-every-${line}`);
+  await expect(async () => {
+    if (!(await summary.isVisible())) await page.getByTestId('mcp-tool-pane').click({ timeout: 1_000 });
+    await expect(summary).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 30_000 });
+  const details = summary.locator('..');
+  if (!(await details.evaluate((el) => (el as HTMLDetailsElement).open))) await summary.click();
+  return details;
+}
+
+/** The rules list of MCP → Access, behind its Rules button. */
+export async function openAccessRules(page: Page): Promise<Locator> {
+  const button = page.getByTestId('mcp-access-rules');
+  await expect(button).toBeVisible({ timeout: 30_000 });
+  if ((await button.getAttribute('aria-expanded')) !== 'true') await button.click();
+  return page.getByTestId('mcp-auto-approve-panel');
 }

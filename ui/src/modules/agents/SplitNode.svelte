@@ -326,8 +326,9 @@
         dragKey={node.key}
         ondragpane={(phase) => (layout.dragKey = phase === 'start' ? node.key : null)}
         onfocus={() => ws.focusPane(idx)}
-        closeTitle={ws.closeTabTitle(node.ref.id, 'session')}
-        onclosepane={() => void ws.requestCloseTab(node.ref.id)}
+        closeTitle="Close this view (the session keeps running)"
+        onclosepane={() => ws.closeTab(node.ref.id)}
+        onend={() => void ws.requestCloseTab(node.ref.id)}
       />
     {:else}
       {@const pendingSession = ws.getSession(node.ref.id)}

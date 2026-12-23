@@ -13,8 +13,8 @@ import { expectFullyInViewport } from './helpers';
 //      says so with "Use a new worktree";
 //   2. the toolbar ⋯ on a thread: at most 9 entries, ONE terminal entry,
 //      layout in View;
-//   3. closing a parent with open children offers "Close only this" /
-//      "Close all 3", and Close all closes the children too;
+//   3. closing a parent with open children offers "End only this" /
+//      "End all 3", and End all closes the children too;
 //   4. at 1280 both panels open keep the conversation ~640 px wide.
 // Screenshots (when OTTO_E2E_SHOTS is set) go to fix-T-STAGE/.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -92,10 +92,10 @@ test('the stage names the repo and shows the access before the first send; the s
   await expect(stage.getByTestId('new-thread-attach-image')).toHaveCount(0);
   await shot(page, 'stage-1280');
 
-  // Pick Supervised and send: the thread starts where and how it said.
+  // Pick Asks before acting and send: the thread starts where and how it said.
   await chip.click();
-  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Supervised' }).click();
-  await expect(chip).toContainText('Supervised');
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Asks before acting' }).click();
+  await expect(chip).toContainText('Asks before acting');
   await stage.getByTestId('new-thread-input').fill('Check the cache settings');
   await stage.getByTestId('new-thread-send-btn').click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { __mockRuntime: Hooks }).__mockRuntime.creates.length)).toBe(1);
@@ -117,7 +117,7 @@ test('the toolbar ⋯ holds at most 9 entries and one terminal entry', async ({ 
     expect(names.some((n) => gone.test(n)), String(gone)).toBe(false);
   }
   // The exits say what they do, in words a touch screen shows too.
-  await expect(menu.getByRole('menuitem', { name: /Close thread…/ })).toContainText('to History');
+  await expect(menu.getByRole('menuitem', { name: /End thread…/ })).toContainText('to History');
   await expect(menu.getByRole('menuitem', { name: /Delete thread…/ })).toContainText('for good');
   await menu.getByRole('menuitem', { name: 'Open…', exact: true }).click();
   const places = page.locator('.ctx-submenu');
@@ -140,13 +140,13 @@ test('closing a parent with open children offers to close them too', async ({ pa
   await page.evaluate(() => { location.hash = '#/threads/rt_parent'; });
   await expect(page.getByTestId('runtime-thread-rt_parent')).toBeVisible({ timeout: 15_000 });
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').first().getByRole('menuitem', { name: /Close thread…/ }).click();
+  await page.locator('.ctx-menu').first().getByRole('menuitem', { name: /End thread…/ }).click();
   const dlg = page.getByRole('dialog');
   await expect(dlg).toContainText('2 threads opened from it keep running.');
-  await expect(dlg.getByRole('button', { name: 'Close only this' })).toBeVisible();
-  await expect(dlg.getByRole('button', { name: 'Close all 3' })).toBeVisible();
+  await expect(dlg.getByRole('button', { name: 'End only this' })).toBeVisible();
+  await expect(dlg.getByRole('button', { name: 'End all 3' })).toBeVisible();
   await shot(page, 'close-with-children');
-  await dlg.getByRole('button', { name: 'Close all 3' }).click();
+  await dlg.getByRole('button', { name: 'End all 3' }).click();
   for (const id of ['rt_parent', 'rt_kid1', 'rt_kid2']) {
     await expect.poll(() => statusOf(page, id)).toBe('closed');
     await expect(page.getByTestId(`thread-row-${id}`)).toBeHidden();
@@ -165,7 +165,7 @@ test('at 1280 both panels open leave the conversation about 600 px', async ({ pa
   expect(center?.width ?? 0).toBeGreaterThanOrEqual(590);
   // The details toggle names what it holds (the panel glyph is the Side panel's).
   await expect(page.getByTestId('open-side-panel')).toHaveAttribute('aria-label', 'Side panel');
-  await expect(page.getByTestId('threads-surface-changes')).toContainText('Changes');
+  await expect(page.getByTestId('threads-tab-changes')).toContainText('Changes');
   await shot(page, 'both-panels-1280');
 });
 

@@ -419,7 +419,7 @@ export function installKeyMap(dispatch: KeyDispatcher): () => void {
         return;
       case 'a':
         if (e.shiftKey) {
-          // ⌘⇧A → cross-workspace triage bar (approvals + waiting sessions).
+          // ⌘⇧A → cross-workspace triage bar (approvals, waiting sessions, workflow runs).
           // Plain ⌘A stays native select-all.
           e.preventDefault();
           dispatch('triage', e);

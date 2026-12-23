@@ -463,20 +463,15 @@
   {#if ide.agentDestination}
     <IdeAgentDestination primary={stagedPrimaryTab?.path} onreturn={(line, col) => primaryEditorRef?.goToLine(line, col)} />
   {/if}
+  <!-- One row on the workbench: the open files, then what applies to the active one. -->
+  <div class="ide-head" class:stack={ideLayout.stack}>
   {#if ide.tabs.length > 0}<IdeTabBar onsave={(p) => void saveWithOptionalFormat(p)} />{/if}
-
   {#if ide.activeTab}
     {@const activeTab = ide.activeTab}
     {#if IdeEditorSubbarLazy.component}
       <IdeEditorSubbarLazy.component
-        {activeTab}
-        {pathSegments}
-        {effectiveSymbols}
-        {activeJsonPath}
-        sdkLabel={activeFileMeta.sdkLabel}
-        {activeDocKind}
-        {effectiveViewMode}
-        {hasNonEmptySelection}
+        {activeTab} {pathSegments} {effectiveSymbols} {activeJsonPath} sdkLabel={activeFileMeta.sdkLabel}
+        {activeDocKind} {effectiveViewMode} {hasNonEmptySelection}
         blameActive={Boolean(blameEnabledByPath[activeTab.path])}
         activeGitHunk={activeCursorHunk} gitHunkCount={activeGitHunks.length}
         onapplyjson={(txt) => { if (!primaryEditorRef?.applyAgentEdit?.(txt)) ide.updateBuffer(activeTab.path, txt); }}
@@ -495,7 +490,11 @@
     {:else}
       <div class="ide-subbar-slot" aria-hidden="true"></div>
     {/if}
+  {/if}
+  </div>
 
+  {#if ide.activeTab}
+    {@const activeTab = ide.activeTab}
     {#if ideAgent.inlinePrompt?.open}<LazyMount lazy={IdeInlinePromptBarLazy} what="inline prompt" variant="compact" />{/if}
     <LazyMount lazy={IdeDiskChangedBannerLazy} what="disk change notice" quiet props={{ tab: activeTab }} />
     <LazyMount lazy={IdeLspTrustNoticeLazy} what="language server trust notice" quiet props={{ tab: activeTab }} />
@@ -606,9 +605,9 @@
         {/if}
         {#if ide.activeDebug}<LazyMount lazy={IdeTouchDebugBarLazy} what="debugger controls" quiet />{/if}
         {#if activeIsManifest}
-          <div class="ide-manifest-tabs" role="group" aria-label="Manifest editor mode" data-testid="ide-dep-mode-switcher">
-            <button type="button" class="ide-man-tab" class:active={effectiveManifestMode === 'text'} aria-pressed={effectiveManifestMode === 'text'} onclick={() => (manifestModeByPath = { ...manifestModeByPath, [activeTab.path]: 'text' })}>Text</button>
-            <button type="button" class="ide-man-tab" class:active={effectiveManifestMode === 'analyzer'} aria-pressed={effectiveManifestMode === 'analyzer'} onclick={() => (manifestModeByPath = { ...manifestModeByPath, [activeTab.path]: 'analyzer' })} data-testid="ide-dep-analyzer-tab">Dependency Analyzer</button>
+          <div class="segmented ide-manifest-tabs" role="group" aria-label="Manifest editor mode" data-testid="ide-dep-mode-switcher">
+            <button type="button" aria-pressed={effectiveManifestMode === 'text'} onclick={() => (manifestModeByPath = { ...manifestModeByPath, [activeTab.path]: 'text' })}>Text</button>
+            <button type="button" aria-pressed={effectiveManifestMode === 'analyzer'} onclick={() => (manifestModeByPath = { ...manifestModeByPath, [activeTab.path]: 'analyzer' })} data-testid="ide-dep-analyzer-tab">Dependency Analyzer</button>
           </div>
         {/if}
       </div>
@@ -777,6 +776,9 @@
 
 <style>
   .ide-editor-area { display: flex; flex-direction: column; flex: 1; min-inline-size: 0; min-block-size: 0; background: var(--bg); }
+  .ide-head { display: flex; flex-wrap: wrap; flex-shrink: 0; min-inline-size: 0; }
+  .ide-head.stack { display: contents; }
+  .ide-head:not(.stack) .ide-subbar-slot { inline-size: 36px; block-size: var(--ide-tab-h, 32px); }
   .ide-subbar-slot { block-size: 30px; flex-shrink: 0; background: var(--surface); border-block-end: 1px solid var(--border); }
   .ide-panes { flex: 1; min-block-size: 0; min-inline-size: 0; display: flex; }
   .ide-panes.split-down { flex-direction: column; }
@@ -788,9 +790,7 @@
   .split-secondary.pane-focused .split-head { color: var(--text); box-shadow: inset 0 -2px 0 var(--accent-solid); }
   .split-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .split-body { flex: 1; min-block-size: 0; display: flex; flex-direction: column; }
-  .ide-manifest-tabs { display: flex; align-items: center; gap: 2px; block-size: 26px; padding-inline: var(--sp-3); background: var(--surface); border-block-start: 1px solid var(--border); flex-shrink: 0; }
-  .ide-man-tab { block-size: 22px; padding-inline: var(--sp-3); background: transparent; border: none; border-radius: var(--radius-s); color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; }
-  .ide-man-tab.active { background: var(--surface-2); color: var(--text); font-weight: 500; box-shadow: inset 0 -2px 0 var(--accent-solid); }
+  .ide-manifest-tabs { align-self: flex-start; flex-shrink: 0; margin: var(--sp-1) var(--sp-3); }
   .ide-empty-editor { flex: 1; display: flex; align-items: center; justify-content: center; min-block-size: 0; }
   @media (max-width: 640px) { .ide-panes { flex-direction: column; } .ide-split-resizer { inline-size: 100%; block-size: 4px; cursor: row-resize; } }
 </style>

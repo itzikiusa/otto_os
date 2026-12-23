@@ -3,9 +3,9 @@
   // Structured reading view for typed OKF notes: metadata header (type,
   // owners, status, tags, resource), key-field cards (endpoints, environments,
   // dependencies, data stores… from frontmatter or the matching body
-  // section), the kind's required-content checklist, outgoing links +
-  // backlinks with hover previews, and LIVE CONTEXT from the rest of Otto.
-  // Sits above the unchanged markdown body; plain notes never mount it.
+  // section), the kind's required-content checklist, and outgoing links +
+  // backlinks with hover previews. The full card behind the facts line under
+  // the title (NoteFactsLine); plain notes never mount it.
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Badge from '../../lib/components/Badge.svelte';
@@ -15,23 +15,15 @@
   import { toasts } from '../../lib/toast.svelte';
   import type { VaultNote } from '../../lib/api/types';
   import { vault } from './vault.svelte';
-  import LazyMount from '../../lib/components/LazyMount.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
-  const LiveContextLazy = lazyComponent(() => import('./LiveContext.svelte'));
   import { linkPreview } from './previewStore.svelte';
+  import { linkKey, linkLabel, uniqueOutgoing } from './noteLinks';
+  import { noteFacts } from './noteFacts';
   import type { StructuredModel } from './structuredNote';
 
   let { model, note }: { model: StructuredModel; note: VaultNote } = $props();
 
-  const outgoing = $derived.by(() => {
-    const seen = new Set<string>();
-    return note.outgoing.filter((o) => {
-      const key = o.dst_path ?? `?${o.raw_target}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-  });
+  const facts = $derived(noteFacts(note.meta, model));
+  const outgoing = $derived(uniqueOutgoing(note.outgoing));
   const shownOutgoing = $derived(outgoing.slice(0, 40));
   const shownBacklinks = $derived(vault.backlinks.slice(0, 40));
   const missingSections = $derived(model.sections.filter((s) => !s.present));
@@ -68,7 +60,7 @@
   }
 </script>
 
-<div class="structured" data-testid="vault-structured">
+<div class="structured" data-note-chrome data-testid="vault-structured">
   <div class="meta-head">
     <span class="kind">{model.label}</span>
     {#if model.status}<Badge label={sentenceCase(model.status)} />{/if}
@@ -86,6 +78,8 @@
     {#if model.tags.length}
       <div><dt>Tags</dt><dd class="tags">{#each model.tags as t, i (i)}<button type="button" class="chip tag" onclick={() => vault.searchTag(t)} title="Search #{t}">#{t}</button>{/each}</dd></div>
     {/if}
+    {#if facts.tier}<div><dt>Verification</dt><dd>{facts.tier}</dd></div>{/if}
+    {#if facts.updated}<div><dt>Updated</dt><dd>{facts.updated}</dd></div>{/if}
   </dl>
 
   {#if model.cards.length}
@@ -131,7 +125,7 @@
       <h4>Links to <span class="n">{outgoing.length}</span></h4>
       {#if outgoing.length === 0}<p class="dim">No outgoing links</p>{/if}
       <div class="chips">
-        {#each shownOutgoing as o (o.dst_path ?? `?${o.raw_target}`)}
+        {#each shownOutgoing as o (linkKey(o))}
           <button
             type="button"
             class="chip lnkchip"
@@ -143,7 +137,7 @@
             onmouseleave={hidePreview}
             onfocus={(e) => showPreview(e, o.dst_path)}
             onblur={hidePreview}
-          >{o.alias ?? o.raw_target.replace(/\.md$/i, '').split('/').pop()}</button>
+          >{linkLabel(o)}</button>
         {/each}
         {#if outgoing.length > 40}<span class="dim">+{outgoing.length - 40} more in the side panel</span>{/if}
       </div>
@@ -177,8 +171,6 @@
       </LoadState>
     </div>
   </div>
-
-  <LazyMount lazy={LiveContextLazy} what="live context" variant="compact" props={{ hints: model.hints, wsId: vault.wsId }} />
 </div>
 
 <style>

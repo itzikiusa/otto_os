@@ -1,5 +1,5 @@
 <script lang="ts">
-  // A Claude row's opt-in "Check with Anthropic" switch (off by default).
+  // A Claude row's opt-in "Check with Anthropic…" action (off by default).
   // On: the daemon runs that login's own `claude` CLI and asks it for plan
   // usage (PUT /usage/limits/claude-check, POST …/run); Otto never reads the
   // login. Turning it on confirms first and says what runs and where it goes.
@@ -12,7 +12,6 @@
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import Switch from '../../lib/components/Switch.svelte';
   import type { AccountLimits, ClaudeCheck, LimitsResp } from '../../lib/api/types/usage-limits';
   import { CHECK_CONFIRM, autoCheckDue, checkStatusText } from './limitsText';
 
@@ -77,40 +76,47 @@
 </script>
 
 <div class="check" data-testid="limits-check-{row.key}">
-  <Switch checked={check.enabled} onchange={(v) => void toggle(v)} label="Check {row.label} with Anthropic" disabled={busy} />
-  <span class="check-text">
-    <span class="check-name">Check with Anthropic</span>
-    <span class="small dim" data-testid="limits-check-status">{checkStatusText(check, busy, now)}</span>
+  <span class="acts">
+    {#if check.enabled}
+      <button class="act" disabled={busy || check.checking} onclick={() => void run()}>Check now</button>
+    {/if}
+    <!-- One switch in words: the row says what it does, not "on" or "off". -->
+    <button class="act" class:quiet={check.enabled} role="switch" aria-checked={check.enabled} aria-label="Check {row.label} with Anthropic"
+      title={check.enabled ? 'Stop checking this login with Anthropic' : 'Ask Anthropic, through this login’s own claude CLI'}
+      disabled={busy} onclick={() => void toggle(!check.enabled)}>{check.enabled ? 'Turn off' : 'Check with Anthropic…'}</button>
   </span>
-  {#if check.enabled}
-    <button class="btn small" disabled={busy || check.checking} onclick={() => void run()}>Check now</button>
-  {/if}
+  <span class="status" class:sr-only={!check.enabled && !busy} data-testid="limits-check-status">{checkStatusText(check, busy, now)}</span>
 </div>
 
 <style>
   .check {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px 10px;
-    margin-block-start: 8px;
-    min-width: 0;
+    display: grid;
+    justify-items: end;
+    max-inline-size: 260px;
+    min-inline-size: 0;
   }
-  .check-text {
-    display: flex;
-    flex-direction: column;
-    flex: 1 1 160px;
-    min-width: 0;
-  }
-  .check-name {
+  .acts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-5); }
+  .act {
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--accent-text);
+    font: inherit;
     font-size: var(--fs-s);
-    color: var(--text);
+    cursor: pointer;
+    text-align: end;
   }
-  .small {
+  .act:hover:not(:disabled) { text-decoration: underline; }
+  .act:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+  .act:disabled { color: var(--text-dim); cursor: default; }
+  .quiet { color: var(--text-dim); }
+  .status {
     font-size: var(--fs-s);
-  }
-  .dim {
     color: var(--text-dim);
+    text-align: end;
     overflow-wrap: anywhere;
+  }
+  @media (pointer: coarse) {
+    .act { min-block-size: 44px; }
   }
 </style>

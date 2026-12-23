@@ -108,6 +108,14 @@
   .diff-root.nowrap .dtable:not(.split) .vrow .gut.old { inset-inline-start: 0; }
   .diff-root.nowrap .dtable:not(.split) .vrow .gut.new { inset-inline-start: 42px; }
   .diff-root.nowrap .dtable:not(.split) .vrow .sign { inset-inline-start: 84px; }
+  .diff-root.nowrap.one-num .dtable:not(.split) .vrow { grid-template-columns: 46px 16px max-content; }
+  .diff-root.nowrap.one-num .dtable:not(.split) .vrow .gut { inset-inline-start: 0; }
+  .diff-root.nowrap.one-num .dtable:not(.split) .vrow .sign { inset-inline-start: 46px; }
+  /* Without a card the row's tint runs through its number too. */
+  .diff-root.nowrap.bare .dtable:not(.split) .vrow :is(.gut, .sign) { background: var(--bg); }
+  .diff-root.nowrap.bare .dtable:not(.split) .vrow.add :is(.gut, .sign) { background: color-mix(in srgb, var(--success) 11%, var(--bg)); }
+  .diff-root.nowrap.bare .dtable:not(.split) .vrow.del :is(.gut, .sign) { background: color-mix(in srgb, var(--danger) 10%, var(--bg)); }
+  .diff-root.nowrap.bare .dtable:not(.split) .vrow.selected :is(.gut, .sign) { background: color-mix(in srgb, var(--accent) 18%, var(--bg)); }
   /* Side by side: each half scrolls on its own inside its column. */
   .diff-root.nowrap .dtable.split {
     display: block;

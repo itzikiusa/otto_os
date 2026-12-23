@@ -1,16 +1,16 @@
 <script lang="ts">
   import { registry } from '../../lib/commands.svelte';
   import { plural } from '../../lib/plural';
-  // Local working-tree review panel: diff against a chosen base branch, run
-  // the configured review agents, show findings with checkboxes, and hand
-  // selected findings off to a new agent session.
+  // Local working-tree review panel: diff against a chosen base branch, run the
+  // configured review agents, and list what they found — each finding once, on
+  // the findings board, with its actions and the hand-off to a new agent session.
   import { onDestroy } from 'svelte';
   import { toastError } from '../../lib/toastError';
   import StatusBadge from '../../lib/components/StatusBadge.svelte';
   import { runStatus } from '../../lib/status';
   import { api, ApiError } from '../../lib/api/client';
   import { git } from '../../lib/stores/git.svelte';
-  import type { Review, ReviewComment, RefsResp, Session } from '../../lib/api/types';
+  import type { Finding, Review, ReviewComment, RefsResp, Session } from '../../lib/api/types';
   import ReviewConfigModal from './ReviewConfigModal.svelte';
   import { repoReviewConfigBadge } from './gitUiHelpers';
   import { ws } from '../../lib/stores/workspace.svelte';
@@ -26,6 +26,9 @@
   import ReviewAgents from './ReviewAgents.svelte';
   import ReviewIncomplete from './ReviewIncomplete.svelte';
   import FindingsBoard from './FindingsBoard.svelte';
+  import LocalReviewComment from './LocalReviewComment.svelte';
+  import LocalReviewComments from './LocalReviewComments.svelte';
+  import { fetchTriage } from './reviewTriageApi';
   import ProviderIcon from '../../lib/components/ProviderIcon.svelte';
   import { agentProviders } from '../../lib/providers';
   import { ctxMenu } from '../../lib/contextmenu.svelte';
@@ -34,7 +37,7 @@
   import { usePageActive } from '../../lib/pageActive.svelte'; import { watchPageActive } from '../../lib/pagePoll.svelte'; const isPageActive = usePageActive();
   import { routeReviewId } from './deepLink';
   import { summaryFallback, summaryFallbackSentence, summaryFallbackTitle } from './reviewFallback';
-  import { followLocalRuns, pickAll, pickDefault, picksTouched, reviewDrafter } from './reviewPanelHelpers';
+  import { followLocalRuns, pickDefault, picksTouched, reviewDrafter } from './reviewPanelHelpers';
   import { buildBranchOptions, pickDefaultBase } from './localReviewRefs';
 
   interface Props { repoId: string; }
@@ -66,6 +69,10 @@
   let showConfig = $state(false);
   const repoCfg = useRepoReviewConfig(() => repoId);
   const repoCfgBadge = $derived(repoReviewConfigBadge(repoCfg.value));
+  /** The board of the shown review: its tracked findings (null while loading) and how many are selected. */
+  let board: { total: number | null; picked: number } = $state.raw({ total: null, picked: 0 });
+  /** The findings are tracked nowhere: list the comments themselves instead. */
+  const untracked = $derived(board.total === 0 || !ws.currentId);
   const checkedIds = $derived(Object.entries(checked).filter(([, v]) => v).map(([k]) => k));
   const pastRuns = $derived(review ? history.filter((r) => r.id !== review?.id) : history);
   /** A run started elsewhere while the picked findings below are still in use. */
@@ -163,7 +170,7 @@
     if (disposed || !alive || gen !== reviewGen || rid !== repoId) return null;
     historyError = null;
     history = runs;
-    const next = followLocalRuns(runs, review?.id ?? null, newer?.id ?? null, picksTouched(review, checked));
+    const next = followLocalRuns(runs, review?.id ?? null, newer?.id ?? null, picksTouched(review, checked) || board.picked > 0);
     newer = next.offered;
     if (next.shown) review = next.shown;
     if (next.shown?.status === 'done') initChecked(next.shown.comments);
@@ -354,20 +361,11 @@
 
   const draftedBy = $derived(reviewDrafter(review));
 
-  // ---------------------------------------------------------------------------
-  // Select all / none helpers
-  // ---------------------------------------------------------------------------
-
-  function allComments(): ReviewComment[] { return review?.comments ?? []; }
-  function selectAll(): void { checked = pickAll(allComments(), true); }
-  function selectNone(): void { checked = pickAll(allComments(), false); }
-
-  const allSelected = $derived.by(() => {
-    const cs = allComments();
-    return cs.length > 0 && cs.every((c) => checked[c.id]);
+  /** The last agent of several is the summarizer. */
+  const reviewers = $derived.by(() => {
+    const n = review?.agents.length ?? 0;
+    return n > 1 ? n - 1 : n;
   });
-
-  const noneSelected = $derived(allComments().every((c) => !checked[c.id]));
 
   // ---------------------------------------------------------------------------
   // Handoff to agent
@@ -378,28 +376,41 @@
       toasts.warn('Select at least one finding to hand off');
       return;
     }
-    ctxMenu.show(
-      e,
-      PROVIDER_OPTIONS.map((p) => ({
-        label: p,
-        action: () => void handoff(p),
-      })),
-    );
+    pickProvider(e, (p) => handoff(p, checkedIds));
   }
 
-  async function handoff(provider: string): Promise<void> {
+  function pickProvider(e: MouseEvent, send: (provider: string) => Promise<void>): void {
+    ctxMenu.show(e, PROVIDER_OPTIONS.map((p) => ({ label: p, action: () => void send(p) })));
+  }
+
+  /** The board's findings travel as the review comments that carry them. */
+  function handoffFindings(e: MouseEvent, picked: Finding[]): void {
+    pickProvider(e, async (provider) => {
+      const id = review?.id;
+      if (!id) return;
+      const wanted = new Set(picked.map((f) => f.id));
+      let ids: string[];
+      try {
+        ids = (await fetchTriage(id)).comments.filter((c) => c.finding_id && wanted.has(c.finding_id)).map((c) => c.comment_id);
+      } catch (err) {
+        toastError('Couldn’t hand off the review', err);
+        return;
+      }
+      if (disposed || review?.id !== id) return;
+      if (ids.length === 0) toasts.warn('These findings have no review comment to send', 'Use Fix with agent on a finding instead.');
+      else await handoff(provider, ids);
+    });
+  }
+
+  async function handoff(provider: string, ids: string[]): Promise<void> {
     if (!review) return;
-    if (checkedIds.length === 0) {
-      toasts.warn('Select at least one finding to hand off');
-      return;
-    }
     try {
       const session = await api.post<Session>(`/reviews/${encodeURIComponent(review.id)}/handoff`, {
         provider,
-        comment_ids: checkedIds,
+        comment_ids: ids,
       });
       ws.addSession(session); // navigates to the new session via addSession → navigateToSession
-      toasts.success(`Handed ${plural(checkedIds.length, 'finding')} to ${provider}`);
+      toasts.success(`Handed ${plural(ids.length, 'finding')} to ${provider}`);
     } catch (e) {
       toastError('Couldn’t hand off the review', e);
     }
@@ -433,7 +444,7 @@
       {:else if pinned}
         <p class="lrp-pinned-meta dim">
           <StatusBadge status={runStatus(pinned.status)} />
-          <span>{timeAgo(pinned.created_at)}</span>
+          <span>{timeAgo(pinned.created_at)}{pinned.base ? ` against ${pinned.base}` : ''}</span>
           {#if pinned.summary_fallback}<span title={summaryFallbackTitle(summaryFallback(pinned.agents), 'these findings')}>· findings ranked mechanically ({summaryFallback(pinned.agents).provider} summary not used)</span>{/if}
         </p>
         {#if pinned.status === 'running'}
@@ -446,6 +457,12 @@
   {:else}
   <!-- Base selector + run button -->
   <div class="lrp-toolbar">
+    {#if review?.status === 'done'}
+      <div class="lrp-head">
+        <h3>Reviewed{review.base ? ` against ${review.base}` : ''}, {timeAgo(review.created_at)}</h3>
+        <p class="dim">{reviewers > 0 ? `${plural(reviewers, 'reviewer')}. ` : ''}One list: each finding once, with its actions.</p>
+      </div>
+    {/if}
     <label class="lrp-label" for="lrp-base">Compare to</label>
     {#if refsLoading}
       <div class="lrp-select-loading"><Skeleton rows={1} height={28} label="branches" /></div>
@@ -456,7 +473,13 @@
         <SearchSelect id="lrp-base" value={selectedBase} options={allBranches} noun="branches" missing="not in this repository" disabled={starting} onchange={(v) => (selectedBase = v)} />
       </div>
     {/if}
-    <!-- The view's one primary until a finished review offers "Send to agent". -->
+    <button class="btn small ghost lrp-cfg-btn" title="Choose the review agents" onclick={() => (showConfig = true)}>
+      <Icon name="gear" size={12} /> Configure…
+      {#if repoCfgBadge !== ''}
+        <span class="chip lrp-cfg-chip" title="This repository has its own review config">{repoCfgBadge}</span>
+      {/if}
+    </button>
+    <!-- The view's one primary until there is a finished review. -->
     <button
       class="btn small"
       class:primary={review?.status !== 'done'}
@@ -468,12 +491,6 @@
       {:else}
         <Icon name="zap" size={12} />
         {review?.status === 'done' ? 'Review again' : 'Review changes'}
-      {/if}
-    </button>
-    <button class="btn small ghost lrp-cfg-btn" onclick={() => (showConfig = true)}>
-      <Icon name="gear" size={12} /> Configure agents…
-      {#if repoCfgBadge !== ''}
-        <span class="chip lrp-cfg-chip" title="This repository has its own review config">{repoCfgBadge}</span>
       {/if}
     </button>
   </div>
@@ -530,76 +547,31 @@
       <p class="lrp-fallback-note dim" title={summaryFallbackTitle(summaryFallback(review.agents), 'these findings')}>
         <Icon name="warning" size={12} /> {summaryFallbackSentence(summaryFallback(review.agents))}</p>
     {/if}
+    {#if draftedBy && (review.comments.length > 0 || board.total)}
+      <p class="lrp-attrib dim">
+        <ProviderIcon provider={draftedBy.provider} size={12} />
+        <span>
+          Drafted by Otto’s review ({draftedBy.provider}{draftedBy.model ? ` · ${draftedBy.model}` : ''}){draftedBy.lenses.length > 0 ? ` from ${draftedBy.lenses.join(', ')}` : ''}. Select findings to hand off to an agent.
+        </span>
+      </p>
+    {/if}
     <!-- Findings workflow board: persisted Finding rows with the 6-state status,
-         the 7 triage actions, and the Proof Pack. -->
+         their actions, the hand-off and the Proof Pack. -->
     {#if ws.currentId}
-      <div class="lrp-findings-section">
-        <h3 class="lrp-findings-title">Findings</h3>
-        <FindingsBoard reviewId={review.id} workspaceId={ws.currentId} />
-      </div>
+      <FindingsBoard reviewId={review.id} workspaceId={ws.currentId} onhandoff={handoffFindings} onstate={(s) => (board = s)} />
+    {/if}
+    {#if untracked && review.comments.length > 0}
+      <LocalReviewComments comments={review.comments} bind:checked onsend={openHandoffMenu} />
+    {:else if untracked}
+      <p class="dim lrp-clean">
+        No findings — your changes look clean vs <strong>{selectedBase || 'base'}</strong>.
+      </p>
     {/if}
 
     <!-- Per-agent breakdown: open each agent's session + its own findings,
          shared with the PR review (same Open / Retry). -->
     {#if review.agents.length > 1}
       <ReviewAgents {review} view="done" onretried={onAgentRetried} />
-    {/if}
-    {#if review.comments.length === 0}
-      <p class="dim" style="font-size: var(--fs-s); padding: 16px 0">
-        No findings — your changes look clean vs <strong>{selectedBase || 'base'}</strong>.
-      </p>
-    {:else}
-      {#if draftedBy}
-        <p class="lrp-attrib dim">
-          <ProviderIcon provider={draftedBy.provider} size={12} />
-          <span>
-            Drafted by Otto’s review ({draftedBy.provider}{draftedBy.model ? ` · ${draftedBy.model}` : ''}){draftedBy.lenses.length > 0 ? ` from ${draftedBy.lenses.join(', ')}` : ''}. Select findings to hand off to an agent.
-          </span>
-        </p>
-      {/if}
-      <div class="lrp-findings-header">
-        <span class="lrp-findings-count">{plural(review.comments.length, 'finding')}</span>
-        <div class="lrp-sel-btns">
-          <button class="btn small ghost" onclick={selectAll} disabled={allSelected}>Select all</button>
-          <button class="btn small ghost" onclick={selectNone} disabled={noneSelected}>None</button>
-        </div>
-      </div>
-
-      <div class="lrp-list">
-        {#each review.comments as c (c.id)}
-          <div class="lrp-comment card">
-            <input
-              id="lrp-chk-{c.id}"
-              type="checkbox"
-              class="lrp-chk"
-              aria-label={`Select ${c.severity} finding: ${c.body}`}
-              checked={!!checked[c.id]}
-              onchange={(e) => { checked = { ...checked, [c.id]: (e.target as HTMLInputElement).checked }; }}
-            />
-            <div class="lrp-comment-body">
-              <label class="lrp-comment-head lrp-comment-head-toggle" for="lrp-chk-{c.id}">
-                <span class="severity-chip sev-{c.severity}">{c.severity}</span>
-                {#if c.path !== null}
-                  <span class="mono lrp-loc">{c.path}{c.line !== null ? `:${c.line}` : ''}</span>
-                {/if}
-              </label>
-              <p class="lrp-comment-text">{c.body}</p>
-            </div>
-          </div>
-        {/each}
-      </div>
-
-      <!-- Bottom handoff bar -->
-      <div class="lrp-handoff-bar">
-        <span class="dim" style="font-size: var(--fs-s)">{checkedIds.length} of {review.comments.length} selected</span>
-        <button
-          class="btn primary"
-          disabled={checkedIds.length === 0}
-          onclick={openHandoffMenu}
-        >
-          Send to agent ({checkedIds.length}) <Icon name="chevronDown" size={14} />
-        </button>
-      </div>
     {/if}
   {/if}
 
@@ -624,7 +596,7 @@
                 onclick={() => toggleHistoryRun(run.id)}
                 aria-expanded={isOpen}
               >
-                <span class="dim" style="font-size: var(--fs-xs)">{timeAgo(run.created_at)}</span>
+                <span class="dim" style="font-size: var(--fs-xs)">{timeAgo(run.created_at)}{run.base ? ` against ${run.base}` : ''}</span>
                 <StatusBadge status={runStatus(run.status)} />
                 {#if run.agents && run.agents.length > 0}
                   <span class="dim" style="font-size:var(--fs-xs)">{run.agents.filter(a => a.status === 'done').length}/{run.agents.length} agents</span>
@@ -639,17 +611,7 @@
                     <p class="dim" style="font-size: var(--fs-xs);padding:4px 0">No findings for this run.</p>
                   {:else}
                     {#each run.comments as c (c.id)}
-                      <div class="lrp-comment card lrp-history-comment">
-                        <div class="lrp-comment-body">
-                          <div class="lrp-comment-head">
-                            <span class="severity-chip sev-{c.severity}">{c.severity}</span>
-                            {#if c.path !== null}
-                              <span class="mono lrp-loc">{c.path}{c.line !== null ? `:${c.line}` : ''}</span>
-                            {/if}
-                          </div>
-                          <p class="lrp-comment-text">{c.body}</p>
-                        </div>
-                      </div>
+                      <LocalReviewComment comment={c} />
                     {/each}
                   {/if}
                 </div>
@@ -701,17 +663,10 @@
     flex-shrink: 0;
   }
 
-  /* Findings workflow board section */
-  .lrp-findings-section {
-    margin: 4px 0 8px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border);
-  }
-  .lrp-findings-title {
-    font-size: var(--fs-s);
-    font-weight: 600;
-    margin: 0 0 4px;
-  }
+  .lrp-clean { font-size: var(--fs-s); padding: 16px 0; }
+  .lrp-head { flex: 1 1 280px; min-inline-size: 0; }
+  .lrp-head h3 { margin: 0; font-size: var(--fs-l); }
+  .lrp-head p { margin: 2px 0 0; font-size: var(--fs-s); }
 
   /* Toolbar */
   .lrp-toolbar {
@@ -763,14 +718,6 @@
   .lrp-error-msg { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--fs-s); }
   .lrp-retry { margin-block-start: 8px; }
 
-  /* Findings */
-  .lrp-findings-header {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 8px;
-    flex-wrap: wrap;
-  }
   .lrp-attrib {
     display: flex;
     align-items: center;
@@ -778,111 +725,8 @@
     margin: 4px 0 0;
     font-size: var(--fs-xs);
   }
-  .lrp-findings-count {
-    font-size: var(--fs-s);
-    font-weight: 600;
-  }
-  .lrp-sel-btns {
-    display: flex;
-    gap: 4px;
-  }
-  .lrp-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  /* Comment card with checkbox: text stays selectable; toggle lives on the
-     checkbox and header label rather than locking the whole card. */
-  .lrp-comment {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    padding: 10px 14px;
-  }
-  .lrp-comment:hover {
-    background: var(--hover);
-  }
-  .lrp-chk {
-    margin-top: 2px;
-    flex-shrink: 0;
-    cursor: pointer;
-  }
-  .lrp-comment-body {
-    flex: 1;
-    min-width: 0;
-  }
-  .lrp-comment-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 4px;
-    flex-wrap: wrap;
-  }
-  .lrp-comment-head-toggle {
-    cursor: pointer;
-  }
-  .lrp-comment-text {
-    margin: 0;
-    font-size: var(--fs-s);
-    line-height: 1.55;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .lrp-loc {
-    font-size: var(--fs-xs);
-    color: var(--text-dim);
-    /* Findings must retain their complete file identity on touch as well as
-       desktop. Wrap the path instead of hiding its filename behind ellipsis. */
-    overflow-wrap: anywhere;
-    white-space: normal;
-    max-width: 100%;
-    direction: ltr;
-  }
-
-  /* Handoff bar at bottom */
-  /* Pinned to the bottom of the scrolling tab so the one "Send to agent"
-     action stays in reach however long the findings list is. */
-  .lrp-handoff-bar {
-    position: sticky;
-    bottom: 0;
-    z-index: 2;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 0;
-    margin-top: 8px;
-    border-top: 1px solid var(--border);
-    background: var(--bg);
-  }
-
-  /* Severity chips */
-  .severity-chip {
-    display: inline-block;
-    padding: 2px 6px;
-    border-radius: var(--radius-s);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: .06em;
-    text-transform: uppercase;
-  }
-  .sev-info {
-    background: var(--info-soft);
-    color: var(--info);
-  }
-  .sev-warn {
-    background: var(--warning-soft);
-    color: var(--warning);
-  }
-  .sev-bug {
-    background: var(--danger-soft);
-    color: var(--danger);
-  }
-
   .grow { flex: 1; }
   .dim { color: var(--text-dim); }
-  .mono { font-family: var(--font-mono); }
 
   /* History section */
   .lrp-history {
@@ -937,10 +781,6 @@
     flex-direction: column;
     gap: 6px;
   }
-  .lrp-history-comment {
-    opacity: 0.85;
-    user-select: text;
-  }
 
   /* ── Mobile + tablet (≤1024px) ──────────────────────────────────────────────
      The panel is a single vertical flow inside RepoView's own scroll container,
@@ -950,18 +790,8 @@
      to" note drop to its own line instead of being pinned to the far edge. */
   @media (max-width: 1024px) {
     .lrp-select { min-width: 0; flex: 1 1 160px; max-width: 100%; }
-    .lrp-handoff-bar { flex-wrap: wrap; }
     .lrp-toolbar > button,
-    .lrp-sel-btns > button,
-    .lrp-handoff-bar > button,
     .lrp-history-toggle { min-block-size: var(--hit-min); }
     .lrp-history-toggle { padding-block: 6px; }
-  }
-  @media (max-width: 640px) {
-    .lrp-cfg-note { margin-inline-start: 0; flex-basis: 100%; }
-    .lrp-handoff-bar { gap: 8px; }
-    .lrp-handoff-bar > button { flex: 1 1 auto; }
-    .lrp-loc { max-width: 100%; }
-    .lrp-chk { width: 18px; height: 18px; }
   }
 </style>

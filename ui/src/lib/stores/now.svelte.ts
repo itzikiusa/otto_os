@@ -92,6 +92,8 @@ export interface RelOptions {
   /** Dense rows (agent lists, chips): drop the "ago" suffix — "3m", not
    *  "3m ago". Future deltas keep "in …" (a bare "3m" would read as past). */
   compact?: boolean;
+  /** Inside a sentence: "3 min", "2 h", "4 d" instead of "3m", "2h", "4d". */
+  long?: boolean;
 }
 
 /**
@@ -122,12 +124,13 @@ export function rel(ts: number | string | Date, opts: RelOptions = {}): string {
   const diff = nowMs - t;
   const future = diff < 0;
   const s = Math.floor(Math.abs(diff) / 1000);
+  const unit = (n: number, short: string, long = short): string => (opts.long ? `${n} ${long}` : `${n}${short}`);
   let body: string;
   if (s < 5) return 'now';
-  if (s < 60) body = `${s}s`;
-  else if (s < 3600) body = `${Math.floor(s / 60)}m`;
-  else if (s < 86400) body = `${Math.floor(s / 3600)}h`;
-  else if (s < 2592000) body = `${Math.floor(s / 86400)}d`;
+  if (s < 60) body = unit(s, 's');
+  else if (s < 3600) body = unit(Math.floor(s / 60), 'm', 'min');
+  else if (s < 86400) body = unit(Math.floor(s / 3600), 'h');
+  else if (s < 2592000) body = unit(Math.floor(s / 86400), 'd');
   else return SHORT_DATE_FMT.format(new Date(t));
   if (future) return `in ${body}`;
   return opts.compact ? body : `${body} ago`;

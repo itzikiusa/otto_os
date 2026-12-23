@@ -46,7 +46,7 @@ class ThreadSwitcherSource implements PaletteThreadSource {
           now: cls === 'working' ? now() : 0,
           limited: cls === 'failed' && threadRowState(s).label === 'Limited',
           quiet: cls === 'done' && threadRowState(s).label === 'Quiet',
-        }) ?? rel(s.last_active_at);
+        }) ?? rel(s.last_active_at, { long: true });
       return { id: s.id, title: s.title, project: s.cwd ? projectName(s.cwd, '') : '', word, tone: wordTone(word) };
     });
   }

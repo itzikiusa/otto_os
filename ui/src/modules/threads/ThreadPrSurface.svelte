@@ -214,7 +214,7 @@
           <dd>{pr.ci_status}</dd>
         {/if}
         <dt>Updated</dt>
-        <dd>{rel(pr.updated_at)}</dd>
+        <dd>{rel(pr.updated_at, { long: true })}</dd>
       </dl>
       <div class="tps-actions">
         <button type="button" class="btn small" onclick={() => router.go(`git/${encodeURIComponent(repo!.id)}/pr/${pr!.number}`)}>

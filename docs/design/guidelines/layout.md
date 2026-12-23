@@ -19,15 +19,15 @@ This doc covers:
 │ workspace ▾     │ PageHeader (46px, window drag region)                       │
 │ Search      ⌘K  │ [icon] Title  badge  [inline tabs]   [secondary…][Primary][⋯]│
 │                 ├─────────────────────────────────────────────────────────────┤
-│ WORK            │                                                             │
-│  ▌Home          │ PageBody                                                    │
+│ FAVORITES       │                                                             │
+│   Home       3  │ PageBody                                                    │
 │   Agents     2  │  (full width, or readable 1200px column, left-aligned)      │
-│   Threads    1  │                                                             │
-│ AUTOMATE        │                                                             │
-│   Swarm         │                                                             │
-│ BUILD …         │                                                 ┌─────────┐ │
-│ INFRASTRUCTURE… │                                                 │ toasts  │ │
-│ INSIGHT …       │                                                 └─────────┘ │
+│   Usage 8% left │                                                             │
+│ EVERYTHING ELSE │                                                             │
+│ › Work  Threads…│                                                             │
+│ › Automate  Wo… │                                                 ┌─────────┐ │
+│ › Build  IDE, … │                                                 │ toasts  │ │
+│ › Insight  In…  │                                                 └─────────┘ │
 │ ⚙ Settings      │                                                             │
 ├─────────────────┴─────────────────────────────────────────────────────────────┤
 │ Status bar 24px: ● 2 working · live · ⎇ main · loopback                       │
@@ -111,14 +111,25 @@ anywhere else.
   Favorites keep RBAC: an id the user can't see is skipped, never shown.
   Stored per device in `ui.sidebarFavorites`; `sidebarSections()` builds the
   layout (Navigator, Rail, BottomNav and Settings all use it). Favorites
-  reorder by drag at any time (not only while customizing) and with ⌥↑ / ⌥↓.
-- **Show what is used; the rest is under More.** Outside "Customize sidebar"
+  reorder by drag at any time (not only while customizing) and with ⌥↑ / ⌥↓;
+  a page is dragged in and out of Favorites the same way, on the Rail too
+  (`shell/sidebarDrag.svelte.ts`).
+- **With favorites, every other section is one line** under "Everything else":
+  a chevron, its name and what is inside, opened in place and remembered per
+  device (`ui.sidebarOpenedGroups`). Without favorites the sections stay open.
+  The rule is `sectionStartsOpen()` (`lib/sidebarMore.ts`).
+- **A row says one live fact** (`lib/navFact.ts`): what waits on the person
+  (amber), what works, or one number worth knowing before opening the page
+  ("8% left", "3 to pull"). A folded line carries the most urgent of what it
+  holds. Never two facts on a row, and the accessible name says it in words.
+- **Show what is used; the rest folds.** Outside "Customize sidebar"
   the sections list only the favorites, the modules used in the last 30 days
   (`GET /telemetry/navigation`, cached per device — before any usage is known:
-  Agents, Git, Connections, Threads, Home, Usage), any module whose badge needs
-  the person, and the current page. Everything else sits under ONE "More" row
-  that expands in place (remembered per device). The Rail and the phone's
-  BottomNav follow the same rule (`lib/sidebarMore.ts`, `stores/navUsage`).
+  Agents, Git, Connections, Threads, Home, Usage) and any module whose badge
+  needs the person. The others sit under a "More" line inside their own section
+  that expands in place (remembered per device); a section with nothing used is
+  one line itself. The Rail keeps ONE "More" menu, and the phone's BottomNav
+  follows the same rule (`lib/sidebarMore.ts`, `stores/navUsage`).
   Customize sidebar still lists every module; ⌘K "Go to" is unchanged. Only
   the root user reads the usage (the telemetry routes are root-only and the
   counts machine-wide); everyone else keeps the defaults
@@ -128,8 +139,8 @@ anywhere else.
   default order). Sections move with the header's context menu ("Move section
   up/down") or, while customizing, the header's arrows and grip. Favorites
   never moves.
-- **Section headers** fold (a chevron on hover, stored per device in
-  `ui.sidebarCollapsedGroups`). The section that holds the active route is
+- **Section headers** fold (stored per device in
+  `ui.sidebarCollapsedGroups` and `ui.sidebarOpenedGroups`). The section that holds the active route is
   pinned open. The Rail draws a thin separator between sections instead.
 - **User order and hiding** only rearrange modules *within* their section
   (`moveWithinGroup`); the one crossing is favoriting (a drop onto a favorite
@@ -151,8 +162,10 @@ anywhere else.
   then Help, Customize and Settings as icon buttons.
 - **The Now block** (`shell/NavNow.svelte`) sits under the switcher: up to
   three things waiting on the person (MCP approvals, sessions and threads that
-  ask, from the Triage Bar's own list) plus what runs, "+N more" opening the
-  Triage Bar. It renders **nothing** while nothing needs the person and
+  ask, workflow runs that wait, from the Triage Bar's own list) plus what runs,
+  "+N more" opening the Triage Bar. It is drawn like a section, not as a filled
+  box. Its number is Home's (`shell/needsNow.ts`); what waits in other
+  workspaces is said beside it ("2 elsewhere"), never added. It renders **nothing** while nothing needs the person and
   nothing runs, and its fold is per device. That is the one place the app
   says "N need you": don't add a second count (the status bar dropped its
   own); the collapsed strip shows the same number.
@@ -365,22 +378,23 @@ widget systems of their own; contribute a Home widget kind (`kinds.ts`)
 instead.
 
 - **The backdrop** is the ambient image, painted full-bleed and fixed to the
-  viewport, so it runs on into the toolbar and sidebar glass. Everything on it
-  is an opaque card at elevation 1. Text straight on the backdrop is `--text`
-  only (the greeting and today's line).
-- **Today** (`HomeToday.svelte`, data in `today.svelte.ts`): four glance cards,
-  built from data Otto already has.
-  - *Needs you*: assistant tasks waiting on you, pending MCP approvals,
-    sessions waiting on input, work items awaiting approval, unread warnings.
-  - *Running*: running assistant tasks, working sessions and in-flight
-    workflow runs.
-  - *Up next*: the assistant's reminders due in the next 24 hours (the typed
-    `Reminder` slot), then today's notices.
-  - *Recent*: Design Hall artifacts and pull requests from the work graph.
+  viewport, so it runs on into the toolbar and sidebar glass. Home tints it
+  (`--ambient-image-tinted`), so the rows of Today can sit straight on it and dim
+  text stays AA (`unit/ambient.test.ts`). Widgets are opaque cards at
+  elevation 1.
+- **Today** (`HomeToday.svelte`, data in `today.svelte.ts`, wording in
+  `homeText.ts`) answers "what needs me?" in its headline, then shows one list
+  in three views with ONE row (`HomeRow.svelte`): *Now* (what waits on the
+  person, then updates; Recent, Snoozed and Action receipts are folds),
+  *Catch up* and *Timeline*. The last two load, and read their sources, only
+  when opened.
+  - *Working*, *Next* and *Limits* stand in a quiet column beside the list
+    (`HomeSide.svelte`), under it on a narrow page. They never ask for
+    anything.
+  - A group with nothing in it is not drawn; the headline already says so.
+    Lists show five rows plus "N more".
+  - A preference both views share (time zone, quiet hours) is set once, in ⋯.
 
-  Each card shows at most three rows plus "N more", and has its own loading and
-  empty state. An empty card is a centred, one-line "nothing here" with a quiet
-  mark, never a blank box. On a phone an empty card collapses to one line.
 Shared Home widgets and space switching live in `ui/src/modules/home/` and `ui/src/lib/stores/spaces.svelte.ts`. Preserve keyboard and touch access when changing them.
 
 - **An empty space** invites setup without clutter: one page `EmptyState` with

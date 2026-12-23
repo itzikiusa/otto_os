@@ -23,7 +23,7 @@ test('the agent-to-agent transport is never labelled "Rooms" (the sidebar module
   const page = readFileSync(new URL('../src/modules/personal-agents/PersonalAgentsPage.svelte', import.meta.url), 'utf8');
   assert.doesNotMatch(page, />Agent rooms</);
   const labels = AUTOMATE_TASKS_TABS.map((t) => t.label);
-  assert.ok(labels.includes('Agent channels'));
+  assert.ok(labels.includes('Channels'));
   assert.ok(!labels.some((l) => /\broom\b/i.test(l)));
   const sidebar = readFileSync(new URL('../src/plugins/builtins.ts', import.meta.url), 'utf8');
   const st = sidebar.slice(sidebar.indexOf("id: 'scheduled-tasks'"), sidebar.indexOf('},', sidebar.indexOf("id: 'scheduled-tasks'")));

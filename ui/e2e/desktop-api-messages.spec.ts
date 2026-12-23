@@ -12,6 +12,8 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor, openP
 //   • a production connection asks first, naming it, the queue and the count
 //   • RabbitMQ has its own connection form, address and options, without the
 //     fields of the other brokers
+//   • a variable without a value is named above the parts and stops the send;
+//     ⋯ and the method filter have a message's own entries
 //   • a phone reaches all of it: no sideways scroll, controls big enough
 // Desktop-browser project only.
 
@@ -62,6 +64,9 @@ test.beforeEach(async ({ page }, testInfo) => {
 const send = (page: Page) => page.getByRole('button', { name: 'Send', exact: true }).click();
 
 test('a message is written, sent twice, saved, and asks first on production', async ({ page }) => {
+  // Requests of every workspace are listed; this case starts with none.
+  const lists = /\/api-client\/(?:collections|requests\/summaries|history\/summaries)$/;
+  await page.route(lists, (r) => r.fulfill({ json: [] }));
   await openPage(page, 'api');
   await page.getByRole('button', { name: 'Send a message to Kafka, SQS, RabbitMQ or ActiveMQ' }).click();
   await page.getByLabel('Broker', { exact: true }).selectOption('activemq');
@@ -85,7 +90,7 @@ test('a message is written, sent twice, saved, and asks first on production', as
 
   // Pick it, name the queue, write the body.
   await page.getByRole('button', { name: 'Connection', exact: true }).click();
-  await page.getByRole('menuitem', { name: /Local broker/ }).click();
+  await page.getByRole('menuitemcheckbox', { name: /Local broker/ }).click();
   await page.getByLabel('Queue', { exact: true }).fill('orders');
   const editor = page.getByTestId('message-editor');
   await editor.getByLabel('Format', { exact: true }).selectOption('text');
@@ -103,11 +108,14 @@ test('a message is written, sent twice, saved, and asks first on production', as
 
   // Saved like a request, and found again after a reload.
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await dialog.getByLabel('Name', { exact: true }).fill('Order placed');
+  const saved = `Order placed ${ws.slice(-8)}`;
+  await dialog.getByLabel('Name', { exact: true }).fill(saved);
   await dialog.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(dialog).toHaveCount(0);
+  await page.unroute(lists);
   await page.reload();
-  await expect(page.locator('.tree').getByText('Order placed')).toBeVisible({ timeout: 15_000 });
+  await page.getByLabel('Search collections and requests').fill(ws.slice(-8));
+  await expect(page.locator('.tree').getByText(saved)).toBeVisible({ timeout: 15_000 });
   await expect(page.getByLabel('Queue', { exact: true })).toHaveValue('orders');
 
   // The same connection as production asks before every send.
@@ -178,7 +186,7 @@ test('RabbitMQ has its own form, address and options', async ({ page }) => {
   await expect(dialog).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Connection', exact: true }).click();
-  await page.getByRole('menuitem', { name: /Local rabbit/ }).click();
+  await page.getByRole('menuitemcheckbox', { name: /Local rabbit/ }).click();
   await expect(page.getByLabel('Queue', { exact: true })).toBeVisible();
   await page.getByLabel('Exchange', { exact: true }).fill('shop');
   await expect(page.getByLabel('Queue', { exact: true })).toHaveCount(0);
@@ -198,12 +206,62 @@ test('RabbitMQ has its own form, address and options', async ({ page }) => {
   await expect(page.getByTestId('message-result')).toContainText('not sent', { timeout: 15_000 });
 });
 
+test('a missing variable stops a message, and the menus know what a message is', async ({ page }) => {
+  await openMessage(page, 'rabbitmq');
+  await page.getByLabel('Queue', { exact: true }).fill('orders.{{region_code}}');
+  // One line, in the message's own words, and it can be set right there.
+  const line = page.getByTestId('missing-variable');
+  await expect(line).toHaveCount(1);
+  await expect(line).toContainText('region_code has no value, so the message can’t be sent.');
+  await line.getByLabel('Value of region_code').fill('eu');
+  await line.getByRole('button', { name: 'Set', exact: true }).click();
+  await expect(line).toHaveCount(0);
+
+  // ⋯ offers the connections where a request has curl, code and cookies.
+  await page.getByRole('button', { name: 'More request actions' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Message connections…' })).toBeVisible();
+  for (const name of ['Copy as curl', 'Generate code…', 'Import from curl…', 'Cookie jar…']) {
+    await expect(page.getByRole('menuitem', { name, exact: true })).toHaveCount(0);
+  }
+  await page.getByRole('menuitem', { name: /^Variables used/ }).click();
+  await expect(page.getByRole('menuitem', { name: /region_code/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // The list can show the messages of one broker.
+  const { ctx, base } = await apiCtx();
+  const own = (name: string) => `${name} ${ws.slice(-8)}`;
+  for (const [name, method, url] of [['Stock changed', 'SQS', 'sqs://none/stock'], ['List stock', 'GET', 'https://api.example.com/stock']]) {
+    expect((await ctx.post(`${base}/api/v1/workspaces/${ws}/api-client/requests`, { data: { name: own(name), method, url } })).ok()).toBeTruthy();
+  }
+  await ctx.dispose();
+  await page.reload();
+  await page.getByLabel('Search collections and requests').fill(ws.slice(-8));
+  const tree = page.locator('.tree');
+  await expect(tree.getByText(own('List stock'))).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Filter by method' }).click();
+  await page.getByRole('menuitemcheckbox', { name: 'SQS messages' }).click();
+  await expect(tree.getByText(own('List stock'))).toHaveCount(0);
+  await expect(tree.getByText(own('Stock changed'))).toBeVisible();
+  await page.getByRole('button', { name: 'Show all methods' }).click();
+  await expect(tree.getByText(own('List stock'))).toBeVisible();
+});
+
 test('phone: a message and its connection form fit, with controls to tap', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await openMessage(page, 'rabbitmq');
   await expectNoHorizontalOverflow(page);
+  // Beside the title, the environment is whole and big enough to tap.
+  const environment = page.getByRole('button', { name: 'Environment: No environment' });
+  for (const width of [390, 360]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await environment.locator('.env-v').evaluate((el) => el.scrollWidth - el.clientWidth), `cut off at ${width}`).toBeLessThanOrEqual(0);
+    expect(Math.round((await environment.boundingBox())!.height)).toBeGreaterThanOrEqual(44);
+    await expect(page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true })).toBeInViewport();
+    await expectNoHorizontalOverflow(page);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
   const height = async (label: string) => (await page.getByLabel(label, { exact: true }).boundingBox())!.height;
-  for (const label of ['Broker', 'Exchange', 'Queue']) expect(await height(label), label).toBeGreaterThanOrEqual(44);
+  for (const label of ['Broker', 'Exchange', 'Queue']) expect(Math.round(await height(label)), label).toBeGreaterThanOrEqual(44);
   await page.getByLabel('Queue', { exact: true }).fill('a.queue.with.a.long.name.that.would.push.the.page.sideways.if.it.could');
   await expectNoHorizontalOverflow(page);
   const editor = page.getByTestId('message-editor');
@@ -219,7 +277,7 @@ test('phone: a message and its connection form fit, with controls to tap', async
   await expectNoHorizontalOverflow(page);
   for (const label of ['Name', 'Hosts', 'Password']) {
     const box = (await dialog.getByLabel(label, { exact: true }).boundingBox())!;
-    expect(box.height, label).toBeGreaterThanOrEqual(44);
+    expect(Math.round(box.height), label).toBeGreaterThanOrEqual(44);
     expect(box.x + box.width, label).toBeLessThanOrEqual(390);
   }
   // The last field and the buttons are within reach.

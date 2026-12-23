@@ -339,7 +339,7 @@ test('skillGroups, productPageHelpers, agentHome, insightsListHelpers & mcpHome:
   const sgMod = loadSource(new URL('../src/modules/skills-lab/skillGroups.ts', import.meta.url), {}, { Intl: intl.CountingIntl });
   const ahMod = loadSource(
     new URL('../src/modules/personal-agents/agentHome.ts', import.meta.url),
-    { '../../lib/plainText.ts': { firstLine: (s: string) => s, plainText: (s: string) => s } },
+    { '../../lib/plainText.ts': { firstLine: (s: string) => s, plainText: (s: string) => s }, '../../lib/uiCommands/personalAgentsPort.ts': { paTab: () => 'about' } },
     { Intl: intl.CountingIntl },
   );
   const ilhMod = loadSource(

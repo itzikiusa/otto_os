@@ -46,10 +46,11 @@ test.afterEach(async () => {
 test('maximizing a tile fills the body with a live terminal, and restore brings the grid back', async ({ page }) => {
   await page.locator('[data-testid^="agents-row-"] .tr-main', { hasText: TITLES[0] }).first().click();
   await expect(page.locator('[data-pane-key]').first()).toBeVisible({ timeout: 15_000 });
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('[data-tile-id]')).toHaveCount(2, { timeout: 20_000 });
 
-  // Zoom in on the first tile.
+  // Zoom in on the first tile: its header shows the button to the pointer.
+  await page.locator('[data-tile-id]').first().locator('.pane-head').hover();
   await page.locator('[data-tile-id]').first().locator('button[title="Zoom in on this session"]').click();
   await expect(page.locator('[data-tile-id]')).toHaveCount(0);
   const pane = page.locator('.tiled.single .pane');

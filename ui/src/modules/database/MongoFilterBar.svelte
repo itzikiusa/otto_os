@@ -127,9 +127,9 @@
       aria-label="Mongo filter object"
       aria-invalid={validity === 'invalid' ? 'true' : undefined}
     />
-    <div class="mfb-mode" role="radiogroup" aria-label="Filter mode">
-      <button class="mfb-seg" class:on={mode === 'set'} role="radio" aria-checked={mode === 'set'} tabindex={mode === 'set' ? 0 : -1} onkeydown={radioKey} onclick={() => (mode = 'set')} title="Replace the current filter">Replace</button>
-      <button class="mfb-seg" class:on={mode === 'and'} role="radio" aria-checked={mode === 'and'} tabindex={mode === 'and' ? 0 : -1} onkeydown={radioKey} onclick={() => (mode = 'and')} title="Combine with existing filter using $and">$and</button>
+    <div class="segmented" role="radiogroup" aria-label="Filter mode">
+      <button role="radio" aria-checked={mode === 'set'} tabindex={mode === 'set' ? 0 : -1} onkeydown={radioKey} onclick={() => (mode = 'set')} title="Replace the current filter">Replace</button>
+      <button role="radio" aria-checked={mode === 'and'} tabindex={mode === 'and' ? 0 : -1} onkeydown={radioKey} onclick={() => (mode = 'and')} title="Combine with existing filter using $and">$and</button>
     </div>
     <button class="mfb-run" onclick={submit} disabled={validity === 'invalid'} title="Rewrite the find() filter and run (Enter)"><Icon name="play" size={12} />Run</button>
     <button class="mfb-run" onclick={resetFilter} title={'Reset filter to {} and run'}>Reset &#123;&#125;</button>
@@ -179,30 +179,6 @@
   .mfb-input:focus {
     outline: none;
     border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong)
-  }
-  /* Two-way segmented toggle (mirrors the results view switcher). */
-  .mfb-mode {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .mfb-seg {
-    height: 20px;
-    padding: 0 8px;
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    font-size: var(--fs-xs);
-    cursor: pointer;
-  }
-  .mfb-seg + .mfb-seg {
-    border-inline-start: 1px solid var(--border);
-  }
-  .mfb-seg.on {
-    background: var(--surface);
-    color: var(--accent-text);
-    font-weight: 600;
   }
   .mfb-dot {
     inline-size: 7px;

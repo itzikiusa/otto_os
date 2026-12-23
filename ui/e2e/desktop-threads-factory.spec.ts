@@ -33,6 +33,7 @@ test('a run’s threads fold into Factory runs, never Working or History; one th
   await expect(group.getByRole('button', { name: /Factory runs/ })).toContainText('1');
   await expect(group.getByTestId('thread-flow-badge-flow-root')).toHaveText('Ship it');
   await expect(page.getByTestId('threads-working-list')).toHaveCount(0);
+  await expect(active.getByTestId('thread-row-flow-worker')).toHaveCount(0);
   await page.getByTestId('thread-family-fold-flow-root').click();
   await expect(group.getByTestId('thread-status-waiting-worker')).toHaveText('Needs you');
   await expect(group.getByTestId('thread-status-flow-worker')).toHaveText('Working');

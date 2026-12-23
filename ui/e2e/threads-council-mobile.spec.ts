@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openThreadPanel } from './helpers';
 
 // A council on a phone (MOCK mode — mock-runtime.ts): one seat at a time as
 // a normal thread; the header's Related chip lists the other seats and
@@ -31,7 +31,7 @@ test('a council on a phone: the details drawer switches seats, the parent chip g
 
   await expect(page.getByTestId('runtime-thread-rt_p1')).toContainText('Seat one says Redis.', { timeout: 15_000 });
   // The details drawer lists the other seat; one tap opens it.
-  await page.getByTestId('open-side-panel').click();
+  await openThreadPanel(page, 'more');
   const subs = page.getByTestId('details-subagents');
   await expect(subs).toBeVisible();
   // A seat that already answered sits under Previous.

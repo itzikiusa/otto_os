@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Thread details' "Background tasks": the focused runtime thread's commands
+  // The right panel's More › Background tasks: the focused runtime thread's commands
   // and timers (agentTasks.ts; subagents are not listed here) — running
   // first with live step/log preview and elapsed time, finished folded below.
   // Clicking any row drills down to inspect its prompt/command, live tool steps,
@@ -7,6 +7,7 @@
   import { backgroundTasks } from './backgroundTasks';
   import { tick, untrack } from 'svelte';
   import { copyWithToast } from '../../../lib/clipboard';
+  import EmptyState from '../../../lib/components/EmptyState.svelte';
   import Icon from '../../../lib/components/Icon.svelte';
   import type { IconName } from '../../../lib/components/Icon.svelte';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -255,6 +256,8 @@
       </details>
     {/if}
   </section>
+{:else}
+  <EmptyState variant="panel" icon="terminal" title="No background tasks" body="Commands and timers the agent leaves running show here." />
 {/if}
 
 <style>

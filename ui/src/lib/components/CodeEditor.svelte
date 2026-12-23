@@ -31,7 +31,7 @@
     foldMarkerGutter, hasLongLine, langExtOf, langGutters,
     lightEditorTheme, parkEditorHistory, placeholderEditorTheme,
     replaceBufferContentSync, restoreOrCreateEditorState, revealEditorLine,
-    securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText, runMarkField, setRunMark,
+    securityFindingsKey, splitSelectionIntoLinesSync, type CursorChangeInfo, outsideText, runMarkField, setRunMark, tokenTheme,
   } from './cm-editor-helpers';
   import { ideHistoryKey } from './cm-ide-drafts';
   import { isIdeManifestPath } from './cm-ide-manifest';
@@ -46,7 +46,7 @@
     path: string; content: string; root: string; language?: string; readOnly?: boolean;
     onchange?: (value: string) => void; completionSource?: CompletionSource | null; hover?: HoverTooltipSource | null;
     autoTriggerGate?: ((state: EditorState, pos: number) => boolean) | null;
-    minimal?: boolean; onsubmit?: () => void; onselect?: (s: { text: string; cursor: number }) => void;
+    minimal?: boolean; tokens?: boolean; onsubmit?: () => void; onselect?: (s: { text: string; cursor: number }) => void;
     gotoLine?: number | null; gotoCol?: number | null; findOwner?: boolean; placeholder?: string;
     wrap?: boolean; keepStates?: boolean; historyKey?: ((path: string) => { key: string; persist: boolean } | null) | null;
     oncopy?: ((text: string) => void) | null; lsp?: boolean; sqlDialect?: SqlDialectName; highlightLineLimit?: number;
@@ -77,7 +77,7 @@
 
   let {
     path, content, root, language, readOnly = true, onchange, completionSource = null, autoTriggerGate = null, hover = null,
-    minimal = false, onsubmit, onselect, gotoLine = null, gotoCol = null, findOwner = true, placeholder = '',
+    minimal = false, tokens = false, onsubmit, onselect, gotoLine = null, gotoCol = null, findOwner = true, placeholder = '',
     wrap = false, keepStates = false, historyKey = null, oncopy = null, lsp = false, sqlDialect = 'standard',
     highlightLineLimit = 0, ideMode = false, mdAssist = false, connectionId = null, projectFolders = [], savedContent = null, gitBaseContent = undefined,
     breakpoints = [], breakpointsMuted = false, blameByLine = null,
@@ -104,7 +104,7 @@
       const scheme = coreThemeMod.resolveEffectiveIdeScheme(prefs, appScheme);
       return coreThemeMod.createIdeSyntaxTheme({ dark: coreThemeMod.isDarkIdeScheme(scheme), plain, ideMode: true, scheme });
     }
-    if (plain) return appScheme === 'dark' ? oneDarkTheme : lightEditorTheme;
+    if (tokens || plain) return tokens ? tokenTheme(appScheme, plain) : appScheme === 'dark' ? oneDarkTheme : lightEditorTheme;
     return appScheme === 'dark' ? oneDark : [lightEditorTheme, syntaxHighlighting(defaultHighlightStyle)];
   }
 

@@ -6,6 +6,9 @@ import { expectNoHorizontalOverflow } from './helpers';
 test.use({ serviceWorkers: 'block' });
 
 const fail = (route: Route) => route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Fixture unavailable' } });
+/** Counted reads: right after a boot the client itself repeats a GET that
+ *  answers 5xx (lib/daemonReads.ts), so those tests refuse with a 400. */
+const refuse = (route: Route) => route.fulfill({ status: 400, json: { code: 'unavailable', message: 'Fixture unavailable' } });
 const body = (page: Page) => page.locator('.settings-body');
 const open = (page: Page, section: string) => page.goto('/#/settings/' + section);
 const select = (page: Page, id: string) => page.evaluate(async id => {
@@ -145,6 +148,7 @@ test('MCP audit follows only the selected server and returns through Settings', 
   await open(page, 'git-accounts');
   await page.getByRole('searchbox', { name: 'Filter settings' }).fill('mcp');
   await page.locator('[data-target="mcp-servers"]').click();
+  await page.getByTestId('mcp-server-row').filter({ hasText: 'Bravo' }).locator('button').first().click();
   await page.getByRole('button', { name: 'More actions for Bravo' }).click();
   await page.getByText('View audit history', { exact: true }).click();
   await expect.poll(() => seen.at(-1)).toBe('Bravo');
@@ -156,7 +160,7 @@ test('MCP audit follows only the selected server and returns through Settings', 
   await expect(page.getByTestId('mcp-approvals')).not.toContainText('Review Alpha');
   await page.getByRole('button', { name: 'Back to servers' }).click();
   await expect(page.getByTestId('mcp-server-row').filter({ hasText: 'Bravo' })).toHaveAttribute('data-selected', 'true');
-  await page.getByRole('tab', { name: 'Audit', exact: true }).click();
+  await page.getByRole('tab', { name: /^Requests/ }).click();
   await page.getByRole('button', { name: 'Back to Settings' }).click();
   await expect(page).toHaveURL(/settings\/git-accounts/);
   await expect(page.getByRole('searchbox', { name: 'Filter settings' })).toHaveValue('mcp');
@@ -165,7 +169,7 @@ test('MCP audit follows only the selected server and returns through Settings', 
 test('storage exposes incomplete measurement and one retry', async ({ page }) => {
   let reads = 0;
   await page.route('**/admin/storage*', r => {
-    if (++reads !== 2) return fail(r);
+    if (++reads !== 2) return refuse(r);
     return r.fulfill({ json: {
       data_dir_bytes: 12000, db_file_bytes: 2000, db_free_bytes: 0,
       computed_at: '2026-01-23T00:00:00Z', usage_store_note: 'Offline',
@@ -189,7 +193,7 @@ test('archived session scope is requested once per toggle and retained on retry'
   const reads: boolean[] = [];
   await page.route('**/admin/sessions*', r => {
     reads.push(new URL(r.request().url()).searchParams.has('include_archived'));
-    return reads.length < 3 ? fail(r) : r.fulfill({ json: { sessions: [] } });
+    return reads.length < 3 ? refuse(r) : r.fulfill({ json: { sessions: [] } });
   });
   await open(page, 'sessions');
   await expect(body(page).getByRole('button', { name: 'Retry' })).toBeVisible();

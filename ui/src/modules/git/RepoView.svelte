@@ -1,11 +1,13 @@
 <script lang="ts">
-  // One repo: History / Pull requests / Review. Staging and history both
-  // live on History's graph (WIP row + detail panel): there is no separate
-  // Changes view.
+  // One repo: Changes / History / Pull requests / Review. Changes stages and
+  // commits with a full-width diff; History's graph names the uncommitted work
+  // in its first row, which opens it.
   import type { GitOpInProgress, MergeResult, Repo, RepoStatusResp } from '../../lib/api/types';
   import { git } from '../../lib/stores/git.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import GraphView from './GraphView.svelte';
+  import WipPanel from './WipPanel.svelte';
+  import { viewport } from '../../lib/stores/viewport.svelte';
   import { gitBridge } from '../../lib/diff/gitBridge.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
@@ -39,15 +41,14 @@
 
   interface Props {
     repo: Repo;
-    tab: string; // graph (History) | prs | review (legacy changes / history render the graph)
+    tab: string; // changes | graph (History) | prs | review (legacy history / focus render the graph)
     /** The Git page owns the view switch (its header) and the tab store. */
     onTab: (tab: string) => void;
   }
   let { repo, tab, onTab }: Props = $props();
 
-  // Legacy ids render the graph: 'changes' (its WIP row is the working tree),
-  // 'history', and 'focus' (Focus is a page-level view now).
-  const effTab = $derived(tab === 'changes' || tab === 'history' || tab === 'focus' ? 'graph' : tab);
+  // Legacy ids render the graph: 'history', and 'focus' (Focus is a page-level view now).
+  const effTab = $derived(tab === 'history' || tab === 'focus' ? 'graph' : tab);
 
   // Status is owned by the git store (single source of truth) so the auto-fetch
   // loop, the tab strip and this toolbar all stay in sync from one fetch.
@@ -60,6 +61,34 @@
   let resolving = $state(false);
   // Seed data carried from a conflicting merge into the resolver.
   let conflictSeed = $state<{ files: string[]; source: string | null }>({ files: [], source: null });
+  // `git.requestWip` (⌘K Commit, an agent showing its work) asks for this
+  // repo's Changes: show the view once per request; WipPanel then takes the
+  // file or message it carries.
+  let shownWip: unknown = null;
+  $effect(() => {
+    const r = git.wipRequest;
+    // An open resolver holds unsaved edits: the request waits for it to close.
+    if (!r || r === shownWip || r.repoId !== repo.id || resolving) return;
+    shownWip = r;
+    untrack(() => {
+      if (effTab !== 'changes') onTab('changes');
+      if (status?.changes.length === 0) git.takeWipRequest(repo.id); // nothing to show it on
+    });
+  });
+
+  // A commit made in Changes: History opens on it, where its next step
+  // (Create pull request) sits. Plain, not state: History takes it once.
+  let committed: string | null = null;
+  function onCommitted(sha: string): void {
+    committed = sha;
+    onTab('graph');
+  }
+  function takeCommitted(): string | null {
+    const sha = committed;
+    committed = null;
+    return sha;
+  }
+
   // True when ANY resolvable operation is in progress (merge / rebase /
   // cherry-pick / revert, or conflicted files with no state file, e.g. a
   // conflicting stash pop) — surfaces the "Resolve conflicts" banner.
@@ -333,6 +362,17 @@
       <div class="rv-tab-scroll">
         <LazyMount lazy={LocalReviewLazy} what="the local review" variant="panel" props={{ repoId: repo.id }} />
       </div>
+    {:else if status && effTab === 'changes'}
+      {#if status.changes.length > 0}
+        <!-- Every change counts as included (the message is drafted only on
+             request) and the first file's diff opens beside the list. A phone
+             starts on the list. -->
+        <WipPanel repoId={repo.id} {status} onstatus={setStatus} oncommitted={onCommitted} onresolve={openResolver}
+          remote={!!repo.remote_url} selectFirst={!viewport.navDrawer} includeAll />
+      {:else}
+        <EmptyState icon="check" title="No uncommitted changes" body="Files you edit in this repository show up here, ready to review and commit."
+          actionLabel="Open History" actionIcon="branch" onaction={() => onTab('graph')} />
+      {/if}
     {:else if status}
       <!-- History: Branches · the graph · the Detail pane (it starts at HEAD;
            a file's history / blame opens there). -->
@@ -344,6 +384,8 @@
         onstatus={setStatus}
         onmergerequest={requestMerge}
         onresolveconflicts={openResolver}
+        onopenchanges={() => onTab('changes')}
+        {takeCommitted}
       />
     {:else if statusError}
       <LoadState

@@ -25,15 +25,15 @@ Everything is scoped to the current workspace: collections, requests, environmen
 3. Type a URL, or paste a whole `curl …` command into the URL field (it is imported automatically).
 4. Press **Send** or ⌘↵. The response appears in the pane below.
 5. Press **Save** (⌘S). A new request asks for a name and where to save it: any collection or folder, **No collection**, or a new collection.
-6. To use variables, open **Environment ▾** in the page header → **New environment…**, add `base_url` and friends, then write `{{base_url}}/users` in the URL.
+6. To use variables, open the environment button beside the page title → **New environment…**, add `base_url` and friends, then write `{{base_url}}/users` in the URL.
 
 ## Everything it can do
 
 **Layout**
-- Page header: **Environment ▾** (always visible), **Import…**, **Sync with Git…** and **New request**.
-- Left pane with three views: **Collections**, **Automations** and **History**. The choice is remembered on this device.
+- Page header: the environment button beside the title, **New request**, and ⋯ with **Automations**, **Import…**, **Sync with Git…** and **Customize view**, which pins any of them to the toolbar.
+- Left pane with three views: **Requests**, **Automations** and **History**. The choice is remembered on this device.
 - Main area: request tabs, each with the editor above the response. Environments and an open automation appear as an extra tab.
-- Tabs show the method, the name (or `METHOD /path`) and a dot while there are unsaved changes. Open tabs survive an app restart on this device.
+- Tabs show the method, the name (or `METHOD /path`) and a dot while there are unsaved changes. Double-click a tab to rename the request. Where it is saved, **Save** and its ⋯ sit at the end of the tabs. Open tabs survive an app restart on this device.
 - Drag the dividers to resize the sidebar and the editor/response split; double-click a divider to reset it.
 - On a phone, the list and the editor are two screens with a back button.
 - The same editor also lives in the Side panel's **API** tab (on every page except this one), sharing the same draft as the page.
@@ -43,7 +43,6 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - **SSE** — keeps the connection open and streams server-sent events.
 - **WebSocket** — a two-way connection with a message box. Supports query parameters, headers, auth and a timeout; no body, SSH tunnel, redirects or TLS skipping. It can go through a Kubernetes cluster.
 - **gRPC** — unary or server-streaming calls. Upload a `.proto` file, or choose **Load from server** to use server reflection. Pick the method from the list; **Message** holds the JSON request, **Metadata** holds headers and **Settings** says how the call is sent. The button reads **Invoke**.
-
 - **Message** — delivers to a message broker. See Messages below.
 
 **Messages**
@@ -62,21 +61,23 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - **Settings** — timeout (empty means 60 seconds), follow redirects (up to 10), verify TLS certificates, and **Send through**: directly, an SSH tunnel from your Connections for IP-restricted APIs, or a Kubernetes cluster by port-forward (pick cluster, namespace, target and port; the URL stays as you typed it). The **Allow private addresses** workspace switch lives here too.
 
 **Variables**
-- Under the URL, every `{{variable}}` the request uses is listed with what it resolves to: a value, *secret*, *generated* or *not set*. Unset variables are highlighted and sent as typed.
+- A `{{variable}}` in the URL is green when it has a value and amber when it doesn't. Hover it to see the value and where it comes from.
+- When a variable has no value, a line under the URL lets you type one and choose **Set**. It goes into the active environment, or into this session if there is none. A request with an unset variable is sent as typed; a message with one isn't sent.
+- ⋯ next to Save → **Variables used** lists all of them (a value, *secret*, *generated* or *not set*), with copy, override and edit for each.
 - Built-in generated values: `{{$guid}}` / `{{$randomUUID}}`, `{{$timestamp}}`, `{{$isoTimestamp}}` and `{{$randomInt}}` (0–999).
 - **Session variables…** (⋯ menu) are temporary values that override the environment and are cleared when Otto restarts. Scripts set them with `pm.environment.set()`.
 
 **Environments**
-- Switch the active one from **Environment ▾**, or open **Manage environments…** to edit them in the main area.
+- Switch the active one from the environment button beside the title, choose **Look inside** to see its values without leaving the request, or open **Manage environments…** to edit them in the main area.
 - A variables table with a **Secret** toggle per row. Secret values move to the macOS Keychain on save and show masked afterwards.
 - **Send requests through** gives an environment a Kubernetes route. Requests without their own choice take it.
 - ⋯ on an environment: **Rename…**, **Secure plaintext secrets…** (moves every plaintext credential in the workspace into the Keychain) and **Delete…**.
 
 **Response viewer**
-- Status, time and size chips, plus **Copy** for the body as shown.
-- **Body** in **Pretty**, **Raw**, **Tree** and **Preview**. Pretty takes a JSONPath filter such as `$.data[0].id`; Tree has **Find a key or value**, and right-click on a node copies its JSONPath or value. Preview renders HTML in a sandboxed frame and shows images.
-- **Headers**, **Cookies** (when the response set any), **Timeline** (request, waiting, redirects, download) and **Tests** (passed/failed plus the script console).
-- ⋯ menu: **Add to Docs as example**, **Download response…** and **Send to an agent…**.
+- Status, time and size, plus **Copy** for the body as shown.
+- **Body** with one menu for **Pretty**, **Raw**, **Tree**, **Preview** and **Wrap lines**. The magnifier beside it opens the search field. Pretty takes a JSONPath filter such as `$.data[0].id`; Tree has **Find a key or value**, and right-click on a node copies its JSONPath or value. Preview renders HTML in a sandboxed frame and shows images.
+- **Headers**, **Cookies** (when the response set any), **Timeline** (request, waiting, redirects, download), **Tests** (passed/failed plus the script console) and **Diff** (against a pinned response or the previous send).
+- ⋯ menu: **Pin as baseline**, **Add to Docs as example**, **Download response…** and **Send to an agent…**.
 - A failed send explains what happened. A blocked private address offers **Allow private addresses…**; a timeout links to the Settings tab.
 
 **SSE and WebSocket connections**
@@ -87,13 +88,14 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - Up to four streams can be connecting or connected at once. Starting a fifth disconnects the oldest. Closing a tab ends its stream. Switching workspaces closes all streams. The console displays the latest 500 messages.
 
 **Request menu (⋯ next to Save)**
-- Duplicate, Save as a copy…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Session variables…, Cookie jar… and Delete request….
+- Rename…, Duplicate, Save as a copy…, Move to…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Variables used, Session variables…, Cookie jar… and Delete request…. A message has **Message connections…** instead of curl, code and the cookie jar.
 
 **Collections**
+- Each request takes one line; hover it for the full address. The filter button beside **Find** shows one method, or one broker's messages, only.
 - Search requests, create collections and nested folders, and right-click (or ⋯) for **New request here**, **New folder…**, **Export as OpenAPI**, **Rename…** and **Delete…**. Deleting a collection keeps its requests as **Ungrouped**.
 
 **API from a repository**
-- **Import… → Repository**, or **Collections ⋯ → Add a repository…**: pick a repository or a folder. Otto reads its code and shows what it found, each route linked to its file and line. **Create collection** saves it with folders, parameters, logins, example bodies, an environment and a full OpenAPI document. No request is sent.
+- **Add a repository…** at the top of the page, or **Import… → Repository**: pick a repository or a folder. Otto reads its code and shows what it found, each route linked to its file and line. **Create collection** saves it with folders, parameters, logins, example bodies, an environment and a full OpenAPI document. If you had no environment chosen, the new one is chosen for you. No request is sent.
 - You can close the dialog while it reads. A message says when it is done. **Stop reading** cancels it.
 - **Compare with the code** in the collection's menu shows what is checked and what needs a look. **OpenAPI file** views or saves the document.
 - **Update from repo** lists what changed before it applies it. Your own edits stay, removed routes are flagged, and no request is deleted.
@@ -144,12 +146,12 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - Interactive scripts run in a sandboxed worker for up to 5 seconds. They are not a security sandbox; only run scripts you trust.
 - Automation datasets are limited to 1 MiB and 1,000 requests per run.
 - History keeps response bodies. Set a retention limit if you call APIs that return sensitive data.
-- In a request, unset `{{variables}}` are sent literally; a message with one isn't sent. Check the variables line before you send.
+- In a request, unset `{{variables}}` are sent literally; a message with one isn't sent. Check for amber in the URL and the line that names the missing one before you send.
 
 ## Related
 
 - [Connections](#/walkthroughs/connections)
 - [Git](#/walkthroughs/git)
 - [Agents](#/walkthroughs/agents)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)

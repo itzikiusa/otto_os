@@ -1,24 +1,25 @@
 <script lang="ts">
-  // The Agents inbox groups terminals and threads by workspace in All workspaces.
+  // The Agents inbox groups terminals and threads by workspace.
   // ListPane owns the keyboard walk through InboxRow. Closed sessions stay in History.
   import { tick, untrack } from 'svelte';
-  import Icon from '../../lib/components/Icon.svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import SelectionBar from '../../lib/components/side/SelectionBar.svelte';
+  import SessionSearch from '../../lib/components/side/SessionSearch.svelte';
+  import WorkspaceGroup from '../../lib/components/side/WorkspaceGroup.svelte';
+  import { clockOrAgo, sessionDetail, sinceText } from '../../lib/sessionRow';
+  import { activity } from '../../lib/stores/activity.svelte';
+  import { nowMinute, rel } from '../../lib/stores/now.svelte';
   import { ListSelection } from '../../lib/listSelection.svelte';
   import InboxFold from '../../lib/components/InboxFold.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import Skeleton from '../../lib/components/Skeleton.svelte';
-  import ProjectBadge from '../../lib/components/ProjectBadge.svelte';
   import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
-  import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { toastError } from '../../lib/toastError';
   import { plural } from '../../lib/plural';
   import { lazyComponent, whenIdle } from '../../lib/lazy-component.svelte';
-  import { popoutItems } from '../../lib/popoutMenu';
   import { router } from '../../lib/router.svelte';
   import { events } from '../../lib/events.svelte';
   import { sessionState } from '../../lib/status';
@@ -41,16 +42,16 @@
   import { checkOpenTabs } from '../../shell/openTabsCheck';
   import { newScratchSession, newSessionIn } from '../../shell/workspaceActions';
   import { announceShown } from '../../lib/announce.svelte';
-  import AgentsInboxWorkspace from './AgentsInboxWorkspace.svelte';
   import AgentsInboxScope from './AgentsInboxScope.svelte';
   import AgentsInboxRow from './AgentsInboxRow.svelte';
   import {
     buildRepoPathMap, byCreated, familyRows, filterInboxGroups, findRepoByPath, groupAgentSessions, keptOrder, sessionMatcher, sessionOverview, sessionBranch, sessionListStatus,
     sessionWorkspaceName, statusCounts, visibleInboxThreads, SESSION_LIST_STATUS_LABELS, type InboxGroup,
   } from './agentsInbox';
+  import { agentsRowMenu } from './agentsRowMenu';
   import { sortLabel, sortMenuItems, type AgentsSort } from './agentsSort';
-  import { agentsInboxState } from './agentsInboxState.svelte';
-  import { ensurePendingKinds, pendingKinds, startThreadFeeds } from './threadFeeds.svelte';
+  import { agentsInboxState } from '../../lib/stores/agentsInboxState.svelte';
+  import { ensurePendingKinds, pendingKinds, startThreadFeeds, threadNow } from './threadFeeds.svelte';
 
   // The inbox lists the same structured threads as Threads (spec A: one set of sessions, two views).
   type RuntimeStore = typeof import('../threads/runtime/runtimeThreads.svelte').runtimeThreads; // ui-guards: allow — one store
@@ -167,6 +168,19 @@
     s.archived ? 'rest' : nav && isThread(s) ? nav.threadClass(s, unread(s), state) : inboxClass(state.key, unread(s));
   /** A thread's pending requests' kinds (Approval vs Question in its word). */
   const kindsOf = (s: Session): string[] => (isThread(s) ? pendingKinds(s.id) : []);
+  const longAgo = (iso: string): string => rel(iso, { long: true });
+  /** The words after a row's status. A row's `last_active_at` is when its
+   *  status last changed: since then it works, or it is done. */
+  function detailOf(s: Session, cls: ReturnType<typeof classOf>, live: boolean): string | null {
+    const now = isThread(s) ? threadNow(s) : null;
+    const since = now ? now.since : Date.parse(s.last_active_at);
+    return sessionDetail(s, cls === 'rest' ? 'other' : cls, {
+      task: activity.summary(s.id)?.in_progress ?? now?.doing,
+      request: now?.request,
+      workedMs: live && cls === 'working' && since ? nowMinute() - since : 0,
+      lastActive: cls === 'needs' || cls === 'working' ? '' : clockOrAgo(s.last_active_at, nowMinute(), longAgo),
+    });
+  }
   const repoByPath = $derived(buildRepoPathMap(git.allRepos, git.repos));
   const branchOf = (s: Session): string | null =>
     sessionBranch(s, repoByPath, (id) => git.statusById[id]?.branch ?? null);
@@ -208,6 +222,7 @@
   const channelRows = (list: Session[]): Session[] => (recentSort ? list : byCreated(list)).filter(matches);
   const telegram = $derived(channelRows(ws.telegramSessions));
   const slack = $derived(channelRows(ws.slackSessions));
+  const channels = $derived([{ id: 'slack', name: 'Slack', rows: slack }, { id: 'telegram', name: 'Telegram', rows: telegram }].filter((c) => c.rows.length > 0));
   // The counts, the filter and its summary cover the same rows. A chat session
   // can also be listed with the terminals, hence the sets.
   const listed = $derived(new Set([...ptyRows, ...threadRows, ...ws.telegramSessions, ...ws.slackSessions]));
@@ -363,60 +378,29 @@
         { label: 'Open in Threads', icon: 'threads' as const, action: () => router.go(`threads/${s.id}`) },
         { separator: true },
       ];
-      // Threads' Active / History tidy changes nothing in this list: Close thread is the way to History here.
+      // Threads' Active / History tidy changes nothing in this list: End thread is the way to History here.
       const drop = new Set(['Open beside', 'Move to History', 'Move back to Active']);
       void import('../threads/runtime/runtimeMenu').then((m) => ctxMenu.show(e, [...here, ...m.runtimeThreadMenu(s.id).filter((i) => !drop.has(i.label ?? ''))])); // ui-guards: allow — a thread's own menu
       return;
     }
-    const edit = ws.canEditSession(s);
-    const other = s.workspace_id !== ws.currentId && s.workspace_id !== SCRATCH_WORKSPACE_ID;
-    const status = ws.statusMap[s.id] ?? s.status;
-    const items: MenuItem[] = s.archived
-      ? edit
-        ? [
-            { label: 'Unarchive', icon: 'refresh', action: () => void ws.unarchiveSession(s.id) },
-            { label: 'Delete…', icon: 'trash', danger: true, action: () => void ws.requestDeleteSession(s.id) },
-          ]
-        : []
-      : [
-          // Session · Share · Danger — the tab and pane menus' order.
-          ...(edit ? [{ label: 'Rename…', icon: 'edit' as const, action: () => void rename(s) }] : []),
-          ...(other ? [] : [{ label: 'Open beside', icon: 'split' as const, action: () => void ws.openInSplit(s.id) }]),
-          ...(s.cwd ? [{ label: 'Copy folder path', icon: 'copy' as const, action: () => void copyWithToast(s.cwd!, 'folder path') }] : []),
-          ...(manualSort && ownIds.has(s.id)
-            ? [{ label: 'Move to top', icon: 'arrowUp' as const, action: () => { const ids = shownOwn(); sessionOrder.dragTo(ids, s.id, ids[0]); } }]
-            : []),
-          { separator: true },
-          ...(other ? [] : [{ label: 'Share…', icon: 'share' as const, action: () => (shareId = s.id) }]),
-          ...(other ? [] : popoutItems(`agents/${s.id}`, s.title)),
-          ...(edit
-            ? [
-                { separator: true },
-                ...(s.kind === 'agent' && (status === 'running' || status === 'working')
-                  ? [{ label: 'Restart session', icon: 'refresh' as const, action: () => void ws.requestRestart(s.id) }]
-                  : []),
-                { label: 'Archive', icon: 'archive' as const, action: () => void ws.requestArchive(s.id).catch((err: unknown) => toastError('Couldn’t archive the session', err)) },
-                { label: 'Delete…', icon: 'trash' as const, danger: true as const, action: () => void ws.requestDeleteSession(s.id) },
-              ]
-            : []),
-        ];
-    const home = s.workspace_id && s.workspace_id !== SCRATCH_WORKSPACE_ID ? s.workspace_id : ws.currentId;
-    items.push(
-      { separator: true },
-      home ? { label: `New session in “${wsName(home)}”…`, icon: 'plus', action: () => void newSessionIn(home) } : { label: 'New session…', icon: 'plus', action: () => (ui.newSessionOpen = true) },
-      { label: 'New session (no workspace)…', icon: 'home', action: newScratchSession },
-    );
-    ctxMenu.show(e, items);
+    ctxMenu.show(e, agentsRowMenu(s, {
+      onselectmany: canSelect(s) && !sel.active ? () => { sel.start(); sel.toggle(s.id); } : undefined,
+      onrename: () => void rename(s),
+      onshare: () => (shareId = s.id),
+      ontop: manualSort && ownIds.has(s.id) ? () => { const ids = shownOwn(); sessionOrder.dragTo(ids, s.id, ids[0]); } : undefined,
+      workspaceName: wsName,
+    }));
   }
 
   const sort = $derived<AgentsSort>({ grouping, mode: sessionOrder.mode, hideThreads });
   function sortMenu(e: MouseEvent): void {
-    ctxMenu.showAt(e.currentTarget as HTMLElement, sortMenuItems({ ...sort, needsOnly: ws.statusFilter === 'needs', canUsage }, {
+    ctxMenu.showAt(e.currentTarget as HTMLElement, sortMenuItems({ ...sort, needsOnly: ws.statusFilter === 'needs', canUsage, selecting: sel.active || (canStartSelection ? false : null) }, {
       setMode: (mode) => sessionOrder.setMode(mode, mode === 'manual' ? shownOwn() : []),
       reset: () => sessionOrder.reset(),
       groupBy: (groupBy) => agentsInboxState.patchPreferences({ groupBy }),
       needsOnly: (on) => (ws.statusFilter = on ? 'needs' : null),
       hideThreads: (on) => agentsInboxState.setHideThreads(on),
+      select: setSelectMode,
     }));
   }
   let searchEl = $state<HTMLInputElement | null>(null);
@@ -491,7 +475,6 @@
       refreshing = false;
     }
   }
-  // ⋯ after "Hide Sessions ⌘B" (the pane adds it).
   const Overview = lazyComponent(() => import('./SessionOverview.svelte'));
   let overviewOpen = $state(false);
   const overviewRows = $derived(overviewOpen ? sessionOverview([...ptyRows, ...threadRows], s => {
@@ -502,17 +485,24 @@
       parentId: delegatedParentId(s), workspace: wsName(s.workspace_id),
       stale: stale || (isThread(s) ? staleThreads : own(s) ? !!ws.sessionsError : ws.otherWsStale) };
   }) : []);
-  function paneMenu(): MenuItem[] {
+  // The list has no header row: these are in the page's ⋯ (AgentsToolbar), and
+  // on a phone in the page header's, with the tiles' entry.
+  function listMenu(tile?: MenuItem): MenuItem[] {
     return [
       { label: 'Session overview…', icon: 'grid', disabled: sel.active, action: () => (overviewOpen = true) },
       { label: 'Refresh sessions', icon: 'refresh', disabled: refreshing, action: () => void refreshInbox() },
-      ...(tileMenuItem ? [tileMenuItem, { separator: true }] : []),
+      ...(tile ? [tile, { separator: true }] : []),
       { label: 'New session (no workspace)…', icon: 'home', action: newScratchSession },
       { label: 'Usage', icon: 'chart', action: () => router.go('usage') },
       { label: 'Add workspace…', icon: 'folder', action: () => (ui.newWorkspaceOpen = true) },
       { label: 'Removed workspaces…', icon: 'archive', action: () => (removedOpen = true) },
     ];
   }
+  $effect(() => {
+    const menu = (): MenuItem[] => listMenu();
+    agentsInboxState.listMenu = menu;
+    return () => { if (agentsInboxState.listMenu === menu) agentsInboxState.listMenu = null; };
+  });
   // The selection bar's ⋯: Tile and Delete (Archive is its one button).
   function selectionMenu(): MenuItem[] {
     return [
@@ -543,16 +533,21 @@
   {@const staleRow = thread ? staleThreads : other ? ws.otherWsStale : !!ws.sessionsError}
   {@const st = stateOf(s)}
   {@const groupingState = st.key === 'stale' && grouped ? stateOf(s, false) : st}
+  {@const cls = classOf(s, groupingState)}
   {@const word = s.archived ? { word: 'Stopped', tone: '' as const }
     : staleRow ? { word: 'Stale', tone: '' as const }
     : st.key === 'suspended' ? { word: st.label, tone: '' as const }
+    : cls === 'needs' && st.key !== 'stale' ? { word: 'Needs you', tone: 'warning' as const }
     : sessionWord(st, { unread: unread(s), kinds: kindsOf(s) })}
-  {@const cls = classOf(s, groupingState)}
   <AgentsInboxRow
     session={s}
     {child}
     project={showWorkspace ? wsName(s.workspace_id) : null}
     status={word}
+    detail={staleRow || s.archived ? null : detailOf(s, cls, st.key !== 'stale')}
+    heading={wsName(s.workspace_id)}
+    when={cls === 'rest' ? sinceText(s.last_active_at, nowMinute(), longAgo) : ''}
+    needsYou={!staleRow && cls === 'needs'}
     strong={!staleRow && (cls === 'needs' || cls === 'done')}
     kind={s.archived ? 'archived' : thread ? 'chat' : 'terminal'}
     branch={s.archived ? null : branchOf(s)}
@@ -566,7 +561,6 @@
     onclick={(e) => open(e, s)}
     onmenu={(e) => rowMenu(e, s)}
     onrename={() => void rename(s)}
-    close={!s.archived && !thread && ws.canEditSession(s) ? { title: ws.closeTabTitle(s.id, 'session'), onclose: () => void ws.requestCloseTab(s.id) } : null}
   />
 {/snippet}
 
@@ -580,10 +574,11 @@
 {/snippet}
 
 <ListPane
-  name="Sessions"
+  name="Agents"
   count={ptyRows.length + threadRows.length}
   primary={viewport.navDrawer ? { icon: 'plus', label: 'New session (⌘T)', onclick: () => (ui.newSessionOpen = true), testid: 'agents-inbox-new' } : undefined}
-  menu={paneMenu}
+  menu={() => listMenu(tileMenuItem)}
+  head={false}
   onrefresh={sel.active ? undefined : refreshInbox}
   selection={sel.active ? selectionBar : undefined}
   loading={ws.sessionsLoading && ptyRows.length === 0 && threadRows.length === 0}
@@ -591,25 +586,15 @@
   testid="agents-inbox"
 >
   {#snippet searchRow()}
-    <div class="side-search ai-search" data-preserve-focus={browsing || undefined} onfocusin={() => (browsing = true)}>
-      <Icon name="search" size={14} />
-      <input bind:this={searchEl} type="search" dir="auto" bind:value={agentsInboxState.query} placeholder="Filter sessions…" aria-label="Search sessions, branches, workspaces" data-testid="agents-search" onkeydown={onSearchKeydown} />
-      {#if query}
-        <button type="button" class="icon-btn ai-tool" aria-label="Clear search" title="Clear search" onclick={clearSearch}><Icon name="x" size={12} /></button>
-      {/if}
-      {#if sel.active || canStartSelection}
-        <button type="button" class="icon-btn ai-tool" class:on={sel.active} aria-pressed={sel.active} aria-label="Select sessions" title={sel.active ? 'Done selecting' : 'Select sessions to tile, archive or delete'} data-testid="agents-select-toggle" onclick={() => setSelectMode(!sel.active)}>
-          <Icon name={sel.active ? 'check' : 'square'} size={14} />
-        </button>
-      {/if}
-      <button type="button" class="icon-btn ai-tool" class:on={(multiWorkspace ? grouping !== 'workspace' : sessionOrder.mode !== 'fixed') || ws.statusFilter === 'needs' || hideThreads} aria-haspopup="menu" aria-label="Show and sort sessions" title="Showing {ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · {sortLabel(sort)}" data-testid="agents-sort-toggle" onclick={sortMenu}>
-        <Icon name="filter" size={14} />
-      </button>
+    <div data-preserve-focus={browsing || undefined} onfocusin={() => (browsing = true)}>
+      <SessionSearch bind:input={searchEl} value={agentsInboxState.query} oninput={(q) => (agentsInboxState.query = q)} onclear={clearSearch} onkeydown={onSearchKeydown}
+        placeholder="Find a session" label="Search sessions, branches, workspaces" testid="agents-search"
+        filter={{ label: 'Show, sort and select sessions', title: `Showing ${ws.allWorkspaces ? 'all workspaces' : 'this workspace'} · ${sortLabel(sort)}`, testid: 'agents-sort-toggle', onclick: sortMenu,
+          on: (multiWorkspace ? grouping !== 'workspace' : sessionOrder.mode !== 'fixed') || ws.statusFilter === 'needs' || hideThreads }} />
     </div>
   {/snippet}
   {#snippet filterRow()}
-    <AgentsInboxWorkspace onremoved={() => (removedOpen = true)} />
-    <AgentsInboxScope {counts} filter={ws.statusFilter} onfilter={(next) => (ws.statusFilter = next)} />
+    <AgentsInboxScope {counts} filter={ws.statusFilter} onfilter={(next) => (ws.statusFilter = next)} onremoved={() => (removedOpen = true)} />
   {/snippet}
   {#snippet footer()}
     {#if meterReady}
@@ -648,23 +633,19 @@
         {#if group.kind === 'workspace'}
           {@const name = wsName(group.key)}
           {@const expanded = !isCollapsed(group)}
-          <div class="ai-ws-group">
-            <InboxFold
-              label={name}
-              count={group.sessions.length}
-              {expanded}
-              sticky
-              folder
-              testid={`agents-workspace-${group.key}`}
-              ontoggle={isFiltering() ? undefined : () => toggleWorkspace(group.key)}
-            >
-              {#snippet leading()}<ProjectBadge {name} />{/snippet}
-              {#if expanded}
-                <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, false, child)}</div>{/snippet}</WindowedRows>
-              {/if}
-            </InboxFold>
-            <button type="button" class="icon-btn ai-ws-new reveal-on-hover" aria-label="New session in {name}" title="New session in {name}" onclick={() => (group.key === SCRATCH_WORKSPACE_ID ? newScratchSession() : void newSessionIn(group.key))}><Icon name="plus" size={12} /></button>
-          </div>
+          <WorkspaceGroup
+            {name}
+            count={group.sessions.length}
+            {expanded}
+            testid={`agents-workspace-${group.key}`}
+            ontoggle={isFiltering() ? undefined : () => toggleWorkspace(group.key)}
+            newLabel="New session in {name}"
+            onnew={() => (group.key === SCRATCH_WORKSPACE_ID ? newScratchSession() : void newSessionIn(group.key))}
+          >
+            {#if expanded}
+              <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child })}<div data-session-id={s.id}>{@render row(s, false, child)}</div>{/snippet}</WindowedRows>
+            {/if}
+          </WorkspaceGroup>
         {:else if group.kind === 'status'}
           <InboxFold label={SESSION_LIST_STATUS_LABELS[group.key]} count={group.sessions.length} sticky>
             <WindowedRows items={group.rows} keyOf={(r) => r.session.id} rowSel="[data-session-id]" min={40} rowH={50} overscan={8}>{#snippet render({ session: s, child, away })}<div data-session-id={s.id}>{@render row(s, !child || away, child)}</div>{/snippet}</WindowedRows>
@@ -681,22 +662,26 @@
         {/if}
       {/each}
     </div>
-    {#if telegram.length > 0}
-      {@const open = agentsInboxState.telegramOpen || ws.statusFilter !== null}
-      <InboxFold label="Telegram" count={telegram.length} expanded={open} ontoggle={ws.statusFilter ? undefined : () => (agentsInboxState.telegramOpen = !agentsInboxState.telegramOpen)}>
-        {#if open}{#each telegram as s (s.id)}{@render row(s)}{/each}{/if}
-      </InboxFold>
-    {/if}
-    {#if slack.length > 0}
-      {@const open = agentsInboxState.slackOpen || ws.statusFilter !== null}
-      <InboxFold label="Slack" count={slack.length} expanded={open} ontoggle={ws.statusFilter ? undefined : () => (agentsInboxState.slackOpen = !agentsInboxState.slackOpen)}>
-        {#if open}{#each slack as s (s.id)}{@render row(s)}{/each}{/if}
+    <!-- Pinned at the pane's end: what other apps started, then what was archived. -->
+    {#if channels.length > 0 || ws.hasArchived || ws.archivedError || historyRows.length > 0}
+    <div class="ai-bottom">
+    {#if channels.length > 0}
+      {@const open = agentsInboxState.telegramOpen || agentsInboxState.slackOpen || ws.statusFilter !== null}
+      <InboxFold label="Slack and Telegram" count={channels.reduce((n, c) => n + c.rows.length, 0)} expanded={open} folder flat testid="agents-channels-toggle"
+        ontoggle={ws.statusFilter ? undefined : () => (agentsInboxState.telegramOpen = agentsInboxState.slackOpen = !open)}>
+        {#if open}
+          <div class="ai-list ai-capped">
+            {#each channels as c (c.id)}
+              <InboxFold label={c.name}>{#each c.rows as s (s.id)}{@render row(s)}{/each}</InboxFold>
+            {/each}
+          </div>
+        {/if}
       </InboxFold>
     {/if}
     {#if ws.hasArchived || ws.archivedError || historyRows.length > 0}
-      <InboxFold label="History" ariaLabel="Archived sessions" count={ws.archivedLoaded ? historyRows.length : undefined} expanded={agentsInboxState.historyOpen} testid="archived-toggle" ontoggle={toggleHistory}>
+      <InboxFold label="History" ariaLabel="Archived sessions" count={ws.archivedLoaded ? historyRows.length : undefined} expanded={agentsInboxState.historyOpen} folder flat testid="archived-toggle" ontoggle={toggleHistory}>
         {#if agentsInboxState.historyOpen}
-          <div class="ai-list" data-testid="agents-history-list">
+          <div class="ai-list ai-capped" data-testid="agents-history-list">
             {#each historyRows as s (s.id)}
               {@render row(s)}
             {/each}
@@ -723,6 +708,8 @@
         {/if}
       </InboxFold>
     {/if}
+    </div>
+    {/if}
   </div>
 </ListPane>
 
@@ -738,15 +725,6 @@
 {/if}
 
 <style>
-  :global([data-testid='agents-inbox'] .sph-title) { font-size: var(--fs-m); font-weight: 600; }
-  /* The pane's one search row (as Threads'): the field, Select and Show / sort at its end. */
-  .ai-tool {
-    flex: none;
-  }
-  .on {
-    background: var(--sel-fill);
-    color: var(--text);
-  }
   .ai-selection {
     flex: 1;
     min-inline-size: 0;
@@ -757,26 +735,28 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
+    min-block-size: 100%;
   }
+  /* Slack, Telegram and History stay in reach however long the list is. An
+     open one scrolls inside its own share of the pane. */
+  .ai-bottom {
+    position: sticky;
+    inset-block-end: 0;
+    z-index: var(--z-sticky);
+    margin-block-start: auto;
+    padding-block-start: var(--sp-2);
+    border-block-start: 1px solid var(--separator);
+    background: var(--side-bg, var(--bg-sidebar));
+  }
+  .ai-capped { max-block-size: 32vh; overflow-y: auto; }
+  /* A row reached by keyboard stops above the pinned folds. */
+  :global([data-testid='agents-inbox'] .side-pane-body) { padding-block-end: 0; scroll-padding-block-end: 76px; }
   .ai-filter-note { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-radius: var(--radius-s); background: var(--sel-fill); color: var(--text); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
   .ai-history-note { gap: var(--sp-2); padding: 0 var(--sp-2); border-block-end: 1px solid var(--separator); border-radius: 0; background: transparent; color: var(--text-dim); }
   .ai-history-note button { flex: none; padding-inline: var(--sp-2); font-size: inherit; }
   .ai-history-scope { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--text-dim); font-variant-numeric: tabular-nums; }
-  .ai-ws-group { position: relative; }
-  .ai-ws-new { position: absolute; inset-block-start: 2px; inset-inline-end: 24px; z-index: var(--z-sticky); width: 22px; height: 22px; }
-  @media (pointer: coarse), (max-width: 640px) {
-    .ai-ws-group :global(.if-fold.folder), .ai-ws-group :global(.if-head) {
-      min-block-size: 44px;
-      padding-inline-end: 52px;
-    }
-    .ai-ws-new { inset-block-start: 0; inset-inline-end: 0; inline-size: 44px; block-size: 44px; opacity: 1; }
-  }
   .ai-list { display: flex; flex-direction: column; gap: 2px; }
   .ai-empty { margin: 0; padding: 20px 8px; text-align: start; font-size: var(--fs-s); color: var(--text-dim); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
   .ai-empty p { margin: 0; }
   .ai-more { margin: 6px 8px; }
-  /* Touch: finger-sized Select / Show-sort / Clear (44 px, design review H8). */
-  @media (pointer: coarse) {
-    .ai-tool { inline-size: 44px; block-size: 44px; }
-  }
 </style>

@@ -76,7 +76,7 @@ test('the commit message is drafted only on request: one press, one request', as
   await shoot('drafted');
   await subject.fill('feat(app): greet everyone');
   await expect(subject).toHaveValue('feat(app): greet everyone');
-  await expect(page.locator('.wip-row')).toBeVisible(); // drafted, not committed
+  await expect(page.locator('.wip-panel .wp-file').first()).toBeVisible(); // drafted, not committed
 
   // Cancel stops the running draft (its request aborts).
   await subject.fill('');

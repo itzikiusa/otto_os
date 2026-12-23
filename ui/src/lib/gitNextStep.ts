@@ -5,14 +5,8 @@
 import { plural } from './plural.ts';
 import type { Repo, RepoStatusResp } from './api/types';
 
-/** The status row cap only applies to untracked entries. Keep the actual
- * change count visible even when only a subset is available for staging. */
-export function changeCount(status: Pick<RepoStatusResp, 'changes' | 'untracked_truncated' | 'untracked_total'>): number {
-  const { changes, untracked_truncated, untracked_total } = status;
-  if (!untracked_truncated || untracked_total == null) return changes.length;
-  const shown = changes.filter(c => c.kind === 'untracked').length;
-  return changes.length + Math.max(0, untracked_total - shown);
-}
+// Apart, so the Git page's first load can count without the rest of this file.
+export { changeCount } from './gitChangeCount.ts';
 
 export function changeNoun(status: Pick<RepoStatusResp, 'changes'>): 'file' | 'path' {
   return status.changes.some(c => c.path.endsWith('/')) ? 'path' : 'file';
@@ -63,7 +57,7 @@ export function prStepPossible(s: GitActionState): boolean {
 }
 
 /** The commit card's one primary, in words: with work to commit it commits
- *  AND pushes when there is somewhere to push (Commit only is the secondary),
+ *  AND pushes when there is somewhere to push (the button's arrow, or ⌘↵),
  *  then "Push (↑N)" → "Create pull request" → "Open pull request". */
 export function primaryStep(s: GitActionState): GitAction {
   const a = gitAction(s);

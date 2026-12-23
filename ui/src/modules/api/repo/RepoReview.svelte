@@ -30,8 +30,10 @@
 {#each notes as note (note)}<p class="note">{note}</p>{/each}
 <RepoChecks lines={checkLines(review.report, review.operations)} />
 
-<Tabs size="s" label="Routes" value={tab} onchange={(id) => (tab = id)} idBase={uid}
-  tabs={[{ id: 'look', label: 'Needs a look', count: lookCount }, { id: 'all', label: 'All', count: review.operations.length }]} />
+<div class="switch">
+  <Tabs label="Routes" value={tab} onchange={(id) => (tab = id)} idBase={uid}
+    tabs={[{ id: 'look', label: 'Needs a look', count: lookCount }, { id: 'all', label: 'All', count: review.operations.length }]} />
+</div>
 <div class="found" role="tabpanel" id="{uid}-panel-{tab}" aria-labelledby="{uid}-tab-{tab}">
   {#if tab === 'look' && !lookCount}
     <p class="note">Nothing needs a look.</p>
@@ -62,7 +64,7 @@
       <input id="{uid}-envname" class="input" dir="auto" bind:value={envName} />
     </div>
   {/if}
-  <div class="field">
+  <div class="field whole">
     <label for="{uid}-url">Address</label>
     <input id="{uid}-url" class="input mono" dir="ltr" bind:value={address} placeholder="https://staging.example.com" spellcheck="false" autocomplete="off" />
   </div>
@@ -75,7 +77,11 @@
   .sum { margin: 0 0 6px; font-size: var(--fs-m); line-height: 1.5; }
   .note { margin: 0 0 4px; font-size: var(--fs-s); color: var(--text-dim); line-height: 1.5; overflow-wrap: anywhere; }
   code { font-family: var(--font-mono); font-size: var(--fs-s); }
+  .switch :global(.otabs) { padding-inline: 0; }
   .found { max-block-size: min(320px, 40vh); overflow-y: auto; margin-block: 8px 12px; border: 1px solid var(--border); border-radius: var(--radius-m); }
   .found > .note { padding: 12px; }
   .form { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 12px; margin-block-end: 8px; }
+  /* An address is long: it has the row for itself. */
+  .whole { grid-column: 1 / -1; }
+  @media (max-width: 640px), (pointer: coarse) { .form :is(input, select) { min-block-size: 44px; } }
 </style>

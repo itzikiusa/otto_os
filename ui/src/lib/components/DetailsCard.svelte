@@ -1,7 +1,7 @@
 <script lang="ts">
   // The details card (patterns.md "Details card"): ONE card of facts and the
-  // next action for the open object — it floats beside a reading column when
-  // there is room (`floating`), and heads the right panel otherwise. First
+  // next action for the open object. It heads a right panel as a framed card, or
+  // is its foot (`foot`: no frame, full-width rows under a hairline). First
   // shipped as Threads' details card (modules/threads/ThreadDetailsCard). The
   // shell owns the frame and the row vocabulary every card uses:
   //   .dc-group        a section (hairline between sections)
@@ -17,16 +17,16 @@
   interface Props {
     /** The card's landmark name ("Thread details"). */
     label: string;
-    floating?: boolean;
+    foot?: boolean;
     testid?: string;
     children: Snippet;
     action?: Snippet;
   }
 
-  let { label, floating = false, testid, children, action }: Props = $props();
+  let { label, foot = false, testid, children, action }: Props = $props();
 </script>
 
-<section class="dc-card" class:floating aria-label={label} data-testid={testid}>
+<section class="dc-card" class:foot aria-label={label} data-testid={testid}>
   {@render children()}
   {#if action}
     <div class="dc-group dc-action">{@render action()}</div>
@@ -44,9 +44,12 @@
     font-size: var(--fs-m);
     overflow: hidden;
   }
-  .dc-card.floating {
-    box-shadow: var(--shadow-card);
+  .dc-card.foot {
+    border-width: 1px 0 0;
+    border-radius: 0;
+    overflow: visible;
   }
+  .dc-card.foot :global(.dc-group) { padding-block: 0; }
   .dc-card :global(.dc-group) {
     display: flex;
     flex-direction: column;

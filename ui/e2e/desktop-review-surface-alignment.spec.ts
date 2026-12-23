@@ -1,5 +1,5 @@
 // R8: one decision, every IDE surface. A linked PR (local reference) and a
-// dismissal leave the Problems panel, the status strip and the Security list
+// dismissal leave the Problems panel, its tab in the bottom row and the Security list
 // together; restoring brings the row back everywhere, and reloading the
 // project never resurfaces linked work as new. Synthetic saved rows only.
 import { expect, test, type Page } from '@playwright/test';
@@ -12,7 +12,7 @@ import { taskEvidence, taskTheme } from './task-evidence';
 test.use({ serviceWorkers: 'block' });
 
 const warnings = (page: Page, n: number) =>
-  expect(page.getByTestId('ide-status-problems')).toHaveAttribute('aria-label', new RegExp('0 errors, ' + n + ' warnings? — open Problems'));
+  expect(page.getByTestId('ide-tab-problems')).toHaveAttribute('title', new RegExp('0 errors, ' + n + ' warnings? — open Problems'));
 
 test('linked work leaves new work on every surface without being erased; restore returns it everywhere', async ({ page }, info) => {
   test.setTimeout(120_000);
@@ -35,7 +35,7 @@ test('linked work leaves new work on every surface without being erased; restore
     const problems = page.getByTestId('ide-problems-panel');
     const checkIde = async (open: string[]) => {
       await warnings(page, open.length);
-      await page.getByTestId('ide-status-problems').click({ timeout: 15_000 });
+      await page.getByTestId('ide-tab-problems').click({ timeout: 15_000 });
       await expect(problems).toBeVisible();
       for (const i of [0, 1, 2]) {
         const rule = 'sample-0000' + (i + 1);

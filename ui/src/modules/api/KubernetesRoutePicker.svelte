@@ -162,8 +162,9 @@
     if (!lists) return;
     const items = ROUTE_KINDS.flatMap(({ kind, label }, i) => lists[i].map((row): MenuItem => {
       const open = kind === 'service' ? servicePorts(row.extra.ports) : [];
+      const at = open.length > 2 ? `${open.slice(0, 2).join(', ')} +${open.length - 2}` : open.join(', ');
       return {
-        label: row.name, hint: open.length ? `${label} · ${open.join(', ')}` : label, searchText: label,
+        label: row.name, hint: at ? `${label} · ${at}` : label, searchText: label, title: open.length > 2 ? `Ports ${open.join(', ')}` : undefined,
         checked: kind === route.kind && row.name === route.name,
         action: () => useTarget(kind, row, ns),
       };
@@ -246,7 +247,7 @@
       <span class="label" id="{uid}-{f.part}">{f.label}</span>
       <button
         type="button"
-        class="btn small pick"
+        class="input pick"
         class:unset={!f.text}
         aria-haspopup="menu"
         aria-busy={loading === f.part}
@@ -279,16 +280,21 @@
 </div>
 
 <style>
-  .route { display: grid; gap: 6px; min-inline-size: 0; }
-  .part { display: flex; align-items: center; gap: 8px; min-inline-size: 0; }
-  .label { flex: 0 0 84px; font-size: var(--fs-s); color: var(--text-dim); }
-  .pick { min-inline-size: 0; max-inline-size: 320px; justify-content: space-between; }
+  /* One grid for the four rows: the fields share one width, and the badge
+     beside the cluster narrows all of them, not only its own. */
+  .route { display: grid; grid-template-columns: 84px minmax(0, 260px) auto; align-items: center; gap: 6px 8px; min-inline-size: 0; }
+  .route > :not(.part) { grid-column: 1 / -1; }
+  .part { display: contents; }
+  .label { grid-column: 1; font-size: var(--fs-s); color: var(--text-dim); }
+  .pick { grid-column: 2; display: flex; align-items: center; justify-content: space-between; gap: 6px; inline-size: 100%; min-inline-size: 0; text-align: start; cursor: pointer; }
+  .pick:disabled { cursor: default; }
   .pick.unset .value { color: var(--text-dim); }
   .value { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .problem, .hint { margin: 0; font-size: var(--fs-s); line-height: 1.45; overflow-wrap: anywhere; }
   .problem { color: var(--danger); }
   .hint { color: var(--text-dim); }
-  @media (max-width: 640px) {
-    .pick { min-block-size: 44px; flex: 1; max-inline-size: none; }
+  @media (max-width: 640px), (pointer: coarse) {
+    .route { grid-template-columns: 84px minmax(0, 1fr) auto; }
+    .pick { min-block-size: 44px; }
   }
 </style>

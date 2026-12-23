@@ -18,16 +18,15 @@ private one such as AWS MSK reached through an SSH bastion. Then you can:
 - replay messages from a dead-letter topic
 - watch cluster health and throughput
 
-Kafka clusters live in the same tree as your other connections. Click a Kafka
-row in [Connections](#/walkthroughs/connections) to open it as a tab there.
-To use the full-page viewer, right-click the row and choose **Open in Message
-Brokers page**. Message Brokers has no sidebar entry of its own.
+Kafka clusters live in the same list as your other connections. Click a Kafka
+row in [Connections](#/walkthroughs/connections) to open it as a tab beside your
+databases and terminals. Message Brokers has no sidebar entry of its own; old
+links to it (`#/brokers`) open the cluster in that tab.
 
 ## Getting started
 
 1. In **Connections**, choose **New connection → Kafka cluster…**. If the list
-   is empty, choose **Add a Kafka cluster**. On the Message Brokers page, use
-   **Add cluster** or **Add a cluster**.
+   is empty, choose **Add a Kafka cluster**.
 2. Enter a **Name** and **Bootstrap servers**, for example
    `broker1:9092,broker2:9092`. A missing port defaults to 9092.
 3. Pick **Security**: PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL. For SASL,
@@ -46,23 +45,23 @@ Brokers page**. Message Brokers has no sidebar entry of its own.
 
 ### Clusters and navigation
 
-- **Tabs.** Open several clusters at once. Each one is a tab, marked with its
-  accent-colored dot.
+- **Tabs.** Open several clusters at once. Each one is a tab. A cluster's accent
+  color is the dot in the list and in its header.
 - **Six views per cluster:** Overview, Topics, Consumer Groups, Schema
   Registry, Replay and Lag Alerts.
 - **Header badges** show the environment, a `read-only` pill, and a **Tunnel**
   pill for tunnelled clusters. The Tunnel pill reads "Connecting…" while the
   tunnel warms up and turns green when it's ready. Selecting a tunnelled
   cluster starts warming its tunnel in the background.
-- **Sections.** Clusters share the Connections folder tree:
-  - **New section**, and on a folder's right-click menu **New sub-section**,
-    **Rename…** and **Delete**.
-  - Drag clusters onto folders and folders onto folders. Drop on
-    **Ungrouped** to move something back to the top level.
-- **Right-click a cluster** (Message Brokers page) for **Open in tab**,
-  **Test**, **Edit…** and **Remove…**.
-- **Resizable lists.** Drag the dividers of the cluster list and the
-  consumer-group list to resize them. Double-click a divider to reset it.
+- **Sections.** Clusters share the Connections folders. Drag clusters onto
+  folders and folders onto folders. Drop on **Ungrouped** to move something back
+  to the top level. Without a pointer, use **Move to section** in a cluster's
+  **⋯** menu and **Move into** in a folder's. A folder's **⋯** or right-click
+  menu also has **Add sub-section…**, **Rename…** and **Delete…**.
+- **Right-click a cluster** in the list for **Open**, **Test**, **Edit…** and
+  **Remove…**.
+- **Resizable lists.** Drag the divider of the consumer-group list to resize
+  it. Double-click a divider to reset it.
 
 ### Overview
 
@@ -205,5 +204,5 @@ keys.
 - [Connections](#/walkthroughs/connections)
 - [Database Explorer](#/walkthroughs/database)
 - [Agents](#/walkthroughs/agents)
-- [MCP Control Plane](#/walkthroughs/mcp)
+- [MCP](#/walkthroughs/mcp)
 - [Keyboard shortcuts](#/walkthroughs/keyboard-shortcuts)

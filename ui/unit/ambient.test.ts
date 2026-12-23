@@ -133,10 +133,15 @@ test('text and dim text on chrome glass are AA over every ambient pixel, all fiv
       assert.ok(side >= 4.5, `${c.name}: --${name} on sidebar glass ${side.toFixed(2)}`);
       assert.ok(bar >= 4.5, `${c.name}: --${name} on toolbar glass ${bar.toFixed(2)}`);
     }
-    // Home: --text sits directly on the backdrop (greeting, section labels).
+    // Home tints the backdrop like the toolbar (checked below), so its rows'
+    // dim text has the bar's contrast. --text holds even without the tint.
     const raw = Math.min(...backdrops.map((b) => contrast(hex(c.vars['--text']), b)));
     assert.ok(raw >= 4.5, `${c.name}: --text on the raw backdrop ${raw.toFixed(2)}`);
   }
+});
+
+test('the backdrop under rows with no card (Home) is the ambient image behind the toolbar tint', () => {
+  assert.match(css, /--ambient-image-tinted: linear-gradient\(var\(--glass-tint-bar\), var\(--glass-tint-bar\)\), var\(--ambient-image\);/);
 });
 
 test('raised glass (menus, palette) is AA over app surfaces; --text survives any backdrop', () => {

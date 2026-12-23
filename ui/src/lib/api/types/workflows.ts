@@ -3,6 +3,7 @@
 
 import type { Id } from './core';
 import type { HumanEntryReach, RunOverviewReach } from './workflow-reach';
+import type { WorkflowLastRun, WorkflowStart } from './workflow-starts';
 import type {
   ReviewMode,
 } from './review';
@@ -73,16 +74,8 @@ export interface Workflow {
   last_run?: WorkflowLastRun | null;
   /** `GET /workspaces/{wid}/workflows` only: its pending/running runs. */
   running_count?: number;
-}
-
-export interface WorkflowLastRun {
-  id: Id;
-  status: string;
-  /** The stored `overview.state` (absent on rows of older builds). */
-  overview_state: string | null;
-  attention: boolean;
-  ended_at: string | null;
-  duration_ms: number | null;
+  /** `GET /workspaces/{wid}/workflows` only: its enabled triggers, oldest first. */
+  starts?: WorkflowStart[];
 }
 
 // NOTE: named `WorkflowRunStatus` (not `RunStatus`) to avoid colliding with the

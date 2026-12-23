@@ -91,7 +91,8 @@ for (const kind of ['complete', 'cached', 'over limit', 'preview only']) {
     await page.getByLabel('Request URL', { exact: true }).fill('https://response.example.invalid/fixture');
     await button('Send').click();
     const filter = page.getByRole('textbox', { name: /Search response text/ });
-    await expect(filter).toBeVisible();
+    await button('Search the response').click();
+    await expect(filter).toBeFocused();
     const warning = page.locator('.notice.warn');
     if (truncated) {
       // A preview can be shorter than the live cap. Café and 京都 also make

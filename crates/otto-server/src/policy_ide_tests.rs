@@ -17,6 +17,10 @@ fn ide_routes_require_agents_edit_except_guest_collab_and_person_only_admin() {
         Require(Agents, Edit)
     );
     assert_eq!(
+        pol(Method::GET, "/api/v1/ide/fs/git-changes"),
+        Require(Agents, Edit)
+    );
+    assert_eq!(
         pol(Method::GET, "/api/v1/repos/{id}/file"),
         Require(Git, View)
     );

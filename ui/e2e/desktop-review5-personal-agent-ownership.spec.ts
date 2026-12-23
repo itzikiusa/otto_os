@@ -47,7 +47,7 @@ for (const completion of ['old-success-while-loading', 'old-error-while-loading'
     const current = () => heldA[0].fulfill({json: [agent('Current agent')]});
     if (completion === 'old-success-after-current') {
       await current();
-      await expect(page.getByTestId('pa-agent-switcher')).toContainText('Current agent');
+      await expect(page.getByTestId('pa-agents')).toContainText('Current agent');
     }
     const response = page.waitForResponse(r => new URL(r.url()).pathname.endsWith(`/workspaces/${workspaceB}/personal-agents`));
     // A 4xx is final: the client repeats a 503 by itself just after boot.
@@ -62,7 +62,7 @@ for (const completion of ['old-success-while-loading', 'old-error-while-loading'
       await expect(page.getByTestId('load-error')).toHaveCount(0);
       await current();
     }
-    await expect(page.getByTestId('pa-agent-switcher')).toContainText('Current agent');
+    await expect(page.getByTestId('pa-agents')).toContainText('Current agent');
     await expect(page.getByText('Obsolete agent')).toHaveCount(0);
     await expect(page.getByTestId('load-error')).toHaveCount(0);
     await expect.poll(() => scheduleRequests.some(url => url.includes('Current'))).toBe(true);

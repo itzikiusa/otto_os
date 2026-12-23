@@ -50,7 +50,7 @@
   h3 { margin: 8px 0 0; font-size: var(--fs-m); font-weight: 600; }
   .hint { margin: 0; font-size: var(--fs-xs); line-height: 1.45; color: var(--text-dim); }
   .hint.warn { color: var(--warning); }
-  @media (max-width: 640px) {
+  @media (max-width: 640px), (pointer: coarse) {
     .route-default { justify-items: stretch; }
     select { min-block-size: 44px; }
   }

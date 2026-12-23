@@ -128,7 +128,7 @@ test('start composer: an embed offers only installed agents that run a thread, a
   // Every access mode has words, and they rank from supervised to full.
   assert.deepEqual(Object.keys(sc.ACCESS_HINT).sort(), ['approval-required', 'auto-accept-edits', 'full-access']);
   assert.ok(sc.ACCESS_RANK['full-access'] > sc.ACCESS_RANK['auto-accept-edits']);
-  assert.match(sc.ACCESS_HINT['approval-required'], /asks before/);
+  assert.match(sc.ACCESS_HINT['approval-required'], /^Asks before acting/);
 });
 
 test('the start composer remembers the last agent per scope, only while it is still installed', () => {

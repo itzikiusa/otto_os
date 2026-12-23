@@ -16,7 +16,9 @@ export interface RuntimeWaiting {
   id: Id;
   /** The thread's title when it was last seen ('' when only the event named it). */
   title: string;
-  /** Epoch ms it started waiting (this client's clock). */
+  /** Epoch ms it started waiting: when it asked, once its request was read
+   *  ({@link noteRuntimeAsked}); until then the row's last activity, or the
+   *  moment the live event came. */
   at: number;
 }
 
@@ -45,8 +47,9 @@ function persist(): void {
 }
 
 /** A runtime session started (or stopped) waiting on a person. `title`
- *  refreshes the remembered title without changing anything else. */
-export function noteRuntimeWaiting(id: Id, waiting: boolean, title?: string): void {
+ *  refreshes the remembered title without changing anything else; `since` is
+ *  the row's last activity, for a wait this window did not see begin. */
+export function noteRuntimeWaiting(id: Id, waiting: boolean, title?: string, since?: string): void {
   const had = ids[id];
   if (!waiting) {
     if (!had) return;
@@ -55,7 +58,16 @@ export function noteRuntimeWaiting(id: Id, waiting: boolean, title?: string): vo
     return;
   }
   if (had && (title === undefined || title === had.title)) return;
-  ids[id] = { id, title: title ?? had?.title ?? '', at: had?.at || Date.now() };
+  ids[id] = { id, title: title ?? had?.title ?? '', at: had?.at || Date.parse(since ?? '') || Date.now() };
+  persist();
+}
+
+/** When a waiting thread asked, as its request says (the server's time). */
+export function noteRuntimeAsked(id: Id, askedAt: string): void {
+  const had = ids[id];
+  const at = Date.parse(askedAt);
+  if (!had || !Number.isFinite(at) || had.at === at) return;
+  ids[id] = { ...had, at };
   persist();
 }
 

@@ -3,10 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { bootPolyglotIde, createPolyglotSeed, daemonCall, openPolyglotFile, type PolyglotWorkspaceSeed } from './ide-polyglot-fixtures';
+import { bootPolyglotIde, createPolyglotSeed, daemonCall, expandTreeRoot, openPolyglotFile, type PolyglotWorkspaceSeed } from './ide-polyglot-fixtures';
 
 // IDE tool windows (round 5, IDE-TREE-DOCK):
-//  I1-11 the tree shows M / ? for changed files WITHOUT the Git tab ever opening (the
+//  I1-11 the tree shows M / A for changed files WITHOUT the Git tab ever opening (the
 //        overlay keys and the tree rows used two spellings of macOS temp paths), and the
 //        mark clears after a commit;
 //  I1-14 a fresh dock offers Terminal, Problems, Git, Run; Debug appears when a debug run starts;
@@ -67,17 +67,32 @@ test.describe('Desktop IDE — tool windows', () => {
       if (scheme === 'light') await page.reload(); // same URL: goto alone would not re-run the init script
       await expect(page.getByTestId('ide-project-tree')).toBeVisible({ timeout: 20_000 });
       // I1-11: no Git tab click anywhere before these.
+      await expandTreeRoot(page);
       await expect(treeRow(page, 'notes')).toBeVisible({ timeout: 15_000 });
       if ((await treeRow(page, 'notes').getAttribute('aria-expanded')) !== 'true') await treeRow(page, 'notes').click();
       await expect(treeRow(page, 'notes/roadmap.md').getByTestId('ide-tree-git-status')).toHaveText('M', { timeout: 15_000 });
-      await expect(treeRow(page, 'notes/untracked-new.md').getByTestId('ide-tree-git-status')).toHaveText('?', { timeout: 15_000 });
+      await expect(treeRow(page, 'notes/untracked-new.md').getByTestId('ide-tree-git-status')).toHaveText('A', { timeout: 15_000 });
       await expect(treeRow(page, 'app/main.go')).toHaveCount(0);
       // I1-23: filter + New file + one ⋯ — at most 3 controls; the root row shows the name only.
       const toolbar = page.locator('[data-testid="ide-project-tree"] .tree-toolbar');
       expect(await toolbar.locator('button').count()).toBeLessThanOrEqual(3);
       await expect(page.getByTestId('ide-tree-root-node')).not.toContainText('/private');
-      const filterW = (await page.getByTestId('ide-tree-filter').boundingBox())?.width ?? 0;
-      expect(filterW).toBeGreaterThanOrEqual(96);
+      // The filter has no row of its own until its icon, ⌘F or typing in the tree opens it.
+      const filter = page.getByTestId('ide-tree-filter');
+      await expect(filter).toHaveCount(0);
+      await page.getByTestId('ide-tree-filter-btn').click();
+      await expect(filter).toBeFocused();
+      expect((await filter.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(96);
+      await page.keyboard.press('Escape');
+      await expect(filter).toHaveCount(0);
+      await treeRow(page, 'notes/roadmap.md').focus();
+      await page.keyboard.type('road');
+      await expect(filter).toHaveValue('road');
+      await expect(treeRow(page, 'notes/roadmap.md')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(filter).toHaveValue('');
+      await page.keyboard.press('Escape');
+      await expect(filter).toHaveCount(0);
       // I1-14: the fresh dock offers the edit loop's four.
       expect(await dockTabIds(page)).toEqual(['ide-tab-terminal', 'ide-tab-problems', 'ide-dock-tab-git', 'ide-tab-run']);
       await expect(page.getByTestId('ide-dock-maximize')).toHaveCount(0);
@@ -95,7 +110,10 @@ test.describe('Desktop IDE — tool windows', () => {
       }
     }
 
-    // I1-23: opening a file elsewhere (quick tab switch) reveals it in the tree.
+    // I1-23: with "Always select opened file" on (off by default), opening a file elsewhere
+    // (quick tab switch) reveals it in the tree.
+    await page.getByTestId('ide-project-tree-more').click();
+    await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Always select opened file' }).click();
     await openPolyglotFile(page, 'app', 'main.go');
     await openPolyglotFile(page, 'notes', 'roadmap.md');
     await page.getByTestId('ide-project-tree-more').click();
@@ -138,13 +156,15 @@ test.describe('Desktop IDE — tool windows', () => {
     await page.keyboard.press('Escape');
     await shot(page, '03-git-panel-dark.png');
 
+    await page.addInitScript(() => localStorage.setItem('otto_rail_expanded', '1'));
+    await page.reload();
     await openPolyglotFile(page, 'app', 'main.go');
     await expect(page.getByTestId('ide-project-tree')).toBeVisible();
     await page.getByTestId('ide-toggle-agent').click();
     await expect(page.getByTestId('ide-agent-panel')).toBeVisible({ timeout: 15_000 });
     // The shared side rules (design.md §2) at the IDE's width: the explorer stays (the list
-    // pane clamps), the agent is inline while the editor keeps 640 px (IDE_EDITOR_MIN), else
-    // a sheet over it — at 1280 beside the Navigator and the explorer, a sheet.
+    // pane clamps), the agent is inline while the editor keeps 480 px, else a sheet
+    // over it — at 1280 beside the expanded Navigator and the explorer, a sheet.
     await expect(page.getByTestId('ide-project-tree')).toBeVisible();
     await expect(page.getByTestId('ide-agent')).toHaveClass(/sheet/);
     await shot(page, '04-agent-1280-dark.png');

@@ -1,18 +1,34 @@
 # Home — the personal dashboard
 
 > **Route:** `#/home` · **Sidebar:** first entry (ungated) · **Code:** `ui/src/modules/home/`
-> _Last verified against the codebase: **2026-11-24**._
+> _Last verified against the codebase: **2026-12-23**._
 
-Home opens on **one centred reading column** (760 px): the greeting and
-today's line, then **Needs you** and **Working** as inbox rows that say their
-state in words (Approval · Needs you · Failed · Working — approvals are answered
-in the row), then **Up next** and **Recent** only when they hold something. The
-floating bar is the page's one primary, docked under the column (it stays put
-while the column scrolls); a phone or tablet, which has no in-app bar, gets the
-same **Ask anything** entry at the top of the column, opening the command
-sheet. Below the inbox, a **Pinned** section holds the widgets, with the
+Home opens on **the answer**: a headline that counts what waits on you
+("5 things need you"), then the date and what is working in one line. Below it
+is **one list with three views** in one row style:
+
+| View | What it lists |
+|---|---|
+| **Now** | what waits on you: approvals (answered in the row), agent sessions, threads and workflow runs, then unread updates. **Recent**, **Snoozed** and **Action receipts** are folded lines below |
+| **Catch up** | what changed since your last visit (it was called Morning briefing) |
+| **Timeline** | the workspace's activity in order of time (it was called Work timeline) |
+
+A quiet column beside the list, the same for all three views, shows what is
+**Working**, what is **Next** (scheduled tasks due within 24 hours) and the
+plan **Limits** closest to running out. It asks for nothing. On a narrow page it
+moves under the list. A group with nothing in it is not drawn.
+
+The headline and the sidebar's **Home** row count the same things: pending
+approvals in this workspace, sessions and threads waiting on you, and workflow
+runs that wait for an approval, are blocked or are out of budget. "Nothing needs
+you" shows only once the approvals have been read.
+
+The floating bar is the page's one primary, docked under the list (it stays put
+while the page scrolls); a phone or tablet, which has no in-app bar, gets the
+same **Ask anything** entry under the headline, opening the command sheet.
+Below, a **Pinned** section as wide as the page holds the widgets, with the
 spaces, *Add widget* and cycling in its header row. A first visit pins nothing
-— the inbox already lists the agents — so the section is one calm line with
+— the list already names the agents — so the section is one calm line with
 quick-add chips.
 
 The Pinned widgets are a **general dashboard** that fronts the rest of the app: up to **4 views**,
@@ -26,7 +42,7 @@ grid units and **zoomed** to fill the page. The layout is a per-device preferenc
 
 None. Home is visible to every authenticated member. On first visit it seeds one
 view ("Overview") with only the widgets that have data — Kubernetes when a
-cluster is registered, a DB dashboard when one exists; the inbox above covers
+cluster is registered, a DB dashboard when one exists; the list above covers
 agents and threads. Each **box kind**
 is gated by the same RBAC feature as the module it fronts (see the table below);
 the "Add box" picker only offers kinds the user can view.
@@ -36,12 +52,16 @@ the "Add box" picker only offers kinds the user can view.
 ### Requests and work updates
 
 From the notification bell or Agents, choose the approval count to open
-**Needs you** in the current workspace. Opening a request leaves the decision
+**Now** with everything that needs you in the current workspace. Opening a request leaves the decision
 to you. If another reviewer decides it, Otto removes the request and updates
 the badges when it receives the decision. A request that expires or closes
 while you are deciding shows a message explaining why the decision failed.
 
-**Work updates** lists unread workspace notices, including failed tasks and
+A workflow run that waits for your approval is in the same list, as "‹name›
+wants to go ahead" with the step it waits at. **Review** opens the run, where
+you decide.
+
+**Updates** lists unread workspace notices, including failed tasks and
 blocked workflows. Open an update to inspect the original work. **Mark read**
 acknowledges the notice. It leaves the task and its outcome unchanged.
 
@@ -96,11 +116,11 @@ to clear this workspace or all your workspaces on this device. Your tasks,
 files, designs, sessions and pinned widget layouts stay in place. Opening an
 item again or updating a design can bring it back into Recent.
 
-### Morning briefing (on-demand)
+### Catch up (on-demand)
 
-Choose **Morning briefing** in the Home greeting row to assemble a quiet,
-on-demand summary of what needs your review since your last visit. The briefing
-stays closed by default and never changes your default opening route, sends
+Choose the **Catch up** tab to assemble a quiet, on-demand summary of what needs
+your review since your last visit. It loads only when you open it, and never
+changes your default opening route, sends
 automatic messages, starts agent runs, or triggers active provider checks.
 
 It reuses already-accessible read-only data for the current workspace (pending
@@ -114,15 +134,16 @@ unresolved work.
 
 If a source is partial, unavailable, stale or fails to load — including missing
 usage or quota readings, or when a workspace has more than 6 repositories or a
-repository exceeds the initial 10-PR page cap — the briefing flags that source
-explicitly (with **Check all repos**, **Open Git**, or a source-specific
-**Retry** button) and never presents an empty list as a clean slate. On each
+repository exceeds the initial 10-PR page cap — Catch up names that source
+(with **Check all repos**, **Open Git**, or a source-specific
+**Retry** button) and never presents an empty list as a clean slate. A source
+that answered in full is not mentioned. On each
 unresolved row you can **Review** (read-only navigation to the evidence),
 **Snooze 15 min** (sharing snooze state with Home and Notifications for
 approvals and work updates), or **Dismiss** (hiding that exact revision until
 it changes).
 
-While it is open the briefing keeps itself current: each source is read again
+While it is open Catch up keeps itself current: each source is read again
 when something it shows changes, and every few minutes otherwise. Pull request
 lists come from a remote host, so they are read at most every two minutes (every
 fifteen after **Check all repos**). A refresh never moves focus or announces
@@ -133,16 +154,14 @@ last data stays. While pull requests can’t be read, the **Updated** time waits
 for them and their host is tried less often, down to every 30 minutes.
 **Refresh** reads everything at once.
 
-Expand **Timezone & quiet hours** inside the briefing to adjust your local IANA
-timezone and quiet-hours marker on this device. Preferences, visit timestamps,
+Preferences, visit timestamps,
 snoozes and dismissals are stored per account and workspace in `localStorage`
 (`otto.briefing.v1.*`) using only opaque IDs, revisions and timestamps — never
 titles, payloads or secrets.
 
-### Work timeline (on-demand)
+### Timeline (on-demand)
 
-Choose **Work timeline** in the Home greeting row to open a lazy-loaded,
-chronological view of already-accessible activity in the current workspace:
+Choose the **Timeline** tab to open a lazy-loaded, chronological view of already-accessible activity in the current workspace:
 agent sessions, threads, workflow runs, Git commits, pull requests, local AI
 reviews, saved task links, action receipts and work updates. Repeated
 notifications fold into the same durable event instead of creating duplicates,
@@ -156,8 +175,7 @@ includes a saved PR’s head commit when its full ID matches a loaded commit in
 the same repository. Abbreviated IDs and branch names cannot establish this link.
 
 Filter the timeline by **time window** (`24h`, `7d`, `30d`, `All`), **Task**,
-**Repository**, **Person**, **Agent** or free-text search, and switch the
-display IANA timezone inside **Timezone**. Use **Load more** to reveal more
+**Repository**, **Person**, **Agent** or free-text search. Use **Load more** to reveal more
 of the current results. Undated saved links appear after dated events and
 show **Time unavailable**. Git history and pull requests each cover up to
 six repositories per refresh, with up to 20 commits or 15 pull requests per
@@ -178,7 +196,17 @@ missing source shows **Source unavailable**. The timeline uses in-memory
 state for the current account and workspace. Changing either clears the
 filters and selection.
 
+### Time zone and quiet hours
+
+**⋯ → Time zone and quiet hours…** sets the IANA time zone and the quiet-hours
+marker once, for both **Catch up** and **Timeline**. They are saved per account
+and workspace on this device, in the same record as the other Catch up
+preferences, so a time zone set in the earlier Morning briefing still applies.
+Quiet hours only mark a time: Otto sends nothing on its own.
+
 ### Views
+
+These are the spaces of the **Pinned** section, not the three tabs above.
 
 | Action | How |
 |--------|-----|

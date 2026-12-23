@@ -8,8 +8,9 @@ summary: Check plan limits, trace tokens to features and sessions, and investiga
 
 ## What it's for
 
-**Token usage** shows activity over the selected period. **Remaining plan limits**
-shows how much of each subscription you can still use.
+**What’s left** shows how much of each subscription and budget you can still
+use, the one closest to running out first. **Token usage** shows activity over
+the selected period.
 **Estimated cost** applies model rates to the tokens Otto recorded. A plan
 can have capacity left even when the estimated cost is high. Your provider’s
 bill reflects your subscription and discounts.
@@ -23,9 +24,10 @@ bill reflects your subscription and discounts.
    **Install ClickHouse** or supply an existing binary and choose **Use**.
    Plan limits work independently of the usage database.
 3. Choose **7d**, **30d**, **90d** or **180d**. The range includes today.
-   The root account can turn off **⋯ → Otto sessions only** to include
-   unattributed provider activity, including CLI runs outside Otto.
-4. Check **Updated** beside the token count. **Refresh** requests a new
+   The root account can switch **Otto sessions only** to **All sessions on
+   this Mac** to include unattributed provider activity, including CLI runs
+   outside Otto.
+4. Check **Updated** in the toolbar. **Refresh** requests a new
    summary and remaining limits. **⋯ → Refresh every minute** controls
    automatic summary updates while the page is visible.
 
@@ -33,18 +35,19 @@ bill reflects your subscription and discounts.
 
 **Read plan limits**
 
-Each bar shows the percentage left in that login’s window. Check the age and
-reset time next to the bar. **Stale** marks an older reading. If a reset
-has passed, wait for a new reading before relying on the percentage.
-**Unknown** means Otto has no usable reading for that login.
+Each bar shows the percentage left in that login’s window. Check the reset
+time and **Read … ago** next to it. A faded bar with its age in amber is an
+older reading. If a reset has passed, wait for a new reading before relying on
+the percentage. **No reading yet** means Otto has no usable reading for that
+login; select the reason to read all of it.
 
-- **Refresh remaining limits** checks the logins again. Usage and Threads
+- **⋯ → Refresh limits only** checks the logins again. Usage and Threads
   share these readings. The selected cost range does not affect plan limits.
 - Codex can report allowances directly. Otto can also show a saved reading
   from the login’s recent activity. A model-specific limit may affect only
   some models.
 - Claude Code can report limits during a structured session. To request them
-  directly, turn on **Check with Anthropic** for that login and confirm.
+  directly, choose **Check with Anthropic…** for that login and confirm.
   Otto uses that login’s Claude CLI. Automatic checks run at most once
   every five minutes while the page is visible. **Check now** requests one.
 - Missing a login? Check **Settings → Providers**. Available readings depend
@@ -52,11 +55,16 @@ has passed, wait for a new reading before relying on the percentage.
 
 **Find what changed**
 
-- Expand **Token breakdown** for input, output, cache reads and cache
-  writes. Select **Peak** to inspect the busiest day, or use the arrows
-  to move one day at a time. Select **Est. cost** for API price estimates.
+- The bars are stacked by provider, in the colours of the table below. Point
+  at a day for its providers and token types. Click a day, or select
+  **Peak**, and the table shows only that day. Use the arrows to move one day
+  at a time and **Show all … days** to go back.
+- Expand **Token breakdown** for the period’s input, output, cache reads and
+  cache writes. Turn off **Include cache reads** to leave them out of the
+  total, the bars and the table. Select **Est. cost** for API price estimates.
 - In **Where it went**, choose **Provider**, **Model**, **Feature** or
-  **Session**. Filter models by provider. Session rows show the login when
+  **Session**. Filter models by provider, and open **Models per day** for
+  their chart. Session rows show the login when
   known. Select a feature to see its sessions. Search by name or date
   (for example, `2026-12-03`). **Show more history** loads up to 1,000
   sessions ranked by token count. Rows marked **History** have activity
@@ -70,8 +78,8 @@ has passed, wait for a new reading before relying on the percentage.
 
 **Save a report**
 
-- **Export** saves the current **Where it went** breakdown as CSV.
-  The **⋯** menu also offers daily totals as CSV and the summary as JSON.
+- The export button on the **Where it went** table saves what it shows as CSV.
+  The **⋯** menu offers the same, plus daily totals as CSV and the summary as JSON.
 - **⋯ → Report…** opens daily, monthly, model and session tables.
   **Download HTML** saves a standalone report. The session list is capped
   at 1,000 rows. Totals include all recorded sessions in the selected scope.
@@ -93,7 +101,7 @@ collection is already on, the preview also includes navigation, slow
 requests and request queue delays. Clearing the preview leaves the
 collector's separate data unchanged.
 
-1. Expand **System load** in Usage details or **System and Otto daemon CPU
+1. Choose **⋯ → System load…** in Usage or expand **System and Otto daemon CPU
    and memory** in **Diagnostics**. Check the latest sample’s host time,
    machine CPU and memory, the daemon’s own CPU and RAM, and active sessions.
    The system charts cover the last three hours. They need two samples.
@@ -116,12 +124,14 @@ collector's separate data unchanged.
 
 **Set budgets and storage as root**
 
-- Choose **Edit budgets** or **⋯ → Budgets…**. Add a USD cap per workspace or
+- Choose **Edit** on a budget or **⋯ → Budgets…**. Add a USD cap per workspace or
   provider, choose the comparison period and select **Save budgets**.
   Incomplete rows and caps of zero are dropped. Warnings start at 80%.
 - **Enforce budgets** enables prominent warnings. To stop new work in an
   over-budget scope, also turn on **Block new work**. With both options
   enabled, a budget check can block work if it cannot read the spend.
+- **⋯ → Unattended work…** protects a reserve of a subscription window from
+  scheduled starts.
 - Open **⋯ → Storage and retention…** to set raw history retention
   (1–3,650 days), sample interval (5–3,600 seconds), or ClickHouse binary.
   Daily totals are kept for at least 180 days. Shortening retention takes
@@ -134,7 +144,8 @@ collector's separate data unchanged.
 ## Keyboard shortcuts
 
 Use **⌘K** to refresh Usage, switch periods or open a report. On the daily
-chart, move between days with the arrow keys or jump with Home and End.
+chart, move between days with the arrow keys or jump with Home and End. Return
+or Space picks a day for the table and Esc brings the whole period back.
 Press Return or Space on a focused session link to open it.
 
 ## Tips and limits

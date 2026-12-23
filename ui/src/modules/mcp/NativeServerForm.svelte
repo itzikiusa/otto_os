@@ -11,7 +11,7 @@
   import { announce } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { mcpApi } from '../../lib/api/mcp';
+  import { mcpApi } from '../../lib/api/mcpConfig';
   import { toasts } from '../../lib/toast.svelte';
   import type { McpServerDetail, UpdateMcpServerReq } from '../../lib/api/types';
   import { NOT_GOVERNED_NOTE, nonEmptyLines, parseEnvLines, secretEnvBody } from './runMode';

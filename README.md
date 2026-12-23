@@ -43,7 +43,7 @@ directly. The main download above always points to a stable build.
 - **Remember sign-in over Tailscale Serve.** In **Settings → Remote computers**,
   open the other Mac’s HTTPS name and choose **Remember sign-in and open**.
   Reopen it from **Saved computers** on macOS 14 or later.
-- **Set MCP Code Mode once.** In **MCP → Tools → Tool access**, choose Code
+- **Set MCP Code Mode once.** In **MCP → Access → For every tool**, choose Code
   Mode as the default for existing and future workspaces. Each workspace
   can follow the default or keep its own mode across restarts.
 - **See what reached the agent.** Open **Threads → ⋯ → View → Agent setup…**
@@ -166,7 +166,7 @@ open **Help → Walkthroughs** in Otto.
 
 - **Local data.** On macOS the default data directory is `~/Library/Application Support/Otto`. Check **Settings → Trust & safety** for the active secret store. macOS supports Keychain items or an encrypted store with its master key in Keychain. [Backups](docs/features/backup-restore.md) exclude stored credentials and repository working trees.
 - **Remote access.** The daemon listens on `127.0.0.1:7700` by default. Pair another Mac in **Settings → Remote computers**. To continue a session on your phone, [pair over Tailscale](docs/features/phone-access.md) and approve the device on your Mac. See [remote access](docs/remote-access-runbook.md) and [roles and permissions](docs/MULTI-USER-RBAC.md) before sharing access.
-- **Agent tools.** The [MCP Control Plane](docs/features/mcp-control-plane.md) manages tools, approval rules and scoped tokens. Connect [external clients](docs/features/remote-mcp.md) or grant an agent [control of Otto’s UI](docs/features/agent-ui-control.md) for a session. Agent providers and integrations can receive the prompts and data you send them.
+- **Agent tools.** The [MCP page](docs/features/mcp-control-plane.md) manages tools, approval rules and scoped tokens. Connect [external clients](docs/features/remote-mcp.md) or grant an agent [control of Otto’s UI](docs/features/agent-ui-control.md) for a session. Agent providers and integrations can receive the prompts and data you send them.
 
 ## Build from source
 

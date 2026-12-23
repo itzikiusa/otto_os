@@ -133,7 +133,7 @@
           {/if}
         </div>
       {:else}
-        <button type="button" class="btn small ghost" onclick={() => (certificates = true)}>Certificates…</button>
+        <button type="button" class="btn small ghost certificates" onclick={() => (certificates = true)}>Certificates…</button>
       {/if}
     {/if}
 
@@ -164,6 +164,8 @@
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: 0 12px; }
   .toggle, .stored { display: flex; align-items: center; gap: 8px; font-size: var(--fs-m); }
   .toggle { margin-block-end: 12px; }
+  /* Its words start where the fields do. */
+  .certificates { margin-inline-start: -8px; margin-block-end: 12px; }
   .stored { min-block-size: 32px; font-size: var(--fs-s); color: var(--text-dim); flex-wrap: wrap; }
   .problem, .good { margin: 8px 0 0; font-size: var(--fs-s); line-height: 1.45; overflow-wrap: anywhere; }
   .problem { color: var(--danger); }

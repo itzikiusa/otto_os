@@ -41,8 +41,10 @@
     zoomed: boolean;
     tick: number;
     active?: boolean;
+    /** Says after the widget's title how many are open. */
+    onnote?: (text: string) => void;
   }
-  let { box: _box, zoomed, tick, active = true }: Props = $props();
+  let { box: _box, zoomed, tick, active = true, onnote }: Props = $props();
 
   const POLL_MS = 60_000;
   const MAX_REVIEW_PROBES = 6;
@@ -266,9 +268,12 @@
   const reviewProbesSampled = $derived(
     repos.length > MAX_REVIEW_PROBES || prs.length > MAX_REVIEW_PROBES,
   );
+  $effect(() => onnote?.(hasData ? `${queueCount(summary.stats.openPrs, missingRepos || cappedRepos > 0)} open` : ''));
 </script>
 
+<!-- At rest a plain list; zoomed, the figures and each row's whole state. -->
 <div class="prq">
+  {#if zoomed}
   <div class="stats">
     <div class="stat" title={cappedRepos > 0 ? `Showing first ${PR_PAGE_SIZE} open PRs per repo (${plural(cappedRepos, 'repository')} reached the ${PR_PAGE_SIZE}-PR page cap)` : undefined}>
       <span class="n" class:warn={!unknown && summary.stats.openPrs > 0}>{queueCount(summary.stats.openPrs, missingRepos || cappedRepos > 0)}</span>
@@ -283,6 +288,7 @@
       <span class="l">repos</span>
     </div>
   </div>
+  {/if}
 
   <LoadState
     what="PR review queue"
@@ -309,6 +315,13 @@
     <ul class="rows">
       {#each summary.rows as row (row.id)}
         <li>
+          {#if !zoomed}
+            <button class="prow plain" onclick={() => router.go(row.route)} title="{row.title}, {row.detail}, {row.badgeLabel}">
+              <span class="title ellipsis" dir="auto">{row.title}</span>
+              {#if row.badgeTone !== 'neutral'}<span class="state">{row.badgeLabel}</span>{/if}
+              <span class="num">{row.prNumber ? `#${row.prNumber}` : 'local'}</span>
+            </button>
+          {:else}
           <button class="prow" onclick={() => router.go(row.route)} title={row.title}>
             <span class="ricon"><Icon name={row.kind === 'local-review' ? 'sparkle' : 'pr'} size={12} /></span>
             <span class="meta">
@@ -321,6 +334,7 @@
             {/if}
             <span class="go" aria-hidden="true"><Icon name="chevronRight" size={12} /></span>
           </button>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -329,9 +343,13 @@
       <button class="foot" onclick={() => router.go('git')}>
         Open Git<Icon name="chevronRight" size={12} />
       </button>
-      {#if summary.truncatedCount > 0}
-        <span class="more">+{summary.truncatedCount} more</span>
-      {/if}
+      <span class="more">
+        {[
+          !zoomed && !unknown && summary.stats.reviewing > 0 ? `${queueCount(summary.stats.reviewing, missingRepos || missingReviews)} reviewing` : '',
+          !zoomed && !unknown ? plural(summary.stats.repos, 'repo') : '',
+          summary.truncatedCount > 0 ? `+${summary.truncatedCount} more` : '',
+        ].filter(Boolean).join(', ')}
+      </span>
     </div>
   </LoadState>
 </div>
@@ -402,6 +420,16 @@
   }
   .prow:hover {
     background: var(--hover);
+  }
+  @media (pointer: coarse) {
+    .prow { min-height: 44px; }
+  }
+  .plain .title { flex: 1; min-width: 0; }
+  .state, .num {
+    flex: none;
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
   }
   .ricon {
     display: inline-flex;

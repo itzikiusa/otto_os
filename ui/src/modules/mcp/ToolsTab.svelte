@@ -1,37 +1,31 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import Badge from '../../lib/components/Badge.svelte';
   // Per-server discovered tools with their governance controls (enable,
-  // require-approval, risk-label override) plus a governed tool tester: run a
-  // tool with JSON arguments through the full invoke pipeline (optionally
-  // dry-run) and see the decision + preview / content / pending-approval id.
+  // require-approval, risk-label override), then the tool tester.
   import { resourceAccess } from '../../lib/stores/resource-access.svelte';
   import { toastError } from '../../lib/toastError';
   import Icon from '../../lib/components/Icon.svelte';
-  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Switch from '../../lib/components/Switch.svelte';
   import { loadErrorText } from '../../lib/loadError';
-  import { safeJsonParseResult } from '../../lib/safeJson';
   import { ListWindow } from '../../lib/listWindow.svelte';
   import { mcpCpApi } from '../../lib/api/mcp';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import type {
-    McpInvokeResp,
     McpRiskLabel,
     McpServerDetail,
     McpToolView,
   } from '../../lib/api/types';
   import McpPill from './McpPill.svelte';
   import ToolReviewBadge from './ToolReviewBadge.svelte';
+  import ToolTester from './ToolTester.svelte';
+  import { serverToolEffect } from './toolEffect';
   import { homeMember } from './serverScope';
   import { searchTools } from './toolSearch';
   import { auth } from '../../lib/stores/auth.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { router } from '../../lib/router.svelte';
-  import { mcpUiState } from './mcpUiState.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
@@ -84,7 +78,7 @@
     loading = true;
     tools = [];
     try {
-      const rows = await mcpCpApi.cpTools(id);
+      const rows = await mcpCpApi.cpTools(id, wsId);
       if (generation !== toolsGeneration || id !== selectedServerId) return;
       tools = rows;
       loadError = null;
@@ -95,7 +89,9 @@
     }
   }
 
-  $effect(() => {
+  // Before the tester's own effects: it must not match the draft it restores
+  // for the next server against the tools of the last one.
+  $effect.pre(() => {
     void selectedServerId;
     void revision;
     void loadTools();
@@ -115,7 +111,7 @@
     const generation = toolsGeneration;
     const before = tools;
     try {
-      const rows = await mcpCpApi.cpTools(id);
+      const rows = await mcpCpApi.cpTools(id, wsId);
       if (generation !== toolsGeneration || id !== selectedServerId) return;
       // A switch was flipped here meanwhile: this answer may predate it.
       if (tools !== before || Object.keys(busyTool).length > 0) {
@@ -128,7 +124,21 @@
       /* keep the rows on screen */
     }
   }
-  useResourceSync({ kinds: ['mcp_server'], workspaceId: () => wsId, refetch: refreshTools, ignoreOwn: true });
+  useResourceSync({ kinds: ['mcp_server', 'mcp_policy'], workspaceId: () => wsId, refetch: refreshTools, ignoreOwn: true });
+
+  // A save or a discovery answers with the tools alone. What a call to them
+  // leads to is then read again, once per such answer (an older daemon never
+  // says it, and is never asked twice).
+  let saysEffect = false;
+  let askedFor = '';
+  $effect(() => {
+    if (tools.some((t) => t.when_called)) saysEffect = true;
+    const missing = tools.filter((t) => !t.when_called).map((t) => t.id).join();
+    if (!missing) askedFor = '';
+    if (!missing || missing === askedFor || !saysEffect || loading || Object.keys(busyTool).length > 0) return;
+    askedFor = missing;
+    untrack(() => void refreshTools());
+  });
 
   function replaceTool(t: McpToolView): void {
     tools = tools.map((x) => (x.id === t.id ? t : x));
@@ -210,119 +220,12 @@
       if (current()) loading = false;
     }
   }
-
-  // ---- tester ----
-  let testToolName = $state('');
-  let argsText = $state('{}');
-  let dryRun = $state(true);
-  let running = $state(false);
-  let result = $state<McpInvokeResp | null>(null);
-  let argError = $state<string | null>(null);
-  let testerOpen = $state(false);
-
-  // Restore / persist tester draft & pending invocation across Activity round-trips.
-  $effect(() => {
-    const w = wsId;
-    const sid = selectedServerId;
-    if (!w || !sid) return;
-    const saved = untrack(() => mcpUiState.getTesterDraft(w, sid));
-    untrack(() => {
-      if (saved) {
-        testToolName = saved.toolName;
-        argsText = saved.argsText;
-        dryRun = saved.dryRun;
-        testerOpen = saved.testerOpen;
-        result = saved.result;
-      } else {
-        testToolName = '';
-        argsText = '{}';
-        dryRun = true;
-        result = null;
-      }
-      argError = null;
-    });
-  });
-
-  $effect(() => {
-    const w = wsId;
-    const sid = selectedServerId;
-    if (!w || !sid) return;
-    mcpUiState.setTesterDraft(w, sid, {
-      toolName: testToolName,
-      argsText,
-      dryRun,
-      testerOpen,
-      result,
-    });
-  });
-
-  function clearTestResult(): void {
-    result = null;
-    argError = null;
-  }
-
-  // Default the tester to the first tool whenever the tool set changes.
-  $effect(() => {
-    if (tools.length && !tools.some((t) => t.name === testToolName)) {
-      clearTestResult();
-      testToolName = tools[0].name;
-    }
-  });
-
-  function pretty(v: unknown): string {
-    try {
-      return JSON.stringify(v, null, 2);
-    } catch {
-      return String(v);
-    }
-  }
-
-  async function run(): Promise<void> {
-    const id = selectedServerId;
-    if (!id || !testToolName || !can('invoke',testToolName)) return;
-    const workspace = wsId, tool = testToolName, input = argsText, preview = dryRun;
-    const current = () => workspace === wsId && id === selectedServerId
-      && tool === testToolName && input === argsText && preview === dryRun;
-    let args: unknown = {};
-    argError = null;
-    if (argsText.trim()) {
-      const res = safeJsonParseResult<unknown>(argsText);
-      if (!res.ok) {
-        argError = `Arguments must be valid JSON: ${loadErrorText(res.error)}`;
-        return;
-      }
-      args = res.value;
-    }
-    running = true;
-    result = null;
-    try {
-      const response = await mcpCpApi.cpInvoke(id, testToolName, {
-        arguments: args,
-        dry_run: dryRun,
-        workspace_id: wsId,
-      });
-      if (current()) result = response;
-    } catch (e) {
-      if (current()) toastError('Couldn’t invoke the tool', e);
-    } finally {
-      running = false;
-    }
-  }
-
-  function pickTestTool(e: MouseEvent): void {
-    ctxMenu.showAt(
-      e.currentTarget as HTMLElement,
-      tools.map((t) => ({
-        label: t.name,
-        checked: t.name === testToolName,
-        action: () => { testToolName = t.name; clearTestResult(); },
-      })),
-      { filter: tools.length > 8, filterPlaceholder: 'Find a tool…', wide: true },
-    );
-  }
 </script>
 
 <div class="tools" class:embedded>
+  <!-- Embedded, the page around it has Discover and the injection risk: only the
+       filter is left. -->
+  {#if !embedded || tools.length > 0}
   <div class="bar">
     {#if !embedded}
       <label class="picker">
@@ -341,26 +244,25 @@
       </label>
     {/if}
     {#if server}
-      <McpPill kind="injection" value={server.injection_risk} />
+      {#if !embedded}<McpPill kind="injection" value={server.injection_risk} />{/if}
       {#if tools.length > 0}
-        <input
-          type="search"
-          dir="auto"
-          class="tool-search"
-          bind:value={toolQuery}
-          placeholder="Filter tools…"
-          aria-label="Filter tools"
-        />
+        <label class="input-group tool-search">
+          <Icon name="search" size={14} />
+          <input type="search" dir="auto" bind:value={toolQuery} placeholder="Filter tools…" aria-label="Filter tools" />
+        </label>
       {/if}
-      <span class="grow"></span>
-      <button class="btn small" onclick={() => void discover()} disabled={loading || !can('configure')} title={can('configure') ? undefined : NO_CONFIGURE}>
-        {loading ? 'Discovering…' : 'Discover'}
-      </button>
+      {#if !embedded}
+        <span class="grow"></span>
+        <button class="btn small" onclick={() => void discover()} disabled={loading || !can('configure')} title={can('configure') ? undefined : NO_CONFIGURE}>
+          {loading ? 'Discovering…' : 'Discover'}
+        </button>
+      {/if}
     {/if}
   </div>
+  {/if}
 
   {#if !server}
-    <EmptyState variant="panel" icon="server" title="No server selected" body="Add a server under External servers to manage its tools." />
+    <EmptyState variant="panel" icon="server" title="No server selected" body="Add a server in Connections to manage its tools." />
   {:else if tools.length === 0}
     <LoadState what="tools" {loading} error={loadError} empty onretry={() => void loadTools()}>
       {#snippet emptyView()}
@@ -389,11 +291,13 @@
       <div {@attach lw.attach}>
       {#if win.top}<div style:height="{win.top}px" aria-hidden="true"></div>{/if}
       {#each filteredTools.slice(win.start, win.end) as t (t.id)}
+        {@const e = serverToolEffect(t.when_called)}
         <div class="trow">
           <div class="tname">
             <span class="nm">{t.title || t.name}</span>
             <code class="code">{t.name}</code>
             {#if t.description}<span class="desc" title={t.description}>{t.description}</span>{/if}
+            {#if e}<span class="when" data-testid="mcp-server-tool-effect">When an agent calls it: <b class={e.tone}>{e.what}</b> · {e.why}</span>{/if}
             <ToolReviewBadge tool={t} busy={busyTool[t.id]} canConfigure={can('configure', t.name)} onacknowledge={() => void patchTool(t, { acknowledge: true })} />
           </div>
           <span class="cell">
@@ -408,7 +312,6 @@
           <span class="cell">
             <span class="cl">Enabled</span>
             <Switch
-              tone="success"
               checked={t.enabled}
               disabled={busyTool[t.id] || !can('configure', t.name)}
               onchange={() => void patchTool(t, { enabled: !t.enabled })}
@@ -419,7 +322,6 @@
           <span class="cell">
             <span class="cl">Approval</span>
             <Switch
-              tone="success"
               checked={t.require_approval}
               disabled={busyTool[t.id] || !can('configure', t.name)}
               onchange={() => void toggleRequireApproval(t)}
@@ -450,78 +352,8 @@
       </div>
     </div>
     {/if}
-
-    {#if embedded}
-      <button
-        class="tester-disclose"
-        type="button"
-        aria-expanded={testerOpen}
-        onclick={() => (testerOpen = !testerOpen)}
-      >
-        <Icon name={testerOpen ? 'chevronDown' : 'chevronRight'} size={13} /> Test a tool
-      </button>
-    {/if}
-
-    <!-- Tool tester -->
-    {#if !embedded || testerOpen}
-      <div class="tester">
-      <div class="tester-head">
-        <Icon name="play" size={13} />
-        <span class="th">Tool tester</span>
-        <span class="muted small">Runs through the governance pipeline (allowlist → policy → approval → execute).</span>
-      </div>
-      <div class="tester-body">
-        <div class="tcontrols">
-          <div class="picker">
-            <span>Tool</span>
-            <button type="button" class="btn small pick mono" aria-haspopup="menu" aria-label="Tool to test: {testToolName}" title={testToolName} onclick={pickTestTool}>
-              <span class="pick-text">{testToolName || 'Choose a tool…'}</span> <Icon name="chevronDown" size={12} />
-            </button>
-          </div>
-          <label class="check">
-            <input type="checkbox" bind:checked={dryRun} onchange={clearTestResult} />
-            <span>Dry run (preview only)</span>
-          </label>
-          <span class="grow"></span>
-          <button class="btn primary small" onclick={() => void run()} disabled={running || !testToolName || !can('invoke',testToolName)} title={testToolName && !can('invoke',testToolName) ? 'You need Invoke access on this server' : undefined}>
-            {running ? 'Running…' : 'Run'}
-          </button>
-        </div>
-        <label class="field">
-          <span>Arguments (JSON)</span>
-          <textarea dir="ltr" bind:value={argsText} oninput={clearTestResult} class="mono grow" style:--min-rows={6} spellcheck="false"></textarea>
-        </label>
-        {#if argError}<p class="warn">{argError}</p>{/if}
-
-        {#if result}
-          <div class="result">
-            <div class="rhead">
-              <McpPill kind="decision" value={result.decision} />
-              {#if result.dry_run}<Badge tone="info" label="Dry run" />{/if}
-              {#if result.is_error}<Badge tone="bad" label="Tool error" />{/if}
-              {#if result.reason}<span class="reason">{result.reason}</span>{/if}
-            </div>
-            {#if result.decision === 'pending_approval'}
-              <div class="pending">
-                <p>
-                  <Icon name="clock" size={12} /> Pending approval — review it under <strong>Activity → Approvals</strong>, then return here and click <strong>Run</strong> to execute with these saved arguments.
-                  {#if result.approval_id}<br />Approval id: <code class="code">{result.approval_id}</code>{/if}
-                </p>
-                <button class="btn small" type="button" onclick={() => router.go('mcp/activity')}>Review in Activity →</button>
-              </div>
-            {:else if result.preview !== undefined && result.preview !== null}
-              <pre class="json">{pretty(result.preview)}</pre>
-            {:else if result.content !== undefined && result.content !== null}
-              <pre class="json">{pretty(result.content)}</pre>
-            {:else}
-              <p class="muted small">No content returned.</p>
-            {/if}
-          </div>
-        {/if}
-      </div>
-      </div>
-    {/if}
   {/if}
+  <ToolTester {wsId} {selectedServerId} {tools} {embedded} {can} shown={!!server && tools.length > 0} />
 </div>
 
 <style>
@@ -546,16 +378,8 @@
     flex: 1;
   }
   .tool-search {
-    width: 180px;
-    max-width: 100%;
-    height: 28px;
-    padding: 0 8px;
-    border: 1px solid var(--control-border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    color: var(--text);
-    font: inherit;
-    font-size: var(--fs-s);
+    inline-size: 220px;
+    max-inline-size: 100%;
   }
   .picker {
     display: flex;
@@ -610,6 +434,21 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .when {
+    font-size: var(--fs-xs);
+    color: var(--text-dim);
+    overflow-wrap: anywhere;
+  }
+  .when b {
+    font-weight: 600;
+    color: var(--text);
+  }
+  .when b.ask {
+    color: var(--warning);
+  }
+  .when b.off {
+    color: var(--text-dim);
+  }
   .cell {
     display: flex;
     align-items: center;
@@ -618,133 +457,14 @@
   .pinned {
     color: var(--text-dim);
   }
-  select,
-  textarea {
+  select {
+    height: 28px;
     background: var(--bg);
     border: 1px solid var(--control-border);
     border-radius: var(--radius-s);
     color: var(--text);
     padding: 4px 8px;
     font-size: var(--fs-m);
-  }
-  select {
-    height: 28px;
-  }
-  .pick {
-    max-width: min(420px, 100%);
-  }
-  .pick-text {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .tester {
-    margin: 14px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-m);
-    background: var(--surface);
-  }
-  .tools.embedded .tester {
-    margin: 0 10px 10px;
-  }
-  .tester-disclose {
-    align-self: flex-start;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin: 8px 10px;
-    padding: 4px 0;
-    border: none;
-    background: transparent;
-    color: var(--accent-text);
-    font-size: var(--fs-s);
-    cursor: pointer;
-  }
-  .tester-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 12px;
-    border-bottom: 1px solid var(--border);
-    color: var(--text-dim);
-  }
-  .tester-head .th {
-    font-size: var(--fs-m);
-    font-weight: 600;
-    color: var(--text);
-  }
-  .tester-body {
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .tcontrols {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    flex-wrap: wrap;
-  }
-  .check {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--fs-m);
-    color: var(--text);
-  }
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .field > span {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  textarea {
-    width: 100%;
-    resize: vertical;
-  }
-  .mono {
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-  }
-  .result {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    background: var(--bg);
-    padding: 10px;
-  }
-  .rhead {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
-  }
-  .reason {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .json {
-    margin: 0;
-    font-family: var(--font-mono);
-    font-size: var(--fs-s);
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 320px;
-    overflow: auto;
-    color: var(--text);
-  }
-  .pending {
-    margin: 0;
-    font-size: var(--fs-m);
-    color: var(--warning);
-  }
-  .warn {
-    margin: 0;
-    font-size: var(--fs-s);
-    color: var(--danger);
   }
   .muted {
     color: var(--text-dim);

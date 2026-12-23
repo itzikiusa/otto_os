@@ -5,7 +5,7 @@
 
 <script lang="ts">
   // The sidebar's "Group by project" view (filter menu): IDE projects, then a
-  // folder per project with its threads in inbox order (pinned projects
+  // folder per project with its threads newest started first (pinned projects
   // first), each foldable, with "New thread here" and the project's menu.
   import type { Snippet } from 'svelte';
   import { untrack } from 'svelte';
@@ -14,7 +14,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import { rowMenu } from '../../lib/rowMenu';
   import type { Session } from '../../lib/api/types';
-  import { inboxOrder, type FamilyRow } from './threadFamilies';
+  import { placedRows, type FamilyRow } from './threadFamilies';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { canonicalIdePath, groupThreadsByIdeProject } from './ideProjectModel';
   import { labelProjectFolders } from '../../shell/remoteWorkspaceLabels';
@@ -38,8 +38,6 @@
     live: Session[];
     mainPool: Session[];
     folderLabel: (cwd: string, fallback?: string) => string;
-    score: (s: Session) => number;
-    cameBack: (s: Session) => string;
     empty: Snippet;
     isFolded: (id: string) => boolean;
     rows: Snippet<[FamilyRow[]]>;
@@ -52,7 +50,7 @@
     onselect?: () => void;
   }
   let {
-    live, mainPool, folderLabel, score, cameBack, empty, isFolded, rows,
+    live, mainPool, folderLabel, empty, isFolded, rows,
     ontogglefamily, onnewthread, onprojectmenu, onrowclick, onreopen, onmenu, onselect,
   }: Props = $props();
   const search = $derived(threads.sidebarSearch);
@@ -81,7 +79,7 @@
       })
       .map((grp) => ({
         ...grp,
-        ordered: inboxOrder(grp.items, score, threadParentId, isFolded, cameBack),
+        ordered: placedRows(grp.items, threadParentId, isFolded),
       }));
   });
 
@@ -120,7 +118,7 @@
     };
     return labelProjectFolders([...groups.values()])
       .sort((a, b) => pinRank(a.key) - pinRank(b.key) || GROUP_COLLATOR.compare(a.label, b.label) || GROUP_COLLATOR.compare(a.key, b.key))
-      .map((g) => ({ ...g, ordered: inboxOrder(g.items, score, threadParentId, isFolded, cameBack) }));
+      .map((g) => ({ ...g, ordered: placedRows(g.items, threadParentId, isFolded) }));
   });
 
   const closedFolders = $derived(threadsChrome.closedFolders);

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
 import { requireThreadMeta } from './daemonFeatures';
-import { expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } from './helpers';
+import { expectFingerSized, expectFullyInViewport, expectNoHorizontalOverflow, showThreadList } from './helpers';
 
 // The Threads inbox on a phone / tablet, with touch (tap, long press):
 // the sheet lists rows that say their state in a word, each row is ONE tap
@@ -63,7 +63,8 @@ test('the inbox sheet on touch: words, one tap per row, Working fold, long press
   await expectNoHorizontalOverflow(page);
 
   const row = (k: string) => side.getByTestId(`thread-row-${ids[k]}`);
-  await expect(side.getByTestId(`thread-status-${ids.approval}`)).toHaveText('Approval', { timeout: 30_000 });
+  await expect(side.getByTestId(`thread-status-${ids.approval}`)).toHaveText('Needs you', { timeout: 30_000 });
+  await expect(row('approval').locator('.tr-detail')).toHaveText(/^wants to /);
   const title = row('approval').locator('.tr-title');
   const lines = await title.evaluate((el) => el.clientHeight / parseFloat(getComputedStyle(el).lineHeight));
   expect(lines).toBeCloseTo(2, 1);
@@ -71,8 +72,9 @@ test('the inbox sheet on touch: words, one tap per row, Working fold, long press
   for (const k of ['idle', 'approval']) expect((await row(k).locator('.tr-main').boundingBox())!.height).toBeGreaterThanOrEqual(44);
   await expect(row('approval').locator('.tr-actions')).toBeHidden();
 
-  // Working: a finger-sized fold that toggles with a tap.
-  const fold = side.getByTestId('threads-working-toggle');
+  // The workspace heading: a finger-sized fold that toggles with a tap.
+  const fold = side.getByTestId(`threads-workspace-${wsId}`);
+  await expectFingerSized(side.getByTestId('threads-needs-filter'), side.getByTestId('threads-working-filter'));
   expect((await fold.boundingBox())!.height).toBeGreaterThanOrEqual(44);
   await expect(row('working')).toBeVisible({ timeout: 30_000 });
   await fold.tap();

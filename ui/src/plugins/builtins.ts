@@ -156,7 +156,7 @@ export const SIDEBAR_MODULES: BuiltinPlugin[] = [
     telemetry: true, commandOpen: true, commandPane: true,
     load: () => import('../modules/browser/BrowserView.svelte'),
   },
-  { id: 'mcp', icon: 'server', label: 'MCP Control Plane', group: 'infra', feature: 'mcp', keywords: 'model context protocol server tool governance allowlist policy approval audit injection risk',
+  { id: 'mcp', icon: 'server', label: 'MCP', group: 'infra', feature: 'mcp', keywords: 'model context protocol control plane server tool governance allowlist policy approval audit injection risk',
     telemetry: true, commandOpen: true, commandPane: true,
     load: () => import('../modules/mcp/McpPage.svelte'),
   },

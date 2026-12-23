@@ -271,7 +271,7 @@
     onImagePaste?: (png: Blob) => Promise<void>;
     readOnlyReason?: string;
     onstatus?: (status: SessionStatus) => void;
-    onfontfit?: (px: number) => void;
+    onfontfit?: (px: number) => void; maxFont?: number; // tiles side by side share the smallest fitted size
     onsearchresult?: (frame: WsSearchResultFrame) => void;
     showToolbar?: boolean;
     autoFocus?: boolean;
@@ -287,7 +287,7 @@
     findRank?: number;
     onselection?: (text: string) => void;
   }
-  let { sessionId, readOnly = false, resumable = false, restartable = false, onrestart, restartNonce = 0, forceDark = false, preferDom = false, shareToken, socketFactory, transformFrame, onImagePaste, readOnlyReason, onstatus, onfontfit, onsearchresult, onselection, showToolbar = true, autoFocus = false, claimOnAttach = false, keepAlive = false, scrollback = EMBED_SCROLLBACK, resumeOnOpen = true, findRank = 0 }: Props = $props();
+  let { sessionId, readOnly = false, resumable = false, restartable = false, onrestart, restartNonce = 0, forceDark = false, preferDom = false, shareToken, socketFactory, transformFrame, onImagePaste, readOnlyReason, onstatus, onfontfit, onsearchresult, onselection, showToolbar = true, autoFocus = false, claimOnAttach = false, keepAlive = false, scrollback = EMBED_SCROLLBACK, resumeOnOpen = true, findRank = 0, maxFont = Infinity }: Props = $props();
   // Scrollback results: a listbox driven from the find input (aria-activedescendant).
   const findId = $props.id();
 
@@ -301,7 +301,7 @@
   // keeps the shared 11px readable-content floor, including dense split panes.
   const PHONE_MIN_FONT = 15;
   const effFontSize = $derived(
-    viewport.navDrawer ? Math.max(PHONE_MIN_FONT, PHONE_MIN_FONT + ui.termFontSize - 13) : Math.max(ui.termFontSize, 11),
+    viewport.navDrawer ? Math.max(PHONE_MIN_FONT, PHONE_MIN_FONT + ui.termFontSize - 13) : Math.min(maxFont, Math.max(ui.termFontSize, 11)),
   );
 
   let container: HTMLDivElement;
@@ -1350,9 +1350,9 @@
       return false;
     }
     const cur = term.options.fontSize ?? effFontSize;
-    const target = stabilizeAutoFontSize({ curFont: cur, proposedCols: dims.cols, minFitCols: MIN_FIT_COLS, userFontSize: ui.termFontSize, effFontSize, phone: viewport.navDrawer });
-    fittedFontSize = target;
-    onfontfit?.(target);
+    const fitted = stabilizeAutoFontSize({ curFont: cur, proposedCols: dims.cols, minFitCols: MIN_FIT_COLS, userFontSize: ui.termFontSize, effFontSize, phone: viewport.navDrawer });
+    const target = Math.min(maxFont, fitted); fittedFontSize = target;
+    onfontfit?.(fitted);
     if (target !== cur) {
       term.options.fontSize = target;
       dims = fit.proposeDimensions();

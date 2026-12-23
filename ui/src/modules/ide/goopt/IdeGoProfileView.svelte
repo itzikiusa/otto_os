@@ -200,7 +200,7 @@
   .mono { font-family: var(--font-mono); }
   .gp-profiles { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
   .gp-profiles li { display: flex; align-items: center; border-radius: var(--radius-s); }
-  .gp-profiles li.sel { background: var(--accent-soft); }
+  .gp-profiles li.sel { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .gp-prof { flex: 1; min-inline-size: 0; display: grid; grid-template-columns: auto 1fr; gap: 0 8px; padding: 4px 6px; border: 0; background: transparent; color: var(--text); text-align: start; font-size: var(--fs-xs); cursor: pointer; }
   .gp-pk { font-weight: 600; }
   .gp-pl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }

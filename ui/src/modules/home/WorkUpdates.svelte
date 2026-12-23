@@ -6,7 +6,20 @@
   import { notifications } from '../../lib/stores/notifications.svelte';
   import { workAttention } from '../../lib/stores/workAttention.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
+  import { nowMinute, rel } from '../../lib/stores/now.svelte';
   import type { WorkNotice } from '../../lib/workAttention';
+  import HomeRow from './HomeRow.svelte';
+  import { clockOrAge } from './homeText';
+
+  const LOOK = {
+    Approval: { icon: 'shield', tone: 'warning' },
+    Blocked: { icon: 'pause', tone: 'warning' },
+    Review: { icon: 'pr', tone: 'warning' },
+    Failed: { icon: 'x', tone: 'danger' },
+    Finished: { icon: 'check', tone: 'success' },
+  } as const;
+  /** The notice's first line, or what kind of update it is. */
+  const said = (row: WorkNotice): string => row.notice.body?.trim().split('\n')[0] || row.label;
 
   let busy = $state('');
   let retry = $state('');
@@ -38,57 +51,51 @@
 </script>
 
 {#if workAttention.updates.length || busy || notifications.error}
-  <section bind:this={area} aria-labelledby="work-updates">
-    <h3 id="work-updates">Work updates ({workAttention.updates.length})</h3>
-    <div class="updates">
-      {#if notifications.error}
-        <LoadState variant="compact" what="work updates" error={notifications.error} empty={workAttention.updates.length === 0} onretry={() => void notifications.load()} />
-      {/if}
-      {#if busy}<p use:announceShown={'Marking as read…'}>Marking as read…</p>{/if}
-      {#if failed && !retry}<p class="failure" use:announceShown={failed}>{failed}</p>{/if}
-      {#each workAttention.updates.slice(0, expanded ? undefined : 5) as row (row.revision)}
-        <div class="update">
-          <button class="open-update" title={row.notice.title} onclick={() => notifications.runAction(row.notice)}>
-            <span>{row.label}</span>
-            <strong class="ellipsis" dir="auto">{row.notice.title}</strong>
-          </button>
-          <div class="options">
-            <button class="btn small ghost" disabled={!!busy} aria-label={'Snooze ' + row.notice.title + ' for 15 minutes'}
-              onclick={() => snooze(row)}>Snooze 15 min</button>
-            {#if retry === row.revision}
-              <LoadState variant="compact" what="notification status" errorTitle="Action didn’t complete"
-                error={failed} empty onretry={() => read(row)} />
-            {:else}
-              <button class="btn small" disabled={!!busy} onclick={() => read(row)}>Mark read</button>
-            {/if}
-          </div>
-        </div>
-      {/each}
-      {#if workAttention.updates.length > 5}
-        <button class="btn small ghost" aria-expanded={expanded} onclick={() => expanded = !expanded}>
-          {expanded ? 'Show less' : workAttention.updates.length - 5 + ' more'}
-        </button>
-      {/if}
-    </div>
+  <section class="updates" bind:this={area} aria-label="Updates ({workAttention.updates.length})">
+    <h3>Updates</h3>
+    {#if notifications.error}
+      <LoadState variant="compact" what="work updates" error={notifications.error} empty={workAttention.updates.length === 0} onretry={() => void notifications.load()} />
+    {/if}
+    {#if busy}<p use:announceShown={'Marking as read…'}>Marking as read…</p>{/if}
+    {#if failed && !retry}<p class="failure" use:announceShown={failed}>{failed}</p>{/if}
+    {#each workAttention.updates.slice(0, expanded ? undefined : 5) as row (row.revision)}
+      <HomeRow
+        icon={LOOK[row.label].icon}
+        tone={LOOK[row.label].tone}
+        says={row.label}
+        title={row.notice.title}
+        detail={said(row)}
+        when={`, ${clockOrAge(row.notice.created_at, nowMinute(), rel)}`}
+        onclick={() => notifications.runAction(row.notice)}
+      >
+        {#snippet actions()}
+          <button type="button" class="btn small ghost" disabled={!!busy} title="Snooze 15 min" aria-label={'Snooze ' + row.notice.title + ' for 15 minutes'}
+            onclick={() => snooze(row)}>Snooze</button>
+          {#if retry === row.revision}
+            <LoadState variant="compact" what="notification status" errorTitle="Action didn’t complete"
+              error={failed} empty onretry={() => read(row)} />
+          {:else}
+            <button type="button" class="btn small ghost" disabled={!!busy} onclick={() => read(row)}>Mark read</button>
+          {/if}
+          <button type="button" class="btn small" aria-label={'Open ' + row.notice.title} onclick={() => notifications.runAction(row.notice)}>Open</button>
+        {/snippet}
+      </HomeRow>
+    {/each}
+    {#if workAttention.updates.length > 5}
+      <button type="button" class="more" aria-expanded={expanded} onclick={() => expanded = !expanded}>
+        {expanded ? 'Show less' : workAttention.updates.length - 5 + ' more'}
+      </button>
+    {/if}
   </section>
 {/if}
 
 <style>
-  h3 { font-size: var(--fs-m); margin: 0; margin-block-end: var(--sp-3); }
-  .updates { padding: var(--sp-3); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); }
-  .update, .options { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
-  .update { padding: var(--sp-2); }
-  .options { margin-inline-start: auto; }
-  .open-update {
-    text-align: start; display: flex; flex-direction: column; flex: 1 1 180px; min-inline-size: 0; gap: var(--sp-2);
-    background: transparent; color: var(--text); border: 0; padding: var(--sp-2); border-radius: var(--radius-s); cursor: pointer;
-  }
-  .open-update:hover { background: var(--hover); }
-  .open-update:focus-visible { outline: 2px solid var(--accent-text); }
-  .open-update span, p { color: var(--text-dim); font-size: var(--fs-s); }
-  .open-update strong { max-inline-size: 100%; font-weight: 600; }
+  .updates { margin-block-start: var(--sp-8); }
+  h3 { margin: 0; font-size: var(--fs-m); font-weight: 600; color: var(--text); }
+  p { margin: 0; padding-block: var(--sp-3); font-size: var(--fs-s); color: var(--text-dim); }
   .failure { color: var(--danger); }
+  .more { padding: var(--sp-4) 0; border: 0; background: none; color: var(--accent-text); font: inherit; font-size: var(--fs-s); cursor: pointer; }
   @media (max-width: 640px), (pointer: coarse) {
-    button { min-block-size: 44px; }
+    .more { min-block-size: 44px; }
   }
 </style>

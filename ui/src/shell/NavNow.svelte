@@ -2,29 +2,37 @@
   // The Navigator's pinned "Now" block: up to three things waiting on the
   // person — MCP approvals, sessions / threads asking — from the Triage Bar's
   // own list (shell/triage.svelte.ts), each one a jump. The head counts them
-  // and what runs; when items wait on you it folds the block, and when only
+  // (the number Home shows, needsNow.ts) and what runs; when items wait on you it folds the block, and when only
   // background work is running it jumps straight to what is running.
-  import Icon from '../lib/components/Icon.svelte';
+  import Icon, { type IconName } from '../lib/components/Icon.svelte';
   import { ctxMenu, type MenuItem } from '../lib/contextmenu.svelte';
   import { lsGet, lsSet } from '../lib/storage';
   import { workingNow, workingPlaces } from '../lib/workingNow';
   import { router } from '../lib/router.svelte';
   import { ui } from '../lib/stores/ui.svelte';
+  import { needsNow } from './needsNow';
   import { triage } from './triage.svelte';
   import { approvalAsk, type TriageItem } from './triageModel';
 
   const LS_FOLD = 'otto_nav_now_folded';
   const MAX_ROWS = 3;
+  const SOURCE: Record<TriageItem['kind'], string> = { approval: 'MCP', thread: 'Threads', workflow: 'Workflows', session: 'Agents' };
+  const ICON: Record<TriageItem['kind'], IconName> = { approval: 'shield', thread: 'threads', workflow: 'split', session: 'terminal' };
 
   let folded = $state(lsGet(LS_FOLD) === '1');
-  const items = $derived(triage.items);
+  const needs = $derived(needsNow());
+  const items = $derived(needs.items);
+  const waits = $derived(needs.here + needs.elsewhere);
   const now = $derived(workingNow());
   const running = $derived(now.total);
-  const needsText = $derived(items.length === 1 ? '1 needs you' : `${items.length} need you`);
+  const hidden = $derived(Math.max(0, (needs.here || needs.elsewhere) - Math.min(items.length, MAX_ROWS)));
+  /** Beside rows of this workspace: how many wait in the others. */
+  const away = $derived(needs.here > 0 ? needs.elsewhere : 0);
+  const moreText = $derived([hidden ? `+${hidden} more` : '', away ? `${away} elsewhere` : ''].filter(Boolean).join(', '));
   triage.watchApprovals();
 
   function onHeadClick(e: MouseEvent): void {
-    if (items.length > 0) {
+    if (waits > 0) {
       folded = !folded;
       lsSet(LS_FOLD, folded ? '1' : '0');
       return;
@@ -57,43 +65,37 @@
     triage.show();
   }
   /** Lead with what is asked (the tool and its target), not the server. */
-  const label = (it: TriageItem): string => (it.approval ? approvalAsk(it.approval) : it.title);
-  const source = (it: TriageItem): string => (it.kind === 'approval' ? 'MCP' : it.kind === 'thread' ? 'Threads' : 'Agents');
+  /** Otto's own tools without their prefix: the row has little room. */
+  const label = (it: TriageItem): string => (it.approval ? approvalAsk(it.approval).replace(/^Approve otto\./, 'Approve ') : it.title);
 </script>
 
-{#if items.length > 0 || running > 0}
-  <section class="now" class:urgent={items.length > 0} aria-label="Now" data-testid="nav-now">
+{#if waits > 0 || running > 0}
+  <section class="now" aria-label="Now" data-testid="nav-now">
     <button
       type="button"
       class="now-h"
-      aria-expanded={items.length > 0 ? !folded : undefined}
+      aria-expanded={waits > 0 ? !folded : undefined}
       onclick={onHeadClick}
-      title={items.length > 0 ? (folded ? 'Show what needs you' : 'Hide what needs you') : 'Jump to running work'}
+      title={waits > 0 ? (folded ? 'Show what needs you' : 'Hide what needs you') : 'Jump to running work'}
     >
       <span class="now-t ssh-title">Now</span>
-      {#if items.length > 0}<span class="now-needs ellipsis num">{needsText}</span>{/if}
+      {#if waits > 0}<span class="now-needs ellipsis num">{needs.text}</span>{/if}
       <span class="now-grow"></span>
       {#if running > 0}<span class="now-sub now-run num"><span class="spinner nav-ring" aria-hidden="true"></span>{running} running</span>{/if}
-      {#if items.length > 0}
-        <Icon name={folded ? 'chevronRight' : 'chevronDown'} size={12} />
-      {:else}
-        <Icon name="chevronRight" size={12} />
-      {/if}
+      <Icon name={waits > 0 && !folded ? 'chevronDown' : 'chevronRight'} size={12} />
     </button>
-    {#if items.length > 0 && !folded}
+    {#if waits > 0 && !folded}
       {#each items.slice(0, MAX_ROWS) as it (it.id)}
         <button type="button" class="now-row" onclick={() => jump(it)} title={`${label(it)} · ${it.title} · ${it.detail} · ${it.workspaceName}`} data-testid="nav-now-row">
-          <span class="now-g" aria-hidden="true">
-            <Icon name={it.kind === 'approval' ? 'shield' : 'hand'} size={12} />
-          </span>
+          <span class="now-g" aria-hidden="true"><Icon name={ICON[it.kind]} size={14} /></span>
           <span class="sr-only">{it.kind === 'approval' ? 'Approval: ' : 'Waiting on you: '}</span>
           <span class="now-title ellipsis">{label(it)}</span>
-          <span class="now-src">{source(it)}</span>
+          <span class="now-src">{SOURCE[it.kind]}</span>
         </button>
       {/each}
-      {#if items.length > MAX_ROWS}
+      {#if moreText}
         <button type="button" class="now-more" onclick={openTriage} aria-keyshortcuts="Meta+Shift+A" title="Open the Triage bar">
-          +{items.length - MAX_ROWS} more<kbd>⌘⇧A</kbd>
+          <span class="ellipsis">{moreText}</span><kbd>⌘⇧A</kbd>
         </button>
       {/if}
     {/if}
@@ -101,18 +103,12 @@
 {/if}
 
 <style>
+  /* A section like the ones below it, not a box: the count and the icons carry
+     the colour of what waits. */
   .now {
-    margin-block: 0 8px;
+    margin-block: 0 4px;
     margin-inline: 8px;
-    padding-block: 4px;
-    border-radius: var(--radius-l);
-    background: color-mix(in srgb, var(--surface) 55%, transparent);
-    box-shadow: 0 0 0 0.5px var(--separator);
     flex-shrink: 0;
-  }
-  .now.urgent {
-    background: var(--warning-soft);
-    box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--warning) 30%, transparent);
   }
   .now-h,
   .now-row,
@@ -132,9 +128,9 @@
      running counter. */
   .now-h {
     white-space: nowrap;
-    block-size: 28px;
-    padding-inline: 8px 6px;
-    border-radius: var(--radius-m);
+    block-size: 26px;
+    padding-inline: 8px;
+    border-radius: var(--radius-s);
     color: var(--text-dim);
   }
   .now-t,
@@ -160,12 +156,10 @@
     flex: 1;
   }
   .now-row {
-    gap: 8px;
-    block-size: 30px;
-    margin-inline: 4px;
-    padding-inline: 6px;
-    inline-size: calc(100% - 8px);
-    border-radius: var(--radius-m);
+    gap: 10px;
+    block-size: 26px;
+    padding-inline: 10px 8px;
+    border-radius: var(--radius-s);
     font-size: var(--fs-s);
   }
   .now-h:hover,
@@ -179,35 +173,26 @@
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
   }
-  /* The waiting glyph: a filled warning disc with a crisp icon knocked out. */
+  /* As wide as a page's icon below, so the titles stand in one line. */
   .now-g {
     display: grid;
     place-items: center;
+    inline-size: 16px;
     flex-shrink: 0;
-    inline-size: 18px;
-    block-size: 18px;
-    border-radius: 50%;
-    background: var(--badge-solid-needs);
-    color: var(--badge-solid-text);
+    color: var(--badge-needs-text);
   }
-  .now-title {
-    flex: 1;
-    font-weight: 500;
-  }
+  .now-title { flex: 1; }
   .now-src {
     flex-shrink: 0;
     font-size: var(--fs-xs);
     color: var(--text-dim);
   }
   .now-more {
-    block-size: 26px;
-    margin-inline: 4px;
-    padding-inline: 6px;
-    inline-size: calc(100% - 8px);
-    border-radius: var(--radius-m);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    color: var(--accent-text);
+    block-size: 24px;
+    padding-inline: 36px 8px; /* under the titles */
+    border-radius: var(--radius-s);
+    font-size: var(--fs-s);
+    color: var(--text-dim);
   }
   .now-more kbd {
     margin-inline-start: auto;

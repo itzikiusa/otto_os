@@ -1,6 +1,7 @@
 <script lang="ts">
   // The WIP panel's per-file diff (WipPanel): beside the file list when the
-  // pane is wide, under it when narrow (WipPanel's container query).
+  // pane is wide, under it when narrow (WipPanel's container query). One slim
+  // header names the file; what is used now and then is in its ⋯.
   import type { ComponentProps } from 'svelte';
   import { formatNumber } from '../../../lib/intlCache';
   import { on } from 'svelte/events';
@@ -17,6 +18,10 @@
   import { api } from '../../../lib/api/client';
   import { diffFile, diffSource } from '../../../lib/agentHandoff';
   import { localWs } from '../../../lib/diff/diff-load';
+  import { ctxMenu } from '../../../lib/contextmenu.svelte';
+  import { findInPage } from '../../../lib/findinpage.svelte';
+  import { git } from '../../../lib/stores/git.svelte';
+  import { buildIdeRoute } from '../gitQuickJump';
 
   interface Props {
     review?: ComponentProps<typeof WipReviewBar>;
@@ -59,6 +64,25 @@
       signal => api.get<DiffResp>(url, signal, { noDedupe: true })));
   }
 
+  /** One file: the header above speaks for it. An untracked folder keeps the viewer's own toolbar. */
+  const single = $derived(diff?.files.length === 1 && !summaryOnly);
+  let viewer = $state<ReturnType<typeof DiffViewer>>();
+  const tools = $derived(single ? viewer?.tools() : undefined);
+  function more(e: MouseEvent): void {
+    const repoPath = git.allRepos.find((r) => r.id === repoId)?.path ?? git.repos.find((r) => r.id === repoId)?.path;
+    const line = diff?.files[0]?.hunks[0]?.lines.find((l) => l.new_line != null)?.new_line;
+    ctxMenu.showAt(e.currentTarget as HTMLElement, [
+      ...(tools ? [
+        { label: 'Find in diff', icon: 'search' as const, hint: '⌘F', action: () => findInPage.show() },
+        ...tools.items(buildIdeRoute(repoPath, path, line)),
+        { separator: true },
+      ] : []),
+      ...(onpickhunks && !summaryOnly ? [{ label: 'Pick hunks', title: 'Choose individual hunks to commit instead of including every file', action: onpickhunks }] : []),
+      ...(shareable ? [{ label: 'Prepare this diff for an agent', icon: 'send' as const, action: () => void prepareDiff() }] : []),
+      { label: 'Close diff', icon: 'x' as const, action: closeDiff },
+    ], { align: 'end' });
+  }
+
   // Phone reading uses this same pane. Back returns to the initiating file
   // without dismissing Changes or clearing the draft under it.
   let reader: HTMLElement;
@@ -95,35 +119,27 @@
 
 <div class="wp-diff" {id} bind:this={reader} role="region" aria-label="Changes in {path}" tabindex="-1">
   {#if review}<WipReviewBar {...review} />{/if}
-  {#snippet toolbarLead()}
-    <div class="wp-diff-head" class:reading={viewport.navDrawer || reviewing}>
-      {#if both}
-        <div class="segmented wp-target" role="group" aria-label="Diff side">
-          <button class:active={!stagedView} aria-pressed={!stagedView} onclick={() => (stagedView = false)}>Unstaged</button>
-          <button class:active={stagedView} aria-pressed={stagedView} onclick={() => (stagedView = true)}>Staged</button>
-        </div>
-      {/if}
-      {#if shareable}
-        <button class="icon-btn" onclick={prepareDiff} title="Prepare this diff for an agent" aria-label="Prepare this diff for an agent"><Icon name="send" size={14} /></button>
-      {/if}
-      {#if onpickhunks && !summaryOnly}
-        <button type="button" class="btn small ghost" title="Choose individual hunks to commit instead of including every file" onclick={onpickhunks}>Pick hunks</button>
-      {/if}
-      {#if viewport.navDrawer || reviewing}
-        <button type="button" class="btn ghost small wp-close" onclick={closeDiff} aria-label="Close diff and return to files"><Icon name="chevronLeft" size={14} />Files</button>
-      {:else}
-        <button class="icon-btn wp-close" onclick={closeDiff} title="Close diff" aria-label="Close diff"><Icon name="x" size={14} /></button>
-      {/if}
-    </div>
-  {/snippet}
-  {#if !diff?.files.length || summaryOnly}
-    <div class="wp-diff-caption">
-      <Icon name="file" size={12} />
-      <span class="wp-diff-path" title={path} dir="ltr"><strong>{parts.name}</strong>{#if parts.dir}<span class="wp-diff-dir">{parts.dir}</span>{/if}</span>
-      <span class="grow"></span>
-      {@render toolbarLead()}
-    </div>
-  {/if}
+  <div class="wp-diff-bar">
+    {#if viewport.navDrawer || reviewing}
+      <button type="button" class="btn ghost small wp-close" onclick={closeDiff} aria-label="Close diff and return to files"><Icon name="chevronLeft" size={14} />Files</button>
+    {/if}
+    <span class="wp-diff-path mono" class:dfile-head={!!diff?.files.length && !summaryOnly} title={path} dir="ltr">
+      <span class="wp-diff-dir">{#if single && diff?.files[0].old_path}{diff.files[0].old_path} → {/if}{parts.dir ? `${parts.dir}/` : ''}</span><span class="wp-diff-name">{parts.name}</span>
+    </span>
+    {#if both}
+      <div class="segmented wp-diff-side" role="group" aria-label="Diff side">
+        <button class:active={!stagedView} aria-pressed={!stagedView} onclick={() => (stagedView = false)}>Unstaged</button>
+        <button class:active={stagedView} aria-pressed={stagedView} onclick={() => (stagedView = true)}>Staged</button>
+      </div>
+    {/if}
+    {#if tools && tools.split !== null}
+      <div class="segmented" role="group" aria-label="Diff layout">
+        <button class:active={!tools.split} aria-pressed={!tools.split} onclick={() => tools.setSplit(false)}>Unified</button>
+        <button class:active={tools.split} aria-pressed={tools.split} onclick={() => tools.setSplit(true)}>Side by side</button>
+      </div>
+    {/if}
+    <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="Diff options" title="Find, wrap, whitespace, history and more" onclick={more}><Icon name="more" size={16} /></button>
+  </div>
   {#if refreshError}
     <div class="wp-diff-stale" use:announceShown={{ text: `Couldn’t refresh this diff: ${refreshError}`, assertive: false }}>
       <Icon name="warning" size={12} />
@@ -148,7 +164,7 @@
         {/each}
       </section>
     {:else if diff && diff.files.length > 0}
-      <DiffViewer {toolbarLead} {diff} {repoId} {loadFile} {wip} canIgnoreWs stateKey="{repoId}:{stagedView ? 'staged' : 'worktree'}:{path}" />
+      <DiffViewer bind:this={viewer} bare={single} {diff} {repoId} {loadFile} {wip} canIgnoreWs stateKey="{repoId}:{stagedView ? 'staged' : 'worktree'}:{path}" />
     {:else if error}
       <LoadState variant="compact" what="this file’s diff" {error} empty {onretry} />
     {:else}
@@ -169,37 +185,26 @@
     flex-direction: column;
     border-block-start: 1px solid var(--border);
   }
-  .wp-diff-head,
-  .wp-diff-caption {
+  .wp-diff-bar {
+    container: wp-diff-bar / inline-size;
     display: flex;
     align-items: center;
-    gap: 6px;
-  }
-  .wp-diff-caption {
-    min-height: 36px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-block-size: 38px;
     padding-block: 4px;
-    padding-inline: 12px 8px;
-    background: var(--surface-2);
-    border-block-end: 1px solid var(--border);
-    flex-shrink: 0;
-    min-width: 0;
+    padding-inline: 14px 8px;
+    border-block-end: 1px solid var(--separator);
+    flex: none;
+    min-inline-size: 0;
   }
-  .wp-diff-caption > :global(svg) {
-    flex-shrink: 0;
-    color: var(--text-dim);
-  }
-  .wp-diff-path {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-    font-size: var(--fs-m);
-    unicode-bidi: isolate;
-  }
-  .wp-diff-path > strong { font-weight: 600; flex-shrink: 0; }
-  .wp-diff-dir { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-s); color: var(--text-dim); }
+  /* Give way first in the folder, so two files of one folder stay apart. */
+  .wp-diff-path { display: flex; flex: 1 1 120px; min-inline-size: 0; white-space: nowrap; font-size: var(--fs-s); }
+  .wp-diff-dir { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+  .wp-diff-name { flex: 0 0 auto; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .wp-diff-bar > .segmented { flex: none; }
+  /* Too narrow for one row: the side switch goes under the path, not ⋯. */
+  @container wp-diff-bar (max-width: 520px) { .wp-diff-side { order: 1; } }
   .wp-diff-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
   .wp-summary { padding: 14px; overflow-wrap: anywhere; font-size: var(--fs-s); line-height: 1.5; }
   .wp-summary strong { color: var(--text); }
@@ -207,26 +212,12 @@
   .wp-summary bdi { display: block; }
   .wp-diff-skel { padding: 10px; }
   .wp-diff-empty { padding: 8px 14px; font-size: var(--fs-s); color: var(--text-dim); }
-  .wp-target > button { height: 20px; padding: 0 6px; font-size: var(--fs-xs); }
   .wp-close { flex-shrink: 0; }
-  .wp-diff-head.reading { display: contents; }
-  .reading .wp-close { order: -1; }
-  /* Loaded files already have a filename and counts. Keep the controls in
-     their toolbar so the code starts one row higher. */
-  .wp-diff :global(.diff-toolbar) {
-    flex-wrap: wrap;
-    gap: 6px;
-    padding: 4px 8px;
-    background: var(--surface-2);
-    border-block-end: 1px solid var(--separator);
-  }
-  .wp-diff :global(.diff-toolbar > .grow),
-  .wp-diff :global(.diff-stats:empty) { display: none; }
-  .wp-diff :global(.toolbar-search-wrap) { flex: 1 1 120px; min-inline-size: 112px; }
-  .wp-diff :global(.toolbar-search) { inline-size: 100%; }
+  /* An untracked folder's own toolbar (its files can be searched and folded). */
+  .wp-diff :global(.diff-toolbar) { flex-wrap: wrap; gap: 6px; padding: 4px 8px; }
   @media (pointer: coarse) {
-    .wp-diff-head :global(button),
-    .wp-diff :global(.diff-toolbar .icon-btn) { min-block-size: 44px; min-inline-size: 44px; }
+    .wp-diff-bar { padding-inline-start: 8px; }
+    .wp-diff-bar > button, .wp-diff :global(.diff-toolbar .icon-btn) { min-block-size: 44px; min-inline-size: 44px; }
     .wp-diff :global(.toolbar-search) {
       block-size: 44px;
       font-size: 16px; /* ui-guards: allow — avoid focus zoom on iOS */

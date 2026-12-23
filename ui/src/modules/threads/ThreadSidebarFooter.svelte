@@ -3,7 +3,7 @@
   // (decision 13; an element-less footer is hidden, app.css): the usage meter
   // while there are numbers for the focused thread's agent, or "Back" while a
   // stage view (Pull requests) is open. Usage, Settings, Pull requests and
-  // Refresh live in the pane's ⋯.
+  // Refresh end the filter menu (ThreadProjectFilter); a phone has them in ⋯.
   import Icon from '../../lib/components/Icon.svelte';
   import { UsageMeterView } from './threadLazy.svelte';
   import { threadsChrome } from './threadsChrome.svelte';

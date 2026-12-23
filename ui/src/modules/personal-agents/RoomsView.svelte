@@ -266,7 +266,7 @@
           onclick={() => open(r.room.id)}
         >
           <!-- When it was last active, as a live <time> with the full date on hover. -->
-          {#snippet trailing()}{#if r.last_message_at}<RelTime iso={r.last_message_at} />{/if}{/snippet}
+          {#snippet trailing()}{#if r.last_message_at}<RelTime long iso={r.last_message_at} />{/if}{/snippet}
         </SideRow>
       {/each}
     </ListPane>
@@ -370,7 +370,7 @@
                 <div class="msg-head">
                   <strong>{authorName(m)}</strong>
                   {#if agentMsg}<AgentChip />{/if}
-                  <span class="meta"><RelTime iso={m.created_at} /></span>
+                  <span class="meta"><RelTime long iso={m.created_at} /></span>
                 </div>
                 <p class="msg-text">{m.text}</p>
               </div>

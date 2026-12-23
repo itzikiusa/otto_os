@@ -63,17 +63,15 @@ export async function checkToolbars(page: Page) {
   });
   for (const route of ['agents', 'threads', 'connections', 'usage', 'settings/providers', 'git/rep_otto/history']) {
     // Change the search part too, so navigation cannot sample the previous
-    // header during a hash-only route switch. Agents uses its list header
-    // directly on tablet and desktop.
+    // header during a hash-only route switch. On tablet and desktop
+    // Agents' list starts with its search row.
     await page.goto('/?toolbar=' + encodeURIComponent(route) + '#/' + route);
     const header = page.locator(route === 'agents'
-      ? '.agents-page .page-header-bar:visible, [data-testid=agents-inbox] .side-pane-head:visible'
+      ? '.agents-page .page-header-bar:visible, [data-testid=agents-inbox] .side-pane-search:visible'
       : '.page-header-bar:visible').first();
     await expect(header).toBeVisible();
     if (route.startsWith('git/')) {
       await expect(page.locator('.wip-row')).toBeVisible();
-      const close = page.getByRole('button', { name: 'Close Changes', exact: true });
-      if (await close.isVisible()) await close.click();
     }
     await recordTask(page, 'Toolbar ' + route, { completed: true }, header.locator('button:enabled:visible'), true);
   }

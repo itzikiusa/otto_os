@@ -110,7 +110,7 @@ test.describe('connections list — responsive', () => {
     await gotoPage(page);
     await expect(row(page, 'prod-web-bastion')).toContainText('SSH');
     await expect(row(page, 'prod-web-bastion')).toContainText('Production');
-    await expect(row(page, 'prod-web-bastion')).toContainText('Not checked');
+    await expect(row(page, 'prod-web-bastion')).toContainText('Never used');
     await expect(row(page, 'ungrouped-host')).toBeVisible();
     await expect(row(page, 'my-custom-cli')).toContainText('read-only');
     // Under its section's heading a row does not repeat the section's name.
@@ -143,6 +143,28 @@ test.describe('connections list — responsive', () => {
         .map((el) => (el.getAttribute('aria-label') ?? el.textContent ?? el.tagName).trim().slice(0, 30)),
     );
     expect(small).toEqual([]);
+    // Smaller text would make iOS zoom in on focus.
+    await expect(page.getByRole('combobox', { name: 'Search connections' })).toHaveCSS('font-size', '16px');
+  });
+
+  test('a phone row keeps Open level with its actions and the environment in its text', async ({ page }, info) => {
+    test.skip(!/iphone-portrait|android/.test(info.project.name), 'narrow phone projects');
+    await gotoPage(page);
+    const r = row(page, 'prod-web-bastion');
+    const box = async (sel: string) => (await r.locator(sel).first().boundingBox())!;
+    const [open, menu, details, env, status] = [await box('.row-open'), await box('.row-menu'), await box('.details'), await box('.env-badge'), await box('.tr-status')];
+    const middle = (b: typeof open) => b.y + b.height / 2;
+    expect(Math.abs(middle(open) - middle(menu)), 'Open is level with ⋯').toBeLessThanOrEqual(2);
+    expect(Math.abs(middle(env) - middle(status)), 'the environment is on the status line').toBeLessThanOrEqual(3);
+    expect(env.x + env.width, 'the environment ends before Open').toBeLessThanOrEqual(open.x);
+    expect(details.x - (open.x + open.width), 'no gap after Open').toBeLessThanOrEqual(12);
+    await expect(r.locator('.quick')).toHaveCSS('opacity', '1');
+    // Beside a long status the environment takes its own line, never the place of Open or the text's.
+    await r.locator('.tr-status .ellipsis').first().evaluate((el) => { el.textContent = 'Last test failed: connection timed out'; });
+    const [longEnv, longStatus] = [await box('.env-badge'), await box('.tr-status')];
+    expect(longEnv.x + longEnv.width, 'the environment still ends before Open').toBeLessThanOrEqual((await box('.row-open')).x);
+    expect(longEnv.y, 'the environment is under the long status').toBeGreaterThanOrEqual(longStatus.y + longStatus.height);
+    expect(longStatus.height, 'the status keeps a readable width').toBeLessThanOrEqual(34);
   });
 
   test('phone flow: a row opens the workbench, a run puts the rows on screen, Tables is a sheet Back closes', async ({ page }, info) => {

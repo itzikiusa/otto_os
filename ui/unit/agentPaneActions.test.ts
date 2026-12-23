@@ -9,7 +9,7 @@ test('copy transcript uses the session selected before the exporter loads', asyn
   const copies: string[] = [];
   const s = componentFunctions(pane, ['sessionMenuItems'], {
     sessionId: 'a', session: { title: 'alpha' }, headEl: null, paneTier: () => '', tierAtMost: () => false,
-    viewport: {}, view: 'chat', readOnly: true, isAgent: true, showClose: false, onunpin: null,
+    viewport: {}, view: 'chat', readOnly: true, isAgent: true, showClose: false, canEnd: false, onunpin: null, quiet: false,
     detailItems: () => [], popoutItems: () => [],
   }, { './conversation/exportMarkdown': {
     copySessionTranscriptMarkdown(id: string, opts: { title: string }) { copies.push(id + '/' + opts.title); },

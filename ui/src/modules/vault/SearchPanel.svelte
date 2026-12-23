@@ -1,34 +1,25 @@
 <script lang="ts">
   import { isImeComposing } from '../../lib/safeNum';
-  import { safeJsonParse } from '../../lib/safeJson';
-  // The Vault's Search view — a ListPane (design.md §3): the query is its
+  // Find results kept as a list — a ListPane (design.md §3): the query is its
   // search row, the predicate chips its filter row, hits its rows. FTS5 with
   // `tag:` / `path:` / `type:` operators; snippets come highlighted with ‹›
   // markers from bm25.
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import type { Snippet } from 'svelte';
   import ListPane from '../../lib/components/side/ListPane.svelte';
   import type { IconName } from '../../lib/components/Icon.svelte';
   import type { VaultSearchHit } from '../../lib/api/types';
   import { vault } from './vault.svelte';
-  import { extractSearchMatchText, wrapExactPhraseQuery } from './vaultNavigation';
-  import { escapeHtml } from '../../lib/html';
+  import { extractSearchMatchText } from './vaultNavigation';
+  import { clearRecentSearches, loadRecentSearches, recordRecentSearch } from './recentSearches';
+  import SearchFilters from './SearchFilters.svelte';
+  import { renderSnippet } from './searchSnippet';
   import Badge from '../../lib/components/Badge.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
-  import { lsGet, lsSet } from '../../lib/storage';
   import { plural } from '../../lib/plural';
   import { searchIndexNotice } from './searchIndex';
-  import {
-    AUDIT_PREDICATES,
-    PREFIX_OPERATORS,
-    activePredicates,
-    clearPredicates,
-    hasPredicate,
-    insertOperatorPrefix,
-    togglePredicate,
-  } from './searchPredicates';
 
   interface Props {
     views: Snippet;
@@ -73,30 +64,13 @@
     searchCtl?.abort();
   });
 
-  const RECENT_KEY = 'otto.vault.recentSearches';
-  function loadRecentSearches(): string[] {
-    try {
-      const parsed = safeJsonParse<unknown>(lsGet(RECENT_KEY), []);
-      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 8) : [];
-    } catch { return []; }
-  }
   let recentSearches = $state<string[]>(loadRecentSearches());
-  function recordRecentSearch(q: string): void {
-    const trimmed = q.trim();
-    if (!trimmed) return;
-    recentSearches = [trimmed, ...recentSearches.filter((x) => x !== trimmed)].slice(0, 8);
-    lsSet(RECENT_KEY, JSON.stringify(recentSearches));
-  }
-  function clearRecentSearches(): void {
-    recentSearches = [];
-    lsSet(RECENT_KEY, '[]');
-  }
 
   function runSearchNow(record = false): void {
     if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
     searchCtl?.abort();
     searchCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    if (record && vault.searchQuery.trim()) recordRecentSearch(vault.searchQuery);
+    if (record) recentSearches = recordRecentSearch(recentSearches, vault.searchQuery);
     void vault.runSearch(searchCtl?.signal);
   }
 
@@ -112,7 +86,7 @@
   function openHit(h: VaultSearchHit, newTab = false): void {
     if (resultsStale) return;
     const q = vault.searchedQuery || vault.searchQuery;
-    if (q.trim()) recordRecentSearch(q);
+    recentSearches = recordRecentSearch(recentSearches, q);
     const matchText = extractSearchMatchText(h.snippet, q);
     onpick();
     void vault.open(h.path, { newTab, matchText: matchText || undefined });
@@ -143,41 +117,13 @@
     }
   }
 
-  const activeCount = $derived(activePredicates(vault.searchQuery).length);
-
-  function onTogglePredicate(token: string, exclusivePrefix?: string): void {
-    vault.searchQuery = togglePredicate(vault.searchQuery, token, exclusivePrefix);
-    runSearchNow();
-  }
-
-  function onInsertPrefix(prefix: string): void {
-    vault.searchQuery = insertOperatorPrefix(vault.searchQuery, prefix);
+  /** A filter chip rewrote the query: run it, or let the person finish it. */
+  async function applyFilter(query: string, caret?: number): Promise<void> {
+    vault.searchQuery = query;
+    if (caret === undefined) return runSearchNow();
+    await tick();
     input?.focus();
-    const len = vault.searchQuery.length;
-    input?.setSelectionRange?.(len, len);
-  }
-
-  function onClearPredicates(): void {
-    vault.searchQuery = clearPredicates(vault.searchQuery);
-    runSearchNow();
-  }
-
-  function onInsertExactPhrase(): void {
-    const res = wrapExactPhraseQuery(vault.searchQuery);
-    vault.searchQuery = res.next;
-    if (res.cursorOffset !== undefined) {
-      input?.focus();
-      input?.setSelectionRange?.(res.cursorOffset, res.cursorOffset);
-    } else {
-      runSearchNow();
-    }
-  }
-
-  function renderSnippet(s: string): string {
-    // Server marks matches with ‹ › — escape everything else. Only a
-    // balanced ‹…› pair (no nested ‹) becomes a <mark>: a stray literal ‹ or
-    // › in the note stays text instead of opening/closing tags (S18-26).
-    return escapeHtml(s).replace(/‹([^‹›]*)›/g, '<mark>$1</mark>');
+    input?.setSelectionRange?.(caret, caret);
   }
 
   const hitsVisible = $derived(!vault.searchError && vault.searchHits.length > 0 && Boolean(vault.searchQuery.trim()));
@@ -207,41 +153,7 @@
     />
   {/snippet}
   {#snippet filterRow()}
-    <div class="predicates" role="group" aria-label="Search filters" data-testid="vault-search-predicates">
-      {#each AUDIT_PREDICATES as p (p.id)}
-        {@const on = hasPredicate(vault.searchQuery, p.token)}
-        <button
-          type="button"
-          class="chip"
-          aria-pressed={on}
-          title={p.title}
-          data-testid="vault-pred-{p.id}"
-          onclick={() => onTogglePredicate(p.token, p.exclusivePrefix)}
-        >{p.label}</button>
-      {/each}
-      {#each PREFIX_OPERATORS as op (op.id)}
-        <button
-          type="button"
-          class="chip"
-          title={op.title}
-          onclick={() => onInsertPrefix(op.prefix)}
-        >{op.label}</button>
-      {/each}
-      <button
-        type="button"
-        class="chip"
-        title="Wrap in quotes for exact phrase search"
-        onclick={onInsertExactPhrase}
-      >"Exact phrase"</button>
-      {#if activeCount > 0}
-        <button
-          type="button"
-          class="btn small ghost"
-          title="Clear structured filters"
-          onclick={onClearPredicates}
-        >Clear</button>
-      {/if}
-    </div>
+    <SearchFilters query={vault.searchQuery} onchange={(q, caret) => void applyFilter(q, caret)} />
   {/snippet}
   <div role="tabpanel" id="vault-left-panel-search" aria-labelledby="vault-left-tab-search">
   <span class="sr-only" role="status">{hitsVisible ? summary : ''}</span>
@@ -259,7 +171,7 @@
     <div class="recent-wrap">
       <div class="recent-head">
         <span>Recent searches</span>
-        <button type="button" class="recent-clear" onclick={clearRecentSearches}>Clear</button>
+        <button type="button" class="recent-clear" onclick={() => (recentSearches = clearRecentSearches())}>Clear</button>
       </div>
       <div class="recent-list">
         {#each recentSearches as rq (rq)}
@@ -325,11 +237,6 @@
     flex: none;
     margin-block-start: 2px;
     color: var(--info);
-  }
-  .predicates {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
   }
   .recent-action { min-inline-size: 0; padding: 0; border: 0; background: none; cursor: pointer; }
   .recent-action:hover { filter: brightness(1.08); }

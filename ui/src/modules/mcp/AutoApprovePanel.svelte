@@ -18,7 +18,6 @@
   import { slackBotTool } from '../../lib/mcpApprovals';
   import AutoApproveForm from './AutoApproveForm.svelte';
   import { tick } from 'svelte';
-  import { viewport } from '../../lib/stores/viewport.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
 
   interface Props {
@@ -53,7 +52,7 @@
   const asYouRule = (tool: string): boolean =>
     rules.some((r) => r.enabled && r.target === tool && !!r.args_match?.slack_member_id && r.created_by === auth.me?.id);
   const activeCount = $derived(rules.filter((r) => r.enabled).length);
-  const open = $derived(expanded ?? (!!loadError || (!viewport.isPhone && rules.length < 4)));
+  const open = $derived(expanded ?? true);
 
   export async function reveal(id: string): Promise<void> {
     expanded = true;

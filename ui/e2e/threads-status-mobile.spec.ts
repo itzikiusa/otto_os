@@ -38,10 +38,10 @@ test('phone rows: two lines, ≥ 44 px, the state in words, one tap target; Next
   await page.waitForFunction(() => typeof (window as unknown as { __mockRuntime?: { seed?: unknown } }).__mockRuntime?.seed === 'function');
   await page.evaluate((t) => {
     const m = (window as unknown as { __mockRuntime: { seed: (r: Record<string, unknown>) => string } }).__mockRuntime;
-    m.seed({ id: 'rt_wait', title: 'Approve the database migration before it runs', provider: 'codex', status: 'awaiting_permission', last_active_at: t[0] });
-    m.seed({ id: 'rt_work', title: 'Refactor the payments webhook', status: 'working', last_active_at: t[1] });
-    m.seed({ id: 'rt_fail', title: 'Summarise the release notes', status: 'idle', last_turn_status: 'failed', last_error_class: 'usage_limit', last_active_at: t[2] });
-    m.seed({ id: 'rt_done', title: 'Clean the build directory', status: 'idle', last_turn_status: 'completed', last_active_at: t[3] });
+    m.seed({ id: 'rt_wait', title: 'Approve the database migration before it runs', provider: 'codex', status: 'awaiting_permission', created_at: t[3], last_active_at: t[0] });
+    m.seed({ id: 'rt_work', title: 'Refactor the payments webhook', status: 'working', created_at: t[1], last_active_at: t[1] });
+    m.seed({ id: 'rt_fail', title: 'Summarise the release notes', status: 'idle', last_turn_status: 'failed', last_error_class: 'usage_limit', created_at: t[2], last_active_at: t[2] });
+    m.seed({ id: 'rt_done', title: 'Clean the build directory', status: 'idle', last_turn_status: 'completed', created_at: t[0], last_active_at: t[3] });
     location.hash = '#/threads/rt_done';
   }, [T(1), T(20), T(10), T(30)]);
   await expect(page.getByTestId('runtime-thread-rt_done')).toBeVisible({ timeout: 15_000 });
@@ -56,14 +56,14 @@ test('phone rows: two lines, ≥ 44 px, the state in words, one tap target; Next
     await expect(side.getByTestId(`thread-row-${id}`).locator('.tr-actions')).toBeHidden();
     await expect(side.getByTestId(`thread-status-${id}`)).toBeVisible();
   }
-  await expect(side.getByTestId('thread-status-rt_wait')).toHaveText('Approval');
+  await expect(side.getByTestId('thread-status-rt_wait')).toHaveText('Needs you');
   await expect(side.getByTestId('thread-status-rt_work')).toHaveText(/^Working/);
   await expect(side.getByTestId('thread-status-rt_fail')).toHaveText('Limited');
-  await expect(side.getByTestId('thread-status-rt_done')).not.toHaveText(/Idle/);
-  // Working has its own top fold. The waiting thread ranks first in the remaining inbox.
-  await expect(side.getByTestId('threads-working-list').getByTestId('thread-row-rt_work')).toBeVisible();
-  await expect(side.locator('[data-testid^="thread-row-"]:not([data-testid="threads-working-list"] *)').first())
-    .toHaveAttribute('data-testid', 'thread-row-rt_wait');
+  await expect(side.getByTestId('thread-status-rt_done')).toHaveText('Idle');
+  await expect(side.getByTestId('thread-row-rt_done').locator('.tr-detail')).toHaveText(/^finished /); // never a bare Idle
+  // Newest first by when each was started: working or waiting moves none.
+  const order = await side.getByTestId('threads-active-list').locator('[data-testid^="thread-row-"]').evaluateAll((els) => els.map((e) => e.getAttribute('data-testid')));
+  expect(order).toEqual(['rt_wait', 'rt_work', 'rt_fail', 'rt_done'].map((id) => `thread-row-${id}`));
   await expectNoHorizontalOverflow(page);
   await shot(page, 'list', ti.project.name);
 

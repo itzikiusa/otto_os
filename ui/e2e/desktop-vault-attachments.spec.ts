@@ -141,9 +141,10 @@ test('⋯ → Rebuild search index confirms, rebuilds, and search still answers'
   await page.getByRole('menuitem', { name: 'Rebuild search index' }).click();
   await page.getByRole('dialog', { name: 'Rebuild search index?' }).getByRole('button', { name: 'Rebuild', exact: true }).click();
   await expect(page.getByText('Rebuilding the search index', { exact: true })).toBeVisible();
-  await page.getByRole('tablist', { name: 'Vault views' }).getByRole('tab', { name: 'Search' }).click();
-  const query = page.getByRole('combobox', { name: 'Search this vault' });
-  await query.fill('charging customer');
-  await query.press('Enter');
+  await page.getByRole('button', { name: 'Find a note or search text' }).click();
+  const find = page.getByRole('dialog', { name: 'Find a note or search text' });
+  await find.getByRole('combobox').fill('charging customer');
+  await find.getByRole('button', { name: 'Keep as a list' }).click();
+  await expect(page.getByRole('combobox', { name: 'Search this vault' })).toHaveValue('charging customer');
   await expect(page.locator('.hit .t', { hasText: 'Orders API' })).toBeVisible({ timeout: 15_000 });
 });

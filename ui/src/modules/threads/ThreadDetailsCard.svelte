@@ -7,39 +7,33 @@
 </script>
 
 <script lang="ts">
-  // Thread details: ONE card for a thread's facts (T3 Code's details card) —
-  // the folder (Open in ▾), the branch ▾, the one git action the checkout is
-  // ready for (Commit → Push → Create PR → "PR #N", threadDetails.ts), Changes
-  // +N −M, then its subagents (threadSubagents.ts): the thread it works
-  // under, the ones running, the rest under Previous. It floats top-right of the conversation when there is room and
-  // heads the right panel otherwise (ThreadsPage / ThreadInspector). Every
-  // row is a door into an existing Otto surface (git store, the Git page's
-  // commit composer, the Create-PR sheet and push flow — both confirm where
-  // things go first —, the Changes and Pull request surfaces, the subagent's
-  // own thread).
+  // Thread details: ONE place for a thread's facts. In Threads it is the foot
+  // of the right panel (ThreadInspector): Folder (Open in ▾), Context and
+  // Subagents (threadSubagents.ts: the thread it works under, the ones
+  // running, the rest under Previous). The branch and the git action lead the
+  // page header; a phone or tablet header has no room, so the foot carries
+  // them there, with Changes. Agents' right panel shows the same facts as a
+  // card (`agents`). Every row is a door into an existing Otto surface.
   import { backgroundTasks } from './runtime/backgroundTasks';
   import { api, isAbortError } from '../../lib/api/client';
-  import type { DiffResp, Repo } from '../../lib/api/types';
+  import type { DiffResp } from '../../lib/api/types';
   import { copyWithToast } from '../../lib/clipboard';
   import Icon from '../../lib/components/Icon.svelte';
   import DetailsCard from '../../lib/components/DetailsCard.svelte';
   import ProviderIcon, { hasProviderIcon } from '../../lib/components/ProviderIcon.svelte';
-  import { router } from '../../lib/router.svelte';
-  import { toasts } from '../../lib/toast.svelte';
-  import { confirmer } from '../../lib/confirm.svelte';
-  import { ctxMenu, type MenuItem } from '../../lib/contextmenu.svelte';
+  import { ctxMenu } from '../../lib/contextmenu.svelte';
   import { git } from '../../lib/stores/git.svelte';
   import { now } from '../../lib/stores/now.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
   import { ws } from '../../lib/stores/workspace.svelte';
-  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import { sharedAgentTasks, taskElapsed } from './runtime/agentTasks';
   import { withSwarm } from './runtime/swarmTasks';
   import { loadSwarmRoster, swarmRoster } from './runtime/swarmRoster.svelte';
   import { mainViewKey, openChildThread } from './runtime/childNav';
   import { councilOf, linkedChildren } from './runtime/council';
   import { mapChildThreadSummaries } from './runtime/runtimeComposer';
+  import ThreadGitSteps from './ThreadGitSteps.svelte';
   import RuntimeTaskStop from './runtime/RuntimeTaskStop.svelte';
   import { asThreadSession, runtimeThreads } from './runtime/runtimeThreads.svelte';
   import { runtimeViews } from './runtime/runtimeView.svelte';
@@ -48,7 +42,7 @@
   import { mcpServerRows, mcpSummary } from './runtime/mcpServers';
   import { mcpServersSheet } from './runtime/mcpServersSheet.svelte';
   import { changeCount, changeNoun } from '../../lib/gitNextStep';
-  import { changeStats, gitAction, workingLineTotals } from './threadDetails';
+  import { changeStats, workingLineTotals } from './threadDetails';
   import { perfCount } from '../../lib/perfCount';
   import { anyThread } from './threadRelay';
   import { subagentSection, subagentTally, type ChildTone, type SubagentRow, type SubagentWord } from './runtime/childThreads';
@@ -56,30 +50,24 @@
   import { delegatedParentId } from './threadsHelpers';
   import { openBranchMenu, openOpenInMenu } from './threadGitMenus';
   import { threadsChrome } from './threadsChrome.svelte';
-  import { branchPrs as threadPrs } from '../../lib/stores/branchPrs.svelte';
-  import { compactPath, forgeLabel } from './threadsHelpers';
+  import { compactPath } from './threadsHelpers';
   import { threadRepos } from './threadRepos.svelte';
   import { threads } from './threadsStore.svelte';
-
-  // The Create-PR sheet (outward confirm lives there) loads on first open, not with the page.
-  const CreatePrLazy = lazyComponent(() => import('../git/CreatePr.svelte')); // ui-guards: allow — Threads reuses the one Create-PR sheet
 
   interface Props {
     cwd: string;
     /** The thread the card describes; null on the new-thread stage. */
     threadId?: string | null;
-    /** Floating beside the conversation (shadowed, dismissible) vs. flat heading the right panel. */
-    floating?: boolean;
-    /** Hides the floating card (remembered; ⋯ › View › Thread details brings it back). */
-    ondismiss?: () => void;
-    /** One summary row that opens on tap (a surface is open below it). */
+    /** One summary row that opens on tap (⋯ › View › Thread details). */
     summary?: boolean;
+    /** The panel's overview: the subagents are listed, not only counted. */
+    overview?: boolean;
     /** Heading the Agents right panel: facts only (the Git tab's commit card owns
      *  Commit → Push → PR), Changes opens that tab, a subagent opens as a pane
      *  here — never the Threads page's inspector. */
     agents?: boolean;
   }
-  let { cwd, threadId = null, floating = false, ondismiss, summary = false, agents = false }: Props = $props();
+  let { cwd, threadId = null, summary = false, overview = false, agents = false }: Props = $props();
   // A thread stopped on its provider's usage limit, and when it resumes (RuntimeUsageLimit).
   const limitRow = $derived.by(() => {
     const rt = threadId ? runtimeThreads.get(threadId) : null;
@@ -120,8 +108,6 @@
 
   let openInEl = $state<HTMLButtonElement | null>(null);
   let branchEl = $state<HTMLButtonElement | null>(null);
-  let gitMenuEl = $state<HTMLButtonElement | null>(null);
-  let prOpen = $state(false);
   let totals = $state<{ added: number; deleted: number } | null>(null);
 
   const homePath = $derived(ws.scratch?.root_path ?? null);
@@ -137,19 +123,6 @@
     const id = repo?.id;
     if (repo && branchEl) void openBranchMenu(branchEl, repo, () => repo?.id === id);
   }
-  const forge = $derived(forgeLabel(repo));
-  const pr = $derived(threadPrs.prFor(repo, branch));
-  const action = $derived(
-    gitAction({
-      changes: status?.changes.length ?? 0,
-      branch,
-      upstream: status?.upstream ?? null,
-      ahead: status?.ahead ?? 0,
-      remote: !!repo?.remote_url,
-      forge: !!forge,
-      prNumber: pr?.number ?? null,
-    }),
-  );
 
   $effect(() => {
     void git.loadAllRepos();
@@ -167,7 +140,7 @@
     const st = status;
     // Never show a previous checkout's totals while this read is pending.
     totals = null;
-    if (!id || st?.changes.length === 0) return;
+    if (!id || st?.changes.length === 0 || (!checkoutRows && !short)) return;
     void revision;
     const ctl = new AbortController();
     const timer = setTimeout(() => {
@@ -263,18 +236,23 @@
     return models ? `${head} · compared with ${models} ${models === 1 ? 'model' : 'models'}` : head;
   }
   let previousOpen = $state(false);
-  // A short screen (a phone on its side): heading the panel, the card is one
-  // summary row (folder · branch · changes) that opens on tap, so the
-  // surface below (Changes, a diff) keeps its height.
-  const short = $derived(!floating && (viewport.isShort || summary));
+  // A short screen (a phone on its side): one summary row (folder · branch ·
+  // changes) that opens on tap, so the view above keeps its height.
+  const short = $derived(viewport.isShort || summary);
+  /** Branch, git action and Changes: in the page header where it has room. */
+  const checkoutRows = $derived(agents || viewport.isPhone || viewport.isTablet || viewport.isShort);
+  /** Open or folded by hand; the overview starts open, a reading view folded. */
+  let subagentsChoice = $state<boolean | null>(null);
+  const subagentsOpen = $derived(agents || (subagentsChoice ?? overview));
   let expanded = $state(false);
   // Revealing a file or diff should leave room for the selected content.
   // Changes to a task's live progress must never collapse the card.
   $effect(() => {
-    if (!agents && !floating) {
+    if (!agents) {
       void threads.inspectorTab;
       void threadId;
       expanded = false;
+      subagentsChoice = null;
     }
   });
   const nowMs = $derived(subagents?.running.length ? now() : Date.now());
@@ -309,88 +287,19 @@
   const runningSubagent = $derived(subagents?.running.find(canOpenSubagent));
   function showRunning(e: MouseEvent): void {
     if (runningCount === 1 && runningSubagent) openSubagent(runningSubagent, e);
-    else expanded = true;
+    else {
+      expanded = true;
+      subagentsChoice = true;
+    }
   }
 
   // Compact past 10k (T3: "1m", not "1000k") so huge diffs keep the row calm.
   const fmt = (n: number): string => (n >= 10_000 ? COMPACT_FMT.format(n) : INT_FMT.format(n));
   const changeSummary = $derived(stats.clean ? 'No changes' : stats.lines ? `+${fmt(stats.lines.added)} −${fmt(stats.lines.deleted)}` : stats.fileLabel);
 
-  // A sheet that failed to load says so instead of silently not opening.
-  $effect(() => {
-    if (prOpen && CreatePrLazy.error) {
-      toasts.error('Couldn’t open Create PR', CreatePrLazy.error);
-      prOpen = false;
-      CreatePrLazy.retry();
-    }
-  });
-
-  // The commit sheet (Git's changes panel over the thread) loads on first open.
-  const CommitSheetLazy = lazyComponent(() => import('./ThreadCommitSheet.svelte'));
-  let commitOpen = $state(false);
-  $effect(() => {
-    if (commitOpen && CommitSheetLazy.error) {
-      toasts.error('Couldn’t open the commit sheet', CommitSheetLazy.error);
-      commitOpen = false;
-      CommitSheetLazy.retry();
-    }
-  });
-  function commit(_r: Repo): void {
-    commitOpen = true;
-  }
-
-  function runAction(): void {
-    if (!repo) return;
-    if (action.kind === 'commit') commit(repo);
-    else if (action.kind === 'push' || action.kind === 'publish') void pushBranch(repo);
-    else if (action.kind === 'create-pr') prOpen = true;
-    else if (action.kind === 'pr') threads.setInspectorTab('pr');
-  }
-
-  // The action's chevron: every git step, whatever the state; rows that can't
-  // apply are disabled and say why.
-  function openGitMenu(): void {
-    if (!gitMenuEl || !repo) return;
-    const r = repo;
-    const dirty = (status?.changes.length ?? 0) > 0;
-    const canPush = !!branch && !!r.remote_url && (!status?.upstream || (status?.ahead ?? 0) > 0);
-    const items: MenuItem[] = [
-      { label: 'Commit…', icon: 'commit', disabled: !dirty, title: dirty ? 'Review the changes and commit' : 'Nothing to commit', action: () => commit(r) },
-      {
-        label: status?.upstream ? 'Push…' : 'Publish branch…',
-        icon: 'arrowUp',
-        hint: status?.upstream && status.ahead ? `↑${status.ahead}` : undefined,
-        disabled: !canPush,
-        title: canPush ? undefined : !r.remote_url ? 'This repo has no remote' : branch ? 'Nothing to push' : 'Check out a branch first',
-        action: () => void pushBranch(r),
-      },
-      pr
-        ? { label: `View PR #${pr.number}`, icon: 'pr', action: () => threads.setInspectorTab('pr') }
-        : { label: 'Create PR…', icon: 'pr', disabled: !forge, title: forge ? undefined : 'This repo has no supported remote', action: () => (prOpen = true) },
-    ];
-    ctxMenu.showAt(gitMenuEl, items, { align: 'end' });
-  }
-
-  async function pushBranch(r: Repo): Promise<void> {
-    const st = git.statusById[r.id];
-    if (!st?.branch) return;
-    const dest = st.upstream ?? `origin/${st.branch}`;
-    const n = st.ahead ?? 0;
-    const ok = await confirmer.ask(
-      st.upstream
-        ? `Push ${n === 1 ? '1 commit' : `${n} commits`} on ${st.branch} to ${dest}${forge ? ` (${forge})` : ''}? Everyone with access to the remote can see them.`
-        : `Publish ${st.branch} to ${dest}${forge ? ` (${forge})` : ''}? Everyone with access to the remote can see it.`,
-      { title: st.upstream ? 'Push to remote' : 'Publish branch', confirmLabel: st.upstream ? 'Push' : 'Publish', danger: false },
-    );
-    if (!ok) return;
-    const { runPush } = await import('../git/pushFlow'); // ui-guards: allow — the Git page's one push flow (rejected-push handling)
-    await runPush(r.id, st, () => {});
-  }
-
-  const ACTION_ICON = { commit: 'commit', push: 'arrowUp', publish: 'arrowUp', 'create-pr': 'pr', pr: 'pr', none: 'pr' } as const;
 </script>
 
-<DetailsCard label="Thread details" {floating} testid="thread-details-card">
+<DetailsCard label="Thread details" foot={!agents} testid="thread-details-card">
   {#if short}
     <div class="dc-line">
     <button type="button" class="dc-row dc-grow dc-summary" aria-expanded={expanded} title={expanded ? 'Fold the thread details' : 'Show the thread details'} data-testid="details-summary" onclick={() => (expanded = !expanded)}>
@@ -409,8 +318,8 @@
   <div class="dc-group">
     <div class="dc-line">
       <div class="dc-row dc-grow dc-static" title={project} data-testid="details-folder">
-        <Icon name="folder" size={14} />
-        <span class="dc-label mono" dir="ltr">{compactPath(project, homePath)}</span>
+        {#if agents}<Icon name="folder" size={14} />{:else}<span class="dc-key">Folder</span>{/if}
+        <span class="dc-label mono" class:dc-val={!agents} dir="ltr">{compactPath(project, homePath)}</span>
       </div>
       {#if project}
         <button
@@ -432,16 +341,12 @@
         data-testid="details-open-in"
         onclick={() => openInEl && openOpenInMenu(openInEl, { cwd: project, repo, files: agents ? () => ui.openRight('files') : undefined })}
       >Open in<Icon name="chevronDown" size={12} /></button>
-      {#if ondismiss}
-        <button type="button" class="icon-btn dc-x" aria-label="Hide thread details" title="Hide thread details (⋯ › View brings them back)" data-testid="details-dismiss" onclick={ondismiss}>
-          <Icon name="x" size={12} />
-        </button>
-      {/if}
     </div>
   </div>
 
+  {#if checkoutRows || !repo || limitRow !== null}
   <div class="dc-group">
-    {#if repo}
+    {#if repo && checkoutRows}
       <div class="dc-line">
         <button bind:this={branchEl} type="button" class="dc-row dc-grow" aria-haspopup="menu" title="Switch branch: {branch ?? 'detached HEAD'}" data-testid="details-branch" onclick={openBranches}>
           <Icon name="branch" size={14} />
@@ -461,25 +366,7 @@
         <!-- The row's own ▾, in one column with Open in ▾ and Commit ▾; the row button is the one the keyboard reaches. -->
         <button type="button" class="icon-btn dc-more" tabindex="-1" aria-hidden="true" aria-label="Switch branch" title="Switch branch" onclick={openBranches}><Icon name="chevronDown" size={12} /></button>
       </div>
-      {#if action.kind !== 'none' && !agents}
-      <div class="dc-line">
-        <button
-          type="button"
-          class="dc-row dc-grow"
-          title={action.kind === 'create-pr' ? `Open a pull request on ${forge} — you review it before it is sent` : action.kind === 'push' || action.kind === 'publish' ? 'Asks where it goes first' : action.kind === 'commit' ? 'Open the commit composer in Git' : undefined}
-          data-testid="details-git-action"
-          data-kind={action.kind}
-          onpointerenter={() => action.kind === 'create-pr' && CreatePrLazy.prefetch()}
-          onclick={runAction}
-        >
-          <Icon name={ACTION_ICON[action.kind]} size={14} />
-          <span class="dc-label">{action.label}</span>
-        </button>
-        <button bind:this={gitMenuEl} type="button" class="icon-btn dc-more" aria-haspopup="menu" aria-label="Commit, push or open a pull request" title="Commit · Push · Pull request" data-testid="details-git-menu" onclick={openGitMenu}>
-          <Icon name="chevronDown" size={12} />
-        </button>
-      </div>
-      {/if}
+      {#if !agents}<ThreadGitSteps {repo} />{/if}
       <button type="button" class="dc-row" title="Review the working-tree changes" data-testid="details-changes" onclick={() => (agents ? ui.openRight('git') : threads.setInspectorTab('changes'))}>
         <Icon name="file" size={14} />
         <span class="dc-label">{stats.clean ? 'No changes' : 'Changes'}</span>
@@ -492,7 +379,7 @@
           </span>
         {/if}
       </button>
-    {:else}
+    {:else if !repo}
       <p class="dc-note">{!project ? 'Pick a project folder' : threadRepos.ottoFolder(project, workspaceId) ? 'Otto’s own folder for a run' : threadRepos.error(project, workspaceId) ? 'Couldn’t verify the checkout' : repoChecked ? 'Not a git repository' : 'Looking for a git repository…'}</p>
     {/if}
     {#if limitRow !== null}
@@ -502,17 +389,19 @@
         <span class="dc-stat dc-warn">{limitRow}</span>
       </div>
     {/if}
-    {#if ctxMeter}
+  </div>
+  {/if}
+  {#if ctxMeter}
+  <div class="dc-group">
       <!-- How full the agent's context is (runtime/contextMeter.ts). -->
       <button type="button" class="dc-row" aria-haspopup="menu" title="Context: {ctxMeter.text}{ctxCompact ? ` — click to compact (/${ctxCompact})` : ''}" data-testid="details-context" onclick={openContextMenu}>
-        <Icon name="gauge" size={14} />
-        <span class="dc-label">Context</span>
-        <span class="dc-stat mono" class:dc-warn={ctxMeter.tone === 'warning'} class:dc-danger={ctxMeter.tone === 'danger'} dir="ltr">{ctxMeter.pct} %</span>
+        {#if agents}<Icon name="gauge" size={14} /><span class="dc-label">Context</span>{:else}<span class="dc-key">Context</span><span class="dc-label"></span>{/if}
+        <span class="dc-stat mono" class:dc-warn={ctxMeter.tone === 'warning'} class:dc-danger={ctxMeter.tone === 'danger'} dir="ltr">{agents ? `${ctxMeter.pct} %` : `${ctxMeter.pct}% used`}</span>
       </button>
-    {/if}
   </div>
+  {/if}
 
-  {#if mcpLine && threadId}
+  {#if agents && mcpLine && threadId}
     {@const id = threadId}
     <div class="dc-group">
       <button type="button" class="dc-row" title="What this thread’s agent can use over MCP, and why a server is missing" data-testid="details-mcp" onclick={() => mcpServersSheet.open(id)}>
@@ -533,8 +422,15 @@
         </button>
       {/if}
       {#if s.running.length || s.previous.length}
-        <p class="dc-cap" data-testid="details-subagents-cap">{subagentsCap(s)}</p>
+        {#if agents}<p class="dc-cap" data-testid="details-subagents-cap">{subagentsCap(s)}</p>
+        {:else}
+          <button type="button" class="dc-row" aria-expanded={subagentsOpen} data-testid="details-subagents-cap" onclick={() => (subagentsChoice = !subagentsOpen)}>
+            <span class="dc-label">{subagentsCap(s)}</span>
+            <Icon name={subagentsOpen ? 'chevronDown' : 'chevronRight'} size={12} />
+          </button>
+        {/if}
       {/if}
+      {#if subagentsOpen}
       {#each s.running as r (r.id)}
         {@render subagent(r)}
       {/each}
@@ -549,6 +445,11 @@
           {/each}
         {/if}
       {/if}
+      {/if}
+    </div>
+  {:else if !agents && threadId}
+    <div class="dc-group">
+      <div class="dc-row dc-static" data-testid="details-no-subagents"><span class="dc-key">Subagents</span><span class="dc-label dc-val dc-dim">None</span></div>
     </div>
   {/if}
   {/if}
@@ -589,25 +490,6 @@
   </div>
 {/snippet}
 
-{#if commitOpen && repo && CommitSheetLazy.component}
-  {@const CommitSheet = CommitSheetLazy.component}
-  <CommitSheet {repo} onclose={() => (commitOpen = false)} />
-{/if}
-
-{#if prOpen && repo && CreatePrLazy.component}
-  {@const CreatePr = CreatePrLazy.component}
-  <CreatePr
-    repoId={repo.id}
-    initialSource={branch ?? undefined}
-    onclose={() => (prOpen = false)}
-    oncreated={(created) => {
-      prOpen = false;
-      threadPrs.forget(repo, branch);
-      router.go(`git/${encodeURIComponent(repo.id)}/pr/${created.number}`);
-    }}
-  />
-{/if}
-
 <style>
   .dc-running {
     flex: none;
@@ -628,6 +510,8 @@
   }
 
 
+  .dc-key { flex: none; color: var(--text-dim); }
+  .dc-val { text-align: end; }
   .dc-copy {
     flex: none;
     opacity: 0.6;

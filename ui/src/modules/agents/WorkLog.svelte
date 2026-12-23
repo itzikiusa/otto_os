@@ -196,7 +196,7 @@
         {/if}
         <button type="button" class="summary" bind:this={buttons[entry.s.id]} disabled={busy} onclick={() => view(entry.s.id)}>
           <span><strong dir="auto">{entry.s.title}</strong>
-            <span>{entry.row.workspace} · {entry.s.provider} · {rel(entry.s.last_active_at)}</span>
+            <span>{entry.row.workspace} · {entry.s.provider} · {rel(entry.s.last_active_at, { long: true })}</span>
             {#if entry.row.parentTitle}<span>Delegated by {entry.row.parentTitle}</span>{/if}
             {#if group}<span>{group}</span>{/if}
           </span>
@@ -217,7 +217,7 @@
     <p>{e.row.workspace} · {e.s.provider} · {workWord(e.state, e.row)} · {e.next}</p>
     {#if group}<p>{group}</p>{/if}
     <p>Last activity {when(e.s.last_active_at)}</p>
-    <p>{totals && totals.events > 0 && Number.isFinite(totals.cost_usd) ? 'Session cost ' + money.format(totals.cost_usd) + ' · Last 30 days · Read ' + rel(usageAt!) : 'Session cost unavailable'}</p>
+    <p>{totals && totals.events > 0 && Number.isFinite(totals.cost_usd) ? 'Session cost ' + money.format(totals.cost_usd) + ' · Last 30 days · Read ' + rel(usageAt!, { long: true }) : 'Session cost unavailable'}</p>
     <div class="actions">
       <button type="button" class="btn small" disabled={busy || e.row.stale || e.s.archived} onclick={() => onopen(e.s)}>Continue in session</button>
       {#if e.stop}

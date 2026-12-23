@@ -88,13 +88,13 @@ test('the agent widening its own mode never widens the thread', async ({ page },
     await expect(item).toHaveAttribute('aria-checked', 'true');
     await page.keyboard.press('Escape');
   };
-  await checked('Supervised');
+  await checked('Asks before acting');
   await say(thread, 'agent-mode accept-edits');
   // Wider than the thread's access: never silently — Otto keeps the thread on
-  // Supervised and says so in one line.
+  // Asks before acting and says so in one line.
   await idle(thread);
   await expect(thread.getByText(/switched itself to accept-edits · Otto kept this thread on approval-required/)).toBeVisible({ timeout: 20_000 });
-  await checked('Supervised');
+  await checked('Asks before acting');
 });
 
 test('url elicitation names the URL and opens it once chosen', async ({ page }, info) => {

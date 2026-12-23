@@ -153,10 +153,10 @@ test('work updates respect workspace, snooze one revision and retry a failed rea
   await page.route('**/notifications/read', route => ++attempts === 1
     ? route.fulfill({ status: 503, json: { message: 'Unavailable' } }) : route.fulfill({ json: { changed: 1 } }));
   await page.goto('/#/home');
-  const updates = page.getByRole('region', { name: 'Work updates (2)' });
+  const updates = page.getByRole('region', { name: 'Updates (2)' });
   await expect(updates).not.toContainText(other.title);
   await expect(updates).toContainText(failed.title);
-  await expect(page.getByText(/2 work updates/)).toBeVisible();
+  await expect(updates.getByRole('button', { name: 'Mark read' })).toHaveCount(2);
   await updates.getByRole('button', { name: /Snooze Waiting/ }).click();
   await expect(bell(page)).toHaveAccessibleName('Notifications, 2 unread');
   emit({ type: 'notification', notice: { ...blocked, created_at: new Date(Date.now() + 1_000).toISOString() } });

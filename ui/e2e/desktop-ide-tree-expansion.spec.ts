@@ -167,6 +167,7 @@ test.describe('Desktop IDE tree: folders stay as the person left them', () => {
   test('typing then clearing the filter', async ({ page }) => {
     await bootIde(page);
     await leaveTreeFolded(page);
+    await page.getByTestId('ide-tree-filter-btn').click();
     const filter = page.getByTestId('ide-tree-filter');
     await filter.fill('deep');
     await expect(row(page, 'a/a1/a1x/deep.ts')).toBeVisible();

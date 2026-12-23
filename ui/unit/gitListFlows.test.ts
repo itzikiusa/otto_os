@@ -37,9 +37,10 @@ async function list(name: string, expose: string) {
   const fixtures = {
     ...prefs, writePrefs: noop, ...query, ...checks, ...cache, latestOnly, mapLimit, loadErrorText: String, ApiError: Error, needsYou: () => false,
     viewport: { isPhone: true }, gitBridge: { stashCount: {} }, myGitHandles: { load: noop, handles: new Set() },
-    ListSelection: class { stop() {} prune() {} }, PrStatsLoader: class { dispose() {} },
+    ListSelection: class { stop() {} prune() {} }, PrStatsLoader: class { dispose() {} }, PrChecksQueue: class { kick() {} dispose() {} },
     usePageActive: () => () => true, pollWhileVisible: () => ({ stop: noop }), syncPollerWithPageActive: () => noop,
     window: { addEventListener: noop, removeEventListener: noop }, useSideLists: noop,
+    prWorkspace: { setOpenCount: noop },
   };
   const path = join(dir, name + '.ts');
   writeFileSync(path, `import { untrack } from 'svelte';

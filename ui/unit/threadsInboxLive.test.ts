@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deferred, loadSource } from './sourceHarness.ts';
+import * as sessionRow from '../src/lib/sessionRow.ts';
 
 function fixture() {
   let row!: (id: string, seq: number, status: string) => void;
@@ -13,6 +14,7 @@ function fixture() {
       return read.promise;
     } } },
     './runtime/runtimeThreads.svelte': { runtimeThreads: { onSequence: (fn: typeof row) => { row = fn; return () => {}; } } },
+    '../../lib/sessionRow': sessionRow,
     '../../lib/live': { onLive: () => () => {} },
     './runtime/mcpAsksStore.svelte': { mcpAsks: { hold: () => () => {}, waiting: () => mcp } },
   });
@@ -70,6 +72,26 @@ test('reconnect clears a stale approval without hiding MCP or replacing a newer 
   assert.deepEqual([...inboxLive.kindsOf('thread')], ['question']);
   inboxLive.fold({ session_id: 'thread', sequence: 14, type: 'turn.terminal' });
   assert.deepEqual([...inboxLive.kindsOf('thread')], []);
+  stop();
+});
+
+test('a waiting thread’s request and a working one’s step come from the same events', async () => {
+  const { inboxLive, reads, stop } = fixture();
+  reads[0].resolve({ kind: 'snapshot', snapshot_sequence: 10, snapshot: {
+    runtime_requests: [{ id: 'r', status: 'pending', kind: 'command' }], turns: [],
+    turn_items: [{ type: 'approval_request', status: 'waiting', request_id: 'r', prompt: 'git push' }],
+  } });
+  await reads[0].promise;
+  assert.equal(sessionRow.sessionWants(null, inboxLive.requestOf('thread')), 'wants to run git push');
+  inboxLive.fold({ session_id: 'thread', sequence: 11, type: 'runtime_request.updated', runtime_request: { id: 'r', status: 'resolved', kind: 'command' } });
+  assert.equal(inboxLive.requestOf('thread'), null);
+  const item = (status: string, extra = {}) => ({ session_id: 'thread', sequence: 12, type: 'turn_item.updated', turn_item: { type: 'file_change', status, ...extra } });
+  inboxLive.fold(item('running', { parent_item_id: 'sub' }));
+  assert.equal(inboxLive.doingOf('thread'), null, 'a subagent’s own steps are its row’s');
+  inboxLive.fold(item('running'));
+  assert.equal(inboxLive.doingOf('thread'), 'editing files');
+  inboxLive.fold({ session_id: 'thread', sequence: 13, type: 'turn.terminal' });
+  assert.equal(inboxLive.doingOf('thread'), null);
   stop();
 });
 

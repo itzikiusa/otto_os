@@ -99,7 +99,8 @@ test('two terminals and a thread tile together; the approval is answered in the 
   await expect(dock).toHaveAttribute('data-kind', 'approval');
   const rowStatus = page.getByTestId(`agents-status-${threadId}`);
   const paneStatus = pane.getByTestId('pane-status');
-  await expect(rowStatus).toHaveText('Approval');
+  await expect(rowStatus).toHaveText('Needs you');
+  await expect(page.getByTestId(`agents-row-${threadId}`).locator('.tr-detail')).toHaveText(/^wants to /);
   await expect(paneStatus).toHaveText('Approval');
   // The tab strip says it in a word — no bare status dots on tabs.
   await expect(page.locator(`[data-tab-id="${threadId}"]`)).toContainText('Needs you');
@@ -120,9 +121,9 @@ test('two terminals and a thread tile together; the approval is answered in the 
   await pane.getByRole('button', { name: /^More…/ }).click();
   await expect(page.getByRole('menuitem', { name: 'Open in Threads' })).toBeVisible();
   await expect(page.getByRole('menuitem', { name: 'Open in New Window' })).toHaveCount(0);
-  // One way to History here (Close thread…): Threads' "Move to History" tidy
+  // One way to History here (End thread…): Threads' "Move to History" tidy
   // changed nothing on Agents (M1); the layout presets live with the canvas (M2).
-  await expect(page.getByRole('menuitem', { name: 'Close thread…' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'End thread…' })).toBeVisible();
   await expect(page.getByRole('menuitem', { name: 'Move to History' })).toHaveCount(0);
   await expect(page.getByRole('menuitem', { name: /^Use .* layout$/ })).toHaveCount(0);
   await page.keyboard.press('Escape');
@@ -239,6 +240,6 @@ test('a lone chat pane closes from its ⋯', async ({ page }) => {
   await expect(pane).toBeVisible({ timeout: 20_000 });
   await expect(page.locator('[data-pane-key]')).toHaveCount(1);
   await pane.getByRole('button', { name: /^More…/ }).click();
-  await page.getByRole('menuitem', { name: 'Close pane' }).click();
+  await page.getByRole('menuitem', { name: 'Close this view' }).click();
   await expect(pane).toHaveCount(0);
 });

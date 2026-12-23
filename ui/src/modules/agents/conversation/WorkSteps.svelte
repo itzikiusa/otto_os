@@ -1,7 +1,7 @@
 <script lang="ts">
   // A run of tool activity inside one response, collapsed to ONE quiet line
   // that says what happened — "Ran 2 commands, edited retry.rs, read 3 files ·
-  // 2m 7s" — with a status mark (spinner while the agent is still on it, ✓, or
+  // 2 min 7 s" — with a status mark (spinner while the agent is still on it, ✓, or
   // "N failed"). Expanding lists the steps as a timeline of one-line rows
   // (ToolStep), subagent cards and plan snapshots. A group of exactly one call
   // renders that row directly. Thinking markers carry no text (the transcript

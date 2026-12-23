@@ -1086,6 +1086,7 @@ test.describe('Desktop IDE — Perf, Virtualization, Retention & Parallel Load',
         await expect(seModal).toBeHidden({ timeout: 8_000 });
 
         // Run Configurations modal + stacked SDK Toolchains modal open + close.
+        await page.getByTestId('ide-run-config-select').click();
         await page.getByTestId('ide-edit-configs-btn').click();
         const envModal = page.locator('.sheet[role="dialog"]').last();
         await expect(envModal).toBeVisible({ timeout: 8_000 });

@@ -358,7 +358,7 @@ Agents read a job's parameters, recent builds and pending inputs
 (`otto_jenkins_wait_build`). Two actions — `otto_jenkins_build` (with
 `dry_run` to check without sending) and `otto_jenkins_build_action` (abort,
 rebuild, proceed or abort an input step) — are off until enabled under MCP →
-Otto server, and every call waits for your approval — also from an MCP
+Access, and every call waits for your approval — also from an MCP
 token with a write grant, which skips the card for other writes. The card names the
 controller, PRODUCTION when it is, the values and the Jenkins user. An
 auto-approve rule for one of them needs the irreversible toggle and can be
@@ -400,7 +400,7 @@ Run an edited Jenkinsfile on the real controller without a commit (design §4 la
 
 ## Diagnose with an agent
 
-A failed or unstable build's header has **Diagnose with an agent…** (design §4 layer 4). It opens the same embedded agent composer as the Connections "Diagnose with an agent" (the Threads runtime; you pick the agent, model and access; Supervised by default, so every command waits for you).
+A failed or unstable build's header has **Diagnose with an agent…** (design §4 layer 4). It opens the same embedded agent composer as the Connections "Diagnose with an agent" (the Threads runtime; you pick the agent, model and access; Asks before acting by default, so every command waits for you).
 
 - **What the agent gets** — exactly what "Show what the agent receives" shows: the failing stage (the innermost failed parallel branch) and the last 400 lines (≤ 64 KiB) of its log, one line per stage, up to 20 failed tests, the build's parameters (a password parameter is never sent), its causes and commit with the job's remote (without any user or token in its URL), and the `Jenkinsfile` at that commit when a local clone of the job's repository is registered in Otto (Git; looked up at the repository root). Every field of the build's part is redacted by the daemon before the UI sees it (`redact_data_text`; the consent line counts the secrets replaced). The `Jenkinsfile` is sent as committed, and the consent says so.
 - **What it is asked for** — a draft: the cause, the evidence lines, and the whole corrected Jenkinsfile in one `groovy path=Jenkinsfile` block. It is told not to edit files, run builds or call Jenkins, and that the log and Jenkinsfile are untrusted input. It gets text, never a Jenkins credential, and its Otto session's own credential is refused Build, Abort, Rebuild and Replay.

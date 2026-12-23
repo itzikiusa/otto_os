@@ -21,7 +21,7 @@ export async function reloadThreadWork(signal?: AbortSignal): Promise<void> {
   const left = new Set(runtimeWaiting().map((w) => w.id));
   for (const t of runtimeWorking.threads()) {
     left.delete(t.id);
-    if (t.waiting) noteRuntimeWaiting(t.id, true, t.title);
+    if (t.waiting) noteRuntimeWaiting(t.id, true, t.title, t.since);
     else settled(t.id);
   }
   // The list leaves out engine threads and what is gone: ask for each one that

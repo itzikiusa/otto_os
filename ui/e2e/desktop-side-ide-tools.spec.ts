@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { expandTreeRoot } from './ide-polyglot-fixtures';
 import { bootToolsIde, openTool, putRun, shot } from './ide-side-tools';
 
 test.use({ serviceWorkers: 'block' });
@@ -64,6 +65,7 @@ test('agent: a sheet at 1280, inline at 1440 beside a 480 px editor', async ({ p
   test.setTimeout(90_000);
   await page.setViewportSize({ width: 1280, height: 800 });
   await bootToolsIde(page, 'files');
+  await expandTreeRoot(page);
   await page.getByTestId('ide-project-tree').locator('button.tree-item[title="go.mod"]').first().click();
   await page.getByTestId('ide-toggle-agent').click();
   const agent = page.getByTestId('ide-agent');

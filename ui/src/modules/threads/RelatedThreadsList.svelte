@@ -145,7 +145,7 @@
     <p class="rl-head">Recent messages</p>
     <ul class="rl-list" aria-label="Recent messages between threads" data-testid="related-recent">
       {#each recent as ev (ev.id)}
-        <li class="rl-msg" dir="auto"><strong>{ev.fromTitle}</strong> → {ev.toTitle} · {rel(ev.ts)}<span class="rl-sum ellipsis">{ev.summary}</span></li>
+        <li class="rl-msg" dir="auto"><strong>{ev.fromTitle}</strong> → {ev.toTitle} · {rel(ev.ts, { long: true })}<span class="rl-sum ellipsis">{ev.summary}</span></li>
       {/each}
     </ul>
   {/if}

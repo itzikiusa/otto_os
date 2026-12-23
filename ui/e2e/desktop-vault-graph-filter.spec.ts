@@ -49,7 +49,7 @@ async function nodeCount(page: import('@playwright/test').Page): Promise<number>
 
 async function openGraph(page: import('@playwright/test').Page): Promise<void> {
   await openPage(page, 'vault');
-  await page.locator('button[title="Graph view"]').click();
+  await page.getByRole('tab', { name: 'Graph', exact: true }).click();
   await expect(page.locator('.center canvas')).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => nodeCount(page), { timeout: 20_000 }).toBeGreaterThan(60);
 }
@@ -122,7 +122,7 @@ test('focus survives a reload (sticky per vault)', async ({ page }) => {
   // The center mode is part of the persisted view ("come back to my page"), so
   // the graph re-opens by itself. Never click the toggle here: the restore lands
   // after the tree loads, and a click racing it turned the graph back OFF.
-  await expect(page.getByRole('button', { name: 'Graph view', exact: true })).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
+  await expect(page.getByRole('tab', { name: 'Graph', exact: true })).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
   await expect(page.locator('.center canvas')).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => nodeCount(page), { timeout: 20_000 }).toBe(filtered);
 });

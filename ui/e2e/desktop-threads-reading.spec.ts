@@ -80,7 +80,7 @@ test('a finished thread reads as one calm column', async ({ page }) => {
   expect(col.width).toBeLessThanOrEqual(760 + 2 * 24 + 1);
   expect(Math.abs(dock.x + dock.width / 2 - (col.x + col.width / 2))).toBeLessThan(2);
   // R2: the finished turn is one line that says what was done.
-  await expect(thread.locator('[data-testid^="runtime-fold-"] > summary')).toHaveText(/^\s*Worked for 2m 13s · ran 4 commands and edited 3 files\s*$/);
+  await expect(thread.locator('[data-testid^="runtime-fold-"] > summary')).toHaveText(/^\s*Worked for 2 min 13 s · ran 4 commands and edited 3 files\s*$/);
   // R3: the end-of-turn changes card, names only where an edit carries no text.
   const card = thread.getByTestId('runtime-turn-changes');
   await expect(card).toContainText('3 changed files');
@@ -100,7 +100,7 @@ test('a finished thread reads as one calm column', async ({ page }) => {
   const menu = page.locator('.ctx-menu');
   await expect(menu.getByRole('menuitem', { name: /Attach an image or PDF/ })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: /Mention a file or agent/ })).toBeVisible();
-  await expect(menu.getByRole('menuitemcheckbox', { name: /Access: Supervised/ })).toBeVisible();
+  await expect(menu.getByRole('menuitemcheckbox', { name: /Access: Asks before acting/ })).toBeVisible();
   await page.keyboard.press('Escape');
   await shoot(page, 'desktop');
   await card.getByTestId('runtime-turn-changes-open').click();

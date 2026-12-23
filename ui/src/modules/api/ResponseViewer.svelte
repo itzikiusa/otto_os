@@ -49,7 +49,7 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
+  import { tick, untrack } from 'svelte'; import { getDateTimeFormat } from '../../lib/intlCache';
   import { announceShown } from '../../lib/announce.svelte';
   import { toastError } from '../../lib/toastError';
   import { downloadBlob, downloadBlobUrl } from '../../lib/downloadBlob';
@@ -61,6 +61,7 @@
   import LazyMount from '../../lib/components/LazyMount.svelte';
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
+  import ResponseBodyTools, { type BodyView } from './ResponseBodyTools.svelte';
   import { snapshotFromResponse } from './responseDiff';
   import { formatResponseTextSize, looksBinary, mimeOf, responseHtmlDoc } from './responseKind';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -125,7 +126,6 @@
   type Tab = 'body' | 'headers' | 'cookies' | 'trace' | 'tests' | 'diff';
   let tab: Tab = $state('body');
 
-  type BodyView = 'pretty' | 'raw' | 'tree' | 'preview';
   let bodyView = $state<BodyView>('pretty');
   const needsJsonFormat = $derived(tab === 'body' && (bodyView === 'pretty' || bodyView === 'tree'));
   // Byte-budgeted LRU cache per ApiResponse so tab switches / filters / tree
@@ -203,6 +203,14 @@
     _filterTimer = setTimeout(() => { filterDebounced = v; }, 150);
     return () => clearTimeout(_filterTimer);
   });
+  // The search field opens from its button, and stays while it filters.
+  let searchOpen = $state(false), filterEl = $state<HTMLInputElement>();
+  const searching = $derived(searchOpen || filter !== '');
+  function toggleSearch(): void {
+    if (searching) { searchOpen = false; filter = ''; return; }
+    searchOpen = true;
+    void tick().then(() => filterEl?.focus());
+  }
   const isXmlOrHtml = $derived(!!resp && !isJsonResp && isXmlOrHtmlResponse(resp.content_type, resp.body));
   const prettyBody = $derived.by(() => {
     if (!resp || !needsJsonFormat) return '';
@@ -333,13 +341,14 @@
     out.push({ id: 'headers', label: 'Headers', count: String(resp.headers.length) });
     if (cookies.length) out.push({ id: 'cookies', label: 'Cookies', count: String(cookies.length) });
     if (resp.trace?.length) out.push({ id: 'trace', label: 'Timeline' });
-    if (hasTests) out.push({ id: 'tests', label: 'Tests', count: tests.length ? `${testsPassed}/${tests.length}` : undefined });
-    if (hasDiff) out.push({ id: 'diff', label: 'Diff', count: diffState.pinned ? 'Pinned' : 'Prev' });
+    if (hasTests || streamKind === 'http') out.push({ id: 'tests', label: 'Tests', count: tests.length ? `${testsPassed}/${tests.length}` : undefined });
+    if (hasDiff || !(resp.too_large || isImage)) out.push({ id: 'diff', label: 'Diff', count: diffState.pinned ? 'Pinned' : diffState.previous ? 'Prev' : undefined });
     return out;
   });
   $effect(() => {
     if (!tabs.some((t) => t.id === tab)) tab = 'body';
   });
+  const bodyViews = $derived<BodyView[]>(isImage ? ['preview'] : ['pretty', 'raw', ...(parsed !== undefined ? ['tree' as const] : []), ...(isHtml ? ['preview' as const] : [])]);
   const previewUrl = $derived(resp && isImage && resp.body_base64 ? `data:${resp.content_type};base64,${resp.body_base64}` : '');
   // ── Actions ─────────────────────────────────────────────────────────────────
   function fileName(): string {
@@ -537,15 +546,10 @@
   {:else}
     {#if fromHistory}{@render historyBanner(fromHistory)}{/if}
     <div class="head">
-      <StatusChip status={resp.status} text={resp.status_text} />
-      <span class="num" title="Total time">{formatSeconds(resp.duration_ms / 1000)}</span>
-      <span class="num" title="Response size">{formatBytes(resp.size_bytes)}</span>
-      {#if resp.content_type}<span class="meta mono ct" title={resp.content_type}>{resp.content_type.split(';')[0]}</span>{/if}
+      <StatusChip status={resp.status} text={resp.status_text} plain />
+      <span class="num"><span title="Total time">{formatSeconds(resp.duration_ms / 1000)}</span>, <span title="Response size">{formatBytes(resp.size_bytes)}</span></span>
       {#if apiClient.sending}<span class="meta mono">Sending again… {(sendingElapsedMs / 1000).toFixed(1)}s</span>{/if}
       <div class="resp-actions">
-        <button class="btn small ghost" onclick={hasDiff && tab !== 'diff' ? () => (tab = 'diff') : pinBaseline} disabled={resp.too_large || isImage} title={hasDiff && tab !== 'diff' ? 'Open response diff vs baseline / previous' : 'Pin this response as a diff baseline'}>
-          <Icon name={hasDiff && tab !== 'diff' ? 'columns' : 'pin'} size={12} />{hasDiff && tab !== 'diff' ? 'Diff' : 'Pin'}
-        </button>
         {#if !isBodyFiltered}
           <button class="btn small ghost" onclick={() => void copyBody(false)} disabled={resp.too_large || isImage || copyingBody} title={resp.too_large ? 'Too large to copy — download it from More response actions' : isImage ? 'Images can’t be copied as text — download it from More response actions' : resp.truncated && !canFetchFullBody ? 'Copy the shown preview (full response is truncated)' : 'Copy the body'}>
             <Icon name="copy" size={12} />{resp.truncated && !canFetchFullBody ? 'Copy preview' : 'Copy'}
@@ -554,35 +558,14 @@
         <button class="icon-btn" onclick={moreMenu} aria-label="More response actions" title="More response actions"><Icon name="more" size={14} /></button>
       </div>
     </div>
-    <!-- The Pretty/Raw/Tree picker sits in Tabs' `trailing` slot, OUTSIDE the
+    <!-- The body's view menu and search sit in Tabs' `trailing` slot, OUTSIDE the
          tablist: a tablist may own only tabs (VoiceOver counted the group). -->
-    <Tabs label="Response" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-resp">
+    <Tabs variant="pill" label="Response" {tabs} value={tab} onchange={(id) => (tab = id)} idBase="api-resp">
       {#snippet trailing()}
         {#if tab === 'body' && resp && !resp.too_large && !isBinary}
-          <div class="body-tools">
-            {#if showEditor}
-              <button
-                type="button"
-                class="pill-toggle small"
-                class:on={effectiveWrap}
-                aria-pressed={effectiveWrap}
-                onclick={() => (wrapOverride = !effectiveWrap)}
-                title="Toggle line wrapping"
-              >Wrap</button>
-            {/if}
-            <div class="segmented view" role="group" aria-label="Body view">
-              {#if !isImage}
-                <button class:active={bodyView === 'pretty'} aria-pressed={bodyView === 'pretty'} onclick={() => (bodyView = 'pretty')}>Pretty</button>
-                <button class:active={bodyView === 'raw'} aria-pressed={bodyView === 'raw'} onclick={() => (bodyView = 'raw')}>Raw</button>
-              {/if}
-              {#if parsed !== undefined}
-                <button class:active={bodyView === 'tree'} aria-pressed={bodyView === 'tree'} onclick={() => (bodyView = 'tree')}>Tree</button>
-              {/if}
-              {#if isHtml || isImage}
-                <button class:active={bodyView === 'preview'} aria-pressed={bodyView === 'preview'} onclick={() => (bodyView = 'preview')}>Preview</button>
-              {/if}
-            </div>
-          </div>
+          <ResponseBodyTools views={bodyViews} view={bodyView} onview={(next) => (bodyView = next)} contentType={resp.content_type?.split(';')[0] ?? null}
+            wrap={showEditor ? effectiveWrap : null} onwrap={() => (wrapOverride = !effectiveWrap)}
+            searching={bodyEmpty || bodyView === 'preview' ? null : searching} onsearch={toggleSearch} />
         {/if}
       {/snippet}
     </Tabs>
@@ -635,18 +618,20 @@
               </button>
             </div>
           {/if}
-          {#if bodyView !== 'preview'}
-            <label class="filter">
+          {#if bodyView !== 'preview' && searching}
+            <label class="input-group filter">
               <Icon name="search" size={12} />
               <input dir="ltr"
                 class="mono"
                 placeholder={bodyView === 'tree' ? 'Find a key or value…' : bodyView === 'pretty' && parsed !== undefined ? 'Search text or JSONPath ($.data[0].id)…' : 'Search response text…'}
                 aria-label={bodyView === 'tree' ? 'Find in the response' : bodyView === 'pretty' && parsed !== undefined ? 'Search response text or JSONPath' : 'Search response text'}
+                bind:this={filterEl}
                 bind:value={filter}
+                onkeydown={(e) => { if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); e.stopPropagation(); toggleSearch(); } }}
                 spellcheck="false"
               />
               {#if searchResult.badge}<span class="filter-badge">{searchResult.badge}</span>{/if}
-              {#if filter}<button class="icon-btn clear" onclick={() => (filter = '')} aria-label="Clear" title="Clear"><Icon name="x" size={12} /></button>{/if}
+              {#if filter}<button class="icon-btn clear" onclick={() => { filter = ''; searchOpen = true; filterEl?.focus(); }} aria-label="Clear" title="Clear"><Icon name="x" size={12} /></button>{/if}
             </label>
           {/if}
           {#if bodyView === 'tree' && parsed !== undefined}
@@ -723,7 +708,7 @@
            It sits after the body tab's notices/filter, so the order is kept. -->
       {#if editorEligible}
         <div class="resp-editor" style:display={showEditor ? null : 'none'}>
-          <LazyCodeEditor lsp={false} wrap={effectiveWrap} path={respPath} content={editorContent} root={ws.current?.root_path ?? ''} language={respLang} readOnly={true} />
+          <LazyCodeEditor tokens lsp={false} wrap={effectiveWrap} path={respPath} content={editorContent} root={ws.current?.root_path ?? ''} language={respLang} readOnly={true} />
         </div>
       {/if}
     </div>
@@ -753,25 +738,18 @@
   .f-actions { display: flex; gap: 6px; }
   .history-banner { display: flex; align-items: center; gap: 6px; padding: 6px 10px; margin-block-end: 8px; border-radius: var(--radius-s); background: var(--info-soft); color: var(--text); font-size: var(--fs-xs); }
   .history-banner :global(svg) { color: var(--info); flex-shrink: 0; }
-  .head { display: flex; align-items: center; gap: 8px; padding: 2px 0 8px; flex-wrap: wrap; border-block-end: 1px solid var(--separator); font-variant-numeric: tabular-nums; }
+  .head { display: flex; align-items: center; gap: 8px; padding: 0 0 4px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
   .meta { font-size: var(--fs-xs); color: var(--text-dim); }
   .head > .num { color: var(--text-dim); font-size: var(--fs-s); white-space: nowrap; }
   .resp-actions { margin-inline-start: auto; display: flex; align-items: center; }
-  @container (max-width: 490px) { .ct { display: none; } }
   @container (max-width: 380px) { .resp-actions :global(.btn) { padding-inline: 6px; gap: 4px; } .head { column-gap: 6px; } }
-  .ct { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .segmented.view { align-self: center; }
-  .body-tools { display: inline-flex; align-items: center; gap: 6px; }
   .rbody { flex: 1; min-height: 0; overflow: auto; padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
-  .filter { display: flex; align-items: center; gap: 6px; height: 32px; padding-block: 0; padding-inline: 8px 4px; border: 1px solid var(--control-border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); flex-shrink: 0; }
-  .filter:focus-within { border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft-strong); }
-  .filter input { flex: 1; min-width: 0; border: none; background: transparent; color: var(--text); outline: none; }
-  .filter input::placeholder { color: var(--text-dim); opacity: 1; }
+  .filter { flex: none; }
   .filter-badge { font-size: var(--fs-xs); color: var(--text-dim); white-space: nowrap; flex-shrink: 0; }
   .large-json { align-items: center; }
   .clear { width: 20px; height: 20px; }
-  @media (pointer: coarse), (max-width: 640px) { .filter, .resp-actions button, .body-tools button { min-block-size: 44px; } .resp-actions button { min-inline-size: 44px; } .clear { width: var(--hit-min); height: var(--hit-min); } }
-  .resp-editor, .tree-wrap { flex: 1; min-height: 160px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: auto; }
+  @media (pointer: coarse), (max-width: 640px) { .filter, .resp-actions button { min-block-size: 44px; } .resp-actions button { min-inline-size: 44px; } .clear { width: var(--hit-min); height: var(--hit-min); } }
+  .resp-editor, .tree-wrap { flex: 1; min-height: 160px; overflow: auto; } /* plain text on the page */
   .resp-editor { overflow: hidden; }
   .resp-editor :global(.code-editor-wrap .cm-editor) { font-size: var(--fs-s); } /* the response reads at 12 px */
   .html-preview { flex: 1; min-height: 240px; width: 100%; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface); }

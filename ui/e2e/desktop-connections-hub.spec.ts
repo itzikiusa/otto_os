@@ -129,11 +129,11 @@ test.describe('connections hub', () => {
     await expect(ungrouped.locator('.conn-row', { hasText: 'hub-ssh' })).toBeVisible();
     if (clusterUnderSection) await expect(hubSec.locator('.conn-row', { hasText: 'hub-kafka' })).toBeVisible();
     await expect(emptySec).toContainText('No connections in this section.');
-    // An unchecked profile exposes its status to assistive technology and
-    // keeps the visible subtitle focused on the destination.
-    await expect(mysqlRow).toContainText('Not checked');
+    // A profile nobody opened yet says so, and the subtitle names the engine
+    // and the database (the host is there for assistive technology).
+    await expect(mysqlRow).toContainText('Never used');
     // Under the HUB-SEC heading the row does not repeat the section's name.
-    await expect(mysqlRow.locator('.conn-meta')).toContainText(/MySQL\s+app/, { useInnerText: true });
+    await expect(mysqlRow.locator('.conn-meta')).toContainText('MySQL, app', { useInnerText: true });
     await expect(mysqlRow.locator('.conn-route')).toHaveText('127.0.0.1:3306');
     await expect(sshRow.locator('.conn-meta')).toContainText('SSH');
     await expect(sshRow.locator('.conn-route')).toHaveText('ssh.example.com');
@@ -190,9 +190,10 @@ test.describe('connections hub', () => {
     await page.addInitScript((w) => localStorage.setItem('otto_workspace', w as string), wsId);
     await page.goto('/#/connections');
     await expect(page.getByRole('status', { name: 'Loading connections' })).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByText(/\b0 saved\b/)).toHaveCount(0);
+    const all = page.getByRole('button', { name: 'All connections', exact: true });
+    await expect(all).not.toHaveAttribute('title', /\b0 saved\b/);
     release();
-    await expect(page.getByText(/\d+ saved/)).toBeVisible();
+    await expect(all).toHaveAttribute('title', /\d+ saved/);
   });
 
   test('an empty library still waiting on Kafka clusters shows loading, not a blank list (R2-017)', async ({ page }) => {

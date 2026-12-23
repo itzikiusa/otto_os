@@ -12,6 +12,10 @@
 //! The cursor is a parameter (`last_run`), not a key inside the spec — the engine
 //! keeps the cursor in its own column so a config edit can never clobber it. The
 //! UTC default timezone makes every pre-v2 task behave exactly as before.
+//!
+//! The Schedule page works out the same runs for its week view
+//! (`ui/src/lib/scheduleWeek.ts`). Both sides are tested against the same cases,
+//! `docs/contracts/schedule-cases.json`: change a rule here and add its case there.
 
 use crate::{Error, Result};
 use chrono::{

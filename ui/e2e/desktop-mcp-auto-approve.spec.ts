@@ -1,8 +1,8 @@
 import { test, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { apiCtx, seedGitRepo, seedWorkspace } from './seed';
-import { enableMcpFixtureCatalog } from './mcp-catalog-fixture';
+import { enableMcpFixtureCatalog, openAccessRules } from './mcp-catalog-fixture';
 
-// MCP → Tools → Auto-approve: the opt-in rules that let a mutating
+// MCP → Access → Rules: the opt-in rules that let a mutating
 // otto.* tool (create_pr) run without a per-call approval. Pins the catalog
 // switch (confirm → a global per-tool rule shown in the panel), the panel's
 // delete, and the irreversible guardrail in the New-rule form (merge_pr can't
@@ -23,7 +23,7 @@ async function rules(ctx: APIRequestContext): Promise<{ id: string; target: stri
 /** A tool's rule on the panel, which folds itself once it lists four. */
 async function expectRule(page: Page, target: string): Promise<Locator> {
   const row = page.getByTestId(`mcp-auto-approve-rule-${target}`);
-  const title = page.getByTestId('mcp-auto-approve-panel').locator('button.title');
+  const title = (await openAccessRules(page)).locator('button.title');
   await expect(async () => {
     if ((await title.getAttribute('aria-expanded')) === 'false') await title.click();
     await expect(row).toBeVisible({ timeout: 1_000 });
@@ -67,22 +67,27 @@ test('catalog switch auto-approves create_pr and the panel lists + deletes it', 
   const none = '**/api/v1/mcp/auto-approve';
   await page.route(none, (route) => route.fulfill({ json: { rules: [] } }));
   await page.goto('/#/mcp/otto');
-  const panel = page.locator('[data-testid="mcp-auto-approve-panel"]');
+  const panel = await openAccessRules(page);
   await expect(panel).toBeVisible({ timeout: 30_000 });
   await expect(panel.getByText('No auto-approve rules')).toBeVisible();
   await page.unroute(none);
   await page.reload();
 
-  // The per-tool switch sits behind the tool's Details (the catalog row stays one line).
+  // The per-tool switch sits in the tool's own pane (the catalog row stays one line).
   await page.locator('.otto .filter').fill('create_pr');
   const details = page.getByTestId('mcp-tool-details-otto.create_pr');
   await details.click();
   const toggle = page.locator('input[data-testid="mcp-auto-otto.create_pr"]');
   await expect(toggle).not.toBeChecked();
   await toggle.click();
-  await page.getByRole('dialog', { name: 'Auto-approve', exact: true }).getByRole('button', { name: 'Auto-approve', exact: true }).click();
+  const confirm = page.getByRole('dialog', { name: 'Auto-approve', exact: true });
+  await expect(confirm).toContainText('otto.create_pr in all workspaces');
+  await confirm.getByRole('button', { name: 'Auto-approve', exact: true }).click();
   await expect(toggle).toBeChecked();
-  await page.keyboard.press('Escape');
+  // The line and the pane say it too: this rule covers every call.
+  await expect(page.locator('[data-tool="otto.create_pr"]').getByTestId('mcp-tool-why')).toContainText('Rule: ');
+  await expect(page.getByTestId('mcp-rule-card').filter({ hasText: 'Everywhere' })).toHaveCount(1);
+  await page.getByTestId('mcp-tool-pane-body-close').click();
   await expect(toggle).toHaveCount(0);
   const row = await expectRule(page, 'create_pr');
   await expect(row).toContainText('Everywhere');
@@ -103,6 +108,7 @@ async function pickTool(page: Page, name: string): Promise<void> {
 
 test('an irreversible tool needs the second toggle in the New-rule form', async ({ page }) => {
   await page.goto('/#/mcp/otto');
+  await openAccessRules(page);
   await page.locator('[data-testid="mcp-auto-approve-new"]').click();
   const form = page.locator('[data-testid="mcp-auto-approve-form"]');
   await expect(form).toBeVisible();
@@ -125,6 +131,7 @@ test('a Slack rule cannot silently widen its arguments or cover a personal send'
     json: [{ id: 'rt_daily', title: 'Daily updates', provider: 'codex', status: 'idle' }],
   }));
   await page.goto('/#/mcp/otto');
+  await openAccessRules(page);
   await page.getByTestId('mcp-auto-approve-new').click();
   const form = page.getByTestId('mcp-auto-approve-form');
   await form.getByRole('radio', { name: 'One tool' }).check();
@@ -167,7 +174,7 @@ test('"Approve & always allow…" on a pending card creates the rule and approve
   await page.goto('/#/mcp/activity');
   const queue = page.locator('[data-testid="mcp-approvals"]');
   await expect(queue).toBeVisible({ timeout: 30_000 });
-  await expect(queue.getByText('otto MCP server → otto.create_pr')).toHaveCount(1);
+  await expect(queue.getByTestId('mcp-approval').filter({ hasText: 'otto.create_pr' })).toHaveCount(1);
   await queue.locator('[data-testid="mcp-approve-always"]').first().click();
   const form = page.locator('[data-testid="mcp-auto-approve-form"]');
   await expect(form).toBeVisible();
@@ -175,7 +182,7 @@ test('"Approve & always allow…" on a pending card creates the rule and approve
   await expect(form.getByTestId('mcp-auto-approve-tool')).toContainText('otto.create_pr');
   await page.locator('[data-testid="mcp-auto-approve-save"]').click();
   await expect(form).toHaveCount(0);
-  await expect(queue.getByText('otto MCP server → otto.create_pr')).toHaveCount(0);
+  await expect(queue.getByTestId('mcp-approval').filter({ hasText: 'otto.create_pr' })).toHaveCount(0);
   const check = await apiCtx();
   expect((await rules(check.ctx)).some((r) => r.target === 'create_pr')).toBeTruthy();
   await check.ctx.dispose();
@@ -241,6 +248,5 @@ test('enabled workflow editing offers an explicit Auto-approve rule', async ({ p
   await toggle.click();
   await page.getByRole('dialog', { name: 'Auto-approve', exact: true }).getByRole('button', { name: 'Auto-approve', exact: true }).click();
   await expect(toggle).toBeChecked();
-  await page.keyboard.press('Escape');
   await expectRule(page, 'update_workflow');
 });

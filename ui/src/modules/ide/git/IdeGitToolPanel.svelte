@@ -368,7 +368,7 @@
     border: 1px solid var(--border); border-radius: var(--radius-s);
     background: var(--surface-2); color: var(--text-dim);
   }
-  .ig-hist-pill.active { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-text); }
+  .ig-hist-pill.active { background: var(--sel-fill); box-shadow: var(--sel-edge); color: var(--text); font-weight: 600; }
   .ig-hist-select {
     display: inline-flex; align-items: center; gap: 4px;
     block-size: 20px; padding-inline: 6px 4px; border: 0; background: transparent;

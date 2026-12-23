@@ -11,6 +11,7 @@ mod control_paths;
 mod fs_mutate;
 mod fs_ops;
 mod git_base;
+mod git_changes;
 mod manager_ops;
 mod path_resolve;
 mod remote_realpath;

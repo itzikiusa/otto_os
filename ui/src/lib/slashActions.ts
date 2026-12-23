@@ -90,7 +90,7 @@ export const INTERACTIVE_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
   },
   {
     name: 'terminal',
-    description: 'Toggle the docked terminal drawer',
+    description: 'Show or hide the terminal',
     source: 'interactive',
   },
   {

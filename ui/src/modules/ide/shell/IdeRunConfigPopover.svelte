@@ -41,6 +41,11 @@
     return orderDetectedForLanguage(hits, ide.activeTab?.language);
   });
 
+  /** Something runs: the toolbar shows Stop, so starting another lives here. */
+  const busy = $derived(
+    ide.activeRun?.status === 'running' || Boolean(ide.activeDebug && ide.activeDebug.state !== 'terminated' && ide.activeDebug.state !== 'error'),
+  );
+
   const currentFile = $derived(currentFileRunnable(ide.activeTab));
   const currentFileActive = $derived(!selectedConfig && ide.selectedConfigId !== GUTTER_TARGET_ID);
 
@@ -258,7 +263,13 @@
   </div>
 
   <div class="run-footer">
-    <button type="button" class="btn small" onclick={() => { onclose(); ide.openEnvironmentsModal('configs'); }}>
+    {#if busy && selectedConfig?.runner !== UNITY_ATTACH_RUNNER}
+      <button type="button" class="btn small" title="Run the selected target beside the one running" onclick={() => { closePopover(true); void ide.startRun(); }} data-testid="ide-run-another-btn">
+        <Icon name="play" size={12} />
+        <span>Run another</span>
+      </button>
+    {/if}
+    <button type="button" class="btn small" onclick={() => { onclose(); ide.openEnvironmentsModal('configs'); }} data-testid="ide-edit-configs-btn">
       <Icon name="gear" size={12} />
       <span>Edit configurations…</span>
     </button>
@@ -296,7 +307,7 @@
     border: 1px solid transparent; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xs); text-align: start; cursor: pointer;
   }
   .run-item:hover { background: var(--hover); }
-  .run-item.is-active { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent-text); font-weight: 600; }
+  .run-item.is-active { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .run-item:disabled { cursor: default; color: var(--text-dim); }
   .run-item:disabled:hover { background: transparent; }
   .run-item-sub { font-weight: 400; color: var(--text-dim); }

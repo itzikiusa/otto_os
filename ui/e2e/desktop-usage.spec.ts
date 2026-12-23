@@ -147,7 +147,7 @@ test.describe('usage (persistent clickhouse server)', () => {
     });
     // The engine is up (asserted above), so the overview MUST render once the
     // async status lands; the Report is one visible click away in ⋯.
-    await expect(page.getByTestId('usage-export')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('usage-refreshed')).toBeVisible({ timeout: 30_000 });
     await page.locator('[data-testid="page-header"] .ph-more').click();
     await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Report…' }).click();
     await expect(page.getByTestId('usage-report')).toBeVisible({ timeout: 15_000 });

@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
+import { pickDiffOption } from './git-commit-card-fixture';
 
 // Batch UD1 on a real isolated repository: File history shows each entry's
 // change (G-321); hiding whitespace in a WIP diff reaches the server (G-114).
@@ -70,10 +71,10 @@ test('Hide whitespace changes in a WIP diff empties an indent-only change and of
   await page.locator('.wip-row').click();
   const panel = page.locator('.wip-panel');
   const pane = panel.locator('.wp-diff');
-  await expect(pane).toContainText('@@ -1,3 +1,3 @@');
-  await pane.getByRole('button', { name: 'Hide whitespace changes' }).click();
+  await expect(pane).toContainText('Lines 1 to 3');
+  await pickDiffOption(page, /^Hide whitespace changes/);
   await expect(pane).toContainText('Only whitespace changed.');
-  await expect(pane).not.toContainText('@@ -1,3 +1,3 @@');
+  await expect(pane).not.toContainText('Lines 1 to 3');
   await pane.getByRole('button', { name: 'Show whitespace changes' }).click();
-  await expect(pane).toContainText('@@ -1,3 +1,3 @@');
+  await expect(pane).toContainText('Lines 1 to 3');
 });

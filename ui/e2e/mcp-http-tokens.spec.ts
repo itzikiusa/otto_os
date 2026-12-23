@@ -11,7 +11,7 @@
 //      approval gate instead. A bad/blank bearer is 401.
 //   2. MULTI-USER: a token minted for a SECOND user authenticates as that user
 //      and is listed with the owning username — different users, different access.
-//   3. UI: the Otto Server tab surfaces the HTTP URL + the tokens it created.
+//   3. UI: Connections → Connect a client shows the HTTP URL + the tokens it created.
 //
 // Gated to a single Playwright project so it runs once.
 
@@ -230,7 +230,7 @@ test('a token minted for a second user authenticates as that user + is listed', 
   await ctx.dispose();
 });
 
-test('Otto Server tab surfaces the HTTP URL + a tokens panel', async ({ page }) => {
+test('Connect a client surfaces the HTTP URL + a tokens panel', async ({ page }) => {
   const { ctx, base } = await apiCtx();
   const ws = (await (await ctx.post(`${base}/api/v1/workspaces`, {
     data: { name: 'MCP HTTP UI', root_path: mkdtempSync(join(tmpdir(), 'mcp-http-ui-')) },
@@ -242,9 +242,8 @@ test('Otto Server tab surfaces the HTTP URL + a tokens panel', async ({ page }) 
     localStorage.setItem('otto_rail_expanded', '0');
   }, ws);
 
-  await page.goto('/#/mcp/otto');
+  await page.goto('/#/mcp/connections/clients');
   await expect(page.locator('.mcp-page')).toBeVisible({ timeout: 30_000 });
-  await page.locator('[data-testid="mcp-expose-toggle"]').click();
 
   // The HTTP transport URL is shown.
   const url = page.locator('[data-testid="mcp-http-url"]');

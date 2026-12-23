@@ -124,6 +124,10 @@
     try {
       const done = await api.post<RepoApplyResp>(`${repoBase(wid)}/repo/jobs/${encodeURIComponent(job.id)}/apply`, body);
       await Promise.all([apiClient.loadAll({ force: true }), repoLinks.refresh()]);
+      // The collection's requests need its new environment. One the person
+      // chose before stays.
+      const made = body.environment?.name ? done.environment_id : null;
+      if (made && !apiClient.activeEnv) await apiClient.activateEnvironment(made);
       if (updating) {
         toasts.success('Collection updated', `${done.added} added, ${done.changed} changed, ${done.removed} marked as removed`);
       } else {
@@ -139,7 +143,7 @@
   }
 
   const running = $derived(!!job && !isOver(job.stage));
-  const title = $derived(!jobId ? 'Add a repository' : !job ? 'Repository' : job.collection_id ? `Update from ${job.name}` : `Add ${job.name}`);
+  const title = $derived(!jobId ? 'Add a repository' : !job ? 'Repository' : job.collection_id ? `Update from ${job.name}` : `Add the repository “${job.name}”`);
 </script>
 
 <Modal {title} width={jobId && job?.review ? 860 : 560} dismissable={!busy} {onclose}>

@@ -45,20 +45,19 @@ async function openRepo(page: Page) {
   await expect(page.locator('.rv-tabs')).toBeVisible();
 }
 
-test('the header "Browse stashes…" dialog is visible and leaves Pull in place', async ({ page }) => {
+test('the header "Browse stashes…" dialog is visible and leaves the sync button in place', async ({ page }) => {
   await openRepo(page);
-  // Pull stays visible; the stash list rides Pop's caret.
-  const actions = page.locator('.git-header .ph-actions');
-  const pull = actions.getByRole('button', { name: /^Pull\b/ }).first();
-  await expect(pull).toBeVisible();
-  await actions.getByRole('button', { name: 'Stashes', exact: true }).click();
+  // The sync button stays visible; the stash list rides Stash's caret.
+  const sync = page.getByTestId('git-sync');
+  await expect(sync).toBeVisible();
+  await page.locator('.git-bar').getByRole('button', { name: 'Stashes', exact: true }).click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: /^Browse stashes/ }).click();
   const dialog = page.getByRole('dialog', { name: 'Stashes' });
   await expect(dialog).toBeVisible();
   const box = await dialog.boundingBox();
   expect(box && box.width > 200 && box.height > 200).toBeTruthy();
   await expect(dialog.getByRole('button', { name: /Wave two stash/ })).toBeVisible();
-  await expect(pull).toBeVisible();
+  await expect(sync).toBeVisible();
 });
 
 test('a file history takes the Detail pane; Escape gives the commit back', async ({ page }) => {
@@ -66,6 +65,8 @@ test('a file history takes the Detail pane; Escape gives the commit back', async
   // History opens on the checked-out commit (Add notes).
   await expect(page.locator('.graph-row').filter({ has: page.getByText('Add notes', { exact: true }) }).first()).toHaveClass(/graph-row-selected/);
   const pane = page.getByTestId('git-detail');
+  // It lands on the commit's summary; its diff opens with the file.
+  await pane.locator('.cf-row').filter({ hasText: 'notes.txt' }).click();
   const tools = page.getByRole('button', { name: 'File actions', exact: true }).first();
   await tools.click();
   await page.locator('.ctx-menu').getByRole('menuitem', { name: 'History' }).click();

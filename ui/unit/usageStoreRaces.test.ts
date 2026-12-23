@@ -11,7 +11,9 @@ function store(get: Get, extra: { put?: (p: string, b: unknown) => Promise<unkno
   return loadSource(new URL('../src/lib/api/usage.svelte.ts', import.meta.url), {
     './client': { api: { get, put: extra.put } }, '../poll': {}, '../toast.svelte': { toasts: { error() {}, success() {} } },
     '../loadError': { loadErrorText: String },
-    '../components/exporters': { exportCsv: (_: unknown, name: string) => extra.files?.push(name), downloadJson: (_: unknown, name: string) => extra.files?.push(name) },
+    './usageExport': loadSource(new URL('../src/lib/api/usageExport.ts', import.meta.url), {
+      '../components/exporters': { exportCsv: (_: unknown, name: string) => extra.files?.push(name), downloadJson: (_: unknown, name: string) => extra.files?.push(name) },
+    }),
     '../lazyModule': { announceModule() {} },
   }, { Date }).usage;
 }
@@ -55,14 +57,16 @@ test('switching to an unseen range says it is loading until it answers', async (
   assert.equal(usage.loading, false);
 });
 
-test('an export is named after the window its rows are from', () => {
+test('an export is named after the window its rows are from', async () => {
   const files: string[] = [];
   const usage = store(async () => ({}), { files });
   usage.summary = summary(7, 'shown');
   usage.summaryAt = Date.parse('2026-12-12T13:00:00Z');
   usage.days = 180; // picked, not loaded yet
-  usage.exportProvidersCsv();
-  usage.exportSummaryJson();
+  // The writer loads on the first export: name and rows are the click's.
+  const saves = [usage.exportProvidersCsv(), usage.exportSummaryJson()];
+  usage.summary = summary(180, 'arrived meanwhile');
+  await Promise.all(saves);
   assert.deepEqual(files, ['otto-usage-providers-7d-otto-2026-12-12.csv', 'otto-usage-summary-7d-otto-2026-12-12.json']);
 });
 

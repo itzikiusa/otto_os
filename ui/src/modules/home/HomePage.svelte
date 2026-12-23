@@ -1,10 +1,10 @@
 <script lang="ts">
   import { rowMenu } from '../../lib/rowMenu';
   import { plural } from '../../lib/plural';
-  // Home: one centred reading column on the ambient backdrop — the greeting,
-  // "Needs you", "Working", then Up next / Recent when they hold something
-  // (HomeToday), with the floating bar docked under it as the one primary.
-  // Below, a "Pinned" section holds the active space's widgets — up to 8 live
+  // Home: what needs the person, on the tinted ambient backdrop — the headline,
+  // one list in three views and a quiet side column (HomeToday), with the
+  // floating bar docked under it as the one primary. Below, across the full
+  // page width, a "Pinned" section holds the active space's widgets — up to 8 live
   // boxes (Agents, DB dashboards, Kubernetes, Insights, Usage) on a 12-column
   // grid — with the spaces, Add widget and cycling in its header. Spaces 01–04 are Home's
   // views, shared with the floating bar through lib/stores/spaces.svelte.ts;
@@ -36,6 +36,8 @@
   // frame loads as its own chunk the first time a space has a widget, behind a
   // placeholder of the box's own grid size (no layout jump).
   const HomeBoxView = lazyComponent(() => import('./HomeBox.svelte'));
+  const TimeDialog = lazyComponent(() => import('./HomeTimeDialog.svelte'));
+  let settingTime = $state(false);
   const isPageActive = usePageActive();
 
   const can = (f: Parameters<typeof auth.can>[0]): boolean => auth.can(f, 'view');
@@ -290,7 +292,7 @@
 <!-- Touch swipe between spaces is a touch shortcut (the Spaces tabs and ←/→
      are the other paths); a named region takes touch handlers without a lint. -->
 <div class="home" role="region" aria-label="Home dashboard" ontouchstart={onTouchStart} ontouchend={onTouchEnd} ontouchcancel={onTouchCancel}>
-  <PageHeader title="Home" />
+  <PageHeader title="Home" more={() => [{ label: 'Time zone and quiet hours…', icon: 'clock', action: () => (settingTime = true) }]} />
   <PageBody padded={false} fill>
   {#if rotating}
     {#key home.rotationEpoch}
@@ -313,7 +315,7 @@
         bind:contentRect={todayRect}
         style:min-block-size={todayRect && (focusInside || hovering || picking) ? todayRect.height + 'px' : null}
       ><HomeToday paused={!!zoomId || !isPageActive()} /></div>
-      <div class="pinned-head read-col" hidden={!!zoomId} inert={!!zoomId}>
+      <div class="pinned-head" hidden={!!zoomId} inert={!!zoomId}>
         <h2 class="pinned-title">Pinned</h2>
         <div class="spaces-bar">
           <div class="spaces segmented" role="tablist" aria-label="Spaces">
@@ -387,7 +389,7 @@
         {#each home.views as v, vi (v.id)}
           {@const isActive = vi === home.activeIndex}
           <div
-            class="view read-col"
+            class="view"
             class:phone={viewport.isPhone}
             hidden={!isActive}
             inert={!isActive}
@@ -441,6 +443,15 @@
   </PageBody>
 </div>
 
+{#if settingTime}
+  {#if TimeDialog.component}
+    <TimeDialog.component onclose={() => (settingTime = false)} />
+  {:else if TimeDialog.error}
+    <Modal title="Time zone and quiet hours" onclose={() => (settingTime = false)}>
+      <LoadState what="the time settings" variant="compact" error={TimeDialog.error} onretry={() => TimeDialog.retry()} />
+    </Modal>
+  {/if}
+{/if}
 {#if picking}
   <Modal title="Add widget" width={520} onclose={() => (picking = false)}>
     <div class="kinds">
@@ -487,7 +498,9 @@
     z-index: -1;
     pointer-events: none;
     background-color: var(--bg);
-    background-image: var(--ambient-image);
+    /* The chrome's own tint over the backdrop: Home's rows have no card, and
+       their dim text must stay AA over any of its pixels (ambient.test.ts). */
+    background-image: var(--ambient-image-tinted);
     background-size: cover;
     background-position: center;
     transform: translateZ(0);
@@ -570,15 +583,15 @@
     position: absolute;
     inset: 0;
     overflow-y: auto;
-    /* Edges line up with the toolbar title (20px inset); the bottom clears
+    /* One inset for the list and the widgets; the bottom clears
        the floating bar when it overlays the page (--fb-clearance). */
-    padding: var(--sp-9) 0 max(28px, var(--fb-clearance, 0px));
+    padding: var(--sp-9) var(--sp-9) max(28px, calc(var(--fb-clearance, 0px) + var(--sp-4)));
     display: flex;
     flex-direction: column;
     gap: var(--sp-6);
   }
   .desk.phone {
-    padding: var(--sp-6) 0 max(24px, var(--fb-clearance, 0px));
+    padding: var(--sp-6) var(--sp-6) max(24px, calc(var(--fb-clearance, 0px) + var(--sp-4)));
     gap: var(--sp-6);
   }
   /* Zoomed: the desk is the zoomed box's containing block. Everything else in
@@ -621,7 +634,6 @@
     align-items: center;
     flex-wrap: wrap;
     gap: var(--sp-4);
-    margin-block-start: var(--sp-6);
   }
   .pinned-title {
     margin: 0;

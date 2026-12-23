@@ -1,6 +1,7 @@
 <script lang="ts">
-  // Usage box: spend / tokens / events for the last N days (box config, default
-  // 7), a per-day cost sparkline and the per-provider split. Reads the same
+  // Usage box: the per-provider split of the last N days (box config, default 7)
+  // with the totals in one quiet line; zoomed, the totals as figures and a
+  // per-day cost sparkline too. Reads the same
   // /usage endpoints the Usage page does, scoped to this box so it never
   // disturbs the Usage page's own window selection.
   import { untrack } from 'svelte';
@@ -13,6 +14,8 @@
   import { api } from '../../../lib/api/client';
   import { router } from '../../../lib/router.svelte';
   import type { UsageStatus, UsageSummary } from '../../../lib/api/usage.svelte';
+  import { plural } from '../../../lib/plural';
+  import { providerName } from '../../../lib/uiCommands/frames';
   import { home, type HomeBox } from '../home.svelte';
   import { freshness, poll, type Poller } from './poll';
   import LoadState from '../../../lib/components/LoadState.svelte';
@@ -29,8 +32,10 @@
     /** False while this box's Home space is not on screen (or another box
      *  is zoomed): the poller stops, the data stays (review 06 F3). */
     active?: boolean;
+    /** Says after the widget's title which days it shows. */
+    onnote?: (text: string) => void;
   }
-  let { box, viewId, zoomed: _zoomed, tick, active = true }: Props = $props();
+  let { box, viewId, zoomed, tick, active = true, onnote }: Props = $props();
 
   const DAYS = [1, 7, 30] as const;
   const days = $derived(DAYS.includes(Number(box.config.days) as (typeof DAYS)[number]) ? Number(box.config.days) : 7);
@@ -160,18 +165,19 @@
     return m;
   });
   const shownDays = $derived(summary && settledDays !== null ? settledDays : days);
+  $effect(() => onnote?.(plural(shownDays, 'day')));
 </script>
 
-<div class="usage">
-  <div class="bar">
-    <span class="dim">last {shownDays === 1 ? 'day' : `${shownDays} days`}{#if summary && settledDays !== null && settledDays !== days}{' '}(showing {settledDays}d){/if}</span>
-    <span class="spacer"></span>
-    <div class="seg" role="radiogroup" aria-label="Window">
-      {#each DAYS as d (d)}
-        <button class:on={d === days} role="radio" aria-checked={d === days} tabindex={d === days ? 0 : -1} onkeydown={radioKey} onclick={() => home.updateBoxConfig(viewId, box.id, { days: d })}>{d}d</button>
-      {/each}
-    </div>
+{#snippet range()}
+  <div class="segmented" role="radiogroup" aria-label="Window">
+    {#each DAYS as d (d)}
+      <button type="button" role="radio" aria-checked={d === days} tabindex={d === days ? 0 : -1} onkeydown={radioKey} onclick={() => home.updateBoxConfig(viewId, box.id, { days: d })}>{d}d</button>
+    {/each}
   </div>
+{/snippet}
+
+<div class="usage">
+  {#if zoomed}<div class="bar"><span class="spacer"></span>{@render range()}</div>{/if}
   {#if loading && !summary}
     <Skeleton rows={3} />
   {:else if error && !summary}
@@ -184,13 +190,15 @@
     {#if error}
       <LoadState what="Usage" variant="compact" {error} empty={false} onretry={() => poller?.now()} />
     {/if}
+    {#if zoomed}
     <div class="stats">
       <div class="stat"><span class="n">{fmtUsd(summary.total_cost_usd)}</span><span class="l">spend</span></div>
       <div class="stat"><span class="n">{fmtK(summary.total_tokens)}</span><span class="l">tokens</span></div>
       <div class="stat"><span class="n">{fmtK(summary.total_output_tokens)}</span><span class="l">output</span></div>
       <div class="stat"><span class="n">{fmtK(summary.total_events)}</span><span class="l">events</span></div>
     </div>
-    {#if spark}
+    {/if}
+    {#if zoomed && spark}
       <svg class="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-label="Daily spend">
         <path d={spark} fill="none" stroke="var(--accent)" stroke-width="1.5" vector-effect="non-scaling-stroke" />
       </svg>
@@ -198,8 +206,8 @@
     <ul class="provs">
       {#each providers as p (p.provider)}
         <li>
-          <ProviderIcon provider={p.provider} size={12} />
-          <span class="pn ellipsis">{p.provider}</span>
+          {#if zoomed}<ProviderIcon provider={p.provider} size={12} />{/if}
+          <span class="pn ellipsis">{providerName(p.provider)}</span>
           <span class="meter"><i style:width="{(p.cost_usd / maxProv) * 100}%"></i></span>
           <span class="pc">{fmtUsd(p.cost_usd)}</span>
         </li>
@@ -207,6 +215,17 @@
         <li class="dim">No usage recorded in this window.</li>
       {/each}
     </ul>
+  {/if}
+  <!-- The widget at rest: the totals in one line, and the days beside them
+       once the widget is pointed at or holds focus. -->
+  {#if !zoomed}
+    <div class="foot">
+      {#if summary}
+        <span class="dim ellipsis" title="Spend, tokens, output tokens and events">{fmtUsd(summary.total_cost_usd)} spend, {fmtK(summary.total_tokens)} tokens, {fmtK(summary.total_output_tokens)} output, {fmtK(summary.total_events)} events</span>
+      {/if}
+      <span class="spacer"></span>
+      <span class="reveal">{@render range()}</span>
+    </div>
   {/if}
 </div>
 
@@ -230,24 +249,25 @@
   .dim {
     color: var(--text-dim);
   }
-  .seg {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-s);
-    overflow: hidden;
-  }
-  .seg button {
-    border: none;
-    background: transparent;
-    color: var(--text-dim);
-    font: inherit;
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+    margin-block-start: auto;
     font-size: var(--fs-xs);
-    padding: 2px 6px;
-    cursor: pointer;
+    font-variant-numeric: tabular-nums;
   }
-  .seg button.on {
-    background: var(--accent-soft-strong);
-    color: var(--accent-text);
+  .foot .dim { min-width: 0; }
+  .reveal { flex: none; }
+  @media (hover: hover) {
+    .reveal { opacity: 0; transition: opacity var(--dur-fast) ease-out; }
+    :global(.hbox:is(:hover, :focus-within)) .reveal { opacity: 1; }
+  }
+  @media (pointer: coarse), (max-width: 640px) {
+    .foot { flex-wrap: wrap; }
+    .foot .dim { white-space: normal; }
+    .segmented button { min-block-size: 44px; min-inline-size: 44px; }
   }
   /* Widget figures: number over label, split by hairlines — no tile fills
      (the calm desktop-widget look shared by every Home box). */

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { apiCtx, seedGitRepo, seedWorkspace, tempDir } from './seed';
 import { mockDbRoutes, seedMockDbConnection } from './db-mock';
 import { taskEvidence, taskTheme } from './task-evidence';
+import { pickDiffOption } from './git-commit-card-fixture';
 
 test.use({ serviceWorkers: 'block' });
 test.setTimeout(60_000);
@@ -112,8 +113,9 @@ test('diff preview cancels in flight and refuses a changed or revoked source', a
   const { state, writes, dialog, draft, choose, paste } = await recipients(page, workspace);
   await page.goto(`/#/git/${id}/graph`);
   // History opens on the checked-out commit; the staged diff is one click away.
-  await page.getByRole('button', { name: /^WIP Changes/ }).click();
-  const open = page.getByRole('button', { name: 'Prepare this diff for an agent' });
+  await page.getByRole('button', { name: /uncommitted file/ }).click();
+  // It is in the diff's ⋯.
+  const open = { click: () => pickDiffOption(page, 'Prepare this diff for an agent') };
   await open.click();
   await choose();
   await expect(dialog).toContainText('Staged diff · notes.txt');

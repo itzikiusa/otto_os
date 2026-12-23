@@ -23,9 +23,11 @@ test('a shared-in server and its Available in… dialog fit a phone', async ({ p
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id as string), here);
   await page.goto('/#/mcp/servers');
   const row = page.getByTestId('mcp-server-row').filter({ hasText: name });
-  await expect(row.getByTestId('mcp-server-scope')).toHaveText(`Shared from Home ${info.project.name}`, { timeout: 30_000 });
+  await row.locator('button').first().click({ timeout: 30_000 });
+  const opened = page.getByTestId('mcp-server-page');
+  await expect(opened.getByTestId('mcp-server-scope')).toHaveText(`Shared from Home ${info.project.name}`, { timeout: 30_000 });
   await expectNoHorizontalOverflow(page);
-  await row.getByRole('button', { name: `More actions for ${name}` }).click();
+  await opened.getByRole('button', { name: `More actions for ${name}` }).click();
   await page.getByRole('menuitem', { name: 'Available in…' }).click();
   const dialog = page.getByRole('dialog').filter({ hasText: 'is available' });
   await expect(dialog.getByRole('option', { name: `Only Home ${info.project.name}` })).toBeAttached();

@@ -1,8 +1,7 @@
 // Usage on a phone: the first screen reads top to bottom (what is left, the
-// month, the chart, Where it went, then the details card); the By-model rows
-// are two lines that never scroll sideways, and the switch is finger-sized.
+// total and its chart, Where it went); the By-model rows never scroll sideways, and the switch is finger-sized.
 import { test, expect, type Page } from '@playwright/test';
-import { routeUsage } from './usage-page-fixture';
+import { routeUsage, usageMore } from './usage-page-fixture';
 import { expectFingerSized, expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
 import { holdResponse } from './controlled-transport';
 import { cannedLimits, routeLimits } from './usage-remaining-fixture';
@@ -26,7 +25,7 @@ test('four logins keep plan warnings visible and the model breakdown two taps aw
   await expect(remaining.locator('.acct')).toHaveCount(4);
   await expect(remaining.getByTestId('limits-stale')).toBeVisible();
   await expect(remaining.getByTestId('limits-reached')).toBeVisible();
-  await expect(remaining.locator('.explanation[open]')).toHaveCount(0);
+  await expect(remaining.locator('.why.open')).toHaveCount(0);
   const jump = page.getByRole('button', { name: 'Jump to breakdown' });
   await expectFullyInViewport(page, jump);
   await jump.tap();
@@ -59,9 +58,9 @@ test('pull remains busy until the plan reading settles and reports a failure', a
   });
   await expect(body).toHaveAttribute('data-pull-refresh', 'busy');
   await held.pending;
-  await expect(page.getByTestId('usage-export-summary')).toContainText('Refreshing limits');
-  await held.fail(503, 'Plan offline');
-  await expect(page.getByTestId('usage-export-summary')).toContainText('Limits stale');
+  await expect(page.getByTestId('page-header')).toContainText('Refreshing limits');
+  // The client repeats a 503 right after a boot, so it stays down until the page says so.
+  await held.failUntil(503, 'Plan offline', () => expect(page.getByTestId('page-header')).toContainText('Limits stale'));
   await expect(body).toHaveAttribute('data-pull-refresh', 'idle');
   expect(calls.filter(c => c.endsWith('/usage/summary'))).toHaveLength(2);
 });
@@ -76,21 +75,23 @@ test('model rows stay inside their card and the switch takes a finger', async ({
   await expect(page.getByTestId('usage-spend')).toContainText('on track for');
   const tab = page.getByTestId('usage-where-model');
   expect((await tab.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-  // The header's Refresh, Export and ⋯ and the limits' refresh take a finger (design review 2, H8).
+  // The header's Refresh and ⋯ and the table's export take a finger (design review 2, H8).
   const head = page.getByTestId('page-header');
   await expectFingerSized(...(await head.getByRole('group', { name: 'Time window' }).getByRole('button').all()));
-  await expectFingerSized(...(await head.locator('.ph-actions :is(.btn, .icon-btn):visible').all()), head.locator('.ph-more'), page.getByRole('button', { name: 'Refresh remaining limits' }));
+  await expectFingerSized(...(await head.locator('.ph-actions :is(.btn, .icon-btn):visible').all()), head.locator('.ph-more'), page.getByTestId('usage-export'));
   await tab.tap();
   const models = page.getByTestId('usage-models');
   await expect(models.locator('.cost-row')).toHaveCount(4);
   const vw = page.viewportSize()!.width;
   for (const row of await models.locator('.cost-row').all()) {
     await row.scrollIntoViewIfNeeded();
-    const cost = (await row.locator('.bar-cost').boundingBox())!;
+    const cost = (await row.locator('.amount').boundingBox())!;
     expect(cost.x + cost.width, 'cost inside the screen').toBeLessThanOrEqual(vw);
     expect(await row.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), 'row does not scroll sideways').toBe(true);
   }
-  await expect(page.getByTestId('usage-details')).toContainText('Budgets');
+  await usageMore(page, 'Budgets…');
+  await expect(page.getByRole('dialog', { name: 'Budgets' })).toBeVisible();
+  await page.keyboard.press('Escape');
   await expectNoHorizontalOverflow(page);
 });
 
@@ -101,7 +102,7 @@ test('Usage keeps current allowances before the chart at compact widths', async 
   const remaining = page.getByTestId('usage-remaining');
   await expect(remaining).toBeVisible();
   if (page.viewportSize()!.width <= 640) {
-    const chart = page.getByRole('heading', { name: 'Tokens per day' });
+    const chart = page.getByRole('heading', { name: /tokens in 30 days/ });
     expect((await remaining.boundingBox())!.y).toBeLessThan((await chart.boundingBox())!.y);
   }
   await expectNoHorizontalOverflow(page);
@@ -126,7 +127,7 @@ test('all four time windows fit their touch control and remain tappable at its b
     await control.tap({ position: { x: box.width / 2, y: box.height - 3 } });
     await expect(control).toHaveAttribute('aria-pressed', 'true');
     const days = (await control.innerText()).replace('d', '');
-    await expect(page.getByTestId('usage-spend').locator('.headline')).toContainText('Last ' + days + ' days');
+    await expect(page.getByTestId('usage-spend').getByRole('heading')).toContainText('in ' + days + ' days');
   }
   await expectNoHorizontalOverflow(page);
 });
@@ -140,8 +141,9 @@ test('180-day chart dates and values fit, with touch controls for the peak and a
   const peak = page.getByRole('button', { name: /^Peak ·/ });
   const next = page.getByRole('button', { name: 'Next day', exact: true });
   const prev = page.getByRole('button', { name: 'Previous day', exact: true });
-  await expectFingerSized(peak, next, prev);
+  await expectFingerSized(peak);
   await peak.tap();
+  await expectFingerSized(next, prev);
   const selected = page.getByLabel('Chart day');
   const day = await selected.inputValue();
   await expect(page.getByTestId('usage-daily-details')).toContainText('76,000,000 tokens');

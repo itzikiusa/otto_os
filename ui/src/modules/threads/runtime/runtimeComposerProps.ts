@@ -15,6 +15,9 @@ export interface RuntimeStartComposerProps {
   pickerStart?: string;
   /** The unsent text survives a reload under this key. */
   draftKey: string;
+  /** The workspace whose default folder `cwd` is; null once a folder was picked.
+   *  A default that settles late (repositories still loading) keeps the draft. */
+  defaultOf?: string | null;
   /** A narrow column (an embed): denser, chips shrink to icons. */
   compact?: boolean;
   /** Only agents that run a structured thread and are installed (embeds). */

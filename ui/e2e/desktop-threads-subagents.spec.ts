@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { openThreadPanel } from './helpers';
 
 // Subagents of a thread (MOCK mode — mock-runtime.ts `delegate`): the
 // agent's delegations of one turn are ONE timeline row (stacked provider
@@ -67,8 +68,8 @@ test('one row for the turn’s subagents and one waiting line', async ({ page },
   await expect(thread.getByTestId('runtime-background')).toHaveCount(0);
   await expect(thread).not.toContainText('background task');
   // Place 4: thread details' Subagents section (one source, childThreads.ts).
-  const subs = page.getByTestId('details-subagents');
-  if (await subs.count()) {
+  const subs = (await openThreadPanel(page, 'more')).getByTestId('details-subagents');
+  {
     await expect(subs).toContainText('Subagents · 2 working');
     for (const scheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme: scheme });
@@ -136,7 +137,7 @@ test('a subagent opens as a tab beside its parent; ⌘-click and the setting ope
   // Its first message reads as the task it was given, from its parent.
   await expect(pane.getByTestId('rt-from').first()).toContainText('Task from Share links');
   await expect(pane).not.toContainText('From lead');
-  await expect(page.getByTestId('threads-tab-subagent')).toContainText('Share link docs');
+  await expect(page.getByTestId('threads-more-title')).toContainText('Share link docs');
   await expect(thread).toBeVisible();
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme });
@@ -184,8 +185,8 @@ test('a subagent’s question its parent’s agent did not answer shows in the p
   await expect(card).toContainText('Which database?');
   await expect(thread.getByTestId('runtime-child-approval')).toHaveCount(0);
   // The details' header counts it the way its row says it.
-  const cap = page.getByTestId('details-subagents-cap');
-  if (await cap.count()) await expect(cap).toHaveText('Subagents · 1 needs you');
+  const cap = (await openThreadPanel(page, 'more')).getByTestId('details-subagents-cap');
+  await expect(cap).toHaveText('Subagents · 1 needs you');
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme });
     await page.screenshot({ path: test.info().outputPath(`subagent-question-desktop-${scheme}.png`), animations: 'disabled' });

@@ -147,20 +147,29 @@ test('RoomConversation submit and interrupt guard against concurrent double-fire
   await Promise.all([i1, i2]);
 });
 
-test('ThreadInspector.onKey only activates bare single-letter shortcuts on the empty launcher', () => {
+test('ThreadInspector.onKey only activates bare single-letter shortcuts on the list under More', () => {
   const launched: string[] = [];
-  const state = componentFunctions(new URL('../src/modules/threads/ThreadInspector.svelte', import.meta.url), ['onKey'], {
+  const state = componentFunctions(new URL('../src/modules/threads/ThreadInspector.svelte', import.meta.url), ['onKey', 'openMoreRow'], {
     active: 'files',
-    launcher: [{ id: 'changes', key: 'C', disabled: null }],
-    launch: (s: { id: string }) => launched.push(s.id),
+    TAB_KEYS: { b: 'browser', f: 'files', c: 'changes' },
+    moreRows: [{ id: 'side', key: 'S', disabled: null }, { id: 'pr', key: 'P', disabled: 'No open pull request' }],
+    threads: { setInspectorTab: (id: string) => launched.push(id) },
   });
-  const ev = { metaKey: false, ctrlKey: false, altKey: false, isComposing: false, key: 'c', target: { closest: () => null }, preventDefault() {} };
-  state.onKey(ev);
-  assert.deepEqual(launched, [], 'must not hijack C while Files tab is open');
+  const press = (key: string, extra: object = {}) =>
+    state.onKey({ metaKey: false, ctrlKey: false, altKey: false, isComposing: false, key, target: { closest: () => null }, preventDefault() {}, ...extra });
+  for (const active of ['files', 'changes', 'browser', 'side', 'pr']) {
+    state.active = active;
+    for (const key of ['c', 's']) press(key);
+  }
+  assert.deepEqual(launched, [], 'must not hijack letters while a view is open');
 
-  state.active = null;
-  state.onKey(ev);
-  assert.deepEqual(launched, ['changes']);
+  state.active = 'more';
+  press('c', { metaKey: true });
+  press('c', { target: { closest: () => ({}) } });
+  press('x');
+  assert.deepEqual(launched, []);
+  for (const key of ['c', 'f', 'b', 's', 'p']) press(key);
+  assert.deepEqual(launched, ['changes', 'files', 'browser', 'side'], 'a disabled row does nothing');
 });
 
 test('ThreadFileTabs.rawMediaSrc uses authedBlobUrl with no token in query string', async () => {

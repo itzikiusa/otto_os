@@ -30,6 +30,7 @@ const threadOrigins = loadSource(
   new URL('../src/modules/threads/threadOrigins.ts', import.meta.url),
   {
     '../../lib/stores/sessionBuckets': loadSource(new URL('../src/lib/stores/sessionBuckets.ts', import.meta.url), {}),
+    './threadFamilies': loadSource(new URL('../src/modules/threads/threadFamilies.ts', import.meta.url), {}),
   },
 );
 
@@ -129,14 +130,16 @@ test('stepOrder: loopChildren O(n) bucketing and single-pass status/thread/ended
   assert.equal(children[2].ended_at, '2026-01-18T04:00:00Z');
 });
 
-test('threadOrigins: originGroups buckets 2,000 helper/run sessions in O(n) with dedupe and recency order', () => {
+test('threadOrigins: originGroups buckets 2,000 helper/run sessions in O(n) with dedupe, newest started first', () => {
   const list: Session[] = [];
   for (let i = 0; i < 2_000; i++) {
     const isRun = i % 4 === 0;
     list.push({
       id: `sess-${i % 1_500}`,
       title: `Session ${i}`,
-      last_active_at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      // Activity runs the other way: it orders nothing.
+      last_active_at: new Date(Date.UTC(2026, 0, 2, 0, 0, 2_000 - i)).toISOString(),
       meta: isRun ? { source: 'personal_agent' } : { source: i % 2 === 0 ? 'review' : 'db_assist' },
     } as unknown as Session);
   }
@@ -146,7 +149,7 @@ test('threadOrigins: originGroups buckets 2,000 helper/run sessions in O(n) with
   assert.equal(totalUnique, 1_500, 'must deduplicate repeated session ids');
   for (const g of groups) {
     for (let i = 1; i < g.items.length; i++) {
-      assert.equal(g.items[i - 1].last_active_at >= g.items[i].last_active_at, true);
+      assert.equal(g.items[i - 1].created_at >= g.items[i].created_at, true);
     }
   }
 });

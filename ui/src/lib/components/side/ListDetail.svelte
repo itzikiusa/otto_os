@@ -64,6 +64,9 @@
     title?: string;
     /** The list has nothing: no pane; the content (an EmptyState) owns the page. */
     empty?: boolean;
+    /** Any size: the list is the page and the content waits behind it, mounted
+     *  (a table whose rows open into the list / detail layout: pull requests). */
+    full?: boolean;
     /** Rich rows (pull requests): 420 · 280–720 instead of 280 · 220–420. */
     wide?: boolean;
     /** Keep the editor mounted and offer the list as a drawer when space is tight. */
@@ -79,7 +82,7 @@
     testid?: string;
     children: Snippet;
   }
-  let { module, pane = 'list', name, open, onback, navVisible, title, empty = false, wide = false, drawerBelow = 0, drawerOpen = $bindable(false), defaultWidth, legacy, list, detail, testid, children }: Props = $props();
+  let { module, pane = 'list', name, open, onback, navVisible, title, empty = false, full = false, wide = false, drawerBelow = 0, drawerOpen = $bindable(false), defaultWidth, legacy, list, detail, testid, children }: Props = $props();
 
   // svelte-ignore state_referenced_locally
   const range = wide ? WIDE_LIST_PANE : LIST_PANE;
@@ -94,8 +97,9 @@
 
   const parent = getContext<ListDetailCtx | undefined>(LIST_DETAIL);
   // A phone, or a phone on its side (viewport.navDrawer), or a nested list
-  // with no room beside its content (nestedPush): the list pushes.
-  const phone = $derived(viewport.navDrawer || nestedPush(rowW, range, !!parent));
+  // with no room beside its content (nestedPush): the list pushes. `full`
+  // asks for the same layout, and the page drives `open` itself.
+  const phone = $derived(viewport.navDrawer || full || nestedPush(rowW, range, !!parent));
   const drawer = $derived(!phone && drawerBelow > 0 && (rowW ? rowW < drawerBelow : viewport.isTablet));
   $effect(() => { if (!drawer && drawerOpen) drawerOpen = false; });
   const max = $derived(fitPaneMax(rowW, range));

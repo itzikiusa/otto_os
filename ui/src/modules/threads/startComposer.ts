@@ -75,7 +75,7 @@ export function initialProvider(harnesses: readonly string[], preferred: string,
 /** The same words the access chip uses (RuntimeAccessChip.svelte), as a
  *  sentence for a footer: what the agent may do without asking. */
 export const ACCESS_HINT: Readonly<Record<RuntimeAccessMode, string>> = {
-  'approval-required': 'Supervised: it asks before running commands or changing files.',
+  'approval-required': 'Asks before acting: commands and file changes wait for you.',
   'auto-accept-edits': 'Auto-accept edits: it changes files without asking, and asks before other actions.',
   'full-access': 'Full access: it runs commands and changes files without asking.',
 };

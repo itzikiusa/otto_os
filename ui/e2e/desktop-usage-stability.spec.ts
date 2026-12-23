@@ -16,7 +16,13 @@ for (const width of [390, 1440]) {
     const tab = page.getByTestId('usage-where-model');
     await tab.click();
     await expect(page.getByTestId('usage-models')).toBeVisible();
-    const position = () => tab.evaluate(node => node.getBoundingClientRect().top);
+    // Where the tab is painted. The page corrects its scroll in the frame that
+    // changes the list above, after that frame's animation callbacks; only an
+    // intersection entry is measured after the correction.
+    const position = () => tab.evaluate(node => new Promise<number>(resolve => {
+      const seen = new IntersectionObserver(([entry]) => { seen.disconnect(); resolve(entry.boundingClientRect.top); });
+      seen.observe(node);
+    }));
     const before = await position();
     const limits = cannedLimits() as LimitsResp;
     const [first] = limits.accounts;

@@ -140,7 +140,8 @@ test.describe('Desktop IDE edit safety', () => {
     }).toPass({ timeout: 20_000 });
     await expect(selector).toContainText('Safety no-op', { timeout: 10_000 });
     // The same guard covers every text field outside the code editor (agent composer,
-    // commit box, find fields); the tree filter is the one always on screen.
+    // commit box, find fields); the tree filter is one icon away.
+    await page.getByTestId('ide-tree-filter-btn').click();
     const box = page.getByTestId('ide-tree-filter');
     await box.click();
     await box.fill('abcd');

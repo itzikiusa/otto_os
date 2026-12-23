@@ -110,7 +110,7 @@ test('⌘K in Threads opens on what needs you; typing filters; New thread and be
   // (the recent one may sit past the list's 8 rows in a busy daemon).
   await expect.poll(async () => (await order()).slice(0, 3)).toEqual([asks, done, working]);
   const row = (id: string) => threadRow(page, id);
-  // The sidebar's words: Approval / Question from one compact request read.
+  // Approval / Question, from one compact request read.
   await expect(row(asks).locator('.opt-meta')).toHaveText('Approval');
   await expect(row(done).locator('.opt-meta')).toHaveText('Done');
   await expect(row(working).locator('.opt-meta')).toHaveText(/^Working/);
@@ -209,7 +209,7 @@ test('each ⌘K open orders by what needs you now, not by the last open', async 
     await expect(palette(page)).toHaveCount(0, { timeout: 1_000 });
   }).toPass({ timeout: 10_000 });
   await prompt(waiter, 'ask');
-  await expect(page.getByTestId(`thread-status-${waiter}`)).toHaveText('Approval', { timeout: 20_000 });
+  await expect(page.getByTestId(`thread-status-${waiter}`)).toHaveText('Needs you', { timeout: 20_000 });
   await openPalette(page);
   await barInput(page).fill(`order ${RUN}`);
   await expect.poll(mine).toHaveLength(2);
@@ -243,7 +243,7 @@ test('RTL: status words and key hints keep their own order', async ({ page }) =>
   await expect(page.getByTestId(`runtime-thread-${id}`)).toBeVisible({ timeout: 30_000 });
   await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
   const dir = (l: ReturnType<Page['locator']>) => l.first().evaluate((el) => getComputedStyle(el).direction);
-  // "1 subagent", "Working 18s", "5m": an English run, never reordered by the page's RTL.
+  // "1 subagent", "Working 18 s", "5 min": an English run, never reordered by the page's RTL.
   expect(await dir(page.getByTestId(`thread-status-${id}`))).toBe('ltr');
   await openPalette(page);
   await expect(palette(page).locator('kbd').first()).toBeVisible();

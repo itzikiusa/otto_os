@@ -277,7 +277,7 @@
       <h3 class="trash-group">{grp.label} ({grp.items.length})</h3>
       {#each grp.items as entry (entry.id)}
         <article class="trash-entry">
-          <div><strong>{entry.original_path}</strong><small title={fmtTime(entry.deleted_at)}>Deleted {rel(entry.deleted_at)} · {entry.kind === 'dir' ? 'Folder' : 'File'}</small></div>
+          <div><strong>{entry.original_path}</strong><small title={fmtTime(entry.deleted_at)}>Deleted {rel(entry.deleted_at, { long: true })} · {entry.kind === 'dir' ? 'Folder' : 'File'}</small></div>
           <label>Restore path<input dir="ltr" aria-label={`Restore path for ${entry.original_path}`} placeholder={entry.original_path} bind:value={destination[entry.id]} /></label>
           <button type="button" class="btn small" disabled={busy} onclick={() => void restoreTrash(entry)}>Restore</button>
         </article>
@@ -309,7 +309,7 @@
               <SideRow
                 icon="clock"
                 title={entry.path}
-                meta="{rel(entry.created_at)} · {entry.reason}{entry.committed ? '' : ' · write not confirmed'}"
+                meta="{rel(entry.created_at, { long: true })} · {entry.reason}{entry.committed ? '' : ' · write not confirmed'}"
                 tip={fmtTime(entry.created_at)}
                 selected={requestedRevisionId === entry.id}
                 onclick={() => void selectRevision(entry)}

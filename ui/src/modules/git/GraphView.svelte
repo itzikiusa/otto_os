@@ -50,22 +50,27 @@
      *  `target` asks the parent to open the merge approval modal. Nothing merges
      *  here — the parent owns the modal + conflict-resolver routing. */
     onmergerequest?: (source: string, target: string) => void;
-    /** Open the parent's conflict-resolver view (WIP panel's conflicted rows). */
+    /** Open the parent's conflict-resolver view. */
     onresolveconflicts?: () => void;
+    /** The uncommitted-files row: show the Changes view. */
+    onopenchanges?: () => void;
+    /** The commit just made in Changes, once: History opens on it. */
+    takeCommitted?: () => string | null;
   }
   let {
     repoId, repoPath = '', workspaceId = '', status,
     onstatus,
     onmergerequest,
     onresolveconflicts,
+    onopenchanges, takeCommitted,
   }: Props = $props();
 
   /** History opens on the graph. On phones, Back reveals the Branches list. */
   let phoneOpen = $state(true);
   /** The Detail pane is a sheet over the graph right now (DetailPane decides). */
   let detailSheet = $state(false);
-  // The sheet belongs to the graph: on a phone, whatever opens it (the
-  // Changes action, an agent's WIP request) pushes the graph first.
+  // The sheet belongs to the graph: on a phone, whatever opens it pushes the
+  // graph first.
   $effect(() => {
     if (sel.detailOpen && viewport.navDrawer) phoneOpen = true;
   });
@@ -113,7 +118,6 @@
   });
   const sel = createGraphSelection({
     get repoId() { return repoId; },
-    get status() { return status; },
     get compact() { return detailSheet; },
     // At initial selection the closed pane may not have reported its fit.
     // Use the rendered graph width, allowing for the inline divider.
@@ -136,9 +140,10 @@
     scrollToCommit: (sha) => vp.scrollToCommit(sha),
     focusRow: (sha) => void vp.focusRow(sha),
     isHeadCommit: (c) => index.isHeadCommit(c),
-    initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, wipSelected: cachedUi.wipSelected, summaryOnly: cachedUi.summaryOnly } : undefined,
+    initialSelection: cachedUi ? { selectedSha: cachedUi.selectedSha, summaryOnly: cachedUi.summaryOnly } : undefined,
     onselectionchange: (s) => graphCache.patchUi(repoId, s),
   });
+  untrack(() => { const made = takeCommitted?.(); if (made) sel.selectWhenLoaded(made); });
   const tabSha = $derived(vp.tabStop(sel.selectedSha)); // G-546: one Tab stop in the list
   function moveGraphSelection(e: KeyboardEvent, sha: string | null): void {
     const next = vp.keyTarget(e.key, vp.rowIndex(sha));
@@ -148,9 +153,8 @@
     if (commit) {
       if (commit.sha !== sel.selectedSha) sel.selectCommit(commit, { quiet: detailSheet });
       void vp.focusRow(commit.sha, true);
-    } else if (next === -1 && (status.changes.length || sel.wipSelected)) {
-      if (!sel.wipSelected && !detailSheet) sel.selectWip();
-      void vp.focusRow(null, true);
+    } else if (next === -1 && status.changes.length) {
+      void vp.focusRow(null, true); // Enter opens Changes
     }
   }
 
@@ -239,7 +243,7 @@
   const CompareLazy = lazyComponent(() => import('./graph/ComparePane.svelte'));
   const fileTool = $derived(gitBridge.fileTool?.repoId === repoId ? gitBridge.fileTool : null);
   const detailTitle = $derived(
-    fileTool ? { history: 'File history', blame: 'Blame', compare: 'Compare' }[fileTool.kind] : sel.wipSelected ? 'Changes' : 'Commit detail',
+    fileTool ? { history: 'File history', blame: 'Blame', compare: 'Compare' }[fileTool.kind] : 'Commit detail',
   );
   function closeDetail(): void {
     if (fileTool) gitBridge.closeFileTool();
@@ -309,7 +313,7 @@
       <LoadState what="commits" error={data.commitsError} empty loading={data.commitsLoading} onretry={() => data.retryCommits()} />
     {:else if data.commitsLoading}
       <Skeleton rows={12} height={vp.rowH} label="commits" />
-    {:else if data.commits.length === 0 && status.changes.length === 0 && !sel.wipSelected}
+    {:else if data.commits.length === 0 && status.changes.length === 0}
       <EmptyState variant="panel" icon="branch" title="No commits yet" body="Working tree changes and commits will appear here." />
     {:else}
       {#if data.refreshError}
@@ -330,39 +334,32 @@
           <span class="gh-graph" class:gh-label-hidden={vp.gutterWidth < 40} style="width: {vp.gutterWidth}px" title="Graph">GRAPH</span>
           <span class="gh-msg">COMMIT MESSAGE</span>
         </div>
-        {#if status.changes.length > 0 || sel.wipSelected}
+        {#if status.changes.length > 0}
           {@const cx = wipCol * LANE_W + LANE_W / 2}
           {@const rowH = vp.rowH}
           <button
             class="graph-row wip-row"
             style:height="{rowH}px"
-            class:graph-row-selected={sel.wipSelected}
-            onclick={sel.selectWip}
+            onclick={() => onopenchanges?.()}
             onkeydown={(e) => moveGraphSelection(e, null)}
-            title="Open working tree changes"
-            aria-pressed={sel.wipSelected}
+            title="Open Changes"
           >
             <div class="branch-cell">
-              <span class="wip-chip mono">WIP</span>
+              <span class="wip-chip" title={status.branch}><Icon name="branch" size={12} /><bdi>{status.branch}</bdi></span>
             </div>
             <svg class="gutter" width={vp.gutterWidth} height={rowH} style="flex-shrink: 0; width: {vp.gutterWidth}px;">
               <!-- dashed stub hanging toward the HEAD commit's lane -->
               <line x1={cx} y1={rowH / 2 + NODE_R} x2={cx} y2={rowH} stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="2 2" opacity="0.7" />
-              {#if sel.wipSelected}
-                <circle cx={cx} cy={rowH / 2} r={NODE_R + 3} fill="none" stroke="var(--accent)" stroke-width="1.5" opacity="0.55" />
-              {/if}
               <circle cx={cx} cy={rowH / 2} r={NODE_R} fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="2.5 1.8" />
             </svg>
             <div class="commit-info">
               <div class="ci-top">
-                <span class="ci-subject wip-subject">Changes</span>
+                <span class="ci-subject wip-subject">{plural(changeCount(status), `uncommitted ${noun}`)}</span>
               </div>
               <div class="ci-meta">
-                <span class="dim">
-                  {status.changes.length ? `${plural(changeCount(status), noun)} changed` : 'No uncommitted changes'}{wipStagedCount > 0 ? ` · ${wipStagedCount} staged` : ''}
-                </span>
+                <span class="dim">now{wipStagedCount > 0 ? ` · ${wipStagedCount} staged` : ''}</span>
                 {#if wipConflictCount > 0}
-                  <span class="wip-conflicts" title="{plural(wipConflictCount, 'conflicted file')} — open the WIP panel to resolve">
+                  <span class="wip-conflicts" title="{plural(wipConflictCount, 'conflicted file')} — open Changes to resolve">
                     <Icon name="warning" size={12} /> {wipConflictCount} conflicted
                   </span>
                 {/if}
@@ -417,9 +414,6 @@
       bind:sheet={detailSheet}
       testid="git-detail"
     >
-      {#snippet action()}
-        {#if !fileTool && sel.wipSelected}<span class="dim">{plural(changeCount(status), noun)}</span>{/if}
-      {/snippet}
       {#if fileTool}
         <div class="file-tool" tabindex="-1" {@attach toolFocus}>
           {#if fileTool.kind === 'history'}
@@ -436,10 +430,6 @@
         <CommitDetailPane
           {repoId}
           {status}
-          {onstatus}
-          onresolve={onresolveconflicts}
-          compact={detailSheet}
-          wipSelected={sel.wipSelected}
           selectedSha={sel.selectedSha}
           selectedCommit={sel.selectedCommit}
           chips={sel.selectedCommit ? index.chipsFor(sel.selectedCommit) : []}
@@ -450,7 +440,6 @@
           onresume={() => sel.selectedSha && sel.scheduleDiff(sel.selectedSha, 0)}
           onfiletools={fileToolsMenu}
           oncommitmenu={commitMenu}
-          oncommitted={(sha) => { sel.selectWhenLoaded(sha); void data.refreshAfter(); }}
         />
       </div>
     </DetailPane>
@@ -614,7 +603,7 @@
       --branch-col-w: 136px; /* fits ▾+N and HEAD side by side (History opens on HEAD) */
     }
   }
-  /* The Detail pane's body: the file tool, or the commit / WIP under it. */
+  /* The Detail pane's body: the file tool, or the commit under it. */
   .file-tool,
   .detail-host {
     flex: 1;
@@ -756,10 +745,12 @@
     padding: 10px 12px 16px;
     font-size: var(--fs-xs);
   }
+  .wip-chip bdi { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wip-chip {
     display: inline-flex;
     align-items: center;
-    flex-shrink: 0;
+    gap: 4px;
+    min-inline-size: 0;
     font-size: var(--fs-xs);
     font-weight: 600;
     padding: 1px 6px;
@@ -767,8 +758,8 @@
     color: var(--text-dim);
     background: var(--surface-2);
   }
-  /* Conflicted-files chip on the WIP row — conflicts must be visible from the
-     graph itself, not only after opening the WIP panel. */
+  /* Conflicted-files chip on the uncommitted row — conflicts must be visible
+     from the graph itself, not only after opening Changes. */
   .wip-conflicts {
     display: inline-flex;
     align-items: center;

@@ -503,6 +503,7 @@
       cwd={cleanCwd}
       pickerStart={homePath}
       draftKey={stageDraftKey}
+      defaultOf={pickedCwd === null ? targetWs : null}
       rememberScope="threads:{targetWs}"
       error={cwdError}
       {accessMode}

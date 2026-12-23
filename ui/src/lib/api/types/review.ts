@@ -136,6 +136,9 @@ export interface ReviewTriage {
 
 export interface Review {
   scope_plan?: ReviewScopePlan | null;
+  /** The branch the run compared against ("main"); absent when it recorded none
+   *  (runs from before migration 0323, and reviews started on a pull request). */
+  base?: string | null;
   id: string;
   repo_id: string;
   pr_number: number;

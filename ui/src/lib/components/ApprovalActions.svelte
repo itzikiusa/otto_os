@@ -47,6 +47,8 @@
     /** Extra actions rendered before Deny (e.g. "Approve & always allow…"). */
     extra?: Snippet;
     size?: 'small' | 'normal';
+    /** Draw Deny without a border: rows in a list, where Approve leads. */
+    quietDeny?: boolean;
     testid?: string;
   }
   let {
@@ -64,6 +66,7 @@
     decided = null,
     extra,
     size = 'small',
+    quietDeny = false,
     testid,
   }: Props = $props();
 
@@ -83,6 +86,7 @@
     {@render extra?.()}
     <button
       class="btn"
+      class:ghost={quietDeny}
       class:small={size === 'small'}
       disabled={off}
       title={disabled ? disabledReason : undefined}

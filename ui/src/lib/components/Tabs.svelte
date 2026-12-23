@@ -5,6 +5,8 @@
     id: I;
     label: string;
     icon?: IconName;
+    /** Draw only `icon` (a narrow pane's header; ignored without one): the label and count stay in the name and the tooltip. */
+    iconOnly?: boolean;
     /** Shown after the label in --text-dim ("Pending 3"). */
     count?: number | string;
     /** Unsaved-changes dot indicator on the tab. */
@@ -21,8 +23,9 @@
 </script>
 
 <script lang="ts" generics="T extends string">
-  // The one in-pane tab strip (components.md §3): an underline under the
-  // selected tab, `role="tablist"` + `role="tab"` / `aria-selected`, roving
+  // The one tab strip (components.md §3): a grey track with a light part under
+  // the selected tab (the look of `.segmented` in app.css),
+  // `role="tablist"` + `role="tab"` / `aria-selected`, roving
   // tabindex with ←/→ (visual direction — RTL flips), Home/End, disabled tabs
   // skipped (lib/tabKeys.ts). Page-level tabs still go in PageHeader's `tabs`
   // snippet; 2–5 options that pick a VALUE stay a `.segmented`.
@@ -42,7 +45,8 @@
 
   interface Props {
     tabs: readonly TabItem<T>[];
-    value: T;
+    /** `null` while nothing is selected (a closed dock): any tab opens, the first takes Tab. */
+    value: T | null;
     onchange: (id: T) => void;
     /** aria-label of the tablist ("Queue details"). */
     label: string;
@@ -50,6 +54,9 @@
      *  `{idBase}-panel-{i}` — give the panel that id + aria-labelledby. */
     idBase?: string;
     size?: 'm' | 's';
+    /** `track` (default): one grey track, for the views of a page or pane. `pill` (default with
+     *  `onclose`): only the selected tab is filled, for open documents and a slim toolbar row. */
+    variant?: 'track' | 'pill';
     activate?: TabKeyOptions['activate'];
     /** Closable panels keep their close button outside the tab button. */
     onclose?: (id: T) => void;
@@ -59,8 +66,11 @@
     trailing?: Snippet;
     testid?: string;
   }
-  let { tabs, value, onchange, label, idBase, size = 'm', activate = 'focus', trailing, testid, onclose, onmenu, onwarm }: Props = $props();
+  let { tabs, value, onchange, label, idBase, size = 'm', variant, activate = 'focus', trailing, testid, onclose, onmenu, onwarm }: Props = $props();
+  const track = $derived((variant ?? (onclose ? 'pill' : 'track')) === 'track');
   const onkeydown = $derived(tabKeys({ activate }));
+  /** The tab that takes keyboard focus. */
+  const stop = $derived(tabs.some((t) => t.id === value) ? value : tabs.find((t) => !t.disabled)?.id);
 
   // ── Overflow affordance (S19-303) ─────────────────────────────────────────
   // The strip scrolls horizontally with its scrollbar hidden, so a hidden tab
@@ -82,7 +92,11 @@
   function updateFadeEdges(): void {
     const list = listEl;
     if (!list) return;
-    const max = list.scrollWidth - list.clientWidth;
+    let max = list.scrollWidth - list.clientWidth;
+    // The "More tabs" chevron takes its own room from the strip. When the tabs
+    // fit without it, it goes; else it would stay for good once it had shown.
+    const next = list.nextElementSibling as HTMLElement | null;
+    if (next && max <= next.offsetWidth + 4) max = 0;
     const pos = isRtl ? -list.scrollLeft : list.scrollLeft; // 0 = at the start edge
     fadeStart = max > 1 && pos > 1;
     fadeEnd = max > 1 && pos < max - 1;
@@ -108,7 +122,7 @@
       for (const el of Array.from(list.children)) tabsW += (el as HTMLElement).offsetWidth + 2;
       const cs = getComputedStyle(root);
       const inner = root.clientWidth - parseFloat(cs.paddingInlineStart || '0') - parseFloat(cs.paddingInlineEnd || '0');
-      wrapTrailing = tabsW + trail.offsetWidth + 8 > inner;
+      wrapTrailing = tabsW + trail.offsetWidth + 12 > inner;
     } else {
       wrapTrailing = false;
     }
@@ -185,7 +199,7 @@
   }
 </script>
 
-<div class="otabs" class:small={size === 's'} class:wrap-trailing={wrapTrailing} bind:this={rootEl}>
+<div class="otabs" class:small={size === 's'} class:track class:tabs-filled={variant === 'pill'} class:wrap-trailing={wrapTrailing} bind:this={rootEl}>
   <!-- The strip and its "More tabs" chevron share one row, which a wrap keeps whole. -->
   <div class="otabs-row">
   <div
@@ -209,9 +223,9 @@
         aria-selected={t.id === value}
         aria-label={onclose && !t.dirty ? t.label : undefined}
         aria-describedby={onclose && idBase && t.count != null && t.count !== '' ? `${idBase}-count-${t.id}` : undefined}
-        tabindex={t.id === value ? 0 : -1}
+        tabindex={t.id === stop ? 0 : -1}
         disabled={t.disabled}
-        title={t.title || undefined}
+        title={t.title || (t.icon && t.iconOnly ? [t.label, t.count].filter(Boolean).join(' ') : undefined)}
         data-testid={t.testid}
         onclick={() => {
           if (t.id !== value) onchange(t.id);
@@ -227,14 +241,14 @@
           } else onkeydown(e);
         }}
       >
-        {#if t.icon}<Icon name={t.icon} size={size === 's' ? 12 : 13} />{/if}
-        <span class="otab-label">{t.label}</span>
+        {#if t.icon}<Icon name={t.icon} size={t.iconOnly ? 14 : size === 's' ? 12 : 13} />{/if}
+        <span class={t.icon && t.iconOnly ? 'sr-only' : 'otab-label'}>{t.label}</span>
         {#if t.signal}<span class="otab-signal {t.signal}" aria-hidden="true"></span>{/if}
         {#if t.dirty}
           <span class="otab-dirty" aria-hidden="true"></span>
           <span class="sr-only"> (unsaved changes)</span>
         {/if}
-        {#if t.count !== undefined && t.count !== ''}<span class="otab-count" id={idBase ? `${idBase}-count-${t.id}` : undefined}>{t.count}</span>{/if}
+        {#if t.count !== undefined && t.count !== ''}<span class={t.icon && t.iconOnly ? 'sr-only' : 'otab-count'} id={idBase ? `${idBase}-count-${t.id}` : undefined}>{t.count}</span>{/if}
       </button>
     {/snippet}
     {#each tabs as t (t.id)}
@@ -260,26 +274,62 @@
 
 <style>
   .otabs {
+    /* The light part's height. It stays the same when a touch screen makes the
+       tab itself finger-sized; the track is 2 px taller on each side. */
+    --tab-h: 24px;
     display: flex;
-    align-items: stretch;
+    align-items: center;
     gap: 8px;
     padding-inline: 8px;
-    border-block-end: 1px solid var(--border);
+    min-block-size: 40px;
     min-width: 0;
     flex-shrink: 0;
   }
+  .otabs.small {
+    --tab-h: 22px;
+    min-block-size: 34px;
+  }
   .otabs-row {
     display: flex;
-    align-items: stretch;
-    gap: 8px;
-    flex: 1;
+    align-items: center;
+    gap: 4px;
+    flex: 0 1 auto;
     min-width: 0;
+    max-inline-size: 100%;
+  }
+  /* The track and the light part are drawn behind the tabs, centred, so
+     neither depends on how tall the tabs are. */
+  .track .otabs-row {
+    position: relative;
+    isolation: isolate;
+    padding: 2px;
+  }
+  .track .otabs-row::before,
+  .otab.on::before {
+    content: '';
+    box-sizing: border-box; /* the high-contrast frame stays inside */
+    position: absolute;
+    z-index: -1;
+    inset-inline: 0;
+    inset-block-start: calc(50% - var(--tab-h) / 2);
+    block-size: var(--tab-h);
+    border-radius: var(--radius-s);
+  }
+  .track .otabs-row::before {
+    inset-block-start: calc(50% - var(--tab-h) / 2 - 2px);
+    block-size: calc(var(--tab-h) + 4px);
+    border-radius: var(--radius-m);
+    background: var(--field-fill);
   }
   .otabs-list {
     display: flex;
     gap: 2px;
-    flex: 1;
+    flex: 0 1 auto;
     min-width: 0;
+    /* The light part's edge is drawn just outside its tab, and what scrolls
+       also clips: room for it on every side, taken back so nothing moves. */
+    padding: 2px;
+    margin: -2px;
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -312,12 +362,14 @@
   /* Tabs + trailing controls don't fit side by side: the controls take their
      own row under the strip instead of covering tabs. */
   .otabs.wrap-trailing {
-    flex-wrap: wrap;
-  }
-  .otabs.wrap-trailing .otabs-row {
-    flex-basis: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+    gap: 0;
+    padding-block: 4px 0;
   }
   .otabs.wrap-trailing .otabs-trailing {
+    margin: 0;
     padding-block: 4px;
   }
   .otabs-next {
@@ -328,6 +380,7 @@
     transform: scaleX(-1);
   }
   .otabs-trailing {
+    margin-inline-start: auto;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -339,28 +392,32 @@
     scroll-margin-inline: 28px;
   }
   .otab {
+    position: relative;
+    isolation: isolate;
+    flex: none;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
-    padding: 6px 10px;
-    /* The underline sits on the strip's border (−1 px) so it reads as one line. */
-    margin-block-end: -1px;
+    min-block-size: var(--tab-h);
+    padding: 0 10px;
     border: 0;
-    border-block-end: 2px solid transparent;
+    border-radius: var(--radius-s);
     background: transparent;
     color: var(--text-dim);
     font: inherit;
     font-size: var(--fs-s);
     white-space: nowrap;
     cursor: pointer;
-    transition: color var(--dur-fast) ease-out, border-color var(--dur-fast) ease-out;
+    transition: color var(--dur-fast) ease-out;
   }
   .small .otab {
-    padding: 4px 8px;
+    padding-inline: 8px;
     font-size: var(--fs-xs);
   }
-  /* Touch: a page's (default-size) tabs are finger-sized. */
+  /* Touch: a page's (default-size) tabs are finger-sized; the light part isn't. */
   @media (pointer: coarse) {
+    .otabs { --tab-h: 28px; }
     .otabs:not(.small) .otab {
       min-block-size: 44px;
     }
@@ -370,13 +427,20 @@
   }
   .otab.on {
     color: var(--text);
-    font-weight: 500;
-    border-block-end-color: var(--accent);
+    font-weight: 600;
+  }
+  .otab.on::before {
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
   }
   .otab:focus-visible {
     outline: 2px solid var(--accent-text);
     outline-offset: -2px;
-    border-radius: var(--radius-s);
+  }
+  /* High contrast drops fills and shadows: the selected tab keeps a frame. */
+  @media (forced-colors: active) {
+    .track .otabs-row::before { border: 1px solid ButtonText; }
+    .otab.on::before { border: 2px solid Highlight; }
   }
   .otab:disabled {
     opacity: var(--disabled-opacity);
@@ -393,21 +457,23 @@
     display: flex;
     align-items: center;
     max-inline-size: min(200px, 100%);
-    border-block-end: 2px solid transparent;
+    position: relative;
+    isolation: isolate;
+    border-radius: var(--radius-s);
   }
-  .otab-pair.current { border-color: var(--accent-solid); }
   .otab-pair .otab {
+    flex: 0 1 auto;
     align-self: stretch;
     min-inline-size: 0;
-    padding-inline: 6px 2px;
-    margin: 0;
-    border: 0;
+    padding-inline: 8px 2px;
     font-size: var(--fs-s);
-    font-weight: 500;
   }
+  /* The light part holds the tab and its close button. */
+  .otab-pair .otab.on { position: static; isolation: auto; }
+  .otab-pair:not(.current):hover { background: var(--hover); }
   .otab-pair .otab-label { text-overflow: ellipsis; overflow: hidden; }
   .otab-pair .otab-count { font-size: var(--fs-xs); }
-  .otab-pair .otab-close { flex: none; inline-size: 24px; block-size: 24px; }
+  .otab-pair .otab-close { position: relative; flex: none; inline-size: 24px; block-size: 24px; }
   .otab-signal { flex: none; inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--accent-solid); }
   .otab-signal.error { background: var(--danger); }
   .otab-signal.working { background: var(--status-working); }
@@ -416,6 +482,14 @@
   }
   @media (pointer: coarse) {
     .otab-pair .otab-close { inline-size: var(--hit-min); block-size: var(--hit-min); }
+  }
+  /* Pills in a slim row: a failing panel colours its count. */
+  .otabs.tabs-filled { flex: 0 1 auto; padding-inline: 0; min-block-size: 0; }
+  .tabs-filled .otab:hover:not(:disabled, .on) { background: var(--hover); }
+  .tabs-filled .otab-signal.error { display: none; }
+  .tabs-filled .otab-signal.error ~ .otab-count { color: var(--danger); }
+  @media (pointer: coarse) {
+    .otabs.tabs-filled:not(.small) .otab { min-block-size: var(--hit-min); }
   }
   .otab-dirty {
     inline-size: 6px;

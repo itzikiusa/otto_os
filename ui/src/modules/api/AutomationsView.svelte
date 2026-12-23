@@ -11,7 +11,7 @@
   import type { Id } from '../../lib/api/types';
 
   interface Props {
-    /** The pane's views (Collections | Automations | History), its header. */
+    /** The pane's views (Requests | Automations | History), its header; without them (a phone) the header names the page. */
     views?: Snippet;
     selectedId: Id | null;
     onselect: (id: Id) => void;
@@ -31,6 +31,7 @@
 <!-- A failed / in-flight load is not "No automations yet". -->
 <ListPane
   {views}
+  name={views ? undefined : 'API'}
   menu={canEdit ? () => [{ label: 'New automation…', icon: 'plus', action: () => void create() }] : undefined}
   loading={apiClient.automationsLoading && apiClient.automations.length === 0}
   error={apiClient.automations.length === 0 ? apiClient.automationsError : null}

@@ -219,7 +219,7 @@ test('F1/F2/E9 API Client: first use, failed initial load never shows onboarding
   // 3) Enter editor via genuine UI flow, populate saved request via Refresh collections, then edit blank draft -> stale refresh fails -> populated tree + Retry + draft preserved
   await page.getByRole('button', { name: 'New request' }).click();
   reqMode = 'seeded';
-  await page.getByRole('button', { name: 'Collections actions' }).click();
+  await page.getByRole('button', { name: 'Requests actions' }).click();
   await page.getByRole('menuitem', { name: 'Refresh collections' }).click();
   await expect(page.getByText('Health check').first()).toBeVisible({ timeout: 20_000 });
   const urlInput = page.getByLabel('Request URL');
@@ -227,9 +227,9 @@ test('F1/F2/E9 API Client: first use, failed initial load never shows onboarding
   await urlInput.fill('https://example.invalid/unsaved-f12-draft');
   await expect(urlInput).toHaveValue('https://example.invalid/unsaved-f12-draft');
 
-  // Trigger stale refresh failure via Collections pane menu -> Refresh collections while /requests/summaries returns 503
+  // Trigger stale refresh failure via Requests pane menu -> Refresh collections while /requests/summaries returns 503
   reqMode = 'fail';
-  await page.getByRole('button', { name: 'Collections actions' }).click();
+  await page.getByRole('button', { name: 'Requests actions' }).click();
   await page.getByRole('menuitem', { name: 'Refresh collections' }).click();
 
   const staleAlert = page.getByTestId('load-stale').filter({ hasText: 'Couldn’t refresh requests' });
@@ -343,14 +343,14 @@ test('F1/F2/E9 API Client: selecting saved Health check request populates its UR
   await healthRow.click();
   const urlInput = page.getByLabel('Request URL');
   await expect(urlInput).toHaveValue('https://example.invalid/health', { timeout: 15_000 });
-  await expect(page.getByLabel('Request name')).toHaveValue('Health check');
+  await expect(page.locator('.req-tab.active .req-tab-label')).toHaveText('Health check');
 
   // Edit the saved request URL and trigger a stale refresh failure
   await urlInput.fill('https://example.invalid/health?edited=1');
   await expect(urlInput).toHaveValue('https://example.invalid/health?edited=1');
 
   failSummaries = true;
-  await page.getByRole('button', { name: 'Collections actions' }).click();
+  await page.getByRole('button', { name: 'Requests actions' }).click();
   await page.getByRole('menuitem', { name: 'Refresh collections' }).click();
 
   const staleAlert = page.getByTestId('load-stale').filter({ hasText: 'Couldn’t refresh requests' });
@@ -366,7 +366,7 @@ test('F1/F2/E9 API Client: selecting saved Health check request populates its UR
   await expect(staleAlert).toHaveCount(0);
   await expect(healthRow).toBeVisible();
   await expect(urlInput).toHaveValue('https://example.invalid/health?edited=1');
-  await expect(page.getByLabel('Request name')).toHaveValue('Health check');
+  await expect(page.locator('.req-tab.active .req-tab-label')).toHaveText('Health check');
   await expectNoHorizontalOverflow(page);
   expect(errors, errors.join('\n')).toEqual([]);
 });

@@ -20,6 +20,7 @@ test.describe('sidebar customize', () => {
       localStorage.removeItem('otto_sidebar_hidden');
       localStorage.removeItem('otto_sidebar_favorites');
       localStorage.removeItem('otto_sidebar_group_order');
+      localStorage.removeItem('otto_sidebar_groups_opened');
       localStorage.setItem('otto_rail_expanded', '1');
     });
     await page.reload();
@@ -27,7 +28,7 @@ test.describe('sidebar customize', () => {
   });
 
   const usageItem = (page: Page) =>
-    page.locator('.navigator').getByRole('button', { name: 'Usage', exact: true });
+    page.locator('.navigator .nav-item[data-nav-id="usage"]');
 
   test('hide a module → gone, persists across reload, reset restores it', async ({ page }) => {
     // Visible by default.
@@ -54,6 +55,8 @@ test.describe('sidebar customize', () => {
     // Reset brings it back and clears the hidden set.
     await page.getByTestId('sidebar-edit-toggle').click();
     await page.getByTestId('sidebar-reset').click();
+    // It clears the Favorites too, so it asks first.
+    await page.getByRole('dialog', { name: 'Reset sidebar to default?' }).getByRole('button', { name: 'Reset sidebar', exact: true }).click();
     await page.getByTestId('sidebar-edit-toggle').click();
     await expect(usageItem(page)).toBeVisible();
     const hiddenAfter = await page.evaluate(() =>

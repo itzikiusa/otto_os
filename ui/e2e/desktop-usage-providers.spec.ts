@@ -48,6 +48,7 @@ for (const width of [390, 1280]) {
     test('per-provider model scales, aliases, distinct accounts and sessions with no readings', async ({ page }, info) => {
       const requests = await providerData(page);
       await page.getByTestId('usage-where-model').click();
+      await page.getByText('Models per day', { exact: true }).click();
       const select = page.getByRole('combobox', { name: 'Model provider' });
       const details = page.getByTestId('usage-model-details').getByRole('status');
       for (const [i, id] of families.entries()) {
@@ -86,7 +87,7 @@ for (const width of [390, 1280]) {
       await provider.selectOption(custom);
       await expect(row).toContainText('No token data');
       await expect(row).toContainText('History');
-      await expect(row).toContainText(/14:31 – .*16:07/);
+      await expect(row).toContainText(/, 2:31\sPM – .*, 4:07\sPM/);
       await expect(row.getByRole('button')).toHaveCount(0);
       await expectNoHorizontalOverflow(page);
       await page.screenshot({ path: info.outputPath('usage-provider.png'), scale: 'css' });
@@ -111,7 +112,8 @@ test('a window containing only unmetered activity opens history directly', async
   await expect(page.getByRole('heading', { name: 'Session history' })).toBeVisible();
   await expect(page.locator('.sess-row')).toHaveCount(4);
   await expect(page.getByTestId('usage-spend')).not.toContainText(/0 tokens|\$/);
-  await expect(page.getByRole('heading', { name: 'Tokens per day' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /tokens in/ })).toHaveCount(0);
+  await expect(page.locator('.daily-svg')).toHaveCount(0);
   await page.getByLabel('Session provider').selectOption('pi');
   await expect(page.locator('.sess-row')).toContainText('Terminal pi');
 });
@@ -166,7 +168,7 @@ test('history paginates both sets, retries a failed page and exports each sessio
   const where = page.getByTestId('usage-where');
   await expect(where).toContainText('2000 of 2002 sessions');
   await expect(where).toContainText('Filters and CSV cover the 2000 loaded sessions');
-  await expect(page.getByTestId('usage-export-summary')).toContainText('loaded only');
+  await expect(page.getByTestId('usage-export')).toHaveAttribute('title', /loaded only/);
   const held = await holdResponse(page, { path: /usage\/report\?.*sessions_offset=1000/, scope: 'Next page' });
   const load = page.getByRole('button', { name: 'Load more history' });
   await load.click();
@@ -179,7 +181,7 @@ test('history paginates both sets, retries a failed page and exports each sessio
   await where.getByRole('button', { name: 'Retry' }).click();
   await expect(where).toContainText('2002 of 2002 sessions');
   await expect(load).toHaveCount(0);
-  await expect(page.getByTestId('usage-export-summary')).not.toContainText('loaded only');
+  await expect(page.getByTestId('usage-export')).not.toHaveAttribute('title', /loaded only/);
   await page.getByLabel('Search sessions or dates').fill(' 1000');
   await expect(page.locator('.sess-row')).toHaveCount(2);
   await expect(where).toContainText('recorded 1000');

@@ -65,7 +65,7 @@
 {/if}
 
 <p class="lead">Otto reads the code and makes a collection with folders, parameters, logins, example bodies and a full OpenAPI document. No request is sent.</p>
-<Tabs size="s" label="Read from" tabs={[{ id: 'repo', label: 'Repository' }, { id: 'folder', label: 'Folder' }]} value={way} onchange={(id) => (way = id)} idBase={uid} />
+<div class="switch"><Tabs size="s" label="Read from" tabs={[{ id: 'repo', label: 'Repository' }, { id: 'folder', label: 'Folder' }]} value={way} onchange={(id) => (way = id)} idBase={uid} /></div>
 <div role="tabpanel" id="{uid}-panel-{way}" aria-labelledby="{uid}-tab-{way}">
   <form class="pick" onsubmit={(e) => { e.preventDefault(); go(); }}>
     {#if way === 'folder'}
@@ -96,8 +96,10 @@
 <style>
   .lead { margin: 0 0 10px; font-size: var(--fs-m); line-height: 1.5; }
   .dim { color: var(--text-dim); }
+  .switch :global(.otabs) { padding-inline: 0; }
   .pick { display: flex; flex-direction: column; gap: 10px; padding-block-start: 10px; }
   .pick > button { align-self: flex-start; }
+  @media (max-width: 640px), (pointer: coarse) { .pick :is(:global(input), select, button), .open button { min-block-size: 44px; } }
   .open { list-style: none; margin: 0 0 12px; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-m); }
   .open li { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: var(--fs-s); }
   .open li + li { border-block-start: 1px solid var(--separator); }

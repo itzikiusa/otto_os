@@ -6,10 +6,10 @@
 import type { Id, RuntimeEvent, RuntimeSession } from '../api/types';
 import { api } from '../api/client';
 import { factoryRunId } from '../factoryRuns.ts';
-import { personalAgentOf } from '../personalAgentBadges.ts';
+import { agentThreadNames, personalAgentOf } from '../personalAgentBadges.ts';
 import { runtimeWorks } from '../runtimeAgents.ts';
 
-type Row = Pick<RuntimeSession, 'id' | 'title' | 'provider' | 'workspace_id' | 'cwd' | 'last_active_at'> & { personal_agent?: string; run_id?: string };
+type Row = Pick<RuntimeSession, 'id' | 'title' | 'provider' | 'workspace_id' | 'cwd' | 'last_active_at'> & { personal_agent?: string; run_id?: string; named?: ReturnType<typeof agentThreadNames> };
 type Work = Pick<RuntimeSession, 'status' | 'background_tasks'>;
 interface Known { row: Row; seq: number; work: Work }
 
@@ -26,6 +26,8 @@ class RuntimeWorking {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private generation = 0;
   private working = $state.raw<Record<Id, Row>>({});
+  /** Bumped when the list was read: `row` is asked from templates. */
+  private reads = $state(0);
 
   /** The working threads, without the ones flagged as waiting on a person. */
   list(needsYou: Readonly<Record<Id, boolean>> = {}): Row[] {
@@ -37,8 +39,14 @@ class RuntimeWorking {
   }
 
   /** Every listed thread and whether it waits on a person, newest known state. */
-  threads(): { id: Id; title: string; waiting: boolean }[] {
-    return [...this.known.values()].map(({ row, work }) => ({ id: row.id, title: row.title, waiting: work.status === 'awaiting_permission' }));
+  threads(): { id: Id; title: string; waiting: boolean; since: string }[] {
+    return [...this.known.values()].map(({ row, work }) => ({ id: row.id, title: row.title, waiting: work.status === 'awaiting_permission', since: row.last_active_at }));
+  }
+
+  /** What is known of one listed thread, working or not. */
+  row(id: Id): Row | undefined {
+    void this.reads;
+    return this.known.get(id)?.row;
   }
 
   /** The sequence of the last event about a thread the list leaves out. */
@@ -66,7 +74,7 @@ class RuntimeWorking {
       listed.add(r.id);
       this.unlisted.delete(r.id);
       const { id, title, provider, workspace_id, cwd, last_active_at, status, background_tasks } = r;
-      const row = { id, title, provider, workspace_id, cwd, last_active_at, personal_agent: personalAgentOf(r.meta) ?? undefined, run_id: factoryRunId(r) ?? undefined };
+      const row = { id, title, provider, workspace_id, cwd, last_active_at, personal_agent: personalAgentOf(r.meta) ?? undefined, run_id: factoryRunId(r) ?? undefined, named: agentThreadNames(r.meta, title) };
       const had = this.known.get(id);
       // An event that arrived first knows better than this list.
       if (had && had.seq > r.last_sequence) this.known.set(id, { ...had, row });
@@ -80,6 +88,7 @@ class RuntimeWorking {
     for (const [id, seq] of before) {
       if (!listed.has(id) && this.known.get(id)?.seq === seq) this.drop(id);
     }
+    this.reads++;
   }
 
   private drop(id: Id): void {

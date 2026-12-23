@@ -102,7 +102,7 @@
   select { min-inline-size: 0; max-inline-size: min(300px, 100%); }
   .hint { margin: 0; font-size: var(--fs-xs); line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
   .hint.warn { color: var(--warning); }
-  @media (max-width: 640px) {
+  @media (max-width: 640px), (pointer: coarse) {
     .control { justify-items: stretch; }
     select { min-block-size: 44px; max-inline-size: none; }
   }

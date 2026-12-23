@@ -57,15 +57,22 @@ registerSqlResults(
 const FACTORY_BADGE_DELAY_MS = 6_000;
 
 export function installShell(deps: PaletteDeps): () => void {
-  let disposed = false, stopWork: (() => void) | undefined, stopFactory: (() => void) | undefined;
+  let disposed = false, stopWork: (() => void) | undefined, stopFactory: (() => void) | undefined, stopPlan: (() => void) | undefined, stopFacts: (() => void) | undefined;
   void import('../lib/stores/workAttention.svelte').then(({ workAttention }) => {
     if (!disposed) stopWork = workAttention.install();
   }, () => { /* keep raw notices available when offline */ });
-  // The Factory badge's two reads wait until the first page has loaded.
+  // The Factory badge's two reads and the sidebar's facts (plan limit, commits
+  // to pull, open connections) wait until the first page has loaded.
   const factoryTimer = setTimeout(() => {
     void import('../lib/stores/factoryNeedsLive.svelte').then(({ installFactoryNeeds }) => {
       if (!disposed) stopFactory = installFactoryNeeds();
     }, () => { /* no badge until the next start */ });
+    if (!isEmbedded) void import('../lib/stores/planLeftLive.svelte').then(({ installPlanLeft }) => {
+      if (!disposed) stopPlan = installPlanLeft();
+    }, () => { /* no number until the next start */ });
+    if (!isEmbedded) void import('../lib/stores/sidebarFactsLive.svelte').then(({ installSidebarFacts }) => {
+      if (!disposed) stopFacts = installSidebarFacts();
+    }, () => { /* Git and Connections say it once opened */ });
   }, FACTORY_BADGE_DELAY_MS);
   const stopPalette = installPaletteSources(deps);
   const stopBadge = $effect.root(() => {
@@ -171,6 +178,8 @@ export function installShell(deps: PaletteDeps): () => void {
     stopWork?.();
     clearTimeout(factoryTimer);
     stopFactory?.();
+    stopPlan?.();
+    stopFacts?.();
     stopPalette();
   };
 }

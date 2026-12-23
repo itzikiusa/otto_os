@@ -88,6 +88,12 @@ test('the editor keeps its own height per query tab', async ({ page }) => {
   await openWorkbench(page);
   const editor = page.locator('.qe-edit');
   await expect(editor).toBeVisible();
+  // The results, and the splitter above them, appear with the first run.
+  await expect(page.locator('.qe-splitter')).toBeHidden();
+  await editor.locator('.cm-content').click();
+  await page.keyboard.insertText('SELECT 1');
+  await page.keyboard.press('ControlOrMeta+Enter');
+  await expect(page.locator('.qe-splitter')).toBeVisible();
   const first = (await editor.boundingBox())!.height;
 
   // Drag the splitter up to shrink this tab's editor.

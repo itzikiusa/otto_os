@@ -407,7 +407,7 @@
       kind === 'terminal' && networkProfileId ? 'Network profile' : null,
       title.trim() ? `Title: ${title.trim()}` : null,
       kind === 'terminal' && extraDirs.length ? `+${plural(extraDirs.length, 'folder')}` : null,
-      kind === 'chat' && supervised ? 'Supervised' : null,
+      kind === 'chat' && supervised ? 'Asks before acting' : null,
       kind === 'terminal' && browser ? 'Browser tools' : null,
       kind === 'terminal' && mcpProfileIds.length ? 'MCP profile' : null,
     ].filter((c): c is string => c !== null),
@@ -627,9 +627,9 @@
 
 <Modal title="New session" onclose={requestClose} dismissable={!busy}>
   <div inert={checkingCwd || busy}>
-  <div class="seg kind-seg" role="radiogroup" aria-label="Session kind" data-testid="ns-kind">
+  <div class="segmented wide kind-seg" role="radiogroup" aria-label="Session kind" data-testid="ns-kind">
     {#each [['terminal', 'Terminal'], ['chat', 'Thread']] as [k, label] (k)}
-      <button type="button" class="seg-btn" class:active={kind === k} role="radio" aria-checked={kind === k} tabindex={kind === k ? 0 : -1} onkeydown={radioKey} onclick={() => switchKind(k as 'terminal' | 'chat')}>{label}</button>
+      <button type="button" role="radio" aria-checked={kind === k} tabindex={kind === k ? 0 : -1} onkeydown={radioKey} onclick={() => switchKind(k as 'terminal' | 'chat')}>{label}</button>
     {/each}
   </div>
   <div class="field">
@@ -697,12 +697,11 @@
     {/if}
   <div class="field">
     <div id="ns-ws-label" class="provider-label">Workspace</div>
-    <div class="seg" role="radiogroup" aria-labelledby="ns-ws-label">
+    <div class="segmented wide" role="radiogroup" aria-labelledby="ns-ws-label">
       {#if ws.current}
         <button
           type="button"
-          class="seg-btn"
-          class:active={!scratchMode}
+          class="ellipsis"
           role="radio" aria-checked={!scratchMode} tabindex={scratchMode ? -1 : 0} onkeydown={radioKey}
           title={ws.current.root_path}
           onclick={() => setScratch(false)}
@@ -712,8 +711,6 @@
       {/if}
       <button
         type="button"
-        class="seg-btn"
-        class:active={scratchMode}
         role="radio" aria-checked={scratchMode} tabindex={scratchMode || !ws.current ? 0 : -1} onkeydown={radioKey}
         title="Not tied to any workspace — starts in your home folder by default"
         onclick={() => setScratch(true)}
@@ -890,13 +887,12 @@
   .opt-chip { padding: 1px var(--sp-3); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text-dim); font-size: var(--fs-s); max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .prompt-input { resize: vertical; font: inherit; font-size: var(--fs-s); line-height: 1.4; }
   .provider-label { font-size: var(--fs-xs); font-weight: 500; color: var(--text-dim); margin-bottom: 4px; }
-  .seg { display: flex; gap: 4px; padding: 2px; background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-m); }
-  .seg-btn { flex: 1; min-width: 0; padding: 6px 10px; border: none; border-radius: var(--radius-s); background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-s); font-weight: 600; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--glass-shadow); }
-  .seg + .hint { display: block; margin-top: 6px; }
+  .wide { display: flex; }
+  .wide > button { flex: 1; min-inline-size: 0; }
+  .segmented + .hint { display: block; margin-top: 6px; }
   .home-notice { display: block; margin-top: 4px; color: var(--text-dim); }
   @media (pointer: coarse), (max-width: 640px) {
-    .seg-btn { min-block-size: 44px; }
+    .wide > button { min-block-size: 44px; }
   }
   .hint.batch { display: block; margin-top: 6px; }
   .toggle-row { display: flex; align-items: flex-start; gap: 8px; padding: 4px 0; cursor: pointer; }

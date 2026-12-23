@@ -19,9 +19,10 @@ test('persisting a tester draft does not repeatedly retrigger its own effect', a
   } finally { stop(); }
 });
 
-function tester() {
+/** `run` is the tester's; `discover` and `loadTools` are its parent's. */
+function tester(file: string, names: string[]) {
   const reply = deferred<any>();
-  const view = componentFunctions(new URL('../src/modules/mcp/ToolsTab.svelte',import.meta.url), ['run','discover','loadTools'],{
+  const view = componentFunctions(new URL(`../src/modules/mcp/${file}`,import.meta.url), names,{
     mcpCpApi:{cpInvoke:()=>reply.promise,cpDiscover:()=>reply.promise,cpTools:async()=>[{name:'new'}]},
     toolsGeneration:0,loading:false,tools:[],loadError:null,toasts:{success(){}},ondiscovered:()=>{},
     wsId:'A',selectedServerId:'s',testToolName:'first',argsText:'{}',dryRun:true,can:()=>true,
@@ -32,7 +33,7 @@ function tester() {
 
 test('a tool invocation cannot show a previous approval against a changed tool or arguments', async () => {
   for (const change of [{testToolName:'second'},{argsText:'{"next":true}'},{dryRun:false}]) {
-    const {view,reply} = tester();
+    const {view,reply} = tester('ToolTester.svelte',['run']);
     const pending = view.run();
     Object.assign(view,change);
     reply.resolve({decision:'pending_approval',approval_id:'previous'});
@@ -43,7 +44,7 @@ test('a tool invocation cannot show a previous approval against a changed tool o
 });
 
 test('a parent refresh supersedes a late tool discovery on the same server', async () => {
-  const {view,reply} = tester();
+  const {view,reply} = tester('ToolsTab.svelte',['discover','loadTools']);
   const pending = view.discover();
   await view.loadTools();
   reply.resolve([{name:'stale'}]);

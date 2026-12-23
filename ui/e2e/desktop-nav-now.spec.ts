@@ -80,3 +80,22 @@ test('three rows, "+1 more" opens Triage, a row jumps, the fold is remembered', 
   await expect(page.getByTestId('nav-now').getByRole('button', { name: /^Now/ })).toHaveAttribute('aria-expanded', 'false');
   await expect(page.getByTestId('nav-now-row')).toHaveCount(0);
 });
+
+test('its number is Home’s: a workflow that waits counts, another workspace is said beside it', async ({ page }) => {
+  await page.route(`**/api/v1/workspaces/${wsId}/workflow-runs/active`, (r) => r.fulfill({ json: [
+    { run_id: 'gate', workflow_id: 'nightly', workspace_id: wsId, workflow_name: 'Nightly check', status: 'running', started_at: new Date().toISOString(), nodes_total: 4, nodes_done: 2, waiting_approval: true },
+  ] }));
+  await boot(page, 1);
+  await page.route((u) => u.pathname.endsWith('/api/v1/mcp/approvals'), (r) => r.fulfill({ json: ['here', 'there'].map((id) => ({
+    id, kind: 'human_ask', title: 'Review ' + id, server_name: 'Accounting', tool: null, args_redacted_json: '{}', status: 'pending', requested_by_kind: 'agent',
+    workspace_id: id === 'here' ? wsId : 'another-workspace', created_at: new Date().toISOString(),
+  })) }));
+  await page.reload();
+  const now = page.getByTestId('nav-now');
+  await expect(now.getByRole('button', { name: /^Now 2 need you/ })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('.hello')).toHaveText('2 things need you');
+  await expect(now.getByTestId('nav-now-row')).toContainText(['Review here', 'Nightly check']);
+  await expect(now.getByRole('button', { name: /^1 elsewhere/ })).toBeVisible();
+  await now.getByTestId('nav-now-row').filter({ hasText: 'Nightly check' }).click();
+  await expect(page).toHaveURL(/#\/workflows\/nightly\/runs\/gate/);
+});

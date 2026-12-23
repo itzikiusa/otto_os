@@ -340,7 +340,7 @@
   .fd-count { margin-inline-start: auto; font-weight: 500; color: var(--text-dim); }
   .fd-hit-row { display: flex; align-items: center; border-radius: var(--radius-s); }
   .fd-hit-row:hover { background: var(--hover); }
-  .fd-hit-row.active { background: var(--accent-soft); }
+  .fd-hit-row.active { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .fd-hit {
     display: flex; align-items: baseline; gap: var(--sp-3); flex: 1; min-inline-size: 0; padding: var(--sp-1) var(--sp-3);
     border: none; border-radius: var(--radius-s); background: transparent; color: var(--text);

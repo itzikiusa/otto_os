@@ -80,8 +80,8 @@ for (const s of ['light', 'dark'] as const) {
         await pane.getByText('services', { exact: true }).click();
         await pane.getByText('auth-api', { exact: true }).click();
         await expect(page.locator('.read')).toBeVisible();
-        const toggle = page.getByTestId('vault-details-toggle');
-        if ((await toggle.getAttribute('aria-pressed')) !== 'true') await toggle.click();
+        await page.getByRole('button', { name: 'More note actions' }).click();
+        await page.getByRole('menuitemcheckbox', { name: /^Note details/ }).click();
         await expect(page.getByTestId('vault-details')).toBeVisible();
         await shot(page, `vault-desktop-detail-${s}`);
         await page.getByTestId('vault-details-close').click();
@@ -126,7 +126,8 @@ for (const s of ['light', 'dark'] as const) {
         await expect(pane).toBeHidden();
         await phoneChrome(page, false);
         await shot(page, `vault-phone-content-${s}`);
-        await page.getByTestId('vault-details-toggle').tap();
+        await page.getByRole('button', { name: 'More note actions' }).tap();
+        await page.getByRole('menuitemcheckbox', { name: /^Note details/ }).tap();
         const sheet = page.getByRole('dialog', { name: 'Note details' });
         await expect(sheet).toBeVisible();
         await settled(sheet);
@@ -210,7 +211,7 @@ for (const s of ['light', 'dark'] as const) {
         await expect(pane).toBeVisible({ timeout: 30_000 });
         await expect(pane.getByRole('heading', { name: 'Scenes' })).toBeVisible();
         await shot(page, `canvas-desktop-${s}`);
-        await page.getByRole('button', { name: 'Ask Otto', exact: true }).click();
+        await page.getByRole('button', { name: 'Ask Otto about this scene', exact: true }).click();
         await expect(page.getByTestId('canvas-assistant')).toBeVisible();
         await shot(page, `canvas-desktop-detail-${s}`);
         await page.getByTestId('canvas-assistant-close').click();

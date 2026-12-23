@@ -3,7 +3,7 @@
   // the side panel's Git tab and Threads' commit sheet. Every change is
   // included on open (staged when nothing is yet — uncheck a file to leave
   // it out), "Draft with agent" drafts the message on request, and ONE primary follows
-  // the checkout's state (lib/gitNextStep.ts): Commit and push → Push (↑N) →
+  // the checkout's state (lib/gitNextStep.ts): Commit 2 files → Push (↑N) →
   // Create pull request → Open pull request. A clean tree shows just that
   // next step; on Git's History (layout 'step', a pushed HEAD) only the pull
   // request one — the header carries Push.

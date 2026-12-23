@@ -31,7 +31,9 @@ async function sample(action: string, start: number, total: number, bytes: numbe
   // *after* painting, then sample the same live DOM synchronously.
   await rows.page().evaluate(() => new Promise<void>(resolve =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-  const result = await rows.evaluateAll(items => {
+  const read = () => rows.evaluateAll(items => {
+    // The grid can replace its cells between finding them and measuring them.
+    if (items.length && !items.some(item => item.isConnected)) return null;
     const visible = items.filter(item => {
       const box = item.getBoundingClientRect();
       if (!box.height || !box.width || box.top >= innerHeight || box.bottom <= 0) return false;
@@ -47,6 +49,8 @@ async function sample(action: string, start: number, total: number, bytes: numbe
     const label = (el?: Element) => el?.textContent?.trim().replace(/\s+/g, ' ').slice(0, 50);
     return { mounted: items.length, visible: visible.length, first: label(visible[0]), last: label(visible.at(-1)) };
   });
+  let result = await read();
+  while (!result) result = await read();
   console.log('large-view', JSON.stringify({ action, total, bytes, ms: Math.round(performance.now() - start), ...result }));
   expect(result.visible).toBeGreaterThan(0);
   return result;
@@ -250,7 +254,7 @@ test('a large one-file diff opens in stages and scrolls through the last line', 
   const text = Array.from({ length: total }, (_, i) => 'Daily row ' + String(i + 1).padStart(5, '0')).join('\n') + '\n';
   writeFileSync(join(dir, path), text);
   execFileSync('git', ['-C', dir, 'add', path]);
-  await page.goto(`/#/git/${repoId}/graph`);
+  await page.goto(`/#/git/${repoId}/changes`);
   const panel = page.locator('.wp-diff');
   const rows = panel.locator('.diff-body .vrow');
   const load = panel.getByRole('button', { name: 'Load anyway' });

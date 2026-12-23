@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createRafCoalescer } from '../../../lib/rafCoalesce';
-  // GoLand-style Multi-Tab Bar (locked 34px height, CLS = 0): Back/Forward cursor history,
+  // GoLand-style Multi-Tab Bar (locked height, CLS = 0): Back/Forward cursor history,
   // smart middle-ellipsis + parent-folder disambiguation, dirty dot / pin / read-only lock,
   // Local History / Git context items, overflow tabs picker, and Split Right / Down controls.
   // A WAI-ARIA tablist (roving tabindex, ←/→, Delete closes the focused tab); the active tab
@@ -260,34 +260,7 @@
 {#if ideLayout.stack}
   {#if idePhoneChrome.current.fileRow}<LazyMount lazy={IdePhoneTabRowLazy} what="file switcher" quiet />{/if}
 {:else}
-<div class="ide-tabs-row">
-  <div class="ide-nav-btns">
-    <button
-      type="button"
-      class="icon-btn"
-      aria-label="Navigate back"
-      title={`${backTooltip} (right-click for history)`}
-      disabled={!canIdeNavigateBack()}
-      onclick={() => void navigateIdeBack()}
-      oncontextmenu={(e) => openNavHistoryMenu(e, 'back')}
-      data-testid="ide-nav-back"
-    >
-      <Icon name="chevronLeft" size={13} />
-    </button>
-    <button
-      type="button"
-      class="icon-btn"
-      aria-label="Navigate forward"
-      title={`${forwardTooltip} (right-click for history)`}
-      disabled={!canIdeNavigateForward()}
-      onclick={() => void navigateIdeForward()}
-      oncontextmenu={(e) => openNavHistoryMenu(e, 'forward')}
-      data-testid="ide-nav-forward"
-    >
-      <Icon name="chevronRight" size={13} />
-    </button>
-  </div>
-
+<div class="ide-tabs-row reveal-host">
   <div class="ide-tabs-strip-wrap" class:fade-left={canScrollLeft} class:fade-right={canScrollRight}>
   <div class="ide-tabs-strip" role="tablist" aria-label="Open files" bind:this={stripEl} onscroll={updateScrollShadows} data-testid="ide-tabs-strip"><!-- ui-guards: allow: open-file tabs (close ×, dirty dot, pin) are not <Tabs> page views; same keys via onTabKey -->
     {#each ide.tabs as tab (tab.path)}
@@ -302,8 +275,6 @@
         class="ide-tab"
         class:active={isActive}
         class:preview={tab.preview}
-        class:has-error={hasErr}
-        class:has-warning={hasWarn}
         class:dragging={dragPath === tab.path}
         class:drop-target={dropTargetPath === tab.path}
         draggable="true"
@@ -329,12 +300,13 @@
           role="tab"
           aria-selected={isActive}
           tabindex={isActive ? 0 : -1}
+          aria-keyshortcuts="Delete"
           onkeydown={(e) => onTabKeydown(e, tab, isPinned)}
           onclick={() => activateTab(tab, !keepFocusInStrip)}
           ondblclick={() => keepTab(tab.path)}
           title={`${ide.relativePath(tab.path)}${tab.preview ? ' (preview — double-click to keep open)' : ''}${tab.readOnly ? ' (read-only)' : ''}${isDirty ? ' (unsaved)' : ''}${diag ? ` · ${diag.errors ? `${diag.errors} err` : ''}${diag.errors && diag.warnings ? ', ' : ''}${diag.warnings ? `${diag.warnings} warn` : ''}` : ''}`}
         >
-          <Icon name={tab.readOnly ? 'lock' : 'file'} size={12} />
+          {#if tab.readOnly}<Icon name="lock" size={12} />{/if}
           <span class="ide-tab-label" dir="ltr">{displayLabel}</span>
           {#if hasErr}
             <span class="ide-diag-dot is-err" aria-hidden="true"></span>
@@ -355,6 +327,7 @@
           type="button"
           class="icon-btn ide-tab-close"
           tabindex={-1}
+          aria-hidden="true"
           aria-label={isPinned ? `Unpin ${tab.name}` : `Close ${tab.name}`}
           title={isPinned ? 'Unpin tab' : 'Close tab'}
           onclick={() => (isPinned ? toggleIdeTabPinned(tab.path) : void ide.closeTab(tab.path))}
@@ -367,10 +340,37 @@
   </div>
 
   <div class="ide-tabs-end">
+    <div class="ide-nav-btns reveal-on-hover">
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Navigate back"
+        title={`${backTooltip} (right-click for history)`}
+        disabled={!canIdeNavigateBack()}
+        onclick={() => void navigateIdeBack()}
+        oncontextmenu={(e) => openNavHistoryMenu(e, 'back')}
+        data-testid="ide-nav-back"
+      >
+        <Icon name="chevronLeft" size={13} />
+      </button>
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label="Navigate forward"
+        title={`${forwardTooltip} (right-click for history)`}
+        disabled={!canIdeNavigateForward()}
+        onclick={() => void navigateIdeForward()}
+        oncontextmenu={(e) => openNavHistoryMenu(e, 'forward')}
+        data-testid="ide-nav-forward"
+      >
+        <Icon name="chevronRight" size={13} />
+      </button>
+    </div>
     <IdePreviewModeToggle />
     <button
       type="button"
       class="icon-btn ide-tabs-overflow-btn"
+      class:reveal-on-hover={!isOverflowing}
       class:is-overflow={isOverflowing}
       aria-label="All open tabs ({ide.tabs.length})"
       title="All open tabs ({ide.tabs.length})"
@@ -383,7 +383,7 @@
     {#if ide.activePath}
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn reveal-on-hover"
         aria-label="Split editor right"
         title="Split editor right"
         onclick={() => ide.activePath && ide.openInSplit(ide.activePath, 'right')}
@@ -393,7 +393,7 @@
       </button>
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn reveal-on-hover"
         aria-label="Split editor down"
         title="Split editor down"
         onclick={() => ide.activePath && ide.openInSplit(ide.activePath, 'down')}
@@ -419,12 +419,12 @@
 
 <style>
   .ide-tabs-row {
-    display: flex; align-items: stretch; block-size: var(--ide-tab-h, 34px); flex-shrink: 0;
+    display: flex; align-items: center; flex: 1 1 0; block-size: var(--ide-tab-h, 34px);
     background: var(--surface); border-block-end: 1px solid var(--border); min-inline-size: 0; overflow: hidden;
   }
-  .ide-nav-btns { display: inline-flex; align-items: center; gap: var(--sp-1); padding-inline: var(--sp-2); border-inline-end: 1px solid var(--border); flex-shrink: 0; }
+  .ide-nav-btns { display: inline-flex; align-items: center; gap: var(--sp-1); flex-shrink: 0; }
   .ide-tabs-strip-wrap {
-    position: relative; flex: 1; min-inline-size: 0; display: flex; align-items: stretch; overflow: hidden;
+    position: relative; flex: 1; align-self: stretch; min-inline-size: 0; display: flex; align-items: stretch; overflow: hidden;
   }
   .ide-tabs-strip-wrap.fade-left::before,
   .ide-tabs-strip-wrap.fade-right::after {
@@ -438,23 +438,22 @@
     inset-inline-end: 0;
     background: linear-gradient(to left, var(--surface), transparent);
   }
-  .ide-tabs-strip { flex: 1; min-inline-size: 0; display: flex; align-items: stretch; overflow-x: auto; scrollbar-width: none; }
+  .ide-tabs-strip { flex: 1; min-inline-size: 0; display: flex; align-items: stretch; gap: var(--sp-1); padding: var(--sp-2); overflow-x: auto; scrollbar-width: none; }
   .ide-tabs-strip::-webkit-scrollbar { display: none; }
   .ide-tab {
-    display: inline-flex; align-items: center; padding-inline-end: var(--sp-2);
-    border-inline-end: 1px solid var(--border); background: var(--surface); flex-shrink: 0; max-inline-size: 240px;
+    display: inline-flex; align-items: center; padding-inline-end: var(--sp-1);
+    border-radius: var(--radius-s); flex-shrink: 0; max-inline-size: 240px;
   }
-  .ide-tab.active { background: var(--bg); box-shadow: inset 0 -2px 0 var(--accent-solid); }
+  .ide-tab:hover { background: var(--hover); }
+  .ide-tab.active { background: var(--sel-fill); box-shadow: var(--sel-edge); }
   .ide-tab.dragging { opacity: var(--disabled-opacity); }
   .ide-tab.drop-target { box-shadow: inset 2px 0 0 var(--accent-solid); }
   .ide-tab.preview .ide-tab-label { font-style: italic; }
-  .ide-tab.has-error .ide-tab-label { color: var(--danger); }
-  .ide-tab.has-warning .ide-tab-label { color: var(--warning); }
   .ide-tab-btn {
     display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 100%; padding-inline: 10px var(--sp-2);
     background: transparent; border: none; color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; min-inline-size: 0;
   }
-  .ide-tab.active .ide-tab-btn { color: var(--text); font-weight: 500; }
+  .ide-tab.active .ide-tab-btn { color: var(--text); font-weight: 600; }
   .ide-tab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ide-diag-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; flex-shrink: 0; }
   .ide-diag-dot.is-err { background: var(--danger); }
@@ -463,12 +462,13 @@
   .ide-dirty-dot { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--accent-solid); flex-shrink: 0; }
   .ide-tabs-overflow-btn.is-overflow { inline-size: auto; padding-inline: var(--sp-2); gap: 2px; }
   .ide-tabs-count { font-size: var(--fs-xs); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text-dim); }
-  .ide-tab-close { opacity: var(--disabled-opacity); }
-  .ide-tab:hover .ide-tab-close, .ide-tab.active .ide-tab-close { opacity: 1; }
+  .ide-tab-close { opacity: 0; }
+  .ide-tab:is(:hover, :focus-within) .ide-tab-close, .ide-tab.active .ide-tab-close { opacity: 1; }
+  @media (hover: none) { .ide-tab-close { opacity: 1; } }
   /* A solid sibling, never drawn over the last tab. */
   .ide-tabs-end {
-    display: flex; align-items: center; gap: var(--sp-1); padding-inline: var(--sp-3); flex-shrink: 0;
-    background: var(--surface); border-inline-start: 1px solid var(--border);
+    display: flex; align-items: center; gap: var(--sp-1); padding-inline: var(--sp-2); flex-shrink: 0;
+    background: var(--surface);
   }
   .ide-disk-mark { display: inline-flex; color: var(--warning); flex-shrink: 0; }
   /* A touch tablet keeps the workbench: finger-sized tabs and controls (the halo in

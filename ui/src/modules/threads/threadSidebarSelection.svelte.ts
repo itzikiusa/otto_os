@@ -33,7 +33,7 @@ export function setupThreadSelection(pool: () => ReadonlyMap<string, Session>) {
     const pane = document.activeElement?.closest('.side-pane-head.selecting')?.closest('[data-testid="threads-sidebar"]');
     sel.stop();
     if (pane) void tick().then(() => {
-      const target = pane.querySelector<HTMLElement>('[data-testid="threads-select-toggle"]') ?? pane.querySelector<HTMLElement>('[data-testid="threads-sidebar-more"]');
+      const target = pane.querySelector<HTMLElement>('[data-testid="threads-select-toggle"]') ?? pane.querySelector<HTMLElement>('[data-testid="threads-project-filter"]');
       if (target) target.focus();
       else if (pane.isConnected) pane.querySelector<HTMLInputElement>('[data-testid="threads-search"]')?.focus();
       else void focusAppContent();

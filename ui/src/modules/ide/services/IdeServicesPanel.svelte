@@ -224,7 +224,7 @@
   /* Rows off screen skip layout and paint: 100+ services stay cheap. */
   .svc-row { display: flex; align-items: center; gap: 2px; padding-inline-end: var(--sp-1); content-visibility: auto; contain-intrinsic-size: auto 30px; }
   .svc-row:hover { background: var(--hover); }
-  .svc-row.is-selected { background: var(--accent-soft); }
+  .svc-row.is-selected { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .svc-main {
     flex: 1; min-inline-size: 0; display: flex; align-items: center; gap: var(--sp-2); min-block-size: 30px;
     padding-inline: var(--sp-3) var(--sp-1); background: none; border: 0; color: var(--text); font-size: var(--fs-s); text-align: start; cursor: pointer;

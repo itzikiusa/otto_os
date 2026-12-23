@@ -4,15 +4,13 @@ import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openThreadPanel } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Thread details (ThreadDetailsCard.svelte): ONE card for a thread's facts —
-// folder (Open in ▾), branch ▾, the one git action the checkout is ready for,
-// Changes +N −M, then its subagents. It floats top-right beside the
-// conversation while the right panel is closed and a whole reading column is
-// left (the column moves over, nothing is covered), heads the right panel
-// otherwise, and is dismissible (remembered) with ⋯ › View bringing it back.
+// Thread details: the header says the project and branch beside the title and
+// carries the one git action the checkout is ready for; the right panel's foot
+// (ThreadDetailsCard.svelte) has the folder (Open in ▾), the context and the
+// thread's subagents, and folds to one line (remembered) from ⋯ › View.
 // Real structured threads on the isolated daemon: Claude via otto-fake-claude
 // (`agent <s>` runs a background subagent), Codex via otto-fake-codex.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -79,7 +77,7 @@ async function shots(page: Page, name: string): Promise<void> {
   await page.emulateMedia({ colorScheme: 'light' });
 }
 
-test('the details card floats beside a Claude thread, heads the right panel, and lists its subagents', async ({ page }) => {
+test('the header leads with the title, the panel’s foot has the details, and lists its subagents', async ({ page }) => {
   test.setTimeout(150_000);
   await page.setViewportSize({ width: 1600, height: 1000 });
   const id = await thread('claude', 'Sync offline edits on reconnect');
@@ -87,21 +85,34 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   const conv = page.getByTestId(`runtime-thread-${id}`);
   await expect(conv).toBeVisible({ timeout: 30_000 });
 
-  // Top bar: project badge + "project / title" in reading type.
+  // Header: the title first, then where it runs, and the one git action (a
+  // dirty checkout → Commit).
   const crumbs = page.getByTestId('threads-breadcrumb');
-  await expect(crumbs.getByTestId('project-badge')).toHaveText(/^[A-Z0-9]{2}$/);
-  await expect(crumbs).toContainText('Sync offline edits on reconnect');
+  await expect(crumbs).toHaveText(/^\s*Sync offline edits on reconnect/);
+  await expect(crumbs.getByTestId('threads-header-project')).toContainText('harbor-');
+  await expect(crumbs.getByTestId('threads-header-branch')).toHaveText('feat/offline-sync', { timeout: 15_000 });
   expect(await crumbs.evaluate((el) => getComputedStyle(el).fontSize)).toBe('15px');
+  const gitAction = page.getByTestId('threads-git-action');
+  await expect(gitAction).toHaveAttribute('data-kind', 'commit');
+  await expect(gitAction).toHaveText('Commit…');
 
-  // The card: folder, branch, the git action (a dirty checkout → Commit), Changes.
+  // The panel is closed until asked for; its foot has the folder, and Changes
+  // counts what is not committed.
   const card = page.getByTestId('thread-details-card');
-  await expect(card).toBeVisible();
+  await expect(card).toHaveCount(0);
+  const panel = await openThreadPanel(page, 'changes');
+  await expect(panel.getByText(/^Not committed/).first()).toBeVisible();
+  await expect(panel.getByRole('tabpanel', { name: /^Changes/ })).toContainText('+2');
+  // A new file is "A", a plain letter, as in Git; the word behind it is Untracked.
+  const letter = panel.getByRole('button', { name: /^Untracked queue\.ts/ }).locator('.tch-kind');
+  await expect(letter).toHaveText('A');
+  await expect(letter).toHaveAttribute('title', 'Untracked');
+  expect(await letter.evaluate((el) => getComputedStyle(el).borderTopWidth)).toBe('0px');
+  await shots(page, 'details-changes');
+  await openThreadPanel(page, 'more');
+  await expect(card).toHaveCount(1);
   await expect(card.getByTestId('details-folder')).toContainText('harbor-');
-  await expect(card.getByTestId('details-branch')).toContainText('feat/offline-sync', { timeout: 15_000 });
-  await expect(card.getByTestId('details-git-action')).toHaveAttribute('data-kind', 'commit');
-  await expect(card.getByTestId('details-changes')).toContainText('+2');
-  await expectFullyInViewport(page, card, 'details card');
-  expect(await page.locator('.th-stage').evaluate((el) => getComputedStyle(el).getPropertyValue('--thread-card-reserve').trim())).toBe('296px');
+  await expectFullyInViewport(page, card, 'thread details');
 
   // Open in ▾ carries the project scripts (moved off the card).
   await card.getByTestId('details-open-in').click();
@@ -119,47 +130,45 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   await expect(subs).toContainText('Subagents · 1 working');
   const sub = subs.getByTestId('details-subagent');
   await expect(sub).toHaveAttribute('data-word', 'Working');
-  await expect(sub).toContainText(/PR sweep\s*Working\s*·\s*\d+s/);
+  await expect(sub).toContainText(/PR sweep\s*Working\s*·\s*\d+ s\b/);
 
-  // Nothing in the conversation runs under the card.
-  const cardBox = (await card.boundingBox())!;
+  // Nothing in the conversation runs under the panel.
+  const panelBox = (await panel.boundingBox())!;
   for (const el of [conv.getByText('agent 120', { exact: true }), conv.getByText("I'm waiting for the PR sweep to come back."), composer]) {
-    expect(overlaps((await el.boundingBox())!, cardBox), 'a message runs under the card').toBe(false);
+    expect(overlaps((await el.boundingBox())!, panelBox), 'a message runs under the panel').toBe(false);
   }
   await shots(page, 'details-desktop');
 
   // A turn's own subagent has no thread of its own (its row is in the
-  // timeline): its card row opens the right panel the card now heads (flat).
+  // timeline): its row here opens its live activity in the same panel.
   await expect(sub.getByTestId('agents-tasks-stop')).toBeVisible();
   await sub.getByRole('button', { name: /^PR sweep Working/ }).click();
-  const panel = page.getByTestId('threads-inspector');
   await expect(page.getByTestId('thread-details-card')).toHaveCount(1);
   await expect(panel.getByTestId('thread-details-card')).toBeVisible();
-  // The running worker opens its own tab. Expand its compact project
-  // summary to inspect the same roster without leaving that worker.
+  // Under the running worker the foot folds the roster; it opens without
+  // leaving that worker.
   await expect(panel.getByRole('tabpanel', { name: 'PR sweep' })).toContainText('Working');
-  await panel.getByTestId('details-summary').click();
+  await expect(panel.getByTestId('threads-more-title')).toHaveText('PR sweep');
+  await expect(panel.getByTestId('details-subagent')).toHaveCount(0);
+  await panel.getByTestId('details-subagents-cap').click();
   await expect(panel.getByTestId('details-subagent')).toContainText('PR sweep');
   const workerWidth = (await panel.boundingBox())!.width;
-  expect(await page.locator('.th-stage').evaluate((el) => getComputedStyle(el).getPropertyValue('--thread-card-reserve').trim())).toBe('0px');
   await shots(page, 'details-panel');
 
-  // Changes opens the Changes surface: the card folds to its one summary row
-  // and the panel opens wide enough for a diff, the conversation beside it.
-  await panel.getByTestId('details-changes').click();
-  await expect(page.getByTestId('threads-tab-changes')).toBeVisible();
-  await expect(panel.getByTestId('details-summary')).toBeVisible();
-  await expect(panel.getByTestId('details-folder')).toHaveCount(0);
+  // Changes is wide enough for a diff, the conversation beside it, and the
+  // panel keeps its one width.
+  await page.getByTestId('threads-tab-changes').click();
+  await expect(panel.getByRole('tabpanel', { name: /^Changes/ })).toBeVisible();
+  await expect(panel.getByTestId('details-folder')).toBeVisible();
+  await expect(panel.getByTestId('details-subagent')).toHaveCount(0);
   expect((await panel.boundingBox())!.width).toBeGreaterThanOrEqual(480);
   expect((await panel.boundingBox())!.width).toBe(workerWidth);
   expect((await conv.boundingBox())!.width).toBeGreaterThanOrEqual(600);
-  await page.getByTestId('open-side-panel').click();
-  await expect(page.getByTestId('thread-details-card')).toBeVisible();
 
   // Commit over the thread: Git's changes panel in a sheet, everything staged,
   // the message, Commit. The action then moves on — with no remote there is
-  // no next step, so the row goes (never a dead row) and Changes says "No changes".
-  await card.getByTestId('details-git-action').click();
+  // no next step, so the button goes (never a dead one) and Changes says so.
+  await gitAction.click();
   const sheet = page.getByTestId('thread-commit-sheet');
   await expect(sheet).toBeVisible();
   await expect(page.getByRole('dialog')).toContainText('Commit to feat/offline-sync');
@@ -172,41 +181,58 @@ test('the details card floats beside a Claude thread, heads the right panel, and
   await sheet.locator('.wc-commit').click();
   await expect(sheet).toHaveCount(0, { timeout: 20_000 });
   expect(git('log', '-1', '--format=%s').trim()).toBe('Queue offline edits');
-  await expect(card.getByTestId('details-git-action')).toHaveCount(0, { timeout: 20_000 });
-  await expect(card.getByTestId('details-changes')).toHaveText('No changes');
+  await expect(gitAction).toHaveCount(0, { timeout: 20_000 });
+  await expect(panel.getByRole('tabpanel', { name: /^Changes/ })).toContainText('Nothing to commit');
 
-  // Dismissed: gone and remembered; ⋯ › View › Thread details brings it back.
-  await card.getByTestId('details-dismiss').click();
-  await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
-  expect(await page.locator('.th-stage').evaluate((el) => getComputedStyle(el).getPropertyValue('--thread-card-reserve').trim())).toBe('0px');
+  // Folded to one line and remembered; ⋯ › View › Thread details does both ways.
+  const toggleDetails = async () => {
+    await page.getByTestId('threads-thread-menu').click();
+    await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
+    await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Thread details' }).click();
+  };
+  await toggleDetails();
+  await expect(card.getByTestId('details-summary')).toBeVisible();
+  await expect(card.getByTestId('details-folder')).toHaveCount(0);
   await page.reload();
   await expect(conv).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
-  await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'View', exact: true }).click();
-  await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name: 'Thread details' }).click();
-  await expect(page.getByTestId('thread-details-card')).toBeVisible();
-
-  // No room beside a reading column: the card does not float (it heads the panel).
-  await page.setViewportSize({ width: 1300, height: 900 });
-  await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
+  await openThreadPanel(page, 'changes');
+  await expect(card.getByTestId('details-summary')).toBeVisible();
+  await expect(card.getByTestId('details-folder')).toHaveCount(0);
+  // A file has the panel's full height: no foot there, not even the line.
+  await openThreadPanel(page, 'files');
+  await expect(card).toHaveCount(0);
+  await openThreadPanel(page, 'browser');
+  await expect(card.getByTestId('details-summary')).toBeVisible();
+  await openThreadPanel(page, 'changes');
+  await toggleDetails();
+  await expect(card.getByTestId('details-folder')).toBeVisible();
+  // With the panel closed the same row opens it.
   await page.getByTestId('open-side-panel').click();
+  await expect(card).toHaveCount(0);
+  await toggleDetails();
+  await expect(card.getByTestId('details-folder')).toBeVisible();
+
+  // A narrower window: the same one panel, open or closed as a whole.
+  await page.setViewportSize({ width: 1300, height: 900 });
+  await openThreadPanel(page, 'changes');
   await expect(page.getByTestId('threads-inspector').getByTestId('thread-details-card')).toBeVisible();
   await page.getByTestId('open-side-panel').click();
 
-  // Phone: never floating; the details drawer heads with it; no sideways scroll.
+  // Phone: the drawer's foot has it, with the branch the header has no room for.
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
   await page.getByTestId('open-side-panel').click();
   const drawerCard = page.getByTestId('thread-details-card');
   await expect(drawerCard).toBeVisible();
-  await expectFullyInViewport(page, drawerCard, 'details card (phone drawer)');
+  await expect(drawerCard.getByTestId('details-branch')).toContainText('feat/offline-sync');
+  await expect(drawerCard.getByTestId('details-changes')).toHaveText('No changes');
+  await expectFullyInViewport(page, drawerCard, 'thread details (phone drawer)');
   await expectNoHorizontalOverflow(page);
   await shots(page, 'details-phone');
 });
 
-test('a Codex thread gets the same card; a thread with no subagents shows no Subagents section', async ({ page }) => {
+test('a Codex thread gets the same details; with no subagents they say None', async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 1000 });
   const id = await thread('codex', 'Codex details');
   await page.goto(`/#/threads/${id}`);
@@ -216,11 +242,13 @@ test('a Codex thread gets the same card; a thread with no subagents shows no Sub
   await composer.fill('hello');
   await composer.press('Enter');
   await expect(conv.getByText('hello').last()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('threads-header-branch')).toHaveText('feat/offline-sync', { timeout: 15_000 });
+  await openThreadPanel(page, 'more');
   const card = page.getByTestId('thread-details-card');
   await expect(card).toBeVisible();
-  await expect(card.getByTestId('details-branch')).toContainText('feat/offline-sync', { timeout: 15_000 });
   await expect(card.getByTestId('details-subagents')).toHaveCount(0);
-  // The new-thread stage floats the same card for the draft's folder.
+  await expect(card.getByTestId('details-no-subagents')).toHaveText(/Subagents\s*None/);
+  // The new-thread stage has the same details for the draft's folder.
   await page.goto('/#/threads/new');
   await expect(page.getByTestId('new-thread-stage')).toBeVisible({ timeout: 30_000 });
   await expect(page.getByTestId('thread-details-card')).toBeVisible();

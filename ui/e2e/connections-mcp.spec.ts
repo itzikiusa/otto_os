@@ -18,6 +18,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx, seedRedis } from './seed';
+import { openEveryTool } from './mcp-catalog-fixture';
 import { McpStdio, withMcpSession } from './mcp-session-fixture';
 
 test.beforeEach(({}, testInfo) => {
@@ -135,15 +136,12 @@ test('Connections MCP: real otto MCP server queries a live DB read-only', async 
   expect(selStatus, 'a SELECT must not be refused as a write').not.toBe(403);
 
   // ---- (5) the UI shows the toggle -----------------------------------------
-  // Settings ▸ MCP servers moved to the MCP Control Plane: the old link lands
-  // on its Servers page, and the per-workspace `otto` toggle is "Attach to
-  // sessions" on the Tools page (one copy).
+  // Settings ▸ MCP servers moved to MCP: the old link lands on Connections,
+  // and the per-workspace `otto` toggle is "Sessions here" in Access.
   await page.goto('/#/settings/mcp-servers');
   await expect.poll(() => page.evaluate(() => location.hash), { timeout: 30_000 }).toBe('#/mcp/servers');
-  // The page reopens on the section last used (another spec may have left it
-  // on External servers), so open the Tools section first.
   await page.goto('/#/mcp');
-  await page.getByRole('tablist', { name: 'MCP sections' }).getByRole('tab', { name: 'Tools' }).click();
-  await page.getByTestId('mcp-access-summary').click();
+  await page.getByRole('tablist', { name: 'MCP sections' }).getByRole('tab', { name: 'Access' }).click();
+  await openEveryTool(page, 'sessions');
   await expect(page.locator('input[data-testid="mcp-session-attach"]')).toBeVisible({ timeout: 30_000 });
 });

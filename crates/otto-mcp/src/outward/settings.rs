@@ -164,6 +164,7 @@ pub async fn status(pool: &DbPool, user_id: &otto_core::Id) -> Result<Value> {
             _ => {}
         }
     }
+    let tokens = super::effect::TokenFacts::load(pool).await?;
     let tools: Vec<Value> = otto_tool_specs_cached()
         .iter()
         .map(|t| {
@@ -194,7 +195,7 @@ pub async fn status(pool: &DbPool, user_id: &otto_core::Id) -> Result<Value> {
             } else {
                 Vec::new()
             };
-            json!({
+            let mut row = json!({
                 "name": name,
                 "description": t["description"],
                 "mutating": t["mutating"],
@@ -212,7 +213,13 @@ pub async fn status(pool: &DbPool, user_id: &otto_core::Id) -> Result<Value> {
                 // Every enabled rule (any scope) that auto-approves this tool
                 // somewhere — what the catalog shows as badges.
                 "auto_approved_by": auto_approved_by,
-            })
+            });
+            if let (Some(row), Value::Object(facts)) =
+                (row.as_object_mut(), super::effect::facts(short, &tokens))
+            {
+                row.extend(facts);
+            }
+            row
         })
         .collect();
     let prefix = AuthRepo::new(pool.clone())

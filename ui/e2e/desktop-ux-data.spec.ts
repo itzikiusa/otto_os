@@ -41,7 +41,7 @@ for (const input of ['click', 'Space'] as const) {
     if (input === 'click') await directory.click();
     else { await directory.focus(); await directory.press('Space'); }
     await expect(page.locator('.sftp .crumbs')).toContainText('reports');
-    await expect(page.locator('.sftp .list')).toContainText('Empty directory.');
+    await expect(page.locator('.sftp .list')).toContainText('Empty directory');
   });
 }
 
@@ -70,5 +70,8 @@ test('API phone exposes response tabs and JSON body modes', async ({ page }) => 
   await expect(responseTabs).toBeVisible();
   await responseTabs.scrollIntoViewIfNeeded();
   await expectFullyInViewport(page, responseTabs.getByRole('tab', { name: 'Timeline' }));
-  await expectFullyInViewport(page, page.getByRole('button', { name: 'Tree', exact: true }));
+  const view = page.getByRole('button', { name: 'Body view: Pretty', exact: true });
+  await expectFullyInViewport(page, view);
+  await view.click();
+  await expectFullyInViewport(page, page.getByRole('menuitemcheckbox', { name: 'Tree', exact: true }));
 });

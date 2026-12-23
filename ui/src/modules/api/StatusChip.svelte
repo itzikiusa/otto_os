@@ -7,11 +7,13 @@
     status: number | null | undefined;
     text?: string | null;
     small?: boolean;
+    /** The coloured words alone, no pill: the response's own status line. */
+    plain?: boolean;
   }
-  let { status, text = null, small = false }: Props = $props();
+  let { status, text = null, small = false, plain = false }: Props = $props();
 </script>
 
-<span class="schip {statusTone(status)}" class:small title={statusWord(status)}>
+<span class="schip {statusTone(status)}" class:small class:plain title={statusWord(status)}>
   {status ?? 'No response'}{#if text}&nbsp;{text}{/if}
 </span>
 
@@ -38,4 +40,5 @@
   .redirect { color: var(--info); background: var(--info-soft); }
   .client { color: var(--warning); background: var(--warning-soft); }
   .server { color: var(--danger); background: var(--danger-soft); }
+  .plain { height: auto; padding: 0; background: none; font-size: var(--fs-s); }
 </style>

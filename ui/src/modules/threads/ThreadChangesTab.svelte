@@ -5,17 +5,17 @@
   // Review an uncommitted change, one outgoing commit or the full outgoing range.
   import { focusRow, focusSettled } from './changesFocus';
   import { tick } from 'svelte';
-  import { indexNotesByLine, kindLabel, kindTone, notesForLine, windowHunks } from './changesHelpers';
+  import { indexNotesByLine, kindLabel, kindLetter, kindTone, notesForLine, windowHunks } from './changesHelpers';
   import { api, isAbortError } from '../../lib/api/client';
   import { copyWithToast } from '../../lib/clipboard';
   import { confirmer } from '../../lib/confirm.svelte';
   import { ensureHljs, highlightLine, langFromPath } from '../../lib/hl';
   import { toasts } from '../../lib/toast.svelte';
-  import Badge from '../../lib/components/Badge.svelte';
   import EmptyState from '../../lib/components/EmptyState.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { loadErrorText } from '../../lib/loadError';
+  import { hunkRange } from '../../lib/hunkLabel';
   import { plural } from '../../lib/plural';
   import { onTabKey } from '../../lib/tabKeys';
   import { git } from '../../lib/stores/git.svelte';
@@ -108,6 +108,7 @@
       deleted: live.summary[c.path]?.deleted ?? null,
     })),
   );
+  const workingTotals = $derived(workingRows.reduce((t, r) => ({ added: t.added + (r.added ?? 0), deleted: t.deleted + (r.deleted ?? 0) }), { added: 0, deleted: 0 }));
   const rows = $derived(activeScope === 'commits' ? commitFiles : workingRows);
   const filteredRows = $derived.by(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -460,7 +461,7 @@
   </Modal>
 {/if}
 
-<div class="tch-wrap" data-testid="inspector-changes-tab">
+<div class="tch-wrap reveal-host" data-testid="inspector-changes-tab">
   {#if !repo && (!threadRepos.checked(sessionCwd, workspaceId) || lookupError)}
     <LoadState variant="panel" what="the thread’s checkout" loading={!lookupError} error={lookupError}
       empty onretry={() => threadRepos.retry(sessionCwd, workspaceId)} />
@@ -482,11 +483,11 @@
             class:active={activeScope === 'working'}
             aria-pressed={activeScope === 'working'}
             onkeydown={onTabKey}
-            title="Uncommitted changes in the working tree"
+            title="Changes in the working tree that are not committed"
             data-testid="changes-scope-working"
             onclick={() => (scope = 'working')}
           >
-            Uncommitted{status && status.changes.length > 0 ? ` ${changeCount(status)}` : ''}
+            Not committed{status && status.changes.length > 0 ? ` ${changeCount(status)}` : ''}
           </button>
           <button
             type="button"
@@ -502,34 +503,31 @@
         </div>
       {:else}
         <div class="tch-repo-meta">
-          <Icon name="branch" size={13} />
-          <span class="mono ellipsis" dir="ltr">{status?.branch ?? repo.name}</span>
-          {#if status && status.changes.length > 0}
-            <Badge tone="info" label={`${changeCount(status)}`} />
+          <span class="ellipsis" title="In {repo.name}{status?.branch ? `, ${status.branch}` : ''}">{status && !status.changes.length ? 'Nothing to commit' : 'Not committed'}</span>
+          {#if workingTotals.added || workingTotals.deleted}
+            <span class="tch-counts mono" dir="ltr"><span class="tch-add">+{workingTotals.added}</span><span class="tch-del">-{workingTotals.deleted}</span></span>
           {/if}
         </div>
       {/if}
       <div class="tch-head-actions">
-        <div class="segmented" role="group" aria-label="Diff layout">
-          <button
-            type="button"
-            class:active={diffMode === 'unified'}
-            aria-pressed={diffMode === 'unified'}
-            onkeydown={onTabKey}
-            onclick={() => (diffMode = 'unified')}
-          >
-            Unified
-          </button>
-          <button
-            type="button"
-            class:active={diffMode === 'split'}
-            aria-pressed={diffMode === 'split'}
-            onkeydown={onTabKey}
-            onclick={() => { userPickedMode = true; diffMode = 'split'; }}
-          >
-            Split
-          </button>
-        </div>
+        <span class="tch-tools reveal-on-hover">
+          {#if activeFileDiff?.hunks.length && !diffLoading}
+            {@const split = diffMode === 'split'}
+            <button type="button" class="icon-btn" aria-label="Old and new side by side" title="Old and new side by side" aria-pressed={split} onclick={() => { userPickedMode = true; diffMode = split ? 'unified' : 'split'; }}><Icon name="columns" size={14} /></button>
+            <button type="button" class="icon-btn" aria-label="Wrap lines" title="Wrap lines" aria-pressed={codeWrap.enabled} onclick={() => codeWrap.toggle()}><Icon name="wrap" size={14} /></button>
+            {#if filteredRows.length > 1}
+              <button type="button" class="icon-btn" aria-label="Previous file" title="Previous file" onclick={() => stepFile(-1)}><Icon name="chevronLeft" size={12} /></button>
+              <button type="button" class="icon-btn" aria-label="Next file" title="Next file" onclick={() => stepFile(1)}><Icon name="chevronRight" size={12} /></button>
+            {/if}
+            {#if activeFileDiff.hunks.length > 1}
+              <button type="button" class="icon-btn" aria-label="Previous hunk" title="Previous hunk" onclick={() => stepHunk(-1)}><Icon name="chevronUp" size={12} /></button>
+              <button type="button" class="icon-btn" aria-label="Next hunk" title="Next hunk" onclick={() => stepHunk(1)}><Icon name="chevronDown" size={12} /></button>
+            {/if}
+            {#if oncontext && threadId}
+              <button type="button" class="icon-btn" aria-label="Add file diff to chat" title="Add file diff to chat" data-testid="diff-file-context" onclick={() => addDiff()}><Icon name="comment" size={14} /></button>
+            {/if}
+          {/if}
+        </span>
         <button
           type="button"
           class="icon-btn"
@@ -620,7 +618,8 @@
                 title={ch.oldPath && ch.oldPath !== ch.path ? `${ch.oldPath} → ${ch.path}` : ch.path}
                 onclick={() => (selectedPath = ch.path)}
               >
-                <span title={kindLabel(ch.kind)}><Badge tone={kindTone(ch.kind)} variant="outline" label={ch.kind.slice(0, 1).toUpperCase()} /></span>
+                <span class="tch-kind {kindTone(ch.kind)}" title={kindLabel(ch.kind)} aria-hidden="true">{kindLetter(ch.kind)}</span>
+                <span class="sr-only">{kindLabel(ch.kind)}</span>
                 <span class="mono ellipsis">{ch.path}</span>
                 {#if ch.added || ch.deleted}
                   <span class="tch-counts mono">
@@ -669,24 +668,10 @@
             {/snippet}
 
             {#if activeFileDiff}
-              <div class="tch-diff-bar">
-                <button type="button" class="icon-btn" aria-label="Wrap lines" title="Wrap lines" aria-pressed={codeWrap.enabled} onclick={() => codeWrap.toggle()}><Icon name="wrap" size={14} /></button>
-                {#if filteredRows.length > 1}
-                  <button type="button" class="icon-btn" aria-label="Previous file" title="Previous file" onclick={() => stepFile(-1)}><Icon name="chevronLeft" size={12} /></button>
-                  <button type="button" class="icon-btn" aria-label="Next file" title="Next file" onclick={() => stepFile(1)}><Icon name="chevronRight" size={12} /></button>
-                {/if}
-                {#if activeFileDiff.hunks.length > 1}
-                  <button type="button" class="icon-btn" aria-label="Previous hunk" title="Previous hunk" onclick={() => stepHunk(-1)}><Icon name="chevronUp" size={12} /></button>
-                  <button type="button" class="icon-btn" aria-label="Next hunk" title="Next hunk" onclick={() => stepHunk(1)}><Icon name="chevronDown" size={12} /></button>
-                {/if}
-                {#if oncontext && threadId}
-                  <button type="button" class="btn small" data-testid="diff-file-context" onclick={() => addDiff()}>Add file diff to chat</button>
-                {/if}
-              </div>
               <div class="tch-hunks mono hljs" class:wrap={codeWrap.enabled} dir="ltr">
                 {#each shownDiff.shown as { hunk, hIdx, lines, split } (hIdx)}
-                  <div class="tch-hunk-head" data-hunk-idx={hIdx}><span>{hunk.header}</span>
-                    {#if oncontext && threadId}<button type="button" class="btn small ghost" data-testid="diff-hunk-context-{hIdx}" onclick={() => addDiff({ hunk: hIdx })}>Add hunk to chat</button>{/if}
+                  <div class="tch-hunk-head" data-hunk-idx={hIdx}><span title={hunk.header}>{hunkRange(hunk.header)}</span>
+                    {#if oncontext && threadId}<button type="button" class="btn small ghost reveal-on-hover" data-testid="diff-hunk-context-{hIdx}" onclick={() => addDiff({ hunk: hIdx })}>Add hunk to chat</button>{/if}
                   </div>
                   {#if !split}
                     {#each lines as ln, lIdx (lIdx)}
@@ -755,12 +740,16 @@
   .tch-paused { padding: var(--sp-1) var(--sp-2); color: var(--text-dim); font-size: var(--fs-s); }
   .tch-filter { padding: 4px 6px; border-block-end: 1px solid var(--border); flex-shrink: 0; }
   .tch-filter-in { inline-size: 100%; font-size: var(--fs-xs); }
-  .tch-diff-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 8px; border-block-end: 1px solid var(--border); background: var(--surface); }
+  .tch-tools { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; }
   .tch-files { max-block-size: min(34%, 192px); overflow-y: auto; padding: 4px 6px; border-block-end: 1px solid var(--border); display: flex; flex-direction: column; gap: 2px; flex-shrink: 0; }
   .tch-file-row { display: flex; align-items: center; gap: 4px; border-radius: var(--radius-s); }
   .tch-file-row:hover { background: var(--hover); }
-  .tch-file-row.selected { background: var(--accent-soft); }
+  .tch-file-row.selected { background: var(--sel-fill); box-shadow: var(--sel-edge); font-weight: 600; }
   .tch-file-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 0; background: transparent; color: var(--text); font: inherit; font-size: var(--fs-xs); text-align: start; cursor: pointer; }
+  .tch-kind { inline-size: 14px; flex-shrink: 0; color: var(--info); font-family: var(--font-mono); font-weight: 600; text-align: center; }
+  .tch-kind.ok { color: var(--success); }
+  .tch-kind.warn { color: var(--warning); }
+  .tch-kind.bad { color: var(--danger); }
   .tch-counts { margin-inline-start: auto; display: inline-flex; gap: 4px; font-size: var(--fs-xs); flex-shrink: 0; }
   .tch-add { color: var(--success); }
   .tch-del { color: var(--danger); }

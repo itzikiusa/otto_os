@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apiCtx } from './seed';
-import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openThreadPanel } from './helpers';
 import type { Locator } from '@playwright/test';
 
 /** Relative luminance (0 dark … 1 light) of an element's computed background. */
@@ -115,7 +115,7 @@ test('a Codex runtime thread streams, asks inline, queues a follow-up and stops'
   await composer.fill('hang');
   await composer.press('Enter');
   await expect(thread.getByTestId('runtime-stop')).toBeVisible({ timeout: 15_000 });
-  await expect(thread.getByTestId('runtime-working')).toContainText(/Working · .+ · \d+s/);
+  await expect(thread.getByTestId('runtime-working')).toContainText(/Working · .+ · \d+ s\b/);
   await composer.fill('after the stop');
   await thread.getByRole('button', { name: 'Queue after turn' }).click();
   await expect(thread.getByTestId('runtime-queued')).toContainText('after the stop');
@@ -178,7 +178,7 @@ test('a Codex runtime thread streams, asks inline, queues a follow-up and stops'
 
   // The thread's terminal drawer: a shell in the thread's folder.
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Terminal drawer' }).click();
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: /^\s*Terminal\b/ }).click();
   await expect(page.locator('[data-testid^="thread-terminal-drawer-"]')).toBeVisible({ timeout: 15_000 });
   await page.screenshot({ path: info.outputPath('runtime-terminal-light.png'), animations: 'disabled' });
 
@@ -190,8 +190,8 @@ test('a Codex runtime thread streams, asks inline, queues a follow-up and stops'
   await page.getByRole('button', { name: 'Rename', exact: true }).last().click();
   await expect(page.getByTestId('threads-breadcrumb')).toContainText('Renamed runtime');
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Close thread…' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Close thread', exact: true }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'End thread…' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'End thread', exact: true }).click();
   const sidebar = page.getByTestId('threads-sidebar');
   await sidebar.getByTestId('threads-history-toggle').click();
   await sidebar.locator('[data-testid^="thread-history-"]', { hasText: 'Renamed runtime' }).getByRole('button').first().click();
@@ -235,7 +235,7 @@ test('a Codex runtime thread streams, asks inline, queues a follow-up and stops'
 // starts in the background keeps it busy past its turn and the agent goes on
 // by itself when that work ends; a background subagent is a card with its
 // own activity; a closed thread reopens when you send to it; Delete honours
-// Settings › "Closing a session tab" = Always delete.
+// Settings › "Ending a session" = Always delete.
 // ─────────────────────────────────────────────────────────────────────────────
 test('a new runtime thread sends the stage’s image with its first message', async ({ page }) => {
   await page.goto('/#/threads');
@@ -304,8 +304,8 @@ test('a Claude thread: background work, its own turn, a subagent card, reopen an
 
   // Close, then just send: the thread reopens and the agent answers.
   await page.getByTestId('threads-thread-menu').click();
-  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'Close thread…' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Close thread', exact: true }).click();
+  await page.locator('.ctx-menu').getByRole('menuitem', { name: 'End thread…' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'End thread', exact: true }).click();
   await expect(thread).toHaveCount(0); // its pane closes; the link still shows it
   await page.goto(`/#/threads/${id}`);
   await expect(thread.getByTestId('runtime-closed')).toBeVisible({ timeout: 15_000 });
@@ -462,28 +462,29 @@ test('runtime polish: RTL, details card, grouped tools, folded approvals, access
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
 
-  // Thread details float beside the conversation where a whole reading
-  // column is left, and cover no message (LTR and RTL).
+  // The side panel, with the thread's details at its foot, stands beside the
+  // conversation and covers no message (LTR and RTL).
   await page.setViewportSize({ width: 1600, height: 900 });
-  const card = page.getByTestId('thread-details-card');
-  await expect(card).toBeVisible();
-  await expectFullyInViewport(page, card, 'details card');
+  const card = await openThreadPanel(page, 'more');
+  await expect(card.getByTestId('thread-details-card')).toBeVisible();
+  await expectFullyInViewport(page, card, 'side panel');
   const cardBox = (await card.boundingBox())!;
   for (const el of [bubble, answer, thread.getByTestId('runtime-composer')]) {
     const b = (await el.boundingBox())!;
     const overlaps = b.x < cardBox.x + cardBox.width && cardBox.x < b.x + b.width && b.y < cardBox.y + cardBox.height && cardBox.y < b.y + b.height;
-    expect(overlaps, 'a message runs under the details card').toBe(false);
+    expect(overlaps, 'a message runs under the side panel').toBe(false);
   }
   await page.screenshot({ path: info.outputPath('runtime-rtl-card-light.png'), animations: 'disabled' });
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.screenshot({ path: info.outputPath('runtime-rtl-card-dark.png'), animations: 'disabled' });
   await page.emulateMedia({ colorScheme: 'light' });
-  // A right-to-left UI mirrors the card to the inline end; it still covers nothing.
+  // A right-to-left UI mirrors the panel to the inline end; it still covers nothing.
   await page.evaluate(() => localStorage.setItem('otto_direction', 'rtl'));
   await page.reload();
   await expect.poll(() => page.evaluate(() => document.documentElement.dir)).toBe('rtl');
   await expect(bubble).toBeVisible({ timeout: 30_000 });
-  await expectFullyInViewport(page, card, 'details card (RTL)');
+  await expect(card).toBeVisible();
+  await expectFullyInViewport(page, card, 'side panel (RTL)');
   const rtlCard = (await card.boundingBox())!;
   const rtlBubble = (await bubble.boundingBox())!;
   expect(rtlCard.x + rtlCard.width <= rtlBubble.x || rtlBubble.x + rtlBubble.width <= rtlCard.x).toBe(true);
@@ -494,10 +495,11 @@ test('runtime polish: RTL, details card, grouped tools, folded approvals, access
   await page.evaluate(() => localStorage.removeItem('otto_direction'));
   await page.reload();
   await expect(bubble).toBeVisible({ timeout: 30_000 });
-  // The user's window: a ~810 px centre column can't spare the card's width,
-  // so it does not float there (it heads the right panel instead).
-  await page.setViewportSize({ width: 1130, height: 900 });
+  // Closed, the conversation has its whole column at any width: nothing floats on it.
+  await page.getByTestId('open-side-panel').click();
   await expect(card).toHaveCount(0);
+  await page.setViewportSize({ width: 1130, height: 900 });
+  await expect(page.getByTestId('thread-details-card')).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 900 });
 
   // Parallel fetches group under one summary; the failed one shows its error;
@@ -541,17 +543,17 @@ test('runtime polish: RTL, details card, grouped tools, folded approvals, access
   // composer unfolds from its one-row waiting state.)
   await thread.getByTestId('runtime-composer').fill('שלום');
   // Access: Full access asks once and rides the next prompt. The chip hides
-  // only for a calm default (Supervised / Auto-accept edits); Full access
+  // only for a calm default (Asks before acting / Auto-accept edits); Full access
   // always shows it, in amber; "+" always offers the choice.
   const chip = thread.getByTestId('runtime-access');
   if ((await chip.count()) === 0) {
     await thread.getByTestId('runtime-plus').click();
-    await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Access: Supervised' }).click();
-  } else if (!(await chip.textContent())?.includes('Supervised')) {
+    await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Access: Asks before acting' }).click();
+  } else if (!(await chip.textContent())?.includes('Asks before acting')) {
     await chip.click();
-    await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Supervised' }).click();
+    await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Asks before acting' }).click();
   }
-  await expect(chip).toContainText('Supervised');
+  await expect(chip).toContainText('Asks before acting');
   await chip.click();
   await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Full access' }).click();
   const dlg = page.getByRole('dialog');
@@ -566,8 +568,8 @@ test('runtime polish: RTL, details card, grouped tools, folded approvals, access
   expect(((await sent).postDataJSON() as { access_mode?: string }).access_mode).toBe('full-access');
   // The next switch back needs no confirm.
   await thread.getByTestId('runtime-plus').click();
-  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Access: Supervised' }).click();
-  await expect(chip).toContainText('Supervised');
+  await page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Access: Asks before acting' }).click();
+  await expect(chip).toContainText('Asks before acting');
   await expectNoHorizontalOverflow(page);
 });
 

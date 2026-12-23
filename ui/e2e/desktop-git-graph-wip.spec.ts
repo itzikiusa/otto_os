@@ -4,15 +4,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiCtx, seedWorkspace, tempDir } from './seed';
 import { expectFullyInViewport, openPage } from './helpers';
+import { pickCommitOption, pickDiffOption } from './git-commit-card-fixture';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GitKraken-style WIP flow on the commit graph (desktop-browser only).
 //
-// There is no Changes view: a dirty working tree renders as a dashed "WIP"
-// row pinned above the graph, and selecting it opens — the
-// staging / commit panel in the right detail pane. This spec drives the full
-// loop: dirty repo → History on the WIP row → stage via the panel → commit →
-// WIP row gone, the new commit on top of the graph and selected.
+// A dirty working tree renders as a dashed row pinned above the graph, and
+// selecting it opens Changes — the staging / commit view. This spec drives the
+// full loop: dirty repo → History's first row → stage via the panel → commit →
+// back on History, the row gone, the new commit on top of the graph and selected.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const REPO_NAME = 'e2e-wip-repo';
@@ -68,32 +68,30 @@ async function openRepo(
 test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   await openRepo(page);
 
-  // The view switch: History · Pull requests · Review — no Changes view.
+  // The view switch: Changes (with its count) · History · Pull requests · Review.
   const tabs = page.locator('.rv-tabs [role="tab"]');
   await expect(tabs.filter({ hasText: 'History' })).toBeVisible();
-  await expect(tabs.filter({ hasText: 'Changes' })).toHaveCount(0);
+  await expect(tabs.filter({ hasText: 'Changes' })).toContainText('2');
   await expect(tabs.filter({ hasText: 'Graph' })).toHaveCount(0);
 
-  // The dirty working tree renders as the dashed WIP row above the graph.
+  // The dirty working tree renders as the dashed first row above the graph.
   const wipRow = page.locator('.wip-row');
   await expect(wipRow).toBeVisible({ timeout: 15_000 });
-  await expect(wipRow).toHaveAccessibleName(/WIP.*Changes/);
-  await expect(wipRow).toContainText('2 files changed');
+  await expect(wipRow).toHaveAccessibleName(/2 uncommitted files/);
 
-  // Selecting Changes opens the staging panel in the right detail pane,
-  // with the first file's diff beside the list.
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  // It opens Changes, with the first file's diff beside the list.
   await wipRow.click();
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'true');
+  await expect(tabs.filter({ hasText: 'Changes' })).toHaveAttribute('aria-selected', 'true');
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();
   await expectFullyInViewport(page, panel, 'WIP staging panel');
   await expect(panel.locator('.wp-diff')).toContainText('app.txt');
 
   // Every change counts as included on open (the index is untouched).
-  await expect(panel.getByText('Included', { exact: true })).toBeVisible();
-  await expect(panel.getByText('Not included', { exact: true })).toHaveCount(0);
   await expect(panel.locator('.wp-file')).toHaveCount(2);
+  await expect(panel.locator('.wp-check:checked')).toHaveCount(2);
+  // A small change is plain rows: no sections, no folder rows.
+  await expect(panel.locator('.wp-section, .wp-folder')).toHaveCount(0);
   await expect(panel.getByTestId('commit-card-included')).toHaveText('all files included');
   expect(execFileSync('git', ['-C', repoDir, 'diff', '--cached', '--name-only'], { encoding: 'utf8' })).toBe('');
 
@@ -101,19 +99,19 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   // Clicking another file name opens its working diff inline in the panel.
   await panel.locator('.wp-name', { hasText: 'notes.txt' }).click();
   await expect(panel.locator('.wp-diff')).toContainText('notes.txt');
-  await panel.locator('.wp-diff-head .wp-close').click();
+  await pickDiffOption(page, 'Close diff');
   await expect(panel.locator('.wp-diff')).toHaveCount(0);
 
   // Leaving a file out stages the rest; "Include all" brings it back and
   // arms the commit button.
   await panel.getByRole('checkbox', { name: /notes\.txt$/ }).click();
   await expect(panel.getByTestId('commit-card-included')).toHaveText(/^1 of 2/, { timeout: 10_000 });
-  await expect(panel.getByText('New files, not included', { exact: true })).toBeVisible();
+  await expect(panel.getByRole('checkbox', { name: /notes\.txt$/ })).not.toBeChecked();
   await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+1\s*−1/);
-  await panel.getByText('Include all', { exact: true }).click();
-  await expect(panel.getByText('New files, not included', { exact: true })).toHaveCount(0, { timeout: 10_000 });
+  await pickCommitOption(page, 'Include all');
+  await expect(panel.locator('.wp-check:checked')).toHaveCount(2, { timeout: 10_000 });
   const commitBtn = panel.locator('.btn.primary');
-  await expect(commitBtn).toContainText('Commit (2)');
+  await expect(commitBtn).toContainText('Commit 2 files');
   // The message may have been drafted on open; without a summary Commit is disabled.
   await panel.locator('.subject-input').fill('');
   await expect(commitBtn).toBeDisabled(); // no summary
@@ -122,8 +120,9 @@ test('WIP row → stage → commit, all on the graph', async ({ page }) => {
   await expect(commitBtn).toBeEnabled();
   await commitBtn.click();
 
-  // Commit lands: the WIP row disappears (tree clean), the panel gives way
-  // to the new commit, which tops the graph and is selected.
+  // Commit lands: History opens with the first row gone (tree clean) and the
+  // new commit on top of the graph, selected.
+  await expect(tabs.filter({ hasText: 'History' })).toHaveAttribute('aria-selected', 'true', { timeout: 15_000 });
   await expect(page.locator('.wip-row')).toHaveCount(0, { timeout: 15_000 });
   await expect(page.locator('.wip-panel')).toHaveCount(0);
   await expect(
@@ -170,9 +169,8 @@ test('selecting a file in a LARGE changeset shows its diff immediately', async (
 
   await openRepo(page, bigName);
   const wipRow = page.locator('.wip-row');
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await expect(wipRow).toContainText('uncommitted', { timeout: 15_000 });
   await wipRow.click();
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
   await expect(panel).toBeVisible();
 
@@ -181,10 +179,12 @@ test('selecting a file in a LARGE changeset shows its diff immediately', async (
   // The first file's diff is open on landing; another one opens on click.
   await expect(panel.locator('.wp-diff')).toContainText('bulk 0');
   await panel.locator('.wp-name', { hasText: 'bulk-001.txt' }).click();
-  const head = panel.locator('.wp-diff-head');
+  const head = panel.locator('.wp-diff-bar');
   await expectFullyInViewport(page, head, 'per-file diff header');
   // An untracked file renders as an all-added diff, not "No textual diff".
   await expect(panel.locator('.wp-diff')).toContainText('bulk 1');
+  // Above twenty files the list keeps its folders and sections.
+  await expect(panel.locator('.wp-section')).toHaveCount(1);
 });
 
 test('discard a whole untracked folder from Included and undo it', async ({ page }) => {
@@ -217,7 +217,17 @@ test('discard a whole untracked folder from Included and undo it', async ({ page
   await page.locator('.wip-row').click();
   const panel = page.locator('.wip-panel');
   const discard = panel.getByRole('button', { name: 'Discard .github/hooks/', exact: true });
+  const shown = (): Promise<string> => discard.evaluate((el) => getComputedStyle(el).opacity);
   await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−0/);
+  // The trash waits for the pointer, or for the keyboard.
+  await panel.locator('.wp-diff').hover();
+  await expect.poll(shown).toBe('0');
+  await panel.getByRole('checkbox', { name: /\.github\/hooks\/$/ }).focus();
+  await expect(async () => {
+    await page.keyboard.press('Tab');
+    await expect(discard).toBeFocused({ timeout: 100 });
+  }).toPass({ timeout: 5_000, intervals: [0] });
+  await expect.poll(shown).toBe('1');
   await panel.locator('.wp-file').filter({ hasText: 'hooks/' }).hover();
   await discard.click();
   const response = page.waitForResponse(r => r.url().endsWith('/discard') && r.request().method() === 'POST');
@@ -235,20 +245,18 @@ test('discard a whole untracked folder from Included and undo it', async ({ page
   expect(readFileSync(hook, 'utf8')).toBe('{}\n');
   expect(git('diff', '--cached', '--name-only')).toBe('');
 
-  const bulk = panel.getByRole('button', { name: 'Discard all included changes…' });
   const dialog = page.getByRole('dialog');
-  await bulk.click();
+  await pickCommitOption(page, 'Discard all included changes…');
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   expect(existsSync(hook) && existsSync(sibling)).toBe(true);
-  await bulk.click();
+  await pickCommitOption(page, 'Discard all included changes…');
   await dialog.getByRole('button', { name: 'Discard', exact: true }).click();
   await expect.poll(() => existsSync(hook) || existsSync(sibling)).toBe(false);
   expect(readFileSync(ignored, 'utf8')).toBe('private');
   await page.locator('.toast-action', { hasText: 'Undo' }).click();
-  // A clean tree closes the detail pane. Undo from that unmounted
-  // panel must repopulate the original repository's WIP row.
-  await expect(page.locator('.wip-row')).toContainText('2 paths changed');
-  await page.locator('.wip-row').click();
+  // A clean tree unmounts the panel. Undo from there must repopulate the
+  // original repository's changes.
+  await expect(page.locator('.rv-tabs [role="tab"]', { hasText: 'Changes' })).toContainText('2');
   await expect(discard).toBeAttached();
   await expect(panel.getByTestId('wip-section-lines')).toHaveText(/\+2\s*−0/);
   expect(readFileSync(sibling, 'utf8')).toBe('leave me\n');

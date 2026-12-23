@@ -4,6 +4,7 @@
 
 import { resolveVarForSend, varNames, type VarEnv, type VarResolution } from './apiVars.ts';
 import { BROKER_LABEL, blankTarget, connectionId, destinationText } from './messageShape.ts';
+import { formatSeconds } from '../metric-format.ts';
 import { plural } from '../plural.ts';
 import { safeJsonParseResult } from '../safeJson.ts';
 import type { ApiResponse, BrokerKind, Id, MessageConnection, MessageDelivery, MessageOutcome, MessageSettings, SendMessageResp } from './types';
@@ -156,3 +157,6 @@ export function deliveryFacts(d: MessageDelivery): string {
     d.detail ?? '',
   ].filter(Boolean).join(' · ');
 }
+
+/** How long a copy took. Whole milliseconds are measured: a quicker one counts as none. */
+export const tookText = (ms: number): string => (ms < 1 ? '<1 ms' : formatSeconds(ms / 1000));

@@ -25,13 +25,13 @@ test('personal agents: keyboard tab selection moves focus to the selected tab', 
   await page.route('**/api/v1/workspaces', r => r.fulfill({ json: [] }));
   await page.goto('/#/personal-agents');
   const agents = page.getByRole('tab', { name: 'Agents', exact: true });
-  const rooms = page.getByRole('tab', { name: 'Agent channels', exact: true });
+  const rooms = page.getByRole('tab', { name: 'Channels', exact: true });
   await agents.focus();
   await page.keyboard.press('End');
   await expect(rooms).toHaveAttribute('aria-selected', 'true');
   await expect(rooms).toBeFocused();
   await page.keyboard.press('ArrowLeft');
-  const tasks = page.getByRole('tab', { name: 'Scheduled tasks', exact: true });
+  const tasks = page.getByRole('tab', { name: 'Schedule', exact: true });
   await expect(tasks).toHaveAttribute('aria-selected', 'true');
   await expect(tasks).toBeFocused();
   await page.keyboard.press('Home');

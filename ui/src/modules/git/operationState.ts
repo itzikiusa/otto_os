@@ -68,7 +68,7 @@ export function pauseText(step: { reason: string; sha?: string | null; subject?:
   if (!step || step.reason === 'conflict') return null;
   const which = step.sha ? ` ${step.sha.slice(0, 7)}${step.subject ? ` “${step.subject}”` : ''}` : '';
   if (step.reason === 'edit')
-    return { title: `Stopped to edit commit${which}`, body: 'Amend it from the WIP row in History, then continue the rebase.' };
+    return { title: `Stopped to edit commit${which}`, body: 'Amend it in Changes, then continue the rebase.' };
   return { title: `The rebase is paused${which ? ` at${which}` : ''}`, body: 'Nothing is left to resolve here. Continue the rebase, skip this commit or abort.' };
 }
 

@@ -78,11 +78,14 @@ test('Today lists a waiting thread (labelled, opening Threads) and counts the un
   ]);
   assert.equal(filterWork(today.needs, 'APP   codex Thread')[0].id, 'thread:t1');
   assert.equal(filterWork(today.needs, 'APP Claude').length, 0);
-  assert.equal(filterWork(today.running, 'workflow release')[0].id, 'run:r 1');
+  assert.equal(filterWork(today.needs, 'workflow release')[0].id, 'run:r 1');
   rows[0].open();
   assert.deepEqual(routes, ['threads/t1']);
-  const run = today.running.find((r: { id: string }) => r.id === 'run:r 1');
-  assert.equal(today.running.length, 1, 'queued and paused workflows do not count as working');
+  // A run that waits for an approval is listed with what needs you, not as work.
+  const run = today.needs.find((r: { id: string }) => r.id === 'run:r 1');
+  assert.equal(today.running.length, 0, 'queued and paused workflows do not count as working');
+  assert.equal(today.needsCount, 4, 'the headline counts the threads behind "2 threads waiting on you"');
+  assert.equal(run.step, 'Step 2 of 3');
   assert.equal(run.word, 'Approval');
   assert.equal(run.detail, 'Awaiting approval · 1/3 steps · Release');
   run.open();
@@ -147,6 +150,6 @@ test('the seed never touches a Home the person already arranged', () => {
 });
 
 test('⌘K snip is registered only in the desktop app and for Agents:edit', () => {
-  const sources = read('shell/paletteSources.svelte.ts');
+  const sources = read('shell/paletteSources/core.ts');
   assert.match(sources, /\.\.\.\(isDesktopApp && auth\.can\('agents', 'edit'\) \? \[\{ id: 'core\.snip'/);
 });

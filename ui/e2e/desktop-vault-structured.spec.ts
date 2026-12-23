@@ -2,10 +2,11 @@ import { expect, test } from '@playwright/test';
 import { apiCtx, seedWorkspace, seedVaultDir } from './seed';
 import { expectFullyInViewport, expectNoHorizontalOverflow, openPage } from './helpers';
 
-// Structured view for typed OKF notes: a Service note gets the metadata
-// header, expected-sections checklist, link/backlink chips with hover
-// previews and the Live context panel; a plain note keeps the bare markdown;
-// the header toggle hides the panels and survives a reload.
+// The full card of a typed OKF note (closed until asked; these tests start with
+// it kept open): the metadata header, expected-sections checklist and
+// link/backlink chips with hover previews, then the Live context cards; a plain
+// note keeps the bare markdown; the note's ⋯ hides the card and that survives a
+// reload.
 
 let workspaceId = '';
 let vaultId = 0;
@@ -25,6 +26,7 @@ test.beforeEach(async ({ page }) => {
       localStorage.setItem('otto_workspace', wsId);
       localStorage.setItem(`otto_vault_last:${wsId}`, String(vId));
       localStorage.setItem('otto_rail_expanded', '0');
+      if (localStorage.getItem('otto.vault.structuredView') === null) localStorage.setItem('otto.vault.structuredView', 'on');
     },
     { wsId: workspaceId, vId: vaultId },
   );
@@ -78,8 +80,9 @@ test('typed note renders structured panels with previews and live context', asyn
 
   // Live context resolves to a designed state (no matches in an empty daemon).
   // (It loads once scrolled into view.)
-  await panel.getByLabel('Live context', { exact: true }).scrollIntoViewIfNeeded();
-  await expect(panel.getByLabel('Live context', { exact: true })).toContainText(/Nothing in Otto matches|Open|Couldn’t read/);
+  const live = page.getByTestId('vault-live-context');
+  await live.scrollIntoViewIfNeeded();
+  await expect(live).toContainText(/Nothing in Otto matches|Open|Couldn’t read/);
   await expectNoHorizontalOverflow(page);
 
   // Chip navigates.

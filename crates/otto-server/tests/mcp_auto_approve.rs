@@ -321,6 +321,11 @@ async fn auto_approved_create_pr_runs_without_an_approval_and_is_audited() {
         .clone();
     assert_eq!(tool["approval_exempt"], true, "{tool}");
     assert_eq!(tool["auto_approved_by"][0]["id"], rule["id"]);
+    // The facts the Access list words come from (`outward::effect`).
+    assert_eq!(tool["gated"], true, "{tool}");
+    assert_eq!(tool["session_writer"], false, "{tool}");
+    assert!(tool["asks_when"].is_null(), "{tool}");
+    assert_eq!(tool["tokens_skip_approval"], 0, "{tool}");
 
     // Deleting the rule restores the gate.
     let id = rule["id"].as_str().unwrap();

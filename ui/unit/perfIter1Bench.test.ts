@@ -21,7 +21,8 @@ test('bench(a): cached intlCache is dramatically faster than per-call new Intl.*
     year: 'numeric',
     month: 'short',
     day: 'numeric',
-    hour: '2-digit',
+    // One digit, as the cache writes a 12-hour time: the two texts are compared.
+    hour: 'numeric',
     minute: '2-digit',
   };
   const numOpts: Intl.NumberFormatOptions = { maximumFractionDigits: 2 };

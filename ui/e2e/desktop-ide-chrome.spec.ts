@@ -8,8 +8,8 @@ import { bootPolyglotIde, daemonCall, editorContent, openPolyglotFile, type Poly
 import { apiCtx } from './seed';
 
 // IDE editor chrome (round 5, review I1): ONE path crumbs row above the code (no second
-// breadcrumb bar under it), one ⋯ instead of a strip of unlabelled icons, a status strip
-// under the dock (line/column, problems, language, line ending, language server), tabs
+// breadcrumb bar under it), one ⋯ instead of a strip of unlabelled icons, one bottom row
+// (tool panels, then line/column, indentation and language), tabs
 // that survive 16 files (the active one scrolled into view, never under the end
 // controls), deep paths that keep the file name, and actions that respect the file kind.
 
@@ -98,11 +98,11 @@ test.describe('IDE editor chrome', () => {
       await expect(page.getByTestId(gone), `${gone} left the crumbs row`).toHaveCount(0);
     }
 
-    // The status strip: line/column follows the cursor; problems and language are buttons.
+    // The bottom row: line/column follows the cursor; indentation and language are buttons.
     const strip = page.getByTestId('ide-status-strip');
     await expect(strip).toBeVisible();
     const stripBox = await strip.boundingBox();
-    expect(stripBox!.height).toBeLessThanOrEqual(24);
+    expect(stripBox!.height).toBeLessThanOrEqual(32);
     await editorContent(page).click();
     await page.keyboard.press('Meta+ArrowUp');
     await expect(page.getByTestId('ide-status-cursor')).toContainText('Ln 1, Col 1');
@@ -110,8 +110,13 @@ test.describe('IDE editor chrome', () => {
     await page.keyboard.press('ArrowDown');
     await expect(page.getByTestId('ide-status-cursor')).toContainText('Ln 3, Col 1');
     await expect(page.getByTestId('ide-status-language')).toHaveText('Go');
-    await expect(page.getByTestId('ide-status-eol')).toHaveText('LF');
-    await expect(page.getByTestId('ide-status-problems')).toBeVisible();
+    // Wrap and line endings are behind the indentation text; only an unusual ending has its own.
+    await expect(page.getByTestId('ide-status-eol')).toHaveCount(0);
+    await page.getByTestId('ide-status-indent').click();
+    await expect(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'LF (\\n)', exact: true })).toHaveAttribute('aria-checked', 'true');
+    await expect(page.locator('.ctx-menu').getByRole('menuitemcheckbox', { name: 'Soft wrap' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(strip.getByTestId('ide-tab-problems')).toBeVisible();
     await expectNoHorizontalOverflow(page);
     const census = await page.evaluate(() => {
       const vis = (el: Element) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };

@@ -178,7 +178,7 @@
         <div role="tabpanel" id={`ide-spring-panel-${tab}`} aria-labelledby={`ide-spring-tab-${tab}`}>
           {#if tab !== 'config'}
             <input
-              class="sb-filter-in"
+              class="input sb-filter-in"
               type="search"
               dir="ltr"
               aria-label="Filter Spring Boot Actuator items"
@@ -267,8 +267,8 @@
   .sb-mini-btn:hover { background: var(--surface-3); color: var(--text); }
   .sb-body { display: flex; flex-direction: column; gap: 6px; padding-inline: 8px 4px; padding-block-start: 4px; }
   .sb-url-row { display: flex; align-items: center; gap: 4px; }
-  .sb-url-in, .sb-filter-in { inline-size: 100%; min-inline-size: 0; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-size: var(--fs-xs); padding-block: 4px; padding-inline: 6px; }
-  .sb-filter-in { margin-block: 4px; }
+  .sb-url-in { inline-size: 100%; min-inline-size: 0; border: 1px solid var(--border); border-radius: var(--radius-s); background: var(--surface-2); color: var(--text); font-size: var(--fs-xs); padding-block: 4px; padding-inline: 6px; }
+  .sb-filter-in { inline-size: 100%; margin-block: 4px; }
   .sb-list { display: flex; flex-direction: column; gap: 2px; max-block-size: 180px; overflow-y: auto; }
   .sb-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-block: 2px; padding-inline: 4px; font-size: var(--fs-xs); color: var(--text); }
   .sb-file-btn { display: flex; align-items: center; gap: 6px; inline-size: 100%; border: 0; border-radius: var(--radius-s); background: transparent; color: var(--text); font-size: var(--fs-xs); padding-block: 4px; padding-inline: 4px; text-align: start; cursor: pointer; }

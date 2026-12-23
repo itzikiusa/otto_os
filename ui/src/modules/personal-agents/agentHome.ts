@@ -2,6 +2,7 @@ import { getCollator, getDateTimeFormat } from '../../lib/intlCache.ts';
 // Pure helpers for the Personal Agents home (rail + conversation + panel).
 
 import type { PersonalAgent } from '../../lib/api/types';
+import { paTab, type PaTab } from '../../lib/uiCommands/personalAgentsPort.ts';
 
 /** An agent's one-line description: its persona's first real line (template
  *  markers and headings dropped), as the daemon's `about_line` reads it. */
@@ -18,7 +19,7 @@ export function about(a: Pick<PersonalAgent, 'soul_md'>): string {
 }
 
 const AGENT_COLLATOR = getCollator();
-const AGENT_TIME_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const AGENT_TIME_FMT = getDateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
 const AGENT_DATE_FMT = getDateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 
 /** Rail order: the main agent first, then by name. Stable — pausing an
@@ -33,22 +34,27 @@ export function focusAgent<T extends Pick<PersonalAgent, 'id'>>(agents: T[], id:
   return agents.find((agent) => agent.id === primaryId) ?? agents[0] ?? null;
 }
 
-/** A time in the viewer's local time — THE one format of this module:
- *  "Today, 09:00", "Tomorrow, 09:00", else "Sun 8 Nov, 09:00". */
+/** A time in the viewer's local time — THE one format of this module, always
+ *  read inside a line: "today 09:00", "tomorrow 09:00", else "Sun 8 Nov 09:00". */
 export function nextRunWords(iso: string | Date, now = new Date()): string {
+  const at = nextRunParts(iso, now);
+  return at ? `${at.day} ${at.time}` : '';
+}
+
+/** The two halves of nextRunWords: "tomorrow" and "09:00". */
+export function nextRunParts(iso: string | Date, now = new Date()): { day: string; time: string } | null {
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  // 24-hour, like every routine's own "at 09:00".
+  if (Number.isNaN(d.getTime())) return null;
   const time = AGENT_TIME_FMT.format(d);
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const days = Math.round((day(d) - day(now)) / 86_400_000);
-  if (days === 0) return `Today, ${time}`;
-  if (days === 1) return `Tomorrow, ${time}`;
-  if (days === -1) return `Yesterday, ${time}`;
-  const date = AGENT_DATE_FMT.format(d).replace(',', '');
-  return `${date}, ${time}`;
+  if (days === 0) return { day: 'today', time };
+  if (days === 1) return { day: 'tomorrow', time };
+  if (days === -1) return { day: 'yesterday', time };
+  return { day: AGENT_DATE_FMT.format(d).replace(',', ''), time };
 }
 
+import { leadLine, plainText } from '../../lib/plainText.ts';
 export { firstLine, plainText } from '../../lib/plainText.ts';
 
 /** "Try asking" chips on an agent's first open — no tokens are spent until
@@ -101,4 +107,38 @@ export function splitDirective(directive: string): { name: string; instruction: 
 export function joinDirective(name: string, instruction: string): string {
   const n = name.trim().replace(/\s+/g, ' ');
   return n ? `${n}\n\n${instruction.trim()}` : instruction.trim();
+}
+
+export type PanelTab = 'routines' | PaTab;
+/** The panel's tabs, in order. The ids are the route's last part. */
+export const PANEL_TABS: { id: PanelTab; label: string }[] = [
+  { id: 'routines', label: 'Routines' },
+  { id: 'activity', label: 'Runs' },
+  { id: 'memory', label: 'Memory' },
+  { id: 'about', label: 'Setup' },
+];
+/** The panel tab a route opens (`#/personal-agents/<id>/<slug>`). Every older
+ *  slug (schedules, history, knowledge, overview, autonomy…) still lands. */
+export function panelTab(slug: string | undefined): PanelTab {
+  return !slug || slug === 'routines' || slug === 'schedules' ? 'routines' : paTab(slug);
+}
+
+/** What an agent is doing, in one line under its name: "Main agent. Ready",
+ *  "Working: nightly build". */
+export function agentStatusLine(s: { main: boolean; enabled: boolean; presence: 'needs_you' | 'working' | 'idle'; doing?: string | null }): string {
+  const now = s.presence === 'needs_you' ? 'Needs you'
+    : s.presence === 'working' ? (s.doing ? `Working: ${s.doing}` : 'Working')
+    : s.enabled ? 'Ready' : '';
+  // Paused comes first: it holds also while a run that had started goes on.
+  return [s.main && 'Main agent', !s.enabled && 'Paused', now].filter(Boolean).join('. ');
+}
+
+/** A run's result as a card: its finding as the title, then the next lines. */
+export function resultCard(summary: string | null | undefined): { title: string; body: string } {
+  const title = leadLine(summary);
+  const lines = (summary ?? '').split('\n');
+  const at = lines.findIndex((l) => plainText(l) === title && title !== '');
+  const body = plainText(lines.slice(at + 1).filter((l) => !/^\s{0,3}#{1,6}\s/.test(l)).join('\n'));
+  const chars = [...body];
+  return { title, body: chars.length > 240 ? `${chars.slice(0, 239).join('').trimEnd()}…` : body };
 }

@@ -102,8 +102,9 @@ export function buildThreadMenu(s: Session): MenuItem[] {
             action: () => transcript.setShowSystem(!transcript.showSystem),
           },
           {
-            label: threads.isTerminalOpen(id) ? 'Hide terminal drawer' : 'Open terminal drawer',
+            label: 'Terminal',
             icon: 'terminal',
+            checked: threads.isTerminalOpen(id),
             action: () => threads.toggleTerminal(id),
           },
         ]
@@ -153,7 +154,7 @@ export function buildSidebarLegacyThreadMenu(
       action: () => threads.togglePin(s.id),
     },
     {
-      label: 'Open beside in Split',
+      label: 'Open beside',
       icon: 'split',
       action: () => {
         if (s.archived) opts.onreopen(s, true);

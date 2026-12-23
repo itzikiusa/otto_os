@@ -7,7 +7,7 @@ export const FEATURE_LABELS: Record<Feature, string> = {
   skill_eval: 'Skills Evaluator', skills: 'Skills', insights: 'Insights',
   usage: 'Usage', self_improvement: 'Self-Improvement', context: 'Context',
   settings: 'Settings', users: 'Users', canvas: 'Canvas', design: 'Design Hall',
-  mcp: 'MCP Control Plane', scheduled_tasks: 'Scheduled Tasks',
+  mcp: 'MCP', scheduled_tasks: 'Scheduled Tasks',
   browser: 'Browser',
   aws: 'AWS — accounts', aws_s3: 'AWS — S3', aws_sqs: 'AWS — SQS', aws_ec2: 'AWS — EC2',
   aws_athena: 'AWS — Athena', aws_eks: 'AWS — EKS', aws_rds: 'AWS — RDS', kubernetes: 'Kubernetes', containers: 'Containers', ci: 'CI/CD',

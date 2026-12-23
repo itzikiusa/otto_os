@@ -1,7 +1,8 @@
 <script lang="ts">
-  // Lazy Cross-Tool Work Timeline under Home (X1/X2).
+  // Home's Timeline: activity across tools in order of time, in Home's one row
+  // style (HomeRow). Mounted only while its tab is open.
   // Reuses already-accessible workspace data only, filters by task / repo / person / agent / window,
-  // supports progressive loading and timezone switching, and preserves position across source return.
+  // supports progressive loading, and preserves position across source return.
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { router } from '../../lib/router.svelte';
@@ -14,9 +15,10 @@
   import { taskPicker } from '../../lib/taskTargets.svelte';
   import { announceShown } from '../../lib/announce.svelte';
   import { ListWindow } from '../../lib/listWindow.svelte';
-  import { isValidTimezone } from './briefing/prefs';
+  import { homeTime } from './homeTime.svelte';
   import { threadSessions } from './homeThreads';
-  import Icon from '../../lib/components/Icon.svelte';
+  import HomeRow from './HomeRow.svelte';
+  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import Badge from '../../lib/components/Badge.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import {
@@ -24,6 +26,7 @@
     filterTimeline,
     formatTimelineTime,
     type TimelineEvent,
+    type TimelineSourceKind,
     type TimelineWindow,
   } from './timeline/model';
   import {
@@ -37,9 +40,6 @@
   import { liveQuery } from '../../lib/live';
   import { syncPollerWithPageActive, usePageActive } from '../../lib/pageActive.svelte';
 
-  interface Props { onclose: () => void }
-  let { onclose }: Props = $props();
-
   const WINDOWS: { id: TimelineWindow; label: string }[] = [
     { id: '24h', label: '24h' },
     { id: '7d', label: '7d' },
@@ -48,15 +48,13 @@
   ];
 
   let listEl = $state<HTMLElement>();
-  const tlLw = new ListWindow('.tl-row', { min: 80, overscan: 15, rowH: 92 });
+  const tlLw = new ListWindow('.tl-row', { min: 80, overscan: 15, rowH: 76 });
   let searchEl = $state<HTMLInputElement>();
   let loading = $state(true);
   let refreshing = $state(false);
   let busyEventId = $state('');
   let error = $state('');
-  let tzError = $state('');
   let statusNotice = $state('');
-  let tzDraft = $state(untrack(() => timelineState.timezone));
   let loaded = $state.raw<{ scope: string; data: ReturnType<typeof emptyTimelineSnapshots> }>();
   let storageRev = $state(0);
 
@@ -245,12 +243,11 @@
       ac?.abort();
       seq++;
       if (!visible) return;
-      busyEventId = statusNotice = tzError = '';
+      busyEventId = statusNotice = '';
       loaded = undefined;
       reads.reset();
       loading = true;
       error = '';
-      tzDraft = timelineState.timezone;
       if (cur.user && cur.workspace) void load(false);
       else loading = false;
     });
@@ -309,18 +306,6 @@
     timelineState.visibleCount = TIMELINE_PAGE_SIZE;
   }
 
-  function applyTimezone(e: Event): void {
-    e.preventDefault();
-    const tz = tzDraft.trim();
-    if (!isValidTimezone(tz)) {
-      tzError = 'Enter a valid IANA timezone (for example, UTC or Europe/London).';
-      return;
-    }
-    tzError = '';
-    timelineState.setTimezone(tz);
-    statusNotice = `Timeline timezone set to ${tz}.`;
-  }
-
   async function openEvent(ev: TimelineEvent): Promise<void> {
     if (busyEventId) return;
     const expected = scopeKey;
@@ -340,40 +325,26 @@
     }
   }
 
+  const ICONS: Record<TimelineSourceKind, IconName> = {
+    session: 'terminal', conversation: 'threads', workflow: 'split', git: 'commit', pr: 'pr',
+    review: 'comment', task: 'pin', receipt: 'send', notice: 'bell',
+  };
+  const TONES: Partial<Record<TimelineEvent['tone'], 'danger' | 'warning' | 'success'>> = { bad: 'danger', warn: 'warning', ok: 'success' };
+
   function onListScroll(): void {
     if (listEl) timelineState.scrollTop = listEl.scrollTop;
   }
 </script>
 
-<section class="tl" data-card="timeline" data-testid="work-timeline" aria-labelledby="timeline-heading">
-  <header class="tl-head">
-    <div class="tl-title-col">
-      <div class="tl-title-row">
-        <h3 id="timeline-heading">Work timeline</h3>
-        <Badge tone="neutral" label={timelineState.timezone} />
-      </div>
-      <p class="tl-sub">Chronological activity across sessions, threads, workflows, Git, pull requests and saved tasks in this workspace.</p>
-    </div>
-    <div class="tl-head-actions">
-      <button type="button" class="btn small" disabled={refreshing} onclick={() => void load(true)}>
-        <Icon name="refresh" size={12} />{refreshing ? 'Refreshing…' : 'Refresh'}
-      </button>
-      <button type="button" class="icon-btn" title="Close work timeline" aria-label="Close work timeline" onclick={onclose}>
-        <Icon name="x" size={14} />
-      </button>
-    </div>
-  </header>
-
+<section class="tl" data-card="timeline" data-testid="work-timeline" aria-label="Timeline">
   <p class:sr-only={!statusNotice} class:tl-sub={!!statusNotice} role="status">{statusNotice}</p>
   {#if error}<p class="tl-error" use:announceShown={error}>{error}</p>{/if}
 
   <div class="tl-controls">
-    <div class="tl-windows" role="group" aria-label="Time window">
+    <div class="tl-windows segmented" role="group" aria-label="Time window">
       {#each WINDOWS as w (w.id)}
         <button
           type="button"
-          class="btn small"
-          class:ghost={timelineState.filter.window !== w.id}
           aria-pressed={timelineState.filter.window === w.id}
           onclick={() => setWindow(w.id)}
         >{w.label}</button>
@@ -388,6 +359,9 @@
       placeholder="Search events, actors or repos"
       bind:value={timelineState.filter.query}
     />
+    <button type="button" class="btn small ghost" disabled={refreshing} onclick={() => void load(true)}>
+      <Icon name="refresh" size={12} />{refreshing ? 'Refreshing…' : 'Refresh'}
+    </button>
   </div>
 
   <div class="tl-facets">
@@ -444,37 +418,41 @@
         {#if tlWin.top}<li class="tl-spacer" style:height="{tlWin.top}px" aria-hidden="true"></li>{/if}
         {#each shown.slice(tlWin.start, tlWin.end) as ev (ev.id)}
           <li class="tl-row" class:focused={timelineState.focusedEventId === ev.id} data-timeline-event={ev.id}>
-            <div class="tl-row-main">
-              <div class="tl-row-top">
-                <Badge tone={ev.tone} label={ev.sourceLabel} />
-                <span class="tl-action">{ev.action}</span>
-                <time class="tl-time" datetime={ev.at && Number.isFinite(ev.at) && Math.abs(ev.at) <= 8.64e15 ? new Date(ev.at).toISOString() : undefined}>{ev.timeLabel && ev.at ? ev.timeLabel + ' ' : ''}{formatTimelineTime(ev.at, timelineState.timezone) || 'Time unavailable'}</time>
-              </div>
-              <strong class="tl-title" dir="auto">{ev.title}</strong>
-              <p class="tl-detail" dir="auto">{ev.detail}</p>
-              <div class="tl-meta">
-                <span>{ev.sourceKind === 'pr' ? 'PR author' : 'Actor'}: {ev.actor}</span>
-                {#if ev.repo}<span>Repo: {ev.repo}</span>{/if}
+            <HomeRow
+              icon={ICONS[ev.sourceKind]}
+              tone={TONES[ev.tone] ?? ''}
+              says={ev.sourceLabel}
+              title={ev.title}
+              onclick={ev.missingSource ? undefined : () => void openEvent(ev)}
+            >
+              {#snippet marks()}
                 {#each ev.tasks as taskName (taskName)}
                   <Badge tone="info" label={'Task: ' + taskName} />
                 {/each}
                 {#if ev.missingSource}
                   <Badge tone="warn" label="Source unavailable" />
                 {/if}
-              </div>
-            </div>
-            <div class="tl-row-actions">
-              <button
-                type="button"
-                class="btn small"
-                data-timeline-resume={ev.id}
-                disabled={Boolean(ev.missingSource) || busyEventId === ev.id}
-                aria-label={'Resume ' + ev.title + (ev.sourceKind === 'pr' ? ' · ' + ev.action : '')}
-                onclick={() => void openEvent(ev)}
-              >
-                {busyEventId === ev.id ? 'Opening…' : ev.missingSource ? 'Unavailable' : 'Resume'}
-              </button>
-            </div>
+              {/snippet}
+              {#snippet sub()}
+                <span class="tl-action">{ev.action}</span>
+                <time datetime={ev.at && Number.isFinite(ev.at) && Math.abs(ev.at) <= 8.64e15 ? new Date(ev.at).toISOString() : undefined}>{ev.timeLabel && ev.at ? ev.timeLabel + ' ' : ''}{formatTimelineTime(ev.at, homeTime.timezone) || 'Time unavailable'}</time>
+                <span class="tl-detail" dir="auto">{ev.detail}</span>
+                <span>{ev.sourceKind === 'pr' ? 'PR author' : 'Actor'}: {ev.actor}</span>
+                {#if ev.repo}<span>Repo: {ev.repo}</span>{/if}
+              {/snippet}
+              {#snippet actions()}
+                <button
+                  type="button"
+                  class="btn small"
+                  data-timeline-resume={ev.id}
+                  disabled={Boolean(ev.missingSource) || busyEventId === ev.id}
+                  aria-label={'Resume ' + ev.title + (ev.sourceKind === 'pr' ? ' · ' + ev.action : '')}
+                  onclick={() => void openEvent(ev)}
+                >
+                  {busyEventId === ev.id ? 'Opening…' : ev.missingSource ? 'Unavailable' : 'Resume'}
+                </button>
+              {/snippet}
+            </HomeRow>
           </li>
         {/each}
         {#if tlWin.bottom}<li class="tl-spacer" style:height="{tlWin.bottom}px" aria-hidden="true"></li>{/if}
@@ -489,55 +467,30 @@
     {/if}
   {/if}
 
-  <details class="tl-tz">
-    <summary>Timezone ({timelineState.timezone})</summary>
-    <form class="tl-tz-form" onsubmit={applyTimezone}>
-      <label class="tl-facet">
-        <span>Display timezone (IANA)</span>
-        <input type="text" class="input" dir="ltr" bind:value={tzDraft} placeholder="UTC" />
-      </label>
-      <button type="submit" class="btn small">Apply timezone</button>
-      {#if tzError}<p class="tl-error" use:announceShown={tzError}>{tzError}</p>{/if}
-    </form>
-  </details>
+  <p class="tl-sub">Times in {homeTime.timezone}</p>
 </section>
 
 <style>
-  .tl { display: flex; flex-direction: column; gap: var(--sp-4); padding: var(--sp-5); border: 1px solid var(--border); border-radius: var(--radius-l); background: var(--surface); box-shadow: var(--shadow-card); min-inline-size: 0; }
-  .tl-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
-  .tl-title-col { display: flex; flex-direction: column; gap: var(--sp-1); flex: 1 1 200px; min-inline-size: 0; }
-  .tl-title-row { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-  .tl-title-row h3 { margin: 0; font-size: var(--fs-l); font-weight: 600; color: var(--text); }
-  .tl-sub { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); }
-  .tl-head-actions { display: flex; align-items: center; gap: var(--sp-2); flex: none; }
+  .tl { display: flex; flex-direction: column; gap: var(--sp-5); min-inline-size: 0; }
+  .tl-sub { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
   .tl-error { margin: 0; font-size: var(--fs-s); color: var(--danger); overflow-wrap: anywhere; }
   .tl-spacer { list-style: none; padding: 0; margin: 0; border: 0; }
-  .tl-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
-  .tl-windows { display: flex; align-items: center; gap: var(--sp-1); flex-wrap: wrap; }
+  .tl-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-4); }
+  .tl-windows { flex-wrap: wrap; }
   .tl-search { flex: 1 1 180px; min-inline-size: 0; }
-  .tl-facets { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: flex-end; }
-  .tl-facet { display: flex; flex-direction: column; gap: var(--sp-1); font-size: var(--fs-xs); color: var(--text-dim); flex: 1 1 120px; min-inline-size: 0; }
+  .tl-facets { display: flex; flex-wrap: wrap; gap: var(--sp-4); align-items: flex-end; }
+  .tl-facet { display: flex; flex-direction: column; gap: var(--sp-2); font-size: var(--fs-s); color: var(--text-dim); flex: 1 1 120px; min-inline-size: 0; }
   .tl-source-errs { display: flex; flex-direction: column; gap: var(--sp-2); }
-  .tl-empty { margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
-  .tl-list-wrap { max-block-size: 460px; overflow-y: auto; }
-  .tl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
-  .tl-row { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-m); background: var(--surface-2); min-inline-size: 0; }
-  .tl-row.focused { border-color: var(--accent-text); }
-  .tl-row-main { display: flex; flex-direction: column; gap: var(--sp-1); flex: 1 1 220px; min-inline-size: 0; }
-  .tl-row-top { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--fs-xs); color: var(--text-dim); }
+  .tl-empty { margin: 0; padding-block: var(--sp-5); font-size: var(--fs-m); color: var(--text-dim); }
+  .tl-list-wrap { max-block-size: max(460px, 60vh); overflow-y: auto; }
+  .tl-list { list-style: none; margin: 0; padding: 0; }
+  .tl-row { padding-inline: var(--sp-3); border-radius: var(--radius-s); min-inline-size: 0; }
+  .tl-row.focused { background: var(--accent-soft); }
   .tl-action { font-weight: 500; color: var(--text); }
-  .tl-time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
-  .tl-title { font-size: var(--fs-s); font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
-  .tl-detail { margin: 0; font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; }
-  .tl-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); font-size: var(--fs-xs); color: var(--text-dim); }
-  .tl-row-actions { display: flex; align-items: center; margin-inline-start: auto; }
+  time { font-variant-numeric: tabular-nums; }
+  .tl-detail { min-inline-size: 0; overflow-wrap: anywhere; }
   .tl-more { display: flex; justify-content: flex-start; }
-  .tl-tz { border: 1px solid var(--border); border-radius: var(--radius-m); padding: var(--sp-3); background: var(--surface-2); }
-  .tl-tz summary { cursor: pointer; font-size: var(--fs-xs); font-weight: 600; color: var(--text); }
-  .tl-tz-form { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; margin-block-start: var(--sp-3); }
   @media (max-width: 640px), (pointer: coarse) {
-    .tl { padding: var(--sp-4); }
-    .tl button, .tl select, .tl input, .tl summary { min-block-size: var(--hit-min); }
-    .tl-row-actions { margin-inline-start: 0; inline-size: 100%; }
+    .tl button, .tl select, .tl input { min-block-size: 44px; }
   }
 </style>

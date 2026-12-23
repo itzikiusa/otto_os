@@ -38,14 +38,24 @@ it shows a landing page — a repo list plus the **Add repository** flow. Open
 repos and the active tab **persist across app restarts** (stored in the UI's git
 store via `localStorage`).
 
-On desktop, the top row holds the repository tabs and Focus. The toolbar
-underneath belongs to the active repository. Use **Switch** to switch
-branches or **Branch** to create one. **Customize view** lets you choose
-which commands appear here. As the panel narrows, additional commands move
-to **More actions**. Turn off **More actions → Compact view** for roomier
+On desktop, the top row holds Focus, the repository tabs and one **sync button**.
+Its label is the branch's next step:
+
+- **Publish** when the branch has no upstream.
+- **Pull 3** when there are incoming commits. They come before outgoing ones.
+- **Push 2** when there are only outgoing commits.
+- **Fetch** when the branch matches its last known upstream, or can't sync.
+
+The arrow beside it holds the other sync actions, including the pull modes.
+While one runs, the arrow becomes **Cancel**.
+
+The row underneath has the branch button, the views, **New branch** and **Stash**.
+Choose the branch button to switch branches. **More actions → Customize view**
+lets you choose which commands stay on the row. As the panel narrows, commands
+move to **More actions**. Turn off **More actions → Compact view** for roomier
 branches, history, changes and file rows. This choice is saved on the device.
 
-Each repository tab has **History**, **Pull requests** and **Review**.
+Each repository tab has **Changes**, **History**, **Pull requests** and **Review**.
 New tabs open on the **History** graph even when there are uncommitted
 changes. Wide screens show a summary of the checked-out commit. On phones
 and narrow screens, tap a commit to open the details sheet.
@@ -55,11 +65,12 @@ and narrow screens, tap a commit to open the details sheet.
   result jumps to its history without checking it out. Select **HEAD** to
   return to the checked-out commit. In the Branches filter, press ↓ to focus
   the first result, then Enter to preview a branch. Esc clears the filter.
-- Select **Changes** above the commits to stage, review or commit. You can
-  also use **More actions → Open changes** or a `#/git/<repo>/changes` link.
+- Open **Changes** to stage, review or commit. Its tab shows how many files
+  changed. The first row in History, such as **3 uncommitted files**, opens it
+  too, as does a `#/git/<repo>/changes` link.
   With three or more changes, press `/` in the file list to filter by path or
-  change type. Press ↓ to focus the first matching file. **Include shown**
-  adds matching files to the commit. Already included files stay included
+  change type. Press ↓ to focus the first matching file. **Commit options →
+  Include shown** adds matching files to the commit. Already included files stay included
   even when filtered out. **Show all** or Esc in the field clears the filter.
   Git may report an untracked directory as a single path ending in `/`.
   **Entire folder** means the checkbox affects all its non-ignored files.
@@ -71,7 +82,8 @@ surfaces a temporary **Resolve conflicts** view.
 
 ### Prepare context for an agent
 
-In **History → Changes**, open a file and choose **Prepare this diff for an agent**.
+In **Changes**, open a file and choose **Prepare this diff for an agent** from the
+diff's ⋯ (**Diff options**).
 The preview includes that file's displayed diff and surrounding lines. The action
 requires a complete text diff. Summary-only and binary files stay read-only.
 In **Focus**, open an issue and choose **Prepare this issue for an agent**.
@@ -92,9 +104,11 @@ a shell may act on pasted lines immediately.
 | Thing | Location |
 |---|---|
 | Git page (repo tabs + landing) | `ui/src/modules/git/GitPage.svelte`, `GitTabs.svelte` |
-| One repo (History / Pull requests / Review) | `ui/src/modules/git/RepoView.svelte` |
+| Sync button and its next step | `ui/src/modules/git/GitSyncButton.svelte`, `syncStep.ts` (actions in `GitToolbar.svelte`) |
+| Branch button, New branch and Stash | `ui/src/modules/git/GitRepoBar.svelte` |
+| One repo (Changes / History / Pull requests / Review) | `ui/src/modules/git/RepoView.svelte` |
 | Stage/commit/discard panel | `ui/src/modules/git/WipPanel.svelte` |
-| Commit graph + branch chips + context menus | `ui/src/modules/git/GraphView.svelte` (the shell: wiring and the windowed commit rows); `ui/src/modules/git/graph/RefSidebar.svelte` + `RefSideLists.svelte` (refs tree: branches, tags, stashes, worktrees, submodules, drag-to-merge via `refDrag.svelte.ts`); `graph/CommitDetailPane.svelte` (commit header + diff, or the WIP panel); `graph/RefPopover.svelte` + `refPopoverState.svelte.ts` (the "▾ +N" ref popover, viewport-clamped); `graph/RefChip.svelte` (one ref chip); `graph/graphData.svelte.ts` (refs, paged history, side lists, refresh) + `graphSync.svelte.ts` (auto-fetch re-sync, throttled background reload); `graph/graphRefIndex.svelte.ts` (chip classification, HEAD, lane names, landed marks); `graph/graphViewport.svelte.ts` (lane layout, row window, jump-to-commit); `graph/graphSelection.svelte.ts` (selection, deferred diff, reveal, deep link); `graph/graphActions.svelte.ts` (checkout, branch / tag / stash / worktree / submodule actions, pull, rebase); `graph/graphMenus.ts` (the commit / branch / tag / stash / worktree / submodule menus) |
+| Commit graph + branch chips + context menus | `ui/src/modules/git/GraphView.svelte` (the shell: wiring and the windowed commit rows); `ui/src/modules/git/graph/RefSidebar.svelte` + `RefSideLists.svelte` (refs tree: branches, tags, stashes, worktrees, submodules, drag-to-merge via `refDrag.svelte.ts`); `graph/CommitDetailPane.svelte` (commit header + diff); `graph/RefPopover.svelte` + `refPopoverState.svelte.ts` (the "▾ +N" ref popover, viewport-clamped); `graph/RefChip.svelte` (one ref chip); `graph/graphData.svelte.ts` (refs, paged history, side lists, refresh) + `graphSync.svelte.ts` (auto-fetch re-sync, throttled background reload); `graph/graphRefIndex.svelte.ts` (chip classification, HEAD, lane names, landed marks); `graph/graphViewport.svelte.ts` (lane layout, row window, jump-to-commit); `graph/graphSelection.svelte.ts` (selection, deferred diff, reveal, deep link); `graph/graphActions.svelte.ts` (checkout, branch / tag / stash / worktree / submodule actions, pull, rebase); `graph/graphMenus.ts` (the commit / branch / tag / stash / worktree / submodule menus) |
 | Diff rendering | `ui/src/modules/git/DiffViewer.svelte` |
 | Create-PR sheet | `ui/src/modules/git/CreatePr.svelte` |
 | PR list / PR detail | `ui/src/modules/git/PrList.svelte`, `PrDetail.svelte` |
@@ -397,7 +411,8 @@ write to the repo drops it).
   — before, `git worktree remove` deleted them under the 30 s git budget and
   was killed mid-delete, which is why large worktrees could not be removed.
 
-**Stashes.** Clicking a stash (sidebar) or **Stashes (N)** in the toolbar opens
+**Stashes.** Clicking a stash (sidebar) or **Browse stashes (N)…** in the
+menu beside **Stash** opens
 the stash browser: every stash with message, branch, age and file count; the
 selected one shows its files (tracked and untracked, with +/− counts) and its
 patch, and **Apply**, **Pop** and **Drop** act on that stash by object ID
@@ -500,10 +515,10 @@ repository path share the header's single **⋯** menu.
 
 ## 5. Stage / commit / discard / diff
 
-The **WIP** panel shows the working tree from `git status`. A dirty checkout
+The **Changes** view shows the working tree from `git status`. A dirty checkout
 starts with every change included. This leaves the Git index untouched until
-you exclude a file or commit. On a wide screen the first diff opens with the
-panel. The commit message and actions sit below the file list. Otto keeps a
+you leave out a file or a part of one, or commit. On a wide screen the first
+diff opens with the view and takes the width beside the file list. The commit message and actions sit below the file list. Otto keeps a
 separate draft per branch in each repository across navigation and failed
 commits. Switch back to recover your own draft or use **Copy draft from**
 to reuse another branch's text in an empty message. A successful
@@ -526,40 +541,58 @@ keeps running when you switch tabs or pages and appears when you return.
 Cancel, closing the repository's tab, committing or leaving every file out
 ends it.
 
-Use **Commit only** to keep the commit local or **Commit and push** to send it
-to the displayed destination. When editing, the shortcut hint tells you which
-action ⌘ Enter or Ctrl Enter will run. Otto checks the reviewed commit, branch,
+The commit button names what it commits, such as **Commit 2 files**, and keeps
+the commit on this computer. To send it to the displayed destination too, choose
+**Commit and push** from the arrow beside it. Otto remembers that for the
+repository and the button then reads **Commit 2 files and push**. Choose
+**Commit only** from the arrow to go back. ⌘ Enter or Ctrl Enter also pushes
+whenever there is a destination; the hint under the message says so. Otto checks the reviewed commit, branch,
 remote and destination again before a regular push. If they changed, review
-the updated target and retry. History selects the new commit and shows
+the updated target and retry. After a commit, History opens with the new commit selected and shows
 **Create pull request** or **Open pull request** when available. Push and
-Publish live in the Git toolbar. For a partial commit, select **Pick hunks** in
-the diff, then stage the hunks you want.
+Publish are on the sync button. For a partial commit, choose **Leave this part
+out** on a hunk. To start from nothing, choose **Pick hunks** in the diff's ⋯, then
+**Include this part** on the hunks you want. If leaving a part out fails, the
+staging goes back to what it was before you clicked and the error is shown.
 
-The file list groups conflicts, tracked changes, new files and included files
-in collapsible sections. Rows show the status letter (M/A/D/R/U),
-the file name with its directory dimmed beside it, and `+/−` line counts.
-**Included** counts every file in the proposed commit, even when a filter
-hides some rows. Before staging, that includes new files and every non-ignored
-file inside a new folder. After staging, it counts only the staged changes.
+Up to 20 changed files are one plain list ordered by file name: the box that
+includes the file, its status letter (M/A/D/R, with A for a new file), its name
+and its `+/−` line counts. The folder is in the tooltip, and beside the name
+when two files share one. A larger change is grouped into **Included**, **Not
+included** and **New files** sections, with a folder tree. **Commit options →
+Group by folder** shows that tree for a small change too; the choice is
+remembered per viewer.
+
+The `+/−` total beside **N of M included** (in a grouped list, on the
+**Included** header) counts every file in the proposed commit, even when a
+filter hides some rows. Before staging, that includes new files and every
+non-ignored file inside a new folder. After staging, it counts only the staged changes.
 Otto reads summaries in the background, without fetching patches. Binary
 files contribute no lines. If a new file exceeds 4 MiB or a count is
-unavailable, Otto marks the count incomplete. The folder button
-in the header switches between the folder tree (the default, ordered by
-folder) and a flat list (remembered per viewer). ↑/↓ move between rows across sections (with a diff open, the
+unavailable, Otto marks the count incomplete. In a grouped list **By folder**
+in the header switches between the folder tree and a flat list. ↑/↓ move between rows across sections (with a diff open, the
 diff follows), ←/→ fold a folder. The selected file's diff opens **beside**
 the list when the pane is at least 760 px wide, below it otherwise.
+
+The row above a diff has the file's path, **Unified** / **Side by side** and ⋯
+(**Diff options**): **Find in diff** (also ⌘F), wrap long lines, hide
+whitespace changes, open in the IDE, copy the path or the patch, History,
+Blame, **Pick hunks** and **Close diff**. On a phone, **‹ Files** goes back.
+Unified shows one line number per line: the new one, or the old one for a
+deleted line.
 
 - **Stage / unstage** selected paths (`POST /repos/{id}/stage`,
   `/unstage`). Each returns the fresh `RepoStatusResp` so the UI updates. The
   WIP panel offers this at every level: a checkbox per **file**, per
   **folder** in the tree view (stages/unstages the whole subtree in one
-  call), the **+ / −** button on each section header, and **Stage all** in the
-  panel header (unstaged + untracked).
+  call), the **+ / −** button on each section header, and **Include all** /
+  **Leave all out** in **Commit options**. Shift-click a box for a range.
 - **Discard** changes to selected paths (`POST /repos/{id}/discard`) — this
   reverts/removes working-tree changes, so it always confirms first. Offered at
-  the same levels as staging: the trash button (or context menu) on a
-  **file**, on a **folder** (the whole subtree in one confirmed call), and
-  the trash button per section. In the **Unstaged** list it discards only the
+  the same levels as staging: on a **file** and a **folder** (the whole
+  subtree in one confirmed call) the trash button that shows on hover or
+  keyboard focus, or the row's context menu; for a whole section its trash
+  button, or **Commit options** (the way on a touch screen). In the **Unstaged** list it discards only the
   unstaged side (`keep_staged:true` — the file goes back to its staged version,
   so hunks you staged survive); in **Untracked** it deletes the files (the
   confirm says so); in the **Staged** list it reverts the whole change to the
@@ -570,9 +603,10 @@ the list when the pane is at least 760 px wide, below it otherwise.
   When a backup is available, use **Undo** in the confirmation toast or open
   **Recovery** within 30 days. Git needs a first commit and a resolved index
   to create this backup.
-- A **partially staged** file (some hunks staged, some not) is listed in
-  **both** trees with a *partial* chip, so "Stage all" picks up its unstaged
-  rest; clicking it in either list opens that side's diff.
+- A **partially staged** file (some hunks staged, some not) is one row
+  in the plain list, its box half checked, with **Unstaged** / **Staged** above
+  its diff; its menu has the actions of both sides. A grouped list shows it in
+  **both** sections, marked *Partial*, and each opens its own side's diff.
 - **Commit** the staged changes (`POST /repos/{id}/commit`, returns the new
   `{sha}`) — **⌘↵ / Ctrl+Enter** in the summary or description commits. Supports
   **amend**: the previous subject shows as the placeholder and an empty summary
@@ -628,9 +662,10 @@ reftable repositories receive an actionable error directing the user to native G
 
 The diff is parsed into a structured `DiffResp` and rendered by `DiffViewer`.
 
-**Hunk and line staging.** Every hunk header in the WIP panel's diff carries
-**Stage hunk** / **Unstage hunk** / **Discard hunk**; clicking line numbers in
-the gutter (shift-click for a range) narrows those to **Stage 4 lines**. Each
+**Hunk and line staging.** Every hunk header in a Changes diff names its lines
+(**Lines 41 to 52**) and carries **Include this part** or **Leave this part
+out**, and **Discard this part** for changes that are not included; clicking line numbers in
+the gutter (shift-click for a range) narrows those to **Include 4 lines**. Each
 posts `POST /repos/{id}/stage-hunk` with the hunk's `@@` header, and the daemon
 rebuilds the patch from its OWN fresh `git diff` — never from the rendered
 `DiffResp`, whose parser drops `\r` and the `\ No newline at end of file`
@@ -651,7 +686,7 @@ Otto resolves conflicts entirely in-app, without dropping to a terminal — and
 not just merge conflicts: **rebase, cherry-pick, revert, and stash-pop
 conflicts** get the same first-class treatment. The repo status carries
 `op_in_progress` (`merge` / `rebase` / `cherry_pick` / `revert`), the graph's
-WIP row and the **Resolve conflicts** tab show the conflict count, and the WIP panel
+first row and the **Resolve conflicts** tab show the conflict count, and the WIP panel
 lists conflicted files in their own **Conflicts** section (with "Ours"/"Theirs"
 whole-file quick-resolves and an "Open resolver" entry) instead of mixing them
 into the stage/unstage trees — staging a file that still contains conflict
@@ -769,11 +804,19 @@ The sheet also carries:
   Bitbucket) come back as `reviewer_warnings` on the response and show as a
   warning toast — they never fail the PR creation.
 
-**After creation**, the PR appears in the **Pull requests** list. Each open row
-shows where its review stands — **N approvals** (green), **Changes requested**
-(red) or **Awaiting review** (amber) — read from the list call itself
-(Bitbucket `fields=+values.participants`; GitHub one GraphQL read per page;
-GitLab rows show none). While the list is on screen it is re-read every two
+**After creation**, the PR appears under **Pull requests**, a table across the
+page: the pull request with its number and author, **Checks**, **Review**,
+**Updated**, and one action. **Review** opens it, **See failure** opens it at
+its checks, and **Merge…** opens the merge dialog, which asks before merging.
+Select a row to open the pull request beside the list. **All pull requests**
+goes back to the table with your search, filters and unsent drafts kept. On a
+phone the rows stack.
+
+The review state (such as **Approved**, **Changes requested** or **Waiting for
+review**) is read from the list call itself (Bitbucket
+`fields=+values.participants`; GitHub one GraphQL read per page; GitLab rows
+don't have it). A provider's list has no check results, so the table asks for
+the checks of the open rows on screen, a few at a time and once per commit. While the list is on screen it is re-read every two
 minutes, and up to six rows whose checks were loaded ask for them again:
 running ones first, then failed or missing ones, and passed ones after ten
 minutes. **Refresh** asks about all of them at once. **Focus** re-reads the
@@ -1124,7 +1167,7 @@ Use **Recovery tools** in the repository header for:
 - **Interactive rebase:** enter an onto revision, preview the exact commits, move
   them up/down, and choose Pick, Squash into previous, or Edit. Starting requires
   a clean worktree and explicit confirmation; changed HEAD rejects the stale plan.
-  Edit stops let you amend from WIP, then continue. Continue, Skip, and Abort are
+  Edit stops let you amend in Changes, then continue. Continue, Skip, and Abort are
   available when reopening the tools. Skip discards uncommitted work and confirms
   that consequence. Linear histories are supported; merge-containing plans explain
   that limitation before changing anything. No force push is performed.

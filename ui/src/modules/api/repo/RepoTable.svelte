@@ -25,7 +25,7 @@
       {@const words = stateWords(row)}
       <div class="cells op" role="row">
         <span class="req" role="cell">
-          <MethodTag method={row.method} fixed />
+          <MethodTag method={row.method} fixed plain />
           {#if row.request_id}
             <button type="button" class="open mono ellipsis" dir="ltr" title="Open {row.name}" onclick={() => router.go(`api/${row.request_id}`)}>{routeText(row)}</button>
           {:else}
@@ -46,17 +46,18 @@
 </div>
 
 <style>
-  .table { container: repo-table / inline-size; font-size: var(--fs-s); }
+  /* The box around the table draws the last line. */
+  .table { container: repo-table / inline-size; margin-block-end: -1px; font-size: var(--fs-s); }
   .cells {
     display: grid;
     grid-template-columns: minmax(0, 2.4fr) minmax(0, 1.4fr) minmax(0, 1.2fr) minmax(0, 1.4fr);
     gap: 12px;
     align-items: center;
     min-block-size: 36px;
-    padding-inline: 8px;
+    padding-inline: 12px;
     border-block-end: 1px solid var(--separator);
   }
-  .head { min-block-size: 28px; font-size: var(--fs-xs); font-weight: 500; color: var(--text-dim); }
+  .head { min-block-size: 32px; background: var(--surface-2); font-weight: 500; color: var(--text-dim); }
   .req, .state { display: flex; align-items: center; gap: 8px; min-inline-size: 0; }
   .from { min-inline-size: 0; display: flex; }
   .open { padding: 0; border: 0; background: none; color: var(--text); text-align: start; cursor: pointer; font-size: var(--fs-s); }
@@ -71,5 +72,5 @@
     .op > :nth-child(2) { display: none; }
     .op > .state { grid-column: 1 / -1; }
   }
-  @media (pointer: coarse) { .open { min-block-size: var(--hit-min); } }
+  @media (max-width: 640px), (pointer: coarse) { .open { min-block-size: var(--hit-min); } }
 </style>

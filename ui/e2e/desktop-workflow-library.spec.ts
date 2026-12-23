@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { expectFullyInViewport, expectNoHorizontalOverflow } from './helpers';
-import { workflowsTab, runsTab, workflowRow } from './workflowsUi';
+import { filterRuns, workflowsTab, runsTab, workflowRow } from './workflowsUi';
 import { chain, node, wfApi } from './workflowsFixture';
 
 async function shot(page: Page, name: string) {
@@ -70,7 +70,7 @@ async function seed(page: Page, scheme = 'light') {
       usage: { input_tokens: 100, output_tokens: 200 },
     } : undefined;
     return r.fulfill({ json: { ...item, overview, workspace_id: api.ws, input: {}, rev: 1,
-      nodes: flows[i].graph.nodes.map((n, j) => ({ node_id: n.id, status: !item.error || j < 2 ? 'success' : j === 2 ? 'error' : 'skipped', error: j === 2 ? item.error : null, logs: [], started_at: item.error && j > 2 ? null : item.started_at, duration_ms: item.error && j > 2 ? null : 8000 })),
+      nodes: flows[i].graph.nodes.map((n, j) => ({ node_id: n.id, status: !item.error || j < 2 ? 'success' : j === 2 ? 'error' : 'skipped', error: item.error && j === 2 ? item.error : null, logs: item.error && j === 2 ? ['$ verify --manifest build.json', 'sha256 mismatch: expected 4be1, got 99c0', 'exit code 1'] : [], started_at: item.error && j > 2 ? null : item.started_at, duration_ms: item.error && j > 2 ? null : 8000 })),
     } });
   });
   await page.route('**/api/v1/workflows/*/triggers', r => r.fulfill({ json: [] }));
@@ -83,7 +83,8 @@ test('Review a failed run and inspect its workflow', async ({ page }) => {
   await seed(page);
   await runsTab(page);
   await expect(page.getByTestId('wf-inbox-details').getByTestId('wf-run-headline')).toBeVisible();
-  await expect(page.getByTestId('wf-run-headline')).toHaveText('Stopped at Compare signatures');
+  await expect(page.getByTestId('wf-run-headline')).toHaveText('Release validation failed at step 3');
+  await expect(page.locator('[data-testid="inbox-step"][data-node-id="n1"]')).toContainText('Compare signatures');
   await shot(page, 'runs');
   await page.getByTestId('wf-runs-search').press('ArrowDown');
   await page.keyboard.press('ArrowDown');
@@ -91,9 +92,10 @@ test('Review a failed run and inspect its workflow', async ({ page }) => {
   await expect(page.getByTestId('wf-inbox-details')).toContainText('SDK compatibility');
   await page.keyboard.press('ArrowUp');
   await expect(page.locator('[data-run-id="run0"] .tr-main')).toBeFocused();
-  await page.getByTestId('wf-runs-filter-failed').click();
+  await filterRuns(page, 'Failed');
+  await expect(page.getByTestId('wf-runs-filter-status')).toContainText('Failed');
   await expect(page.getByTestId('wf-inbox-details').getByTestId('wf-run-headline')).toBeVisible();
-  await expect(page.getByTestId('wf-runs-recent')).not.toContainText('Completed');
+  await expect(page.getByTestId('wf-runs-recent')).not.toContainText('Finished');
   await shot(page, 'failed');
   await workflowsTab(page);
   const wf = workflowRow(page, 'flow0');
@@ -181,8 +183,8 @@ test('Find workflows and steps in a narrow window', async ({page}) => {
   await shot(page,'dark');
   await page.setViewportSize({width: 390, height: 844});
   await expect(wf.getByRole('button',{name:/Open last run/})).toBeInViewport();
-  await expect(wf.locator('.duration')).toHaveText(/^Took\s+3m$/);
-  await expect(workflowRow(page, 'flow1').locator('.duration')).toHaveText(/^Took\s+54s$/);
+  await expect(wf.locator('.duration')).toHaveText(/^Took\s+3 min$/);
+  await expect(workflowRow(page, 'flow1').locator('.duration')).toHaveText(/^Took\s+54 s$/);
   await shot(page,'narrow');
   await pickMenu(page, 'wf-library-sort', 'Recently edited');
   await expect(wf.locator('.count')).toHaveText(/^Edited\s+just now$/);

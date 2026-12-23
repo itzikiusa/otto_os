@@ -69,7 +69,7 @@ This is the definitive end-user + operator guide. It documents what the code in
 report/delivery flow, the MCP tool names, the routes, and the WS event.
 
 > Related docs: **[Self-improvement](./self-improvement.md)** (uses the same
-> headless `Orchestrator::run_agent` primitive), **[MCP Control Plane](./mcp-control-plane.md)**
+> headless `Orchestrator::run_agent` primitive), **[MCP](./mcp-control-plane.md)**
 > (the outward `otto.*` surface that exposes the seven scheduled-task tools), the
 > **[daemon HTTP API](./daemon-http-api.md)** (auth + how to call the routes), and
 > the internal **[design doc](../design/scheduled-tasks-design.md)**. The API shape
@@ -97,21 +97,32 @@ report/delivery flow, the MCP tool names, the routes, and the WS event.
 
 ## 2. Where it lives & how the pieces fit
 
-Open **Scheduled Tasks** in the sidebar (`{ id: 'scheduled-tasks', icon: 'clock',
-label: 'Scheduled Tasks', feature: 'scheduled_tasks' }`). The page subtitle states
-the purpose: *"Recurring agent jobs — run a prompt on a cadence, produce a report,
-and deliver it to Slack, email, or a webhook. Also driveable over MCP."*
+Open **Personal Agents** in the sidebar and choose the **Schedule** tab
+(`#/scheduled-tasks`). It has two views, and Otto remembers which one you chose:
+
+- **Week** (the default) — the seven days from today, with scheduled tasks and
+  personal agents' routines together. The daemon stores only the next run, so
+  the other days are worked out in the page from the saved cadences
+  (`ui/src/lib/scheduleWeek.ts`), by the rules the daemon fires on. The first
+  run shown is always the saved next run; one that is overdue comes first today,
+  as *Due since 09:00*. Both sides are tested against the same cases,
+  `docs/contracts/schedule-cases.json`. Every time is in your own timezone; a day the clocks change says it has 23 or 25 hours. An
+  item that runs more than three times in a day is one row with its number of
+  runs. Choosing a task opens its runs in the list; choosing a routine opens it
+  on its agent. Paused tasks are not in the week: a line below counts them.
+- **List** — every task with its status, buttons and run history. A link to one
+  task (`#/scheduled-tasks/<id>`) always opens here.
 
 | Layer | File | Responsibility |
 |---|---|---|
-| **Cadence** | `crates/otto-automation/src/cadence.rs` | Pure, unit-tested `is_due` / `next_run` / `validate` for the three cadences. |
+| **Cadence** | `crates/otto-core/src/cadence.rs` (re-exported by `otto-automation`) | Pure, unit-tested `is_due` / `next_run` / `validate` for the three cadences. |
 | **Engine** | `crates/otto-automation/src/scheduled_tasks_engine.rs` | `run_task`: open a run row → run the agent → extract summary → write report → deliver → advance cursor. |
 | **Scheduler** | `crates/otto-automation/src/scheduled_tasks_scheduler.rs` | The 60-s supervisor tick + per-task in-flight guard + startup reaper. |
 | **HTTP routes** | `crates/otto-server/src/routes/scheduled_tasks.rs` | The `/scheduled-tasks/*` endpoints + the preset list + the report server. |
 | **MCP surface** | `crates/otto-mcp/src/outward/` (catalog + routing) | The 7 `otto.*` scheduled-task tools (read + write). |
 | **Persistence** | `migrations/0084_scheduled_tasks.sql` (+ v2 `0086_scheduled_tasks_v2.sql`) + repo | `scheduled_tasks` + `scheduled_task_runs` tables. |
 | **Domain types** | `otto-core` | `ScheduledTask`, `ScheduledTaskRun`, `ScheduledTaskPreset`, `Feature::ScheduledTasks`, `Event::ScheduledTaskRunUpdated`. |
-| **UI** | `ui/src/modules/scheduled-tasks/ScheduledTasksPage.svelte` | The list, the create/edit form, the runs drill-down, and the report modal. |
+| **UI** | `ui/src/modules/scheduled-tasks/ScheduledTasksPage.svelte` (+ `ScheduleWeek.svelte`) | The week, the list, the create/edit form, the runs drill-down, and the report modal. |
 
 ### 2.1 Data flow
 
@@ -173,7 +184,7 @@ guard is in-memory and resets empty across restarts).
 
 ## 4. Creating a task (UI walkthrough)
 
-Open **Scheduled Tasks** → **New task**. The form (heading *"New scheduled task"*,
+Open **Personal Agents → Schedule** → **New task**. The form (heading *"New scheduled task"*,
 or *"Edit scheduled task"* when editing) has these fields, in order:
 
 1. **Start from a preset** — a `select` (shown only when creating and presets
@@ -209,12 +220,12 @@ isolated git worktree) and **Retries on failure (0–5)**; two checkboxes — **
 notify on meaningful change** and **Attach a proof pack to each run** — apply to
 every task.
 
-**Save** (or **Saving…**) / **Cancel**. After saving, the task appears in the list
+**Save** (or **Saving…**) / **Cancel**. After saving, the task appears on the days it runs, and in the **List** view
 with its cadence label (*"every X min"* / *"daily at HH:MM &lt;tz&gt;"* / *"weekly DAY at
 HH:MM &lt;tz&gt;"* / *"cron `expr` &lt;tz&gt;"*), destination badge, last-status pill
 (`ok` / `error` / `running`), and a *paused* pill when disabled.
 
-Each task row has **Run now**, **Runs** / **Hide runs**, **Pause** / **Enable**,
+In the **List** view each task row has **Run now**, **Runs** / **Hide runs**, **Pause** / **Enable**,
 **Edit**, and **Delete**.
 
 - **Run now** triggers an immediate run (`trigger=manual`) — this **does not move
@@ -335,11 +346,11 @@ suggested_destination, skill }`); there is no preset-specific code path.
 
 ## 9. MCP surface (the 8 `otto.*` tools)
 
-The outward `otto.*` MCP surface (managed in **MCP Control Plane → Otto Server**,
+The outward `otto.*` MCP surface (managed in **MCP → Access**,
 served by `ottod mcp-server`) exposes eight scheduled-task tools so an external
 agent can inspect and — once enabled — manage jobs. Every `task_id` (and a
 create/update's `workflow_id`) accepts the task's (workflow's) **name** as well as
-its id — see [MCP Control Plane](./mcp-control-plane.md#33-the-outward-tool-catalog--every-otto-feature):
+its id — see [MCP](./mcp-control-plane.md#33-the-outward-tool-catalog--every-otto-feature):
 
 | Tool | Mutating | DANGEROUS | Default-enabled | Backing endpoint |
 |---|---|---|---|---|
@@ -362,7 +373,7 @@ its id — see [MCP Control Plane](./mcp-control-plane.md#33-the-outward-tool-ca
   approver sees exactly what autonomous capability they are granting.
 - Every tool **self-calls its REST endpoint** with a short-lived ephemeral token, so
   the endpoint's native RBAC + audit still apply — the MCP path grants no extra
-  privilege. See the **[MCP Control Plane guide](./mcp-control-plane.md)** for the
+  privilege. See the **[MCP guide](./mcp-control-plane.md)** for the
   governance pipeline these calls funnel through.
 
 This is how requirement *"an agent can be asked to add me a scheduled job"* is met:
@@ -564,14 +575,14 @@ an unparseable cron `expr`, an unknown `timezone`, a malformed `provider` slug,
 
 **An agent's `otto.create_scheduled_task` keeps returning "pending approval".** The
 write tools are `DANGEROUS` and approval-gated by default. Approve the request in
-**MCP Control Plane → Approvals** (or set `mcp_require_approval_dangerous` off). The
-tool itself must also be enabled in the Otto Server tab.
+**MCP → Requests** (or set `mcp_require_approval_dangerous` off). The
+tool itself must also be turned on in **MCP → Access**.
 
 ---
 
 ## 14. Related docs
 
-- **[MCP Control Plane](./mcp-control-plane.md)** — the outward `otto.*` server that
+- **[MCP](./mcp-control-plane.md)** — the outward `otto.*` server that
   exposes the 7 scheduled-task tools, and the governance/approval pipeline they run
   through.
 - **[Workflows](./workflows.md)** — the multi-step DAG engine; `convert-to-workflow`

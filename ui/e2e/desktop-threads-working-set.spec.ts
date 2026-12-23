@@ -202,7 +202,7 @@ test('tiled terminals keep their output and restore the original renderer after 
     await page.goto('/#/agents/' + ids[0]);
     await expect.poll(async () => (await read()).map(r => r.id)).toEqual([ids[0]]);
     const original = (await read())[0].renderer;
-    await page.locator('button[aria-label="Tiled view"]').click();
+    await page.getByTestId('agents-view-tiles').click();
     await expect(page.locator('[data-tile-id]')).toHaveCount(2);
     await expect.poll(async () => (await read()).length).toBe(2);
     for (const id of ids) {
@@ -215,6 +215,8 @@ test('tiled terminals keep their output and restore the original renderer after 
     const tiled = (await read()).map(r => r.renderer);
     await taskEvidence(page, 'tiled');
     const tile = page.locator('[data-tile-id="' + ids[0] + '"]');
+    // A tile's header shows its zoom button to the pointer (or the keyboard).
+    await tile.locator('.pane-head').hover();
     const zoom = tile.locator('button[title="Zoom in on this session"]');
     if (await zoom.isVisible()) await zoom.click();
     else {

@@ -149,6 +149,13 @@ async fn start_review_for_branch(
     review_budget_gate(ctx, &repo.workspace_id).await?;
     let review = ctx.reviews_store.create_review(repo_id, pr_number).await?;
     let review_id = review.id.clone();
+    if let Err(error) = ctx
+        .reviews_store
+        .set_base(&review_id, &resolved.branch)
+        .await
+    {
+        tracing::warn!(review = %review_id, %error, "review base not recorded");
+    }
     let no_changes = diff_text.trim().is_empty();
     let diff_len = diff_text.len();
     if let Some((run_id, mut checkpoint)) = workflow {

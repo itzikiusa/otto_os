@@ -66,7 +66,7 @@ Two storage layers cooperate:
 | **Metrics sampler** | `crates/otto-usage/src/metrics.rs` + `crates/otto-server/src/monitor.rs` | Host/process telemetry via `sysinfo`, sampled on a loop. |
 | **Budgets** | `crates/otto-server/src/budget/` (`BudgetGate`) + `crates/otto-usage/src/budget_dedup.rs` | Spend caps, status rows, the admission check, and de-duplicated crossing events. The `/usage/budgets` routes in `routes/usage.rs` are its HTTP faces. |
 | **HTTP routes** | `crates/otto-server/src/routes/usage.rs` | All `/usage/*` endpoints + `/ingest/usage`. |
-| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `UsageDetails.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | The dashboard shows tokens, daily peaks, remaining allowance per login, and a breakdown by provider, model, feature, session or work item. Select **Est. cost** to see API price estimates. Opening requests status, summary, limits and, for root, budgets. Provider caps can require a separate Otto-only history read. Attribution and system metrics load when opened. Open Report and Diagnostics from ⋯. On wider screens, use the Report button next to Est. cost. |
+| **UI** | `ui/src/modules/usage/` (`UsagePage.svelte` frame, `UsageOverview.svelte`, `DailyChart.svelte`, `WhereItWent.svelte`, `WhatsLeft.svelte`, `UsageTotals.svelte`, `UsageDialogs.svelte`, `AttributionDrilldown.svelte`, `CostForecastChip.svelte`) | One column: **What’s left** (plan limits and budgets, worst first), the window's total with a chart stacked by provider, and **Where it went** by provider, model, feature, session or work item in the same colours. Select **Est. cost** to see API price estimates. Opening requests status, summary, limits and, for root, budgets. Provider caps can require a separate Otto-only history read. Attribution and system metrics load when opened. Report, Diagnostics, System load, budgets, storage and the other exports are in ⋯. |
 
 The engine is started once at daemon boot
 (`UsageEngine::start(usage_config, data_dir)` in `crates/otto-server/src/boot/build.rs`) and
@@ -176,8 +176,8 @@ A turn that maps to nothing is recorded under the special workspace id
 **`external`** (constant `EXTERNAL_WORKSPACE`) with the transcript UUID as the
 session id. The dashboard calls this activity **Unattributed**. It can include a CLI
 run outside Otto or activity Otto could not link to a session. Root can include
-it by selecting **All sessions on this Mac** above the overview total or by
-turning off **⋯ → Otto sessions only**. This changes which activity is visible.
+it by selecting **All sessions on this Mac** in the toolbar. This changes which
+activity is visible.
 It does not assign unmatched conversations to a workspace.
 
 **Codex / Antigravity owner grace.** Their provider session id is learnt only
@@ -405,16 +405,18 @@ total, still without resetting the idle clock.
 
 Every turn splits tokens into four independently-priced classes, used identically by
 the headline, provider bars, daily chart, by-feature rollup, and session rows. The
-UI colors them (`TOKEN_CATS` in `UsagePage.svelte`):
+chart's day tooltip and **Token breakdown** under the total list them:
 
-| Class | Meaning | UI color |
-|---|---|---|
-| **Input** | Uncached prompt tokens. | accent (blue) |
-| **Cache write** | Tokens written to the prompt cache. | `#f59e0b` (amber) |
-| **Cache read** | Tokens served from the prompt cache ("cached" hits). | `#10b981` (green) |
-| **Output** | Generated tokens (incl. Codex reasoning). | `#8b5cf6` (purple) |
+| Class | Meaning |
+|---|---|
+| **Input** | Uncached prompt tokens. |
+| **Cache write** | Tokens written to the prompt cache. |
+| **Cache read** | Tokens served from the prompt cache ("cached" hits). |
+| **Output** | Generated tokens (incl. Codex reasoning). |
 
-`total_tokens` = `input + output + cache_read + cache_write`.
+`total_tokens` = `input + output + cache_read + cache_write`. **Include cache
+reads** (on by default) takes cache reads out of the total, the chart and the
+table together. Exports, cost estimates and work item totals always include them.
 
 ### 5.2 Cost estimation (`pricing.rs`)
 
@@ -500,20 +502,25 @@ tooltip *"Estimated — model not in the rate table; priced at the Opus tier."*
 to **true** (the **Otto / All** toggle — `false` includes the `external` workspace).
 The window is "last N days inclusive of today" (`event_date >= today() - (N-1)`).
 
+With `day=YYYY-MM-DD` the same payload covers that one day (`days` is then 1);
+the page asks for it when a day is picked in the chart.
+
 The visible dashboard refreshes every minute by default. Use **More actions**
-to pause automatic refresh or switch between **Otto only** and **All sessions**
-as root. The overview timestamps the last successful read. Until a requested
+to pause automatic refresh, and the toolbar to switch between **Otto sessions
+only** and **All sessions on this Mac** as root. The overview timestamps the last successful read. Until a requested
 window loads, the selected range, chart and export describe the last successful
 window. If a refresh fails, use **Retry** beside that reading. A range cached
 for less than a minute opens immediately. A manual refresh clears cached
 ranges. Signing out or changing accounts clears cached totals and limits.
 
-**Read the chart.** The overview starts with tokens. Tap **Peak** for the
-busiest date. Use the date picker or arrows to compare a day with the previous
-one. Expand **Models on …** to see the day's contributors, ordered by the active
-metric. The list shows up to 50 matches. Search by model or provider on busy
-days. These figures use the recorded activity for that date. A session can
-span several dates, so its full total can be higher.
+**Read the chart.** The overview starts with tokens. Each bar is one day,
+stacked by provider in the colours of the table under it. Point at a day for
+its providers and token types. Click it, or tap **Peak** for the busiest date,
+and **Where it went** shows only that day: every view, its export and the
+session history. Use the date list or the arrows to move to another day and
+compare it with the one before. **Show all … days**, Esc or a second click
+brings the window back. A session can span several dates, so its full total
+can be higher than the day's.
 **Est. cost** shows the API equivalent. A subscription can have different terms.
 
 **Find past work.** Select the session count for the full window, or a
@@ -523,8 +530,9 @@ words from a title, model, workspace, provider, account or date, for example
 The session provider filter also lists configured aliases when available.
 Choose **Codex** and filter by a named account to separate two logins.
 Only the owner sees that account label. In **Model**, choose a provider and
-search across all model names to filter both the chart and the table. **Export**
-saves every matching model, including those below the first 50 rows.
+search across all model names. **Models per day** opens a chart of the same
+models. The export button on the table saves every matching model, including
+those below the first 50 rows.
 
 **Sessions without token data.** Click this count to see Otto agents and
 Threads active during the window without recorded tokens or spend. This works
@@ -613,20 +621,21 @@ The dashboard surfaces this as the **CostForecastChip** next to the headline cos
 
 ---
 
-### 6.2 Remaining plan limits (the "Remaining" section)
+### 6.2 Remaining plan limits (the "What’s left" section)
 
 The top of the Usage overview shows, per provider login, how much of each
-subscription window is **left** and when it resets — one row per login, one bar
-per window, plan and credits when the CLI reports them. It works without
+subscription window is **left**, when it resets and when that was read — one
+line per window, plan and credits when the CLI reports them. Budgets (root)
+stand in the same list, and the row closest to running out comes first. It works without
 ClickHouse. The sources are CLI usage responses and existing transcripts
 (`GET /usage/limits`, `crates/otto-usage/src/limits.rs` and
 `crates/otto-transcript/src/limits.rs`). The bar and its label both measure
-what is left. In Threads the compact meter explicitly says how much was used.
+what is left; a budget's bar shows what is used. In Threads the compact meter explicitly says how much was used.
 
 Otto stores one normalized reading per user and login in the SQLite
 `usage_plan_snapshots` table. Only active logins may use these readings.
 A restored reading after a restart, failed probe or older result always
-shows **Stale**, with the original time. Expired windows lose their numbers.
+shows its age in amber. Expired windows lose their numbers.
 The stored data consists of plan and window details, credits, timestamps
 and login identifiers. Credentials, prompts, raw provider responses and the
 optional Claude checks are excluded. Isolated or overridden transcript
@@ -634,9 +643,9 @@ roots bypass this store.
 
 | Login | Source | What Otto shows |
 |---|---|---|
-| Codex (default `~/.codex` / `$CODEX_HOME`, and each Codex subscription profile) | Live first: the login's own `codex app-server` answers `account/rateLimits/read` (no turn, no tokens; cached 5 min per `CODEX_HOME`). A subscription profile keeps its login in the Keychain, so it is asked with the same `-c forced_login_method="chatgpt" -c cli_auth_credentials_store="keyring"` its sessions run with (without them Codex answers "authentication required"). When that fails, or a turn is newer, the `rate_limits` object on the newest `token_count` line of the newest rollouts (`primary` / `secondary` windows with `used_percent`, `window_minutes`, `resets_at`; `credits`; `plan_type`). Both rollout layouts; older `resets_in_seconds` and RFC 3339 `resets_at` are read too. | Each window: `% left · resets in 3 d 4 h`, plan, credits. Model-specific buckets (`limit_id` other than `codex`) appear as extra windows named after the bucket. A used-up main window on a login with credits reads "Weekly limit reached — now using credits · Credits: 62,166.99 (read 2 min ago)" (a warning, not "new turns wait"). |
+| Codex (default `~/.codex` / `$CODEX_HOME`, and each Codex subscription profile) | Live first: the login's own `codex app-server` answers `account/rateLimits/read` (no turn, no tokens; cached 5 min per `CODEX_HOME`). A subscription profile keeps its login in the Keychain, so it is asked with the same `-c forced_login_method="chatgpt" -c cli_auth_credentials_store="keyring"` its sessions run with (without them Codex answers "authentication required"). When that fails, or a turn is newer, the `rate_limits` object on the newest `token_count` line of the newest rollouts (`primary` / `secondary` windows with `used_percent`, `window_minutes`, `resets_at`; `credits`; `plan_type`). Both rollout layouts; older `resets_in_seconds` and RFC 3339 `resets_at` are read too. | Each window: `8% left`, `Resets in 1 d 5 h. Read 5 h ago`, plan, credits. Model-specific buckets (`limit_id` other than `codex`) appear as extra windows named after the bucket. A used-up main window on a login with credits reads "Weekly limit reached — now using credits · Credits: 62,166.99 (read 2 min ago)" (a warning, not "new turns wait"). |
 | Codex with an API key | `rate_limits: null` | `Unknown` — "This login reports no plan limits". |
-| Claude Code (default, every `~/.claude-*`, each Claude profile) | Claude Code writes no plan limits to disk. Otto keeps the newest reading per window in memory, keyed by the login's config dir, from (1) `rate_limit_event` frames a structured (stream-json) Claude session prints, and (2) only when the owner turns on **Check with Anthropic** for that login, the login's own `claude` CLI answering the `get_usage` control request. | `5-hour`, `Weekly`, `Weekly · Opus/Sonnet/<model>` windows (newer CLIs list them in `rate_limits.limits[]`; a limit listed but not in effect, `is_active: false`, is shown dimmed with "not in effect now"; a null window is left out), plan; `Unknown` with the reason when nothing was seen or a check failed. |
+| Claude Code (default, every `~/.claude-*`, each Claude profile) | Claude Code writes no plan limits to disk. Otto keeps the newest reading per window in memory, keyed by the login's config dir, from (1) `rate_limit_event` frames a structured (stream-json) Claude session prints, and (2) only when the owner turns on **Check with Anthropic** for that login, the login's own `claude` CLI answering the `get_usage` control request. | `5-hour`, `Weekly`, `Weekly · Opus/Sonnet/<model>` windows (newer CLIs list them in `rate_limits.limits[]`; a limit listed but not in effect, `is_active: false`, is shown dimmed with "Not in effect now"; a null window is left out), plan; `Unknown` with the reason when nothing was seen or a check failed. |
 | Antigravity (root, default login) | Nothing on disk. Otto asks the installed CLI: `agy -p /usage --output-format json` answers without a turn or quota spend. | One window per quota bucket: `Gemini Models · 5-hour`, `Claude and GPT models · Weekly`, …; `Unknown` with agy's error when it fails. |
 | Grok (root, when a `grok` provider is set up) | Nothing on disk. Otto starts `grok agent stdio` and asks the ACP `_x.ai/billing` extension after `initialize` — no session, no prompt. | One `Weekly`/`Monthly` window from the current billing period's credit use, plan = subscription tier; `Unknown` for an API-key login. |
 | Muse Code (root, when `muse` is installed and enabled) | Nothing Otto reads on disk. Otto runs `muse usage --json` (no model turn). | A `Session` window (its own length) and a `Weekly` window from `usedPercent` / `resetsAtMs`, plan = tier; `Unknown` with Muse's reason ("not logged in: run `muse login` first", or no usage in the window yet). |
@@ -651,8 +660,8 @@ first agy turn has run.
 
 Root also sees the machine's default CLI homes; everyone sees their own
 subscription profiles (Settings ▸ Providers). **Freshness:** a reading older
-than 30 min is marked **Stale**, every percent on it is in the past tense with its
-age ("was 8% left 5 h ago"), its credits carry their age, and a stale Codex row
+than 30 min has a faded bar and its age in amber ("Read 5 h ago"; every percent
+carries its age), its credits carry their age, and a stale Codex row
 says why (the live check's failure, or that Codex has not reported yet) and that
 the numbers are from the login's last turn Otto saw — use since then, in a
 terminal or on another device, is not counted; a window whose reset time passed
@@ -660,7 +669,7 @@ after the reading shows no percent at all ("Reset since the last reading"). The 
 visible and focused. A visible window without focus can wait five minutes
 between provider reads. Reset labels still advance every minute. **Refresh**
 or a pull from the top of the overview waits for both the summary and the
-plan readings. A Claude check switched or run in another window shows at once
+plan readings; **⋯ → Refresh limits only** asks the logins alone. A Claude check switched or run in another window shows at once
 (`resource_changed`, kind `usage_limits`). A provider failure marks retained numbers stale. If saving
 fails, Otto warns that the new reading is unsaved and retries on the next
 read for that login. The daemon normally caches a limits response for 15 seconds. The Codex
@@ -668,8 +677,8 @@ rollout scan compares reading times across recently changed files and
 checks the file and directory metadata before reusing its 90-second cache.
 Live Codex, agy, grok and muse answers have a five-minute cache.
 
-**Check with Anthropic (Claude, opt-in per login, off by default).** The switch
-on a Claude row asks first, naming what runs and where it goes. When on, Otto
+**Check with Anthropic (Claude, opt-in per login, off by default).** **Check
+with Anthropic…** on a Claude row asks first, naming what runs and where it goes. When on, Otto
 runs that login's own `claude` CLI (its `CLAUDE_CONFIG_DIR`, no tools, no
 settings or hooks, no MCP servers, no transcript, no prompt) and sends it the
 Agent SDK's `initialize` and `get_usage` control requests over stream-json; the
@@ -680,8 +689,8 @@ open and visible, it runs a check whenever the last one is older than that —
 asked again on every minute's re-read, so an opted-in row does not go Stale on an
 open page — and never more than once per 5 minutes (also after a run that
 failed); a hidden tab runs none. **Check now** runs one on demand. A failed
-check shows as `Unknown` with the reason, never as 0 %. Turning the switch
-**off** also drops the numbers the check left behind (and its plan), so the row
+check shows as `Unknown` with the reason, never as 0 %. **Turn off**
+also drops the numbers the check left behind (and its plan), so the row
 falls back to what passive session events alone support. Only a person's own
 credential may flip the switch or start a check: an agent session's token is
 refused with 403 even when it acts as root, because the check runs that
@@ -767,13 +776,13 @@ engine can't report spend, the status carries `spend_unavailable: true` and the 
 shows **Spend unavailable** instead of a $0 reading.
 
 A stored config that can't be read or no longer parses is an **error**, not "no
-budgets": `GET /usage/budgets` fails (the card shows it with **Retry** and offers no
-editor, so an empty form can't be saved over the real caps), and the admission check
+budgets": `GET /usage/budgets` fails (**What’s left** shows it with **Retry** and
+**Budgets…** stays disabled, so an empty form can't be saved over the real caps), and the admission check
 refuses gated work with "Budget settings unavailable…" — the same fail-closed rule as
 unavailable spend.
 
 `PUT /usage/budgets` replaces + persists the config and returns refreshed status. The
-UI editor (gated behind **Configure**) lets you toggle enforce / block, set the window,
+UI editor (**Edit** on a budget's row, or **⋯ → Budgets…**) lets you toggle enforce / block, set the window,
 and add per-workspace / per-provider caps; blank rows are dropped on save.
 
 Budgets, the unattended budget, storage settings and an engine install saved in one
@@ -782,7 +791,7 @@ open sheets included. Unsaved edits stay, with **Show saved version**.
 
 ### Unattended work
 
-In **Usage → Budgets → Unattended work**, a signed-in administrator can
+In **Usage → ⋯ → Unattended work…**, a signed-in administrator can
 choose a Codex or Claude subscription window to protect across all workspaces.
 The feature starts off. Select a window, enter a reserve, choose a stop date
 and time in an IANA time zone, then confirm **Enable budget**. Dollar caps,
@@ -849,14 +858,14 @@ contract: `docs/contracts/api.md` (§ "Usage tracking & system metrics") and
 | Method & path | Request | Response |
 |---|---|---|
 | `GET /usage/status` | — | `UsageStatus` (available, enabled, binary, version, data_dir, retention_days, metrics_interval_secs, usage_rows, metric_rows, disk_bytes, priced_as_of). |
-| `GET /usage/summary` | `days?` (def 30), `otto_only?` (def true) | `UsageSummary` (totals, providers, daily activity, sessions, by_kind and separate measured and unmetered session counts). |
-| `GET /usage/report` | `days?`, `otto_only?`, `sessions_limit?`, `sessions_offset?`, `include?` | `UsageReport`. Use `include=unmetered_sessions` for session history. Limit and offset apply independently to each session list. |
+| `GET /usage/summary` | `days?` (def 30), `otto_only?` (def true), `day?` (one day instead of the window) | `UsageSummary` (totals, providers, daily activity, sessions, by_kind and separate measured and unmetered session counts). |
+| `GET /usage/report` | `days?`, `otto_only?`, `day?`, `sessions_limit?`, `sessions_offset?`, `include?` | `UsageReport`. Use `include=unmetered_sessions` for session history. Limit and offset apply independently to each session list. |
 | `GET /usage/by-kind` | `days?`, `otto_only?` | `FeatureUsage[]` (per-feature rollup). |
 | `GET /usage/metrics` | `minutes?` (def 60) | `MetricPoint[]` (system metrics series). |
 | `GET /usage/limits` | — | `LimitsResp` (remaining plan allowance per provider login; Usage:View, non-root sees only their own subscription profiles). See §6.2. |
 | `PUT /usage/limits/claude-check` | `{key, enabled}` | `LimitsResp` (the opt-in switch for one Claude login; off by default). |
 | `POST /usage/limits/claude-check/run` | `{key}` | `LimitsResp` (runs that login's own `claude` CLI `get_usage`; 400 while off). |
-| `GET /usage/attribution` | `by?` (def `origin`), `days?` | `AttributionRow[]` (cost/tokens/sessions per work-graph dimension). |
+| `GET /usage/attribution` | `by?` (def `origin`), `days?`, `day?` | `AttributionRow[]` (cost/tokens/sessions per work-graph dimension). |
 | `POST /usage/forecast` | `ForecastReq {feature, provider, est_tokens?}` | `ForecastResp {projected_cost_usd, basis}`. |
 | `PUT /usage/config` | partial `{enabled?, retention_days?, metrics_interval_secs?, clickhouse_path?}` | `UsageStatus` (applied live). |
 | `POST /usage/install` | — | `UsageStatus` (installs ClickHouse, then activates; slow). |
@@ -913,7 +922,8 @@ last fetch) so sparklines update in near-real-time without blind polling.
 - Legacy Antigravity `.pb` archives are not imported; SQLite conversation histories are supported.
 - **opencode / pi terminal sessions are not measured** (only their
   Threads are, §3.3.1). Structured threads with known owners participate in
-  the per-person scope and carry the **Threads** feature label.
+  the per-person scope and carry the **Threads** feature label. **Token
+  breakdown** says so when either is used or installed here.
 - **Codex attribution** depends on the native provider session ID. See §3.3
   for ownership grace and external attribution.
 - Budgets approximate a calendar month with a rolling `window_days`; enforcement state

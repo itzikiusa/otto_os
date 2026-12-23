@@ -132,21 +132,21 @@ test('WhereItWent model export respects the selected provider and normalizes non
     { provider: 'codex', model: 'gpt-5', events: 3, input_tokens: 20, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 30, cost_usd: 0.2 },
   ];
   const state = {
-    admin: true,
+    admin: true, day: '',
     summary: { days: 7, providers: [{ provider: 'claude' }], models, by_kind: [], sessions: [] },
     usage: {
       exportName: (group: string) => `otto-${group}-7d-otto-2026-12-12.csv`,
       exportModelsCsv: () => { allModelsCalled++; },
       exportProvidersCsv: () => { providersCalled++; },
+      exportRows: (rows: unknown[], file: string) => exported.push({ rows, file }),
     },
     usageUi: { where: 'model', modelProvider: 'codex' },
     matchingModels: models, needle: '',
     attrRows: [],
     attrDim: 'origin',
     DIM_LABELS: { origin: 'Origin' },
-    exportCsv: (rows: unknown[], file: string) => exported.push({ rows, file }),
   };
-  const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown', 'selectedModelProvider'], state);
+  const f = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown', 'exportName', 'selectedModelProvider'], state);
 
   assert.equal(f.exportShown().file, 'otto-usage-models-codex-7d-otto-2026-12-12.csv');
   assert.equal(allModelsCalled, 0);
@@ -160,7 +160,7 @@ test('WhereItWent model export respects the selected provider and normalizes non
   assert.equal(allModelsCalled, 1);
 
   // Non-admin with remembered `work` view normalizes to `provider`.
-  const nonAdminF = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown'], {
+  const nonAdminF = componentFunctions(new URL('../src/modules/usage/WhereItWent.svelte', import.meta.url), ['exportShown', 'exportName'], {
     ...state,
     admin: false,
     usageUi: { where: 'work', modelProvider: 'all' },

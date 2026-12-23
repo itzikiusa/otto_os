@@ -22,7 +22,7 @@ import { gitApi, pullReport } from '../api/git';
 import { asUiError, capList, highlightWhenReady } from './pagePort';
 import { plural } from '../plural';
 
-const SUB_TABS = ['graph', 'prs', 'review', 'focus'] as const;
+const SUB_TABS = ['changes', 'graph', 'prs', 'review', 'focus'] as const;
 type SubTab = (typeof SUB_TABS)[number];
 const PULL_MODES: PullMode[] = ['merge', 'rebase', 'ff_only'];
 const DIFF_MAX_LINES = 800;
@@ -87,9 +87,9 @@ function statusResult(repo: Repo, s: RepoStatusResp) {
   };
 }
 
-/** Open the WIP panel (graph tab) and outline it once it renders. */
+/** Open the WIP panel (Changes tab) and outline it once it renders. */
 async function showWip(repo: Repo, ctx: UiCommandCtx, opts: Parameters<typeof git.requestWip>[1] = {}, target = '.wip-panel'): Promise<void> {
-  show(repo, 'graph');
+  show(repo, 'changes');
   git.requestWip(repo.id, opts);
   await highlightWhenReady(ctx, target);
 }

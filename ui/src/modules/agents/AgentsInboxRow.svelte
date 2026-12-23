@@ -1,5 +1,6 @@
 <script lang="ts">
-  // Title and status lead. The source and location sit on one secondary line.
+  // The icon and title lead; the second line is the status and what it is
+  // about, or where the session runs.
   // Select mode adds a checkbox and Manual sort makes the row a drag source.
   import InboxRow from '../../lib/components/InboxRow.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -7,6 +8,7 @@
   import { rel } from '../../lib/stores/now.svelte';
   import { useRepoStatuses } from '../../lib/stores/repoStatuses.svelte';
   import { onScreen } from '../../lib/onScreen';
+  import { sessionRowIcon } from '../../lib/sessionRow';
   import type { Session } from '../../lib/api/types';
   import type { StatusWord } from '../../lib/statusWords';
 
@@ -16,6 +18,13 @@
     project: string | null;
     child?: boolean;
     status: StatusWord;
+    /** After the status word (lib/sessionRow.ts); null: where it runs and since when. */
+    detail?: string | null;
+    /** Its workspace's name: a folder called the same adds nothing. */
+    heading?: string;
+    /** Since when it is quiet. */
+    when?: string;
+    needsYou?: boolean;
     strong: boolean;
     /** `chat` — a structured thread; `archived` — in History. */
     kind: 'terminal' | 'chat' | 'archived';
@@ -31,11 +40,9 @@
     onclick: (e: MouseEvent) => void;
     onmenu: (e: MouseEvent) => void;
     onrename?: () => void;
-    /** The row's × (hover / focus): close the session as its tab's × does. */
-    close?: { title: string; onclose: () => void } | null;
   }
 
-  let { session: s, project, child = false, status, strong, kind, branch = null, repoId = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename, close = null }: Props = $props();
+  let { session: s, project, child = false, status, detail = null, heading = '', when = '', needsYou = false, strong, kind, branch = null, repoId = null, selected, inPane, tip, stateKey, select = null, drag = null, onclick, onmenu, onrename }: Props = $props();
   // A checkout in a terminal or by an agent renames the branch at once.
   let visible = $state(false);
   const watch = onScreen((on) => { visible = on; });
@@ -44,6 +51,9 @@
   const agent = $derived(typeof s.meta?.nested_provider === 'string' ? s.meta.nested_provider : s.provider);
   const provider = $derived(agent ? agent.charAt(0).toUpperCase() + agent.slice(1) : '');
   const where = $derived(branch ?? (s.cwd ? s.cwd.replace(/\/+$/, '').split('/').pop() || '~' : '~'));
+  const place = $derived([where === project || where === heading ? '' : where, when].filter(Boolean).join(', '));
+  /** What the icon stands for, in words. */
+  const source = $derived([provider, kind === 'chat' ? 'Chat' : kind === 'archived' ? 'Closed' : 'Terminal', where].filter(Boolean).join(' · '));
 </script>
 
 <!-- A drag source/target for the Manual order (presentation); the row's
@@ -70,10 +80,12 @@
     title={s.title}
     {project}
     {child}
+    icon={sessionRowIcon(kind === 'chat', needsYou)}
+    detail={detail ?? (place || null)}
     word={status.word}
     tone={status.tone}
-    time={rel(s.last_active_at)}
-    {tip}
+    time={rel(s.last_active_at, { long: true })}
+    tip={`${tip}\n${source}`}
     {strong}
     {selected}
     {inPane}
@@ -84,24 +96,15 @@
     oncontextmenu={onmenu}
   >
     {#snippet actions()}
-      {#if close}
-        <button type="button" class="icon-btn" aria-label="Close session" title={close.title} onclick={close.onclose}>
-          <Icon name="x" size={12} />
+      {#if !select?.on}
+        <button type="button" class="icon-btn" aria-label="More actions for {s.title}" title="More actions for {s.title}" aria-haspopup="menu" onclick={onmenu}>
+          <Icon name="more" size={12} />
         </button>
       {/if}
     {/snippet}
     {#snippet line3()}
-      {#if hasProviderIcon(agent)}<ProviderIcon provider={agent} size={12} />{/if}
-      {#if !child}
-        <span class="ai-prov">{provider}</span>
-        <span class="ai-kind">{kind === 'chat' ? 'Chat' : kind === 'archived' ? 'Closed' : 'Terminal'}</span>
-        {#if where !== project}
-          <span aria-hidden="true">·</span>
-          <span class="ai-where ellipsis" dir="auto">{where}</span>
-        {/if}
-      {:else if project}
-        <span class="ai-away ellipsis" dir="auto" title="Workspace: {project}">{project}</span>
-      {/if}
+      {#if child && project}<span class="ai-away ellipsis" dir="auto" title="Workspace: {project}">{project}</span>{/if}
+      {#if hasProviderIcon(agent)}<span class="ai-prov"><ProviderIcon provider={agent} size={12} /></span>{/if}
     {/snippet}
   </InboxRow>
 </div>
@@ -128,13 +131,7 @@
     flex: none;
     margin-inline: var(--sp-3) 0;
   }
-  .ai-prov,
-  .ai-kind {
-    flex: none;
-    white-space: nowrap;
-  }
-  /* The branch or folder gives way before the workspace's name. */
-  .ai-where { flex-shrink: 1000; min-width: 0; }
+  .ai-prov { display: inline-flex; flex: none; margin-inline-start: auto; }
   .ai-away { flex: 0 1 auto; max-inline-size: 40%; font-size: var(--fs-xs); color: var(--text-dim); }
   @media (hover: none), (pointer: coarse) {
     .ai-check {

@@ -1,10 +1,11 @@
 <script lang="ts">
   import { getCollator } from '../../../lib/intlCache';
   const SUBBAR_COLLATOR = getCollator();
-  // Locked 30px crumbs row (CLS = 0): path › symbol crumbs, then only what applies to THIS
-  // file — Go build tags when it has some, JSON tools for JSON, notices, the selection's
-  // Agent / Edit / Wrap — and ONE ⋯ with the rest (ideEditorMoreMenu). Line/column,
-  // problems, language and the language server live in the status strip under the dock.
+  // What applies to THIS file: Go build tags when it has some, JSON tools for JSON, the
+  // selection's Agent / Edit / Wrap, and ONE ⋯ with the rest (ideEditorMoreMenu). On the
+  // workbench these end the row of open files, and the path › symbol crumbs sit in the page's
+  // bottom row (IdeStatusStrip draws `ideEditorChrome.crumbs`); stacked, crumbs and tools share
+  // a locked 30px row (CLS = 0). Notices get a strip of their own under either.
   import { api } from '../../../lib/api/client';
   import { copyWithToast } from '../../../lib/clipboard';
   import Badge from '../../../lib/components/Badge.svelte';
@@ -103,6 +104,8 @@
   });
   const canOpenDefaultApp = $derived(ide.target.kind === 'local' && canRevealInFinder());
 
+  const gitHunkLabel = $derived(`Git hunk${activeGitHunk && gitHunkCount > 1 ? ` ${activeGitHunk.index + 1}/${gitHunkCount}` : ''}`);
+
   function symbolKindIcon(kind?: string): IconName {
     const k = (kind ?? '').toLowerCase();
     if (k.includes('class') || k.includes('struct') || k.includes('interface') || k.includes('enum') || k.includes('type')) return 'shapes';
@@ -149,6 +152,14 @@
     Boolean(lspLinkHere) || noDraftKept ||
       (ide.collabIsGuest && (ideCollabNotices.roomSync !== null || Boolean(ideCollabNotices.saveRefusedByPath[activeTab.path]))),
   );
+  // The file itself cannot be shown in full: said beside the path, or on the workbench as a notice.
+  const fileNote = $derived(Boolean(activeTab?.binary || activeTab?.truncated) || (/\.zip$/i.test(activeTab?.path ?? '') && Boolean(scratchMockupPath(activeTab.path))));
+  const noticeShown = $derived(hasNotice || (fileNote && !ideLayout.stack));
+  $effect(() => {
+    if (ideLayout.stack) return;
+    ideEditorChrome.crumbs = crumbsRow;
+    return () => { if (ideEditorChrome.crumbs === crumbsRow) ideEditorChrome.crumbs = null; };
+  });
   const stackCollapsed = $derived(ideLayout.stack && !ideEditorChrome.subbarShown && !hasNotice);
 
   async function enableMissingGoTags(): Promise<void> {
@@ -320,8 +331,27 @@
   }
 </script>
 
-<div class="ide-subbar" class:stack-collapsed={stackCollapsed} class:asked={ideLayout.stack && ideEditorChrome.subbarShown} data-testid="ide-editor-subbar">
-  <div class="ide-crumbs" dir="ltr" data-testid="ide-path-crumbs">
+{#snippet fileNotes()}
+  {#if /\.zip$/i.test(activeTab.path) && scratchMockupPath(activeTab.path)}
+    <button type="button" class="crumb-action-btn" onclick={() => void import('../../../lib/scratches/saveMockup').then(m => m.downloadMockup(scratchMockupPath(activeTab.path)))} title="Download original ZIP"><Icon name="download" size={12} /><span>Download ZIP</span></button>
+  {:else if activeTab.binary}
+    <Badge variant="outline" tone="warn" label="Binary or not UTF-8 text" title="Otto shows UTF-8 text only. This file has bytes that aren’t UTF-8 text, so it is read-only and may look blank or garbled." testid="ide-binary-badge" />
+    {#if canOpenDefaultApp}
+      <button type="button" class="crumb-action-btn" onclick={() => void openInDefaultApp()} title="Open file in system default application"><Icon name="external" size={12} /><span>Open app</span></button>
+    {/if}
+    <button type="button" class="crumb-action-btn" onclick={downloadActiveTab} title="Download file copy"><Icon name="download" size={12} /><span>Download</span></button>
+  {:else if activeTab.truncated}
+    <Badge variant="outline" tone="warn" label="Truncated · first 4 MB" title="Only the first 4 MB of this file is shown, read-only. Open it in another editor to see or edit the rest." testid="ide-truncated-badge" />
+    {#if canOpenDefaultApp}
+      <button type="button" class="crumb-action-btn" onclick={() => void openInDefaultApp()} title="Open full file in system default application"><Icon name="external" size={12} /><span>Open app</span></button>
+    {/if}
+    <button type="button" class="crumb-action-btn" onclick={downloadActiveTab} title="Download loaded preview"><Icon name="download" size={12} /><span>Download</span></button>
+  {/if}
+{/snippet}
+
+{#snippet crumbsRow()}
+  {#if activeTab}
+  <div class="ide-crumbs" class:in-status={!ideLayout.stack} dir="ltr" data-testid="ide-path-crumbs">
     {#if showCrumbs}
       {#each crumbs as c, idx (c.kind === 'seg' ? `s${c.index}` : 'more')}
         {#if idx > 0}<span class="crumb-sep" aria-hidden="true"><Icon name="chevronRight" size={12} noflip /></span>{/if}
@@ -354,22 +384,14 @@
       {/if}
     {/if}
     {#if sdkLabel}<Badge variant="outline" tone="info" label={sdkLabel} />{/if}
-    {#if /\.zip$/i.test(activeTab.path) && scratchMockupPath(activeTab.path)}
-      <button type="button" class="crumb-action-btn" onclick={() => void import('../../../lib/scratches/saveMockup').then(m => m.downloadMockup(scratchMockupPath(activeTab.path)))} title="Download original ZIP"><Icon name="download" size={12} /><span>Download ZIP</span></button>
-    {:else if activeTab.binary}
-      <Badge variant="outline" tone="warn" label="Binary or not UTF-8 text" title="Otto shows UTF-8 text only. This file has bytes that aren’t UTF-8 text, so it is read-only and may look blank or garbled." testid="ide-binary-badge" />
-      {#if canOpenDefaultApp}
-        <button type="button" class="crumb-action-btn" onclick={() => void openInDefaultApp()} title="Open file in system default application"><Icon name="external" size={12} /><span>Open app</span></button>
-      {/if}
-      <button type="button" class="crumb-action-btn" onclick={downloadActiveTab} title="Download file copy"><Icon name="download" size={12} /><span>Download</span></button>
-    {:else if activeTab.truncated}
-      <Badge variant="outline" tone="warn" label="Truncated · first 4 MB" title="Only the first 4 MB of this file is shown, read-only. Open it in another editor to see or edit the rest." testid="ide-truncated-badge" />
-      {#if canOpenDefaultApp}
-        <button type="button" class="crumb-action-btn" onclick={() => void openInDefaultApp()} title="Open full file in system default application"><Icon name="external" size={12} /><span>Open app</span></button>
-      {/if}
-      <button type="button" class="crumb-action-btn" onclick={downloadActiveTab} title="Download loaded preview"><Icon name="download" size={12} /><span>Download</span></button>
+    {#if fileNote}{#if ideLayout.stack}{@render fileNotes()}{/if}
     {:else if activeTab.readOnly}<Badge variant="outline" tone="neutral" label="Read-only" title={readOnlyReason} />{/if}
   </div>
+  {/if}
+{/snippet}
+
+<div class="ide-subbar" class:stack={ideLayout.stack} class:stack-collapsed={stackCollapsed} class:asked={ideLayout.stack && ideEditorChrome.subbarShown} data-testid="ide-editor-subbar">
+  {#if ideLayout.stack}{@render crumbsRow()}{/if}
 
   <div class="ide-subbar-tools">
     {#if isGoTab && missingGoTags.length > 0}
@@ -408,11 +430,12 @@
         type="button"
         class="btn small ghost ide-git-hunk-btn"
         onclick={onopengithunk}
-        title="Inspect Git hunk (copy diff, revert, or ask Agent)"
+        aria-label={gitHunkLabel}
+        title="{gitHunkLabel}: copy diff, revert, or ask Agent"
         data-testid="ide-subbar-git-hunk-btn"
       >
         <Icon name="unified" size={12} />
-        <span>Git hunk{gitHunkCount > 1 ? ` ${activeGitHunk.index + 1}/${gitHunkCount}` : ''}</span>
+        {#if ideLayout.stack}<span>{gitHunkLabel}</span>{/if}
       </button>
     {/if}
 
@@ -436,8 +459,9 @@
   </div>
 </div>
 
-{#if hasNotice}
+{#if noticeShown}
   <div class="ide-notice-strip" role="region" aria-label="Editor notices" data-testid="ide-editor-notices">
+    {#if fileNote && !ideLayout.stack}{@render fileNotes()}{/if}
     {#if lspLinkHere?.state === 'reconnecting' || lspLinkHere?.state === 'waiting'}<Badge variant="outline" tone="neutral" label="Language features restarting…" title={lspLinkHere.state === 'waiting' ? 'Otto is restarting; the language server reconnects when it is back.' : 'The language server connection dropped; reconnecting.'} testid="ide-lsp-reconnecting" />{/if}
     {#if lspLinkHere?.state === 'lost'}
       <LoadState what="language features" variant="compact" error="The language server connection dropped." onretry={() => { if (lspLinkHere) retryLspNow(lspLinkHere.rootPath); }} />
@@ -466,11 +490,19 @@
 <style>
   .ide-subbar.stack-collapsed { display: none; }
   .ide-subbar {
-    display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
+    display: flex; align-items: center; flex: none; max-inline-size: 60%; block-size: var(--ide-tab-h, 32px);
+    padding-inline-end: var(--sp-3); background: var(--surface); border-block-end: 1px solid var(--border);
+  }
+  .ide-subbar.stack {
+    justify-content: space-between; gap: var(--sp-3); max-inline-size: none;
     block-size: 30px; flex-shrink: 0; flex-wrap: nowrap; overflow: hidden;
     padding-inline: 10px; background: var(--surface); border-block-end: 1px solid var(--border); min-inline-size: 0;
   }
   .ide-crumbs { display: flex; align-items: center; gap: var(--sp-2); flex: 1; min-inline-size: 0; overflow: hidden; font-size: var(--fs-xs); color: var(--text-dim); }
+  /* In the page's bottom row: plain text, the folders and symbols giving way first. */
+  .ide-crumbs.in-status { flex: 0 1 auto; gap: var(--sp-1); }
+  .in-status .crumb-sym-btn { flex-shrink: 1; min-inline-size: 3ch; padding-inline: 0; border-color: transparent; background: transparent; color: var(--text-dim); }
+  .in-status .crumb-sym-btn:hover { color: var(--accent-text); }
   .crumb-sep { display: inline-flex; opacity: var(--disabled-opacity); flex-shrink: 0; }
   .crumb-btn { background: transparent; border: none; padding: 0; color: var(--text-dim); font-size: var(--fs-xs); cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 2ch; }
   .crumb-btn:hover { color: var(--accent-text); }
@@ -502,7 +534,6 @@
     block-size: 24px; background: var(--surface-2); border: 1px solid var(--accent-line); border-radius: var(--radius-s);
   }
   .ide-sel-accent { color: var(--accent-text); }
-  .ide-git-hunk-btn { color: var(--accent-text); }
   .ide-go-tag-enable {
     border-color: var(--warning);
     background: var(--warning-soft);
@@ -515,12 +546,12 @@
     color: var(--accent-text);
   }
   .ide-notice-strip {
-    display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); flex-shrink: 0;
+    flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); flex-shrink: 0;
     padding: var(--sp-1) 10px; background: var(--surface-2); border-block-end: 1px solid var(--border);
     font-size: var(--fs-xs); min-inline-size: 0;
   }
   .ide-ps-bar {
-    display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) 10px;
+    flex-basis: 100%; display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-2) 10px;
     background: var(--surface-2); border-block-end: 1px solid var(--border); flex-wrap: wrap; flex-shrink: 0;
   }
   .ide-ps-input {

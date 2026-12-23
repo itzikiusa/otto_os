@@ -19,6 +19,7 @@ controls provider preferences, lens instructions and the final verifier.
 For uncommitted work, open the repository's **Review** tab, choose **Compare to**,
 and select **Review changes**. Local reviews include tracked changes and
 untracked, non-ignored files. No hosting account is needed for local reviews.
+A finished run says which branch it was compared against.
 An empty diff finishes without launching reviewers; it does not establish that a
 change was reviewed.
 

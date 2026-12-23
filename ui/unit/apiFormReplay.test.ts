@@ -66,7 +66,7 @@ test('parallel multipart selections cannot jointly exceed the attachment limit',
 
 test('a pending request delete cannot retarget another saved tab', async () => {
   const confirmation = deferred<boolean>(), deleted:string[] = [];
-  const view = componentFunctions(new URL('../src/modules/api/RequestBuilder.svelte',import.meta.url), ['deleteSaved'], {
+  const view = componentFunctions(new URL('../src/modules/api/RequestActions.svelte',import.meta.url), ['deleteSaved'], {
     saved:{name:'First',id:'one'},confirmer:{ask:()=>confirmation.promise},
     apiClient:{deleteRequest:async (id:string)=>deleted.push(id)},
   });

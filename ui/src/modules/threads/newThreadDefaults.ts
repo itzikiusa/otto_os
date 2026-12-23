@@ -172,7 +172,7 @@ export function accessCaution(mode: RuntimeAccessMode | null, folder: { home: bo
 
 /** The access a new thread starts in, as shown on the stage and sent with
  *  the start: the person's pick, else the saved default (Settings › Providers
- *  › "Skip permission prompts" on = Full access), else Supervised. */
+ *  › "Skip permission prompts" on = Full access), else Asks before acting. */
 export function stageAccess(picked: RuntimeAccessMode | null, skipPermissions: boolean | null): RuntimeAccessMode {
   if (picked) return picked;
   return skipPermissions ? 'full-access' : 'approval-required';

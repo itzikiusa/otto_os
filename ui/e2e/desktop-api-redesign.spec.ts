@@ -1,17 +1,18 @@
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Locator } from '@playwright/test';
 import { taskEvidence, taskTheme } from './task-evidence';
 import { apiCtx, seedWorkspace } from './seed';
-import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor, openPage } from './helpers';
+import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor, openApiRequestName, openPage } from './helpers';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // API client redesign (2026-09-24):
 //   • an empty workspace opens on "Create your first request", not a blank editor
 //   • the header's environment switcher is a clamped menu (many environments)
-//     and switching updates the button and the {{variable}} line
-//   • the variable line says what each {{var}} resolves to (value / not set)
+//     and switching updates the button and the {{variable}} colours
+//   • ⋯ → Variables used says what each {{var}} resolves to (value / not set)
 //   • ⌘S on a new request opens the save sheet with a collection picker;
 //     ⌘D duplicates into a new unsaved tab
-//   • phone width: no horizontal page scroll, push navigation list ↔ editor
+//   • phone width: no horizontal page scroll, push navigation list ↔ editor;
+//     the frame of the first and the last part tab is whole, in RTL too
 // Desktop-browser project only.
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -76,8 +77,8 @@ test('environment switcher clamps into the window and drives {{variable}} values
   await openApiEditor(page);
   await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
 
-  const vars = page.locator('.vars');
-  await expect(vars.locator('.var-chip.missing')).toHaveCount(2); // neither variable has been supplied by this fixture yet
+  const vars = page.locator('.url-highlight');
+  await expect(vars.locator('.var.missing')).toHaveCount(2); // neither variable has been supplied by this fixture yet
   await page.getByRole('button', { name: /^Environment:/ }).click();
   const menu = page.locator('.ctx-menu');
   await page.waitForTimeout(100); // post-render clamp (rAF)
@@ -85,9 +86,12 @@ test('environment switcher clamps into the window and drives {{variable}} values
   await menu.getByRole('menuitem', { name: itemName('Env 07') }).click();
 
   await expect(page.getByRole('button', { name: itemName('Environment: Env 07') })).toBeVisible();
-  await expect(vars.locator('.var-chip', { hasText: baseVariable() })).toContainText('https://env7.example.com');
-  await expect(vars.locator('.var-chip.missing')).toHaveCount(1);
-  await expect(vars.locator('.var-chip.missing')).toContainText('invoice_id');
+  await expect(vars.locator('.var.missing')).toHaveCount(1);
+  await expect(vars.locator('.var.missing')).toContainText('invoice_id');
+  await page.getByRole('button', { name: 'More request actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: /^Variables used/ }).click();
+  await expect(page.locator('.ctx-menu, .ctx-submenu').filter({ hasText: baseVariable() }).last()).toContainText('https://env7.example.com');
+  await page.keyboard.press('Escape');
 });
 
 test('⌘S on a new request opens the save sheet; ⌘D duplicates into a new tab', async ({ page }) => {
@@ -109,7 +113,7 @@ test('⌘S on a new request opens the save sheet; ⌘D duplicates into a new tab
   await page.getByLabel('Request URL').click();
   await page.keyboard.press('ControlOrMeta+d');
   await expect(tabs).toHaveCount(before + 1);
-  await expect(page.getByLabel('Request name')).toHaveValue(`${itemName('Ping')} copy`);
+  await expect(openApiRequestName(page)).toHaveText(`${itemName('Ping')} copy`);
   await expect(page.locator('.where')).toContainText('Not saved');
 });
 
@@ -118,12 +122,58 @@ test('phone: no horizontal scroll, and the list is one tap away', async ({ page 
   await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsFull);
   await openApiEditor(page);
   await expectNoHorizontalOverflow(page);
-  await page.getByRole('button', { name: 'Back to Collections', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to Requests', exact: true }).click();
   await expect(page.locator('.req-open', { hasText: itemName('Get invoice') })).toBeVisible();
   await expectNoHorizontalOverflow(page);
   await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
   await expect(page.getByLabel('Request URL')).toHaveValue(invoiceUrl());
   await expectNoHorizontalOverflow(page);
+});
+
+/** What cuts off the light part of a selected tab, whose edge is drawn 1 px around it. */
+const cutBy = (tab: Locator): Promise<string[]> => tab.evaluate((el) => {
+  const box = el.getBoundingClientRect();
+  const middle = (box.top + box.bottom) / 2;
+  const half = parseFloat(getComputedStyle(el, '::before').blockSize) / 2;
+  const edge = { left: box.left - 1, right: box.right + 1, top: middle - half - 1, bottom: middle + half + 1 };
+  const cut: string[] = [];
+  for (let up = el.parentElement; up && up !== document.body; up = up.parentElement) {
+    if (getComputedStyle(up).overflowX === 'visible') continue;
+    const clip = up.getBoundingClientRect();
+    if (edge.left < clip.left || edge.right > clip.right || edge.top < clip.top || edge.bottom > clip.bottom) cut.push(up.className);
+  }
+  return cut;
+});
+
+test('phone: the first and the last part tab keep their whole frame', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsFull);
+  await openApiEditor(page);
+  const parts = page.getByRole('tablist', { name: 'Request parts' }).getByRole('tab');
+  for (const dir of ['ltr', 'rtl']) {
+    await page.evaluate((d) => { document.documentElement.dir = d; }, dir);
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      for (const tab of [parts.first(), parts.last()]) {
+        await tab.click();
+        await expect(tab).toHaveAttribute('aria-selected', 'true');
+        await expect.poll(() => cutBy(tab), `${dir}, ${width} px`).toEqual([]);
+      }
+      await expectNoHorizontalOverflow(page);
+    }
+  }
+});
+
+test('phone: coming from another list page, the list has its views and its request a way back', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript((id) => localStorage.setItem('otto_workspace', id), wsFull);
+  await openPage(page, 'database');
+  await openPage(page, 'api');
+  const views = page.getByRole('tablist', { name: 'Show', exact: true });
+  await expect(views.getByRole('tab', { name: 'Requests' })).toHaveAttribute('aria-selected', 'true');
+  await page.locator('.req-open', { hasText: itemName('Get invoice') }).click();
+  await page.getByRole('button', { name: 'Back to Requests', exact: true }).click();
+  await expect(views).toBeVisible();
 });
 
 test('the request bar spans both panes and the phone can return from a response', async ({ page }) => {

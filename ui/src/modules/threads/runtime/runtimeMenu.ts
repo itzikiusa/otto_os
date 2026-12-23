@@ -1,12 +1,12 @@
 // The ⋯ menu of a runtime-backed thread (sidebar row, top bar, pane header).
 // PTY-only actions (archive, rooms, hand-over) don't apply. The ways out, in
 // one vocabulary: "Move to History" tidies the list and leaves the agent
-// running; "Close" stops the agent and moves the thread to History, where
+// running; "End" stops the agent and moves the thread to History, where
 // "Reopen" brings it back; "Delete" removes it with its transcript. "Revive"
 // restarts a stopped (dormant) agent. Delete asks first unless Settings ›
-// "Closing a session tab" is "Always delete" (the same rule as a terminal
-// session's Delete). Closing a thread with open child threads asks whether
-// they close too (threadClosePlan.ts).
+// "Ending a session" is "Always delete" (the same rule as a terminal
+// session's Delete). Ending a thread with open child threads asks whether
+// they end too (threadClosePlan.ts).
 import { copyWithToast } from '../../../lib/clipboard';
 import { confirmer } from '../../../lib/confirm.svelte';
 import type { MenuItem } from '../../../lib/contextmenu.svelte';
@@ -90,7 +90,7 @@ export function runtimeThreadMenu(id: string, { onselectmany }: { onselectmany?:
       icon: 'copy', action: () => void copyRuntimeTranscript(id) },
     { label: 'Rename…', icon: 'edit', action: () => void renameThread(id) },
     {
-      label: 'Terminal drawer',
+      label: 'Terminal',
       icon: 'terminal',
       checked: threads.isTerminalOpen(id),
       hint: '/terminal',
@@ -114,7 +114,7 @@ export function runtimeThreadMenu(id: string, { onselectmany }: { onselectmany?:
         ? [{ label: 'Revive thread', icon: 'refresh', title: 'Restart its stopped agent', action: () => void reopenThread(id) }]
         : []),
     ...(status !== 'closed'
-      ? [{ label: 'Close thread…', icon: 'x', danger: true, hint: 'to History', title: 'Stop the agent; the thread moves to History, where you can reopen it', action: () => void closeThread(id) }] : []),
+      ? [{ label: 'End thread…', icon: 'stop', danger: true, hint: 'to History', title: 'Stop the agent; the thread moves to History, where you can reopen it', action: () => void closeThread(id) }] : []),
     { label: 'Delete thread…', icon: 'trash', danger: true, hint: 'for good', title: 'Permanently delete the thread and its transcript. Usage may keep the title and time.', action: () => void deleteThread(id) },
   ];
 }
@@ -194,7 +194,7 @@ async function renameThread(id: string): Promise<void> {
   }
 }
 
-async function closeThread(id: string): Promise<void> {
+export async function closeThread(id: string): Promise<void> {
   const title = runtimeThreads.get(id)?.title ?? 'this thread';
   const kids = openDescendants(Object.values(runtimeThreads.byId), id);
   let ids = [id];
@@ -205,9 +205,9 @@ async function closeThread(id: string): Promise<void> {
     // Children first, so none of them reports back into a closing parent.
     if (value === 'all') ids = [...kids.map((k) => k.id).reverse(), id];
   } else {
-    const ok = await confirmer.ask(`Stop the agent and close “${title}”? It moves to History, where you can reopen it.`, {
-      title: 'Close thread?',
-      confirmLabel: 'Close thread',
+    const ok = await confirmer.ask(`End “${title}”? Its agent stops and the thread moves to History, where you can reopen it.`, {
+      title: 'End thread?',
+      confirmLabel: 'End thread',
       danger: true,
     });
     if (!ok) return;
@@ -217,7 +217,7 @@ async function closeThread(id: string): Promise<void> {
       await runtimeThreads.close(t);
       threads.closePane(t);
     } catch (e) {
-      toastError('Couldn’t close thread', e);
+      toastError('Couldn’t end the thread', e);
       return;
     }
   }

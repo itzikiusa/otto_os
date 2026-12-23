@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { checkApprovalFixture } from './mcp-catalog-fixture';
+import { checkApprovalFixture, openAccessRules, openEveryTool } from './mcp-catalog-fixture';
 import { mcpApprovalResponse } from './mcp-fixture-contract';
 import { apiCtx, seedWorkspace } from './seed';
 import { expectFullyInViewport } from './helpers';
@@ -148,12 +148,17 @@ for (const width of [1360, 320]) {
     await expect(actions.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
     if (width === 320) await row.click();
     else await actions.getByRole('button', { name: 'Review message' }).click();
-    const review = page.getByTestId('slack-message-review');
+    // The queue lists both; the one asked for has the focus.
+    const card = page.locator('[data-approval-id="personal"]');
+    await expect(card).toBeFocused();
+    await expect(page.locator('.ap-card.triage-focus')).toContainText('#daily');
+    const review = card.getByTestId('slack-message-review');
     await expect(review).toContainText('You · T00000001');
     await expect(review).toContainText('#daily');
     await expect(review).toContainText('review to the end.');
-    await expect(page.locator('.appr.selected')).toContainText('#daily');
-    await expectFullyInViewport(page, page.getByRole('button', { name: 'Approve', exact: true }), 'Approve');
+    const approve = card.getByRole('button', { name: 'Approve', exact: true });
+    await approve.scrollIntoViewIfNeeded();
+    await expectFullyInViewport(page, approve, 'Approve');
     await page.screenshot({ path: info.outputPath('home-review.png'), animations: 'disabled' });
     expect(writes).toEqual([]);
   });
@@ -167,69 +172,66 @@ test('Home never substitutes a new request for one that is no longer pending', a
   feed.rows = [{ ...feed.rows[0], id: 'new-request' }];
   await review.click();
   await expect(page.getByText('This request is no longer in the pending list.').first()).toBeVisible();
-  await expect(page.getByTestId('slack-message-review')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
+  // The queue shows what does wait, and does not pass it off as the one asked for.
+  await expect(page.locator('[data-approval-id="personal"]')).toHaveCount(0);
+  await expect(page.locator('[data-approval-id="new-request"]')).toBeVisible();
+  await expect(page.locator('[data-approval-id="new-request"]')).not.toBeFocused();
+  // Nor do the keys decide it: they act only on a card that has the focus.
+  await page.keyboard.press('a');
+  await page.keyboard.press('d');
   expect(writes).toEqual([]);
 });
 
-test('Overview withdraws stale empty and actionable states and shows a personal Slack post before approval', async ({ page }, info) => {
+test('Requests withdraws stale empty and actionable states and shows a personal Slack post before approval', async ({ page }, info) => {
   const { writes, feed } = await fixture(page);
   const rows = feed.rows;
   feed.rows = [];
   await page.goto('/#/mcp/home');
-  const home = page.getByTestId('mcp-home');
+  const home = page.getByTestId('mcp-requests');
   const outage = home.getByTestId('mcp-outage');
   async function failRefresh() {
     feed.available = false;
     await page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true }).click();
     await page.getByRole('menuitem', { name: 'Refresh', exact: true }).click();
-    await expect(outage).toContainText('pending approvals');
+    await expect(outage).toContainText('approvals');
     await expect(home).not.toContainText('No pending approvals');
     await expect(home).not.toContainText('Nothing waits on you');
-    await expect(page.getByTestId('mcp-nav-home').locator('.otab-count')).toHaveCount(0);
+    await expect(page.getByTestId('mcp-nav-requests').locator('.otab-count')).toHaveCount(0);
   }
   await expect(home).toContainText('Nothing waits on you');
   await failRefresh();
   feed.available = true;
   feed.rows = rows;
   await outage.getByRole('button', { name: 'Retry' }).click();
-  const row = home.getByTestId('mcp-home-approval');
-  await expect(row).toContainText('Slack · #daily · You · T00000001');
-  await row.getByRole('button', { name: 'Review message' }).click();
-  await expect(row.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
-  const detail = page.getByTestId('mcp-home-approval-detail');
-  const review = detail.getByTestId('slack-message-review');
+  const row = home.getByTestId('mcp-approval');
+  const review = row.getByTestId('slack-message-review');
   await expect(review).toContainText('You · T00000001');
   await expect(review).toContainText('#daily');
   await expect(review).toContainText('1.23');
+  // The whole message stands above the decision.
   await expect(review).toContainText('review to the end.');
-  await expect(detail.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
+  await expect(row.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath('desktop-overview.png'), animations: 'disabled' });
   await failRefresh();
-  await expect(detail).toBeHidden();
   await expect(row).toHaveCount(0);
-  await page.getByRole('tab', { name: 'Approvals' }).click();
   await expect(page.getByTestId('mcp-approvals').getByTestId('load-error')).toBeVisible();
   await expect(page.getByTestId('mcp-approvals')).not.toContainText('0 pending');
   expect(writes).toEqual([]);
 });
 test.describe('Small touch screen', () => {
   test.use({ hasTouch: true, isMobile: true, colorScheme: 'dark', viewport: { width: 320, height: 568 } });
-  test('Phone Overview opens a scrollable Slack review with the decision in the sheet', async ({ page }, info) => {
+  test('A phone shows the whole Slack message with its decision under it', async ({ page }, info) => {
     const { writes } = await fixture(page);
     await page.goto('/#/mcp/home');
-    const row = page.getByTestId('mcp-home-approval');
-    await row.getByRole('button', { name: /Slack · #daily/ }).tap();
-    const sheet = page.getByRole('dialog', { name: 'Review Slack message' });
-    const card = sheet.getByTestId('slack-message-review');
+    const row = page.getByTestId('mcp-approval');
+    const card = row.getByTestId('slack-message-review');
     await expect(card).toContainText('review to the end.');
-    await expectFullyInViewport(page, sheet.getByRole('button', { name: 'Approve', exact: true }), 'Approve');
+    const approve = row.getByRole('button', { name: 'Approve', exact: true });
+    await approve.scrollIntoViewIfNeeded();
+    await expectFullyInViewport(page, approve, 'Approve');
     await card.getByText('Redacted arguments').scrollIntoViewIfNeeded();
     await expectFullyInViewport(page, card.locator('summary'), 'Redacted arguments');
     await page.screenshot({ path: info.outputPath('phone-overview.png'), animations: 'disabled' });
-    await page.goBack();
-    await expect(sheet).toBeHidden();
-    await expect(row).toBeVisible();
     expect(writes).toEqual([]);
   });
 });
@@ -242,25 +244,33 @@ test('Phone search stays above twenty rules, scoped details lead to exact audit 
   const search = page.getByRole('searchbox', { name: 'Search tools' });
   await expect(search).toBeVisible();
   await expectFullyInViewport(page, search, 'Tool search');
+  // The settings for every tool and the rules stay out of the way until asked for.
   await expect(page.getByTestId('mcp-session-attach')).toBeHidden();
-  await page.getByTestId('mcp-access-summary').click();
+  await openEveryTool(page, 'sessions');
   await expect(page.getByTestId('mcp-session-attach')).toBeVisible();
-  await page.getByTestId('mcp-access-summary').click();
-  await expect(page.getByRole('button', { name: /Auto-approve.*20 of 20/ })).toHaveAttribute(
-    'aria-expanded',
-    'false',
-  );
+  await page.getByTestId('mcp-tool-pane-body-close').click();
+  await expect(page.getByTestId('mcp-session-attach')).toBeHidden();
+  const panel = await openAccessRules(page);
+  const title = panel.getByRole('button', { name: /Auto-approve.*20 of 20/ });
+  await expect(title).toHaveAttribute('aria-expanded', 'true');
+  await expectFullyInViewport(page, search, 'Tool search');
   await search.fill('slack_post');
   await page.getByTestId('mcp-tool-details-' + tool).click();
-  const dialog = page.getByRole('dialog', { name: tool });
-  await expect(dialog).toContainText('Workspace · Studio · Bot only');
-  await expect(dialog).toContainText('#daily');
+  const dialog = page.getByTestId('mcp-tool-pane-body');
+  const cards = dialog.getByTestId('mcp-rule-card');
+  await expect(cards).toHaveCount(20);
+  await expect(cards.first()).toContainText('Only in Studio');
+  await expect(cards.first()).toContainText('channel = #daily');
   await expect(dialog).toContainText('#channel-1');
   await expect(dialog.getByRole('switch', { name: 'As the bot: send without asking' })).not.toBeChecked();
   await page.screenshot({ path: info.outputPath('phone-details.png'), animations: 'disabled' });
-  await dialog.getByRole('button', { name: 'Daily bot' }).click();
+  await dialog.getByRole('button', { name: 'Edit rule Daily bot' }).click();
+  const editor = page.getByRole('dialog', { name: 'Edit rule' });
+  await expect(editor.getByLabel('Name', { exact: true })).toHaveValue('Daily bot');
+  await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByTestId('mcp-tool-pane-body-close').click();
   const selected = page.locator('[data-rule-id="rule0"]');
-  await expect(selected).toBeFocused();
+  await expect(selected).toContainText('Bot only');
   await page.screenshot({ path: info.outputPath('phone-rule.png'), animations: 'disabled' });
   await selected.getByRole('button', { name: 'Audit Daily bot' }).click();
   await expect(page.getByRole('button', { name: 'Back to tools' })).toBeVisible();
@@ -283,7 +293,7 @@ test('Slack preview creates nothing before explicit confirmation and never appro
   await page.goto('/#/mcp/otto');
   await page.getByRole('searchbox', { name: 'Search tools' }).fill('slack_post');
   await page.getByTestId('mcp-tool-details-' + tool).click();
-  const dialog = page.getByRole('dialog', { name: tool });
+  const dialog = page.getByTestId('mcp-tool-pane-body');
   await dialog.getByText('Check Slack approval rules').click();
   await dialog.getByLabel('Channel', { exact: true }).fill('daily');
   await dialog.getByRole('button', { name: 'Check policy' }).click();

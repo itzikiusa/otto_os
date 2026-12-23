@@ -41,13 +41,13 @@ test('an on-disk edit, a new file and a CLI `git add` appear without waiting for
   const menu = page.locator('.ctx-menu');
   await menu.locator('.ctx-search-input').fill(name);
   await menu.getByRole('menuitem', { name }).first().click();
-  // Select the WIP row in History.
+  // Open Changes from History's first row; its tab carries the live count.
   const wipRow = page.locator('.wip-row');
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'false', { timeout: 15_000 });
+  await expect(wipRow).toContainText('1 uncommitted file', { timeout: 15_000 });
   await wipRow.click();
-  await expect(wipRow).toHaveAttribute('aria-pressed', 'true', { timeout: 15_000 });
   const panel = page.locator('.wip-panel');
-  await expect(wipRow).toContainText('1 file changed');
+  const tab = page.locator('.git-views').getByRole('tab', { name: /^Changes/ });
+  await expect(tab).toContainText('1');
   // a.ts's diff opened with the panel (its first file).
   await expect(panel.locator('.wp-diff')).toContainText('export const a = 2;');
   // Let the watcher arm (the status read that opened the repo arms it).
@@ -56,7 +56,7 @@ test('an on-disk edit, a new file and a CLI `git add` appear without waiting for
   // 1. A new file saved in an editor.
   let t0 = Date.now();
   writeFileSync(join(dir, 'b.ts'), 'export const b = 1;\n');
-  await expect(wipRow).toContainText('2 files changed', { timeout: BUDGET_MS });
+  await expect(tab).toContainText('2', { timeout: BUDGET_MS });
   const newFileMs = Date.now() - t0;
 
   // 2. Editing the already-modified, open file: the list is unchanged, the
@@ -78,7 +78,7 @@ test('an on-disk edit, a new file and a CLI `git add` appear without waiting for
   execFileSync('mkdir', ['-p', join(dir, 'target')]);
   writeFileSync(join(dir, 'target', 'out.o'), 'x');
   await page.waitForTimeout(1_500);
-  await expect(wipRow).toContainText('2 files changed');
+  await expect(tab).toContainText('2');
 
   console.log(`live status: new file ${newFileMs} ms · open diff ${openDiffMs} ms · CLI add ${cliAddMs} ms`);
 });

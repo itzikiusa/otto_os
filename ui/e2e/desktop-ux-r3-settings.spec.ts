@@ -117,6 +117,7 @@ test('MCP external discovery fails honestly and recovers using safe fixtures', a
  await page.route('**/api/v1/access/mcp_server/synthetic-server/capabilities', r => r.fulfill({ json: { kind: 'mcp_server', resource_id: server.id, user_id: 'root', child: null, mode: 'legacy', operations: {} } }));
  let fail = true;
  await page.route('**/api/v1/mcp/servers/synthetic-server/discover', r => fail ? r.fulfill({ status: 503, json: { code: 'upstream', message: 'Discovery fixture failed' } }) : r.fulfill({ json: [] }));
+ await page.route('**/api/v1/mcp/servers/synthetic-server/tools*', r => r.fulfill({ json: [] }));
  await page.goto('/#/mcp/servers');
  await page.getByRole('button', { name: 'Discover', exact: true }).click();
  await expect(page.getByText('Couldn’t discover tools', { exact: true })).toBeVisible();

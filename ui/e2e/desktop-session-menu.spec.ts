@@ -48,7 +48,7 @@ test('session ⋯ menu stays inside the viewport on a bottom-row tile', async ({
   await page.goto('/#/agents');
   // The page opens in tabbed view with no open tabs — switch to tiled so every
   // seeded session renders as a grid tile.
-  await page.locator('button[aria-label="Tiled view"]').click();
+  await page.getByTestId('agents-view-tiles').click();
   await expect(page.locator('.pane')).toHaveCount(TITLES.length, { timeout: 30_000 });
 
   // Pick the tile whose header sits lowest in the viewport.

@@ -9,7 +9,7 @@
 //   2. Per-session INWARD path: Muse writes .mcp.json; the REAL
 //      `ottod mcp-tools` subprocess advertises the new read tools over stdio and
 //      otto_list_workflows returns the seeded workflow.
-//   3. UI: the Otto Server control-plane tab lists the new tools, grouped by
+//   3. UI: the Access tab lists the new tools, grouped by
 //      category, with a working filter.
 //
 // Runs once (gated to a single Playwright project) so we don't 5× the work.
@@ -127,15 +127,15 @@ test('Otto Server tab lists the new tools, grouped + filterable', async ({ page 
   await page.goto('/#/mcp/otto');
   await expect(page.locator('.mcp-page')).toBeVisible({ timeout: 30_000 });
 
-  // The searchable catalog opens collapsed by category; opening one lists its tools.
+  // On a phone the categories are one step back; picking one lists its tools.
   const filter = page.locator('.otto .filter');
   await expect(filter).toBeVisible({ timeout: 20_000 });
-  await expect(page.locator('.otto .grp-name', { hasText: 'Workflows' })).toBeVisible();
-  await page.locator('.otto .tc-fold', { hasText: 'Workflows' }).click();
-  await expect(page.locator('.otto .t-name', { hasText: 'otto.list_workflows' })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to Categories', exact: true }).click();
+  await page.getByTestId('mcp-cat-Workflows').getByRole('button').first().click();
+  await expect(page.getByTestId('mcp-tool-details-otto.list_workflows')).toBeVisible();
 
   // Filtering narrows the list to message-broker tools.
   await filter.fill('broker');
-  await expect(page.locator('.otto .t-name', { hasText: 'otto.list_broker_clusters' })).toBeVisible();
-  await expect(page.locator('.otto .t-name', { hasText: 'otto.list_workflows' })).toHaveCount(0);
+  await expect(page.getByTestId('mcp-tool-details-otto.list_broker_clusters')).toBeVisible();
+  await expect(page.getByTestId('mcp-tool-details-otto.list_workflows')).toHaveCount(0);
 });

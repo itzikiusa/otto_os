@@ -133,10 +133,13 @@ test('X2: progressive week view, timezone switch, resume to source and return pr
   await tl.getByRole('button', { name: /Load more \(4 remaining\)/ }).click();
   await expect(tl.locator('[data-timeline-event]')).toHaveCount(14);
 
-  // Switch display timezone
-  await tl.locator('.tl-tz summary').click();
-  await tl.getByLabel('Display timezone (IANA)').fill('America/New_York');
-  await tl.getByRole('button', { name: 'Apply timezone' }).click();
+  // Switch the time zone (one setting for Catch up and Timeline, in the ⋯ menu)
+  await page.getByTestId('page-header').getByRole('button', { name: 'More actions' }).click();
+  await page.getByRole('menuitem', { name: /Time zone and quiet hours/ }).click();
+  const times = page.getByRole('dialog', { name: 'Time zone and quiet hours' });
+  await times.getByLabel('Timezone (IANA)').fill('America/New_York');
+  await times.getByRole('button', { name: 'Save preferences' }).click();
+  await expect(times).toBeHidden();
   await expect(tl).toContainText('America/New_York');
 
   // Filter by person and resume an entry on page 2 -> return to Home preserves open timeline, filter & focused entry
@@ -177,9 +180,10 @@ test('X2: progressive week view, timezone switch, resume to source and return pr
   await expect(returned).toContainText('previous entry is no longer in these results');
   await taskEvidence(page, 'timeline-missing', true);
 
-  // Close restores focus to toggle button
-  await returned.getByRole('button', { name: 'Close work timeline' }).click();
-  await expect(page.getByTestId('home-timeline-toggle')).toBeFocused();
+  // Now is the way out, and the focus stays on the tabs
+  await page.getByTestId('home-now-tab').click();
+  await expect(returned).toHaveCount(0);
+  await expect(page.getByTestId('home-now-tab')).toBeFocused();
 });
 
 test('X1: a saved issue follows one session, exact head, opening, review and merge on refresh', async ({ page }) => {

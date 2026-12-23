@@ -8,6 +8,9 @@
 //   const details = new DetailOpen();
 //   <button aria-pressed={details.open} onclick={() => details.toggle()}>…</button>
 //   <DetailPane control={details} module="design" title="Details">…</DetailPane>
+//
+// A pane whose content the page already shows elsewhere can start closed:
+// `new DetailOpen(key, false)`. A remembered choice still wins.
 import { lsGet, lsSet } from '../../storage';
 
 export class DetailOpen {
@@ -16,9 +19,10 @@ export class DetailOpen {
   #sheet = $state(false);
   readonly #key: string | undefined;
 
-  constructor(key?: string) {
+  constructor(key?: string, startOpen = true) {
     this.#key = key;
-    if (key) this.inline = lsGet(key) !== '0';
+    const saved = key ? lsGet(key) : null;
+    this.inline = saved === null ? startOpen : saved !== '0';
   }
 
   /** Presented as a sheet right now (DetailPane reports it). */

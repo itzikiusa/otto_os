@@ -2,12 +2,12 @@
   import { computerPane } from '../../lib/stores/computerPane.svelte';
   // Agent Mode: the inbox (AgentsInbox — every session, each in its place) beside
   // the canvas (tabbed split panes or the tiled grid), as a ListDetail (design.md
-  // §2–§4): the list pane hides under its ⋯ or ⌘B ("Show Sessions" then sits at
+  // §2–§4): the list pane hides under the page's ⋯ or ⌘B ("Show Sessions" then sits at
   // the start of the tab strip), and with nothing at all to list the canvas's
   // EmptyState / first-run coach owns the page. While it is open the app's
   // navigator folds to its icon rail (the person's preference, as on Threads).
   // A phone pushes: `#/agents` is the list (its header is this page's one row),
-  // `#/agents/<id>` the session (its pane header carries ‹ Sessions).
+  // `#/agents/<id>` the session (its pane header carries ‹ Agents).
   import { onMount, untrack } from 'svelte';
   import AgentsInbox from './AgentsInbox.svelte';
   import ListDetail from '../../lib/components/side/ListDetail.svelte';
@@ -27,8 +27,8 @@
   import { sessionVerbsApply } from '../../lib/stores/sessionScope';
   import { registry } from '../../lib/commands.svelte';
   import { ui } from '../../lib/stores/ui.svelte';
-  import { byRecent, nextNeedsYouSession, visibleInboxThreads } from './agentsInbox';
-  import { agentsInboxState } from './agentsInboxState.svelte';
+  import { byRecent, nextNeedsYouSession, sessionWorkspaceName, visibleInboxThreads } from './agentsInbox';
+  import { agentsInboxState } from '../../lib/stores/agentsInboxState.svelte';
   import { isForeground } from '../../lib/stores/sessionBuckets';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { pageKeyOf } from '../../shell/pages.svelte';
@@ -39,7 +39,8 @@
   import PageBody from '../../lib/components/PageBody.svelte';
   import { customizeViewItems, type ViewCustomization } from '../../lib/components/CustomizeViewButton.svelte';
   import { pagePrefs } from '../../lib/stores/pagePrefs.svelte';
-  import { layout } from '../../lib/stores/splitLayout.svelte';
+  import { layout, presetItems } from '../../lib/stores/splitLayout.svelte';
+  import { applyTileOrder, sessionRef, threadRef } from '../../lib/stores/splitLayout';
   import { preloadTerminal } from '../../lib/components/LazyTerminal.svelte';
 
   const Remote = lazyComponent(() => import('../../lib/components/EmbeddedComputer.svelte'));
@@ -112,7 +113,7 @@
   const agentView = {
     pageId: 'agents',
     actions: [
-      { id: 'next-needs-you', label: 'Next session that needs you' },
+      { id: 'next-needs-you', label: 'Next that needs you' },
       { id: 'focus-tab', label: 'Focus active tab' },
       { id: 'split-view', label: 'Show split view' },
       { id: 'equalize-tiles', label: 'Equalize tiles' },
@@ -147,8 +148,22 @@
     }
   }
 
+  /** Tiles → the free layout: the tiles in their current order as an equal grid. */
+  function freeLayout(): void {
+    const tiles = applyTileOrder([...ws.mainSessions, ...ws.threadPanes.map((id) => ({ id, thread: true as const }))], layout.tileOrder);
+    layout.layoutSessions(tiles.map((s) => ('thread' in s ? threadRef : sessionRef)(s.id)), 'grid');
+    ws.setViewMode('tabs');
+  }
+  // The free layout and its presets act on the whole canvas: the page's ⋯,
+  // never a pane's.
+  const layoutItems: MenuItem[] = $derived([
+    ...(tiled && ws.mainSessions.length + ws.threadPanes.length > 1
+      ? [{ label: 'Free layout', icon: 'split', title: 'Every pane edge resizable, panes nestable, presets under Arrange panes', action: freeLayout }] : []),
+    ...(!tiled && layout.panes.length > 1 ? [{ label: 'Arrange panes', icon: 'split', children: presetItems() }] : []),
+  ]);
+
   const toolbarControls: AgentToolbarAction[] = $derived([
-    { id: 'next-needs-you', label: 'Next session that needs you', icon: 'hand', action: (): void => void openNextNeedsYou() },
+    { id: 'next-needs-you', label: 'Next that needs you', icon: 'hand', action: (): void => void openNextNeedsYou() },
     { id: 'focus-tab', label: 'Focus active tab', icon: 'square', checked: !tiled && (ws.panes.length === 1 || !!ws.maximizedId), disabled: !ws.activeSessionId, action: () => showLayout('single') },
     { id: 'split-view', label: 'Show split view', icon: 'split', checked: !tiled && ws.panes.length > 1 && !ws.maximizedId, disabled: !ws.activeSessionId, action: () => showLayout('split') },
     ...(equalizeTiles && tiled ? [{ id: 'equalize-tiles', label: 'Equalize tiles', icon: 'grid' as const, action: equalizeTiles }] : []),
@@ -240,11 +255,12 @@
     showCoach && (ws.currentId === null || coachCreating) && !tiled && ws.panes.length === 0,
   );
 
-  // ⌥⌘N: jump to the next session or structured Chat that needs attention across
-  // the inbox scope (using the shared inbox attention resolver) and route to its pane.
-  async function openNextNeedsYou(): Promise<boolean> {
+  // Who waits in the list's scope, chats too (their feed loads once the page is laid out).
+  $effect(() => {
+    if (ws.layoutReady && !agentsInboxState.hideThreads) void ensureThreadFeeds();
+  });
+  function attentionPool() {
     const hideThreads = agentsInboxState.hideThreads;
-    if (!hideThreads && (!rt || !nav)) await ensureThreadFeeds();
     const inScope = (s: { workspace_id: string }): boolean =>
       ws.multiWorkspaceScope || s.workspace_id === ws.currentId || s.workspace_id === SCRATCH_WORKSPACE_ID;
     const threadPool = visibleInboxThreads(rt ? rt.rows().filter((s) => isForeground(s) && inScope(s)) : [], hideThreads);
@@ -265,6 +281,18 @@
       }
       return ws.needsYou[id] === true;
     };
+    return { pool, threadIds, isWaiting };
+  }
+  const attention = $derived(attentionPool());
+  // The button counts everyone waiting and names where it goes next.
+  const waiting = $derived(attention.pool.filter((s) => !s.archived && attention.isWaiting(s.id)));
+  const nextWaiting = $derived(waiting.length ? nextNeedsYouSession(waiting, ws.activeSessionId, () => true) ?? waiting[0] : null);
+  const next = $derived({ count: waiting.length, where: nextWaiting ? sessionWorkspaceName(nextWaiting.workspace_id, ws.workspaceById) : null });
+
+  // ⌥⌘N and the header button: go to the next session or chat that waits.
+  async function openNextNeedsYou(): Promise<boolean> {
+    if (!agentsInboxState.hideThreads && (!rt || !nav)) await ensureThreadFeeds();
+    const { pool, threadIds, isWaiting } = attentionPool();
     const target = nextNeedsYouSession(pool, ws.activeSessionId, isWaiting);
     if (!target) {
       toasts.info('All caught up', 'No sessions are waiting for you.');
@@ -320,7 +348,7 @@
     untrack(() => showLayout(preferred));
   });
   $effect(() => {
-    if (ws.layoutReady && ws.activeSessionId) rememberSelection(selectionKey, ws.activeSessionId);
+    if (ws.layoutReady && ws.activeSessionId && !ws.guestId) rememberSelection(selectionKey, ws.activeSessionId);
   });
 
   // Restore a remembered session when arriving at a workspace with no panes.
@@ -361,13 +389,13 @@
   <!-- Phone: the list page's one header row (☰ · Sessions N · New · ⋯ · Side panel). -->
   {#if PhoneHeader.component}<PhoneHeader.component title="Agents" more={phoneMenu} />{/if}
 {:else if !viewport.navDrawer && !remote}
-  <AgentsToolbar showComputer={listEmpty} view={agentView} controls={toolbarControls} />
+  <AgentsToolbar showComputer={listEmpty} view={agentView} controls={toolbarControls} {layoutItems} {next} />
 {/if}
 <PageBody width="full" padded={false} fill>
 <div class="agents">
   <ListDetail
     module="agents"
-    name="Sessions"
+    name="Agents"
     open={sessionRouted}
     onback={() => router.backTo('agents')}
     empty={listEmpty}

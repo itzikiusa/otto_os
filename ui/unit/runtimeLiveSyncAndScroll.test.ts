@@ -353,10 +353,10 @@ test('liveStatus.ts and timelineRows surface autonomous Background updates, live
     { relative: true },
   );
 
-  assert.equal(live.formatLiveElapsed(0), '0s');
-  assert.equal(live.formatLiveElapsed(14.9), '14s');
-  assert.equal(live.formatLiveElapsed(128), '2m 08s');
-  assert.equal(live.formatLiveElapsed(3845), '1h 04m');
+  assert.equal(live.formatLiveElapsed(0), '0 s');
+  assert.equal(live.formatLiveElapsed(14.9), '14 s');
+  assert.equal(live.formatLiveElapsed(128), '2 min 8 s');
+  assert.equal(live.formatLiveElapsed(3845), '1 h 4 min');
 
   const turns: ProviderTurn[] = [
     {

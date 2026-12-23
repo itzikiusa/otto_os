@@ -125,4 +125,5 @@
   summary { cursor: pointer; color: var(--text-dim); }
   .places { display: flex; flex-wrap: wrap; gap: 4px 12px; min-inline-size: 0; }
   .problem { display: flex; align-items: center; gap: 6px; color: var(--warning); }
+  @media (max-width: 640px), (pointer: coarse) { .line button { min-block-size: 44px; } }
 </style>

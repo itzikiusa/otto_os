@@ -15,6 +15,7 @@
   import type { PersonalAgent, PersonalAgentPermission, PersonalAgentSchedule } from '../../lib/api/types';
   import { browserTz, buildCadence, intervalProblem, DAY_CHIPS, daysOf, loadCadence, nextForDays, nextForOnce, routineTimingKey, validRoutineTime, scheduleForDays, timezones, workdays, type CadenceForm } from './cadence';
   import { joinDirective, nextRunWords, splitDirective } from './agentHome';
+  import { clockText } from '../../lib/intlCache';
   import { newId } from '../../lib/id';
   import { tick } from 'svelte';
   import { confirmResume } from './routineDelivery';
@@ -88,7 +89,7 @@
       const n = nextForDays(days, at, tz);
       if (!n) return '';
       const mine = tz === browserTz();
-      return `Next: ${nextRunWords(n)}${mine ? '' : ` your time (${at} ${tz})`}`;
+      return `Next: ${nextRunWords(n)}${mine ? '' : ` your time (${clockText(at)} ${tz})`}`;
     }
     if (repeats === 'interval') {
       const mins = Number(other.everyMin);
@@ -102,7 +103,7 @@
       if (!d) return '';
       if (d.getTime() <= Date.now()) return 'That time is in the past — pick a future time.';
       const mine = tz === browserTz();
-      return `Next: ${nextRunWords(d)}${mine ? '' : ` your time (${other.runAt.replace('T', ' ')} ${tz})`}`;
+      return `Next: ${nextRunWords(d)}${mine ? '' : ` your time (${other.runAt.slice(0, 10)} ${clockText(other.runAt.slice(11, 16))} ${tz})`}`;
     }
     const fields = other.cronExpr.trim().split(/\s+/).filter(Boolean);
     if (fields.length !== 5) return `Needs 5 fields (minute hour day month weekday) — has ${fields.length}.`;
@@ -111,7 +112,7 @@
       const n = nextForDays(simple.days, simple.at, tz);
       if (n) {
         const mine = tz === browserTz();
-        return `Next: ${nextRunWords(n)}${mine ? '' : ` your time (${simple.at} ${tz})`}`;
+        return `Next: ${nextRunWords(n)}${mine ? '' : ` your time (${clockText(simple.at)} ${tz})`}`;
       }
     }
     return `Runs on cron “${other.cronExpr.trim()}” (${tz}).`;

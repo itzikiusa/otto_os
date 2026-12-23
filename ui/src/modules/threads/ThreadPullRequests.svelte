@@ -302,7 +302,7 @@
                     {#each p.labels ?? [] as l (l)}<span class="tpr-tag">{l}</span>{/each}
                   </span>
                 </span>
-                <span class="tpr-time">{rel(p.updated_at)}</span>
+                <span class="tpr-time">{rel(p.updated_at, { long: true })}</span>
               </button>
               <button
                 type="button"

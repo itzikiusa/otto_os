@@ -74,7 +74,9 @@ test('only a deliberate top pull refreshes Threads, once, without Git or navigat
   await page.waitForFunction(() => '__mockRuntime' in window);
   await page.evaluate(longList => {
     const api = (window as unknown as { __mockRuntime: { seed: (r: object) => void } }).__mockRuntime;
-    if (longList) for (let i = 0; i < 30; i++) api.seed({ id: 'old-' + i, title: 'Past work ' + i });
+    // Newest started first, whatever it does: the past work is older than the working thread.
+    const past = new Date(Date.now() - 86_400_000).toISOString();
+    if (longList) for (let i = 0; i < 30; i++) api.seed({ id: 'old-' + i, title: 'Past work ' + i, last_active_at: past });
     api.seed({ id: 'rt_refresh', title: 'Refreshing the inbox', status: 'working' });
     location.hash = '#/threads';
   }, standalone);
@@ -130,7 +132,7 @@ test('only a deliberate top pull refreshes Threads, once, without Git or navigat
   } else expect(await swipe(owner)).toBe(true);
   await expect(owner).toHaveAttribute('data-pull-refresh', 'busy');
   await expect(page.locator('.pull-refresh-status')).toHaveText('Refreshing…');
-  const heading = owner.getByTestId('threads-working-toggle').locator('.if-name');
+  const heading = owner.locator('[data-testid^="threads-workspace-"] .if-name').first();
   const textEnd = await heading.evaluate(n => {
     const range = document.createRange();
     range.selectNodeContents(n);
@@ -172,7 +174,7 @@ test('Changes re-reads only local status and keeps the draft', async ({ page }, 
   const owner = page.locator('.wp-scroll[data-pull-refresh]');
   const wip = page.locator('.wip-row');
   await expect(wip).toBeVisible();
-  if (info.project.name === 'ipad-portrait' && await wip.getAttribute('aria-pressed') !== 'true') await wip.tap();
+  await wip.tap();
   await expect(owner).toBeVisible({ timeout: 15_000 });
   const subject = page.getByTestId('commit-card').locator('.subject-input');
   await subject.fill('A pending draft');

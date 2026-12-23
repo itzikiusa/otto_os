@@ -159,6 +159,13 @@
     onOpenDeleted: () => { goneNotice = true; router.go('workflows/all'); },
   });
 
+  // Its Starts column names each workflow's triggers.
+  useResourceSync({
+    kinds: ['workflow_trigger'],
+    workspaceId: () => ws.currentId,
+    refetch: () => { if (route.view === 'list') return void load(true, true); loadedAt = 0; },
+  });
+
   // The Workflows tab shows each workflow's running count and last result: read
   // the list again when a run starts, waits or ends anywhere. Off the tab the
   // list is only marked stale, and showing the tab reads it.
@@ -186,6 +193,9 @@
   }
 
   const needsCount = $derived(ws.activeWorkflowRuns.filter((r) => inboxFold(fromActive(r).state) === 'needs').length);
+
+  /** The Workflows tab's count: what a person authored, goals apart. */
+  const definitions = $derived(workflows.filter((w) => w.origin !== 'goal').length);
 
   // ── the start form (Run…, Run again…) and New workflow ─────────────────
   let starting = $state.raw<{ workflow: Workflow | null; prefill?: { input: unknown; from: string; originLabel?: string }; typicalMs?: number | null } | null>(null);
@@ -357,7 +367,7 @@
         <button type="button" class="runs-tab" role="tab" data-testid="wf-tab-runs" tabindex={tab === 'runs' ? 0 : -1} aria-selected={tab === 'runs'} class:active={tab === 'runs'} onclick={() => router.go('workflows/runs')}>
           Runs{#if needsCount}<Badge tone="warn" label={String(needsCount)} title="{needsCount} waiting on you" />{/if}
         </button>
-        <button type="button" role="tab" data-testid="wf-tab-workflows" tabindex={tab === 'list' ? 0 : -1} aria-selected={tab === 'list'} class:active={tab === 'list'} onclick={() => router.go('workflows/all')}>Workflows</button>
+        <button type="button" role="tab" data-testid="wf-tab-workflows" tabindex={tab === 'list' ? 0 : -1} aria-selected={tab === 'list'} class:active={tab === 'list'} onclick={() => router.go('workflows/all')}>Workflows{#if definitions}<span class="n">{definitions}</span>{/if}</button>
       </div>
     {/snippet}
     {#snippet actions()}
@@ -371,7 +381,7 @@
         <button type="button" class="btn small" data-icon="plus" onclick={() => (creating = 'new')}><Icon name="plus" size={12} /> New workflow</button>
       {/if}
       {#if workflows.length}
-        <button type="button" class="btn primary" data-testid="wf-header-run" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
+        <button type="button" class="btn small" data-keep data-testid="wf-header-run" onclick={() => startRun()}><Icon name="play" size={12} /> Run…</button>
       {/if}
     {/snippet}
   </PageHeader>
@@ -409,6 +419,7 @@
           onretry: () => void load(),
           onopen: (wf: Workflow) => router.go(`workflows/${wf.id}`),
           onlast: (wf: Workflow) => { if (wf.last_run) router.go(runRoutePath(wf.id, wf.last_run.id)); },
+          onedit: (wf: Workflow) => router.go(`workflows/${wf.id}`),
           onrun: (wf: Workflow) => startRun(wf),
           menu: workflowMenu, onnew: viewport.navDrawer ? undefined : () => (creating = 'new')
         }} />
@@ -458,18 +469,15 @@
     font-variant-numeric: tabular-nums;
   }
   .wf-root :global(.page-header-bar) { background: var(--surface); }
-  .wf-root :global(.wf-overview-header .ph-title) { font-size: var(--fs-xl); font-weight: 600; }
-  .wf-root :global(.segmented > button[aria-selected='true']) {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    box-shadow: none;
-  }
+  .n { margin-inline-start: var(--sp-2); font-weight: 400; color: var(--text-dim); }
   .wf-older {
     padding-block-end: var(--sp-6);
   }
   .wf-guide {
     padding-block-start: var(--sp-6);
   }
+  /* The same count as beside Workflows in the sidebar. */
+  .runs-tab :global(.badge) { border-color: transparent; background: var(--badge-needs-bg); color: var(--badge-needs-text); font-weight: 600; }
   .runs-tab { display: inline-flex; align-items: center; gap: var(--sp-2); font-variant-numeric: tabular-nums; }
   @media (pointer: coarse) {
     .wf-root .segmented { block-size: auto; }

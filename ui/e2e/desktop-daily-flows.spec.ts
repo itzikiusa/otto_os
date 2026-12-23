@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { expectNoHorizontalOverflow } from './helpers';
+import { expectNoHorizontalOverflow, threadListAction } from './helpers';
 
 interface MockWindow extends Window {
   __mockRuntime: {
@@ -95,6 +95,8 @@ test('draft indicator and default effort remain legible when comparing a model',
     return box.y + box.height <= (await draft.boundingBox())!.y;
   }).toBe(true);
   await page.keyboard.press('Escape');
+  // Agents may have read the thread list before the rows above existed.
+  await threadListAction(page, 'Refresh threads and git status');
   await page.getByTestId('thread-row-rt_other').click();
   const cue = page.getByTestId('thread-draft-rt_draft');
   await expect(cue).toBeVisible();
@@ -129,7 +131,7 @@ test('narrow approval exposes a 24-character folder, touch actions and the outco
   await expect.poll(waiting).not.toContain('rt_approve');
   const item = page.locator('[data-item-type=approval_request]').last();
   await expect(item.getByTestId('runtime-approval-note')).toHaveText('Allowed once');
-  await expect(item).not.toContainText('0ms');
+  await expect(item).not.toContainText(/\b0 ?ms/);
   await item.getByRole('button').first().click();
   await expect(item).toContainText(cwd);
 });
@@ -145,7 +147,7 @@ test('one destination stays visible in landscape and templates append without er
   }
   await expect(stage.getByTestId('new-thread-access-summary')).toContainText('without prompts');
   await stage.getByTestId('runtime-access').click();
-  await page.getByRole('menuitemcheckbox', { name: /Supervised/ }).click();
+  await page.getByRole('menuitemcheckbox', { name: /Asks before acting/ }).click();
   await expect(stage.getByTestId('new-thread-access-summary')).toContainText('This draft · Ask before');
   await page.setViewportSize({ width: 320, height: 640 });
   const draft = stage.getByTestId('new-thread-input');
@@ -177,7 +179,7 @@ test('a new Codex thread carries supervised access and high effort through its f
   await page.evaluate(() => { location.hash = '#/threads/new'; });
   const stage = page.getByTestId('new-thread-stage');
   await stage.getByTestId('runtime-access').click();
-  await page.getByRole('menuitemcheckbox', { name: /Supervised/ }).click();
+  await page.getByRole('menuitemcheckbox', { name: /Asks before acting/ }).click();
   await stage.getByTestId('picker-agent').click();
   const picker = page.getByTestId('model-picker');
   await picker.getByTestId('model-picker-provider-codex').click();
@@ -237,6 +239,9 @@ test('reading layout isolates the focused split pane and brings both drafts back
     await page.locator('.ctx-submenu').getByRole('menuitemcheckbox', { name }).click();
   };
   await expect(left).toBeVisible();
+  // Agents may have read the thread list before the rows above existed.
+  await threadListAction(page, 'Refresh threads and git status');
+  await expect(page.getByTestId('thread-row-rt_right')).toBeVisible();
   await pick('Split');
   await left.fill('Left draft');
   await right.click();
@@ -290,6 +295,8 @@ test.describe('touch keyboard', () => {
 
   test('Return inserts a newline in the opening message without launching', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 568 });
+    // The desktop window had opened a session; on a phone New session is on the list.
+    await page.getByTestId('agents-back-to-list').click();
     await page.getByRole('button', { name: /^New session/ }).first().click();
     const dialog = page.getByRole('dialog', { name: 'New session' });
     await dialog.getByRole('radio', { name: 'Thread', exact: true }).click();

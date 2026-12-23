@@ -1,10 +1,10 @@
 <script lang="ts">
   // Usage: how much is left on each plan and what it cost (spec E). The page
-  // is the frame — header (scope, time window, Refresh, Export, ⋯) and the
-  // states (no access, engine not set up, loading) — and
-  // three views: the overview (UsageOverview), the ccusage-style Report and,
-  // for root, Diagnostics (Otto's own telemetry). Report and Diagnostics are
-  // lazy chunks reached from ⋯ and the overview's Diagnostics link. A non-root
+  // is the frame — one toolbar row (time window, tokens or cost, sessions
+  // counted, Refresh, ⋯) and the states (no access, engine not set up,
+  // loading) — and three views: the overview (UsageOverview), the
+  // ccusage-style Report and, for root, Diagnostics (Otto's own telemetry).
+  // Report and Diagnostics are lazy chunks reached from ⋯. A non-root
   // user holding Usage:View sees their own sessions (`summary.scope === 'own'`).
   // Opening the page asks for status, summary, budgets and limits only; the
   // forecast, attribution and system metrics load when their view opens.
@@ -12,7 +12,6 @@
   import { usePageActive } from '../../lib/pageActive.svelte';
   import { loadErrorText } from '../../lib/loadError';
   import { announceShown, focusAppContent } from '../../lib/announce.svelte';
-  import PathField from '../../lib/components/PathField.svelte';
   import { router } from '../../lib/router.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
   import Icon from '../../lib/components/Icon.svelte';
@@ -22,16 +21,20 @@
   import PageHeader from '../../lib/components/PageHeader.svelte';
   import PageBody from '../../lib/components/PageBody.svelte';
   import { toasts } from '../../lib/toast.svelte';
-  import { formatUsd } from '../../lib/metric-format';
+  import { formatBytes, formatUsd } from '../../lib/metric-format';
+  import { plural } from '../../lib/plural';
   import EmptyState from '../../lib/components/EmptyState.svelte';
-  import Skeleton from '../../lib/components/Skeleton.svelte';
+  import LazyMount from '../../lib/components/LazyMount.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
+  import { lazyComponent } from '../../lib/lazy-component.svelte';
   import type { MenuItem } from '../../lib/contextmenu.svelte';
   import { auth } from '../../lib/stores/auth.svelte';
   import { limits } from '../../lib/stores/usageLimits.svelte';
   import { usage } from '../../lib/api/usage.svelte';
   import { budgetBus } from '../../lib/events.svelte';
+  import QuietSelect from './QuietSelect.svelte';
   import UsageHealthBanner from './UsageHealthBanner.svelte';
+  import { outageTime } from './usageHealth';
   import UsageOverview from './UsageOverview.svelte';
   import { usageUi, type UsageSubView } from './usageUiState.svelte';
   import { useResourceSync } from '../../lib/resourceSync.svelte';
@@ -50,11 +53,29 @@
   });
   let ottoUsageChunk: Promise<typeof import('./OttoUsage.svelte')> | null = null;
   const ottoUsage = () => (ottoUsageChunk ??= import('./OttoUsage.svelte'));
+  const UsageSetup = lazyComponent(() => import('./UsageSetup.svelte'));
+  const UsageDialogs = lazyComponent(() => import('./UsageDialogs.svelte'));
+  const sheetOpen = $derived(usageUi.unattendedOpen || usageUi.budgetsOpen || usageUi.configOpen || usageUi.systemSheet);
+  function closeSheets(): void {
+    usageUi.unattendedOpen = usageUi.budgetsOpen = usageUi.configOpen = usageUi.systemSheet = false;
+  }
   let ottoLoad = $state(0);
   let reportLoad = $state(0);
   function isDiagnosticsRoute(to: string): boolean {
     const clean = to.split('?')[0].replace(/\/+$/, '');
     return clean === 'usage/otto' || clean.startsWith('usage/otto/');
+  }
+  /** Unsaved telemetry settings: ask before they are dropped. False = stay. */
+  async function leaveTelemetry(): Promise<boolean> {
+    if (!usageUi.telemetryDirty) return true;
+    const ok = await confirmer.ask('You have unsaved changes to your telemetry settings. Leaving now discards them.', {
+      title: 'Discard unsaved changes?',
+      confirmLabel: 'Discard',
+      cancelLabel: 'Keep editing',
+      danger: true,
+    });
+    if (ok) usageUi.discardTelemetry();
+    return ok;
   }
   async function selectView(next: UsageSubView): Promise<void> {
     if (next === view) return;
@@ -67,34 +88,14 @@
         return;
       }
     }
-    if (
-      usageUi.telemetryDirty &&
-      !(await confirmer.ask('You have unsaved changes to your telemetry settings. Leaving now discards them.', {
-        title: 'Discard unsaved changes?',
-        confirmLabel: 'Discard',
-        cancelLabel: 'Keep editing',
-        danger: true,
-      }))
-    ) {
-      return;
-    }
-    if (usageUi.telemetryDirty) usageUi.discardTelemetry();
+    if (!(await leaveTelemetry())) return;
     usageUi.view = next;
   }
   // Guard every router transition out of Diagnostics (browser Back, deep links,
   // sidebar clicks, workspace switches) — not just tab buttons.
   $effect(() =>
     router.guard(async (to) => {
-      if (!usageUi.telemetryDirty) return true;
-      if (isDiagnosticsRoute(to)) return true;
-      const ok = await confirmer.ask('You have unsaved changes to your telemetry settings. Leaving now discards them.', {
-        title: 'Discard unsaved changes?',
-        confirmLabel: 'Discard',
-        cancelLabel: 'Keep editing',
-        danger: true,
-      });
-      if (ok) usageUi.discardTelemetry();
-      return ok;
+      return isDiagnosticsRoute(to) || leaveTelemetry();
     }),
   );
 
@@ -117,8 +118,8 @@
   );
   const recovering = $derived(!!usage.status?.enabled && !usage.status.available && !!usage.status.outage_since);
   const showScope = $derived(view !== 'otto' && (!!usage.status?.available || (!reportView && recovering && !!usage.summary)));
-  // Keep the reading row and toolbar in their final positions while the
-  // status and summary requests settle independently on a cold visit.
+  // Keep the toolbar in its final shape while the status and summary
+  // requests settle independently on a cold visit.
   const opening = $derived(canView && view === 'overview' && !settledScope &&
     ((!usage.status && !usage.statusError) || (showScope && busy)));
   const scopeStatus = $derived(scopeMismatch
@@ -135,7 +136,18 @@
   let overview = $state<UsageOverview | undefined>();
   const exportDisabled = $derived(reportView || !usage.summary || (scopeMismatch && busy));
   const shownDisabled = $derived(exportDisabled || !overview?.exportReady() || (usageUi.where === 'work' && busy));
-  const grouping = $derived(reportView ? 'Report' : overview?.exportLabel());
+  /** Who is counted can only change for root, and never in someone's own view. */
+  const canChangeScope = $derived(admin && (reportView || usage.summary?.scope !== 'own'));
+  const shownOttoOnly = $derived(settledScope?.ottoOnly ?? usage.ottoOnly);
+  function changeScope(select: HTMLSelectElement): void {
+    // The native select changes immediately. Keep the displayed scope with
+    // the displayed totals until the new request succeeds, including on error.
+    const ottoOnly = select.value === 'otto';
+    select.value = shownOttoOnly ? 'otto' : 'all';
+    void usage.setOttoOnly(ottoOnly);
+  }
+  const updatedAt = $derived(!reportView && usage.summary && usage.summaryAt && Math.abs(usage.summaryAt) <= 8.64e15
+    ? outageTime(new Date(usage.summaryAt).toISOString()) : '');
   const refreshing = $derived(busy || (!reportView && limits.loading));
   const refreshTasks = new Map<UsageSubView, Promise<void>>();
   function refreshUsage(): Promise<void> {
@@ -161,17 +173,14 @@
     { days: 180, label: '180d' },
   ];
 
-  // The not-installed state's "use a binary you already have".
   const customization = {
     pageId: 'usage',
     actions: [{ id: 'export', label: 'Export' }, { id: 'refresh', label: 'Refresh' }],
-    defaultActions: ['export', 'refresh'],
+    defaultActions: ['refresh'],
     views: WINDOWS.slice(0, 3).map((window) => ({ id: window.label, label: `Last ${window.days} days` })),
     fallbackView: '30d',
   } satisfies ViewCustomization;
   const pinned = $derived(pagePrefs.pinnedActions(customization.pageId, customization.defaultActions));
-
-  let chPath = $state('');
 
   // Live budget-exceeded banner — the BudgetExceeded WS event via budgetBus;
   // dismissible, a "recovered" direction says so. Null: no active alert.
@@ -220,11 +229,14 @@
   // ⋯: everything that is not the first screen, still one visible click away.
   const moreItems = (): MenuItem[] => [
     { label: 'Report…', icon: 'listBullet', action: () => void selectView('report') },
-    ...(admin ? [{ label: 'Diagnostics', icon: 'gauge', action: () => void selectView('otto') }] : []),
+    ...(admin ? [
+      { label: 'Diagnostics', icon: 'gauge', title: 'Otto’s own speed, errors and profiling', action: () => void selectView('otto') },
+      { label: 'System load…', icon: 'server', disabled: !usage.status, action: () => (usageUi.systemSheet = true) },
+    ] as MenuItem[] : []),
     { separator: true },
     ...(showScope && !pinned.includes('refresh') ? [{ label: 'Refresh', icon: 'refresh', disabled: refreshing, action: refreshUsage }] : []),
     ...(showScope && view === 'overview' && !pinned.includes('export')
-      ? [{ label: 'Export', icon: 'download', disabled: shownDisabled, action: exportShown }] : []),
+      ? [{ label: overview?.exportLabel() ? `Export this table (${overview.exportLabel()})` : 'Export this table', icon: 'download', disabled: shownDisabled, action: exportShown }] : []),
     ...(view === 'overview' ? [{
       label: scopeMismatch && settledScopeLabel ? `Export daily totals (${settledScopeLabel}, CSV)` : 'Export daily totals (CSV)',
       icon: 'download',
@@ -238,15 +250,15 @@
       action: exportSummary,
     }] as MenuItem[] : []),
     { separator: true },
-    ...(admin && showScope ? [{
-      label: 'Otto sessions only',
-      checked: usage.ottoOnly,
-      title: 'Turn off to include unattributed provider activity on this Mac',
-      action: () => void usage.setOttoOnly(!usage.ottoOnly),
-    }] : []),
+    ...(admin ? [
+      { label: 'Budgets…', icon: 'edit', disabled: !usage.budgets, action: () => (usageUi.budgetsOpen = true) },
+      { label: 'Unattended work…', icon: 'clock', action: () => (usageUi.unattendedOpen = true) },
+      { label: 'Storage and retention…', icon: 'gear', disabled: !usage.status, title: usage.status ? `${formatBytes(usage.status.disk_bytes)}, kept ${plural(usage.status.retention_days, 'day')}` : undefined, action: () => (usageUi.configOpen = true) },
+      { separator: true },
+    ] as MenuItem[] : []),
+    ...(view === 'overview' && canView ? [{ label: 'Refresh limits only', icon: 'refresh', disabled: limits.loading, action: () => void limits.refresh() }] as MenuItem[] : []),
     ...(canView ? [{ label: 'Customize view', icon: 'sliders', children: customizeViewItems(customization) }] : []),
     { label: 'Refresh every minute', checked: usage.autoRefresh, action: () => usage.setAutoRefresh(!usage.autoRefresh) },
-    ...(admin ? [{ label: 'Budgets…', icon: 'edit', disabled: !usage.budgets, action: () => (usageUi.budgetsOpen = true) }, { label: 'Storage and retention…', icon: 'gear', disabled: !usage.status, action: () => (usageUi.configOpen = true) }] : []),
   ];
 
   const isPageActive = usePageActive();
@@ -286,9 +298,6 @@
       return release;
     });
   });
-  $effect(() => {
-    if (usage.status && !chPath) chPath = usage.status.binary ?? '';
-  });
 
   const crumbs = $derived(view === 'overview' ? [] : [{ label: 'Usage', onclick: () => void selectView('overview') }]);
   const title = $derived(view === 'report' ? 'Report' : view === 'otto' ? 'Diagnostics' : 'Usage');
@@ -301,56 +310,51 @@
         <button aria-pressed={(settledScope?.days ?? usage.days) === w.days} title="Last {w.days} days" onclick={() => usage.setDays(w.days)}>{w.label}</button>
       {/each}
     </div>
+    {#if !reportView}
+      <div class="segmented" role="group" aria-label="Chart shows">
+        <button aria-pressed={usageUi.chartMetric === 'tokens'} onclick={() => (usageUi.chartMetric = 'tokens')}>Tokens</button>
+        <button aria-pressed={usageUi.chartMetric === 'cost'} onclick={() => (usageUi.chartMetric = 'cost')}>Est. cost</button>
+      </div>
+    {/if}
+    {#if canChangeScope}
+      <QuietSelect label="Session scope" title="All sessions on this Mac also counts provider activity that Otto could not match to a session."
+        value={shownOttoOnly ? 'otto' : 'all'} disabled={busy} onchange={changeScope}>
+        <option value="otto">Otto sessions only</option>
+        <option value="all">All sessions on this Mac</option>
+      </QuietSelect>
+    {:else}
+      <span class="own">Your sessions only</span>
+    {/if}
   </div>
 {/snippet}
 
 <div class="usage">
   <PageHeader {title} {crumbs} {subtitle} tabs={showScope || opening ? usageTabs : undefined} tabsPlacement="inline" more={view === 'otto' ? undefined : moreItems}>
     {#snippet actions()}
-      {#if showScope && pinned.includes('refresh')}
-        <button class="icon-btn" onclick={refreshUsage} disabled={refreshing} title={refreshing ? 'Refreshing…' : 'Refresh'} aria-label="Refresh" data-icon="refresh" data-label="Refresh" data-overflow="1">
-          <Icon name="refresh" size={14} />
-        </button>
+      {#if showScope}
+        <!-- Kept together: when the numbers were read, and reading them again. -->
+        <div class="fresh" data-keep>
+          {#if scopeStatus && (!failure || busy)}
+            <span data-testid="usage-scope-status" use:announceShown={scopeStatus}>{scopeMismatch ? `${settledScopeLabel} · ` : ''}{scopeStatus}</span>
+          {:else if !reportView && limits.loading}<span use:announceShown={'Refreshing limits'}>Refreshing limits…</span>
+          {:else if !reportView && limits.error}<span>Limits stale</span>{/if}
+          {#if updatedAt && !(busy && scopeStatus)}
+            <span data-testid="usage-refreshed" title={usage.autoRefresh ? 'Refreshes every minute while visible' : 'Automatic refresh is paused'}>{usage.summaryError ? 'Last updated' : 'Updated'} {updatedAt}{usage.autoRefresh ? '' : ' · Paused'}</span>
+          {/if}
+          {#if pinned.includes('refresh')}
+            <button class="icon-btn" onclick={refreshUsage} disabled={refreshing} title={refreshing ? 'Refreshing…' : 'Refresh'} aria-label="Refresh" data-icon="refresh" data-label="Refresh">
+              <Icon name="refresh" size={14} />
+            </button>
+          {/if}
+        </div>
       {/if}
       {#if showScope && view === 'overview' && pinned.includes('export')}
-          <button class="btn small" disabled={shownDisabled} onclick={exportShown} title={settledScopeLabel ? `Save what “Where it went” shows (${settledScopeLabel}) as CSV` : 'Save what “Where it went” shows as CSV'} data-icon="download" data-label="Export" data-testid="usage-export" data-keep>
+          <button class="btn small" disabled={shownDisabled} onclick={exportShown} title={settledScopeLabel ? `Save what “Where it went” shows (${settledScopeLabel}) as CSV` : 'Save what “Where it went” shows as CSV'} data-icon="download" data-label="Export" data-testid="usage-export-header" data-overflow="1">
             <Icon name="download" size={12} /> Export
           </button>
       {/if}
     {/snippet}
   </PageHeader>
-
-  {#if opening}
-    <div class="reading"><Skeleton rows={1} height={22} announce={false} /></div>
-  {:else if showScope && settledScope && (!reportView || scopeStatus)}
-    <div class="reading" class:issue={!!failure && !busy} data-testid="usage-export-summary">
-      {#if !reportView && (usage.summary?.total_events || usage.summary?.total_tokens)}
-        <div class="segmented metric" role="group" aria-label="Chart shows">
-          <button aria-pressed={usageUi.chartMetric === 'tokens'} onclick={() => (usageUi.chartMetric = 'tokens')}>Tokens</button>
-          <button aria-pressed={usageUi.chartMetric === 'cost'} onclick={() => (usageUi.chartMetric = 'cost')}>Est. cost</button>
-        </div>
-      {/if}
-      {#if !reportView && !failure}
-        <button class="btn small report-link" onclick={() => void selectView('report')}><Icon name="listBullet" size={13} /> Report</button>
-      {/if}
-      <div class="context">
-        <span class="group" title={grouping}>{reportView ? 'Report' : grouping ? `Grouped by ${grouping.charAt(0).toLowerCase()}${grouping.slice(1)}` : 'Overview'}</span>
-        {#if (!failure || busy) && (scopeStatus || reportView || limits.loading || limits.error)}
-          <div class="scope-status" data-testid={scopeStatus ? 'usage-scope-status' : undefined}>
-            <span>{settledScopeLabel}</span>
-            {#if scopeStatus}<span use:announceShown={scopeStatus}>{' · '}{scopeStatus}</span>
-            {:else if !reportView && limits.loading}<span use:announceShown={'Refreshing limits'}>{' · '}Refreshing limits…</span>
-            {:else if !reportView && limits.error}<span>{' · '}Limits stale</span>{/if}
-          </div>
-        {/if}
-      </div>
-      {#if failure && !busy}
-        <div class="scope-alert" title={failure} data-testid="usage-scope-status">
-          <LoadState variant="compact" what="usage" errorTitle={`Showing ${settledScopeLabel}`} error={scopeStatus} empty onretry={retryScope} />
-        </div>
-      {/if}
-    </div>
-  {/if}
 
   <PageBody onrefresh={showScope ? refreshUsage : undefined}>
     {#if view === 'otto' && admin}
@@ -394,13 +398,20 @@
         {/await}
       {/key}
     {:else}
-      <!-- Remaining shows whatever the engine's state: limits come from the CLIs'
+      <!-- What’s left shows whatever the engine's state: limits come from the CLIs'
            own files, not from ClickHouse. -->
-      <UsageOverview bind:this={overview} {admin} ondiagnostics={() => void selectView('otto')} gate={showScope ? undefined : gate} />
+      <UsageOverview bind:this={overview} {admin} {canChangeScope} gate={showScope ? undefined : gate} />
     {/if}
     {/if}
   </PageBody>
+  {#if showScope && settledScope && failure && !busy}
+    <!-- Under the page, so the numbers it speaks about do not move. -->
+    <div class="scope-alert" title={failure} data-testid="usage-scope-status">
+      <LoadState variant="compact" what="usage" errorTitle={`Showing ${settledScopeLabel}`} error={scopeStatus} empty onretry={retryScope} />
+    </div>
+  {/if}
 </div>
+{#if admin && sheetOpen}<LazyMount lazy={UsageDialogs} what="this window" quiet onerror={closeSheets} />{/if}
 
 {#snippet gate()}
       {#if !usage.status}
@@ -412,28 +423,7 @@
       {:else if !usage.status.available && !admin}
         <EmptyState variant="page" icon="chart" title="Usage tracking isn’t set up" body="Otto records token usage once the root account sets up usage tracking." />
       {:else if !usage.status.available}
-        <!-- Engine not installed: the page's one CTA installs it; pointing at an
-             existing binary is the quiet secondary path. -->
-        <EmptyState
-          variant="page"
-          icon="chart"
-          title="Set up usage tracking"
-          body="Otto keeps usage history in a local ClickHouse server on this Mac. Install it once and Otto manages it from then on."
-          actionLabel={usage.installing ? 'Installing…' : 'Install ClickHouse'}
-          actionIcon="download"
-          onaction={() => { if (!usage.installing) void usage.install(); }}
-        >
-          <div class="install-alt">
-            <label for="ch-path">Or use a ClickHouse binary you already have</label>
-            <div class="path-input">
-              <PathField bind:value={chPath} files><input dir="ltr" id="ch-path" class="input mono" placeholder="/usr/local/bin/clickhouse" bind:value={chPath} spellcheck="false" /></PathField>
-              <button class="btn" disabled={usage.saving || chPath.trim() === ''} title={chPath.trim() === '' ? 'Enter the path to a clickhouse binary first' : 'Use this binary'} onclick={() => usage.saveConfig({ enabled: true, clickhouse_path: chPath.trim() })}>
-                {usage.saving ? 'Saving…' : 'Use binary'}
-              </button>
-            </div>
-            {#if usage.status?.binary}<span class="dim small">Detected: <span class="mono">{usage.status.binary}</span></span>{/if}
-          </div>
-        </EmptyState>
+        <LazyMount lazy={UsageSetup} what="the usage setup" />
       {/if}
 {/snippet}
 
@@ -446,57 +436,31 @@
     flex-direction: column;
     overflow: hidden;
   }
-  .usage :global(.page-header-bar) { --ph-h: 46px; background: var(--surface); }
-  .usage :global(.ph-title) { font-size: var(--fs-xl); font-weight: 600; }
-  .usage :global(.segmented > button[aria-pressed='true']) {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-    box-shadow: none;
-  }
   .usage-window {
     display: flex;
     align-items: center;
     gap: var(--sp-4);
   }
+  @media (max-width: 640px) { .usage-window { flex-wrap: wrap; } }
+  .own, .fresh { font-size: var(--fs-s); color: var(--text-dim); white-space: nowrap; }
+  .fresh { display: inline-flex; align-items: center; gap: var(--sp-4); min-inline-size: 0; }
+  .fresh > span { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
+  .fresh > button { flex-shrink: 0; }
   @media (pointer: coarse) {
     .usage-window .segmented > button {
       min-inline-size: 44px;
       min-block-size: 44px;
     }
   }
-  .reading {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-3);
-    padding-inline: var(--sp-6);
-    min-block-size: 48px;
+  .scope-alert {
     flex-shrink: 0;
+    padding: var(--sp-3) var(--sp-6);
     background: var(--surface);
-    border-block-end: 1px solid var(--separator);
-    font-size: var(--fs-s);
-    color: var(--text-dim);
+    border-block-start: 1px solid var(--separator);
   }
-  .context { display: flex; margin-inline-start: auto; min-inline-size: 0; gap: var(--sp-4); align-items: baseline; }
-  .metric { flex-shrink: 0; }
-  .group { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .scope-status { flex-shrink: 0; color: var(--text); font-weight: 500; }
-  .scope-alert { min-inline-size: 0; }
   .scope-alert :global(.ls-compact) { flex-direction: row; align-items: center; padding: 0; }
   .scope-alert :global(.ls-compact-text) { color: var(--text); }
   .scope-alert :global(.ls-detail) { color: var(--warning); }
-  @media (max-width: 640px) {
-    .reading { padding-inline: var(--sp-4); min-block-size: 54px; }
-    .report-link, .reading.issue .metric { display: none; }
-    .reading.issue .context { margin-inline-start: 0; flex: 1; }
-    .reading.issue .group { overflow-wrap: anywhere; white-space: normal; }
-    .scope-alert { max-inline-size: 62%; }
-    .context { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-1); }
-    .scope-status { overflow-wrap: anywhere; }
-  }
-  @media (pointer: coarse) {
-    .metric button { min-block-size: 44px; }
-  }
   /* Live WS budget banner — top of the page body. */
   .budget-banner {
     display: flex;
@@ -504,7 +468,7 @@
     gap: var(--sp-4);
     padding-block: var(--sp-3);
     padding-inline: var(--sp-5) var(--sp-4);
-    margin: 0 auto var(--sp-6);
+    margin: 0 0 var(--sp-6);
     max-inline-size: var(--read-col);
     border-radius: var(--radius-s);
     background: var(--danger-soft);
@@ -526,38 +490,5 @@
   .budget-banner span {
     flex: 1;
     min-width: 0;
-  }
-  /* Not-installed page: the secondary "use an existing binary" path under the
-     EmptyState's one CTA. */
-  .install-alt {
-    width: min(460px, 100%);
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-3);
-    text-align: start;
-    margin-top: var(--sp-5);
-    padding-top: var(--sp-6);
-    border-top: 1px solid var(--separator);
-  }
-  .install-alt label {
-    font-size: var(--fs-s);
-    color: var(--text-dim);
-  }
-  .path-input {
-    display: flex;
-    gap: var(--sp-4);
-  }
-  .path-input > :global(:first-child) {
-    flex: 1;
-    min-width: 0;
-  }
-  .mono {
-    font-family: var(--font-mono);
-  }
-  .dim {
-    color: var(--text-dim);
-  }
-  .small {
-    font-size: var(--fs-s);
   }
 </style>

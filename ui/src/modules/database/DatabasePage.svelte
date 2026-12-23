@@ -33,6 +33,7 @@
   import { editorBar } from './workbenchBar.svelte';
   import { comparePin, toggleCompare } from './comparePin.svelte';
   import { closeDbWithGuard } from '../../lib/database/conn-close';
+  import ConnectionsSwitch from '../../lib/database/ConnectionsSwitch.svelte';
   import { connectionState, followTabs, isProdConn, isGuardedConn, envBadge, type EnvGuarded } from './workbenchTargets';
   import { databaseName, hostOf } from '../../lib/database/connectionTarget';
   import { targetLabels } from './targetLabels';
@@ -218,8 +219,6 @@
   function clusterMenu(e: MouseEvent, cl: BrokerCluster): void {
     ctxMenu.show(e, [
       { label: cl.name, disabled: true, hint: 'Kafka' },
-      { label: 'Open in Message Brokers page', icon: 'split', action: () => openClusterStandalone(cl) },
-      { separator: true },
       { label: 'Edit', icon: 'edit', action: () => editCluster(cl) },
       { label: 'Remove…', icon: 'trash', danger: true, action: () => void deleteCluster(cl) },
       { separator: true },
@@ -267,15 +266,9 @@
     brokers.select(cl.id);
     database.focusKafka(cl.id);
   }
-  // Escape hatch: open the cluster in the standalone Message Brokers page.
-  function openClusterStandalone(cl: BrokerCluster): void {
-    brokers.select(cl.id);
-    router.go('brokers');
-  }
   async function deleteCluster(cl: BrokerCluster): Promise<void> {
     if (
-      // Same verb + consequence as the Message Brokers page and ClusterViewer's
-      // "Remove" button, which lands here.
+      // ClusterViewer's "Remove" button lands here too.
       !(await confirmer.ask(
         `Remove cluster “${cl.name}”? Its saved settings and Keychain secrets are removed from Otto; topics on the broker are not touched.`,
         { title: 'Remove cluster', confirmLabel: 'Remove', danger: true },
@@ -284,6 +277,7 @@
       return;
     try {
       await brokers.remove(cl.id);
+      toasts.success('Cluster removed');
     } catch (e) {
       toastError('Couldn’t remove', e);
     }
@@ -403,7 +397,9 @@
     const other = database.otherConnections.find((c) => c.id === id);
     if (other) return openTerminal(other);
     const cl = brokers.clusters.find((c) => c.id === id) ?? (ws.currentId ? (await brokers.load(ws.currentId, { withSections: false }), brokers.clusters.find((c) => c.id === id)) : undefined);
-    if (cl && latest()) openCluster(cl);
+    if (!latest()) return;
+    if (cl) { connectionList.stampOpened(id); openCluster(cl); }
+    else if (id === deepId && !database.connectionsError && !brokers.loadError) toasts.info('Connection unavailable', 'It may have been removed, or it belongs to another workspace.');
   }
   // Open connections as top-level tabs (Workbench-style), resolved to their
   // Connection records for name + engine glyph.
@@ -495,9 +491,7 @@
 <PageHeader titleContent={viewport.isMobile && database.selectedConn && !database.activePane ? scopeTitle : undefined} title={workbenchTitle} more={headerMenu} tabs={viewport.isDesktop && database.selectedConn && database.activePane === null ? viewTabs : undefined}>
   {#snippet leading()}
     {#if viewport.isDesktop}
-      <button class="icon-btn" onclick={showConnections} aria-label="All connections" title="All connections">
-        <Icon name="chevronLeft" size={16} />
-      </button>
+      <ConnectionsSwitch active="open" count={allWorkbenchTabs.length} drafts={draftIds.size} />
     {/if}
   {/snippet}
   {#snippet badge()}
@@ -645,8 +639,8 @@
             onmenu={e => sshMenu(e, s)} onclose={() => void sshTabs.close(s.connId)} />
         {/each}
       </div>
-      <button class="btn ghost switcher" aria-label="Open {allWorkbenchTabs.length}, search open sessions" title="Search open sessions" aria-haspopup="dialog" onclick={() => sessionsOpen = true}>
-        <Icon name="search" size={14} /> Open {allWorkbenchTabs.length}
+      <button class="icon-btn switcher" aria-label="Open {allWorkbenchTabs.length}, search open sessions" title="Search open sessions" aria-haspopup="dialog" onclick={() => sessionsOpen = true}>
+        <Icon name="search" size={14} />
       </button>
       </div>
       {/if}
@@ -654,7 +648,7 @@
         {#if activeCluster}
           <LazyMount lazy={ClusterViewerLazy} what="the Kafka cluster viewer" props={{ cluster: activeCluster, embedded: true, onEdit: editCluster, onRemove: (c: BrokerCluster) => void deleteCluster(c) }} />
         {:else}
-          <EmptyState icon="box" title="Cluster closed" body="This Kafka cluster tab is no longer open." />
+          <EmptyState icon="box" title={brokers.goneNotice ? 'Cluster deleted' : 'Cluster closed'} body={brokers.goneNotice ? 'The cluster you had open was deleted on another device.' : 'This Kafka cluster tab is no longer open.'} />
         {/if}
       {:else if database.activePane?.kind === 'ssh'}
         {#if activeSsh}
@@ -873,7 +867,7 @@
     align-items: center;
   }
   .tab-bar { display: flex; align-items: center; border-block-end: 1px solid var(--border); }
-  .switcher { flex: none; margin-inline: var(--sp-3); font-size: var(--fs-s); }
+  .switcher { flex: none; margin-inline: var(--sp-3); }
   .conn-tabs {
     flex: 1;
     min-width: 0;

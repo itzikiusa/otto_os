@@ -16,9 +16,10 @@
   import { readTasks } from '../../lib/workspaceTasks';
   import { lightMode, lightRouteAllowed } from '../../lib/lightMode.svelte';
   import { announceShown } from '../../lib/announce.svelte';
-  import Icon from '../../lib/components/Icon.svelte';
-  import InboxRow from '../../lib/components/InboxRow.svelte';
+  import Icon, { type IconName } from '../../lib/components/Icon.svelte';
   import ActionReceipts from './ActionReceipts.svelte';
+  import HomeFold from './HomeFold.svelte';
+  import HomeRow from './HomeRow.svelte';
   import WorkUpdates from './WorkUpdates.svelte';
   import SnoozedWork from './SnoozedWork.svelte';
   import { today } from './today.svelte';
@@ -45,6 +46,9 @@
     return recentRows(history, tasks?.tasks ?? [], designs, ended);
   });
   const expanded = $derived(!!today.expanded.recent);
+  const ICONS: Record<string, IconName> = { agents: 'terminal', threads: 'threads', api: 'send', ci: 'pipeline', git: 'pr', ide: 'file', database: 'db', product: 'ticket', connection: 'plug', design: 'designHall' };
+  const iconOf = (row: RecentRow): IconName => ICONS[row.link?.kind ?? row.kind] ?? 'clock';
+  const ago = (at: number): string => at > 1 && Number.isFinite(at) && Math.abs(at) <= 8.64e15 ? `, ${rel(new Date(at).toISOString(), { long: true })}` : '';
   const inactive = 'Select the original database connection to reopen this query.';
   function disabled(row: RecentRow) {
     const kind = row.link?.kind ?? row.kind;
@@ -141,62 +145,53 @@
 </script>
 
 <WorkUpdates />
-<SnoozedWork />
+<div class="folds">
 {#if rows.length || error}
-  <section bind:this={area} data-card="recent" aria-labelledby="today-recent">
-    <div class="recent-head">
-      <h3 id="today-recent">Recent <span>{rows.length}</span></h3>
-      {#if resume}
-        <button class="btn small resume" disabled={!!busy} title={resume.title} onclick={() => open(resume)}>
-          <Icon name="play" size={12} /><span class="ellipsis">Continue {resume.task || resume.title}</span>
-        </button>
-      {/if}
-      <button class="icon-btn" title="Manage recent history" aria-label="Manage recent history" aria-haspopup="menu"
-        disabled={!!busy} onclick={clearMenu}><Icon name="more" size={16} /></button>
-    </div>
-    <div class="recent-card">
+  <div bind:this={area}>
+    <HomeFold title="Recent ({rows.length})" card="recent" open={!!today.expanded.recentOpen || !!error} ontoggle={(open) => (today.expanded.recentOpen = open)}>
+      {#snippet end()}
+        {#if resume}
+          <button type="button" class="btn small ghost resume" disabled={!!busy} title={resume.title} onclick={() => open(resume)}>
+            <Icon name="play" size={12} /><span class="ellipsis">Continue {resume.task || resume.title}</span>
+          </button>
+        {/if}
+        <button type="button" class="icon-btn" title="Manage recent history" aria-label="Manage recent history" aria-haspopup="menu"
+          disabled={!!busy} onclick={clearMenu}><Icon name="more" size={16} /></button>
+      {/snippet}
       {#if error}<p use:announceShown={error}>{error}</p>{/if}
       {#each rows.slice(0, expanded ? undefined : 5) as row (row.id)}
         {@const reason = disabled(row)}
         {@const label = reason && reason !== inactive ? 'Unavailable ' + row.kindName.toLowerCase() : row.title}
         <div class="recent-line">
           {#if reason}
-            <div class="blocked"><strong dir="auto">{label}</strong><div>{reason}</div></div>
+            <HomeRow bare icon={iconOf(row)} title={label} detail={reason} />
           {:else}
-            <div class="recent-item">
-              <InboxRow title={row.title} time={row.at > 1 && Number.isFinite(row.at) && Math.abs(row.at) <= 8.64e15 ? rel(new Date(row.at).toISOString()) : ''} tip={row.title}
-                onPage testid="home-row-{row.id}" state="recent" onclick={() => open(row)}>
-                {#snippet context()}<span class="ellipsis">{row.kindName}</span>{/snippet}
-                {#snippet line3()}<span class="ellipsis" title={row.detail}>{busy === row.id ? 'Checking access…' : row.detail}</span>{/snippet}
-              </InboxRow>
-            </div>
+            <HomeRow bare icon={iconOf(row)} title={row.title} detail={busy === row.id ? 'Checking access…' : `${row.kindName}, ${row.detail}`} when={busy === row.id ? '' : ago(row.at)}
+              testid="home-row-{row.id}" state="recent" onclick={() => open(row)} />
           {/if}
-          <button class="icon-btn" title="Remove from Recent" aria-label={'Remove ' + label + ' from Recent'}
-            disabled={!!busy} onclick={() => refresh(removeRecent(scope, row.ids, row.keys, row.at))}><Icon name="x" size={13} /></button>
+          <button type="button" class="icon-btn" title="Remove from Recent" aria-label={'Remove ' + label + ' from Recent'}
+            disabled={!!busy} onclick={() => refresh(removeRecent(scope, row.ids, row.keys, row.at))}><Icon name="x" size={14} /></button>
         </div>
       {/each}
       {#if rows.length > 5}
-        <button class="btn small ghost" aria-expanded={expanded} onclick={() => today.expanded.recent = !expanded}>
+        <button type="button" class="more" aria-expanded={expanded} onclick={() => today.expanded.recent = !expanded}>
           {expanded ? 'Show less' : rows.length - 5 + ' more'}
         </button>
       {/if}
-    </div>
-  </section>
+    </HomeFold>
+  </div>
 {/if}
-
 <ActionReceipts />
+<SnoozedWork />
+</div>
 
 <style>
-  .recent-head, .recent-line { display: flex; align-items: center; gap: var(--sp-3); }
-  .recent-head { margin-block-end: var(--sp-3); }
-  h3 { margin: 0; margin-inline-end: auto; font-size: var(--fs-m); font-weight: 600; color: var(--text); white-space: nowrap; }
-  h3 span { margin-inline-start: var(--sp-3); font-weight: 500; }
-  .resume { min-width: 0; max-width: 60%; }
-  .recent-card { padding: var(--sp-2); background: var(--surface); box-shadow: var(--shadow-card); border: 1px solid var(--border); border-radius: var(--radius-l); }
-  .recent-item, .blocked { flex: 1; min-width: 0; }
-  .blocked, p { overflow-wrap: anywhere; padding: var(--sp-3); color: var(--text-dim); font-size: var(--fs-s); }
-  p { color: var(--danger); }
+  .folds { margin-block-start: var(--sp-8); }
+  .recent-line { display: flex; align-items: center; gap: var(--sp-3); border-block-end: 1px solid var(--border); }
+  .resume { min-inline-size: 0; }
+  p { margin: 0; padding-block: var(--sp-3); overflow-wrap: anywhere; color: var(--danger); font-size: var(--fs-s); }
+  .more { padding: var(--sp-4) 0; border: 0; background: none; color: var(--accent-text); font: inherit; font-size: var(--fs-s); cursor: pointer; }
   @media (max-width: 640px), (pointer: coarse) {
-    .recent-line button, .recent-head button { min-block-size: 44px; min-inline-size: 44px; }
+    button { min-block-size: 44px; }
   }
 </style>
