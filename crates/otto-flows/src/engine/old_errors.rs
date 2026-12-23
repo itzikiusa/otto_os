@@ -46,19 +46,108 @@ fn passes(line: &str) -> bool {
         || line.ends_with(" ... ignored")
 }
 
-/// Where the error is moves with the lines around it, and times differ.
+/// A number before one of these counts something, unless it names it
+/// (`case 2 failed`): then it follows a word that is not in `COUNTING`.
+const COUNTED: &[&str] = &[
+    "issue", "problem", "error", "warning", "failure", "failed", "passed", "skipped", "ignored",
+    "test", "file", "total",
+];
+const COUNTING: &[&str] = &["found", "in", "with", "ran", "and", "of", "are", "total"];
+/// A number before one of these is how long something took.
+const TIMED: &[&str] = &[
+    "ns", "us", "µs", "ms", "s", "sec", "second", "m", "min", "minute",
+];
+/// A number after one of these says where, not what.
+const PLACED: &[&str] = &["line", "lines", "column", "col", "goroutine", "pid"];
+
+/// `line` without where the error is and how long things took: both change
+/// with the lines around it. A number in a name, a path or an error code
+/// stays, so that `Test2` is not taken for `Test1`.
 fn words(line: &str) -> String {
-    let mut text = String::with_capacity(line.len());
-    let mut rest = line.chars().peekable();
-    let mut number = false;
-    while let Some(c) = rest.next() {
-        let decimal = number && c == '.' && rest.peek().is_some_and(|next| next.is_ascii_digit());
-        number = c.is_ascii_digit() || decimal;
-        if !number {
-            text.push(c);
+    let bare = |w: &str| -> String {
+        w.trim_matches(|c: char| !(c.is_alphanumeric() || c == '%'))
+            .to_lowercase()
+    };
+    let all: Vec<&str> = line.split_whitespace().collect();
+    let kept = all.iter().enumerate().filter_map(|(i, word)| {
+        let core = bare(word);
+        let next = all.get(i + 1).copied().unwrap_or_default();
+        let after = bare(next);
+        let is = |list: &[&str]| {
+            list.contains(&after.as_str())
+                || (after.strip_suffix('s')).is_some_and(|one| list.contains(&one))
+        };
+        let counting = i == 0
+            || all[i - 1].ends_with(|c: char| c.is_ascii_punctuation())
+            || word.starts_with('(')
+            || COUNTING.contains(&bare(all[i - 1]).as_str());
+        let counted = is(TIMED) || (counting && is(COUNTED));
+        let placed = i > 0 && PLACED.contains(&bare(all[i - 1]).as_str());
+        let numeric = |w: &str| {
+            w.starts_with(|c: char| c.is_ascii_digit())
+                && w.chars().all(|c| c.is_ascii_digit() || c == '.')
+        };
+        let number = numeric(&core);
+        let unit =
+            i > 0 && TIMED.contains(&core.trim_end_matches('s')) && numeric(&bare(all[i - 1]));
+        let drop = (number && (counted || placed || (i == 0 && next.starts_with('|'))))
+            || (core.ends_with('%') && core.starts_with(|c: char| c.is_ascii_digit()))
+            // An address, not an error code.
+            || (core.starts_with("0x") && (word.starts_with('+') || core.len() > 10))
+            || unit
+            || place(&core)
+            || took(&core);
+        (!drop).then(|| positionless(word))
+    });
+    kept.collect::<Vec<_>>().join(" ")
+}
+
+/// `12:5`, `10:30:01`.
+fn place(word: &str) -> bool {
+    word.contains(':')
+        && word
+            .split(':')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `0.3s`, `1m2.5s`.
+fn took(word: &str) -> bool {
+    let mut rest = word;
+    while !rest.is_empty() {
+        let unit = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if unit.len() == rest.len() {
+            return false;
         }
+        let Some(end) =
+            (["ns", "µs", "us", "ms", "s", "m", "h"].iter()).find_map(|u| unit.strip_prefix(u))
+        else {
+            return false;
+        };
+        rest = end;
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    !word.is_empty()
+}
+
+/// `a/b.go:12:5:` and `a/b.ts(12,5):` without the numbers; a temporary
+/// folder's name without its digits, which are new each time.
+fn positionless(word: &str) -> String {
+    if ["/tmp/", "/var/folders/", "go-build"]
+        .iter()
+        .any(|t| word.contains(t))
+    {
+        return word.chars().filter(|c| !c.is_ascii_digit()).collect();
+    }
+    let Some((path, rest)) = word.split_once([':', '(']) else {
+        return word.to_string();
+    };
+    if !(path.contains('.') || path.ends_with("file"))
+        || !rest.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return word.to_string();
+    }
+    let rest =
+        rest.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ':' | ',' | ')'));
+    format!("{path}:{rest}")
 }
 
 /// The file an error line points at: `a/b.go:12:5` or `a/b.ts(12,5)`.
@@ -292,6 +381,51 @@ mod tests {
         assert_eq!(more.new, ["a/b.go:30:2: unused x"]);
         let other = compare(&failed("c.go:1:1: shadowed\n1 issues in 1s"), &base).unwrap();
         assert_eq!(other.new, ["c.go:1:1: shadowed"]);
+    }
+
+    #[test]
+    fn a_number_in_a_name_is_not_a_position() {
+        let new = |before: &str, now: &str| compare(&failed(now), &failed(before)).unwrap().new;
+        for (before, now) in [
+            (
+                "--- FAIL: TestMigrate1 (0.00s)",
+                "--- FAIL: TestMigrate2 (0.00s)",
+            ),
+            ("a_v1.go:3:1: unused x", "a_v2.go:3:1: unused x"),
+            ("a.ts(3,1): error TS2322: no", "a.ts(3,1): error TS2345: no"),
+            ("test case 1 failed", "test case 2 failed"),
+            ("error 0x80070005", "error 0x80070006"),
+            ("FAIL pkg/v1 0.1s", "FAIL pkg/v2 0.1s"),
+        ] {
+            assert_eq!(new(before, now), [now], "{before}");
+        }
+        for (before, now) in [
+            (
+                "a.ts(3,1): error TS2322: no",
+                "a.ts(30,12): error TS2322: no",
+            ),
+            ("a.go:3:1:unused x", "a.go:4:1:unused x"),
+            ("  3:1  error  no-undef", "  14:22  error  no-undef"),
+            ("--> src/a.rs:3:1", "--> src/a.rs:14:9"),
+            ("12 | let x = 1;", "113 | let x = 1;"),
+            ("File \"a.py\", line 3, in f", "File \"a.py\", line 9, in f"),
+            ("--- FAIL: TestA (0.01s)", "--- FAIL: TestA (1m2.5s)"),
+            ("Tests: 2 failed, 3 passed", "Tests: 1 failed, 5 passed"),
+            ("found 3 errors in 2 files", "found 2 errors in 1 files"),
+            ("finished in 12 ms", "finished in 3.5 seconds"),
+            (
+                "coverage: 81.2% of statements",
+                "coverage: 82% of statements",
+            ),
+            ("goroutine 7 [running]:", "goroutine 31 [running]:"),
+            ("a.go:3 +0x1d4", "a.go:3 +0x2f"),
+            (
+                "/tmp/go-build123/b001/x.test",
+                "/tmp/go-build77/b001/x.test",
+            ),
+        ] {
+            assert_eq!(new(before, now), [""; 0], "{now}");
+        }
     }
 
     #[test]
