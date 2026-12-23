@@ -566,6 +566,7 @@ impl Stage<'_> {
             quiet,
             tail: String::new(),
             pid,
+            shell: false,
             alive: false,
             spare: self.spare(agent),
             other: true,
@@ -582,6 +583,7 @@ impl Stage<'_> {
                     kind: WaitKind::Tool,
                     // The daemon asks the database server itself.
                     alive: (work.tool.as_deref()).is_some_and(|t| t.ends_with("otto_db_query")),
+                    shell: work.tool.is_none(),
                     what,
                     elapsed,
                     quiet: quiet.min(elapsed),

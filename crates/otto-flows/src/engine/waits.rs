@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use super::agents::Call;
 use super::check_runner::{Ran, Watched, short_hash};
 use super::permission::only_object;
-use super::signs::{self, Tree};
+use super::signs::{self, Place, Tree};
 use super::{RepoCheckpoint, Stage};
 use crate::token_opt::clip;
 use crate::types::*;
@@ -80,12 +80,23 @@ pub(super) struct Sight {
     pub(super) quiet: Duration,
     pub(super) tail: String,
     pub(super) pid: Option<u32>,
+    /// `what` is a shell command an agent runs.
+    pub(super) shell: bool,
     /// Its server answers for it (a database query Otto itself runs).
     pub(super) alive: bool,
     /// Whether the run can go on without it.
     pub(super) spare: bool,
     /// Whether another command may run in its place.
     pub(super) other: bool,
+}
+
+impl Sight {
+    fn place(&self, pid: u32) -> Place<'_> {
+        match self.kind {
+            WaitKind::Command => Place::At(pid),
+            _ => Place::Below(pid, self.shell.then_some(&self.what)),
+        }
+    }
 }
 
 pub(super) type Look<'a> = Box<dyn Fn() -> BoxFuture<'a, Option<Sight>> + Send + Sync + 'a>;
@@ -294,7 +305,7 @@ impl Stage<'_> {
                 }
                 WaitWord::Wait | WaitWord::Look => {
                     let more = match sight.pid {
-                        Some(pid) => signs::closer(pid, sight.kind != WaitKind::Command).await,
+                        Some(pid) => signs::closer(sight.place(pid)).await,
                         None => "Its processes are not known here.".into(),
                     };
                     self.ask(held, &sight, still, agent, pace, &more).await?;
@@ -352,7 +363,7 @@ impl Stage<'_> {
             && sight.quiet >= quiet / 4
             && (held.sampled.as_ref()).is_none_or(|(at, _)| at.elapsed() >= quiet / 8)
         {
-            let now = signs::tree(pid, sight.kind != WaitKind::Command).await;
+            let now = signs::tree(sight.place(pid)).await;
             let moved = match &held.sampled {
                 Some((at, before)) => now.moved(before, at.elapsed()),
                 None => false,
@@ -504,7 +515,7 @@ impl Stage<'_> {
                 format!("no output and no CPU for {}", span(still))
             }
             () => {
-                let cpu = held.sampled.as_ref().map(|(_, tree)| tree.cpu.as_secs());
+                let cpu = held.sampled.as_ref().map(|(_, tree)| tree.cpu().as_secs());
                 let cpu = cpu.map_or(String::new(), |c| format!(", CPU time so far {c} s"));
                 format!("it works: last output {} ago{cpu}", span(sight.quiet))
             }
@@ -732,6 +743,7 @@ impl Watched for Stage<'_> {
                     quiet: beat.heard.unwrap_or(started).elapsed(),
                     tail: beat.tail,
                     pid: beat.pid,
+                    shell: false,
                     alive: false,
                     spare: true,
                     other,
