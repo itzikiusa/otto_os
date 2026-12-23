@@ -1288,8 +1288,12 @@ impl FlowsService {
                             restore_answered_tasks(snap);
                         }
                         // A plan change can send a review's open fix to Build: the
-                        // review makes it again.
-                        if snap.run.config.steps[index].kind == StepKind::Implement {
+                        // review makes it again. A fix it is building now goes on.
+                        let mut rows = snap.steps.iter().zip(&snap.run.config.steps);
+                        let fixing = rows.any(|(row, spec)| {
+                            spec.kind == StepKind::FixLoop && row.status == StepStatus::Running
+                        });
+                        if snap.run.config.steps[index].kind == StepKind::Implement && !fixing {
                             for task in (snap.tasks.iter_mut()).filter(|t| {
                                 !matches!(t.status, TaskStatus::Done | TaskStatus::Skipped)
                             }) {

@@ -1717,8 +1717,10 @@ impl Stage<'_> {
             // A review there refused what this attempt left on the branch: it is
             // over, and what was asked for since needs a new worker.
             let reviewed = key.replacen("task-", "review-", 1);
-            if (read(&step.id, &reviewed).await?).is_some_and(|v| !v.is_null()) {
-                return Ok(());
+            for review in [format!("{reviewed}-repair"), reviewed] {
+                if (read(&step.id, &review).await?).is_some_and(|v| !v.is_null()) {
+                    return Ok(());
+                }
             }
             // The folder is ready last: a stop on the way carries over again.
             for job in [

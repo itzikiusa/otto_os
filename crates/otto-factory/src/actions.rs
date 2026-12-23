@@ -243,8 +243,11 @@ impl Factory {
             }
             (_, "stop") => {
                 let run = run_of(item)?;
+                // The reason is on the run for everybody. What a person writes
+                // about a command stays with the gate.
+                let reason = note.clone().filter(|_| gate.kind != GateKind::Permission);
                 flows
-                    .control(run, control_req(ControlAction::Cancel, note.clone()))
+                    .control(run, control_req(ControlAction::Cancel, reason))
                     .await?;
             }
             (GateKind::OpenPr, "open_pr") => {

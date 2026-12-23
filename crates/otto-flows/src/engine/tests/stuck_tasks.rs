@@ -213,6 +213,13 @@ async fn a_stuck_task_goes_on_after_the_one_the_lead_adds() {
 /// asks for then is built, not answered with the reply that was rejected.
 #[tokio::test]
 async fn a_rejected_fix_the_lead_edits_is_worked_on_again_in_build() {
+    // The reviewer's verdict can come with its first reply or a repaired one.
+    for forgets in [false, true] {
+        rejected_fix_is_worked_on_again(forgets).await;
+    }
+}
+
+async fn rejected_fix_is_worked_on_again(forgets: bool) {
     let checklist =
         json!([{"title": "a.txt keeps its header", "kind": "inspect", "priority": "high"}]);
     let finding = json!({"lens": "correctness", "severity": "major", "title": "Unsafe write",
@@ -241,7 +248,10 @@ async fn a_rejected_fix_the_lead_edits_is_worked_on_again_in_build() {
         }
         if turn.role == AgentRole::TaskReviewer {
             let ok = turn.prompt.contains("sort it first");
-            let reply = json!({"approved": ok, "summary": "the order is wrong"});
+            let mut reply = json!({"approved": ok, "summary": "the order is wrong"});
+            if forgets && !turn.prompt.contains("VALIDATION CORRECTION") {
+                reply["approved"] = Value::Null;
+            }
             return turn_output(turn, n, reply.to_string());
         }
         reviewer_reply(turn, n, &finding, "reverified").unwrap_or_else(|| (inner.script)(turn, n))
@@ -258,4 +268,73 @@ async fn a_rejected_fix_the_lead_edits_is_worked_on_again_in_build() {
     let last = end.tasks.last().unwrap();
     assert_eq!(last.status, TaskStatus::Done);
     assert_eq!(last.fix_attempts, 2);
+}
+
+/// Skipping a second Build while the review's fix is being made leaves it alone.
+#[tokio::test]
+async fn skipping_a_later_build_does_not_skip_a_running_fix() {
+    let finding = json!({"lens": "correctness", "severity": "major", "title": "Unsafe write",
+        "file_path": "a.txt", "line_start": 1, "claim": "c", "evidence": "a.txt:1"});
+    let mock = MockFlowExecutor::new(move |turn, _| match turn.role {
+        AgentRole::Planner => super::build_review::plan(&["a.txt"]),
+        AgentRole::Implementer | AgentRole::Fixer => {
+            std::fs::write(turn.cwd.join("a.txt"), format!("{:?}\n", turn.role)).unwrap();
+            json!({"summary": "built"})
+        }
+        AgentRole::LensReviewer => json!({"summary": "read", "findings": [finding]}),
+        AgentRole::Skeptic if !turn.prompt.contains("Independently validate") => {
+            json!({"summary": "checked"})
+        }
+        AgentRole::Skeptic => {
+            let rows = extract_skeptic_findings(&turn.prompt);
+            let verdict = |r: &Value| match r["status"] == "fixed" {
+                true => "reverified",
+                false => "verified",
+            };
+            json!({"verifications": rows.iter().map(|r| json!({"id": r["id"], "status": verdict(r), "note": "a.txt:1"})).collect::<Vec<_>>()})
+        }
+        _ => json!({"summary": "done", "approved": true}),
+    });
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fixes = |turn: &FlowTurn| turn.role == AgentRole::Fixer;
+    let paced = super::build_review::Paced::gated(mock, fixes, gate.clone());
+    let (svc, _, fs) = setup(paced).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("review", StepKind::FullReview),
+        step("claims", StepKind::VerifyFindings),
+        step("fix", StepKind::FixLoop),
+        step("again", StepKind::Implement),
+    ];
+    let patch = json!({"review_lenses": ["correctness"], "review_fix_iterations": 1});
+    let req = request(&repo, steps, patch);
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let fixing = async {
+        loop {
+            let snap = svc.snapshot(&id).await.unwrap();
+            if (snap.findings.iter()).any(|f| f.status == FindingStatus::Assigned) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), fixing)
+        .await
+        .expect("a fix runs");
+    let skip = ControlFlowReq {
+        action: ControlAction::SkipStep,
+        step_key: Some("again".into()),
+        reason: None,
+        adopt_reply: false,
+    };
+    svc.control(&id, skip).await.unwrap();
+    let snap = svc.snapshot(&id).await.unwrap();
+    assert_eq!(snap.findings[0].status, FindingStatus::Assigned);
+    assert!((snap.tasks.iter()).all(|t| t.status != TaskStatus::Skipped));
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let end = until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(end.findings[0].status, FindingStatus::Reverified);
 }

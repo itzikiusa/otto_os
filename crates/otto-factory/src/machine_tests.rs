@@ -68,6 +68,7 @@ pub(crate) fn snap(status: RunStatus) -> FlowRunSnapshot {
             branch_notice: None,
             plan_changes: Vec::new(),
             permissions: Vec::new(),
+            waits: Vec::new(),
         },
         steps,
         tasks: Vec::new(),
