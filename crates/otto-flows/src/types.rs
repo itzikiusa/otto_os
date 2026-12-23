@@ -1413,11 +1413,27 @@ pub struct ThreadFlowFinding {
     pub meta: serde_json::Map<String, Value>,
 }
 
+const LEFT_OUT: &str = "left_out";
+
 impl ThreadFlowFinding {
     /// A person accepted it as a known issue: nobody fixes it or asks again,
     /// and every report lists it.
     pub fn accepted(&self) -> bool {
         self.meta.contains_key("accepted")
+    }
+
+    /// Whether nobody fixes it: accepted, or left out by the plan for a reason
+    /// the plan reviewer accepted.
+    pub(crate) fn left_alone(&self) -> bool {
+        self.accepted() || self.meta.contains_key(LEFT_OUT)
+    }
+
+    /// Record whether the plan leaves it out for an accepted reason.
+    pub(crate) fn leave_out(&mut self, yes: bool) {
+        self.meta.remove(LEFT_OUT);
+        if yes {
+            self.meta.insert(LEFT_OUT.into(), true.into());
+        }
     }
 
     /// Record that `by` accepted it.

@@ -124,6 +124,8 @@ async fn planned_over_findings(
     change: impl Fn(&dyn Fn(&str) -> String) -> Value + Send + Sync + 'static,
 ) -> (FlowRunSnapshot, Arc<MockFlowExecutor>) {
     let judged = AtomicUsize::new(0);
+    // Only a fixer removes the cause of "Loud".
+    let fixed = std::sync::atomic::AtomicBool::new(false);
     let ids: Mutex<HashMap<String, String>> = Mutex::default();
     let executor = MockFlowExecutor::new(move |turn, _| {
         let id = |title: &str| ids.lock().unwrap()[title].clone();
@@ -157,14 +159,17 @@ async fn planned_over_findings(
                     let text = |key: &str| r[key].as_str().unwrap().to_string();
                     ids.insert(text("title"), text("id"));
                 }
-                let verdict = |r: &Value| match r["status"] == "fixed" {
+                let fixed = fixed.load(Ordering::SeqCst);
+                let gone = |r: &Value| r["status"] == "fixed" && (fixed || r["title"] != "Loud");
+                let verdict = |r: &Value| match gone(r) {
                     true => "reverified",
                     false => "verified",
                 };
                 json!({"verifications": rows.iter().map(|r| json!({"id": r["id"], "status": verdict(r), "note": "a.txt:1"})).collect::<Vec<_>>()})
             }
             AgentRole::LensReviewer => json!({"summary": "read", "findings": []}),
-            AgentRole::Fixer => {
+            AgentRole::Implementer | AgentRole::Fixer => {
+                fixed.fetch_or(turn.role == AgentRole::Fixer, Ordering::SeqCst);
                 std::fs::write(turn.cwd.join("a.txt"), format!("{}\n", turn.label)).unwrap();
                 json!({"summary": "fixed"})
             }
@@ -491,4 +496,223 @@ async fn a_reason_nobody_judged_is_told_as_such() {
     ] {
         assert!(text.contains(told), "{text}");
     }
+}
+
+/// "Another task's change removes the cause" is no reason to leave a finding
+/// out: the task lists it, and what still stands after the build is fixed.
+#[tokio::test]
+async fn a_cause_another_task_should_remove_is_judged_after_the_build() {
+    let (done, executor) = planned_over_findings(
+        &[
+            StepKind::Implement,
+            StepKind::VerifyFindings,
+            StepKind::FixLoop,
+        ],
+        |id| {
+            blueprint(json!({"tasks": fixing(&id("Done")),
+                "left_out": [{"finding": id("Loud"), "reason": "the task Fix removes the cause"}]}))
+        },
+        |prompt, _| {
+            assert!(prompt.contains("that task has to list the finding"));
+            let id = prompt.split("\"finding\":\"").nth(1).unwrap();
+            json!({"refused": [{"finding": id.split('"').next(), "why": "the task has to list it"}]})
+        },
+        |id| json!({"tasks": [{"replaces": 0, "findings": [id("Done"), id("Loud")]}]}),
+    )
+    .await;
+    let loud = done.findings.iter().find(|f| f.title == "Loud").unwrap();
+    assert_eq!(loud.status, FindingStatus::Reverified);
+    let calls = executor.calls.lock().unwrap();
+    let fixes = |t: &&FlowTurn| t.role == AgentRole::Fixer && t.prompt.contains("Loud");
+    assert_eq!(calls.iter().filter(fixes).count(), 1, "{:?}", done.tasks);
+}
+
+/// A correction that is the whole new plan and does not say so is taken as
+/// one, when it does not work as a change of the first.
+#[tokio::test]
+async fn a_whole_new_plan_that_does_not_say_so_is_taken_as_one() {
+    for flawed in ["tasks", "checklist"] {
+        let executor = MockFlowExecutor::new(move |turn, _| {
+            let task = |title: &str, file: &str| json!({"title": title, "description": "d", "owned_files": [file], "checks": [0]});
+            if turn.prompt.contains(IS_CHANGE) {
+                return json!({"tasks": [task("New", "src/")], "checklist": [{"title": "New holds", "kind": "inspect"}]});
+            }
+            if !turn.prompt.contains(IS_PLAN) {
+                return json!({"summary": "done"});
+            }
+            match flawed {
+                "tasks" => blueprint(json!({"tasks": [task("A", "src/"), task("B", "src/b.rs")]})),
+                _ => blueprint(json!({"tasks": [task("A", "src/a.rs")],
+                    "checklist": [{"title": "Old holds", "kind": "api"}]})),
+            }
+        });
+        let done = finished(&executor, steps()[1..].to_vec()).await;
+        assert_eq!(count_of(&executor, IS_CHANGE), 1);
+        let tasks: Vec<_> = done.tasks.iter().map(|t| t.title.as_str()).collect();
+        let checks: Vec<_> = done.checks.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            (tasks, checks),
+            (vec!["New"], vec!["New holds"]),
+            "{flawed}"
+        );
+        assert_eq!(done.checks[0].task_ids, [done.tasks[0].id.clone()]);
+    }
+}
+
+/// A finding nobody fixes, left out by the plan or accepted by a person, does
+/// not take a graver report of the same with it.
+#[tokio::test]
+async fn a_graver_report_of_a_finding_left_alone_is_judged_on_its_own() {
+    let (svc, _, fs) = setup(MockFlowExecutor::new(|_, _| json!({"summary": "done"}))).await;
+    fixture_repo(&fs.path().join("repo")).await;
+    let req = request(&fs.path().join("repo"), steps()[2..].to_vec(), json!({}));
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let mut snap = until(&svc, &id, RunStatus::Completed).await;
+    let mut report = |lens: &str, severity: &str| {
+        let req = json!({"lens": lens, "severity": severity, "title": "The save loop reads every row", "round": 1,
+            "file_path": "a.txt", "line_start": 1, "claim": "It reads all", "evidence": "a.txt:1"});
+        crate::service::record_finding(&mut snap, serde_json::from_value(req).unwrap())
+            .map(|f| {
+                let own = f.duplicate_of.is_none();
+                let at = snap.findings.iter().position(|x| x.id == f.id).unwrap();
+                if own {
+                    snap.findings[at].status = FindingStatus::Verified;
+                    snap.findings[at].leave_out(lens == "performance");
+                }
+                own
+            })
+            .unwrap()
+    };
+    assert!(report("performance", "minor"));
+    assert!(!report("tests", "minor"), "the same again");
+    assert!(report("correctness", "blocker"), "worse");
+    assert!(
+        !report("architecture", "blocker"),
+        "one of its own is enough"
+    );
+}
+
+/// Refuted by the review after the build, a finding gives back what was merged
+/// into it, and only that is looked at again.
+#[tokio::test]
+async fn what_was_merged_into_a_finding_refuted_after_the_build_is_judged_alone() {
+    let executor = MockFlowExecutor::new(|turn, _| match turn.role {
+        AgentRole::Scanner => {
+            let lead = |title: &str, cost: u32| {
+                json!({"title": title, "severity": "minor", "file_path": "a.txt", "line_start": 1,
+                    "claim": format!("{title} costs {cost} ms"), "evidence": "a.txt"})
+            };
+            json!({"findings": [lead("Wrong", 1), lead("Same", 20), lead("Stands", 40)]})
+        }
+        AgentRole::Skeptic => {
+            let rows = extract_skeptic_findings(&turn.prompt);
+            let id = |title: &str| rows.iter().find(|r| r["title"] == title).map(|r| &r["id"]);
+            let baseline = turn.prompt.contains("Count independent causes only");
+            let verdicts = rows.iter().map(|r| match r["title"].as_str() {
+                Some("Same") if baseline => json!({"id": r["id"], "status": "refuted", "duplicate_of": id("Wrong"), "note": "a.txt:1"}),
+                // Its own duplicate: nobody judged it before the build.
+                Some("Wrong") if baseline => json!({"id": r["id"], "status": "refuted", "duplicate_of": r["id"], "note": "a.txt:1"}),
+                Some("Wrong") if !baseline => json!({"id": r["id"], "status": "refuted", "note": "a.txt:1"}),
+                _ => json!({"id": r["id"], "status": "verified", "note": "a.txt:1"}),
+            });
+            json!({"verifications": verdicts.collect::<Vec<_>>()})
+        }
+        AgentRole::Implementer => {
+            std::fs::write(turn.cwd.join("a.txt"), "built\n").unwrap();
+            json!({"summary": "built"})
+        }
+        _ if turn.prompt.contains(IS_PLAN) => blueprint(json!({})),
+        _ => json!({"summary": "done"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    let steps = vec![
+        step("perf_scan", StepKind::Scan),
+        step("tasks", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("claims", StepKind::VerifyFindings),
+    ];
+    let patch = json!({"finding_target": 3, "max_parallel_agents": 1});
+    let req = request(&repo, steps, patch);
+    let id = svc.start("w".into(), "u".into(), req).await.unwrap().run.id;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let same = done.findings.iter().find(|f| f.title == "Same").unwrap();
+    assert_eq!(
+        (same.status, &same.duplicate_of),
+        (FindingStatus::Verified, &None)
+    );
+    let calls = executor.calls.lock().unwrap();
+    let looks: Vec<Vec<String>> = (calls.iter())
+        .filter(|t| t.role == AgentRole::Skeptic)
+        .map(|t| {
+            let rows = extract_skeptic_findings(&t.prompt);
+            (rows.iter())
+                .map(|r| r["title"].as_str().unwrap().into())
+                .collect()
+        })
+        .collect();
+    assert_eq!(looks.last().unwrap(), &["Same"], "{looks:?}");
+}
+
+/// A plan change while the plan is written: the plan is written again.
+#[tokio::test]
+async fn a_repository_added_while_the_gaps_are_closed_is_planned() {
+    use super::planner_repos::{Runs, answers, by, folders, repos_at, resume, started, text};
+    use std::sync::atomic::AtomicBool;
+
+    let (entered, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (seen, wait) = (entered.clone(), go.clone());
+    let executor = Runs::new(move |turn, _| {
+        if turn.prompt.contains("FACT QUESTIONS") {
+            return json!({"collect": []});
+        }
+        if turn.prompt.contains("# Collector: production settings") {
+            seen.store(true, Ordering::SeqCst);
+            let start = std::time::Instant::now();
+            while !wait.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            return json!({"answers": [{"q": 1, "facts": [], "not_found": ["limit"]}]});
+        }
+        let mut reply = answers(turn, &json!({"summary": "s", "repos": []}));
+        if turn.prompt.contains(IS_PLAN) {
+            let asked = turn.prompt.contains("Show it there");
+            assert_eq!(asked, folders(&turn.cwd).len() == 2);
+            reply["unknowns"] =
+                json!([{"what": "The limit", "collector": "settings", "question": "limit?"}]);
+        }
+        reply
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repos = repos_at(fs.path(), &["api", "web"]).await;
+    let steps = vec![
+        step(FACTS_STEP, StepKind::Scan),
+        step("list", StepKind::TaskList),
+        step("implement", StepKind::Implement),
+        step("summary", StepKind::FinalSummary),
+    ];
+    let id = started(&svc, &repos[0], steps, json!({}), by(&repos[..1])).await;
+    while !entered.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let pause = ControlFlowReq {
+        action: ControlAction::Pause,
+        step_key: None,
+        reason: None,
+        adopt_reply: false,
+    };
+    svc.control(&id, pause).await.unwrap();
+    let web = text(&repos[1]);
+    svc.add_repository(&id, &"u".to_string(), &web, "Show it there")
+        .await
+        .unwrap();
+    go.store(true, Ordering::SeqCst);
+    resume(&svc, &id).await;
+    let done = until(&svc, &id, RunStatus::Completed).await;
+    let titles: Vec<_> = done.tasks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["Change api", "Change web"]);
 }

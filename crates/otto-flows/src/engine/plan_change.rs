@@ -1339,6 +1339,19 @@ impl Stage<'_> {
                 let done = change.done;
                 let told = record(s, batch, settled, done, planning);
                 checkpoint(out, BATCH, Value::Null);
+                // A plan that is being written knew nothing of this: it is
+                // written again.
+                let applied = |c: &FlowPlanChange| {
+                    c.status == PlanChangeStatus::Applied && batch.iter().any(|b| b.id == c.id)
+                };
+                if planning && s.run.plan_changes.iter().any(applied) {
+                    let rows = s.steps.iter().zip(&self.run.config.steps);
+                    for (row, _) in rows.filter(|(_, spec)| spec.kind == StepKind::TaskList) {
+                        for key in super::tasks::plan_keys() {
+                            checkpoint(out, &format!("{}:{key}", row.id), Value::Null);
+                        }
+                    }
+                }
                 Ok(Some(told))
             })
             .await?;

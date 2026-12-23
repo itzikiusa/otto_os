@@ -2011,13 +2011,50 @@ async fn closed_findings_dedup_across_line_buckets_and_rounds() {
             ReportFlowFindingReq {
                 round: Some(2),
                 evidence: "The second write did not commit".into(),
-                ..claim
+                ..claim.clone()
             },
         )
         .await
         .unwrap();
     assert_eq!(with_new_evidence.status, FindingStatus::Unverified);
     assert!(with_new_evidence.duplicate_of.is_none());
+    // What was merged into a finding a person refutes counts again.
+    let merged: Vec<Id> = (svc.store)
+        .change(id, |s, _| {
+            for title in ["First", "Same"] {
+                let claim = ReportFlowFindingReq {
+                    lens: crate::engine::discovery::CANDIDATE.into(),
+                    title: title.into(),
+                    file_path: format!("{title}.rs"),
+                    ..claim.clone()
+                };
+                crate::service::record_finding(s, claim)?;
+            }
+            let ids: Vec<Id> = s
+                .findings
+                .iter()
+                .rev()
+                .take(2)
+                .map(|f| f.id.clone())
+                .collect();
+            crate::engine::review::merge(&mut s.findings, &ids[0], &ids[1], "same".into());
+            Ok(ids)
+        })
+        .await
+        .unwrap();
+    let refuted = UpdateFlowFindingReq {
+        status: FindingStatus::Refuted,
+        verifier_note: None,
+        assigned_task_id: None,
+        duplicate_of: None,
+    };
+    svc.update_finding(id, &merged[1], refuted).await.unwrap();
+    let snap = svc.snapshot(id).await.unwrap();
+    let same = snap.findings.iter().find(|f| f.id == merged[0]).unwrap();
+    assert_eq!(
+        (same.status, &same.duplicate_of),
+        (FindingStatus::Unverified, &None)
+    );
     let update = |status, duplicate_of| UpdateFlowFindingReq {
         status,
         verifier_note: None,
@@ -3118,7 +3155,6 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                     // Self-healed to repo-relative path for writable Git flow.
                     json!({
                         "summary": "In-repo perf task",
-                        "replace_all": true,
                         "checklist": [{"title": "p99 under 200 ms"}],
                         "tasks": [
                             {"title": "Optimize hot path", "description": "Update a.txt", "owned_paths": ["./a.txt"]}

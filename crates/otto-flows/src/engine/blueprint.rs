@@ -41,6 +41,18 @@ impl Blueprint {
         }
     }
 
+    /// This correction as the complete new plan, when it can be one: it has
+    /// tasks and checks, and names nothing of the plan it corrects.
+    pub(super) fn whole(&self) -> Option<Self> {
+        let names = self.tasks.iter().any(|t| t.drop || t.replaces.is_some())
+            || self.checklist.iter().any(|c| c.replaces.is_some());
+        let whole = !names && !self.tasks.is_empty() && !self.checklist.is_empty();
+        whole.then(|| Self {
+            replace_all: true,
+            ..self.clone()
+        })
+    }
+
     /// This blueprint with `fix` in it. An entry of `fix` that names what it
     /// replaces, or has its title, changes only the fields it gives; any other
     /// is added. Nothing goes unless `fix` drops it or says it is the whole.

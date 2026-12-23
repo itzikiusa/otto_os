@@ -1909,6 +1909,9 @@ impl FlowsService {
                         duplicate.updated_at = updated.updated_at;
                     }
                 }
+                if updated.status == FindingStatus::Refuted {
+                    crate::engine::review::reopen(&mut snap.findings, &updated.id);
+                }
                 Ok(updated)
             })
             .await
@@ -2656,6 +2659,8 @@ pub(crate) fn record_finding(
                         _ => true,
                     })
                 && (f.fingerprint == key || near_duplicate(f, &req))
+                // Nobody fixes that one: what is worse is judged on its own.
+                && !(f.left_alone() && (req.severity as u8) < f.severity as u8)
         })
         .map(|f| f.id.clone());
     // One finding stands for both: at the graver of the two severities.

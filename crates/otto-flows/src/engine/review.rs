@@ -450,14 +450,15 @@ impl Stage<'_> {
     /// Independently review what is open. What a verdict reopened is judged
     /// right after, once.
     pub(super) async fn verify(&self, round: u32, key: &str) -> Result<bool> {
-        Ok(match self.verify_open(round, key).await? {
-            Some(true) => self.verify_open(round, key).await?.is_some(),
+        Ok(match self.verify_open(round, key, false).await? {
+            Some(true) => self.verify_open(round, key, true).await?.is_some(),
             done => done.is_some(),
         })
     }
 
     /// Whether a verdict reopened a finding; `None` = the run stopped.
-    async fn verify_open(&self, round: u32, key: &str) -> Result<Option<bool>> {
+    /// `again`: only what nobody judged yet.
+    async fn verify_open(&self, round: u32, key: &str, again: bool) -> Result<Option<bool>> {
         let hardening_review = self.spec.key == "verify_audit";
         let baseline = self.spec.kind == StepKind::Scan && self.spec.key == "perf_scan";
         // Fixes of a round that a plan change cut short were built since.
@@ -474,6 +475,9 @@ impl Stage<'_> {
             .into_iter()
             .filter(|f| {
                 let discovery = f.lens == super::discovery::CANDIDATE;
+                if again && f.status != FindingStatus::Unverified {
+                    return false;
+                }
                 if baseline {
                     return discovery
                         && f.duplicate_of.is_none()
@@ -668,6 +672,10 @@ impl Stage<'_> {
                             && v.status == FindingStatus::Refuted
                         {
                             merge(&mut snap.findings, &original.id, first, v.note);
+                            // Refuted meanwhile, it takes nothing: this one is
+                            // looked at on its own.
+                            reopened |= (snap.findings.iter())
+                                .any(|f| f.id == *first && f.status == FindingStatus::Refuted);
                             continue;
                         }
                         let mut refuted = false;
@@ -1246,7 +1254,7 @@ fn also_at(f: &ThreadFlowFinding) -> String {
 
 /// `refuted` was wrong, which says nothing about what was merged into it:
 /// each of those, and what was merged into them, is open again on its own.
-pub(super) fn reopen(findings: &mut [ThreadFlowFinding], refuted: &Id) -> bool {
+pub(crate) fn reopen(findings: &mut [ThreadFlowFinding], refuted: &Id) -> bool {
     let now = Utc::now();
     let mut from = vec![refuted.clone()];
     let mut reopened = false;

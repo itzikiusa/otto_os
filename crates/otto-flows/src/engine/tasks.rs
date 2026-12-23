@@ -20,6 +20,17 @@ use crate::types::*;
 
 /// The blueprint this step accepted, with its planner's thread and words.
 const ACCEPTED: &str = "accepted-blueprint";
+const COVERAGE_TURN: &str = "task-list-coverage";
+
+/// Everything a blueprint step keeps of the plan it is writing. Another plan
+/// needs all of it asked again.
+pub(super) fn plan_keys() -> impl Iterator<Item = String> {
+    ["task-list", "task-list-repair", ACCEPTED, COVERAGE_TURN]
+        .into_iter()
+        .chain(super::gaps::TURNS)
+        .map(str::to_string)
+        .chain(super::facts::collector_keys())
+}
 pub(crate) const MAX_TASK_FIXES: u32 = 2;
 /// How a worker reports a skill check that fails for errors it did not make.
 const OLD_ERRORS_RULE: &str = " When a check fails, run the one command that shows its errors on its own from your folder, and return it as command, exactly as you ran it, with passed false: Otto compares it with the commit your task started from, and only errors you added count. Never fix or hide errors that were there before in files that are not yours.";
@@ -230,8 +241,23 @@ impl Stage<'_> {
             }
             let last = rejected.is_some();
             let mut draft = Blueprint::of(receipt.report);
+            let usable = |mut plan: Blueprint| {
+                plan.tasks.iter_mut().for_each(|t| self.homed(t));
+                let tasks = plan.tasks.clone();
+                let tasks = valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos);
+                let good = tasks.is_ok() && self.checklist_problem(&plan.checklist).is_none();
+                good.then_some(plan)
+            };
             if let Some((old, ..)) = &rejected {
-                draft = old.clone().repaired(draft)?;
+                // Without a word that it is the whole plan, a reply that only
+                // works as one is taken as one.
+                let whole = draft.whole().map(|whole| old.clone().repaired(whole));
+                let merged = old.clone().repaired(draft);
+                let fits = matches!(&merged, Ok(plan) if usable(plan.clone()).is_some());
+                draft = match whole.and_then(Result::ok).and_then(usable) {
+                    Some(whole) if !fits => whole,
+                    _ => merged?,
+                };
             }
             for task in &mut draft.tasks {
                 self.homed(task);
@@ -451,6 +477,7 @@ impl Stage<'_> {
                 }
                 summary.push_str(&gaps.told());
                 checkpoint(out, super::gaps::GAPS, &gaps);
+                gaps.mark(&mut s.findings);
                 checkpoint(out, "task-review", stages.task_review.run == Some(true));
                 checkpoint(out, &self.key("task-board"), &summary);
                 if s.run.config.pause_after_planning {
@@ -724,11 +751,9 @@ impl Stage<'_> {
         if !self.run.config.explore_on_miss || checklist.iter().any(metric) {
             return Ok(());
         }
-        let plan = ["task-list", "task-list-repair", ACCEPTED];
-        for key in plan.into_iter().chain(super::gaps::TURNS) {
-            self.mark(key, Value::Null).await?;
+        for key in plan_keys() {
+            self.mark(&key, Value::Null).await?;
         }
-        self.forget_facts().await?;
         Err(Error::Invalid(
             "the plan has no metric check with a measuring command and a numeric target, so there is nothing to explore toward".into(),
         ))
@@ -778,8 +803,8 @@ impl Stage<'_> {
              {COVERAGE}\n{READABLE}\n{limit}\n{LADDER}\n{presets}Tasks: {rows}\nChecklist: {checks}",
             limit = self.check_limit(),
         );
-        let call = Call::new(AgentRole::PlanReviewer, "task-list-coverage", &prompt)
-            .assignment(assignment);
+        let call =
+            Call::new(AgentRole::PlanReviewer, COVERAGE_TURN, &prompt).assignment(assignment);
         let Some(receipt) = self.call(call).await? else {
             return Ok(None);
         };

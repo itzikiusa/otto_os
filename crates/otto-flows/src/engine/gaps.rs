@@ -29,7 +29,7 @@ const MAX_UNKNOWNS: usize = 24;
 pub(super) const UNKNOWN_VALUE: &str = "production value unknown";
 const UNKNOWNS: &str = "unknowns: every value that a finding or a task depends on and that nobody established (what the fact sheet lists under NOT FOUND, above all a production value): {what, needed_by: the task or finding, collector: files|git|settings|database|logs|tickets, question: one question for it}. Otto looks each up once more; what stays unknown is an open risk. Never present a code default as the production value: say in the task's notes what to do for either value.";
 
-const LEFT_OUT: &str = "Every confirmed finding of severity blocker or major gets a task (the task's findings lists its id), or an entry in left_out: [{finding: its id, reason: why this run does not fix it, gain: the expected gain given up, with its unit}]. Another agent judges each reason: \"later\", \"small\" or \"risky\" alone is not one. List a smaller finding there too when no task fixes it. Never leave one out in silence; an id in a task's text does not count.";
+const LEFT_OUT: &str = "Every confirmed finding of severity blocker or major gets a task (the task's findings lists its id), or an entry in left_out: [{finding: its id, reason: why this run does not fix it, gain: the expected gain given up, with its unit}]. Another agent judges each reason: \"later\", \"small\" or \"risky\" alone is not one. When you expect another task's change to remove its cause, list its id in that task's findings instead: the review after the build looks whether it is gone. List a smaller finding there too when no task fixes it. Never leave one out in silence; an id in a task's text does not count.";
 
 /// Something the plan depends on without knowing it.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -95,6 +95,18 @@ pub(super) struct Gaps {
 }
 
 impl Gaps {
+    /// Mark what the plan leaves out for an accepted reason: a graver report
+    /// of it is a finding of its own.
+    pub(super) fn mark(&self, findings: &mut [ThreadFlowFinding]) {
+        for f in findings {
+            f.leave_out(
+                self.left_out
+                    .iter()
+                    .any(|s| s.accepted && s.finding == f.id),
+            );
+        }
+    }
+
     /// As the plan and the summary show it; empty when there is nothing.
     pub(super) fn told(&self) -> String {
         let mut out = String::new();
@@ -308,7 +320,7 @@ impl Stage<'_> {
             })
             .collect();
         let prompt = format!(
-            "PLANNING ONLY — DO NOT edit, create, or delete any files. LEFT OUT: the plan of this run leaves these confirmed findings unfixed. Judge each reason against the request and the code. Accept one that is concrete and true: it is outside the request, another task's change removes the cause, a stated constraint forbids it, or its cost clearly exceeds the gain. Refuse one that is vague, false or only puts the work off. \
+            "PLANNING ONLY — DO NOT edit, create, or delete any files. LEFT OUT: the plan of this run leaves these confirmed findings unfixed. Judge each reason against the request and the code. Accept one that is concrete and true: it is outside the request, a stated constraint forbids it, or its cost clearly exceeds the gain. Refuse one that is vague, false or only puts the work off, and one that says another task's change removes the cause: that task has to list the finding, so that the review after the build looks whether it is gone. \
              Return ONLY {{summary, refused: [{{finding: its id, why: one sentence}}]}}; an empty list accepts them all.\nLeft out (data): {}",
             json!(rows)
         );
@@ -412,7 +424,7 @@ impl Stage<'_> {
             .collect();
         if !open.is_empty() {
             why.push(format!(
-                "these confirmed findings are not settled: {}. Give each a task that fixes it and lists its id in findings, or an entry in left_out: [{{finding, reason, gain}}] with a reason that holds",
+                "these confirmed findings are not settled: {}. Give each a task that fixes it, or whose change removes its cause, and lists its id in findings, or an entry in left_out: [{{finding, reason, gain}}] with a reason that holds",
                 clip(&open.join("; "), 12_000)
             ));
         }

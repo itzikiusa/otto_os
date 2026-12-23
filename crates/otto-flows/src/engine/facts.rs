@@ -96,6 +96,11 @@ const COLLECTORS: [Collector; 6] = [
     },
 ];
 
+/// Where a step keeps what each collector answered in it.
+pub(super) fn collector_keys() -> impl Iterator<Item = String> {
+    COLLECTORS.iter().map(|c| format!("{COLLECTOR}{}", c.key))
+}
+
 /// The lead's questions for one collector.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -551,15 +556,6 @@ impl Stage<'_> {
     /// Whether the run has its facts collected.
     pub(super) fn collects_facts(&self) -> bool {
         (self.run.config.steps.iter()).any(|s| s.enabled && s.key == FACTS_STEP)
-    }
-
-    /// Forget the answers the collectors gave in this step.
-    pub(super) async fn forget_facts(&self) -> Result<()> {
-        for who in &COLLECTORS {
-            self.mark(&format!("{COLLECTOR}{}", who.key), Value::Null)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Ask the collectors once more, `asks` being the questions for each.
