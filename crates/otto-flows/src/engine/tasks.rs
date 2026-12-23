@@ -113,32 +113,7 @@ impl Stage<'_> {
             .collect::<Vec<_>>();
         let allow_empty_paths = self.run.config.read_only;
         let allow_external_paths = self.run.config.read_only;
-        let path_rule = if allow_external_paths {
-            "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
-        } else {
-            "Every task needs precise, disjoint ownership with paths relative to this folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
-        };
-        let repos: Vec<String> = match self.repo.multi() {
-            true => self.repo.repos.keys().cloned().collect(),
-            false => Vec::new(),
-        };
-        let path_rule = if repos.is_empty() {
-            path_rule.to_string()
-        } else {
-            format!(
-                "{path_rule} {} Each task works in exactly one: set repo on the task to its folder, and every owned file lies under it (e.g. '{}/src'). Files in this folder outside them are read-only. Name the checks that span services; they run with every repository side by side.",
-                match repos.as_slice() {
-                    [only] => format!(
-                        "This folder holds the run's repository in a folder of its own: {only}."
-                    ),
-                    _ => format!(
-                        "This folder holds several repositories side by side: {}.",
-                        repos.join(", ")
-                    ),
-                },
-                repos[0]
-            )
-        };
+        let (repos, path_rule) = self.path_rule();
         let skills = if self.run.skills.is_empty() {
             "none selected".to_string()
         } else {
@@ -506,6 +481,38 @@ impl Stage<'_> {
             self.notify_waiting(&[PAUSE_QUESTION]).await;
         }
         self.after_planning(summary).await
+    }
+
+    /// The repositories the blueprint's tasks may work in, when the folder holds
+    /// them side by side, and what it is told about a task's paths.
+    fn path_rule(&self) -> (Vec<String>, String) {
+        let path_rule = if self.run.config.read_only {
+            "Every task needs precise, disjoint ownership (no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts'; for read-only multi-repo scope outside this checkout, use '~/repo-name')."
+        } else {
+            "Every task needs precise, disjoint ownership with paths relative to this folder (no '~/' or absolute paths, no trailing slash or leading './', e.g. 'crates/foo' or 'src/app.ts')."
+        };
+        let repos: Vec<String> = match self.repo.multi() {
+            true => self.repo.repos.keys().cloned().collect(),
+            false => Vec::new(),
+        };
+        let path_rule = if repos.is_empty() {
+            path_rule.to_string()
+        } else {
+            format!(
+                "{path_rule} {} Each task works in exactly one: set repo on the task to its folder, and every owned file lies under it (e.g. '{}/src'). Files in this folder outside them are read-only. Name the checks that span services; they run with every repository side by side.",
+                match repos.as_slice() {
+                    [only] => format!(
+                        "This folder holds the run's repository in a folder of its own: {only}."
+                    ),
+                    _ => format!(
+                        "This folder holds several repositories side by side: {}.",
+                        repos.join(", ")
+                    ),
+                },
+                repos[0]
+            )
+        };
+        (repos, path_rule)
     }
 
     /// A task planned for the run's only repository, by the paths it has in the
