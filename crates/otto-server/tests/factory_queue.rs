@@ -201,7 +201,7 @@ fn small(turn: &FlowTurn) -> Value {
                 "owned_files": ["kept.txt"], "checks": [0, 1, 2, 3, 4]}],
         }),
         AgentRole::Implementer => {
-            std::fs::write(turn.cwd.join("kept.txt"), "one\nTWO\nthree\n").unwrap();
+            std::fs::write(turn.cwd.join("app/kept.txt"), "one\nTWO\nthree\n").unwrap();
             json!({"summary": "done"})
         }
         AgentRole::Skeptic => panic!("nothing is left for a verifier agent"),
@@ -513,10 +513,23 @@ fn quick() -> Value {
     })
 }
 
-/// [`quick`], allowed to write (so it cuts its own branch).
+/// [`quick`], allowed to write (so it cuts its own branch), in the picked
+/// repository only.
 fn writing() -> Value {
     let mut config = quick();
     config["read_only"] = json!(false);
+    config["planner_picks_repos"] = json!(false);
+    config
+}
+
+/// [`writing`], as an item is unless it says otherwise: its plan may add
+/// repositories.
+fn growing() -> Value {
+    let mut config = writing();
+    config
+        .as_object_mut()
+        .unwrap()
+        .remove("planner_picks_repos");
     config
 }
 
@@ -764,7 +777,7 @@ async fn an_items_own_settings_win_and_the_preview_is_what_starts() {
         "flow_by_kind": {"feature": null, "bug": audit["id"], "performance": null, "chore": null},
     }))
     .await;
-    let mut config = writing();
+    let mut config = growing();
     config["review_fix_iterations"] = json!(6);
     config["max_parallel_agents"] = json!(5);
     let body = json!({"request": "x", "repo_id": h.repo.id, "kind": "bug", "provider": "lead",
@@ -977,6 +990,74 @@ async fn a_person_picks_a_repository_anywhere_and_an_agent_cannot() {
         .send(&h.me, Method::POST, &path, start(&outside.join(".git")))
         .await;
     assert_eq!(status, 403, "never a .git");
+}
+
+#[tokio::test]
+async fn a_plan_adds_what_the_person_could_pick_and_an_agents_only_its_workspace() {
+    let h = Host::new().await;
+    for name in ["ws/web", "other/lib", "ws/unknown"] {
+        git_repo(&h.dir.join(name));
+    }
+    register(&h.pool, &h.ws.id, &h.dir.join("ws/web")).await;
+    let outside = h.dir.join("elsewhere/tool");
+    git_repo(&outside);
+    register(&h.pool, &h.ws.id, &outside).await;
+    let other = otto_state::WorkspacesRepo::new(h.pool.clone())
+        .create("Other", h.dir.join("other").to_str().unwrap(), &h.owner.id)
+        .await
+        .unwrap();
+    register(&h.pool, &other.id, &h.dir.join("other/lib")).await;
+    h.settings(json!({"max_running_items": 20})).await;
+    let candidates = async |item: &Value| -> Option<Vec<PathBuf>> {
+        let run = item["flow_run_id"].as_str().expect("a run").to_string();
+        let kept: Option<String> = sqlx::query_scalar(
+            "SELECT payload_json -> '$.value' FROM thread_flow_events WHERE run_id = ? AND kind = 'checkpoint' AND payload_json ->> '$.key' = 'repo-candidates'",
+        )
+        .bind(run)
+        .fetch_optional(&h.pool)
+        .await
+        .unwrap();
+        let kept: Vec<Value> = serde_json::from_str(&kept?).unwrap();
+        let mut paths: Vec<PathBuf> = (kept.iter())
+            .map(|c| c["path"].as_str().unwrap().into())
+            .collect();
+        paths.sort();
+        Some(paths)
+    };
+    let here = |names: &[&str]| names.iter().map(|n| h.dir.join(n)).collect::<Vec<_>>();
+    let mut every = here(&[
+        "elsewhere/tool",
+        "other/lib",
+        "ws/app",
+        "ws/unknown",
+        "ws/web",
+    ]);
+    every.push(home().join("solo"));
+    every.sort();
+
+    let mine = h.create("mine", json!({"config": growing()})).await;
+    assert_eq!(candidates(&mine).await, Some(every));
+    // Whoever cannot open the other workspace, nor add repositories, gets
+    // what is registered here.
+    let editor = h
+        .user("editor", Some(WorkspaceRole::Editor), Capability::Edit)
+        .await;
+    let agent = h.agent_token().await;
+    for (who, theirs) in [
+        (&editor, here(&["elsewhere/tool", "ws/app", "ws/web"])),
+        // An agent works in the workspace's folder only, registered or not.
+        (&agent, here(&["ws/app", "ws/web"])),
+    ] {
+        let body = json!({"request": "x", "repo_id": h.repo.id, "config": growing()});
+        let (status, item) = h.send(who, Method::POST, &h.in_ws("items"), body).await;
+        assert_eq!(status, 201, "{item}");
+        assert_eq!(candidates(&item).await, Some(theirs));
+    }
+    // Said no, or nothing to change: nobody is asked.
+    for config in [writing(), quick()] {
+        let item = h.create("no", json!({ "config": config })).await;
+        assert_eq!(candidates(&item).await, None);
+    }
 }
 
 #[tokio::test]
@@ -2602,5 +2683,34 @@ async fn an_agent_can_work_in_a_registered_repository_outside_the_workspace() {
         };
         let errors = String::from_utf8_lossy(&out.stderr);
         assert_eq!(said, want, "in {cwd:?}: {errors}");
+    }
+    // Repositories in folders of the working folder: a commit works in the
+    // one Otto says it put there, never in one a `.git` found there names.
+    let layout = elsewhere.join("layout");
+    std::fs::create_dir_all(&layout).unwrap();
+    let at = layout.join("tool");
+    git(
+        &outside,
+        &["worktree", "add", "-q", "-b", "side", at.to_str().unwrap()],
+    );
+    for told in [false, true] {
+        if told {
+            manager.set_git_dirs(&layout, vec![outside.join(".git")]);
+        }
+        let policy = (manager.process_sandbox_policy("claude", &layout).await).expect("confined");
+        let script = "cd tool && echo x > made && git add made && git -c user.email=t@t -c user.name=t commit -qm made && echo committed";
+        let (program, args) = policy.wrap("/bin/sh", &["-c".to_string(), script.to_string()]);
+        let out = std::process::Command::new(program)
+            .args(args)
+            .current_dir(&layout)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(
+            said == "committed\n",
+            told,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

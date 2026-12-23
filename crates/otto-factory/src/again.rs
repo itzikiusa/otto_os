@@ -78,12 +78,21 @@ impl Factory {
         if run.branch.is_none() && !run.config.read_only {
             return Some("it works in your own folder, which may have changed".into());
         }
-        if let Some(tree) = &run.worktree_path
-            && !tokio::fs::try_exists(Path::new(tree).join(".git"))
+        // Several repositories side by side have no `.git` above them.
+        let mut trees: Vec<&String> = (run.branches.iter())
+            .filter(|b| !b.repo.is_empty())
+            .flat_map(|b| &b.worktree_path)
+            .collect();
+        if trees.is_empty() {
+            trees.extend(&run.worktree_path);
+        }
+        for tree in trees {
+            if !tokio::fs::try_exists(Path::new(tree).join(".git"))
                 .await
                 .unwrap_or(false)
-        {
-            return Some("its own copy of the repository is gone".into());
+            {
+                return Some("its own copy of the repository is gone".into());
+            }
         }
         let starter = self.starter(item).await.err()?;
         Some(otto_flows::plain_reason(&starter.public_message()))

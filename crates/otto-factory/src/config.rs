@@ -130,6 +130,8 @@ impl Choices {
         // passed is what Otto saw. An item that sets it to false keeps that.
         let mut workspace = workspace_patch(settings);
         workspace["checks_run_by_daemon"] = json!(true);
+        // The person picks one repository; the plan finds the others.
+        workspace["planner_picks_repos"] = json!(true);
         Layers {
             workspace,
             depth: depth_patch(self.depth),
@@ -168,7 +170,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn otto_runs_an_items_commands_unless_the_item_says_no() {
+    fn otto_runs_an_items_commands_and_its_plan_finds_repositories_unless_the_item_says_no() {
         let flow = (otto_flows::presets::builtins().into_iter())
             .find(|p| p.id == preset_for(FactoryKind::Feature))
             .unwrap()
@@ -185,10 +187,14 @@ mod tests {
                 by_agent: false,
             };
             let layers = choices.layers(&FactorySettings::default());
-            (otto_flows::plan::fold(&flow, &layers).unwrap()).checks_run_by_daemon
+            let config = otto_flows::plan::fold(&flow, &layers).unwrap();
+            (config.checks_run_by_daemon, config.planner_picks_repos)
         };
-        assert!(runs(None));
-        assert!(!runs(Some(json!({"checks_run_by_daemon": false}))));
+        assert!(!flow.planner_picks_repos, "off outside the Factory");
+        assert_eq!(runs(None), (true, true));
+        let no = |key: &str| runs(Some(json!({ key: false })));
+        assert_eq!(no("checks_run_by_daemon"), (false, true));
+        assert_eq!(no("planner_picks_repos"), (true, false));
     }
 
     #[test]

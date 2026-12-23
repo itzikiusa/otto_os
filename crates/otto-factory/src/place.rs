@@ -20,6 +20,10 @@ const MAX_BRANCHES: usize = 2_000;
 const BRANCHES_WAIT: Duration = Duration::from_secs(10);
 /// How long the known repositories' folders are looked at.
 const CHECK_WAIT: Duration = Duration::from_secs(3);
+/// The repositories a run's plan may choose from, and how long its start
+/// waits for the search that finds them.
+const MAX_CANDIDATES: usize = 2_000;
+const SCAN_WAIT: Duration = Duration::from_secs(20);
 /// A folder with more repositories than this is not one piece of work.
 const MAX_NESTED: usize = 20;
 
@@ -362,6 +366,47 @@ impl Factory {
             roots: found.map(|f| shown(&f.roots)).unwrap_or_default(),
             not_searched: found.map(|f| shown(&f.guarded)).unwrap_or_default(),
         })
+    }
+
+    /// The repositories the plan of an item that starts for `who` may add:
+    /// the ones they could pick for it themselves. `None` for an agent's item,
+    /// whose run keeps to what an agent may start in.
+    pub(crate) async fn candidates(
+        &self,
+        who: Asker<'_>,
+        wid: &Id,
+    ) -> Result<Option<Vec<hooks::RepoCandidate>>> {
+        if !who.human {
+            return Ok(None);
+        }
+        let started = tokio::time::Instant::now();
+        let found = loop {
+            let found = self.repos(who, wid, "", MAX_CANDIDATES).await?;
+            // The first search of the disk may still run; what it found by
+            // then is enough.
+            if !found.scanning || started.elapsed() > SCAN_WAIT {
+                break found.repos;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        // One registered elsewhere is picked by its folder, one registered
+        // nowhere is registered by the pick.
+        let browse = self.may_browse(who).await?;
+        let register = browse && self.may(who.user, Feature::Git).await?;
+        let own = |r: &FactoryRepo| match r.source {
+            RepoSource::Workspace => true,
+            RepoSource::OtherWorkspace => browse,
+            RepoSource::Disk => register,
+        };
+        let found = found.into_iter().filter(own);
+        Ok(Some(
+            found
+                .map(|r| hooks::RepoCandidate {
+                    name: r.name,
+                    path: r.path,
+                })
+                .collect(),
+        ))
     }
 
     /// Where to search the disk: the workspace's folder, the ones holding a

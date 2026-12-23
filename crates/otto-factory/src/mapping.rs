@@ -532,12 +532,23 @@ fn tested(snap: &FlowRunSnapshot) -> Vec<String> {
         .filter(|c| c.status == CheckStatus::Passed)
         .collect();
     passed.sort_by_key(|c| (c.priority as u8, c.seq));
+    // The run's only repository lies in a folder of its own, which whoever
+    // reads its pull request does not have.
+    let folder = match snap.run.branches.as_slice() {
+        [only] if !only.repo.is_empty() => Some(only.repo.as_str()),
+        _ => None,
+    };
     let mut lines: Vec<(Option<&str>, String)> = Vec::new();
     for c in passed {
         // A planned command that an agent only read about did not run.
         let read = c.kind == CheckKind::Inspect || c.evidence.last().is_some_and(honest::judged);
         // A one-line command worth typing; a script is told by its title.
-        let command = (c.command.as_deref().filter(|_| !read).map(str::trim))
+        let command = (c.command.as_deref().filter(|_| !read))
+            .map(|c| {
+                folder
+                    .map_or(c, |f| otto_flows::factory_hooks::out_of_folder(f, c))
+                    .trim()
+            })
             .filter(|_| matches!(c.kind, CheckKind::Command | CheckKind::Metric))
             .filter(|s| !s.is_empty() && s.len() <= 80 && !s.contains(['\n', '`']));
         let title = c.title.trim().trim_end_matches('.');
