@@ -1111,7 +1111,7 @@ impl<'a> PolyEvaluator<'a> {
                     .is_some_and(|(o, m)| super::frameworks::go::is_query_clause(o, m))
             });
         let builds = |owner| super::frameworks::go::is_query_clause(owner, method);
-        if builds(owner) || builder.is_some_and(|callee| builds(callee)) {
+        if builds(owner) || builder.is_some_and(builds) {
             return Some(AbstractValue::Unknown);
         }
         if method == "Encode" && raw.is_empty() && self.is_url_values(owner) {

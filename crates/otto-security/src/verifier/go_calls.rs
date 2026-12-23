@@ -63,6 +63,7 @@ impl Files {
     }
 
     /// The Go files directly in `folder`, without tests.
+    #[allow(clippy::disallowed_methods)] // the verifier runs in spawn_blocking
     fn go_files(&self, folder: &Path) -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = match self {
             Self::Disk(root) => {

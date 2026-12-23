@@ -123,7 +123,7 @@ impl<'a> MethodEvaluator<'a> {
         let is_login = self.is_login_cookie(made);
         let insecure = match flags.secure_off {
             _ if flags.secure => None,
-            Some(off) => Some(off).filter(|_| is_login),
+            Some(off) => is_login.then_some(off),
             None => Some(line),
         };
         if let Some(line) = insecure {

@@ -168,7 +168,7 @@ impl<'a> PolyEvaluator<'a> {
         if keeps_marks(&real) {
             let marks = marks_of(&args[0]);
             let guessed = if is_guess(&args[0]) { GUESSED } else { 0 };
-            return (marks != 0).then(|| AbstractValue::Sanitized(marks | guessed));
+            return (marks != 0).then_some(AbstractValue::Sanitized(marks | guessed));
         }
         let seeds = args.iter().map(|arg| match arg {
             AbstractValue::Tainted => Some(0),
@@ -183,7 +183,7 @@ impl<'a> PolyEvaluator<'a> {
             Some(value) if carries_input(&value) => {
                 let guessed = if is_own { 0 } else { GUESSED };
                 let marks = marks_of(&value);
-                (marks != 0).then(|| AbstractValue::Sanitized(marks | guessed))
+                (marks != 0).then_some(AbstractValue::Sanitized(marks | guessed))
             }
             Some(value) => Some(value),
             None if self.hands_on_text(callee) => None,
