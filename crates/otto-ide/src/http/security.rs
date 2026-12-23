@@ -916,7 +916,7 @@ mod tests {
         std::fs::create_dir_all(&sibling).unwrap();
         std::fs::write(
             ws.join("routes.go"),
-            "package main\nfunc init() { app.Get(\"/v1/users/:id\", getUser) }\n",
+            "package main\n\nimport \"github.com/gofiber/fiber/v2\"\n\nfunc getUser(c *fiber.Ctx) error { return nil }\n\nfunc main() {\n\tapp := fiber.New()\n\tapp.Get(\"/v1/users/:id\", getUser)\n\t_ = app.Listen(\":3000\")\n}\n",
         )
         .unwrap();
         std::fs::write(
