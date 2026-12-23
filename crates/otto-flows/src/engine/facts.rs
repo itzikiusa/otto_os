@@ -875,7 +875,12 @@ impl Stage<'_> {
 }
 
 /// Take secrets out of what a collector returned, before it is stored.
-pub(super) fn scrub(report: &mut Report) {
+/// `roots`: where a cited path may start, the run's folder first.
+pub(super) fn scrub(report: &mut Report, roots: &[&Path]) {
+    let lines = Lines {
+        roots: roots.to_vec(),
+        files: HashMap::new(),
+    };
     // The named shapes too: a value written beside its key.
     let clean = |text: &mut String| *text = otto_core::redact::redact_data_text(text).value;
     clean(&mut report.summary);
@@ -884,7 +889,18 @@ pub(super) fn scrub(report: &mut Report) {
         for fact in &mut answer.facts {
             clean(&mut fact.quote);
             clean(&mut fact.fact);
+            // A line of a file named after a secret (`token.rs:12`) reads like
+            // a key and its value.
+            let cites: Vec<String> = tokens(&fact.proof)
+                .filter(|t| cited(t).is_some_and(|(path, ..)| lines.has(path)))
+                .map(str::to_string)
+                .collect();
             clean(&mut fact.proof);
+            for cite in cites {
+                if !tokens(&fact.proof).any(|t| t == cite) {
+                    fact.proof = format!("{}, {cite}", fact.proof);
+                }
+            }
         }
     }
     for conflict in &mut report.conflicts {

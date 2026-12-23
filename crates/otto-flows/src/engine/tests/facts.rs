@@ -325,6 +325,44 @@ async fn a_secret_beside_its_key_is_taken_out_of_every_field() {
     assert!(!plan.contains("hunter2"), "{plan}");
 }
 
+/// A file named after a secret is still a proof; a value beside it is not kept.
+#[tokio::test]
+async fn a_proof_in_a_file_named_after_a_secret_stays() {
+    let executor = MockFlowExecutor::new(|turn, _| match collector(turn) {
+        Some(_) => json!({"answers": [{"q": 1, "facts": [
+            {"fact": "BARE", "proof": "src/token.rs:1", "quote": "fn issue"},
+            {"fact": "MIXED", "proof": "password: src/token.rs:1, password=hunter2", "quote": "fn issue"},
+            {"fact": "ABSENT", "proof": "src/secret.rs:1", "quote": "fn issue"}
+        ]}]}),
+        None if turn.prompt.contains("FACT QUESTIONS") => asks(&[("files", &["Where?"])]),
+        None => json!({"summary": "planned"}),
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/token.rs"), "fn issue\n").unwrap();
+    let who = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
+    for args in [&["add", "src"][..], &["commit", "-qm", "Token"]] {
+        let args = [&who[..], args].concat();
+        crate::token_opt::git(&repo, &args).await.unwrap();
+    }
+    let steps = vec![facts_step(), step("plan", StepKind::Plan)];
+    let run = svc
+        .start("w".into(), "u".into(), request(&repo, steps, json!({})))
+        .await
+        .unwrap();
+    until(&svc, &run.run.id, RunStatus::Completed).await;
+    let calls = executor.calls.lock().unwrap();
+    let plan = &calls.last().unwrap().prompt;
+    for kept in ["BARE", "MIXED", "src/token.rs:1"] {
+        assert!(plan.contains(kept), "{kept}: {plan}");
+    }
+    assert!(!plan.contains("ABSENT"), "{plan}");
+    let stored = svc.store.checkpoint(&run.run.id, SHEET).await.unwrap();
+    assert!(!stored.unwrap().to_string().contains("hunter2"));
+}
+
 /// A time or a port in a query's proof is not a file and its line.
 #[tokio::test]
 async fn a_time_or_a_port_in_a_proof_does_not_drop_the_fact() {
@@ -395,6 +433,7 @@ async fn a_codex_collector_never_gets_the_otto_tools() {
                 "{}",
                 turn.label
             );
+            assert_eq!(turn.collects, collector(turn).is_some(), "{}", turn.label);
         }
         let of = |who: &str| {
             calls

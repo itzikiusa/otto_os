@@ -336,7 +336,16 @@ impl Stage<'_> {
                 continue;
             }
             if self.spec.key == super::FACTS_STEP || job.collects() {
-                super::facts::scrub(&mut report);
+                let folder = PathBuf::from(&self.run.cwd);
+                let own = job.cwd.map(Path::to_path_buf);
+                report = tokio::task::spawn_blocking(move || {
+                    let roots = [Some(folder.as_path()), own.as_deref()];
+                    let roots: Vec<&Path> = roots.into_iter().flatten().collect();
+                    super::facts::scrub(&mut report, &roots);
+                    report
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("masking collected facts: {e}")))?;
             }
             let receipt = Receipt {
                 report,
@@ -991,6 +1000,7 @@ impl Stage<'_> {
             detached: job.detached,
             collect_commands: job.collect_commands,
             otto_tools: read_only && job.otto_tools,
+            collects: read_only && job.collects(),
             git_dirs,
         };
         let initial_wait = lease.as_ref().map_or(0, |l| l.wait_secs);
