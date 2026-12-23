@@ -1155,8 +1155,12 @@ impl CodexDriver {
                     .map(|(n, _, d)| ProviderCommand::new(n, d))
                     .collect(),
             ));
-            if let Some(req) = self.queued.take() {
-                self.send_turn(step, &req);
+            // Its skills may change while the thread still opens: the prompt
+            // waits for the thread, which answers next.
+            if self.ready {
+                if let Some(req) = self.queued.take() {
+                    self.send_turn(step, &req);
+                }
             }
         } else if Some(id) == self.turn_req {
             if let Some(e) = error {
@@ -2864,6 +2868,38 @@ mod tests {
             turn["params"]["input"],
             json!([{"type": "text", "text": "/etc/hosts?"}])
         );
+    }
+
+    /// Codex can say its skills changed while it still opens the thread, and
+    /// answer the list first: the waiting prompt has no thread to go to yet.
+    #[test]
+    fn a_skill_list_before_the_thread_does_not_send_the_waiting_prompt() {
+        for text in ["go", "/review it"] {
+            let mut d = CodexDriver::default();
+            d.start(&ctx(None, false));
+            let start = parse(&feed(&mut d, json!({"id":1,"result":{}})).writes[1]);
+            d.prompt("t", &RuntimePromptReq::of(text)).unwrap();
+            let asked = feed(&mut d, json!({"method":"skills/changed","params":{}}));
+            let list = parse(&asked.writes[0]);
+            assert_eq!(list["method"], "skills/list");
+            let listed = feed(&mut d, json!({"id":list["id"],"result":{"data":[]}}));
+            assert!(listed.writes.is_empty(), "{:?}", listed.writes);
+            assert_eq!(d.pending_dispatch(), Some("t"));
+
+            let mut writes = feed(
+                &mut d,
+                json!({"id":start["id"],"result":{"thread":{"id":"th1"},"model":"gpt"}}),
+            )
+            .writes;
+            let list = parse(&writes[0]);
+            assert_eq!(list["method"], "skills/list");
+            writes.extend(feed(&mut d, json!({"id":list["id"],"result":{"data":[]}})).writes);
+            let turns: Vec<Value> = (writes.iter().map(|w| parse(w)))
+                .filter(|w| w["method"] == "turn/start")
+                .collect();
+            assert_eq!(turns.len(), 1, "{text}: {writes:?}");
+            assert_eq!(turns[0]["params"]["threadId"], "th1");
+        }
     }
 
     #[test]
