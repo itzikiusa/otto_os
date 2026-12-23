@@ -32,7 +32,7 @@ pub const TURN_RULES: &str = "Work economically: put independent reads, searches
 
 /// For an agent that runs builds and tests. What it runs may be evidence, so
 /// the command and its exit code stay as they are.
-pub const OUTPUT_RULES: &str = "Run a build or test in its quiet form where the tool has one: failures in full and a summary, no line per passed test. While you fix something, run only the affected part; run the whole command once at the end. Report every failure with its file and line, also one you did not cause.";
+pub const OUTPUT_RULES: &str = "Run a build or test in its quiet form where the tool has one: failures in full and a summary, no line per passed test. While you fix something, run only the affected part; run the whole command once at the end. A command gets no input here: never start one that waits for it, such as a bare `cat` or a prompt. Report every failure with its file and line, also one you did not cause.";
 
 /// How long the provider keeps what a turn sent. Writing the long one costs
 /// 1.6 times the short one, so it pays only where calls lie minutes apart.
