@@ -232,6 +232,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -383,6 +385,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -531,6 +535,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -662,6 +668,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -798,6 +806,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -947,6 +957,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -1099,6 +1111,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -1225,6 +1239,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /ui/unit/fixtures/builder-golden/
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
@@ -1319,6 +1335,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 
@@ -1393,6 +1411,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /examples/ide-plugins/
             /dev/jenkins-sandbox/
 

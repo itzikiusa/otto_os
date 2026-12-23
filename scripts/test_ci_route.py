@@ -40,10 +40,27 @@ class CiRouteTests(unittest.TestCase):
             "ui/src/lib/sidePane.ts",
             "ui/src/lib/uiCommands.ts",
             "ui/src/lib/uiCommands/catalog.ts",
+            "ui/src/lib/api/scriptCryptoVectors.json",
+            "ui/src/modules/api/saved/scriptExamples.ts",
         ]:
             r = route([p])
             self.assertTrue(r["rust"], p)
             self.assertTrue(r["code"], p)
+
+    def test_files_rust_embeds_are_in_the_partial_checkouts(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        embedded = set()
+        for source in (root / "crates").rglob("*.rs"):
+            for name in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"', source.read_text(errors="ignore")):
+                target = (source.parent / name).resolve()
+                if target.is_file() and not target.is_relative_to(root / "crates"):
+                    embedded.add("/" + str(target.relative_to(root)))
+        self.assertIn("/ui/src/lib/api/scriptCryptoVectors.json", embedded)
+        lint = (root / ".github/workflows/ci.yml").read_text().split("\n  rust-lint:\n", 1)[1]
+        entries = lint.split("sparse-checkout: |\n", 1)[1].split("\n\n", 1)[0].split()
+        for path in sorted(embedded):
+            self.assertTrue(any(path == e or (e.endswith("/") and path.startswith(e)) for e in entries),
+                            f"the lint job does not check out {path}")
 
     def test_contracts_are_code_and_rust(self) -> None:
         r = route(["docs/contracts/api.md"])

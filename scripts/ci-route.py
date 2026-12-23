@@ -36,7 +36,8 @@ import sys
 # there MUST still run the Rust jobs on PRs.
 NOT_RUST = re.compile(
     r"^(?:"
-    r"ui/(?!src/plugins/|src/lib/(?:sidebar\.ts|sidePane\.ts|uiCommands(?:/|\.|$)))"
+    r"ui/(?!src/plugins/|src/lib/(?:sidebar\.ts|sidePane\.ts|uiCommands(?:/|\.|$)|api/scriptCryptoVectors\.json$)"
+    r"|src/modules/api/saved/scriptExamples\.ts$)"
     r"|examples/|marketing/|apps/desktop/|dev/|packaging/|forge/"
     r"|docs/(?!contracts/)"  # docs/contracts/ui-commands.json is include_str!'d
     r"|\.github/(?!workflows/ci\.yml$)"

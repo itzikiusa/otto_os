@@ -264,6 +264,8 @@ jobs:
             /ui/src/lib/sidePane.ts
             /ui/src/lib/uiCommands/
             /ui/src/lib/telemetryRuntime.ts
+            /ui/src/lib/api/scriptCryptoVectors.json
+            /ui/src/modules/api/saved/scriptExamples.ts
             /ui/public/room-recap-worklet.js
             /ui/public/file-preview.html
             /examples/ide-plugins/
