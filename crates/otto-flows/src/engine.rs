@@ -35,6 +35,7 @@ pub(crate) use check_runner::asked_again_key;
 
 pub(crate) use record::RECORD_STEP;
 pub(crate) use verify::{evidence_type, recount};
+pub(crate) use repos::READING;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -964,9 +965,14 @@ async fn own_branches(
     let mut dirty = Vec::new();
     for (rel, root) in roots {
         let first = repo.repos.is_empty() && (rel.is_empty() || chosen.is_some());
-        let base =
+        let mut base =
             (run.base_sha.clone().filter(|_| first)).map(|sha| (sha, run.base_branch.clone()));
         let (mut state, changes) = match cut(service, run, &rel, &root, base).await {
+        if !first && let Some(change) = &mut chosen {
+            let (start, note) = repos::start_of(&rel, &root, repo.base()).await;
+            base = start;
+            change.notes.extend(note);
+        }
             Ok(cut) => cut,
             Err(error) if !first && let Some(change) = &mut chosen => {
                 tracing::warn!(run_id = %run.id, %root, %error, "adding a repository");

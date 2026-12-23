@@ -120,6 +120,31 @@ pub(crate) async fn resolve_base(
     Ok((text(&head), branch))
 }
 
+/// Check commit `sha` of `checkout`'s repository out at `path` (under Otto's
+/// own folder `own`) for a turn that only reads, on no branch.
+pub(crate) async fn read_at(checkout: &Path, path: &Path, sha: &str, own: &Path) -> Result<()> {
+    drop_read(checkout, path, own).await;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| Error::Internal(format!("the flow's folder: {e}")))?;
+    }
+    let target = path
+        .to_str()
+        .ok_or_else(|| Error::Internal("worktree path is not UTF-8".into()))?;
+    let add = ["worktree", "add", "-q", "--detach", "--", target, sha];
+    git_slow(checkout, &add).await.map(|_| ())
+}
+
+/// Remove what [`read_at`] checked out: a copy nobody worked in.
+pub(crate) async fn drop_read(checkout: &Path, path: &Path, own: &Path) {
+    if inside_own(path, own).await {
+        let _ = crate::token_opt::remove_worktree(checkout, path).await;
+        let _ = tokio::fs::remove_dir_all(path).await;
+    }
+    prune_own(checkout, own).await;
+}
+
 /// Uncommitted entries (staged, unstaged, untracked) in `checkout`; read
 /// without taking the index lock.
 pub(crate) async fn dirty_count(checkout: &Path) -> Result<usize> {

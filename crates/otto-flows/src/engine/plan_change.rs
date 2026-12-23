@@ -580,7 +580,8 @@ impl Stage<'_> {
             .collect();
         let repos = if self.repo.picked.is_some() {
             format!(
-                "A repository you add gets a folder named after its own; use its path as the task's repo. Repositories you may add:\n{}\n",
+                "A repository you add gets a folder named after its own; use its path as the task's repo. {}\nRepositories you may add:\n{}\n",
+                repos::reading(self.repo.base()),
                 repos::listed(offered, &have)
             )
         } else {
@@ -1079,11 +1080,25 @@ impl Stage<'_> {
                 {
                     settled.notes.push(format!(
                         "Left out: {}, because the run's folder has another {}.",
+    /// Cut the run's branch in a repository that joins, from the branch the
+    /// picked one starts from.
+    async fn cut_new(&self, new: &FlowPlanRepo, notes: &mut Vec<String>) -> Result<(Repo, usize)> {
+        let base = match &self.repo.picked {
+            Some(_) => {
+                let (start, note) = repos::start_of(&new.name, &new.path, self.repo.base()).await;
+                notes.extend(note);
+                start
+            }
+            None => None,
+        };
+        cut(self.service, self.run, &new.name, &new.path, base).await
+    }
+
                         new.path, new.name
                     ));
                     continue;
                 }
-                None => match cut(self.service, self.run, &new.name, &new.path, None).await {
+                None => match self.cut_new(&new, &mut settled.notes).await {
                     Ok((mut state, dirty)) => {
                         state.reason = Some(new.reason.clone());
                         if dirty > 0 {

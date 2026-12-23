@@ -347,7 +347,12 @@ async fn a_delete_of_what_another_command_prints_goes_on_with_the_literal_path()
     let end = r.done().await;
     let calls = executor.runs.calls.lock().unwrap().clone();
     let builder = calls.iter().find(|t| t.role == AgentRole::Implementer);
-    assert!(builder.unwrap().prompt.contains("`mktemp -d` as a command of its own"));
+    assert!(
+        builder
+            .unwrap()
+            .prompt
+            .contains("`mktemp -d` as a command of its own")
+    );
     let answers = executor.answers.lock().unwrap().clone();
     let why = answers[0].1.as_deref().unwrap();
     assert!(why.contains("with the literal path"), "{why}");

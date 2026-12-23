@@ -762,7 +762,16 @@ impl FlowsService {
         };
         let repo: RepoCheckpoint = match self.store.checkpoint(id, "repo").await? {
             Some(repo) => serde_json::from_value(repo)?,
-            None => return Ok(()),
+            None => {
+                // Stopped before its plan chose the repositories: what that
+                // turn read may still be here.
+                if let Ok(run) = self.store.run(id).await {
+                    let copy = directory.join(crate::engine::READING);
+                    crate::branch::drop_read(Path::new(&run.cwd), &copy, &self.worktrees).await;
+                    let _ = tokio::fs::remove_dir(directory).await;
+                }
+                return Ok(());
+            }
         };
         if repo.repos.is_empty() {
             return Ok(());
@@ -2108,7 +2117,13 @@ async fn own_branch_request(
         ));
     };
     let (sha, base_branch) = crate::branch::resolve_base(Path::new(&root), Some(&base)).await?;
-    Ok((branch, Some(sha), base_branch))
+    // Only origin has it: the branch it names all the same.
+    let origins = || {
+        base.strip_prefix("refs/remotes/origin/")
+            .or_else(|| base.strip_prefix("origin/"))
+            .map(str::to_string)
+    };
+    Ok((branch, Some(sha), base_branch.or_else(origins)))
 }
 
 struct LockAdmission<'a> {

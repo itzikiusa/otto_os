@@ -23,6 +23,8 @@ use crate::types::*;
 pub(crate) const CANDIDATES: &str = "repo-candidates";
 /// The job of the turn that chooses the first ones.
 pub(crate) const JOB: &str = "repositories";
+/// The folder, beside the run's worktrees, that turn reads.
+pub(crate) const READING: &str = "reading";
 /// Repositories a run may have besides the picked one.
 pub(crate) const MAX_ADDED: usize = 12;
 /// Candidates a prompt lists.
@@ -122,6 +124,12 @@ impl RepoCheckpoint {
     /// agent or a person wrote without that folder means it.
     pub(crate) fn home(&self) -> Option<&str> {
         self.picked.as_ref().and(self.only())
+    }
+
+    /// The branch the picked repository starts from, which the ones that join
+    /// it start from as well.
+    pub(crate) fn base(&self) -> Option<&str> {
+        (self.repos.get(self.picked.as_ref()?)?.base_branch).as_deref()
     }
 
     /// A check's command as it runs from the flow folder.
@@ -254,6 +262,53 @@ pub(crate) async fn admit(
     (added, notes)
 }
 
+/// What the branch of a repository that joins a run starts from, when the
+/// picked one starts from branch `base`: the same branch, else the
+/// repository's default one with a note, never what somebody has checked out
+/// there. No commit: neither is there, and the checked-out one is used.
+pub(crate) async fn start_of(
+    name: &str,
+    path: &str,
+    base: Option<&str>,
+) -> (Option<(String, Option<String>)>, Option<String>) {
+    let at = |branch: String| async move {
+        let spec = crate::factory_hooks::base_of(path, &branch).await?;
+        let (sha, _) = (crate::branch::resolve_base(Path::new(path), Some(&spec)).await).ok()?;
+        Some((sha, Some(branch)))
+    };
+    let missing = match base {
+        Some(base) => match at(base.to_string()).await {
+            Some(start) => return (Some(start), None),
+            None => format!("{name} has no branch {}", clip(base, 200)),
+        },
+        None => format!("The run of {name} starts from no branch"),
+    };
+    if let Some(default) = otto_git::LocalGit::new(path).default_branch().await
+        && let Some(start) = at(default.clone()).await
+    {
+        let note = format!("{missing}: the run starts from its default branch {default} there.");
+        return (Some(start), Some(note));
+    }
+    let note =
+        format!("{missing} and no default one: the run starts from what is checked out there.");
+    (None, Some(note))
+}
+
+/// How an agent reads a repository the run does not have yet: as the run will
+/// find it, not as somebody left it.
+pub(crate) fn reading(base: Option<&str>) -> String {
+    let at = match base {
+        Some(base) => format!(
+            "branch {} when the repository has it (or origin's), else its default branch",
+            clip(base, 200)
+        ),
+        None => "its default branch".into(),
+    };
+    format!(
+        "The run starts in each of them from {at}. Its folder may have something else checked out: read it at that branch (git -C <path> grep <words> <branch>, git -C <path> show <branch>:<file>) and never switch it."
+    )
+}
+
 /// The candidates as a prompt lists them, without the ones the run has.
 pub(crate) fn listed(candidates: &[RepoCandidate], have: &[&str]) -> String {
     let open: Vec<_> = (candidates.iter())
@@ -306,10 +361,57 @@ pub(crate) fn named(run: &ThreadFlowRun) -> String {
         .join(", ")
 }
 
+/// What the run's branch of the picked repository (`root`) will start from:
+/// its commit and branch. `None` in a repository without commits.
+async fn base_read(run: &ThreadFlowRun, root: &str) -> Result<Option<(String, Option<String>)>> {
+    if let Some(sha) = &run.base_sha {
+        return Ok(Some((sha.clone(), run.base_branch.clone())));
+    }
+    let root = Path::new(root);
+    let head = ["rev-parse", "--verify", "-q", "HEAD^{commit}"];
+    if git(root, &head).await.is_err() {
+        return Ok(None);
+    }
+    crate::branch::resolve_base(root, None).await.map(Some)
+}
+
+/// Check the base out at `copy` for the turn that reads it: the person's
+/// folder rarely holds just that. The folder to work in, and the picked
+/// repository in words. Without a copy the turn is told what to read.
+async fn copied(
+    service: &FlowsService,
+    root: &str,
+    copy: &Path,
+    sha: &str,
+    branch: Option<&str>,
+) -> (String, String) {
+    let short = clip(sha, 12);
+    let at = match branch {
+        Some(branch) => format!("branch {branch} (commit {short})"),
+        None => format!("commit {short}"),
+    };
+    match crate::branch::read_at(Path::new(root), copy, sha, &service.worktrees).await {
+        Ok(()) => (
+            copy.to_string_lossy().into_owned(),
+            format!(
+                "{root}. Your working folder holds it at {at}, where the run starts: read it there, because {root} may have something else checked out"
+            ),
+        ),
+        Err(error) => {
+            tracing::warn!(%root, %error, "checking out a base to read");
+            let place = format!(
+                "{root}, your working folder. The run starts from {at}, and the folder may have something else checked out: read the code with git grep and git show at {sha}"
+            );
+            (root.to_string(), place)
+        }
+    }
+}
+
 /// Ask the planner which other repositories have to change, before anything
-/// is checked out: one read-only turn in the picked repository (`root`), kept
-/// like every other, so a restart does not ask again. A turn that fails never
-/// fails the run. `None` when the run stopped meanwhile.
+/// is checked out: one read-only turn on the picked repository (`root`) as the
+/// run starts from it, kept like every other, so a restart does not ask again.
+/// A turn that fails never fails the run. `None` when the run stopped
+/// meanwhile.
 pub(super) async fn choose(
     service: &std::sync::Arc<FlowsService>,
     initial: &FlowRunSnapshot,
@@ -338,8 +440,17 @@ pub(super) async fn choose(
         return Ok(None);
     }
     let snap = service.store.snapshot(id).await?;
+    let copy = service.worktrees.join(id).join(READING);
+    let base = base_read(&snap.run, root).await?;
+    let named = base.as_ref().and_then(|(_, branch)| branch.as_deref());
+    let kept = format!("{}:{JOB}", snap.steps[index].id);
+    let answered = service.store.checkpoint(id, &kept).await?.is_some();
+    let (folder, place) = match &base {
+        Some((sha, _)) if !answered => copied(service, root, &copy, sha, named).await,
+        _ => (root.to_string(), format!("{root}, your working folder")),
+    };
     let here = Repo {
-        root: root.to_string(),
+        root: folder.clone(),
         baseline: String::new(),
         clean_head: None,
         head_ref: None,
@@ -363,16 +474,18 @@ pub(super) async fn choose(
         deciding: otto_core::keyed_lock::KeyedLocks::new(),
     };
     let prompt = format!(
-        "CHOOSE THE REPOSITORIES — READ ONLY: do not edit, create or delete any file. The person picked one repository, {root} (your working folder), and leaves it to you to find the others this request needs.\n\
+        "CHOOSE THE REPOSITORIES — READ ONLY: do not edit, create or delete any file. The person picked one repository and leaves it to you to find the others this request needs. It is {place}.\n\
          Trace the feature end to end through the code: who produces the data, who stores it, who serves it, and every user interface that shows or configures it. Open the other repositories listed below and read the code that confirms each step: a name alone proves nothing.\n\
          Name every repository that must CHANGE for the request to work, and none that you only read. Name everything you can find now; more can be added later, while the run is open. Leave out the picked one: the run works there already.\n\
          Do not plan the work itself: that comes next. Return one JSON object: {{summary: how the feature runs through the repositories, in at most 6 short lines, repos: [{{path: exactly as listed, reason: what has to change there and why, in one sentence}}]}}. Return repos as [] when only the picked one changes.\n\
-         Repositories you may name:\n{}",
+         {}\nRepositories you may name:\n{}",
+        reading(named),
         listed(&offered, &[root])
     );
     let mut answer = stage
-        .call(Call::new(AgentRole::Planner, JOB, &prompt))
+        .call(Call::new(AgentRole::Planner, JOB, &prompt).isolated(Some(Path::new(&folder))))
         .await;
+    crate::branch::drop_read(Path::new(root), &copy, &service.worktrees).await;
     // A turn the governor ended left its stand-in behind.
     if answer.is_err()
         && let Some(kept) = stage.prior(JOB).await?

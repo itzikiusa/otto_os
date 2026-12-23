@@ -223,12 +223,12 @@ async fn the_plan_adds_two_repositories_and_each_works_on_its_own_branch() {
     let git_dir = |repo: &PathBuf| repo.join(".git");
     let want = [&repos[0], &repos[2], &repos[1]].map(git_dir);
     assert_eq!(all.as_deref(), Some(&want[..]));
-    // One read-only turn in the person's folder, told what it may choose.
+    // One read-only turn on what the run starts from, told what it may choose.
     let turns = asked(&executor);
     assert_eq!(turns.len(), 1);
     assert!(turns[0].read_only);
     assert_eq!(turns[0].role, AgentRole::Planner);
-    assert_eq!(turns[0].cwd, repos[0]);
+    assert_eq!(turns[0].cwd, svc.worktrees.join(&id).join(READING));
     for repo in &repos {
         assert!(turns[0].prompt.contains(&text(repo)), "{}", turns[0].prompt);
     }
@@ -638,6 +638,10 @@ async fn stopping_during_the_repository_turn_cuts_nothing() {
         adopt_reply: false,
     };
     svc.control(&id, req).await.unwrap();
+    while svc.jobs.lock().await.contains_key(&id) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!svc.worktrees.join(&id).exists(), "nothing is left to read");
     let end = svc.snapshot(&id).await.unwrap();
     assert_eq!(end.run.status, RunStatus::Cancelled);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -645,6 +649,136 @@ async fn stopping_during_the_repository_turn_cuts_nothing() {
     for repo in &repos {
         assert_eq!(git_out(repo, &["branch", "--list", "otto/*"]).await, "");
     }
+}
+
+/// Commit `file` on the branch checked out in `repo`.
+async fn commit_file(repo: &Path, file: &str) {
+    std::fs::write(repo.join(file), "x\n").unwrap();
+    git_out(repo, &["add", file]).await;
+    let who = ["-c", "user.name=P", "-c", "user.email=p@example.invalid"];
+    git_out(
+        repo,
+        &[&who[..], &["commit", "-qm", file, "--", file]].concat(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_repository_turn_and_every_branch_start_from_the_items_base() {
+    let fs_paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let paths = fs_paths.clone();
+    let seen = Arc::new(Mutex::new((false, false)));
+    let found = seen.clone();
+    let executor = Runs::new(move |turn, _| {
+        if turn.label.ends_with(ASKS) {
+            let has = |file: &str| turn.cwd.join(file).exists();
+            *found.lock().unwrap() = (has("released.txt"), has("draft.txt"));
+        }
+        let paths = paths.lock().unwrap().clone();
+        answers(
+            turn,
+            &json!({"summary": "s", "repos": [
+                {"path": text(&paths[1]), "reason": "r"},
+                {"path": text(&paths[2]), "reason": "r"},
+            ]}),
+        )
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repos = repos_at(fs.path(), &["api", "web", "shop"]).await;
+    fs_paths.lock().unwrap().clone_from(&repos);
+    for (at, repo) in repos.iter().enumerate() {
+        git_out(repo, &["branch", "-M", "main"]).await;
+        if at < 2 {
+            git_out(repo, &["checkout", "-qb", "release"]).await;
+            commit_file(repo, "released.txt").await;
+        }
+        // Only origin has the one of web.
+        if at == 1 {
+            let tip = git_out(repo, &["rev-parse", "release"]).await;
+            git_out(repo, &["update-ref", "refs/remotes/origin/release", &tip]).await;
+        }
+        // What the person has checked out is work of their own.
+        git_out(repo, &["checkout", "-qb", "mine", "main"]).await;
+        if at == 1 {
+            git_out(repo, &["branch", "-qD", "release"]).await;
+        }
+        commit_file(repo, "draft.txt").await;
+    }
+    let mut before = Vec::new();
+    for repo in &repos {
+        before.push(state_of(repo).await);
+    }
+    let mut req = request(&repos[0], steps(), json!({"planner_picks_repos": true}));
+    req.base = Some("release".into());
+    let id = (svc
+        .start_with("w".into(), "u".into(), req, by(&repos))
+        .await)
+        .unwrap()
+        .run
+        .id;
+    let end = until(&svc, &id, RunStatus::Completed).await;
+
+    assert_eq!(*seen.lock().unwrap(), (true, false), "it read the base");
+    let turns = asked(&executor);
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].cwd.starts_with(&svc.worktrees));
+    assert!(!turns[0].cwd.exists(), "the copy it read is gone");
+    assert!(
+        turns[0].prompt.contains("branch release"),
+        "{}",
+        turns[0].prompt
+    );
+
+    let from: Vec<_> = (end.run.branches.iter())
+        .map(|b| (b.repo.as_str(), b.base_branch.as_deref()))
+        .collect();
+    assert_eq!(
+        from,
+        [
+            ("api", Some("release")),
+            ("shop", Some("main")),
+            ("web", Some("release"))
+        ]
+    );
+    for (branch, repo) in (end.run.branches.iter()).zip([&repos[0], &repos[2], &repos[1]]) {
+        let base = match branch.repo.as_str() {
+            "web" => "origin/release",
+            _ => branch.base_branch.as_deref().unwrap(),
+        };
+        assert_eq!(branch.base_sha, git_out(repo, &["rev-parse", base]).await);
+    }
+    let notes = &end.run.plan_changes[0].notes;
+    assert_eq!(
+        *notes,
+        ["shop has no branch release: the run starts from its default branch main there."]
+    );
+    for (repo, before) in repos.iter().zip(before) {
+        assert_eq!(state_of(repo).await, before);
+        let trees = git_out(repo, &["worktree", "list"]).await;
+        assert!(!trees.contains("detached"), "{trees}");
+    }
+}
+
+#[tokio::test]
+async fn an_unsaved_edit_of_the_person_is_not_what_the_repository_turn_reads() {
+    let seen = Arc::new(Mutex::new(String::new()));
+    let found = seen.clone();
+    let executor = Runs::new(move |turn, _| {
+        if turn.label.ends_with(ASKS) {
+            *found.lock().unwrap() = std::fs::read_to_string(turn.cwd.join("a.txt")).unwrap();
+        }
+        answers(turn, &json!({"summary": "s", "repos": []}))
+    });
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let repos = repos_at(fs.path(), &["api", "web"]).await;
+    std::fs::write(repos[0].join("a.txt"), "half done\n").unwrap();
+    let id = started(&svc, &repos[0], steps(), json!({}), by(&repos)).await;
+    until(&svc, &id, RunStatus::Completed).await;
+    assert_eq!(*seen.lock().unwrap(), "base\n");
+    assert_eq!(
+        std::fs::read_to_string(repos[0].join("a.txt")).unwrap(),
+        "half done\n"
+    );
 }
 
 #[test]
