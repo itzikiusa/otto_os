@@ -159,20 +159,6 @@ pub(crate) async fn dirty_count(checkout: &Path) -> Result<usize> {
 /// Create branch `name` (or `name-2`, `name-3`… when taken) at `base` in
 /// `checkout`'s repository and check it out at `path`. Returns the name.
 pub(crate) async fn create(checkout: &Path, path: &Path, name: &str, base: &str) -> Result<String> {
-    let mut chosen = None;
-    for n in 1..=50 {
-        let candidate = match n {
-            1 => name.to_string(),
-            n => format!("{name}-{n}"),
-        };
-        if !exists(checkout, &candidate).await {
-            chosen = Some(candidate);
-            break;
-        }
-    }
-    let branch = chosen.ok_or_else(|| {
-        Error::Conflict(format!("branches {name} to {name}-50 all exist already"))
-    })?;
     let fail = |e: String| {
         Error::Conflict(format!(
             "could not create the flow's own worktree at {}: {e}",
@@ -187,13 +173,25 @@ pub(crate) async fn create(checkout: &Path, path: &Path, name: &str, base: &str)
     let target = path
         .to_str()
         .ok_or_else(|| fail("the path is not UTF-8".into()))?;
-    git_slow(
-        checkout,
-        &["worktree", "add", "-q", "-b", &branch, "--", target, base],
-    )
-    .await
-    .map_err(|e| fail(e.public_message()))?;
-    Ok(branch)
+    for n in 1..=50 {
+        let branch = match n {
+            1 => name.to_string(),
+            n => format!("{name}-{n}"),
+        };
+        if exists(checkout, &branch).await {
+            continue;
+        }
+        let add = ["worktree", "add", "-q", "-b", &branch, "--", target, base];
+        match git_slow(checkout, &add).await {
+            Ok(_) => return Ok(branch),
+            // Another run took the name since.
+            Err(_) if checked_out(path).await.is_none() && exists(checkout, &branch).await => {}
+            Err(error) => return Err(fail(error.public_message())),
+        }
+    }
+    Err(Error::Conflict(format!(
+        "branches {name} to {name}-50 all exist already"
+    )))
 }
 
 /// The branch checked out in worktree `path`, if any.

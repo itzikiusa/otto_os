@@ -214,6 +214,28 @@ async fn a_resumed_run_checks_its_branch_out_again() {
     repo.attach(&svc.worktrees).await.unwrap();
 }
 
+/// An item started over while its stopped run still cuts its branch: both ask
+/// for one name.
+#[tokio::test]
+async fn runs_that_cut_the_same_branch_at_once_get_one_each() {
+    let fs = tempfile::tempdir().unwrap();
+    let repo = fs.path().join("repo");
+    fixture_repo(&repo).await;
+    for round in 0..3 {
+        let name = format!("factory/{round}");
+        let cut = (0..4).map(|n| {
+            let path = fs.path().join(format!("wt-{round}-{n}"));
+            let (repo, name) = (&repo, &name);
+            async move { crate::branch::create(repo, &path, name, "HEAD").await }
+        });
+        let made = futures_util::future::join_all(cut).await;
+        let mut names: Vec<String> = made.into_iter().map(|m| m.unwrap()).collect();
+        names.sort();
+        let next = |n: &str| format!("{name}{n}");
+        assert_eq!(names, ["", "-2", "-3", "-4"].map(next));
+    }
+}
+
 #[tokio::test]
 async fn a_caller_named_branch_gets_a_suffix_when_taken_and_a_bad_name_is_refused() {
     let executor = MockFlowExecutor::new(|_, _| json!({"summary":"done"}));
