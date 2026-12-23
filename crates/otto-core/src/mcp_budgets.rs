@@ -11,18 +11,15 @@ use std::time::Duration;
 /// Default budget of one upstream daemon request from the bridge.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A database statement (`otto_db_query`, `otto.query_db`, `otto_execute`
-/// around them) may take as long as it needs. It ends when its caller is
-/// gone, never by a clock; this only fills in for "no budget".
-pub const DB_QUERY_CALL_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 3600);
+/// For a call that is work, not one request (a database statement, an API
+/// automation, a page summary by an agent, a tool of a connected MCP server,
+/// `otto_execute` around them): it may take as long as it needs. It ends when
+/// its caller is gone, never by a clock; this only fills in for "no budget".
+pub const NO_CALL_LIMIT: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A text (pod log) fetch: the non-follow logs route runs kubectl with a 60 s
 /// budget of its own.
 pub const TEXT_CALL_TIMEOUT: Duration = Duration::from_secs(65);
-
-/// `browser_summarize`: the route runs a whole agent turn (spawn the CLI, wait
-/// for the TUI, run the turn); 15 min covers a cold spawn and a slow model.
-pub const SUMMARIZE_CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// How long a governed call waits for a human decision before returning
 /// `pending_approval`. The person answers in the thread (its attention dock)
@@ -37,19 +34,19 @@ pub const GOVERNED_WAIT_SECS: u64 = 300;
 pub const SHORTEST_CLIENT_CAP: Duration = Duration::from_secs(600);
 
 /// What the governed proxy allows the tool's own run after the approval wait:
-/// the longest per-tool self-call budget (`api_run_automation`, 180 s) plus a
-/// margin. A database statement gets [`DB_QUERY_CALL_TIMEOUT`] instead.
+/// the longest per-tool self-call budget (`slack_upload_file`, 180 s) plus a
+/// margin. A tool that is work gets [`NO_CALL_LIMIT`] instead.
 pub const GOVERNED_RUN_BUDGET: Duration = Duration::from_secs(190);
 
 /// The per-tool timeout a client is told to allow for Otto's own MCP servers
 /// (`otto`, `otto-browser`): the longest bridge budget plus a minute, so the
 /// bridge (and the daemon behind it) always answers before the client gives up.
-pub const CLIENT_TOOL_TIMEOUT_SECS: u64 = DB_QUERY_CALL_TIMEOUT.as_secs() + GOVERNED_WAIT_SECS + 60;
+pub const CLIENT_TOOL_TIMEOUT_SECS: u64 = NO_CALL_LIMIT.as_secs() + GOVERNED_WAIT_SECS + 60;
 
 /// The per-tool timeout a client is told to allow for a user-configured MCP
-/// server that states none: generous (a downstream Jira/GitHub server may run
-/// a slow search), but bounded so a hung server still surfaces.
-pub const USER_SERVER_TOOL_TIMEOUT_SECS: u64 = 600;
+/// server that states none: what its tools do is work too. A server that died
+/// ends the call, and a person can stop the turn.
+pub const USER_SERVER_TOOL_TIMEOUT_SECS: u64 = CLIENT_TOOL_TIMEOUT_SECS;
 
 #[cfg(test)]
 mod tests {
@@ -60,11 +57,10 @@ mod tests {
         let client = Duration::from_secs(CLIENT_TOOL_TIMEOUT_SECS);
         for budget in [
             CALL_TIMEOUT,
-            DB_QUERY_CALL_TIMEOUT,
+            NO_CALL_LIMIT,
             TEXT_CALL_TIMEOUT,
-            SUMMARIZE_CALL_TIMEOUT,
             Duration::from_secs(GOVERNED_WAIT_SECS) + GOVERNED_RUN_BUDGET,
-            Duration::from_secs(GOVERNED_WAIT_SECS) + DB_QUERY_CALL_TIMEOUT,
+            Duration::from_secs(GOVERNED_WAIT_SECS) + NO_CALL_LIMIT,
         ] {
             assert!(client > budget, "{client:?} <= {budget:?}");
         }

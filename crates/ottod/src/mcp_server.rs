@@ -256,12 +256,12 @@ impl Ctx {
 }
 
 /// How long one `tools/call` may take: the daemon's own per-tool self-call
-/// budget (up to 180 s for an automation) plus slack. The flat 35 s cut long
+/// budget (none for a tool that is work) plus slack. The flat 35 s cut long
 /// tools off while the daemon ran on — the agent saw a failure, retried, and
 /// the tool ran twice.
 fn invoke_timeout(name: &str, args: &Value) -> Duration {
     if name == otto_mcp::code_mode::EXECUTE {
-        return otto_core::mcp_budgets::DB_QUERY_CALL_TIMEOUT;
+        return otto_core::mcp_budgets::NO_CALL_LIMIT;
     }
     let short = name.strip_prefix("otto.").unwrap_or(name);
     otto_server::mcp_outward::call_timeout(short, args) + Duration::from_secs(15)
@@ -599,10 +599,14 @@ mod tests {
     #[test]
     fn long_tools_get_their_daemon_budget() {
         let args = json!({});
-        assert!(invoke_timeout("otto.api_run_automation", &args) > Duration::from_secs(180));
-        assert!(invoke_timeout("api_run_automation", &args) > Duration::from_secs(180));
         assert!(invoke_timeout("otto.list_repos", &args) >= Duration::from_secs(30));
-        for query in ["otto.query_db", "query_db_readonly", "otto_execute"] {
+        for query in [
+            "otto.query_db",
+            "query_db_readonly",
+            "otto.api_run_automation",
+            "run_flow_api_check",
+            "otto_execute",
+        ] {
             assert!(
                 invoke_timeout(query, &args) > Duration::from_secs(24 * 3600),
                 "{query}"

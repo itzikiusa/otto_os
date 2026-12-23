@@ -2261,7 +2261,7 @@ mod tests {
         // Above every bridge budget (a database query has none to speak of).
         assert!(
             std::time::Duration::from_secs(CLIENT_TOOL_TIMEOUT_SECS)
-                > otto_core::mcp_budgets::DB_QUERY_CALL_TIMEOUT
+                > otto_core::mcp_budgets::NO_CALL_LIMIT
         );
     }
 
@@ -2299,7 +2299,8 @@ mod tests {
             "-c",
             "mcp_servers.jira.args=[\"x.js\"]",
             "-c",
-            "mcp_servers.jira.tool_timeout_sec=600",
+            // As long as its tools need: what they do is work.
+            &format!("mcp_servers.jira.tool_timeout_sec={CLIENT_TOOL_TIMEOUT_SECS}"),
         ];
         assert_eq!(out.args[..6], jira.map(String::from));
         // "has space" collides with the bare "has_space": the bare one wins.

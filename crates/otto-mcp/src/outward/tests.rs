@@ -1521,16 +1521,14 @@ fn query_db_routes_to_the_explorer_query_path_without_a_confirmation() {
 }
 
 /// The old limits were 30 s for the reads and the REST tools, 75 s for a
-/// statement that may write.
+/// statement that may write, 180 s for the tools that send several requests.
 #[tokio::test]
-async fn a_database_statement_is_not_cut() {
-    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
-        if uri.path().contains("/db/") {
-            // The caller's timers see an hour pass.
-            tokio::time::pause();
-            tokio::time::advance(std::time::Duration::from_secs(3600)).await;
-            tokio::time::resume();
-        }
+async fn a_tool_that_is_work_is_not_cut() {
+    let app = axum::Router::new().fallback(|| async move {
+        // The caller's timers see an hour pass.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+        tokio::time::resume();
         axum::Json(json!({"rows": [[7]]}))
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1538,9 +1536,10 @@ async fn a_database_statement_is_not_cut() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let rest = crate::code_mode::rest::RestCatalog::new(|_, _| true);
-    let statement = json!({"connection_id": "c1", "statement": "SELECT 1"});
+    let statement = json!({"connection_id": "c1", "statement": "SELECT 1",
+        "workspace_id": "w1", "automation_id": "a1", "check_id": "k1", "run_id": "r1", "cases": []});
     let by_path = json!({"path": {"id": "c1"}, "body": {"statement": "SELECT 1"}});
-    for tool in DB_STATEMENTS {
+    for tool in UNLIMITED_TOOLS {
         let call = async {
             match tool.starts_with("rest_") {
                 true => rest.execute(&client, &base, "t", tool, &by_path).await,
@@ -1751,8 +1750,6 @@ fn long_running_tools_get_a_longer_self_call_budget() {
         call_timeout("api_execute", &json!({"timeout_ms": 999999})).as_secs(),
         75
     );
-    assert!(call_timeout("api_run_automation", &json!({})).as_secs() >= 120);
-    assert!(call_timeout("run_flow_api_check", &json!({})).as_secs() >= 120);
     assert!(call_timeout("k8s_logs", &json!({})).as_secs() > 60);
 }
 
@@ -1790,7 +1787,9 @@ fn multi_request_writes_get_a_budget_that_covers_every_upstream_request() {
         );
         assert!(t(tool) <= GOVERNED_RUN_BUDGET, "{tool}");
     }
-    assert!(t("api_run_automation") <= GOVERNED_RUN_BUDGET);
+    for tool in UNLIMITED_TOOLS {
+        assert_eq!(t(tool), otto_core::mcp_budgets::NO_CALL_LIMIT, "{tool}");
+    }
 }
 
 #[test]

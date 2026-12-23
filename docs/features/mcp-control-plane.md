@@ -206,9 +206,17 @@ every `mcp_health_interval_secs` (default **300 s**; `0` disables it). A server
 connection, DNS + TLS + `initialize`) — is only checked when a governed call
 used it in the last 6 hours, over its parked session when one is live; unused
 servers keep their last health until used or until you press **Health**.
-Each client parks up to **two** sessions: a call that finds both busy waits up
-to 250 ms for one before opening a throwaway session, so parallel calls to one
-`npx` server rarely pay a fresh spawn. Governed calls
+Each client parks up to **two** sessions: a call waits up to 250 ms for a busy
+one before it opens the second, so parallel calls to one `npx` server rarely pay
+a fresh spawn.
+A tool call has **no time limit**: what a tool does may take as long as it needs.
+After 10 s a call gives its session back and goes on over its own connection (at
+most eight such calls per server; more wait for their turn), so a long call never
+keeps others from the server. It ends with its answer, when the server exits or
+the connection breaks, or when its caller gives it up: the server then gets
+`notifications/cancelled` and the connection is closed. A call that may have
+reached the server is never sent again. Connecting, listing tools and a ping keep
+their 20 s. Governed calls
 also record health as they go: a transport failure marks the server unhealthy,
 any answer marks it healthy (written only when the status changes).
 
@@ -1072,7 +1080,9 @@ routes** the restricted token may reach (see §10).
 **Inward — `ottod mcp-tools`** (`mcp_tools.rs`): the per-session server Otto injects
 into its own agents' `.mcp.json` (read-only by construction — GETs or read-only-enforced
 viewer POSTs only, with the canvas, vault, API-client, and cloud-console writers
-as the named Editor-gated exceptions; 20 s timeout, 1 MiB body cap, 500-row cap,
+as the named Editor-gated exceptions; 20 s timeout for a single request and none for
+work such as a query, an API automation, a page summary or a tool of a connected
+server; 1 MiB body cap, 500-row cap,
 redacted, audited). It
 serves the first-party **read-only** tools: the DB connection tools
 (`otto_list_connections`, `otto_db_schema`/`_children`/`_object`, `otto_db_query`),
@@ -1590,8 +1600,7 @@ rule covers the call), `mcp_health_interval_secs`
 is on the daemon's `PATH` and exits cleanly on stdin close; check the **Audit** /
 daemon logs for the spawn error. For `http`, the URL must be **public** — the SSRF
 guard refuses loopback/private/metadata and a host that resolves only to blocked
-addresses. Discovery and health each spawn a short-lived connection; a 20 s timeout
-applies.
+addresses. A 20 s timeout applies to connecting and to each discovery request.
 
 **A tool call returns `pending_approval`.** It hit the risk/approval gate (a
 `dangerous` tool with approval on, a `require_approval` policy, or a per-tool

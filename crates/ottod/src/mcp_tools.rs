@@ -111,7 +111,7 @@ use creds::{config_path_in, parse_creds};
 // MCP profiles — the list/dispatch filter hook: `mcp_tools/profile.rs`.
 mod profile;
 mod reconnect;
-use budgets::{wait_session_budget, ReadCall, SUMMARIZE_CALL_TIMEOUT};
+use budgets::{wait_session_budget, ReadCall};
 // Twin schemas generated from the control-plane catalog: `mcp_tools/listing.rs`.
 mod listing;
 
@@ -1310,15 +1310,14 @@ async fn gateway_call(ctx: &Ctx, namespaced: &str, args: &Value) -> Result<(Valu
         "session_id": ctx.session_id,
         "wait_seconds": GOVERNED_WAIT_SECS,
     });
-    // The daemon may wait on the person's approval, then queue, cold-open
-    // (spawn + initialize) and run the downstream call, each up to
-    // otto-mcp's `OP_TIMEOUT`: the default 20 s gave up first, dropping the
-    // handler mid-call (integrations-4-01).
+    // The daemon may wait on the person's approval, then queue and cold-open
+    // the server; the call itself has no limit there, so it has none here:
+    // giving up first drops the handler mid-call (integrations-4-01).
     let v = ctx
         .post_json_within(
             "/mcp/gateway/invoke",
             &body,
-            Duration::from_secs(GOVERNED_WAIT_SECS) + otto_mcp::client::GATEWAY_CALL_TIMEOUT,
+            Duration::from_secs(GOVERNED_WAIT_SECS) + otto_core::mcp_budgets::NO_CALL_LIMIT,
         )
         .await?;
     let is_error = matches!(
@@ -1393,7 +1392,7 @@ async fn governed_call(ctx: &Ctx, name: &str, args: &Value) -> Result<(Value, bo
 
 /// How long a governed call may take: the daemon first waits up to
 /// `GOVERNED_WAIT_SECS` on a human decision, then runs the tool with its own
-/// self-call budget: at most 180 s, or none for a database statement.
+/// self-call budget: at most 180 s, or none for a tool that is work.
 fn governed_budget(tool: &str, args: &Value) -> Duration {
     let short = tool.strip_prefix("otto.").unwrap_or(tool);
     let run = otto_server::mcp_outward::call_timeout(short, args);
@@ -1913,8 +1912,10 @@ async fn tell_progress(tx: &tokio::sync::mpsc::UnboundedSender<Value>, token: Va
     if token.is_null() {
         return std::future::pending().await;
     }
-    for told in 1u64.. {
+    let mut told = 0u64;
+    loop {
         tokio::time::sleep(PROGRESS_EVERY).await;
+        told += 1;
         let _ = tx.send(json!({
             "jsonrpc": "2.0",
             "method": "notifications/progress",

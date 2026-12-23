@@ -53,30 +53,34 @@ pub const MULTI_REQUEST_WRITES: &[&str] = &[
 /// here because the Explorer's `/db/query` route honours the caller's cap.
 pub const QUERY_DB_MAX_ROWS: u64 = 200;
 
-/// The tools that run a statement on a person's database, also through the
-/// generic REST tools. A statement takes as long as it needs: cutting a write
-/// halfway is worse than waiting for it.
-pub const DB_STATEMENTS: &[&str] = &[
+/// The tools whose call is work, not one request: a statement on a person's
+/// database (also through the generic REST tools), and the tools that send
+/// several API requests, each with its own timeout. They take as long as they
+/// need: cutting a write halfway is worse than waiting for it.
+pub const UNLIMITED_TOOLS: &[&str] = &[
     "query_db",
     "query_db_readonly",
     "rest_post_connections_by_id_db_query",
     "rest_post_connections_by_id_db_mcp_query",
     "rest_post_db_widgets_by_id_run",
+    "api_run_automation",
+    "run_flow_api_check",
+    "security_run_cases",
 ];
 
 /// Wall-clock budget of one governed self-call. The flat 30 s cut off calls
 /// whose route legitimately runs longer: a saved API request may itself wait
-/// up to its `timeout_ms` (≤ 60 s), an automation runs several, pod logs shell
-/// out to kubectl with a 60 s budget. A multi-request write gets enough for
+/// up to its `timeout_ms` (≤ 60 s), pod logs shell out to kubectl with a 60 s
+/// budget. A multi-request write gets enough for
 /// every upstream request it makes (integrations-6-01): a timeout there told
 /// the agent "failed" after the issue/page/merge had landed, and its retry
 /// made a duplicate. Every value stays at or below `GOVERNED_RUN_BUDGET`,
-/// but for a database statement ([`DB_STATEMENTS`]): it has no budget and
-/// ends on the server when its caller is gone. The AWS queries only start one
+/// but for [`UNLIMITED_TOOLS`]: they have no budget and end when their caller
+/// is gone. The AWS queries only start one
 /// or ask how it is going. Pure — unit-tested.
 pub fn call_timeout(tool: &str, args: &Value) -> Duration {
-    if DB_STATEMENTS.contains(&tool) {
-        return otto_core::mcp_budgets::DB_QUERY_CALL_TIMEOUT;
+    if UNLIMITED_TOOLS.contains(&tool) {
+        return otto_core::mcp_budgets::NO_CALL_LIMIT;
     }
     let secs = match tool {
         "api_execute" => {
@@ -87,7 +91,6 @@ pub fn call_timeout(tool: &str, args: &Value) -> Duration {
                 .min(60_000);
             ms / 1000 + 15
         }
-        "api_run_automation" | "run_flow_api_check" | "security_run_cases" => 180,
         "k8s_logs" | "k8s_action" | "aws_athena_query" | "aws_athena_get_query" => 75,
         // ≤30 s per pod request + a pod list + proxy start-up.
         "k8s_pod_http" => 90,

@@ -2054,7 +2054,7 @@ if (value && typeof value.hasNext === 'function' && typeof value.next === 'funct
 /// set (`0` = none, like every other engine), else `default`.
 fn script_timeout(timeout_ms: Option<u64>, default: std::time::Duration) -> std::time::Duration {
     match timeout_ms {
-        Some(0) => otto_core::mcp_budgets::DB_QUERY_CALL_TIMEOUT,
+        Some(0) => otto_core::mcp_budgets::NO_CALL_LIMIT,
         Some(ms) => std::time::Duration::from_millis(ms),
         None => default,
     }
