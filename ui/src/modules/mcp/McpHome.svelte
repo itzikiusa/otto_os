@@ -97,7 +97,7 @@
     <p class="lead"><Icon name="check" size={16} /> Nothing waits on you.</p>
     {#each sentences as s (s.testid)}
       <div data-testid={s.testid}>
-        <button class="destination" aria-label={s.link} onclick={() => router.go(s.to)}>
+        <button class="destination" onclick={() => router.go(s.to)}>
           <strong>{labels[s.testid]}</strong>
           <span>{s.text}</span>
           <span class="next">{s.link} <Icon name="chevronRight" size={12} /></span>
