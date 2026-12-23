@@ -6,10 +6,11 @@
   import LazyMount from '../lib/components/LazyMount.svelte';
   import { lazyComponent } from '../lib/lazy-component.svelte';
   import { workingNow } from '../lib/workingNow';
+  import { needsNow } from './needsNow';
   import { triage } from './triage.svelte';
 
   const NavNow = lazyComponent(() => import('./NavNow.svelte'));
   triage.watchApprovals();
 </script>
 
-{#if triage.items.length > 0 || workingNow().total > 0}<LazyMount lazy={NavNow} what="the Now block" quiet />{/if}
+{#if needsNow().text || workingNow().total > 0}<LazyMount lazy={NavNow} what="the Now block" quiet />{/if}

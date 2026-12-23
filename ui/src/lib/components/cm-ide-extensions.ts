@@ -1,5 +1,5 @@
 // Pro IDE extensions for CodeEditor (JetBrains GoLand / IntelliJ parity):
-// 1-click gutter breakpoints right beside line numbers (including read-only SDK files),
+// 1-click gutter breakpoints just before the line numbers (including read-only SDK files),
 // combined breakpoint/run/lightbulb gutter, semantic coloring + rainbow brackets + quick-doc hover,
 // full JetBrains macOS keymap (`cm-ide-keymap.ts`), and `Git ▸` / `Local History ▸` menus.
 
@@ -9,7 +9,7 @@ import {
   type DecorationSet, type ViewUpdate,
 } from '@codemirror/view';
 import {
-  EditorState, RangeSet, StateEffect, StateField,
+  EditorState, Prec, RangeSet, StateEffect, StateField,
   type Extension, type Range,
 } from '@codemirror/state';
 import { addCursorAbove, addCursorBelow, moveLineDown, moveLineUp } from '@codemirror/commands';
@@ -380,7 +380,8 @@ export function createIdeGutterExtensions(opts: CreateIdeExtensionsOptions): Ext
   };
 
   const bulbCacheByView = new WeakMap<EditorView, { doc: EditorState['doc']; line: number; hasDet: boolean }>();
-  const bpAndRunGutter = gutter({
+  // Before the line numbers, so a file with few marks keeps its numbers next to its code.
+  const bpAndRunGutter = Prec.high(gutter({
     class: 'cm-ide-bp-gutter',
     markers(view) {
       const { map, muted, pausedLine, selectedLine, hoverLine } = view.state.field(bpField);
@@ -443,7 +444,7 @@ export function createIdeGutterExtensions(opts: CreateIdeExtensionsOptions): Ext
       return RangeSet.of(markers, true);
     },
     initialSpacer: () => bpSpacer,
-  });
+  }));
 
   const gutterHandlers = ViewPlugin.fromClass(class {
     private dom: HTMLElement;

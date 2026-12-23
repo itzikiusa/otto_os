@@ -22,7 +22,7 @@
 import { startMeasurement } from '../lib/telemetry';
 import { loadErrorText } from '../lib/loadError';
 import { reloadForStaleChunk } from '../lib/staleChunk';
-import type { Component } from 'svelte';
+import { untrack, type Component } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { auth } from '../lib/stores/auth.svelte';
 import { ui } from '../lib/stores/ui.svelte';
@@ -175,7 +175,9 @@ export function loadPage(key: string): Promise<PageComponent> {
       void ensureRightPanel();
       preloadAgentsSubchunks();
     }
-    failed.delete(key);
+    // Only when there is one: an IDE guest's page is asked for from a template, where
+    // Svelte refuses any write to a reactive map, even one that removes nothing.
+    if (untrack(() => failed.has(key))) failed.delete(key);
     const measured = startMeasurement('ui.chunk', key);
     p = load().then(
       (m) => {

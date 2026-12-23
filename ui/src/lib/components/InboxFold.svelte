@@ -29,10 +29,12 @@
     actions?: Snippet;
     /** A parent level: start twisty, rows indented under a guide line. */
     folder?: boolean;
+    /** A folder head that reads as a plain heading: quiet, its rows not indented. */
+    flat?: boolean;
     children: Snippet;
   }
 
-  let { label, ariaLabel, count, expanded = false, ontoggle, testid, sticky = false, leading, actions, folder = false, children }: Props = $props();
+  let { label, ariaLabel, count, expanded = false, ontoggle, testid, sticky = false, leading, actions, folder = false, flat = false, children }: Props = $props();
 
   // A folder head is a tree node: → unfolds, ← folds (swapped in RTL).
   function treeKey(e: KeyboardEvent): void {
@@ -47,7 +49,7 @@
 
 <section class="if-group" class:sticky aria-label={ariaLabel ?? label}>
   {#if ontoggle}
-    <button type="button" class="if-fold" class:folder aria-expanded={expanded} data-testid={testid} onclick={ontoggle} onkeydown={treeKey}>
+    <button type="button" class="if-fold" class:folder class:flat aria-expanded={expanded} data-testid={testid} onclick={ontoggle} onkeydown={treeKey}>
       {#if folder}<span class="if-twisty" class:open={expanded}><Icon name="chevronRight" size={12} /></span>{/if}
       {@render leading?.()}
       <span class="if-name ellipsis" dir="auto">{label}</span>
@@ -67,7 +69,7 @@
     <h2 class="if-label">{label}</h2>
   {/if}
   {#if folder}
-    <div class="if-children" class:open={expanded}>{@render children()}</div>
+    <div class="if-children" class:flat class:open={expanded}>{@render children()}</div>
   {:else}
     {@render children()}
   {/if}
@@ -155,6 +157,8 @@
   .if-fold.folder .if-name {
     font-weight: 600;
   }
+  .if-fold.folder.flat { color: var(--text-dim); font-size: var(--fs-s); }
+  .if-fold.folder.flat .if-name { font-weight: 500; }
   .if-twisty {
     display: grid;
     flex: none;
@@ -180,7 +184,8 @@
     flex-direction: column;
     padding-inline-start: 16px;
   }
-  .if-children.open::before {
+  .if-children.flat { padding-inline-start: 0; }
+  .if-children.open:not(.flat)::before {
     content: '';
     position: absolute;
     inset-block: 0;

@@ -1,4 +1,4 @@
-import { getDateTimeFormat } from './intlCache.ts';
+import { clockText, getDateTimeFormat } from './intlCache.ts';
 // One humane label for a stored schedule (`{cadence:'interval'|'daily'|'weekly'|
 // 'cron'|'once', …}`) — the shape scheduled tasks, personal agents and workflow
 // triggers share. content.md §6: cadences read as people say them ("Every day",
@@ -92,7 +92,7 @@ export function cronHuman(expr: string): string | null {
   const mm = mi.padStart(2, '0');
   if (hr === '*' && dom === '*' && dow === '*') return `Every hour at :${mm}`;
   if (!/^\d{1,2}$/.test(hr) || Number(hr) > 23) return null;
-  const at = `${hr.padStart(2, '0')}:${mm}`;
+  const at = clockText(`${hr}:${mm}`);
   if (dom === '*' && dow === '*') return `Every day at ${at}`;
   if (dom === '*') {
     const days = cronDays(dow);
@@ -130,10 +130,10 @@ export function cadenceLabel(
     return opts.cronExpr === false || !expr ? 'Cron' : `Cron ${expr} · ${tz}`;
   }
   if (c === 'once') {
-    const at = typeof s.run_at === 'string' ? runAtLocal(s.run_at, tz).replace('T', ' ') : '';
-    return at ? `Once at ${at} · ${tz}` : 'Once';
+    const [day, at] = typeof s.run_at === 'string' ? runAtLocal(s.run_at, tz).split('T') : [];
+    return day && at ? `Once at ${day} ${clockText(at)} · ${tz}` : 'Once';
   }
-  const at = (s.at as string) ?? '09:00';
+  const at = clockText((s.at as string) ?? '09:00');
   if (c === 'daily') return `Daily at ${at} · ${tz}`;
   return `${WEEKDAY_PLURAL[Number(s.weekday ?? 0)] ?? WEEKDAY_PLURAL[0]} at ${at} · ${tz}`;
 }

@@ -1,8 +1,9 @@
 // "Show what he uses": the sidebar lists the person's pinned modules, the ones
 // used in the last 30 days (GET /telemetry/navigation, all device classes)
-// and any module whose badge needs them; everything else folds under ONE
-// "More" row. Until there is usage data the built-in defaults stand in.
-// Customize sidebar (edit mode) still lists and controls every module; ⌘K
+// and any module whose badge needs them. The rest folds: in the Navigator
+// inside each section (`foldSections`), on the Rail and the phone bar under ONE
+// "More" (`splitMore`). Until there is usage data the built-in defaults stand
+// in. Customize sidebar (edit mode) still lists and controls every module; ⌘K
 // "Go to" is untouched. Pure (unit/sidebarMore.test.ts).
 
 /** Shown before any usage is known (Settings has its own footer button). */
@@ -36,6 +37,34 @@ export function barOrder<M extends { id: string }>(modules: readonly M[], favori
  *  (shown selected there), so nothing moves under the pointer on a click. */
 export function shownModules(o: { favorites: readonly string[]; used: readonly string[] | null; badged: readonly string[] }): Set<string> {
   return new Set([...o.favorites, ...(o.used && o.used.length > 0 ? o.used : DEFAULT_SHOWN), ...o.badged]);
+}
+
+/** Every section with its shown modules, and in `rest` the ones that fold
+ *  inside it, both in sidebar order. */
+export function foldSections<M extends { id: string }, S extends { modules: M[] }>(sections: readonly S[], shown: ReadonlySet<string>): (S & { rest: M[] })[] {
+  return sections.map((sec) => ({
+    ...sec,
+    modules: sec.modules.filter((m) => shown.has(m.id)),
+    rest: sec.modules.filter((m) => !shown.has(m.id)),
+  }));
+}
+
+export interface SectionFold {
+  id: string;
+  /** Modules it shows without its `rest`. */
+  shown: number;
+  /** There is a Favorites section on top. */
+  favorites: boolean;
+  /** Folded / opened by hand, as saved. */
+  collapsed: readonly string[];
+  opened: readonly string[];
+}
+
+/** Whether a section is open. With favorites on top the others are one line
+ *  each until opened by hand, and so is a section nobody used lately; without
+ *  favorites a section stays open until it is folded by hand. */
+export function sectionStartsOpen(f: SectionFold): boolean {
+  return f.favorites || f.shown === 0 ? f.opened.includes(f.id) : !f.collapsed.includes(f.id);
 }
 
 /** Sections keep only the shown modules (an emptied section drops out); the

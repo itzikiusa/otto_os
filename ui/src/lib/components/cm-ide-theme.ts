@@ -4,7 +4,7 @@
 
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import type { Extension } from '@codemirror/state';
-import { EditorView } from '@codemirror/view';
+import { EditorView, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 
 import {
@@ -193,6 +193,8 @@ function makeEditorSurfaceTheme(
   scheme?: ConcreteIdeColorSchemeId | 'jetbrains-dark' | 'jetbrains-light',
 ): Extension {
   const paletteVars = resolvePaletteOverrides(dark, ideMode, scheme);
+  // The IDE's current line is a band a person finds at a glance; the scheme's own value is a hint.
+  const activeLine = ideMode ? 'color-mix(in srgb, var(--syn-fg) 8%, transparent)' : 'var(--syn-active-line)';
   return EditorView.theme(
     {
       '&': {
@@ -219,7 +221,7 @@ function makeEditorSurfaceTheme(
         backgroundColor: 'var(--syn-selection)',
       },
       '.cm-activeLine': {
-        backgroundColor: 'var(--syn-active-line)',
+        backgroundColor: activeLine,
       },
       '.cm-gutters': {
         backgroundColor: ideMode ? 'var(--syn-gutter-bg)' : 'transparent',
@@ -229,7 +231,7 @@ function makeEditorSurfaceTheme(
         minHeight: '100%',
       },
       '.cm-activeLineGutter': {
-        backgroundColor: 'var(--syn-active-line)',
+        backgroundColor: activeLine,
         color: 'var(--syn-fg)',
       },
       '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': {
@@ -434,7 +436,7 @@ export function createIdeSyntaxTheme(opts: {
   let cached = themeExtCache.get(key);
   if (!cached) {
     const surface = makeEditorSurfaceTheme(dark, ideMode, scheme);
-    cached = plain ? surface : [surface, highlightExt];
+    cached = [surface, plain ? [] : highlightExt, ideMode ? [highlightActiveLine(), highlightActiveLineGutter()] : []];
     themeExtCache.set(key, cached);
   }
   return cached;

@@ -4,7 +4,7 @@ html[data-look] .shell .rt-composer:not(:focus-within) {
   box-shadow: none;
   border-color: var(--separator);
 }
-html[data-look] .shell .rt-bubble { background-color: var(--accent-faint); }
+html[data-look] .shell .rt-bubble { background-color: var(--accent-soft); }
 html[data-look] .shell :is(.page-header-bar, .navigator, .rail) button {
   font-variant-numeric: tabular-nums;
 }
@@ -61,11 +61,7 @@ html[data-look="prism"] .shell .sidebar-material {
 .shell .top-nav .sidebar { height: auto; min-inline-size: 0; }
 .shell .top-nav .split { min-height: 0; }
 
-html[data-look] .shell .ld-list .side-list { background: var(--bg-sidebar); }
-html[data-look] .shell .ld-list .tr-row.compact.active {
-  background: var(--accent-soft);
-  box-shadow: none;
-}
+html[data-look] .shell .ld-list .side-list { --side-bg: var(--bg-sidebar); background: var(--side-bg); }
 html[data-look] .shell .th-page .dc-card.floating {
   background: var(--surface);
   box-shadow: none;
@@ -80,7 +76,6 @@ html[data-look="horizon"] .shell .side-list .tr-row.compact.active {
   box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 html[data-look="grid"] .shell .side-list .tr-row { border-block-end: 1px solid var(--separator); }
-html[data-look="grid"] .shell .side-list .tr-row.compact.active { background: var(--accent-soft-strong); }
 html[data-look="grid"] .shell .page-header-bar { background: var(--surface-2); }
 html[data-look="paper"] .shell .side-list .tr-row.compact.active { background: var(--surface); }
 html[data-look="paper"] .shell .ph-title-text { line-height: 1.2; }

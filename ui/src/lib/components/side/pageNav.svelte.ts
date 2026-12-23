@@ -6,7 +6,7 @@
 // groups) gets the Back first and the outer list's Back after it. Depth, not
 // registration order: Svelte runs a child's $effect before its parent's, so a
 // nested ListDetail mounted with the page claims first.
-import { untrack, type Snippet } from 'svelte';
+import type { Snippet } from 'svelte';
 import { keyContext } from '../../keys';
 import type { MenuItem } from '../../contextmenu.svelte';
 import type { PaneHeader } from './context';
@@ -57,6 +57,9 @@ export function listPageMenu(pane?: () => MenuItem[], page?: () => MenuItem[]): 
 
 class PageNav {
   private entries: PaneNavEntry[] = $state.raw([]);
+  /** The same list, not reactive: a release (an effect's cleanup) reads state as
+   *  it was before the update, which would drop a page claimed in that update. */
+  private current: PaneNavEntry[] = [];
   private details: (() => void)[] = [];
 
   /** A Detail pane that can be toggled (⌥⌘B); the last mounted wins. */
@@ -72,10 +75,9 @@ class PageNav {
 
   /** Register from an $effect; returns the release. */
   claim(entry: PaneNavEntry): () => void {
-    // untrack: the claiming $effect must not depend on the list it writes.
-    this.entries = [...untrack(() => this.entries), entry];
+    this.entries = this.current = [...this.current, entry];
     return () => {
-      this.entries = untrack(() => this.entries).filter((e) => e !== entry);
+      this.entries = this.current = this.current.filter((e) => e !== entry);
     };
   }
 

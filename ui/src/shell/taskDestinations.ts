@@ -53,7 +53,7 @@ async function gitLink(workspace: string, parts: readonly string[]): Promise<Tas
     // Git consumes a deep link after revealing the PR tab, so the route
     // alone can no longer tell the PR list from a specific review.
     const { prWorkspace } = await import('../modules/git/prWorkspaceStore.svelte');
-    const n = prWorkspace.tabs(r.id).active;
+    const n = prWorkspace.front(r.id);
     if (n) return { kind: 'git', repo: r.id, path: r.path, tab: 'pr', ref: String(n), label: r.name + ' · PR #' + n };
   }
   if (tab !== 'graph' && tab !== 'pr' && tab !== 'prs' && tab !== 'review') return null;

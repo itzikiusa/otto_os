@@ -207,7 +207,7 @@
     font-size: var(--fs-xs);
     font-weight: 500;
     letter-spacing: -0.01em;
-    line-height: 1;
+    line-height: 1.3;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

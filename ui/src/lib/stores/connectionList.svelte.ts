@@ -108,7 +108,9 @@ class ConnectionListStore {
   get error(): string | null { return this.loadIssue?.detail ?? null; }
   checks: Record<Id, ConnCheck> = $state.raw(readJsonMap<ConnCheck>(CHECKS_KEY));
 
-  private openedAt: Record<Id, string> = readJsonMap<string>(OPENED_KEY);
+  /** When this device last opened each connection. The only record of it for a
+   *  Kafka cluster, whose API keeps none. */
+  openedAt: Record<Id, string> = $state.raw(readJsonMap<string>(OPENED_KEY));
 
   private wsKey: Id | null = null;
   private listeners = new Set<(rows: Connection[]) => void>();

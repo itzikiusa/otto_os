@@ -2,10 +2,12 @@ import { safeJsonParse, safeJsonParseResult } from '../lib/safeJson.ts';
 // Pure data model, sorting, permission helpers, and keyboard triage intent
 // mapping for the global `⌘⇧A` Cross-Workspace Triage Bar (`TriageBar.svelte`).
 
-import type { McpApproval, Session, WorkspaceWithRole } from '../lib/api/types';
+import type { ActiveWorkflowRun, McpApproval, Session, WorkspaceWithRole } from '../lib/api/types';
+import { agentThreadNames, plainThreadTitle } from '../lib/personalAgentBadges.ts';
 import { hiddenFromAgents, opensInThreads, SCRATCH_ID } from '../lib/stores/sessionBuckets.ts';
+import { runWaits } from '../lib/workflowRunWords.ts';
 
-export type TriageItemKind = 'approval' | 'session' | 'thread';
+export type TriageItemKind = 'approval' | 'session' | 'thread' | 'workflow';
 
 export interface TriageApprovalDetails {
   /** Concrete action lead ("Approve db.write on ledger") so similar asks differ. */
@@ -97,7 +99,7 @@ export function compactTriageSession(s: Session): TriageSessionSummary {
   if (meta) {
     for (const k of [
       'surface', 'threads_terminal', 'ide_terminal', 'show_in_agents', 'delegated_by', 'parent_session_id', 'handover_from',
-      'scope', 'ui_scope', 'hidden', 'kind', 'origin', 'source', 'automation', 'scheduled_task_id', 'workflow_run_id', 'loop_id', 'personal_agent_id',
+      'scope', 'ui_scope', 'hidden', 'kind', 'origin', 'source', 'automation', 'scheduled_task_id', 'workflow_run_id', 'loop_id', 'personal_agent_id', 'personal_agent', 'personal_agent_name',
     ]) {
       if (meta[k] !== undefined) slimMeta[k] = meta[k];
     }
@@ -198,7 +200,7 @@ function ts(iso?: string): number {
 }
 
 /** Combine pending MCP approvals + blocked/waiting sessions & threads across
- *  ALL workspaces. Approvals come first (actionable inline), then waiting
+ *  ALL workspaces, and the current workspace's waiting workflow runs. Approvals come first (actionable inline), then waiting
  *  sessions/threads, sorted newest-first within each group. */
 export function buildTriageItems(input: {
   approvals: readonly McpApproval[];
@@ -206,6 +208,8 @@ export function buildTriageItems(input: {
   otherWsSessions: readonly TriageSessionSummary[];
   needsYou: Record<string, boolean>;
   runtimeWaiting: readonly RuntimeWaitingLike[];
+  /** The current workspace's active runs (the only ones this window knows). */
+  runs?: readonly ActiveWorkflowRun[];
   workspaces: readonly Pick<WorkspaceWithRole, 'id' | 'name'>[];
   currentWorkspaceId: string | null;
 }): TriageItem[] {
@@ -249,7 +253,7 @@ export function buildTriageItems(input: {
     waitingRows.push({
       id: `${thread ? 'thread' : 'session'}:${s.id}`,
       kind: thread ? 'thread' : 'session',
-      title: s.title || (thread ? 'Untitled thread' : 'Untitled session'),
+      title: agentThreadNames(s.meta, s.title ?? '')?.agent || s.title || (thread ? 'Untitled thread' : 'Untitled session'),
       detail: thread ? `Thread · ${s.provider} · waiting for your input` : `Agent · ${s.provider} · waiting for your input`,
       workspaceId: scratch ? null : s.workspace_id ?? input.currentWorkspaceId,
       workspaceName: scratch ? 'No workspace' : labelForWs(s.workspace_id ?? input.currentWorkspaceId),
@@ -270,13 +274,27 @@ export function buildTriageItems(input: {
     waitingRows.push({
       id: `thread:${r.id}`,
       kind: 'thread',
-      title: r.title?.trim() || 'Waiting thread',
+      title: plainThreadTitle(r.title ?? '') || 'Waiting thread',
       detail: 'Thread · waiting for your approval or answer',
       workspaceId: input.currentWorkspaceId,
       workspaceName: labelForWs(input.currentWorkspaceId),
       at: since && Number.isFinite(since.getTime()) ? since.toISOString() : undefined,
       sessionId: r.id,
       route: `threads/${encodeURIComponent(r.id)}`,
+    });
+  }
+
+  for (const r of input.runs ?? []) {
+    if (!runWaits(r)) continue;
+    waitingRows.push({
+      id: `workflow:${r.run_id}`,
+      kind: 'workflow',
+      title: r.workflow_name,
+      detail: r.current_step ? `Workflow · waiting at ${r.current_step}` : 'Workflow · waiting for you',
+      workspaceId: input.currentWorkspaceId,
+      workspaceName: labelForWs(input.currentWorkspaceId),
+      at: r.started_at,
+      route: `workflows/${encodeURIComponent(r.workflow_id)}/runs/${encodeURIComponent(r.run_id)}`,
     });
   }
 

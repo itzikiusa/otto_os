@@ -405,10 +405,10 @@ async function uiState(B, state, env) {
   try {
     if (state === 'tiled') {
       await hash('#/agents');
-      await page.getByRole('button', { name: 'Tiled view', exact: true }).click({ timeout: 10_000 });
+      await page.getByTestId('agents-view-tiles').click({ timeout: 10_000 });
     } else if (state === 'focus') {
       await hash('#/agents');
-      await page.getByRole('button', { name: 'Tabbed view', exact: true }).click({ timeout: 10_000 });
+      await page.getByTestId('agents-view-one').click({ timeout: 10_000 });
       const row = page.locator('.navigator .nested-item:not(.archived)', { hasText: 'load-1' }).first();
       if (await row.count()) await row.click({ timeout: 5_000 });
     } else if (state === 'home') {
@@ -718,7 +718,7 @@ async function main() {
       const churnEnd = Date.now() + 90_000;
       let opens = 0;
       await B.page.evaluate(() => (location.hash = '#/agents'));
-      await B.page.getByRole('button', { name: 'Tabbed view', exact: true }).click({ timeout: 10_000 }).catch(() => {});
+      await B.page.getByTestId('agents-view-one').click({ timeout: 10_000 }).catch(() => {});
       while (Date.now() < churnEnd) {
         safetyCheck('view-churn');
         for (let i = 1; i <= LEAK_N; i++) {
@@ -783,7 +783,7 @@ async function main() {
       log(`manual sessions killed (reconnectable); emulators=${agentCount()} ${JSON.stringify(await status())}`);
       // user opens each manual session in the UI -> terminal attach -> ensure_live resumes it
       await B.page.evaluate(() => (location.hash = '#/agents'));
-      await B.page.getByRole('button', { name: 'Tabbed view', exact: true }).click({ timeout: 10_000 }).catch(() => {});
+      await B.page.getByTestId('agents-view-one').click({ timeout: 10_000 }).catch(() => {});
       for (let i = 1; i <= 2; i++) {
         await B.page.locator('.navigator .nested-item:not(.archived)', { hasText: `load-${i}` }).first().click({ timeout: 5_000 }).catch((e) => log(`open load-${i}: ${e}`));
         await sleep(6000);

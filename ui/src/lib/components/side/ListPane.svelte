@@ -37,12 +37,16 @@
     secondary?: { icon: IconName; label: string; onclick: () => void; disabled?: boolean; testid?: string };
     /** Everything else, under ⋯ (after "Hide <name> ⌘B"). */
     menu?: () => MenuItem[];
+    /** 'search': the ⋯ ends the search row instead, so `views` get the whole header. */
+    menuAt?: 'head' | 'search';
     /** A segmented control in place of the name (views AS the header). */
     views?: Snippet;
     /** Multi-select: replaces the header (count · Clear · one action · ⋯). */
     selection?: Snippet;
     /** One search row (`searchRow`, not `search`: a page's own `search` state would shadow it). */
     searchRow?: Snippet;
+    /** ⌘F while the search row is put away: the host opens it. */
+    onfind?: () => void;
     /** One row of Tabs or chips — never two (Agents, whose list spans
      *  workspaces, adds its scope switch and status counts). */
     filterRow?: Snippet;
@@ -62,11 +66,12 @@
     testid?: string;
     children: Snippet;
   }
-  let { name, count = null, primary, secondary, menu, views, selection, searchRow, filterRow, footer, loading = false, error = null, issue, onretry, onrefresh, head = true, as = 'aside', rows, testid, children }: Props = $props();
+  let { name, count = null, primary, secondary, menu, menuAt = 'head', views, selection, searchRow, onfind, filterRow, footer, loading = false, error = null, issue, onretry, onrefresh, head = true, as = 'aside', rows, testid, children }: Props = $props();
 
   const ld = getContext<ListDetailCtx | null | undefined>(LIST_HOST);
   const label = $derived(name ?? ld?.name ?? '');
   const canHide = $derived(!!ld?.canHide);
+  const menuInSearch = $derived(menuAt === 'search' && !!searchRow);
   // A phone showing the list as the page: PageHeader draws this header.
   const shownCount = $derived(loading || error ? null : count);
   $effect(() => ld?.setHeader({ name: label, count: shownCount, primary, menu, views }));
@@ -85,7 +90,10 @@
     const onKey = (e: KeyboardEvent): void => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f') return;
       const input = node.querySelector<HTMLInputElement>('.side-pane-search input');
-      if (!input) return;
+      if (!input) {
+        if (onfind) { e.preventDefault(); onfind(); }
+        return;
+      }
       e.preventDefault();
       input.focus();
       input.select();
@@ -94,6 +102,14 @@
     return { destroy: () => node.removeEventListener('keydown', onKey) };
   }
 </script>
+
+{#snippet moreButton()}
+  {#if canHide || menu}
+    <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="{label} actions" title="More" data-testid={testid ? `${testid}-more` : undefined} onclick={openMenu}>
+      <Icon name="more" size={16} />
+    </button>
+  {/if}
+{/snippet}
 
 <svelte:element this={as} class="side-list" aria-label={label} data-testid={testid} use:findKey>
   {#if selection}
@@ -127,14 +143,10 @@
           <Icon name={primary.icon} size={16} />
         </button>
       {/if}
-      {#if canHide || menu}
-        <button type="button" class="icon-btn" aria-haspopup="menu" aria-label="{label} actions" title="More" data-testid={testid ? `${testid}-more` : undefined} onclick={openMenu}>
-          <Icon name="more" size={16} />
-        </button>
-      {/if}
+      {#if !menuInSearch}{@render moreButton()}{/if}
     </header>
   {/if}
-  {#if searchRow}<div class="side-pane-search">{@render searchRow()}</div>{/if}
+  {#if searchRow}<div class="side-pane-search" class:with-tools={menuInSearch}>{@render searchRow()}{#if menuInSearch && !ld?.phoneList && head}{@render moreButton()}{/if}</div>{/if}
   {#if filterRow}<div class="side-pane-filters">{@render filterRow()}</div>{/if}
   <div class="side-pane-body" use:listNav={{ rows }} use:pullToRefresh={onrefresh}>
     {#if loading || error}

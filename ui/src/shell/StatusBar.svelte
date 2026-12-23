@@ -29,7 +29,7 @@
   import { listenerIndicator } from '../modules/settings/daemonIndicators';
   import LazyMount from '../lib/components/LazyMount.svelte';
   import { MachineChipChunk } from './lazyDialogs';
-  import { triage } from './triage.svelte';
+  import { needsNow } from './needsNow';
   import './sidePanelBadges.svelte'; // registers the Side panel's live badges (sidePanelChrome.badges)
 
   let { restart, onprobe }: { restart?: 'pending' | 'failed'; onprobe?: () => void } = $props();
@@ -108,7 +108,7 @@
       All activity · {now.total} working
     </button>
     <span class="sr-only" role="status" aria-live="polite">
-      {triage.items.length > 0 ? `${triage.items.length} ${triage.items.length === 1 ? 'needs' : 'need'} you` : ''}
+      {needsNow().text}
     </span>
     {#if restart === 'failed'}
       <button type="button" class="sb-item sb-btn sb-warn" onclick={onprobe} title="Check whether Otto is ready"

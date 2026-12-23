@@ -936,7 +936,7 @@
           "Choose where to start reading and fetch a bounded set of messages.",
           "Inspect a message key, headers, and payload to follow the event through the system."
         ],
-        "source": "ui/src/modules/brokers/BrokersPage.svelte",
+        "source": "ui/src/modules/brokers/ClusterViewer.svelte",
         "start": 50,
         "duration": 20,
         "voice": [

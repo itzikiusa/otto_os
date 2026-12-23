@@ -10,8 +10,10 @@
     /** Shown when `iso` is missing/unparseable. */
     fallback?: string;
     class?: string;
+    /** "3 min ago" instead of "3m ago". */
+    long?: boolean;
   }
-  let { iso, fallback = '—', class: klass = '' }: Props = $props();
+  let { iso, fallback = '—', class: klass = '', long = false }: Props = $props();
 
   const ms = $derived(iso == null || iso === '' ? NaN : typeof iso === 'number' ? iso : Date.parse(iso));
   const valid = $derived(Number.isFinite(ms) && ms > 0);
@@ -21,7 +23,7 @@
 </script>
 
 {#if valid && isoAttr}
-  <time class={klass} datetime={isoAttr} title={fullTitle}>{rel(ms)}</time>
+  <time class={klass} datetime={isoAttr} title={fullTitle}>{rel(ms, { long })}</time>
 {:else}
   <span class={klass}>{fallback}</span>
 {/if}

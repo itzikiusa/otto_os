@@ -721,7 +721,6 @@
   .ph-tabs-inline::-webkit-scrollbar {
     display: none;
   }
-  .ph-tabs-inline > :global(.otabs) { border-block-end: 0; }
   .ph-actions-wrap {
     flex: 1 1 0;
     min-width: 0;
@@ -770,12 +769,12 @@
   .phone-top .ph-actions-wrap { flex: 0 1 auto; }
   .ph-list-primary { min-inline-size: 38px; }
   .ph-views { display: flex; align-self: stretch; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .ph-views :global(.otabs) { border-block-end: 0; }
+  .ph-views :global(.otabs) { align-self: center; }
   .ph-row :global(.phone-back) { block-size: 44px; }
   .ph-tabs-below { display: flex; align-items: center; padding-block: 4px; padding-inline: 20px 16px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   .ph-tabs-below::-webkit-scrollbar { display: none; }
-  .ph-tabs-below:has(> :global(.otabs)) { padding: 0; flex-wrap: wrap; }
-  .ph-tabs-below > :global(.otabs) { flex: 1 1 100%; border-block-end: 0; }
+  .ph-tabs-below:has(> :global(.otabs)) { padding-block: 2px; flex-wrap: wrap; }
+  .ph-tabs-below > :global(.otabs) { flex: 1 1 100%; }
   @media (max-width: 640px) {
     .ph-row { padding-block: 0; padding-inline: 14px 10px; gap: 8px; }
     .ph-title-block { max-width: 60%; }

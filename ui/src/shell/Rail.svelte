@@ -6,9 +6,11 @@
   // Navigator's language: workspace tile, Back/Forward, Bell, Now button,
   // group-tinted icons with scroll-aware fades, grouped More menu, footer
   // icons, and a right-edge drag handle to expand back to Navigator.
-  import { navBadge } from '../lib/navBadge';
+  import { navFact } from '../lib/navFact';
+  import { SidebarDrag } from './sidebarDrag.svelte';
   import { workingNow } from '../lib/workingNow';
   import NavWorkspace from './NavWorkspace.svelte';
+  import { needsNow } from './needsNow';
   import { triage } from './triage.svelte';
   import Icon from '../lib/components/Icon.svelte';
   import NotificationBell from './NotificationBell.svelte';
@@ -24,6 +26,7 @@
   import { startMouseDrag } from '../lib/dragCursor';
   import { tick } from 'svelte';
   import {
+    FAVORITES_ID,
     activeNavId,
     availableModules,
     moduleHome,
@@ -47,19 +50,15 @@
   const pluginEntries = $derived(
     plugins.navigation((slug) => auth.canPlugin(slug, 'view')),
   );
-  const sections = $derived(
-    sidebarSections(
-      visibleOrder(
-        resolveOrder(
-          availableModules((f) => auth.can(f, 'view'), pluginEntries),
-          ui.sidebarOrder,
-        ),
-        ui.sidebarHidden,
-      ),
-      ui.sidebarFavorites,
-      ui.sidebarGroupOrder,
-    ),
+  const resolved = $derived(
+    resolveOrder(availableModules((f) => auth.can(f, 'view'), pluginEntries), ui.sidebarOrder),
   );
+  const sections = $derived(sidebarSections(visibleOrder(resolved, ui.sidebarHidden), ui.sidebarFavorites, ui.sidebarGroupOrder));
+
+  // The same drag as the Navigator's rows (sidebarDrag.svelte.ts).
+  const favIds = $derived(sections[0]?.group.id === FAVORITES_ID ? sections[0].modules.map((m) => m.id) : []);
+  const drag = new SidebarDrag(() => ({ favorites: favIds, modules: resolved }), true);
+  const refocus = (id: string): void => void tick().then(() => listEl?.querySelector<HTMLElement>(`[data-nav-id="${CSS.escape(id)}"]`)?.focus());
 
   // Scroll-aware fade masks + keep active icon in view on route change.
   let listEl = $state<HTMLDivElement>();
@@ -150,15 +149,20 @@
 
   function moduleMenu(e: MouseEvent, id: string, label: string): void {
     const fav = ui.sidebarFavorites.includes(id);
+    const at = favIds.indexOf(id);
     const splitItems = splitMenuItems(id, label);
     const items: MenuItem[] = [
       { label: `Open ${label} main page`, icon: 'home', action: () => router.go(moduleHome(id)) },
       { separator: true },
       ...splitItems,
       ...(splitItems.length ? [{ separator: true }] : []),
-      fav
-        ? { label: 'Remove from Favorites', icon: 'star', action: () => ui.removeSidebarFavorite(id) }
-        : { label: 'Add to Favorites', icon: 'star', action: () => ui.addSidebarFavorite(id) },
+      ...(fav
+        ? ([
+            { label: 'Remove from Favorites', icon: 'star', action: () => ui.removeSidebarFavorite(id) },
+            { label: 'Move up', icon: 'arrowUp', hint: '⌥↑', disabled: at <= 0, action: () => drag.moveFavorite(id, -1) },
+            { label: 'Move down', icon: 'arrowDown', hint: '⌥↓', disabled: at >= favIds.length - 1, action: () => drag.moveFavorite(id, 1) },
+          ] satisfies MenuItem[])
+        : [{ label: 'Add to Favorites', icon: 'star', action: () => navUsage.addFavorite(id) } satisfies MenuItem]),
       { separator: true },
       {
         label: 'Customize sidebar',
@@ -170,10 +174,11 @@
   }
 
   triage.watchApprovals();
-  const nowNeeds = $derived(triage.items.length);
+  const nowWaits = $derived(needsNow());
+  const nowNeeds = $derived(nowWaits.here || nowWaits.elsewhere);
   const nowRunning = $derived(workingNow().total);
   const nowLabel = $derived(
-    [nowNeeds === 1 ? '1 needs you' : nowNeeds ? `${nowNeeds} need you` : '', nowRunning ? `${nowRunning} running` : ''].filter(Boolean).join(' · '),
+    [nowWaits.text, nowRunning ? `${nowRunning} running` : ''].filter(Boolean).join(' · '),
   );
 
   function openShortcuts(): void {
@@ -202,12 +207,17 @@
 
 {#snippet railRow(m: SidebarModule)}
   {@const inSide = sidePane.active && sidePane.key === m.id}
-  {@const b = navBadge(m.id)}
+  {@const b = navFact(m.id)}
   <button type="button" use:rowMenu
     class="rail-btn t-{m.group}"
     class:active={isActive(m.id)}
     aria-current={isActive(m.id) ? 'page' : undefined}
     class:side={inSide}
+    class:dragging={drag.id === m.id}
+    class:drop-zone={drag.zone === m.id}
+    class:drop-before={drag.overId === m.id && drag.side === 'before'}
+    class:drop-after={drag.overId === m.id && drag.side === 'after'}
+    {...viewport.isPhone ? {} : drag.rowProps(m.id, refocus)}
     onclick={(e) => navClick(e, m.id, m.label)}
     oncontextmenu={(e) => moduleMenu(e, m.id, m.label)}
     title={`${m.label}${b ? ` · ${b.title}` : ''}${inSide ? ' · in the side pane' : sidePane.supported ? ` — ${SPLIT_HINT}` : ''}`}
@@ -218,10 +228,10 @@
   >
     {#if kind !== 'text'}<Icon name={m.icon} size={16} />{/if}
     {#if labeled}<span class="rail-label ellipsis">{m.label}</span>{/if}
-    {#if b?.tone === 'needs'}
+    {#if b?.tone === 'needs' && b.count > 0}
       <span class="rail-badge" aria-hidden="true">{b.count}</span>
-    {:else if b}
-      <span class="rail-dot" aria-hidden="true"></span>
+    {:else if b && b.tone !== 'calm'}
+      <span class="rail-dot" class:warn={b.tone === 'needs'} aria-hidden="true"></span>
     {/if}
   </button>
 {/snippet}
@@ -276,7 +286,6 @@
     <button
       type="button"
       class="rail-btn rail-now"
-      class:urgent={nowNeeds > 0}
       onclick={() => triage.show()}
       title={`Now · ${nowLabel}`}
       aria-label={`Now, ${nowLabel}`}
@@ -303,8 +312,22 @@
         </button>
       {/if}
       {#each strip.shown as m (m.id)}{@render railRow(m)}{/each}
-      <SidebarMore modules={strip.more} row={railRow} active={activeId} rail />
+      <SidebarMore modules={strip.more} active={activeId} />
     {:else}
+    {#if favIds.length === 0 && drag.live}
+      <div
+        role="presentation"
+        class="rail-fav-drop"
+        class:drop-zone={drag.zone === FAVORITES_ID}
+        ondragover={(e) => drag.zoneOver(e, 'favorites', FAVORITES_ID)}
+        ondragleave={() => drag.zoneLeave(FAVORITES_ID)}
+        ondrop={(e) => drag.zoneDrop(e, 'favorites')}
+        title="Drop here to keep it in Favorites"
+        data-testid="rail-fav-drop"
+      >
+        <Icon name="star" size={14} />
+      </div>
+    {/if}
     {#each split.sections as sec, si (sec.group.id)}
       {#if si > 0}
         <div class="rail-sep" role="separator" aria-label={sec.group.label} data-testid="rail-sep"></div>
@@ -313,7 +336,7 @@
         {@render railRow(m)}
       {/each}
     {/each}
-    <SidebarMore modules={split.more} row={railRow} active={activeId} rail />
+    <SidebarMore modules={split.more} active={activeId} />
     {/if}
   </div>
 
@@ -467,20 +490,28 @@
   .rail-modules .rail-btn > :global(svg) { color: var(--t, var(--text-dim)); }
   .t-work { --t: var(--tint-work); } .t-automate { --t: var(--tint-automate); } .t-build { --t: var(--tint-build); } .t-infra { --t: var(--tint-infra); } .t-insight { --t: var(--tint-insight); }
   .rail-btn.active {
-    background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1px var(--accent-line);
-    color: var(--accent-text);
+    background: var(--sel-fill);
+    box-shadow: var(--sel-edge);
+    color: var(--text);
+  }
+  .rail-btn.dragging { opacity: 0.5; }
+  .rail-btn.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
+  .rail-btn.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
+  .drop-zone { background: var(--accent-soft); }
+  .rail-fav-drop {
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    inline-size: 34px;
+    block-size: 32px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-m);
+    color: var(--text-dim);
   }
   .rail-btn.side { color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
   .rail-now {
     margin-block-start: 4px;
-    background: color-mix(in srgb, var(--surface) 55%, transparent);
-    box-shadow: 0 0 0 0.5px var(--separator);
     color: var(--text);
-  }
-  .rail-now.urgent {
-    background: var(--warning-soft);
-    box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--warning) 30%, transparent);
   }
   .rail-badge {
     position: absolute;
@@ -510,6 +541,7 @@
     background: var(--status-working);
     box-shadow: 0 0 0 2px var(--bg-sidebar);
   }
+  .rail-dot.warn { background: var(--badge-solid-needs); }
   .avatar {
     inline-size: 24px;
     block-size: 24px;

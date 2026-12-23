@@ -5,7 +5,7 @@
 </script>
 
 <script lang="ts">
-  // Shared 3-way segmented switcher (Agents · Scheduled tasks · Agent channels) rendered
+  // Shared 3-way segmented switcher (Agents · Schedule · Channels) rendered
   // in PageHeader `tabs()` across ScheduledTasksPage and PersonalAgentsPage.
   import { onMount, tick } from 'svelte';
   import { AUTOMATE_TASKS_TABS } from '../automateTasksTabs';
