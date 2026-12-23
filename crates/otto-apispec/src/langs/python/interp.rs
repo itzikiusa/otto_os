@@ -1275,15 +1275,15 @@ impl Py {
                         }
                     })
                     .collect(),
-                _ => inner
-                    .vars
-                    .borrow()
-                    .keys()
-                    .filter(|k| {
+                _ => {
+                    let vars = inner.vars.borrow();
+                    let new = vars.keys().filter(|k| {
                         !k.starts_with('%') && class.fixed(k).is_none() && class.method(k).is_none()
-                    })
-                    .cloned()
-                    .collect(),
+                    });
+                    let mut new: Vec<String> = new.cloned().collect();
+                    new.sort();
+                    new
+                }
             };
             for name in names {
                 let Some(val) = inner.vars.borrow().get(&name).cloned() else {

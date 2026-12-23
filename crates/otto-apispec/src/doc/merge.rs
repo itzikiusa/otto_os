@@ -143,7 +143,7 @@ pub(crate) fn prune(spec: &mut Value) {
         let all: Vec<String> = schemas.keys().cloned().collect();
         for name in all {
             if !used.contains(&format!("#/components/schemas/{name}")) {
-                schemas.remove(&name);
+                schemas.shift_remove(&name);
             }
         }
     }

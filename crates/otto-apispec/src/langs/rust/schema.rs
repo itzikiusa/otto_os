@@ -143,7 +143,7 @@ impl Lang for Rust {
                 // In the documents of poem-openapi such a field only may be missing.
                 if derives(d, "Object") {
                     for prop in &mut all {
-                        prop.more.remove("nullable");
+                        prop.more.shift_remove("nullable");
                     }
                 }
                 Shape::Object(all)

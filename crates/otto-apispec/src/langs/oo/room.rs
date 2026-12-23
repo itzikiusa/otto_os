@@ -330,7 +330,7 @@ public class CratesController : ControllerBase
         };
         assert_eq!(fields("Crate"), ["id"]);
         assert_eq!(fields("Crate_Apple"), ["id", "load"]);
-        assert_eq!(fields("Crate_Apple_string"), ["id", "lid", "load"]);
+        assert_eq!(fields("Crate_Apple_string"), ["id", "load", "lid"]);
         assert!(api.needs().is_empty(), "{:?}", api.needs());
     }
 
@@ -364,7 +364,7 @@ public class PagesController : ControllerBase
             map.keys().cloned().collect()
         };
         assert_eq!(keys("Page"), ["total"]);
-        assert_eq!(keys("Page_int"), ["first", "last", "total"]);
+        assert_eq!(keys("Page_int"), ["total", "first", "last"]);
     }
 
     #[test]

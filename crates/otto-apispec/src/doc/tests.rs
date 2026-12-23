@@ -105,6 +105,18 @@ fn openapi_3_1_null_types_become_nullable() {
 }
 
 #[test]
+fn fields_stay_in_their_order_when_one_is_taken_out() {
+    let spec = parse_spec(
+        "openapi: 3.1.0\ninfo: {title: t, version: '1'}\ncomponents:\n  schemas:\n    Book:\n      $id: book\n      type: object\n      title: Book\n      properties: {title: {type: string}, pages: {type: integer}, author: {type: string}}\n      description: A book.\n",
+    )
+    .expect("spec");
+    let book = &spec["components"]["schemas"]["Book"];
+    let keys = |v: &Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(keys(book), ["type", "title", "properties", "description"]);
+    assert_eq!(keys(&book["properties"]), ["title", "pages", "author"]);
+}
+
+#[test]
 fn text_that_is_no_spec_is_refused() {
     assert!(parse_spec("just: yaml").is_err());
     assert!(parse_spec("- a\n- b").is_err());

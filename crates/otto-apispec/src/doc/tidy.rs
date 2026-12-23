@@ -45,7 +45,7 @@ pub(crate) fn tidy(spec: &mut Value) {
     if spec["components"].is_null() {
         // Indexing above may not leave an empty value behind.
         if let Some(root) = spec.as_object_mut() {
-            root.remove("components");
+            root.shift_remove("components");
         }
     }
     if let Some(list) = spec.get_mut("security").and_then(Value::as_array_mut) {
@@ -135,7 +135,7 @@ fn component_names(spec: &mut Value) {
                 chosen = format!("{clean}_{n}");
                 n += 1;
             }
-            if let Some(value) = entries.remove(&name) {
+            if let Some(value) = entries.shift_remove(&name) {
                 entries.insert(chosen.clone(), value);
             }
             let escaped = name.replace('~', "~0").replace('/', "~1");
@@ -234,7 +234,7 @@ fn parameter(whole: &Value, param: &mut Value) {
 }
 
 fn operation(whole: &Value, op: &mut Map<String, Value>, names: &[String], shared: &[String]) {
-    let mut list = op.remove("parameters").unwrap_or_else(|| json!([]));
+    let mut list = op.shift_remove("parameters").unwrap_or_else(|| json!([]));
     parameters(whole, &mut list, names);
     let have = path_names(whole, Some(&list));
     if let Some(items) = list.as_array_mut() {
@@ -251,7 +251,7 @@ fn operation(whole: &Value, op: &mut Map<String, Value>, names: &[String], share
     }
     if let Some(request) = op.get_mut("requestBody") {
         if dangling(whole, request) {
-            op.remove("requestBody");
+            op.shift_remove("requestBody");
         } else {
             body(whole, request);
         }
@@ -346,14 +346,14 @@ fn schema(whole: &Value, node: &mut Value, depth: usize) {
             }
         }
         _ => {
-            map.remove("type");
+            map.shift_remove("type");
         }
     }
     if map
         .get("enum")
         .is_some_and(|e| e.as_array().is_none_or(Vec::is_empty))
     {
-        map.remove("enum");
+        map.shift_remove("enum");
     }
     if let Some(required) = map.get("required") {
         // A property's own `required: true` belongs to older drafts.
@@ -366,7 +366,7 @@ fn schema(whole: &Value, node: &mut Value, depth: usize) {
             }
         }
         if names.is_empty() {
-            map.remove("required");
+            map.shift_remove("required");
         } else {
             map.insert("required".to_owned(), json!(names));
         }
@@ -383,7 +383,7 @@ fn schema(whole: &Value, node: &mut Value, depth: usize) {
             None => false,
         };
         if empty {
-            map.remove(key);
+            map.shift_remove(key);
         }
     }
     match map.get_mut("properties") {
@@ -393,7 +393,7 @@ fn schema(whole: &Value, node: &mut Value, depth: usize) {
             }
         }
         Some(_) => {
-            map.remove("properties");
+            map.shift_remove("properties");
         }
         None => {}
     }

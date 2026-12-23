@@ -1553,7 +1553,7 @@ fn merge_nested(into: &mut Value, more: Value) {
         }
     }
     // A plain text type was only assumed before.
-    a.remove("x-otto-unknown");
+    a.shift_remove("x-otto-unknown");
 }
 
 /// Any one of several logins is enough.

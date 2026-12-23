@@ -1314,7 +1314,7 @@ impl Js {
                 ("headers", Http::Headers),
                 ("cookies", Http::Cookies),
             ] {
-                if let Some(inner) = props.remove(key) {
+                if let Some(inner) = props.shift_remove(key) {
                     self.check_part(&part, inner, true);
                 }
             }

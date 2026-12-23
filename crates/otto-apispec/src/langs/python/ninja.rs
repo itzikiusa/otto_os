@@ -534,17 +534,25 @@ impl Py {
                 return rows;
             };
             let listed = listed.unwrap_or_else(|| "items".to_owned());
-            let mut fields = self.fields_of_class(&output);
-            fields.retain(|f| f.name != listed);
-            let mut needed: Vec<String> = fields
-                .iter()
-                .filter(|f| f.required)
-                .map(|f| f.name.clone())
-                .collect();
-            needed.push(listed.clone());
-            let mut all: Vec<(String, Value)> =
-                fields.into_iter().map(|f| (f.name, f.schema)).collect();
-            all.push((listed, rows));
+            // The rows get their type in the place the class gives them.
+            let mut all = Vec::new();
+            let mut needed = Vec::new();
+            let mut rows = Some(rows);
+            for field in self.fields_of_class(&output) {
+                let own = if field.name == listed {
+                    rows.take()
+                } else {
+                    None
+                };
+                if field.required || own.is_some() {
+                    needed.push(field.name.clone());
+                }
+                all.push((field.name, own.unwrap_or(field.schema)));
+            }
+            if let Some(rows) = rows {
+                needed.push(listed.clone());
+                all.push((listed, rows));
+            }
             return object_schema(all, needed);
         }
         let cursor = kind.words().contains("Cursor")
@@ -663,7 +671,7 @@ impl Py {
                     "id" | "first_name" | "last_name" | "email" | "last_login"
                 );
             if let Some(map) = field.schema.as_object_mut() {
-                map.remove("readOnly");
+                map.shift_remove("readOnly");
             }
             if empty {
                 field.schema = nullable(field.schema);
@@ -718,8 +726,8 @@ impl Py {
             field.schema = self.plain_column(&val, &word);
         }
         if let Some(map) = field.schema.as_object_mut() {
-            map.remove("readOnly");
-            map.remove("nullable");
+            map.shift_remove("readOnly");
+            map.shift_remove("nullable");
         }
         field.required = !empty && default.is_none();
         if empty {
@@ -754,8 +762,8 @@ impl Py {
             "EmailField" | "URLField" | "SlugField" | "FileField" | "ImageField"
             | "FilePathField" => {
                 if let Some(map) = schema.as_object_mut() {
-                    map.remove("format");
-                    map.remove("pattern");
+                    map.shift_remove("format");
+                    map.shift_remove("pattern");
                 }
             }
             _ => {}

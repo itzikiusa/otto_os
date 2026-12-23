@@ -1813,7 +1813,7 @@ impl Js {
                         if is_unknown_schema(&schema) {
                             schema = super::types::enum_schema(vec![val.clone()]);
                             if let Some(map) = schema.as_object_mut() {
-                                map.remove("enum");
+                                map.shift_remove("enum");
                             }
                         }
                         if schema.is_object() && schema.get("$ref").is_none() {

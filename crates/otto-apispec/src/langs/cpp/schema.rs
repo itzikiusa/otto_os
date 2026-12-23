@@ -248,7 +248,7 @@ fn dto_fields(d: &TypeDecl) -> Vec<Prop> {
         }
     }
     for prop in &mut props {
-        prop.more.remove("\0name");
+        prop.more.shift_remove("\0name");
     }
     props
 }

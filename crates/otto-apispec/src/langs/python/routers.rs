@@ -2123,7 +2123,7 @@ impl Py {
         let module = self.module_at(id);
         self.load(&module.rel);
         let plain = (Val::ext("builtins", &["staticmethod"]), 0);
-        let methods: Vec<(String, Rc<Func>)> = module
+        let mut methods: Vec<(String, Rc<Func>)> = module
             .scope
             .vars
             .borrow()
@@ -2133,6 +2133,7 @@ impl Py {
                 _ => None,
             })
             .collect();
+        methods.sort_by(|(a, f), (b, g)| (f.nd.line(), a).cmp(&(g.nd.line(), b)));
         let file = module
             .rel
             .trim_end_matches(".py")

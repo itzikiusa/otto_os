@@ -1639,7 +1639,7 @@ impl Py {
 fn path_param(name: String, mut schema: Value) -> Param {
     // It is always there, whatever the function would take without it.
     if let Some(map) = schema.as_object_mut() {
-        map.remove("nullable");
+        map.shift_remove("nullable");
     }
     Param {
         place: Place::Path,

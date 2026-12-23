@@ -172,7 +172,7 @@ impl Py {
             .map(str::to_owned);
         if let (Some(_), Some(map)) = (&own, schema.as_object_mut()) {
             if !map.contains_key("$ref") {
-                map.remove("description");
+                map.shift_remove("description");
             }
         }
         self.note(|r| {

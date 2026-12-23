@@ -2230,20 +2230,20 @@ app = Litestar([add, all_sheds, change])
             .collect()
     };
     // The key is read-only and note has a name of its own.
-    assert_eq!(names(sent), ["owner", "remark", "shedName", "tags"]);
+    assert_eq!(names(sent), ["shedName", "owner", "tags", "remark"]);
     assert_eq!(names(&sent["properties"]["tags"]["items"]), ["label"]);
     assert!(names(&sent["properties"]["owner"]).is_empty());
     let made = answer(add, 201);
     assert_eq!(
         names(made),
-        ["note", "owner", "shed_id", "shed_name", "tags"]
+        ["shed_id", "shed_name", "owner", "tags", "note"]
     );
     // Two levels deep, and never the private field.
     assert_eq!(names(&made["properties"]["owner"]), ["full_name", "street"]);
     assert_eq!(answer(op(&found, "GET", "/sheds"), 200)["items"], *made);
     let change = op(&found, "PATCH", "/sheds/{shed_id}");
     let sent = body(change, "application/json");
-    assert_eq!(names(sent), ["note", "shed.name"]);
+    assert_eq!(names(sent), ["shed.name", "note"]);
     assert!(sent.get("required").is_none());
     assert_eq!(
         answer(change, 200),

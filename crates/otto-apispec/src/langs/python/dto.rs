@@ -261,7 +261,7 @@ impl Py {
         let mut done = whole.clone();
         done["properties"] = Value::Object(out);
         if let Some(map) = done.as_object_mut() {
-            map.remove("required");
+            map.shift_remove("required");
             if !required.is_empty() {
                 map.insert("required".to_owned(), Value::Array(required));
             }

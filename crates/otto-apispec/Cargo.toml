@@ -8,7 +8,10 @@ description = "Reads a repository on disk into a complete OpenAPI 3.0.3 document
 [dependencies]
 ignore = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# Fields keep the order of the source code. Other workspace crates already turn
+# this feature on; declaring it here makes a build of this crate alone (and its
+# tests) give the same document as the daemon.
+serde_json = { workspace = true, features = ["preserve_order"] }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tree-sitter = { workspace = true }

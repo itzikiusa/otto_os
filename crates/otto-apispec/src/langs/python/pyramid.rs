@@ -1090,7 +1090,7 @@ impl Py {
         for reply in &mut record.replies {
             if reply.status == Some(200) {
                 if let Some(map) = reply.schema.as_mut().and_then(|s| s.as_object_mut()) {
-                    map.remove("nullable");
+                    map.shift_remove("nullable");
                 }
             }
         }

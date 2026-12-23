@@ -67,7 +67,9 @@ impl Ruby {
     pub fn finish(&mut self) {
         let mut held: Vec<Global> = Vec::new();
         let mut all = Vec::new();
-        for (name, decls) in &self.p.types {
+        let mut types: Vec<_> = self.p.types.iter().collect();
+        types.sort_by_key(|(name, _)| *name);
+        for (name, decls) in types {
             for (i, d) in decls.iter().enumerate() {
                 let supers = d.supers.iter().map(|s| match self.class(&s.name, name) {
                     Some(c) if c.name != **name => Ty::new(&c.name, Vec::new()),

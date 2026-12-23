@@ -399,10 +399,11 @@ impl ZigHost {
             V::Obj(o) => {
                 let p = it.p;
                 // Older versions keep the endpoint in a field.
-                let held: Vec<V> = o.f.borrow().values().cloned().collect();
-                let held = held
-                    .into_iter()
-                    .find(|v| matches!(v, V::Rec(r) if matches!(r.tag, "endpoint" | "guarded")));
+                let is_one =
+                    |v: &V| matches!(v, V::Rec(r) if matches!(r.tag, "endpoint" | "guarded"));
+                let fields = o.f.borrow().clone();
+                let held = fields.into_iter().filter(|(_, v)| is_one(v));
+                let held = held.min_by(|a, b| a.0.cmp(&b.0)).map(|(_, v)| v);
                 if let Some(held) = held {
                     Self::register(it, node, &held, guards, c);
                     return;

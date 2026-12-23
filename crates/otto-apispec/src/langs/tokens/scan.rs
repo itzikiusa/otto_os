@@ -191,7 +191,9 @@ impl<'s, 'p> Scan<'s, 'p> {
         };
         let now = Rc::clone(&self.now);
         walk_all(&now, &mut keep);
-        for (_, v) in self.l.vars.values() {
+        let mut vars: Vec<_> = self.l.vars.iter().collect();
+        vars.sort_by_key(|(name, (_, v))| (v.as_ref().map(|v| v.line), *name));
+        for (_, (_, v)) in vars {
             walk_all(v.as_slice(), &mut keep);
         }
         // And in the functions whose values are read from what they return.

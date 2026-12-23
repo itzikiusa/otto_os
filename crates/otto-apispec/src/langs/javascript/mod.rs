@@ -938,7 +938,10 @@ fn tables(js: &Js, modules: &[Rc<Module>], known: &HashSet<(usize, u32)>) -> Vec
     let mut out = Vec::new();
     let mut seen: HashSet<usize> = HashSet::new();
     for module in modules {
-        let mut vals: Vec<Val> = module.scope.vars.borrow().values().cloned().collect();
+        let vars = module.scope.vars.borrow().clone();
+        let mut vars: Vec<(String, Val)> = vars.into_iter().collect();
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut vals: Vec<Val> = vars.into_iter().map(|(_, v)| v).collect();
         vals.extend(module.exports.items.borrow().iter().map(|(_, v)| v.clone()));
         vals.extend(module.whole.borrow().clone());
         for val in vals {

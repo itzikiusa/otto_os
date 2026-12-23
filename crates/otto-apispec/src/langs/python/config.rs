@@ -38,6 +38,7 @@ impl Py {
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone())),
                 );
+                out.sort_by(|a, b| a.0.cmp(&b.0));
             }
             Val::Map(_) => out = val.entries(),
             Val::Str(name) => {

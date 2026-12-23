@@ -630,9 +630,11 @@ impl Reader<'_, '_> {
                     }
                 }
                 K::Func(f) if f.node.f.external => {
-                    f.captured
-                        .values()
-                        .for_each(|v| self.places(v, &mut places, 0));
+                    let mut captured: Vec<_> = f.captured.iter().collect();
+                    captured.sort_by_key(|(name, _)| *name);
+                    for (_, v) in captured {
+                        self.places(v, &mut places, 0);
+                    }
                 }
                 _ => {}
             }

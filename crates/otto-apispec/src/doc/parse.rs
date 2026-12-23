@@ -43,8 +43,8 @@ pub fn parse_spec(text: &str) -> Result<Value, ReadError> {
         ));
     };
     root.insert("openapi".to_owned(), json!("3.0.3"));
-    root.remove("jsonSchemaDialect");
-    if let Some(hooks) = root.remove("webhooks") {
+    root.shift_remove("jsonSchemaDialect");
+    if let Some(hooks) = root.shift_remove("webhooks") {
         root.insert("x-webhooks".to_owned(), hooks);
     }
     if !root.get("paths").is_some_and(Value::is_object) {
@@ -66,9 +66,9 @@ pub fn parse_spec(text: &str) -> Result<Value, ReadError> {
                 }
             }
         }
-        info.remove("summary");
+        info.shift_remove("summary");
         if let Some(license) = info.get_mut("license").and_then(Value::as_object_mut) {
-            license.remove("identifier");
+            license.shift_remove("identifier");
         }
     }
     Ok(doc)
@@ -195,7 +195,7 @@ fn schema_to_3_0(map: &mut Map<String, Value>) {
         if types.len() < before {
             map.insert("nullable".to_owned(), json!(true));
         }
-        map.remove("type");
+        map.shift_remove("type");
         match types.len() {
             0 => {}
             1 => {
@@ -209,7 +209,7 @@ fn schema_to_3_0(map: &mut Map<String, Value>) {
             }
         }
     } else if map.get("type") == Some(&json!("null")) {
-        map.remove("type");
+        map.shift_remove("type");
         map.insert("nullable".to_owned(), json!(true));
     }
     for key in ["anyOf", "oneOf"] {
@@ -222,7 +222,7 @@ fn schema_to_3_0(map: &mut Map<String, Value>) {
             let only = (options.len() == 1).then(|| options[0].clone());
             map.insert("nullable".to_owned(), json!(true));
             if let Some(Value::Object(inner)) = only {
-                map.remove(key);
+                map.shift_remove(key);
                 if inner.contains_key("$ref") {
                     // Other keys next to `$ref` are ignored in 3.0.
                     map.insert("allOf".to_owned(), json!([inner]));
@@ -250,20 +250,20 @@ fn schema_to_3_0(map: &mut Map<String, Value>) {
     if let Some(value) = map.get("const").cloned() {
         // Under a schema `const` is a value; elsewhere it could be a name.
         if is_schema || map.len() == 1 || !value.is_object() {
-            map.remove("const");
+            map.shift_remove("const");
             map.insert("enum".to_owned(), json!([value]));
         }
     }
     if is_schema {
         if let Some(Value::Array(examples)) = map.get("examples").cloned() {
-            map.remove("examples");
+            map.shift_remove("examples");
             if let Some(first) = examples.into_iter().next() {
                 map.entry("example").or_insert(first);
             }
         }
-        map.remove("$schema");
-        map.remove("$id");
-        map.remove("$comment");
+        map.shift_remove("$schema");
+        map.shift_remove("$id");
+        map.shift_remove("$comment");
     }
 }
 
@@ -272,11 +272,11 @@ fn from_swagger2(mut doc: Value) -> Value {
     let Some(root) = doc.as_object_mut() else {
         return doc;
     };
-    root.remove("swagger");
+    root.shift_remove("swagger");
     let text = |v: Option<Value>| v.and_then(|v| v.as_str().map(str::to_owned));
-    let host = text(root.remove("host"));
-    let base = text(root.remove("basePath")).unwrap_or_default();
-    let schemes = root.remove("schemes");
+    let host = text(root.shift_remove("host"));
+    let base = text(root.shift_remove("basePath")).unwrap_or_default();
+    let schemes = root.shift_remove("schemes");
     let base = base.trim_end_matches('/').to_owned();
     let url = match host {
         Some(host) => {
@@ -291,14 +291,14 @@ fn from_swagger2(mut doc: Value) -> Value {
         None => base,
     };
     root.insert("servers".to_owned(), json!([{ "url": url }]));
-    let consumes = mimes(root.remove("consumes"));
-    let produces = mimes(root.remove("produces"));
+    let consumes = mimes(root.shift_remove("consumes"));
+    let produces = mimes(root.shift_remove("produces"));
 
     let mut components = Map::new();
-    if let Some(schemas) = root.remove("definitions") {
+    if let Some(schemas) = root.shift_remove("definitions") {
         components.insert("schemas".to_owned(), schemas);
     }
-    let shared = root.remove("parameters").unwrap_or_else(|| json!({}));
+    let shared = root.shift_remove("parameters").unwrap_or_else(|| json!({}));
     let mut plain = Map::new();
     for (name, param) in shared.as_object().into_iter().flatten() {
         let place = param.get("in").and_then(Value::as_str).unwrap_or("");
@@ -309,14 +309,14 @@ fn from_swagger2(mut doc: Value) -> Value {
     if !plain.is_empty() {
         components.insert("parameters".to_owned(), Value::Object(plain));
     }
-    if let Some(Value::Object(responses)) = root.remove("responses") {
+    if let Some(Value::Object(responses)) = root.shift_remove("responses") {
         let out: Map<String, Value> = responses
             .into_iter()
             .map(|(k, v)| (k, response(&v, &produces)))
             .collect();
         components.insert("responses".to_owned(), Value::Object(out));
     }
-    if let Some(Value::Object(defs)) = root.remove("securityDefinitions") {
+    if let Some(Value::Object(defs)) = root.shift_remove("securityDefinitions") {
         let out: Map<String, Value> = defs.into_iter().map(|(k, v)| (k, scheme(v))).collect();
         components.insert("securitySchemes".to_owned(), Value::Object(out));
     }
@@ -428,8 +428,8 @@ fn response(old: &Value, produces: &[String]) -> Value {
         return old.clone();
     }
     let mut out = old.as_object().cloned().unwrap_or_default();
-    let examples = out.remove("examples");
-    if let Some(schema) = out.remove("schema") {
+    let examples = out.shift_remove("examples");
+    if let Some(schema) = out.shift_remove("schema") {
         let schema = if schema.get("type") == Some(&json!("file")) {
             json!({"type": "string", "format": "binary"})
         } else {
@@ -492,7 +492,7 @@ fn path_item(item: &mut Value, shared: &Value, consumes: &[String], produces: &[
         return;
     };
     let common: Vec<Value> = map
-        .remove("parameters")
+        .shift_remove("parameters")
         .and_then(|p| p.as_array().cloned())
         .unwrap_or_default();
     let mut kept = Vec::new();
@@ -541,14 +541,14 @@ fn operation(
     produces: &[String],
 ) {
     let consumes = op
-        .remove("consumes")
+        .shift_remove("consumes")
         .map_or_else(|| consumes.to_vec(), |c| mimes(Some(c)));
     let produces = op
-        .remove("produces")
+        .shift_remove("produces")
         .map_or_else(|| produces.to_vec(), |p| mimes(Some(p)));
-    op.remove("schemes");
+    op.shift_remove("schemes");
     let params: Vec<Value> = op
-        .remove("parameters")
+        .shift_remove("parameters")
         .and_then(|p| p.as_array().cloned())
         .unwrap_or_default();
     let mut kept = Vec::new();

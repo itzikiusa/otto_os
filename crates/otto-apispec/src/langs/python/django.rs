@@ -314,11 +314,12 @@ impl Py {
                     Some(Val::Module(id)) => {
                         let module = self.module_at(id);
                         let vars = module.scope.vars.borrow();
-                        let mut own = vars.values().filter_map(|v| match v {
+                        let own = vars.values().filter_map(|v| match v {
                             Val::Class(class) if class.module == id => Some(Rc::clone(class)),
                             _ => None,
                         });
-                        own.find(|c| c.find_fixed("name").is_some())
+                        own.filter(|c| c.find_fixed("name").is_some())
+                            .min_by_key(|c| c.nd.line())
                     }
                     _ => None,
                 },
@@ -1243,7 +1244,7 @@ impl Py {
             .filter(|s| !is_unknown_schema(s))
             .map(|mut s| {
                 if let Some(map) = s.as_object_mut() {
-                    map.remove("readOnly");
+                    map.shift_remove("readOnly");
                 }
                 (name, s)
             })

@@ -256,13 +256,13 @@ class Crew(APIView):
     assert_eq!(
         all(&found),
         [
-            r##"GET /ships/ > 200 json [{age!: integer, berth: integer, captain!: integer, captain_name!: string, cargo!: [{id!: integer, tons!: number}], flag!: boolean, id!: integer, mate: integer|null, name!: string, weight!: string}]"##,
-            r##"GET /ships/{pk}/ Path:pk!=integer > 200 json {age!: integer, berth: integer, captain!: integer, captain_name!: string, cargo!: [{id!: integer, tons!: number}], flag!: boolean, id!: integer, mate: integer|null, name!: string, weight!: string} > 404 json {detail!: string}"##,
-            r##"PATCH /ships/{pk}/ Path:pk!=integer <? json {berth: integer, captain: integer, mate: integer|null, name: string, secret: string} <? urlencoded {berth: integer, captain: integer, mate: integer|null, name: string, secret: string} <? multipart/form-data {berth: integer, captain: integer, mate: integer|null, name: string, secret: string} > 200 json {age!: integer, berth: integer, captain!: integer, captain_name!: string, cargo!: [{id!: integer, tons!: number}], flag!: boolean, id!: integer, mate: integer|null, name!: string, weight!: string} > 400 json object > 404 json {detail!: string}"##,
+            r##"GET /ships/ > 200 json [{id!: integer, name!: string, captain!: integer, mate: integer|null, berth: integer, cargo!: [{id!: integer, tons!: number}], age!: integer, flag!: boolean, weight!: string, captain_name!: string}]"##,
+            r##"GET /ships/{pk}/ Path:pk!=integer > 200 json {id!: integer, name!: string, captain!: integer, mate: integer|null, berth: integer, cargo!: [{id!: integer, tons!: number}], age!: integer, flag!: boolean, weight!: string, captain_name!: string} > 404 json {detail!: string}"##,
+            r##"PATCH /ships/{pk}/ Path:pk!=integer <? json {name: string, captain: integer, mate: integer|null, berth: integer, secret: string} <? urlencoded {name: string, captain: integer, mate: integer|null, berth: integer, secret: string} <? multipart/form-data {name: string, captain: integer, mate: integer|null, berth: integer, secret: string} > 200 json {id!: integer, name!: string, captain!: integer, mate: integer|null, berth: integer, cargo!: [{id!: integer, tons!: number}], age!: integer, flag!: boolean, weight!: string, captain_name!: string} > 400 json object > 404 json {detail!: string}"##,
             r##"POST /crew/ < json [{name: string, rank: mate/cook}] < urlencoded [{name: string, rank: mate/cook}] < multipart/form-data [{name: string, rank: mate/cook}] > 201 json [{name: string, rank: mate/cook}] > 400 json [object]"##,
-            r##"POST /ships/ < json {berth: integer, captain!: integer, mate: integer|null, name!: string, secret!: string} < urlencoded {berth: integer, captain!: integer, mate: integer|null, name!: string, secret!: string} < multipart/form-data {berth: integer, captain!: integer, mate: integer|null, name!: string, secret!: string} > 201 json {age!: integer, berth: integer, captain!: integer, captain_name!: string, cargo!: [{id!: integer, tons!: number}], flag!: boolean, id!: integer, mate: integer|null, name!: string, weight!: string} > 400 json object"##,
+            r##"POST /ships/ < json {name!: string, captain!: integer, mate: integer|null, berth: integer, secret!: string} < urlencoded {name!: string, captain!: integer, mate: integer|null, berth: integer, secret!: string} < multipart/form-data {name!: string, captain!: integer, mate: integer|null, berth: integer, secret!: string} > 201 json {id!: integer, name!: string, captain!: integer, mate: integer|null, berth: integer, cargo!: [{id!: integer, tons!: number}], age!: integer, flag!: boolean, weight!: string, captain_name!: string} > 400 json object"##,
             r##"PUT /manifest/ < multipart/form-data {sheet!: string(binary), title: string} > 204 > 400 json object"##,
-            r##"PUT /ships/{pk}/ Path:pk!=integer < json {berth: integer, captain!: integer, mate: integer|null, name!: string, secret!: string} < urlencoded {berth: integer, captain!: integer, mate: integer|null, name!: string, secret!: string} < multipart/form-data {berth: integer, captain!: integer, mate: integer|null, name!: string, secret!: string} > 200 json {age!: integer, berth: integer, captain!: integer, captain_name!: string, cargo!: [{id!: integer, tons!: number}], flag!: boolean, id!: integer, mate: integer|null, name!: string, weight!: string} > 400 json object > 404 json {detail!: string}"##,
+            r##"PUT /ships/{pk}/ Path:pk!=integer < json {name!: string, captain!: integer, mate: integer|null, berth: integer, secret!: string} < urlencoded {name!: string, captain!: integer, mate: integer|null, berth: integer, secret!: string} < multipart/form-data {name!: string, captain!: integer, mate: integer|null, berth: integer, secret!: string} > 200 json {id!: integer, name!: string, captain!: integer, mate: integer|null, berth: integer, cargo!: [{id!: integer, tons!: number}], age!: integer, flag!: boolean, weight!: string, captain_name!: string} > 400 json object > 404 json {detail!: string}"##,
         ]
     );
 }
@@ -429,7 +429,7 @@ def lost(request, exception):
         [
             r##"ANY /fr/hello/ > 200 text/plain string"##,
             r##"ANY /hello/ > 200 text/plain string"##,
-            r##"ANY /mast/{height} Path:height!=integer > 200 json {double!: integer, height!: string}"##,
+            r##"ANY /mast/{height} Path:height!=integer > 200 json {height!: string, double!: integer}"##,
             r##"ANY /quay/{nr}/level/ Path:nr!=integer > 200 json {nr!: integer, zone!: string}"##,
             r##"ANY /quay/{nr}/own/ Path:nr!=integer > 200 json {nr!: integer, zone!: integer}"##,
             r##"DELETE /moved/ > 301"##,
@@ -569,15 +569,15 @@ class GoneBoat(DeleteView):
             r##"GET /boats/new/ > 200 text/html string"##,
             r##"GET /boats/{pk}/edit/ Path:pk!=integer > 200 text/html string > 404 text/html string"##,
             r##"GET /boats/{pk}/gone/ Path:pk!=integer > 200 text/html string > 404 text/html string"##,
-            r##"GET /find/ Query:page!=integer Query:q=string > 200 json {page!: integer} > 400 json {}"##,
-            r##"POST /ask/ < urlencoded {page!: integer, q: string} > 200 text/html string > 302"##,
-            r##"POST /berth/ < multipart/form-data {agree!: boolean, boat!: integer, kind!: s/m, metres!: string(decimal), plan: string(binary), who!: string} > 201 json {agree!: boolean, who!: string} > 422 json {*: [string]}"##,
+            r##"GET /find/ Query:q=string Query:page!=integer > 200 json {page!: integer} > 400 json {}"##,
+            r##"POST /ask/ < urlencoded {q: string, page!: integer} > 200 text/html string > 302"##,
+            r##"POST /berth/ < multipart/form-data {who!: string, metres!: string(decimal), kind!: s/m, plan: string(binary), boat!: integer, agree!: boolean} > 201 json {who!: string, agree!: boolean} > 422 json {*: [string]}"##,
             r##"POST /boats/new/ < urlencoded {name!: string, sails!: integer} > 200 text/html string > 302"##,
-            r##"POST /boats/{pk}/edit/ Path:pk!=integer < urlencoded {built: string(date)|null, code!: string(^[A-Z]+$), name!: string} > 200 json {id!: integer, name!: string} > 200 text/html string > 404 text/html string"##,
+            r##"POST /boats/{pk}/edit/ Path:pk!=integer < urlencoded {name!: string, built: string(date)|null, code!: string(^[A-Z]+$)} > 200 json {id!: integer, name!: string} > 200 text/html string > 404 text/html string"##,
             r##"POST /boats/{pk}/gone/ Path:pk!=integer > 302 > 404 text/html string"##,
-            r##"PUT /ask/ < urlencoded {page!: integer, q: string} > 200 text/html string > 302"##,
+            r##"PUT /ask/ < urlencoded {q: string, page!: integer} > 200 text/html string > 302"##,
             r##"PUT /boats/new/ < urlencoded {name!: string, sails!: integer} > 200 text/html string > 302"##,
-            r##"PUT /boats/{pk}/edit/ Path:pk!=integer < urlencoded {built: string(date)|null, code!: string(^[A-Z]+$), name!: string} > 200 json {id!: integer, name!: string} > 200 text/html string > 404 text/html string"##,
+            r##"PUT /boats/{pk}/edit/ Path:pk!=integer < urlencoded {name!: string, built: string(date)|null, code!: string(^[A-Z]+$)} > 200 json {id!: integer, name!: string} > 200 text/html string > 404 text/html string"##,
         ]
     );
 }
@@ -719,17 +719,17 @@ api.add_router("/lines", lines)
     assert_eq!(
         all(&found),
         [
-            r##"GET /n/deep > 200 json {id: integer|null, line!: {data: object, id: integer|null, mail: string|null, title!: string, toll!: string}} login"##,
-            r##"GET /n/ferries Query:skip=integer > 200 json {more!: boolean, rows!: [{extra: boolean, id: integer|null, line_id!: integer, ports!: [string]}]} login"##,
-            r##"GET /n/lines/ Query:limit=integer Query:offset=integer > 200 json {count!: integer, items!: [{data: object, id: integer|null, mail: string|null, title!: string, toll!: string}]}"##,
-            r##"GET /n/lines/one > 200 json {data: object, id: integer|null, mail: string|null, title!: string, toll!: string}"##,
+            r##"GET /n/deep > 200 json {id: integer|null, line!: {id: integer|null, title!: string, mail: string|null, toll!: string, data: object}} login"##,
+            r##"GET /n/ferries Query:skip=integer > 200 json {rows!: [{id: integer|null, line_id!: integer, ports!: [string], extra: boolean}], more!: boolean} login"##,
+            r##"GET /n/lines/ Query:limit=integer Query:offset=integer > 200 json {items!: [{id: integer|null, title!: string, mail: string|null, toll!: string, data: object}], count!: integer}"##,
+            r##"GET /n/lines/one > 200 json {id: integer|null, title!: string, mail: string|null, toll!: string, data: object}"##,
             r##"GET /n/live > 200 text/event-stream {data: {why!: string}} login"##,
             r##"GET /n/log > 200 jsonl {why!: string} login"##,
-            r##"GET /n/me/{ferry}/{deck} Path:ferry!=string Path:deck!=integer Header:trace-id!=string Header:X_Key!=integer Cookie:theme=string > 200 json {ferry!: string, me!: {level!: integer, name!: string}} login"##,
-            r##"GET /n/newest Query:page_size=integer Query:cursor=string > 200 json {next!: string|null, previous!: string|null, results!: [integer]} login"##,
+            r##"GET /n/me/{ferry}/{deck} Path:ferry!=string Path:deck!=integer Header:trace-id!=string Header:X_Key!=integer Cookie:theme=string > 200 json {me!: {name!: string, level!: integer}, ferry!: string} login"##,
+            r##"GET /n/newest Query:page_size=integer Query:cursor=string > 200 json {results!: [integer], previous!: string|null, next!: string|null} login"##,
             r##"GET /n/sheet > 200 text/csv {why!: string} login"##,
-            r##"POST /n/lines/ < json {data: object, mail: string|null, note: string, rows!: integer, title!: string, toll: number or string|null} > 201 json {data: object, id: integer|null, mail: string|null, title!: string, toll!: string} > 409 json {why!: string} > 422 json {why!: string} > 500 json {why!: string} > 501 json {why!: string} > 502 json {why!: string} > 503 json {why!: string} > 504 json {why!: string}"##,
-            r##"POST /n/photo < multipart/form-data {many!: [string(binary)], one!: string(binary)} > 200 json {name!: string, names!: [string], size!: integer} login"##,
+            r##"POST /n/lines/ < json {title!: string, mail: string|null, toll: number or string|null, data: object, note: string, rows!: integer} > 201 json {id: integer|null, title!: string, mail: string|null, toll!: string, data: object} > 409 json {why!: string} > 422 json {why!: string} > 500 json {why!: string} > 501 json {why!: string} > 502 json {why!: string} > 503 json {why!: string} > 504 json {why!: string}"##,
+            r##"POST /n/photo < multipart/form-data {one!: string(binary), many!: [string(binary)]} > 200 json {name!: string, size!: integer, names!: [string]} login"##,
         ]
     );
 }
@@ -833,9 +833,9 @@ def closed(exc, request):
             r##"GET /left Cookie:stay=string > 302 text/plain string > 403 json {closed!: boolean}"##,
             r##"GET /pictures/{path} Path:path!=string > 200 octet-stream string(binary) > 307 text/plain string"##,
             r##"GET /plan/{day} Path:day!=string > 200 json {day!: string}"##,
-            r##"GET /tail/{first}/{more} Path:first!=integer Path:more!=string > 200 json {count!: integer, first!: string, more!: [string], next!: integer}"##,
-            r##"POST /list Query:word=string Header:X-By=string <? json {name!: string} > 200 json {added!: string} or {by!: string, word!: boolean}"##,
-            r##"POST /print < multipart/form-data {copies!: integer, sheet!: string(binary)} > 200 json {copies!: integer, file!: string}"##,
+            r##"GET /tail/{first}/{more} Path:first!=integer Path:more!=string > 200 json {first!: string, more!: [string], count!: integer, next!: integer}"##,
+            r##"POST /list Query:word=string Header:X-By=string <? json {name!: string} > 200 json {added!: string} or {word!: boolean, by!: string}"##,
+            r##"POST /print < multipart/form-data {sheet!: string(binary), copies!: integer} > 200 json {file!: string, copies!: integer}"##,
             r##"look quay/__init__.py:11 GET OUT_PATH"##,
         ]
     );
@@ -1024,8 +1024,8 @@ def short(context, request):
             r##"GET /people/{key}/papers Path:key!=string > 200 json [?]"##,
             r##"GET /s/{who} Path:who!=integer > 200 json {key!: string, nr!: integer}"##,
             r##"GET /yards/{yard} Path:yard!=string > 200 json {yard!: string}"##,
-            r##"GET /yards/{yard}/carts/count Path:yard!=string > 200 json {count!: integer, kind!: string}"##,
-            r##"GET /yards/{yard}/cranes/count Path:yard!=string > 200 json {count!: integer, kind!: string}"##,
+            r##"GET /yards/{yard}/carts/count Path:yard!=string > 200 json {kind!: string, count!: integer}"##,
+            r##"GET /yards/{yard}/cranes/count Path:yard!=string > 200 json {kind!: string, count!: integer}"##,
             r##"POST /people/{key}/rename Path:key!=string < json {name!: ?} > 200 json {name!: ?, was!: string} login"##,
             r##"look quay/tree.py:56 /people/{key}/papers/..."##,
             r##"look quay/tree.py:66 /folders/{name}/{name2}/..."##,

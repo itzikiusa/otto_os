@@ -30,7 +30,9 @@ const REPOSITORY: &str = "\0repository";
 impl Php {
     /// What the repositories of the program are for.
     pub fn read_repositories(&mut self, p: &Program) {
-        for d in p.types.values().flatten() {
+        let mut classes: Vec<_> = p.types.values().flatten().collect();
+        classes.sort_by_key(|d| (d.file, d.line));
+        for d in classes {
             // `#[ORM\Entity(repositoryClass: PlotRepository::class)]`
             for a in d.attrs.iter().filter(|a| a.last() == "Entity") {
                 let class = a

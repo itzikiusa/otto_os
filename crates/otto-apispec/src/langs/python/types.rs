@@ -1662,7 +1662,7 @@ impl Py {
                 .filter(|n| !partial && whole["properties"].get(n.as_str().unwrap_or("")).is_some())
                 .collect();
             if let Some(map) = whole.as_object_mut() {
-                map.remove("required");
+                map.shift_remove("required");
                 if !kept.is_empty() {
                     map.insert("required".to_owned(), Value::Array(kept));
                 }

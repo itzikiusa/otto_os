@@ -2000,7 +2000,7 @@ fn filled_in(schema: &Value) -> Value {
         names.retain(|n| !given.iter().any(|g| n.as_str() == Some(g)));
         if names.is_empty() {
             if let Some(map) = out.as_object_mut() {
-                map.remove("required");
+                map.shift_remove("required");
             }
         }
     }

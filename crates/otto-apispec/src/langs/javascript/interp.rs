@@ -1499,12 +1499,13 @@ impl Js {
             self.hoist(&decl, &inner);
             self.exec(&decl, &inner);
         }
-        let items = inner
+        let mut items: Vec<(String, Val)> = inner
             .vars
             .borrow()
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
         scope.declare(&name, Val::map(items));
     }
 
@@ -2472,13 +2473,10 @@ impl Js {
             .iter()
             .map(|(k, _)| k.clone())
             .collect();
-        for name in own.into_iter().chain(
-            module
-                .passed_on
-                .keys()
-                .chain(module.renamed.keys())
-                .cloned(),
-        ) {
+        let passed = module.passed_on.keys().chain(module.renamed.keys());
+        let mut passed: Vec<String> = passed.cloned().collect();
+        passed.sort();
+        for name in own.into_iter().chain(passed) {
             push_new(names, name);
         }
         for source in &module.stars {

@@ -113,7 +113,7 @@ impl Built {
     fn write_required(&mut self, required: Vec<String>) {
         if let Some(map) = self.schema.as_object_mut() {
             if required.is_empty() {
-                map.remove("required");
+                map.shift_remove("required");
             } else {
                 map.insert("required".to_owned(), json!(required));
             }
@@ -164,7 +164,7 @@ impl Built {
         {
             let gone: Vec<String> = props.keys().filter(|k| !keep(k)).cloned().collect();
             for key in gone {
-                props.remove(&key);
+                props.shift_remove(&key);
             }
         }
         self.write_required(required);
@@ -1803,7 +1803,7 @@ impl Js {
                         match known {
                             Some(mut schema) if !is_unknown_schema(&schema) => {
                                 if let Some(map) = schema.as_object_mut() {
-                                    map.remove("default");
+                                    map.shift_remove("default");
                                 }
                                 schema
                             }

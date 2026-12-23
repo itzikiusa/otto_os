@@ -576,11 +576,12 @@ impl<'p> Web<'p> {
 
     fn object_status(&mut self, vm: &Vm<'_>, obj: &Rc<Obj>) -> Option<i64> {
         self.class_status(vm, &obj.ty).or_else(|| {
-            obj.fields
-                .borrow()
-                .iter()
-                .filter(|(k, _)| k.to_lowercase().contains("status") || k.as_str() == "code")
-                .find_map(|(_, v)| status_of(v))
+            let fields = obj.fields.borrow();
+            let named = |k: &str| k.to_lowercase().contains("status") || k == "code";
+            let mut told: Vec<_> = fields.iter().filter(|(k, _)| named(k)).collect();
+            // A `code` can also be a number of the program's own.
+            told.sort_by_key(|(k, _)| (k.as_str() == "code", *k));
+            told.into_iter().find_map(|(_, v)| status_of(v))
         })
     }
 

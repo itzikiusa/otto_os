@@ -190,7 +190,7 @@ fn nullable(schema: Value) -> Value {
 
 fn without_null(mut schema: Value) -> Value {
     if let Some(object) = schema.as_object_mut() {
-        object.remove("nullable");
+        object.shift_remove("nullable");
     }
     schema
 }

@@ -681,7 +681,7 @@ impl Py {
             list.retain(|n| n.as_str().is_some_and(keep));
             if list.is_empty() {
                 if let Some(map) = whole.as_object_mut() {
-                    map.remove("required");
+                    map.shift_remove("required");
                 }
             }
         }
@@ -1508,7 +1508,7 @@ impl Py {
     pub fn optional(&self, schema: &Value) -> Value {
         let mut whole = self.settled(schema);
         if let Some(map) = whole.as_object_mut() {
-            map.remove("required");
+            map.shift_remove("required");
         }
         whole
     }

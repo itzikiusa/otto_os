@@ -1277,7 +1277,9 @@ impl PhpHost {
             let web = rel == "routes/web.php" || rel.ends_with("/routes/web.php");
             it.nodes[*node].loose |= !web;
         }
-        for d in p.types.values().flatten() {
+        let mut classes: Vec<_> = p.types.values().flatten().collect();
+        classes.sort_by_key(|d| (d.file, d.line));
+        for d in classes {
             let named = |f: &&Field| matches!(&*f.name, "routeMiddleware" | "middlewareAliases");
             for x in d
                 .fields

@@ -893,7 +893,7 @@ fn join(spec: &mut Entry, code: Entry) {
     // The code's names for path parameters give way to the spec's.
     let mut params = spec
         .op
-        .remove("parameters")
+        .shift_remove("parameters")
         .and_then(|p| p.as_array().cloned())
         .unwrap_or_default();
     let have: BTreeSet<(String, String)> = params.iter().map(param_key).collect();
@@ -912,7 +912,7 @@ fn join(spec: &mut Entry, code: Entry) {
     }
     if !spec.op.contains_key("requestBody") {
         spec.request = code.request;
-        if let Some(body) = from_code.remove("requestBody") {
+        if let Some(body) = from_code.shift_remove("requestBody") {
             spec.op.insert("requestBody".to_owned(), body);
         }
     }
@@ -921,11 +921,11 @@ fn join(spec: &mut Entry, code: Entry) {
         if fill {
             spec.response = FieldOrigin::Code;
         }
-        add_responses(&mut spec.op, from_code.remove("responses"), fill);
+        add_responses(&mut spec.op, from_code.shift_remove("responses"), fill);
     }
     if spec.auth == FieldOrigin::Unknown {
         spec.auth = code.auth;
-        if let Some(security) = from_code.remove("security") {
+        if let Some(security) = from_code.shift_remove("security") {
             spec.op.insert("security".to_owned(), security);
         }
     }
@@ -936,7 +936,7 @@ fn join(spec: &mut Entry, code: Entry) {
         "deprecated",
         "x-otto-notes",
     ] {
-        if let Some(value) = from_code.remove(key) {
+        if let Some(value) = from_code.shift_remove(key) {
             spec.op.entry(key).or_insert(value);
         }
     }
@@ -961,7 +961,7 @@ fn add_responses(op: &mut Map<String, Value>, from: Option<Value>, fill: bool) {
     if fill && responses.len() == 1 && responses.contains_key("default") {
         let blank = responses["default"].get("content").is_none();
         if blank && !from.contains_key("default") {
-            responses.remove("default");
+            responses.shift_remove("default");
         }
     }
     for (status, response) in from {
@@ -1025,7 +1025,7 @@ fn fill_from_docs(docs: &Value, entries: &mut [Entry], doc: &mut Value) {
         }
         let mut op = localise(docs, op, doc, &mut names);
         if entry.request == FieldOrigin::Unknown {
-            if let Some(body) = op.remove("requestBody") {
+            if let Some(body) = op.shift_remove("requestBody") {
                 entry.op.insert("requestBody".to_owned(), body);
                 entry.request = FieldOrigin::Docs;
             }
@@ -1035,11 +1035,11 @@ fn fill_from_docs(docs: &Value, entries: &mut [Entry], doc: &mut Value) {
             if let Some(Value::Object(responses)) = entry.op.get_mut("responses") {
                 responses.retain(|_, r| !says_nothing(r));
             }
-            add_responses(&mut entry.op, op.remove("responses"), true);
+            add_responses(&mut entry.op, op.shift_remove("responses"), true);
             entry.response = FieldOrigin::Docs;
         }
         if entry.auth == FieldOrigin::Unknown {
-            if let Some(security) = op.remove("security") {
+            if let Some(security) = op.shift_remove("security") {
                 entry.op.insert("security".to_owned(), security);
                 entry.auth = FieldOrigin::Docs;
             }
@@ -1138,7 +1138,7 @@ fn operation_ids(entries: &mut [Entry]) {
     for entry in entries {
         let handler = entry
             .op
-            .remove("x-handler")
+            .shift_remove("x-handler")
             .and_then(|h| h.as_str().map(str::to_owned));
         if let Some(id) = entry.op.get("operationId").and_then(Value::as_str) {
             // The same stated id on several routes cannot be kept twice.

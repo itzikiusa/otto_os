@@ -784,12 +784,13 @@ int main() {
     )]);
     assert_eq!(routes(&found), ["POST /boats", "SWAP /boats"]);
     let post = op(&found, "POST", "/boats");
-    let sail =
-        r#"{"properties":{"area":{"format":"double","type":"number"},"cloth":{"type":"string"}},"#;
+    let sail = r#"{"type":"object","properties":{"cloth":{"type":"string"},"area":{"type":"number","format":"double"}}"#;
     assert!(sent(post).contains(sail), "{}", sent(post));
     let made = shown(post, 201);
     assert!(
-        made.starts_with(r#"application/json {"items":{"properties":{"id""#),
+        made.starts_with(
+            r#"application/json {"type":"array","items":{"type":"object","properties":{"id""#
+        ),
         "{made}"
     );
     assert!(made.contains(sail), "{made}");
@@ -863,7 +864,7 @@ int main() {
     let post = op(&found, "POST", "/ropes");
     assert_eq!(answer(&found, post, 200), ["id", "knots"]);
     assert!(
-        shown(post, 200).contains(r#""turns":{"format":"double","type":"number"}"#),
+        shown(post, 200).contains(r#""turns":{"type":"number","format":"double"}"#),
         "{}",
         shown(post, 200)
     );

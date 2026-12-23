@@ -64,6 +64,36 @@ fn schemes(op: &Op) -> Vec<Vec<Scheme>> {
 }
 
 #[test]
+fn a_namespace_gives_its_fields_in_a_fixed_order() {
+    let found = read(&[
+        ("package.json", &package("express", "^4.18.0")),
+        (
+            "src/app.ts",
+            r#"
+import express from 'express';
+export namespace Sizes {
+  export const wide = 4;
+  export const tall = 3;
+  export const deep = 2;
+  export const flat = 'no';
+  export const bare = true;
+  export const area = 12;
+}
+const app = express();
+app.get('/sizes', (req, res) => res.json(Sizes));
+"#,
+        ),
+    ]);
+    let sizes = op(&found, "GET", "/sizes").replies[0].schema.clone();
+    let sizes = sizes.expect("a schema");
+    let fields = sizes["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{sizes}"));
+    let fields: Vec<&str> = fields.keys().map(String::as_str).collect();
+    assert_eq!(fields, ["area", "bare", "deep", "flat", "tall", "wide"]);
+}
+
+#[test]
 fn express_routers_across_files() {
     let found = read(&[
         ("package.json", &package("express", "^4.18.0")),

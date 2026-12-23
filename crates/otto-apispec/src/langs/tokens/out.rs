@@ -798,7 +798,7 @@ impl<'p> Sink<'p> {
                 .map(|(name, mut schema)| {
                     // A parameter is there or not; it cannot be null.
                     if let Some(map) = schema.as_object_mut() {
-                        map.remove("nullable");
+                        map.shift_remove("nullable");
                     }
                     (name, schema)
                 })
@@ -807,7 +807,7 @@ impl<'p> Sink<'p> {
                     required: place == Place::Path || required.contains(&name),
                     description: schema
                         .as_object_mut()
-                        .and_then(|m| m.remove("description"))
+                        .and_then(|m| m.shift_remove("description"))
                         .filter(|_| !model::is_unknown_schema(&schema))
                         .and_then(|d| d.as_str().map(str::to_owned)),
                     name,
@@ -1261,7 +1261,7 @@ impl<'p> Sink<'p> {
                             if let (Some(map), false) =
                                 (first.as_object_mut(), matches!(b.e, E::Null))
                             {
-                                map.remove("nullable");
+                                map.shift_remove("nullable");
                             }
                             first
                         }
