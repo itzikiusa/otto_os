@@ -4,6 +4,7 @@ import { expectFullyInViewport, expectNoHorizontalOverflow, openApiEditor } from
 
 // Settings → Send through → Kubernetes:
 //   • choosing a cluster fills in the service, namespace and port the URL names
+//   • the list of targets shows every port and its whole search hint
 //   • until the target is complete the page says the request goes directly
 //   • the send carries the route, and a change on a production cluster asks for
 //     the target's name first
@@ -69,6 +70,15 @@ test('a request goes through the service its URL names, and production asks firs
   await expect(page.getByTestId('k8s-route-target')).toContainText('orders');
   await expect(page.getByTestId('k8s-route-port')).toContainText('8080');
   await expect(row).toContainText('stay as typed');
+  // The four fields have one width, and nothing in the list of targets is cut.
+  const widths = await Promise.all(['cluster', 'namespace', 'target', 'port'].map(async (part) => Math.round((await page.getByTestId(`k8s-route-${part}`).boundingBox())!.width)));
+  expect(new Set(widths).size, widths.join(', ')).toBe(1);
+  await page.getByTestId('k8s-route-target').click();
+  const menu = page.getByRole('menu');
+  await expect(menu.locator('.ctx-hint', { hasText: '80, 8080' })).toBeVisible();
+  expect(await menu.locator('.ctx-hint').evaluateAll((hints) => hints.filter((el) => el.scrollWidth > el.clientWidth).map((el) => el.textContent))).toEqual([]);
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   const response = page.getByRole('region', { name: 'Response', exact: true });

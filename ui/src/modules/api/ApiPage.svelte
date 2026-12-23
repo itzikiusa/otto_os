@@ -26,7 +26,7 @@
   import { syncUrlToParams } from './urlParams';
   import ApiStart from './ApiStart.svelte';
   import RepoHost from './repo/RepoHost.svelte'; import MessageHost from './message/MessageHost.svelte';
-  import RepoPane from './repo/RepoPane.svelte';
+  import RepoPane from './repo/RepoPane.svelte'; import { repoLinks } from './repo/repoLinks.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
   import ResumeRequestDraft from './ResumeRequestDraft.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -442,7 +442,12 @@
     ]);
   });
 
-  const automationName = $derived(view.kind === 'automation' ? (apiClient.automations.find((a) => a.id === (view as { id: Id }).id)?.name ?? 'Automation') : '');
+  /** What the tab of an automation or of a collection beside its code is called. */
+  const viewName = $derived.by(() => {
+    const v = view;
+    if (v.kind === 'automation') return apiClient.automations.find((a) => a.id === v.id)?.name ?? 'Automation';
+    return v.kind === 'repo' ? (apiClient.collections.find((c) => c.id === v.id)?.name ?? '') : '';
+  });
   let requestStrip = $state<HTMLDivElement | null>(null);
   let responsePane = $state<HTMLElement | null>(null);
   let previousResultTab: string | undefined;
@@ -516,6 +521,7 @@
         </button>
       {/each}
       {#if !onboarding}
+        {#if apiClient.home.canEdit}<button class="btn small" data-icon="branch" data-overflow="-2" onclick={() => repoLinks.open()}><Icon name="plus" size={12} />Add a repository…</button>{/if}
         <button class="btn small" onclick={newRequest} title="New request (⌘T)" aria-label="New request"><Icon name="plus" size={12} />{#if !viewport.isPhone}New request{/if}</button>
       {/if}
     {/snippet}
@@ -536,7 +542,7 @@
               <ResumeRequestDraft onresume={switchRequestTab} />
             {/if}
             {#if side === 'collections'}
-              <CollectionsTree views={viewport.navDrawer ? undefined : sideViews} onopen={showRequest} />
+              <CollectionsTree views={viewport.navDrawer ? undefined : sideViews} besideCode={view.kind === 'repo' ? view.id : null} onopen={showRequest} />
             {:else if side === 'automations'}
               <AutomationsView views={viewport.navDrawer ? undefined : sideViews} selectedId={view.kind === 'automation' ? view.id : null} onselect={openAutomation} />
             {:else}
@@ -546,7 +552,7 @@
           <div class="api-main">
             <ApiTabBar
               viewKind={view.kind}
-              {automationName}
+              {viewName}
               {horizontalSplit}
               onswitch={(i) => void switchRequestTab(i)}
               onclose={(i) => void closeRequestTab(i)}

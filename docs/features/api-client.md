@@ -88,7 +88,7 @@ workspace is active. Switching the active workspace reloads and resets nothing.
 
 | Surface | File | What you get |
 |---|---|---|
-| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment button** beside the title, **New request** and ⋯ (Automations, Import, Sync with Git, Customize view); a left pane that *lists* (Requests · Automations · History); a main area for request tabs, **Environments** or an **automation** editor. The address and Send button span the editor and response. Otto stacks the two panes when the available space is narrow. |
+| **Full page** | `ui/src/modules/api/ApiPage.svelte` | Page header with the **environment button** beside the title, **Add a repository…**, **New request** and ⋯ (Automations, Import, Sync with Git, Customize view); a left pane that *lists* (Requests · Automations · History); a main area for request tabs, **Environments** or an **automation** editor. The address and Send button span the editor and response. Otto stacks the two panes when the available space is narrow. |
 | **Right-side panel** | `ui/src/modules/api/ApiPanel.svelte` | A compact version: a "Load…" dropdown (saved requests + recent history), the same editor (compact), a foldable environment section, and the response viewer. Reuses the same store, so the page and panel edit the *same* draft. |
 
 An API client with nothing in it (no saved requests, collections, history or
@@ -183,7 +183,8 @@ via `parent_id` (a collection inside a collection is shown as a "folder").
   broker (*SQS messages*). Enter opens the first matching request, Down focuses it
   and Escape clears the filters. Searching leaves your folder layout intact.
 - **⋯ → New collection…** and **Add a repository…** (beside Find) are available
-  to editors. A collection read from a repository has a branch mark.
+  to editors. A collection read from a repository has a branch mark, and its row
+  is the marked one while its page is open.
 - **Row menu** (`⋯` on hover, or right-click) on a collection/folder: **New
   request here** (opens a tab the save sheet files into that folder), **New
   folder…**, **Export as OpenAPI**, for one read from a repository **Compare with
@@ -303,14 +304,16 @@ built or updated.
 4. **Create collection.** Addresses are `{{<repo>_url}}/…` and logins are
    variables of the environment you name or pick. Secret variables are added by
    name only; you type the value in the environment. Example values that look
-   like secrets are left out. If saving fails, nothing is left behind.
+   like secrets are left out. If saving fails, nothing is left behind. A new
+   environment becomes the active one when none was chosen; Otto never switches
+   away from one you picked.
 
 The collection shows a branch icon. **Compare with the code** in its row menu
 (or `#/api/repo/<collectionId>`) opens its page:
 
 - how many requests are checked against the code, whether the spec is valid and
   its examples fit, and which variables still need a value;
-- tabs **Needs a look**, **Changed** and **All**; **OpenAPI file** to view, copy
+- a switch **Needs a look**, **Changed** and **All**; **OpenAPI file** to view, copy
   or save the document;
 - **Update from repo** reads the folder again and lists what would change before
   it does anything. Only generated parts follow the code: what you edited stays,

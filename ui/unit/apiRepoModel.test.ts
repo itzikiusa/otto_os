@@ -63,7 +63,21 @@ test('an unreadable place and a request to look at are two lines', () => {
   // The list is keyed by id: two of one kind take the page down.
   assert.equal(new Set(lines.map((l) => l.id)).size, lines.length);
   assert.match(lines[0].text, /^1 place in the code may hold a route/);
-  assert.equal(lines.at(-1)?.text, '1 request needs a look');
+  assert.equal(lines.at(-1)?.text, '2 things need a look: 1 request and 1 place in the code');
+});
+
+test('the line about what needs a look has the number of the tab', () => {
+  const place = { file: 'src/a.py', line: 4, text: 'add(path)', reason: 'The path is made while it runs' };
+  const documented = { file: 'openapi.yaml', line: null, text: 'GET /old', reason: 'Documented, but not found in the code' };
+  const last = (needs_look: unknown[], requests: number): string | undefined => collectionLines({
+    report: report({ needs_look }), operations: Array.from({ length: requests }, (_, i) => row({ key: `GET /${i}`, state: 'look' })),
+    environment_name: 'Staging', missing_vars: [],
+  } as any).at(-1)?.text;
+  assert.equal(last([], 1), '1 request needs a look');
+  assert.equal(last([], 2), '2 requests need a look');
+  assert.equal(last([place, place, documented], 1), '4 things need a look: 1 request, 2 places in the code and 1 documented route');
+  // Only places: their own line says it.
+  assert.equal(last([place], 0), 'Address and login set up for Staging');
 });
 
 test('the environment line names what is still to fill in', () => {

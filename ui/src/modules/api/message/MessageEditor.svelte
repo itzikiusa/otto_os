@@ -69,7 +69,12 @@
 
 <div class="message" class:compact data-testid="message-editor">
   <MissingVariable blocks {missing} env={apiClient.activeEnv} canEdit={apiClient.home.canEdit} />
-  <Tabs variant="pill" label="Message parts" {tabs} value={shown} onchange={(id) => (part = id)} idBase="api-msg" />
+  <Tabs variant="pill" label="Message parts" {tabs} value={shown} onchange={(id) => (part = id)} idBase="api-msg">
+    <!-- Beside the parts, as the tools of a response's body: the row below has no room for it. -->
+    {#snippet trailing()}
+      {#if shown === 'message' && m.body_format === 'json'}<button type="button" class="btn ghost small format" onclick={format}>Format JSON</button>{/if}
+    {/snippet}
+  </Tabs>
   <div class="body" role="tabpanel" id="api-msg-panel-{shown}" aria-labelledby="api-msg-tab-{shown}">
     {#if shown === 'message'}
       {#if kind === 'kafka'}
@@ -101,8 +106,6 @@
         <span class="pair" title={'{{$index}} is the number of the copy, from 1'}><label for="{uid}-copies">Copies</label>
           <input id="{uid}-copies" class="input copies" type="number" min="1" max={MAX_COPIES} step="1" value={m.count} oninput={(e) => set({ count: num(e.currentTarget.value) ?? 1 })} />
         </span>
-        <span class="space"></span>
-        {#if m.body_format === 'json'}<button type="button" class="btn ghost small" onclick={format}>Format JSON</button>{/if}
       </div>
       {#if m.count > 1}<p class="help">Sends {m.count} copies, one after the other, and stops at the first one that isn’t confirmed. Use <code>{'{{$index}}'}</code> for the number of the copy.</p>{/if}
       {#if compact}
@@ -131,9 +134,8 @@
   /* As wide as the chosen word, not as the longest option. */
   .pair > .fit { inline-size: calc(var(--chars) * 1ch + 48px); }
   .pair > .copies { inline-size: 72px; }
-  .space { flex: 1; }
   .help { margin: 0; font-size: var(--fs-s); line-height: 1.45; color: var(--text-dim); }
   .area { inline-size: 100%; min-block-size: 120px; font-size: var(--fs-s); }
   .editor { block-size: 240px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
-  @media (max-width: 640px), (pointer: coarse) { .bar :is(select, input, button), .grid input { min-block-size: 44px; } }
+  @media (max-width: 640px), (pointer: coarse) { .bar :is(select, input), .grid input, .format { min-block-size: 44px; } }
 </style>

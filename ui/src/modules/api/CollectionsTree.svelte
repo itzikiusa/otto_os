@@ -45,10 +45,12 @@
   interface Props {
     /** The pane's views (Requests | Automations | History), its header; without them (a phone) the header names the page. */
     views?: Snippet;
+    /** The collection the page shows beside its code: marked here in place of the open request. */
+    besideCode?: string | null;
     /** A request was opened / created (the page shows the editor). */
     onopen?: () => void;
   }
-  let { views, onopen }: Props = $props();
+  let { views, besideCode = null, onopen }: Props = $props();
   const treeId = $props.id();
 
   interface TreeNode {
@@ -104,7 +106,7 @@
   // Rows compare against this derived, NOT `apiClient.draft.requestId`: the
   // draft is replaced on every keystroke in the builder, and a derived only
   // notifies when its value changes — so typing no longer re-runs every row.
-  const activeRequestId = $derived(apiClient.draft.requestId ?? null);
+  const activeRequestId = $derived(besideCode ? null : (apiClient.draft.requestId ?? null));
 
   // The saved filters survive a trip through History or Automations.
   const methodFilter = $derived(filters.collectionMethod);
@@ -248,12 +250,24 @@
     return out;
   });
   const reqCount = $derived(tree.reduce((n, node) => n + node.count, ungrouped.length));
-  // Keep the open request's row mounted (and its highlight) while scrolled away.
-  const activeIndex = $derived(activeRequestId ? rows.findIndex((row) => row.kind === 'req' && row.r.id === activeRequestId) : -1);
+  // Keep the marked row mounted (and its highlight) while scrolled away.
+  const activeRow = $derived(besideCode ? `c:${besideCode}` : activeRequestId ? `r:${activeRequestId}` : null);
+  const activeIndex = $derived(activeRow ? rows.findIndex((row) => row.id === activeRow) : -1);
 
   let treeEl = $state<HTMLDivElement>();
   let jumpIndex = $state(-1);
   let jumpVersion = $state(0);
+  // The collection whose page was opened comes into view once. Forgotten right
+  // after, so that folding another one later does not scroll back to it.
+  let revealed: string | null = null;
+  $effect(() => {
+    const at = activeIndex;
+    if (!besideCode) { revealed = null; return; }
+    if (at < 0 || revealed === besideCode) return;
+    revealed = besideCode;
+    jumpIndex = at;
+    void tick().then(() => { if (jumpIndex === at) jumpIndex = -1; });
+  });
   let searchEl: HTMLInputElement;
   /** A message's saved method is its broker: "SQS messages". */
   const methodName = (m: string): string => (isMessageMethod(m) ? `${BROKER_LABEL[m.toLowerCase() as BrokerKind]} messages` : m);
@@ -626,9 +640,9 @@
 
 {#snippet collectionNode(node: TreeNode, depth: number, isOpen: boolean)}
   <div class="vrow" role="none" ondragover={(e) => onDropZoneOver(e, node.col.id)} ondragleave={(e) => onDropZoneLeave(e, node.col.id)} ondrop={(e) => onDropZoneDrop(e, node.col.id)}>
-    <div class="side-row has-acts col-head" role="treeitem" tabindex="-1" aria-level={depth + 1} aria-selected="false"
+    <div class="side-row has-acts col-head" role="treeitem" tabindex="-1" aria-level={depth + 1} aria-selected={besideCode === node.col.id} class:selected={besideCode === node.col.id}
       aria-labelledby={`${treeId}-col-${node.col.id}`} aria-expanded={isOpen} class:drop-target={dropTarget === node.col.id} style:--side-depth={depth}>
-      <button use:rowMenu class="side-row-main col-toggle" id={`${treeId}-col-${node.col.id}`} data-side-row data-side-toggle aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
+      <button use:rowMenu class="side-row-main col-toggle" id={`${treeId}-col-${node.col.id}`} data-side-row data-side-toggle aria-expanded={isOpen} aria-current={besideCode === node.col.id ? 'true' : undefined} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
         <span class="side-row-title col-name" title={node.col.name}>{node.col.name}</span>
         {#if repoLinks.links.has(node.col.id)}<span class="from-repo" role="img" aria-label="Read from a repository" title="Read from a repository"><Icon name="branch" size={12} /></span>{/if}

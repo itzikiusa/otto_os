@@ -21,7 +21,8 @@
 
   interface Props {
     viewKind: ApiPageView['kind'];
-    automationName: string;
+    /** What an automation or a collection beside its code is called. */
+    viewName: string;
     horizontalSplit: boolean;
     onswitch: (i: number) => void;
     onclose: (i: number) => void;
@@ -31,7 +32,7 @@
   }
   let {
     viewKind,
-    automationName,
+    viewName,
     horizontalSplit,
     onswitch,
     onclose,
@@ -134,7 +135,7 @@
       <div class="req-tab active special">
         <span class="req-tab-main" aria-current="true">
           <Icon name={viewKind === 'environments' ? 'globe' : viewKind === 'repo' ? 'branch' : 'zap'} size={12} />
-          <span class="req-tab-label">{viewKind === 'environments' ? 'Environments' : viewKind === 'repo' ? 'Repository' : automationName || 'Automations'}</span>
+          <span class="req-tab-label" dir="auto" title={viewName || undefined}>{viewKind === 'environments' ? 'Environments' : viewName || (viewKind === 'repo' ? 'Repository' : 'Automations')}</span>
         </span>
         <button class="req-tab-close icon-btn" title="Close" aria-label="Close {viewKind === 'environments' ? 'environments' : viewKind === 'repo' ? 'repository' : 'automation'}" onclick={onshowrequest}><Icon name="x" size={12} /></button>
       </div>

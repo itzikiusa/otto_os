@@ -18,7 +18,7 @@
 <div class="slot"><LazyMount lazy={picker} {props} what="the Kubernetes choices" variant="compact" /></div>
 
 <style>
-  .slot { min-inline-size: 0; min-block-size: 106px; }
+  .slot { min-inline-size: 0; min-block-size: 126px; }
   @media (max-width: 640px) {
     .slot { min-block-size: 194px; }
   }

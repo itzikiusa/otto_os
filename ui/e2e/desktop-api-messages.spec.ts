@@ -250,6 +250,16 @@ test('phone: a message and its connection form fit, with controls to tap', async
   await page.setViewportSize({ width: 390, height: 844 });
   await openMessage(page, 'rabbitmq');
   await expectNoHorizontalOverflow(page);
+  // Beside the title, the environment is whole and big enough to tap.
+  const environment = page.getByRole('button', { name: 'Environment: No environment' });
+  for (const width of [390, 360]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await environment.locator('.env-v').evaluate((el) => el.scrollWidth - el.clientWidth), `cut off at ${width}`).toBeLessThanOrEqual(0);
+    expect(Math.round((await environment.boundingBox())!.height)).toBeGreaterThanOrEqual(44);
+    await expect(page.getByTestId('page-header').getByRole('button', { name: 'More actions', exact: true })).toBeInViewport();
+    await expectNoHorizontalOverflow(page);
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
   const height = async (label: string) => (await page.getByLabel(label, { exact: true }).boundingBox())!.height;
   for (const label of ['Broker', 'Exchange', 'Queue']) expect(Math.round(await height(label)), label).toBeGreaterThanOrEqual(44);
   await page.getByLabel('Queue', { exact: true }).fill('a.queue.with.a.long.name.that.would.push.the.page.sideways.if.it.could');

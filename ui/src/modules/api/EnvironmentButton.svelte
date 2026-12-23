@@ -64,6 +64,9 @@
     color: var(--text-dim);
   }
   @media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
-    .env-btn { max-inline-size: clamp(82px, 33vw, 160px); min-block-size: 44px; }
+    /* Finger-sized, but drawn as tall as elsewhere: the box is a layer behind the words. */
+    .env-btn { position: relative; isolation: isolate; max-inline-size: clamp(82px, 42vw, 200px); min-block-size: 44px; border-color: transparent; background: none; }
+    .env-btn::before { content: ''; position: absolute; z-index: -1; inset-inline: 0; inset-block: calc(50% - 14px); border: 1px solid var(--separator); border-radius: var(--radius-s); background: var(--surface); }
+    .env-btn > :global(svg:first-child) { display: none; }
   }
 </style>

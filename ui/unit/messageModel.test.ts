@@ -6,7 +6,7 @@ import {
   blankMessage, blankTarget, destinationText, isBlankMessage, isMessageMethod, messageColumns, sanitizeMessage, splitMessageUrl, withoutHeaderSecrets,
 } from '../src/lib/api/messageShape.ts';
 import {
-  answerTitle, changedOptions, deliveryFacts, isFifo, messageAnswer, messageProblem, messageResponse, messageVars, productionQuestion, runQuestion, withConnection,
+  answerTitle, changedOptions, deliveryFacts, isFifo, messageAnswer, messageProblem, messageResponse, messageVars, productionQuestion, runQuestion, tookText, withConnection,
 } from '../src/lib/api/messageModel.ts';
 import { connectionBody, connectionDraft, connectionProblem } from '../src/modules/api/message/connectionModel.ts';
 import { splitUrl } from '../src/lib/api/apiVars.ts';
@@ -132,4 +132,8 @@ test('a stored password is kept unless a new one is typed', () => {
   assert.match(connectionProblem({ ...fresh, name: 'x' })!, /host/);
   assert.match(connectionProblem({ ...fresh, name: 'x', hosts: 'h', port: '70000' })!, /65535/);
   assert.equal(connectionBody({ ...fresh, name: 'x', hosts: 'h' }).flavour, 'classic');
+});
+
+test('a very short copy has a time in milliseconds', () => {
+  assert.deepEqual([0, 1, 9, 1500].map(tookText), ['<1 ms', '1 ms', '9 ms', '1.5 s']);
 });

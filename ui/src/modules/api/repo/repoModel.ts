@@ -194,12 +194,22 @@ export function environmentLine(c: Pick<RepoCollection, 'environment_name' | 'mi
   return { id: 'environment', ok: true, text: `Address and login set up for ${c.environment_name}` };
 }
 
-/** The lines above a saved collection: its reading, its environment, and the
- *  requests that still need a look. */
+/** The lines above a saved collection: its reading, its environment, and what
+ *  needs a look, with the same number as the tab of that name. */
 export function collectionLines(c: RepoCollection): CheckLine[] {
   const looks = c.operations.filter(needsLook).length;
   const out = [...checkLines(c.report, c.operations), environmentLine(c)];
-  if (looks) out.push({ id: 'requests', ok: false, text: `${plural(looks, 'request')} ${looks === 1 ? 'needs' : 'need'} a look` });
+  const places = c.report.needs_look.length;
+  if (looks && places) {
+    const documented = c.report.needs_look.filter(documentedOnly).length;
+    const parts = [plural(looks, 'request')];
+    if (places > documented) parts.push(`${plural(places - documented, 'place')} in the code`);
+    if (documented) parts.push(plural(documented, 'documented route'));
+    const last = parts.pop();
+    out.push({ id: 'requests', ok: false, text: `${looks + places} things need a look: ${parts.join(', ')} and ${last}` });
+  } else if (looks) {
+    out.push({ id: 'requests', ok: false, text: `${plural(looks, 'request')} ${looks === 1 ? 'needs' : 'need'} a look` });
+  }
   return out;
 }
 

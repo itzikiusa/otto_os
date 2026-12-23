@@ -95,7 +95,7 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - Search requests, create collections and nested folders, and right-click (or ⋯) for **New request here**, **New folder…**, **Export as OpenAPI**, **Rename…** and **Delete…**. Deleting a collection keeps its requests as **Ungrouped**.
 
 **API from a repository**
-- **Import… → Repository**, or **Collections ⋯ → Add a repository…**: pick a repository or a folder. Otto reads its code and shows what it found, each route linked to its file and line. **Create collection** saves it with folders, parameters, logins, example bodies, an environment and a full OpenAPI document. No request is sent.
+- **Add a repository…** at the top of the page, or **Import… → Repository**: pick a repository or a folder. Otto reads its code and shows what it found, each route linked to its file and line. **Create collection** saves it with folders, parameters, logins, example bodies, an environment and a full OpenAPI document. If you had no environment chosen, the new one is chosen for you. No request is sent.
 - You can close the dialog while it reads. A message says when it is done. **Stop reading** cancels it.
 - **Compare with the code** in the collection's menu shows what is checked and what needs a look. **OpenAPI file** views or saves the document.
 - **Update from repo** lists what changed before it applies it. Your own edits stay, removed routes are flagged, and no request is deleted.

@@ -116,7 +116,7 @@
   <ConnectionForm {kind} connection={form === 'new' ? null : form} onsaved={saved} onback={() => (form = null)} />
 {:else}
   <Modal title="Message connections" width={680} {onclose}>
-    <Tabs label="Broker" {tabs} value={kind} onchange={(id) => (kind = id)} idBase="msg-conn" />
+    <div class="switch"><Tabs label="Broker" {tabs} value={kind} onchange={(id) => (kind = id)} idBase="msg-conn" /></div>
     <div class="panel" role="tabpanel" id="msg-conn-panel-{kind}" aria-labelledby="msg-conn-tab-{kind}">
       <LoadState what="the {BROKER_LABEL[kind]} connections" loading={connections.loading} error={problem} empty={rows.length === 0} onretry={() => void connections.refresh()}>
         {#snippet emptyView()}
@@ -154,6 +154,7 @@
 {/if}
 
 <style>
+  .switch :global(.otabs) { padding-inline: 0; }
   .panel { min-block-size: 220px; padding-block-start: 12px; }
   ul { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-m); }
   li { display: flex; align-items: center; gap: 8px; padding: 10px 12px; flex-wrap: wrap; }

@@ -100,7 +100,7 @@
         </header>
         <RepoChecks {lines} />
         <RepoGaps {data} onchanged={() => void load()} />
-        <Tabs variant="pill" label="Requests" value={tab} onchange={(t) => (chosen = t)} idBase={uid} tabs={[
+        <Tabs label="Requests" value={tab} onchange={(t) => (chosen = t)} idBase={uid} tabs={[
           { id: 'look', label: 'Needs a look', count: lookCount },
           { id: 'changed', label: 'Changed', count: changed.length },
           { id: 'all', label: 'All', count: rows.length },
@@ -135,6 +135,8 @@
   header .news { color: var(--text); }
   code { font-family: var(--font-mono); font-size: var(--fs-s); }
   .acts { display: flex; gap: 8px; flex-wrap: wrap; }
+  /* The switch starts where the text and the table do. */
+  .view :global(.otabs) { padding-inline: 0; }
   .rows { margin-block-start: 8px; border: 1px solid var(--border); border-radius: var(--radius-m); overflow: hidden; }
   .none { padding: 16px 12px; margin: 0; font-size: var(--fs-s); color: var(--text-dim); }
   @container repo-view (max-width: 620px) { header { flex-direction: column; } }
