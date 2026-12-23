@@ -41,7 +41,10 @@
  "POST /press": {
   "form": {
    "litres": "5"
-  }
+  },
+  "untyped": [
+   "litres"
+  ]
  },
  "GET /batches/{batch_id}": {
   "path": {

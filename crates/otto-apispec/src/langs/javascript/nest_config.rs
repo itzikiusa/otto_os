@@ -155,12 +155,7 @@ impl Js {
     /// and the values they provide are known before one of them is asked for.
     pub(super) fn nest_settings(&self, root: &Val) {
         let key = format!("nest:known:{}", root.address());
-        if self
-            .shared
-            .borrow_mut()
-            .insert(key, Val::Bool(true))
-            .is_some()
-        {
+        if self.shared.borrow_mut().insert(key, root.clone()).is_some() {
             return;
         }
         let mut queue = vec![root.clone()];

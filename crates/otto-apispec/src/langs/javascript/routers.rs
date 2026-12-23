@@ -485,6 +485,9 @@ impl Js {
             if let Some(val) = self.glue_call(pkg, &name, &args, at) {
                 return val;
             }
+            if let Some(val) = self.openapi_call(pkg, &name, &args, at) {
+                return val;
+            }
             if let Some(val) = self.adonis_static(pkg, &name, &args, at) {
                 return val;
             }
@@ -819,9 +822,15 @@ impl Js {
             ("koa-joi-router", "") => part("koa", None),
             ("fastify", "" | "fastify" | "Fastify") => {
                 let made = app("fastify", None);
-                if let (Some(Val::Router(router)), Some(own)) =
-                    (&made, first.and_then(|o| o.entry("constraints")))
-                {
+                if let (Some(Val::Router(router)), Some(own)) = (
+                    &made,
+                    first.and_then(|o| {
+                        let own = o
+                            .entry("routerOptions")
+                            .and_then(|r| r.entry("constraints"));
+                        own.or_else(|| o.entry("constraints"))
+                    }),
+                ) {
                     router.set_prop("%strategies", Val::list(vec![own]));
                 }
                 made
@@ -2070,6 +2079,14 @@ impl Js {
                 }
                 me
             }
+            // server.rules((rules, info) => ({ auth: rules.staff ? 'jwt' : false }))
+            "rules" => {
+                self.registered(at);
+                if let Some(run) = args.first() {
+                    router.set_prop("%rules", run.clone());
+                }
+                me
+            }
             // server.decorate('toolkit', 'created', function (data) { .. })
             "decorate" => {
                 let side = args.first().and_then(Val::as_str).unwrap_or_default();
@@ -2133,6 +2150,24 @@ impl Js {
             .unwrap_or_else(|| Val::map(Vec::new()));
         if let Val::Func(func) = &options {
             options = self.call_func(func, vec![Val::Router(Rc::clone(router))], None, at);
+        }
+        let rules = route.entry("rules").or_else(|| options.entry("rules"));
+        let info = Val::map(
+            ["method", "path", "vhost"]
+                .iter()
+                .filter_map(|key| Some(((*key).to_owned(), route.entry(key)?)))
+                .collect(),
+        );
+        // What the plugin makes of them, then the one that registered it; the
+        // options of the route and of the inner plugin count more.
+        let mut near = Some(Rc::clone(router));
+        while let Some(realm) = near {
+            if let Some(run) = realm.prop("%rules") {
+                let given = rules.clone().unwrap_or(Val::Nothing);
+                let made = self.call_val(&run, vec![given, info.clone()], at);
+                options = laid_over(&made, &options);
+            }
+            near = realm.prop("%parent").and_then(|p| p.as_router());
         }
         let handler: Vec<Val> = route
             .entry("handler")
@@ -2209,6 +2244,7 @@ impl Js {
             return;
         };
         let child = self.new_router("hapi", false, None, at);
+        child.set_prop("%parent", Val::Router(Rc::clone(router)));
         let path = prefix.map_or(Ok(String::new()), |p| self.path_text(&p));
         self.mount(router, path, Rc::clone(&child), Vec::new(), None, at);
         self.call_val(&run, vec![Val::Router(child), options], at);
@@ -2724,6 +2760,10 @@ impl Js {
                 js.shared
                     .borrow_mut()
                     .insert(key.clone(), Val::Router(Rc::clone(&made)));
+                // As long as it is there no other value gets its address.
+                js.shared
+                    .borrow_mut()
+                    .insert(format!("kept:{key}"), owner.clone());
                 made
             })
         };
@@ -3179,6 +3219,25 @@ fn responding(handlers: &[Val], options: Option<&Val>) -> Val {
 }
 
 /// router.param('id', fn) or router.param(['id', 'slug'], fn)
+/// Settings with others laid over them.
+fn laid_over(below: &Val, above: &Val) -> Val {
+    let (Val::Map(_), Val::Map(_)) = (below, above) else {
+        return if above.is_nothing() {
+            below.clone()
+        } else {
+            above.clone()
+        };
+    };
+    let mut out = below.entries();
+    for (key, val) in above.entries() {
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, known)) => *known = laid_over(known, &val),
+            None => out.push((key, val)),
+        }
+    }
+    Val::map(out)
+}
+
 fn keep_param(router: &Rc<Router>, args: &[Val]) {
     let (Some(names), Some(hook)) = (args.first(), args.get(1)) else {
         return;

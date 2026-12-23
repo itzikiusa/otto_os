@@ -368,6 +368,16 @@ impl Py {
                 return;
             };
             read.required = false;
+            // body.get("tags", [])
+            if matches!(json, Value::Array(_) | Value::Object(_)) {
+                if slot == Slot::Body && is_unknown_schema(&read.schema) {
+                    read.schema = match &json {
+                        Value::Array(_) => super::replies::shape_of(&json),
+                        _ => json!({"type": "object"}),
+                    };
+                }
+                return;
+            }
             let kind = match &json {
                 Value::Bool(_) => "boolean",
                 Value::Number(n) if n.is_i64() => "integer",

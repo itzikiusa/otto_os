@@ -17,7 +17,7 @@ const FOLDERS: [&str; 4] = [
 const ENDINGS: [&str; 6] = [".js", ".ts", ".mjs", ".cjs", ".mts", ".cts"];
 
 /// The path of a module without its ending.
-fn stem_of(rel: &str) -> Option<&str> {
+pub(super) fn stem_of(rel: &str) -> Option<&str> {
     if rel.ends_with(".d.ts") {
         return None;
     }
@@ -326,7 +326,7 @@ impl Js {
         .find(|path| self.project.sources.contains(path))
     }
 
-    fn module_value(&self, file: &str) -> Val {
+    pub(super) fn module_value(&self, file: &str) -> Val {
         match self.required(&Target::File(file.to_owned())) {
             Val::Module(id) => self.export_of(id, "default").unwrap_or(Val::Module(id)),
             other => other,

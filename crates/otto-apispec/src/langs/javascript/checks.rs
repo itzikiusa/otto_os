@@ -261,7 +261,9 @@ impl Js {
                 self.remix_config_call(last, args, at);
                 Some(Val::Nothing)
             }
-            "@nuxt/kit" if last == "addServerHandler" || last == "addDevServerHandler" => {
+            "@nuxt/kit" | "nuxt/kit"
+                if last == "addServerHandler" || last == "addDevServerHandler" =>
+            {
                 if last == "addServerHandler" {
                     self.handler_added(args.first()?);
                 }

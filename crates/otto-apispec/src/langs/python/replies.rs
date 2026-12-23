@@ -1103,7 +1103,7 @@ impl Py {
     }
 
     /// The status of an exception, and the type of what it says.
-    fn failure(&self, val: &Val) -> Option<(Option<i64>, Option<Value>)> {
+    pub(super) fn failure(&self, val: &Val) -> Option<(Option<i64>, Option<Value>)> {
         match val {
             Val::Inst(inst) => {
                 let bases = inst.class.outside_bases();
@@ -1226,7 +1226,18 @@ impl Py {
     /// Note a value as the answer.
     pub fn reply_value(&self, val: &Val, default: i64) {
         if let Val::OneOf(all) = val {
+            let refuses = all
+                .iter()
+                .any(|v| v.as_call().is_some() && self.failure(v).is_some());
             for one in all.iter() {
+                if refuses && matches!(one, Val::Null) {
+                    // The way past the refusal answers without a body.
+                    self.note(|r| {
+                        let status = r.status.unwrap_or(default);
+                        r.reply(Some(status), None, None);
+                    });
+                    continue;
+                }
                 self.reply_value(one, default);
             }
             return;
@@ -1264,7 +1275,13 @@ impl Py {
                         == Some("string") =>
                 {
                     let stated = self.records.borrow().last().and_then(|r| r.mime.clone());
-                    reply(None, stated.as_deref().unwrap_or(HTML), Some(text()))
+                    // A text that is JSON already, and is sent as JSON
+                    let json = stated.as_deref().filter(|m| is_json(m));
+                    let json = json.and(made.as_str()).map(|_| self.written_json(&made));
+                    let body = json
+                        .filter(|j| !is_unknown_schema(j))
+                        .map_or_else(text, Val::shaped);
+                    reply(None, stated.as_deref().unwrap_or(HTML), Some(body))
                 }
                 (Val::Map(map), "bottle") if map.get("%json").is_some() => {
                     let stated = self.records.borrow().last().and_then(|r| r.mime.clone());
@@ -1374,7 +1391,7 @@ impl Py {
 }
 
 /// The type of a value of JSON.
-fn shape_of(val: &Value) -> Value {
+pub(super) fn shape_of(val: &Value) -> Value {
     match val {
         Value::Null => json!({"nullable": true}),
         Value::Bool(_) => json!({"type": "boolean"}),

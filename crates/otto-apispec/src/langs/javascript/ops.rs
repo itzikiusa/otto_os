@@ -143,6 +143,16 @@ fn template_of(host: &str) -> String {
 }
 
 /// The parameters of a template, in order.
+/// Whether an optional parameter of hapi shares its segment with text, as in
+/// /a{more?}/b: it is an empty text then instead of missing.
+fn beside_text(path: &str, name: &str) -> bool {
+    let part = format!("{{{name}?}}");
+    path.split('/').any(|s| s.contains(&part) && s != part)
+}
+
+/// Names of the path the address being described does not have.
+pub(super) const ABSENT: &str = "path:absent";
+
 pub(super) fn names_of(path: &str) -> Vec<String> {
     let mut out = Vec::new();
     for piece in path.split('{').skip(1) {
@@ -358,9 +368,34 @@ impl Js {
             });
         }
         let mut out = Vec::new();
-        for method in &route.methods {
-            out.extend(self.one(flat_route, framework, method, &path, &forms));
+        // An address without an optional part has no value for it.
+        let mut every: Vec<String> = Vec::new();
+        for name in forms.iter().flat_map(|f| names_of(&f.path)) {
+            if !every.contains(&name) {
+                every.push(name);
+            }
         }
+        let mut groups: Vec<(Vec<String>, Vec<Form>)> = Vec::new();
+        for form in &forms {
+            let own = names_of(&form.path);
+            let absent: Vec<String> = every
+                .iter()
+                .filter(|n| !own.contains(n) && !(framework == "hapi" && beside_text(&path, n)))
+                .cloned()
+                .collect();
+            match groups.iter_mut().find(|(without, _)| *without == absent) {
+                Some((_, all)) => all.push(form.clone()),
+                None => groups.push((absent, vec![form.clone()])),
+            }
+        }
+        for method in &route.methods {
+            for (absent, forms) in &groups {
+                let names = Val::list(absent.iter().map(Val::str).collect());
+                self.shared.borrow_mut().insert(ABSENT.to_owned(), names);
+                out.extend(self.one(flat_route, framework, method, &path, forms));
+            }
+        }
+        self.shared.borrow_mut().remove(ABSENT);
         for op in &mut out {
             op.notes.extend(front.clone());
             op.host.clone_from(&host);
@@ -369,6 +404,17 @@ impl Js {
     }
 
     fn one(
+        &self,
+        flat_route: &Flat,
+        framework: &str,
+        method: &str,
+        path: &str,
+        forms: &[Form],
+    ) -> Vec<Op> {
+        self.as_one(|| self.one_in(flat_route, framework, method, path, forms))
+    }
+
+    fn one_in(
         &self,
         flat_route: &Flat,
         framework: &str,
@@ -427,6 +473,12 @@ impl Js {
         let mut declared = Record::default();
         if let Some(options) = &route.options {
             declared = self.recorded(|| self.read_options(framework, options, &mut info));
+            if matches!(framework, "fastify" | "nitro") && !declared.bodies.is_empty() {
+                // The document of the route names the media types it takes.
+                self.shared
+                    .borrow_mut()
+                    .insert("local:%stated".to_owned(), Val::Bool(true));
+            }
             for key in ["onRequest", "preParsing", "preValidation", "preHandler"] {
                 if let (Some(hook), "fastify") = (options.entry(key), framework) {
                     for one in flat(&[hook]) {
@@ -455,6 +507,19 @@ impl Js {
         }
         for val in &handlers {
             self.step_in(val, kind, true, &mut way, &mut info);
+        }
+        if framework == "nitro" {
+            // defineEventHandler({ onRequest: [needsLogin], handler })
+            let object = handler
+                .as_ref()
+                .and_then(|h| h.as_call())
+                .and_then(|(_, args, _)| args.first().cloned());
+            for key in ["onRequest", "middleware"] {
+                let hooks = object.as_ref().and_then(|o| o.entry(key));
+                for one in hooks.map(|h| flat(&[h])).unwrap_or_default() {
+                    self.step_in(&one, kind, true, &mut way, &mut info);
+                }
+            }
         }
         let record = self.run(handler.as_ref(), kind, declared, &mut way, &mut info, None);
         self.takes_forms(framework, route.options.as_ref(), &flat_route.chain);
@@ -1000,7 +1065,7 @@ impl Js {
                 }
             }
             "hono" => self.read_openapi(options, info),
-            "nitro" => {
+            "nitro" | "express" | "koa" => {
                 if let Some(doc) = options.entry("%openapi") {
                     self.read_openapi(&doc, info);
                 }
@@ -1573,6 +1638,17 @@ impl Js {
             }
         }
         let mut replies = info.replies.clone();
+        for stated in &mut replies {
+            // Only described: what the code sends tells the body.
+            let refused = stated.status.is_some_and(|s| s >= 400);
+            if !refused || stated.schema.is_some() || stated.mime.is_some() || stated.unknown {
+                continue;
+            }
+            let seen = |r: &&Reply| r.status == stated.status && r.schema.is_some();
+            if let Some(seen) = record.replies.iter().find(seen) {
+                *stated = seen.clone();
+            }
+        }
         for reply in &record.replies {
             let stated = info.replies.iter().any(|r| {
                 r.status == reply.status
@@ -1822,7 +1898,9 @@ impl Js {
         };
         if !multipart {
             // Body parsers take the same fields in other forms too.
+            let stated = self.shared.borrow().contains_key("local:%stated");
             let also = self.shared.borrow().get("local:%forms").cloned();
+            let also = also.filter(|_| !stated);
             let json = bodies
                 .iter()
                 .find(|b| b.mime == "application/json")

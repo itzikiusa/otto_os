@@ -707,8 +707,13 @@ impl Py {
                     last(&name),
                     "Response" | "Redirect" | "Template" | "File" | "Stream" | "ServerSentEvent"
                 );
-            if last(&name) == "Redirect" && route.entry("status_code").is_none() {
-                info.status = 302;
+            if last(&name) == "Redirect" {
+                if route.entry("status_code").is_none() {
+                    info.status = 302;
+                } else {
+                    // Its document says so; Redirect() has a status of its own.
+                    info.reply(Some(info.status), None, None);
+                }
             }
         }
         if known && !own {
@@ -755,8 +760,12 @@ impl Py {
                     .map(|m| self.type_schema(&m, scope));
                 info.reply(key.parse().ok(), Some("application/json"), schema);
             }
+            // The document shows the library's own answer for these, whatever
+            // handler the application has for them.
             for what in layer.entry("raises").map(|r| r.items()).unwrap_or_default() {
+                let handlers = self.failures.replace(Vec::new());
                 let record = self.sub_record(|| self.raised(&what));
+                self.failures.replace(handlers);
                 for reply in record.replies {
                     if !info.replies.iter().any(|r| r.status == reply.status) {
                         info.replies.push(reply);

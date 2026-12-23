@@ -446,6 +446,10 @@ impl Py {
             info.reply(None, mime.as_deref(), body);
         }
         let handler = route.handlers.last().cloned().unwrap_or(Val::Nothing);
+        let handler = match self.endpoint_view(flat).filter(|_| handler.is_nothing()) {
+            Some(view) => view,
+            None => handler,
+        };
         let form = forms.last().cloned().unwrap_or(Form {
             path: "/".to_owned(),
             types: Vec::new(),
@@ -496,6 +500,9 @@ impl Py {
                 .filter_map(|r| r.option("security"))
                 .next_back();
             info.security = of_api.map(|s| self.named_logins(&s));
+        }
+        if family == "falcon" {
+            self.falcon_forms(&mut record);
         }
         let mut ops = self.assemble(method, family, forms, record, &way, info);
         if family == "drf" {
@@ -759,6 +766,10 @@ impl Py {
                 return self.plain_op(flat, first, method, family, form, way, info);
             }
         }
+        if let Some((func, name)) = self.called_view(handler, family) {
+            info.handler = name.unwrap_or_default();
+            return self.plain_op(flat, &func, method, family, form, way, info);
+        }
         let options = flat.route.options.clone();
         let request = Val::http(Http::Request(self.request_family()));
         match handler {
@@ -874,6 +885,57 @@ impl Py {
         }
     }
 
+    /// req.media takes a form as well as JSON, unless the application has
+    /// media handlers of its own.
+    fn falcon_forms(&self, record: &mut Record) {
+        let texts = &self.project.sources.texts;
+        let read: Vec<_> = record
+            .reads
+            .iter()
+            .filter(|r| r.slot == Slot::Body)
+            .cloned()
+            .collect();
+        if read.is_empty()
+            || !record.body_whole
+            || record.form_whole
+            || texts.values().any(|text| text.contains("media_handlers"))
+        {
+            return;
+        }
+        record.form_whole = true;
+        record.reads.extend(read.into_iter().map(|mut field| {
+            field.slot = Slot::Form;
+            if is_unknown_schema(&field.schema) {
+                field.schema = string_schema();
+            }
+            field
+        }));
+    }
+
+    /// app.add_url_rule("/x", endpoint="x") finds its view by that name.
+    fn endpoint_view(&self, flat: &Flat) -> Option<Val> {
+        let name = flat.route.options.as_ref()?.entry("endpoint")?.as_str()?;
+        flat.chain
+            .iter()
+            .rev()
+            .find_map(|router| router.prop("view_functions")?.entry(&name))
+    }
+
+    /// A view of Flask that is an object: calling it runs its __call__().
+    fn called_view(&self, handler: &Val, family: &str) -> Option<(Val, Option<String>)> {
+        let Val::Inst(inst) = handler else {
+            return None;
+        };
+        if !matches!(family, "flask" | "apiflask" | "bottle")
+            || !self.verbs_of(&inst.class).is_empty()
+        {
+            return None;
+        }
+        let func = bound(&inst.class.find_method("__call__")?, handler);
+        let name = handler.entry("__name__").and_then(|n| n.as_str());
+        Some((func, name))
+    }
+
     /// A view of Flask is made with what as_view() is given after the name.
     #[allow(clippy::type_complexity)]
     fn flask_view(
@@ -898,6 +960,43 @@ impl Py {
         };
         let only = self.verbs_of(&class).is_empty();
         let func = func.or_else(|| class.find_method("dispatch_request").filter(|_| only));
+        Some((owner, class, action, func))
+    }
+
+    /// add_resource(Plate, "/plates", resource_class_kwargs={"store": store})
+    #[allow(clippy::type_complexity)]
+    fn restful_view(
+        &self,
+        options: Option<&Val>,
+        view: &Val,
+        method: &str,
+        family: &str,
+    ) -> Option<(Val, Rc<Class>, String, Option<Rc<Func>>)> {
+        let (owner, class, action, func) = self.view_part(view, method)?;
+        let of = |key: &str| {
+            options
+                .and_then(|o| o.entry(key))
+                .filter(|v| !v.is_nothing())
+        };
+        let args = of("resource_class_args")
+            .map(|a| a.items())
+            .unwrap_or_default();
+        let named = of("resource_class_kwargs")
+            .map(|n| n.entries())
+            .unwrap_or_default();
+        if args.is_empty() && named.is_empty() {
+            return Some((owner, class, action, func));
+        }
+        // Flask-RESTX gives its API before them.
+        let mut given = Given {
+            args: Vec::new(),
+            named,
+        };
+        if family == "restx" {
+            given.args.push(Val::opaque(None));
+        }
+        given.args.extend(args);
+        let owner = self.apart(|| self.instance(&class, given, None));
         Some((owner, class, action, func))
     }
 
@@ -940,6 +1039,9 @@ impl Py {
             }
             None if matches!(family, "flask" | "apiflask" | "smorest") => {
                 self.flask_view(view, method)
+            }
+            None if matches!(family, "restful" | "restx") => {
+                self.restful_view(options, view, method, family)
             }
             None => self.view_part(view, method),
         };

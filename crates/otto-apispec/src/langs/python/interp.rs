@@ -1651,11 +1651,16 @@ impl Py {
         self.running.borrow_mut().pop();
         self.callers.borrow_mut().pop();
         if self.following() {
-            let some: Vec<Val> = given
+            let mut some: Vec<Val> = given
                 .iter()
                 .filter(|v| !matches!(v, Val::Nothing))
                 .cloned()
                 .collect();
+            // return HTTPError(401), or else what a handler without an answer gives
+            let refusal = |v: &Val| v.as_call().is_some() && self.failure(v).is_some();
+            if !some.is_empty() && some.len() < given.len() && some.iter().all(refusal) {
+                some.push(Val::Null);
+            }
             let val = Val::one_of(some);
             if val.is_opaque() || matches!(&val, Val::Nothing) {
                 if let Some(ty) = func.nd.field("return_type") {
@@ -1686,6 +1691,20 @@ impl Py {
             }
             _ => val,
         }
+    }
+
+    /// A field of a dataclass: a part of the request nobody typed has the type
+    /// the class declares for it.
+    fn as_declared(&self, val: Val, ty: Option<&Nd>, scope: &Rc<Scope>) -> Val {
+        let untyped =
+            val.as_http().is_some() && crate::model::is_unknown_schema(&self.schema_of(&val));
+        if untyped {
+            let typed = self.with_type(Val::opaque(None), ty, scope);
+            if !crate::model::is_unknown_schema(&self.schema_of(&typed)) {
+                return typed;
+            }
+        }
+        self.with_type(val, ty, scope)
     }
 
     /// A default is one example of what a parameter holds.
@@ -1751,13 +1770,21 @@ impl Py {
         }
         // Dataclasses and models take their fields by name.
         let fields = self.annotated(class);
-        let mut props = inst.props.borrow_mut();
+        let mut held = Vec::new();
         for (i, val) in given.args.iter().enumerate() {
-            if let Some((name, ..)) = fields.get(i) {
-                put(&mut props, name, val.clone());
+            if let Some((name, ty, ..)) = fields.get(i) {
+                held.push((
+                    name.clone(),
+                    self.as_declared(val.clone(), Some(ty), &class.scope),
+                ));
             }
         }
         for (key, val) in given.named {
+            let ty = fields.iter().find(|(name, ..)| *name == key).map(|f| &f.1);
+            held.push((key, self.as_declared(val, ty, &class.scope)));
+        }
+        let mut props = inst.props.borrow_mut();
+        for (key, val) in held {
             put(&mut props, &key, val);
         }
     }
@@ -1909,6 +1936,11 @@ impl Py {
                     return self.call_val(&val, given, at);
                 }
                 if let Some(func) = inst.class.find_method(name) {
+                    if super::eval::is_property(&func) {
+                        // self.view(x): what the property gives is called.
+                        let made = self.call_func(&func, Given::default(), Some(owner.clone()), at);
+                        return self.call_val(&made, given, at);
+                    }
                     return self.call_func(&func, given, Some(owner.clone()), at);
                 }
                 if let Some(val) = inst.class.find_fixed(name) {

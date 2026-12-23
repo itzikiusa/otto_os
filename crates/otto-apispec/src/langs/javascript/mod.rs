@@ -25,6 +25,9 @@ mod loaders;
 mod login;
 mod nest;
 mod nest_config;
+mod openapi;
+#[cfg(test)]
+mod openapi_cases;
 mod ops;
 mod paths;
 mod place;
@@ -245,19 +248,34 @@ fn data_files(repo: &RepoFiles, sources: &Sources) -> Vec<(String, String)> {
     const MOST: usize = 200;
     const LARGEST: u64 = 100_000;
     let mut names: HashSet<&str> = HashSet::new();
+    // The document that express-openapi takes its base path from may be YAML.
+    let documents = sources.texts.iter().any(|(rel, t)| {
+        !rel.ends_with(".json")
+            && ["express-openapi", "koa-openapi"]
+                .iter()
+                .any(|w| t.contains(w))
+    });
+    let ends: &[&str] = if documents {
+        &[".json", ".yml", ".yaml"]
+    } else {
+        &[".json"]
+    };
     for text in sources.texts.values().filter(|t| !built(t)) {
-        for (at, _) in text.match_indices(".json") {
-            if !text[at + 5..].starts_with(['"', '\'', '`']) {
-                continue;
+        for end in ends {
+            for (at, _) in text.match_indices(end) {
+                let after = at + end.len();
+                if !text[after..].starts_with(['"', '\'', '`']) {
+                    continue;
+                }
+                let start = text[..at]
+                    .rfind(['"', '\'', '`', '/', '}'])
+                    .map_or(0, |s| s + 1);
+                names.insert(&text[start..after]);
             }
-            let start = text[..at]
-                .rfind(['"', '\'', '`', '/', '}'])
-                .map_or(0, |s| s + 1);
-            names.insert(&text[start..at + 5]);
         }
     }
     repo.paths()
-        .filter(|p| p.ends_with(".json") && !sources.texts.contains_key(*p))
+        .filter(|p| ends.iter().any(|end| p.ends_with(end)) && !sources.texts.contains_key(*p))
         .filter(|p| {
             p.rsplit('/').next().is_some_and(|n| names.contains(n))
                 || p.ends_with("config/default.json")
@@ -326,8 +344,10 @@ fn finish(js: Js, ops: Vec<Op>) -> Found {
             ))
         })
         .collect();
+    js.unread_documents();
     let mut needs = js.needs.take();
     unanswered(&mut needs, &ops);
+    needs.extend(js.doubts.take());
     let mut notes: Vec<String> = js.notes.take().into_iter().collect();
     let truncated = cut_short(&js, &needs, &mut notes);
     let told: Vec<&str> = ops

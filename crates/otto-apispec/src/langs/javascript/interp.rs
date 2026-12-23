@@ -49,6 +49,8 @@ pub(super) struct Js {
     pub routers: RefCell<Vec<Rc<Router>>>,
     pub components: RefCell<Components>,
     pub needs: RefCell<Vec<NeedsLook>>,
+    /// The same, but told even when routes were found on that line.
+    pub doubts: RefCell<Vec<NeedsLook>>,
     /// Lines with a route that was taken away again.
     pub undone: RefCell<Vec<(String, u32)>>,
     pub notes: RefCell<BTreeSet<String>>,
@@ -92,6 +94,9 @@ pub(super) struct Js {
     pub stored: super::stored::Stored,
     /// Objects as they were before the handler that is followed changed them.
     undo: RefCell<Vec<Undo>>,
+    /// Whether the steps of one operation are followed, which see what the ones
+    /// before them did.
+    one_op: Cell<bool>,
     /// Lists and tables that are empty at the start, with the type of what the
     /// program puts into them.
     empty: RefCell<Vec<(Val, Ty)>>,
@@ -200,6 +205,7 @@ impl Js {
             routers: RefCell::new(Vec::new()),
             components: RefCell::new(Components::default()),
             needs: RefCell::new(Vec::new()),
+            doubts: RefCell::new(Vec::new()),
             undone: RefCell::new(Vec::new()),
             notes: RefCell::new(BTreeSet::new()),
             fuel: Fuel::default(),
@@ -224,6 +230,7 @@ impl Js {
             conditions: RefCell::new(HashMap::new()),
             stored,
             undo: RefCell::new(Vec::new()),
+            one_op: Cell::new(false),
             empty: RefCell::new(Vec::new()),
             applied: RefCell::new(Vec::new()),
             initial: RefCell::new(Vec::new()),
@@ -335,21 +342,37 @@ impl Js {
             self.sizes.set(sizes);
         }
         self.unsure.set(unsure);
-        if outermost {
-            // One handler does not see what following another one did.
-            let changed = self.undo.take();
-            for one in changed.into_iter().rev() {
-                match one {
-                    Undo::List(list, items) => *list.borrow_mut() = items,
-                    Undo::Map(map, items, open) => {
-                        *map.items.borrow_mut() = items;
-                        map.open.set(open);
-                    }
-                    Undo::Inst(inst, props) => *inst.props.borrow_mut() = props,
-                }
-            }
+        if outermost && !self.one_op.get() {
+            self.undo_all();
         }
         record
+    }
+
+    /// One handler does not see what following another one did.
+    fn undo_all(&self) {
+        let changed = self.undo.take();
+        for one in changed.into_iter().rev() {
+            match one {
+                Undo::List(list, items) => *list.borrow_mut() = items,
+                Undo::Map(map, items, open) => {
+                    *map.items.borrow_mut() = items;
+                    map.open.set(open);
+                }
+                Undo::Inst(inst, props) => *inst.props.borrow_mut() = props,
+            }
+        }
+    }
+
+    /// Follow the middleware and the handler of one operation: what the first
+    /// ones put on the request is there for the next.
+    pub fn as_one<T>(&self, work: impl FnOnce() -> T) -> T {
+        let inner = self.one_op.replace(true);
+        let done = work();
+        self.one_op.set(inner);
+        if !inner && !self.following() {
+            self.undo_all();
+        }
+        done
     }
 
     /// A new list or table has items of this type.
@@ -2478,6 +2501,12 @@ impl Js {
             .collect()
     }
 
+    /// What the program put on a value that has no fields of its own.
+    pub fn put_on(&self, owner: &Val, name: &str) -> Option<Val> {
+        let key = (owner.address(), name.to_owned());
+        self.set_on.borrow().get(&key).map(|(_, val)| val.clone())
+    }
+
     pub fn get(&self, owner: &Val, name: &str, at: Option<&Nd>) -> Val {
         if self.too_deep(at) {
             return Val::opaque(at);
@@ -2683,6 +2712,10 @@ impl Js {
                     } else if i == items.len() {
                         items.push(val);
                     }
+                } else if !self.following() {
+                    // POST = [check, add]; POST.apiDoc = { .. }
+                    let key = (owner.address(), name.to_owned());
+                    self.set_on.borrow_mut().insert(key, (owner.clone(), val));
                 }
             }
             Val::OneOf(all) => {
@@ -2972,8 +3005,9 @@ impl Js {
             Val::Sym(_)
                 if name == "resolve"
                     && owner.as_call().is_some_and(|(of, _, _)| {
-                        of.ext_name()
-                            .is_some_and(|(p, n)| p == "@nuxt/kit" && n == "createResolver")
+                        of.ext_name().is_some_and(|(p, n)| {
+                            matches!(p, "@nuxt/kit" | "nuxt/kit") && n == "createResolver"
+                        })
                     }) =>
             {
                 let base = owner.as_call().and_then(|(_, a, _)| a.first()?.as_str());

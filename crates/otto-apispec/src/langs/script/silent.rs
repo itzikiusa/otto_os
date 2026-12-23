@@ -148,7 +148,7 @@ fn is_test(rel: &str) -> bool {
 }
 
 /// The line on which a file imports one of the packages.
-fn imported(text: &str, packages: &[&str], python: bool) -> Option<(u32, String)> {
+pub(crate) fn imported(text: &str, packages: &[&str], python: bool) -> Option<(u32, String)> {
     let position = text.lines().position(|line| {
         let line = line.trim();
         packages.iter().any(|package| {
@@ -204,7 +204,9 @@ pub(crate) fn silent(
         let code = if python {
             rel.ends_with(".py")
         } else {
-            !rel.ends_with(".json") && !rel.ends_with(".d.ts")
+            ![".json", ".d.ts", ".yml", ".yaml"]
+                .iter()
+                .any(|end| rel.ends_with(end))
         };
         if !code || is_test(rel) {
             continue;

@@ -1663,12 +1663,22 @@ impl Py {
                 Some(part) => Val::Bool(text.ends_with(&part)),
                 None => boolean(),
             },
-            "split" => {
-                let parts: Vec<Val> = match first {
-                    Some(sep) if !sep.is_empty() => text.split(&sep).map(Val::str).collect(),
-                    _ => text.split_whitespace().map(Val::str).collect(),
+            "split" | "rsplit" => {
+                let most = given.get(1, "maxsplit").and_then(|m| m.as_int());
+                let most = most.and_then(|m| usize::try_from(m).ok());
+                let parts: Vec<&str> = match (&first, most) {
+                    (Some(sep), None) if !sep.is_empty() => text.split(sep.as_str()).collect(),
+                    (Some(sep), Some(most)) if !sep.is_empty() && name == "split" => {
+                        text.splitn(most + 1, sep.as_str()).collect()
+                    }
+                    (Some(sep), Some(most)) if !sep.is_empty() => {
+                        let mut parts: Vec<&str> = text.rsplitn(most + 1, sep.as_str()).collect();
+                        parts.reverse();
+                        parts
+                    }
+                    _ => text.split_whitespace().collect(),
                 };
-                Val::list(parts)
+                Val::list(parts.into_iter().map(Val::str).collect())
             }
             "join" => {
                 let items = given.args.first().map(Val::items).unwrap_or_default();
@@ -2630,7 +2640,7 @@ fn env_name(sym: &Sym) -> Option<String> {
     }
 }
 
-fn is_property(func: &Func) -> bool {
+pub(super) fn is_property(func: &Func) -> bool {
     func.decorators.iter().any(|(d, _)| {
         d.ext_name().is_some_and(|(_, n)| {
             matches!(

@@ -20,6 +20,9 @@ impl Js {
             return Val::opaque(None);
         }
         let name = name.to_owned();
+        if slot == Slot::Path && self.is_absent(&name) {
+            return Val::Nothing;
+        }
         // A declared body already says what is in it.
         if matches!(slot, Slot::Body | Slot::Form) {
             let declared = self
@@ -41,6 +44,27 @@ impl Js {
         };
         self.note(|r| r.read(slot, &name, schema, false));
         Val::http(Http::Field(slot, name))
+    }
+
+    /// Whether the address has no such parameter: an optional one that is left
+    /// out, or a group without a name in @koa/router, which has only named
+    /// ones since version 14.
+    fn is_absent(&self, name: &str) -> bool {
+        let shared = self.shared.borrow();
+        let left_out = shared.get(super::ops::ABSENT).map(|a| a.items());
+        if left_out
+            .unwrap_or_default()
+            .iter()
+            .any(|n| n.as_str().as_deref() == Some(name))
+        {
+            return true;
+        }
+        let of = |key: &str| shared.get(key).and_then(Val::as_str);
+        name.parse::<usize>().is_ok()
+            && of("local:%framework").as_deref() == Some("koa")
+            && of("local:%file")
+                .and_then(|file| self.major(&file, "@koa/router"))
+                .is_some_and(|n| n >= 14)
     }
 
     /// A default is given for a value: it is optional, and its type is known.
@@ -585,6 +609,10 @@ impl Js {
                     Val::http(Http::Field(Slot::Header, "authorization".to_owned()))
                 }
                 "ctx" => Val::http(what.clone()),
+                // What @koa/multer puts there.
+                "file" | "files" if *family == "koa" && self.local(name).is_none() => {
+                    Val::http(Http::Files)
+                }
                 "status" | "error" | "redirect"
                     if *family == "elysia" && self.local(name).is_none() =>
                 {

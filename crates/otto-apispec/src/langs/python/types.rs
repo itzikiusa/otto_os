@@ -105,6 +105,14 @@ pub(super) fn text_key(slot: Slot, name: &str) -> String {
 }
 
 /// What pydantic takes for a Decimal.
+/// The words of a schema that limit a number.
+fn is_limit(word: &str) -> bool {
+    matches!(
+        word,
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+    )
+}
+
 fn decimal() -> Value {
     json!({"anyOf": [{"type": "number"}, {"type": "string"}]})
 }
@@ -1431,6 +1439,30 @@ impl Py {
         }
         if schema.get("$ref").is_some() {
             *schema = json!({ "allOf": [schema.clone()] });
+        }
+        // A decimal is a number or its text: only the number has limits.
+        if let Some(parts) = schema.get_mut("anyOf").and_then(Value::as_array_mut) {
+            let numbers = parts
+                .iter_mut()
+                .filter(|p| {
+                    matches!(
+                        p.get("type").and_then(Value::as_str),
+                        Some("number" | "integer")
+                    )
+                })
+                .filter_map(Value::as_object_mut);
+            let mut put = false;
+            for number in numbers {
+                put = true;
+                number.extend(
+                    more.iter()
+                        .filter(|(k, _)| is_limit(k))
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+            }
+            if put {
+                more.retain(|k, _| !is_limit(k));
+            }
         }
         // Limits belong to the one alternative that is not null.
         if let Some(map) = schema.as_object_mut() {

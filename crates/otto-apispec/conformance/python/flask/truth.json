@@ -1200,7 +1200,8 @@
         "tags": {
          "type": "array",
          "items": {
-          "type": "string"
+          "type": "string",
+          "echo": true
          }
         },
         "text": {

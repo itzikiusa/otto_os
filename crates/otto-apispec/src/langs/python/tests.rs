@@ -2536,3 +2536,293 @@ urlpatterns = [path(os.environ["P"], beds), path("ok/", beds)]
     assert!(found.ops.iter().any(|o| o.path == "/ok/"));
     assert_eq!(reasons(&found), ["The path is only known at run time."]);
 }
+
+/// Plugins given with a route, wrapped handlers that answer nothing, and an
+/// error page that is written as JSON by hand.
+#[test]
+fn bottle_wrappers_and_written_json() {
+    let found = read(&[(
+        "mill.py",
+        r#"
+from functools import wraps
+from bottle import Bottle, HTTPError, request, response
+
+app = Bottle()
+
+def signed(run):
+    @wraps(run)
+    def inner(*args, **kwargs):
+        if request.get_header("Authorization") != "Bearer x":
+            return HTTPError(401, "no")
+        return run(*args, **kwargs)
+    return inner
+
+def grind():
+    response.status = 201
+    return {"kilos": 2}
+
+def stop(sid):
+    response.status = 204
+
+def look(sid):
+    if sid == 0:
+        raise HTTPError(404)
+    return {"id": sid}
+
+@app.error(404)
+def lost(error):
+    response.content_type = "application/json"
+    return '{"why": "lost", "code": 4}'
+
+def fill(app, root):
+    app.post(root, callback=grind, apply=[signed])
+    app.get(root + "/<sid:int>", callback=look)
+    app.delete(root + "/<sid:int>")(signed(stop))
+
+fill(app, "/flour")
+"#,
+    )]);
+    assert!(!matches!(op(&found, "POST", "/flour").auth, Auth::None));
+    let stop = op(&found, "DELETE", "/flour/{sid}");
+    assert!(!matches!(stop.auth, Auth::None));
+    assert_eq!(statuses(stop), [Some(204), Some(401)]);
+    assert_eq!(
+        answer(op(&found, "GET", "/flour/{sid}"), 404)["properties"],
+        json!({"why": {"type": "string"}, "code": {"type": "integer"}})
+    );
+}
+
+/// A hook on a class of Falcon counts for the methods of that class only.
+#[test]
+fn falcon_hooks_of_a_class_above() {
+    let found = read(&[(
+        "yard.py",
+        r#"
+import falcon
+
+def keyed(req, resp, resource, params):
+    if req.get_header("X-Key") != "x":
+        raise falcon.HTTPUnauthorized()
+
+@falcon.before(keyed)
+class Barrel:
+    def on_get(self, req, resp, bid):
+        resp.media = {"id": bid}
+
+class Lid(Barrel):
+    def on_post(self, req, resp, bid):
+        form = req.get_media()
+        resp.media = {"size": form["size"]}
+
+app = falcon.App()
+app.add_route("/barrels/{bid}", Barrel())
+app.add_route("/barrels/{bid}/lid", Lid())
+"#,
+    )]);
+    assert!(!matches!(
+        op(&found, "GET", "/barrels/{bid}/lid").auth,
+        Auth::None
+    ));
+    let lid = op(&found, "POST", "/barrels/{bid}/lid");
+    assert!(matches!(lid.auth, Auth::None));
+    let Request::Bodies { bodies, .. } = &lid.request else {
+        panic!("no body: {:?}", lid.request);
+    };
+    let kinds: Vec<&str> = bodies.iter().map(|b| b.mime.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["application/json", "application/x-www-form-urlencoded"]
+    );
+}
+
+/// Limits of a decimal belong to the number, not to its text.
+#[test]
+fn limits_of_a_decimal() {
+    let found = read(&[(
+        "till.py",
+        r#"
+from decimal import Decimal
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+class Coin(BaseModel):
+    worth: Decimal = Field(gt=0, description="In cents")
+
+app = FastAPI()
+
+@app.post("/coins")
+def add(coin: Coin) -> None: ...
+"#,
+    )]);
+    let coin = component(&found, "Coin");
+    assert_eq!(
+        coin["properties"]["worth"],
+        json!({
+            "anyOf": [
+                {"type": "number", "minimum": 0, "exclusiveMinimum": true},
+                {"type": "string"}
+            ],
+            "description": "In cents"
+        })
+    );
+}
+
+/// Views that are imported late, and views a rule names by their endpoint.
+#[test]
+fn flask_views_by_name() {
+    let found = read(&[
+        ("barn/__init__.py", ""),
+        (
+            "barn/lofts.py",
+            r#"
+from flask import request
+
+def all_lofts():
+    return [{"id": 1}]
+
+def add_loft(loft_id):
+    body = request.get_json()
+    return {"id": loft_id, "size": body["size"], "marks": body.get("marks", [])}, 201
+"#,
+        ),
+        (
+            "barn/app.py",
+            r#"
+from flask import Flask
+from werkzeug.utils import cached_property, import_string
+
+class Later:
+    def __init__(self, name):
+        self.__module__, self.__name__ = name.rsplit(".", 1)
+        self.name = name
+
+    @cached_property
+    def run(self):
+        return import_string(self.name)
+
+    def __call__(self, *args, **kwargs):
+        return self.run(*args, **kwargs)
+
+app = Flask(__name__)
+for rule, name, methods in [("/lofts", "all_lofts", ["GET"]), ("/lofts/<int:loft_id>", "add_loft", ["POST"])]:
+    app.add_url_rule(rule, view_func=Later(f"barn.lofts.{name}"), methods=methods)
+
+app.add_url_rule("/wind", endpoint="wind")
+app.add_url_rule("/rain", endpoint="rain")
+
+@app.endpoint("wind")
+def wind():
+    return {"knots": 3}
+
+def rain():
+    return {"mm": 1.5}
+
+app.view_functions["rain"] = rain
+"#,
+        ),
+    ]);
+    let all = op(&found, "GET", "/lofts");
+    assert_eq!(statuses(all), [Some(200)]);
+    assert_eq!(all.handler, "all_lofts");
+    let add = op(&found, "POST", "/lofts/{loft_id}");
+    assert_eq!(statuses(add), [Some(201)]);
+    assert!(matches!(add.request, Request::Bodies { .. }));
+    assert_eq!(answer(add, 201)["properties"]["marks"]["type"], "array");
+    assert_eq!(
+        answer(op(&found, "GET", "/wind"), 200)["properties"]["knots"],
+        json!({"type": "integer"})
+    );
+    assert_eq!(
+        answer(op(&found, "GET", "/rain"), 200)["properties"]["mm"],
+        json!({"type": "number"})
+    );
+}
+
+/// What add_resource() hands to the class.
+#[test]
+fn flask_restful_arguments_of_the_class() {
+    let found = read(&[(
+        "app.py",
+        r#"
+from flask import Flask
+from flask_restful import Api, Resource
+
+class Shelf(Resource):
+    def __init__(self, room, **more):
+        self.room = room
+        self.side = more["side"]
+
+    def get(self):
+        return {"room": self.room, "side": self.side}
+
+app = Flask(__name__)
+api = Api(app)
+api.add_resource(Shelf, "/shelf", resource_class_args=("hall",), resource_class_kwargs={"side": 2})
+"#,
+    )]);
+    assert_eq!(
+        answer(op(&found, "GET", "/shelf"), 200)["properties"],
+        json!({"room": {"type": "string"}, "side": {"type": "integer"}})
+    );
+}
+
+/// The document of Litestar shows its own answer for raises=[...], and the
+/// status of the decorator.
+#[test]
+fn litestar_documents_what_is_raised() {
+    let found = read(&[(
+        "app.py",
+        r#"
+from litestar import Litestar, Request, Response, get, post
+from litestar.exceptions import NotFoundException
+from litestar.response import Redirect
+
+@post("/nests", raises=[NotFoundException])
+async def add() -> dict[str, int]:
+    return {"id": 1}
+
+@get("/before", status_code=301)
+async def before() -> Redirect:
+    return Redirect(path="/")
+
+def lost(_: Request, exc: NotFoundException) -> Response[dict[str, str]]:
+    return Response({"why": "lost"}, status_code=404)
+
+app = Litestar([add, before], exception_handlers={NotFoundException: lost})
+"#,
+    )]);
+    let fields = &answer(op(&found, "POST", "/nests"), 404)["properties"];
+    assert_eq!(fields["detail"], json!({"type": "string"}));
+    assert!(fields.get("why").is_none());
+    assert!(statuses(op(&found, "GET", "/before")).contains(&Some(301)));
+}
+
+/// An untyped part of the request has the type of the field that takes it.
+#[test]
+fn fields_of_a_dataclass_have_their_type() {
+    let found = read(&[(
+        "server.py",
+        r#"
+from dataclasses import dataclass
+from sanic import Sanic, json
+
+app = Sanic("kites")
+
+@dataclass
+class Kite:
+    id: int
+    name: str
+    span: float = 1.0
+
+@app.post("/kites")
+async def add(request):
+    body = request.json
+    kite = Kite(2, body["name"], span=body["span"])
+    return json({"id": kite.id, "name": kite.name, "span": kite.span}, status=201)
+"#,
+    )]);
+    assert_eq!(
+        answer(op(&found, "POST", "/kites"), 201)["properties"],
+        json!({"id": {"type": "integer"}, "name": {"type": "string"}, "span": {"type": "number"}})
+    );
+}

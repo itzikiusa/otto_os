@@ -762,6 +762,17 @@ impl Py {
                     }
                 }
             }
+            "endpoint" => {
+                let name = args.first().and_then(Val::as_str);
+                if let (Some(router), Some(name)) = (router, name) {
+                    let mut views = router
+                        .prop("view_functions")
+                        .map(|v| v.entries())
+                        .unwrap_or_default();
+                    views.push((name, target.clone()));
+                    router.set_prop("view_functions", super::interp::open_map(views));
+                }
+            }
             "before_app_request" => {
                 // Runs for the whole application, not only for the blueprint.
                 if let Some(router) = router {
@@ -1714,6 +1725,12 @@ impl Py {
                 self.registered(at);
                 Val::Null
             }
+            // @app.endpoint("name") names the view of a rule that has none.
+            "endpoint" if !restful => Val::map(vec![
+                ("%hook".to_owned(), Val::str(name)),
+                ("%router".to_owned(), Val::Router(Rc::clone(router))),
+                ("%args".to_owned(), Val::list(given.args.clone())),
+            ]),
             "add_resource" => {
                 let handler = given.args.first().cloned().unwrap_or(Val::Nothing);
                 let from = usize::from(
@@ -3107,6 +3124,12 @@ impl Py {
             // The folder of the package that made the application.
             ("flask" | "apiflask", "root_path") => {
                 Val::str(format!("/{}", crate::langs::script::dir_of(&router.file)))
+            }
+            // app.view_functions["name"] = view
+            ("flask" | "apiflask", "view_functions") => {
+                let open = super::interp::open_map(Vec::new());
+                router.set_prop(name, open.clone());
+                open
             }
             ("flask" | "apiflask", "url_map") | ("falcon", "router_options") => {
                 let own = vec![("converters".to_owned(), super::interp::open_map(Vec::new()))];

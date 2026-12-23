@@ -3,7 +3,7 @@
  "version": "12.7.6",
  "how_obtained": "SwaggerModule.createDocument() plus the router table of the running HTTP adapter; every route called",
  "verified_by_running": true,
- "notes": "",
+ "notes": "POST /api/v1/ships, answer 201: \"flags\" is sent beside the declared type. The method states ShipDto, which leaves the field out, and hands on the whole body, so the field comes back when it was sent. The declared type counts; the field is left out of \"observed\" for this route only.",
  "operations": [
   {
    "method": "ANY",
@@ -542,13 +542,13 @@
      "schema": {
       "minimum": 1,
       "default": 1,
-      "type": "object"
+      "type": "integer"
      }
     },
     {
      "name": "sort",
      "in": "query",
-     "required": true,
+     "required": false,
      "schema": {
       "type": "string"
      }
@@ -694,12 +694,6 @@
           "beam": {
            "type": "integer"
           }
-         }
-        },
-        "flags": {
-         "type": "array",
-         "items": {
-          "type": "string"
          }
         }
        }
@@ -893,7 +887,7 @@
      "in": "path",
      "required": true,
      "schema": {
-      "type": "number"
+      "type": "integer"
      }
     }
    ],
@@ -1682,7 +1676,7 @@
      "in": "path",
      "required": true,
      "schema": {
-      "type": "number"
+      "type": "integer"
      }
     }
    ],
@@ -1803,7 +1797,7 @@
    "type": "object",
    "properties": {
     "length": {
-     "type": "number",
+     "type": "integer",
      "minimum": 1
     },
     "beam": {

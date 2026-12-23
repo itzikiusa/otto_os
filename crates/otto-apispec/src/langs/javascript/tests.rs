@@ -955,3 +955,372 @@ app.listen(3000);
     let reasons: Vec<&str> = found.needs_look.iter().map(|n| n.reason.as_str()).collect();
     assert_eq!(reasons, ["The path is only known at run time."]);
 }
+
+#[test]
+fn koa_values_put_there_by_a_parameter() {
+    let found = read(&[
+        (
+            "package.json",
+            &json!({"name": "greenhouse", "dependencies": {
+                "koa": "^3.0.0", "@koa/router": "^15.0.0", "@koa/multer": "^4.0.0"
+            }})
+            .to_string(),
+        ),
+        (
+            "app.js",
+            r#"
+import Koa from 'koa';
+import multer from '@koa/multer';
+import Router from '@koa/router';
+const upload = multer();
+const plant = { id: 1, kind: 'fern', tall: 2.5 };
+const plants = new Router();
+plants.param('plantId', (id, ctx, next) => {
+  if (id === '0') return ctx.throw(404, 'no such plant');
+  ctx.state.plant = { ...plant, id: Number(id) };
+  return next();
+});
+plants
+  .get('/:plantId', (ctx) => {
+    ctx.body = ctx.state.plant;
+  })
+  .put('/:plantId/photo', upload.single('photo'), (ctx) => {
+    ctx.body = { file: ctx.file.originalname };
+  });
+plants.get(/^\/beds\/(\d+)$/, (ctx) => {
+  ctx.body = { bed: ctx.params[0] };
+});
+const api = new Router({ prefix: '/api' });
+api.use('/plants', plants.routes(), plants.allowedMethods());
+const app = new Koa();
+app.use(api.routes());
+app.listen(3000);
+"#,
+        ),
+    ]);
+    let good = |method: &str, path: &str| {
+        let reply = op(&found, method, path)
+            .replies
+            .iter()
+            .find(|r| r.status == Some(200))
+            .and_then(|r| r.schema.clone())
+            .unwrap_or_default();
+        reply
+    };
+    let plant = good("GET", "/api/plants/{plantId}");
+    assert_eq!(
+        plant["properties"]["kind"],
+        json!({"type": "string"}),
+        "{plant}"
+    );
+    assert_eq!(plant["properties"]["id"]["type"], "number", "{plant}");
+    let photo = good("PUT", "/api/plants/{plantId}/photo");
+    assert_eq!(
+        photo["properties"]["file"],
+        json!({"type": "string"}),
+        "{photo}"
+    );
+}
+
+fn sends(op: &Op, status: i64) -> serde_json::Value {
+    op.replies
+        .iter()
+        .find(|r| r.status == Some(status))
+        .and_then(|r| r.schema.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn fastify_five_options_of_the_router() {
+    let found = read(&[
+        ("package.json", &package("fastify", "^5.0.0")),
+        (
+            "app.js",
+            r#"
+const app = require('fastify')({
+  routerOptions: {
+    constraints: {
+      soil: {
+        name: 'soil',
+        storage: () => { const m = {}; return { get: (k) => m[k], set: (k, v) => { m[k] = v; } }; },
+        deriveConstraint: (req) => req.headers['x-soil'],
+      },
+    },
+  },
+});
+app.register(require('@fastify/formbody'));
+app.get('/mix', { constraints: { soil: 'clay' } }, async () => ({ ok: true }));
+app.post('/mix', { schema: { body: { type: 'object', properties: { sand: { type: 'number' } } } } }, async (req) => ({ ok: true }));
+app.post('/note', async (req) => ({ text: req.body.text }));
+app.listen({ port: 3000 });
+"#,
+        ),
+    ]);
+    assert_eq!(names(op(&found, "GET", "/mix"), Place::Header), ["x-soil"]);
+    let mimes = |path: &str| match &op(&found, "POST", path).request {
+        Request::Bodies { bodies, .. } => bodies.iter().map(|b| b.mime.clone()).collect(),
+        other => panic!("{other:?}"),
+    };
+    let stated: Vec<String> = mimes("/mix");
+    assert_eq!(stated, ["application/json"]);
+    let open: Vec<String> = mimes("/note");
+    assert_eq!(open.len(), 2, "{open:?}");
+}
+
+#[test]
+fn hapi_rules_of_a_plugin() {
+    let found = read(&[
+        ("package.json", &package("@hapi/hapi", "^21.0.0")),
+        (
+            "server.js",
+            r#"
+const Hapi = require('@hapi/hapi');
+const Joi = require('joi');
+const kites = {
+  name: 'kites',
+  register(server) {
+    server.rules((rules) => ({
+      auth: rules.staff ? 'key' : false,
+      validate: rules.body ? { payload: Joi.object(rules.body) } : {},
+    }));
+    server.route({
+      method: 'POST',
+      path: '/kites',
+      rules: { staff: true, body: { span: Joi.number().required() } },
+      handler: (request) => ({ span: request.payload.span }),
+    });
+    server.route({ method: 'GET', path: '/kites', rules: {}, handler: () => [] });
+  },
+};
+const start = async () => {
+  const server = Hapi.server({ port: 3000 });
+  server.auth.scheme('header-key', () => ({
+    authenticate: (request, h) => {
+      if (!request.headers['x-kite-key']) throw new Error('no');
+      return h.authenticated({ credentials: {} });
+    },
+  }));
+  server.auth.strategy('key', 'header-key');
+  await server.register(kites);
+  await server.start();
+};
+start();
+"#,
+        ),
+    ]);
+    let post = op(&found, "POST", "/kites");
+    assert!(!matches!(post.auth, Auth::None), "{:?}", post.auth);
+    match &post.request {
+        Request::Bodies { bodies, .. } => {
+            assert_eq!(bodies[0].schema["properties"]["span"]["type"], "number");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(op(&found, "GET", "/kites").auth, Auth::None));
+}
+
+#[test]
+fn hapi_optional_parts_that_are_left_out() {
+    let found = read(&[
+        ("package.json", &package("@hapi/hapi", "^21.0.0")),
+        (
+            "server.js",
+            r#"
+const Hapi = require('@hapi/hapi');
+const server = Hapi.server({ port: 3000 });
+server.route({ method: 'GET', path: '/tree/{leaf?}', handler: (request) => request.params });
+server.route({ method: 'GET', path: '/bush{size?}/leaves', handler: (request) => request.params });
+server.start();
+"#,
+        ),
+    ]);
+    let none = sends(op(&found, "GET", "/tree"), 200);
+    assert!(none["properties"].get("leaf").is_none(), "{none}");
+    let empty = sends(op(&found, "GET", "/bush/leaves"), 200);
+    assert_eq!(
+        empty["properties"]["size"],
+        json!({"type": "string"}),
+        "{empty}"
+    );
+}
+
+#[test]
+fn adonis_default_for_a_part_that_is_left_out() {
+    let found = read(&[
+        ("package.json", &package("@adonisjs/core", "6.0.0")),
+        (
+            "start/routes.ts",
+            r#"
+import router from '@adonisjs/core/services/router'
+router.where('id', router.matchers.number())
+router.get('/letters/:id?', async ({ params }) => ({ id: params.id ?? 'all' }))
+router.get('/garden', async ({ subdomains }) => ({ kind: typeof subdomains.plot }))
+"#,
+        ),
+    ]);
+    let all = sends(op(&found, "GET", "/letters"), 200);
+    assert_eq!(all["properties"]["id"]["type"], "string", "{all}");
+    let kind = sends(op(&found, "GET", "/garden"), 200);
+    assert_eq!(
+        kind["properties"]["kind"],
+        json!({"type": "string"}),
+        "{kind}"
+    );
+}
+
+#[test]
+fn nuxt_modules_metadata_and_hooks() {
+    let found = read(&[
+        ("package.json", &package("nuxt", "^4.0.0")),
+        (
+            "nuxt.config.ts",
+            "export default defineNuxtConfig({ modules: ['./extras/radio'] });\n",
+        ),
+        (
+            "extras/radio/index.ts",
+            r#"
+import { addServerHandler, createResolver, defineNuxtModule } from 'nuxt/kit';
+export default defineNuxtModule({
+  setup() {
+    const { resolve } = createResolver(import.meta.url);
+    addServerHandler({ route: '/radio/:wave', method: 'get', handler: resolve('./wave.get') });
+  },
+});
+"#,
+        ),
+        (
+            "extras/radio/wave.get.ts",
+            "import { defineEventHandler, getRouterParam } from 'h3';\nexport default defineEventHandler((event) => ({ wave: getRouterParam(event, 'wave') }));\n",
+        ),
+        (
+            "server/utils/staff.ts",
+            r#"
+export const onlyStaff = (event) => {
+  if (getHeader(event, 'x-staff-key') !== 'k') throw createError({ statusCode: 401 });
+};
+"#,
+        ),
+        (
+            "server/api/songs/[id].delete.ts",
+            r#"
+export default defineEventHandler({
+  onRequest: [onlyStaff],
+  handler: (event) => sendNoContent(event),
+});
+"#,
+        ),
+        (
+            "server/api/wishes.post.ts",
+            r#"
+defineRouteMeta({ openAPI: { requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { song: { type: 'string' } } } } } } } });
+export default defineEventHandler(async (event) => {
+  const body = await readBody(event);
+  return { song: body.song };
+});
+"#,
+        ),
+    ]);
+    op(&found, "GET", "/radio/{wave}");
+    let gone = op(&found, "DELETE", "/api/songs/{id}");
+    assert_eq!(schemes(gone), [[Scheme::Header("x-staff-key".to_owned())]]);
+    match &op(&found, "POST", "/api/wishes").request {
+        Request::Bodies { bodies, .. } => assert_eq!(bodies.len(), 1, "{bodies:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn nest_answers_that_are_only_described() {
+    let found = read(&[
+        (
+            "package.json",
+            r#"{"dependencies": {"@nestjs/common": "11.0.0", "@nestjs/core": "11.0.0", "@nestjs/platform-express": "11.0.0", "@nestjs/swagger": "11.0.0"}}"#,
+        ),
+        (
+            "src/main.ts",
+            r#"
+import { Controller, Get, Module, NotFoundException, Param, Post, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { NestFactory } from '@nestjs/core';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBody, ApiConsumes, ApiNotFoundResponse } from '@nestjs/swagger';
+@Controller('nests')
+class NestsController {
+  @Get(':id')
+  @ApiNotFoundResponse({ description: 'No such nest' })
+  one(@Param('id') id: string) {
+    if (id === '0') throw new NotFoundException();
+    return { id };
+  }
+  @Post('map')
+  @UseInterceptors(FileInterceptor('map'))
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { map: { type: 'string', format: 'binary' } } } })
+  draw(@UploadedFile() file: Express.Multer.File) {
+    return { name: file?.originalname };
+  }
+  @Post('photo')
+  @UseInterceptors(FileInterceptor('photo'))
+  photo(@UploadedFile() file: Express.Multer.File) {
+    return { bytes: file.size };
+  }
+}
+@Module({ controllers: [NestsController] })
+class AppModule {}
+async function boot() {
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+boot();
+"#,
+        ),
+    ]);
+    let missing = sends(op(&found, "GET", "/nests/{id}"), 404);
+    assert!(missing.get("properties").is_some(), "{missing}");
+    let map = op(&found, "POST", "/nests/map");
+    let name = sends(map, 201);
+    assert_eq!(
+        name["properties"]["name"],
+        json!({"type": "string"}),
+        "{name}"
+    );
+    let needed = |path: &str| match &op(&found, "POST", path).request {
+        Request::Bodies { bodies, .. } => bodies[0].schema.get("required").cloned(),
+        other => panic!("{other:?}"),
+    };
+    assert!(needed("/nests/map").is_none_or(|r| r == json!([])));
+    assert_eq!(needed("/nests/photo"), Some(json!(["photo"])));
+}
+
+#[test]
+fn groups_of_a_text_that_is_not_known() {
+    let found = read(&[
+        ("package.json", &package("express", "^5.0.0")),
+        (
+            "app.js",
+            r#"
+const app = require('express')();
+app.get('/look', (req, res) => {
+  const text = req.headers.cookie ?? '';
+  const colour = /colour=(\w+)/.exec(text)?.[1] ?? 'plain';
+  const named = /size=(?<size>\d+)/.exec(text);
+  if (!named) return res.status(404).json({ why: 'no size' });
+  res.json({ colour, size: named.groups.size });
+});
+app.listen(3000);
+"#,
+        ),
+    ]);
+    let look = op(&found, "GET", "/look");
+    let good = sends(look, 200);
+    assert_eq!(
+        good["properties"]["colour"],
+        json!({"type": "string"}),
+        "{good}"
+    );
+    assert_eq!(
+        good["properties"]["size"],
+        json!({"type": "string"}),
+        "{good}"
+    );
+    assert!(statuses(look).contains(&Some(404)));
+}

@@ -18,8 +18,9 @@ use crate::model::{is_unknown_schema, unknown_schema, Auth, Op, Reply};
 
 /// An application made with NestFactory, with its settings.
 pub(super) struct NestApp {
-    /// Tells the application apart from others.
-    key: usize,
+    /// Tells the application apart from others. The value itself is kept, or
+    /// another one could get its address.
+    value: Val,
     root: Val,
     prefix: PathText,
     exclude: Vec<Val>,
@@ -179,11 +180,11 @@ impl Js {
         let key = of.address();
         let (_, given, _) = of.as_call()?;
         let mut apps = self.nest.borrow_mut();
-        let index = match apps.iter().position(|a| a.key == key) {
+        let index = match apps.iter().position(|a| a.value.address() == key) {
             Some(index) => index,
             None => {
                 apps.push(NestApp {
-                    key,
+                    value: of.clone(),
                     root: given.first().cloned().unwrap_or(Val::Nothing),
                     prefix: Ok(String::new()),
                     exclude: Vec::new(),
@@ -814,9 +815,12 @@ impl Js {
                                             method_version.as_ref(),
                                             &mut info,
                                         );
-                                        let ops = self.controller_op(
-                                            class, &func, &marks, &own, route, around, &path, info,
-                                        );
+                                        let ops = self.as_one(|| {
+                                            self.controller_op(
+                                                class, &func, &marks, &own, route, around, &path,
+                                                info,
+                                            )
+                                        });
                                         self.keep_condition(&ops, &condition);
                                         out.extend(ops);
                                     }
@@ -1612,16 +1616,17 @@ impl Js {
                             self.note(|r| r.read(Slot::Form, &field, schema, true));
                         } else {
                             // The interceptor named the fields; the method needs them.
-                            let needed = !param.optional;
+                            // A schema of @ApiBody says so itself.
+                            let needed = !param.optional && !self.has_body_schema();
                             self.note(|r| {
                                 for read in &mut r.reads {
-                                    if read.slot == Slot::Form && !param.optional {
+                                    if read.slot == Slot::Form {
                                         read.required |= needed;
                                     }
                                 }
                             });
                         }
-                        return Val::opaque(None);
+                        return Val::http(Http::Files);
                     }
                     "Session" | "SessionParam" | "CurrentUser" | "User" => {
                         return match &declared {
@@ -1721,6 +1726,11 @@ impl Js {
             Some(ty) => Val::typed(ty, None),
             None => Val::opaque(None),
         }
+    }
+
+    fn has_body_schema(&self) -> bool {
+        let records = self.records.borrow();
+        records.last().is_some_and(|r| !r.bodies.is_empty())
     }
 
     /// The type a parameter has after its pipes, and whether it is needed.

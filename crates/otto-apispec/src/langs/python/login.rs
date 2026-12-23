@@ -328,6 +328,10 @@ impl Py {
             _ if done.entry("%reply").is_some() || matches!(done, Val::List(_) | Val::Map(_)) => {
                 self.reply_value(done, 200);
             }
+            // return HTTPError(401) answers as raising it does.
+            _ if done.as_call().is_some() && self.failure(done).is_some() => {
+                self.reply_value(done, 200);
+            }
             _ => {}
         }
     }
@@ -1410,6 +1414,14 @@ impl Py {
                 // method_decorator(x, name='get') is for one method only.
                 let name = super::types::named(dec, "name").and_then(|n| n.as_str());
                 if name.is_some_and(|n| n != "dispatch" && n != low) {
+                    continue;
+                }
+                // A hook of Falcon on a class wraps the methods it has then,
+                // not those a class below adds.
+                let later = func
+                    .and_then(|f| f.owner.as_ref())
+                    .is_some_and(|own| !near.line_up().iter().any(|class| Rc::ptr_eq(class, own)));
+                if later && called(dec).is_some_and(|(pkg, _)| pkg == "falcon") {
                     continue;
                 }
                 self.pass_decorator(dec, Some(owner), way);

@@ -669,6 +669,7 @@ impl Js {
                 Val::Func(_) | Val::Class(_) => Val::str("function"),
                 Val::Nothing => Val::str("undefined"),
                 Val::Map(_) | Val::List(_) | Val::Null | Val::Inst(_) => Val::str("object"),
+                _ if self.following() => Val::shaped(json!({"type": "string"})),
                 _ => Val::opaque(Some(nd)),
             },
             "void" => Val::Nothing,
@@ -1250,6 +1251,8 @@ impl Js {
             ("test", Some(b)) => Val::Bool(b),
             (_, Some(false)) => Val::Null,
             ("test", None) => Js::boolean(),
+            // Either nothing, or the texts of the groups
+            ("exec", _) if self.following() => Val::one_of(vec![Val::Null, groups_of(rule)]),
             _ => Val::opaque(at),
         }
     }
@@ -2364,6 +2367,37 @@ fn match_value(one: Match) -> Val {
         .iter()
         .map(|(name, i)| (name.clone(), group(&one.groups[*i])))
         .collect();
+    out.push(("groups".to_owned(), Val::map(named)));
+    Val::map(out)
+}
+
+/// The result of a regular expression that fits a text nobody knows.
+fn groups_of(rule: &str) -> Val {
+    let text = || Val::shaped(json!({"type": "string"}));
+    let mut out = vec![("0".to_owned(), text())];
+    let mut named = Vec::new();
+    let mut at = 0;
+    while let Some(next) = rule[at..].find('(').map(|i| at + i) {
+        let escaped = rule[..next]
+            .chars()
+            .rev()
+            .take_while(|c| *c == '\\')
+            .count()
+            % 2
+            == 1;
+        let inner = &rule[next + 1..];
+        let name = inner
+            .strip_prefix("?<")
+            .filter(|n| !n.starts_with(['=', '!']))
+            .and_then(|n| n.split_once('>'))
+            .map(|(n, _)| n);
+        if !escaped && (name.is_some() || !inner.starts_with('?')) {
+            out.push((out.len().to_string(), text()));
+            named.extend(name.map(|n| (n.to_owned(), text())));
+        }
+        at = next + 1;
+    }
+    out.push(("index".to_owned(), Js::whole_number()));
     out.push(("groups".to_owned(), Val::map(named)));
     Val::map(out)
 }
