@@ -28,6 +28,21 @@ function d2WorkerReady(): Plugin {
   };
 }
 
+// The CSS minifier drops `backdrop-filter` when its `-webkit-` twin follows it,
+// so Chrome and Firefox got no blur behind menus and the sidebar. Only the
+// standard name goes in; the minifier writes both for the browsers we build for.
+function standardBackdropFilter(): Plugin {
+  return {
+    name: 'standard-backdrop-filter',
+    apply: 'build',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!/\.css(\?|$)|[?&]lang\.css\b/.test(id) || /[?&]raw\b/.test(id) || !code.includes('-webkit-backdrop-filter:')) return;
+      return { code: code.replace(/-webkit-backdrop-filter:[^;{}]*;/g, ''), map: null };
+    },
+  };
+}
+
 // Help's guide index (modules/help/sectionsIndex.ts): every guide's frontmatter
 // (title, group, route, summary) and its "Keyboard shortcuts" table, without
 // the guide text — the rail and ⌘K need only that; the full text is one lazy
@@ -145,7 +160,7 @@ const BUILD = ottoBuildInfo();
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [d2WorkerReady(), excalidrawFonts(), helpGuideIndex(), svelte()],
+  plugins: [d2WorkerReady(), excalidrawFonts(), helpGuideIndex(), standardBackdropFilter(), svelte()],
   define: {
     __OTTO_UI_VERSION__: JSON.stringify(BUILD.version),
     __OTTO_UI_BUILD__: JSON.stringify(BUILD.build),
