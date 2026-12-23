@@ -194,7 +194,8 @@ function makeEditorSurfaceTheme(
 ): Extension {
   const paletteVars = resolvePaletteOverrides(dark, ideMode, scheme);
   // The IDE's current line is a band a person finds at a glance; the scheme's own value is a hint.
-  const activeLine = ideMode ? 'color-mix(in srgb, var(--syn-fg) 8%, transparent)' : 'var(--syn-active-line)';
+  // In light, 8% would take the green of strings below 4.5:1.
+  const activeLine = ideMode ? `color-mix(in srgb, var(--syn-fg) ${dark ? 8 : 7}%, transparent)` : 'var(--syn-active-line)';
   return EditorView.theme(
     {
       '&': {
