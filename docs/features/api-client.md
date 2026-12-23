@@ -288,8 +288,8 @@ built or updated.
    refused.
 2. **Read.** Otto starts from the repository's own OpenAPI file if there is one,
    and reads routes, bodies, responses and logins from the code. Well-known
-   frameworks in Go, Java, Kotlin, JavaScript, TypeScript, Python, C#, PHP, Ruby
-   and Rust are read. If a Vault you can read holds
+   frameworks in Go, Java, Kotlin, JavaScript, TypeScript, Python, C#, PHP, Ruby,
+   Rust, C++, Swift, Dart and Zig are read. If a Vault you can read holds
    `<repo>/api-openapi.yaml`, it fills gaps and the review says so. You can close
    the dialog: the reading goes on in the daemon and a toast says when it is
    done. It shows how many of the files are read. **Stop reading** stops it at
