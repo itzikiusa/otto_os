@@ -2255,13 +2255,13 @@ mod tests {
                 "mcp_servers.otto.args=[\"mcp-tools\",\"--config\",\"/tmp/otto-mcp/s-1.json\"]"
                     .to_string(),
                 "-c".to_string(),
-                "mcp_servers.otto.tool_timeout_sec=960".to_string(),
+                format!("mcp_servers.otto.tool_timeout_sec={CLIENT_TOOL_TIMEOUT_SECS}"),
             ]
         );
-        // Above every bridge budget (the 15 min summarize turn is the longest).
+        // Above every bridge budget (a database query has none to speak of).
         assert!(
             std::time::Duration::from_secs(CLIENT_TOOL_TIMEOUT_SECS)
-                > otto_core::mcp_budgets::SUMMARIZE_CALL_TIMEOUT
+                > otto_core::mcp_budgets::DB_QUERY_CALL_TIMEOUT
         );
     }
 

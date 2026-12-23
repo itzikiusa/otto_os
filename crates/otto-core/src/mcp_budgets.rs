@@ -8,11 +8,12 @@
 
 use std::time::Duration;
 
-/// Default budget of one upstream daemon request from the bridge. The
-/// `otto_db_query` read uses it, so it stays at or above 20 s: the daemon's
-/// `/db/mcp-query` stops the statement itself at 15 s (PC-8) and must answer
-/// before the bridge gives up.
+/// Default budget of one upstream daemon request from the bridge.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// `otto_db_query`: a query may take as long as it needs. It ends when its
+/// caller is gone, never by a clock; this only fills in for "no budget".
+pub const DB_QUERY_CALL_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// A text (pod log) fetch: the non-follow logs route runs kubectl with a 60 s
 /// budget of its own.
@@ -42,7 +43,7 @@ pub const GOVERNED_RUN_BUDGET: Duration = Duration::from_secs(190);
 /// The per-tool timeout a client is told to allow for Otto's own MCP servers
 /// (`otto`, `otto-browser`): the longest bridge budget plus a minute, so the
 /// bridge (and the daemon behind it) always answers before the client gives up.
-pub const CLIENT_TOOL_TIMEOUT_SECS: u64 = SUMMARIZE_CALL_TIMEOUT.as_secs() + 60;
+pub const CLIENT_TOOL_TIMEOUT_SECS: u64 = DB_QUERY_CALL_TIMEOUT.as_secs() + 60;
 
 /// The per-tool timeout a client is told to allow for a user-configured MCP
 /// server that states none: generous (a downstream Jira/GitHub server may run
@@ -58,14 +59,13 @@ mod tests {
         let client = Duration::from_secs(CLIENT_TOOL_TIMEOUT_SECS);
         for budget in [
             CALL_TIMEOUT,
+            DB_QUERY_CALL_TIMEOUT,
             TEXT_CALL_TIMEOUT,
             SUMMARIZE_CALL_TIMEOUT,
             Duration::from_secs(GOVERNED_WAIT_SECS) + GOVERNED_RUN_BUDGET,
         ] {
             assert!(client > budget, "{client:?} <= {budget:?}");
         }
-        // PC-8: the db query budget stays at or above 20 s.
-        assert!(CALL_TIMEOUT >= Duration::from_secs(20));
         // A thread's approval wait plus the run still ends before the
         // shortest client gives up on the call.
         assert!(

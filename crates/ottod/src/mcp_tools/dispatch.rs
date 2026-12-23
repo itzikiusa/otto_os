@@ -1363,7 +1363,11 @@ async fn run_data_tool(
             // POSTs to the read-only-enforced endpoint: any write/DDL is refused
             // server-side (see otto-dbviewer `run_read_only`) before a driver runs.
             let raw = ctx
-                .post_json(&format!("/connections/{}/db/mcp-query", seg(&conn)), &body)
+                .post_json_within(
+                    &format!("/connections/{}/db/mcp-query", seg(&conn)),
+                    &body,
+                    otto_core::mcp_budgets::DB_QUERY_CALL_TIMEOUT,
+                )
                 .await?;
             Ok(finalize(json!({ "connection_id": conn, "result": raw })))
         }

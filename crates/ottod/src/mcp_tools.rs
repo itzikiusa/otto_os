@@ -1897,6 +1897,25 @@ pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// How often a client that asked for progress hears that its call still runs.
+const PROGRESS_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+/// Tell the client that its call still runs, for as long as it does: a client
+/// may give up a call that is quiet for long. Never returns.
+async fn tell_progress(tx: &tokio::sync::mpsc::UnboundedSender<Value>, token: Value) {
+    if token.is_null() {
+        return std::future::pending().await;
+    }
+    for told in 1u64.. {
+        tokio::time::sleep(PROGRESS_EVERY).await;
+        let _ = tx.send(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": token, "progress": told, "message": "still running"},
+        }));
+    }
+}
+
 /// The JSON-RPC loop: read newline-delimited requests from `reader`, answer
 /// them on `writer`, until EOF.
 ///
@@ -1925,6 +1944,7 @@ where
     });
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLS));
     let mut inflight = tokio::task::JoinSet::new();
+    let mut running: Vec<(Value, tokio::task::AbortHandle)> = Vec::new();
     let mut buf = Vec::new();
     let result = loop {
         match read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES).await {
@@ -1963,22 +1983,43 @@ where
             }
             continue;
         }
-        // Backpressure: with MAX_CONCURRENT_CALLS in flight, stop reading
-        // until one finishes.
-        let Ok(permit) = permits.clone().acquire_owned().await else {
-            break Ok(());
-        };
+        // The client gave a call up (its agent was stopped or timed out): so
+        // does the bridge, and the daemon ends what only that call waited for.
+        if msg["method"] == "notifications/cancelled" {
+            running.retain(|(id, task)| {
+                let given_up = *id == msg["params"]["requestId"];
+                if given_up {
+                    task.abort();
+                }
+                !given_up && !task.is_finished()
+            });
+            continue;
+        }
+        let id = msg["id"].clone();
         let (ctx, tx) = (ctx.clone(), tx.clone());
-        inflight.spawn(async move {
-            let call = msg.get("method").and_then(Value::as_str) == Some("tools/call");
-            if let Some(resp) = handle(&ctx, msg).await {
+        let permits = permits.clone();
+        let task = inflight.spawn(async move {
+            // Waits here, not in the reader: a cancellation must get through
+            // while MAX_CONCURRENT_CALLS long calls run.
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
+            let call = msg["method"] == "tools/call";
+            let token = msg["params"]["_meta"]["progressToken"].clone();
+            let answer = async { handle(&ctx, msg).await };
+            let resp = tokio::select! {
+                resp = answer => resp,
+                () = tell_progress(&tx, token) => None,
+            };
+            if let Some(resp) = resp {
                 let _ = tx.send(resp);
             }
             if call {
                 ctx.recheck_listing().await;
             }
-            drop(permit);
         });
+        running.retain(|(_, task)| !task.is_finished());
+        running.push((id, task));
     };
     let _ = tokio::time::timeout(Duration::from_secs(6), async {
         while inflight.join_next().await.is_some() {}
@@ -2022,7 +2063,7 @@ mod tests {
     mod profile_tests;
     // architecture-1-05 characterization: tools/list + twin dispatch snapshots.
     mod twin_tests;
-    // A fact collector's query limits, against the daemon's real router.
+    // What a fact collector may not read, against the daemon's real router.
     mod collector_tests;
     // architecture-1-05 rules: listing parity, routed-twin pre-step: `tests/routing_tests.rs`.
     mod routing_tests;
@@ -4375,6 +4416,84 @@ mod tests {
             mock.status_hits.load(std::sync::atomic::Ordering::SeqCst),
             0
         );
+    }
+
+    /// A database query has no time limit: the client hears that it still runs,
+    /// and one it gives up is dropped at the daemon too.
+    #[tokio::test]
+    async fn a_long_call_reports_progress_until_it_is_given_up() {
+        use tokio::io::AsyncWriteExt as _;
+        let (began, mut begun) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (ended, mut dropped) = tokio::sync::mpsc::unbounded_channel::<()>();
+        struct Gone(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let app = axum::Router::new().fallback(
+            move |axum::extract::OriginalUri(uri): axum::extract::OriginalUri| {
+                let (began, gone) = (began.clone(), Gone(ended.clone()));
+                async move {
+                    if uri.path().ends_with("/refs/resolve") {
+                        std::mem::forget(gone);
+                        return axum::Json(json!({"id": "c"}));
+                    }
+                    if uri.path().ends_with("/db/mcp-query") {
+                        began.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    std::mem::forget(gone);
+                    axum::Json(json!({}))
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let daemon = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ctx = Arc::new(ctx_at(&base));
+        let (mut client_w, server_r) = tokio::io::duplex(1 << 20);
+        let (server_w, client_r) = tokio::io::duplex(1 << 20);
+        let bridge = tokio::spawn(serve(ctx.clone(), BufReader::new(server_r), server_w));
+        // One more than run at once: the last waits, the cancellation does not.
+        for id in 0..=MAX_CONCURRENT_CALLS {
+            let mut query = call(id as i64, "otto_db_query");
+            query["params"]["arguments"] = json!({"connection_id": "c", "statement": "SELECT 1"});
+            query["params"]["_meta"] = json!({"progressToken": id});
+            let line = format!("{query}\n");
+            client_w.write_all(line.as_bytes()).await.unwrap();
+        }
+        let all_run = async {
+            for _ in 0..MAX_CONCURRENT_CALLS {
+                begun.recv().await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), all_run)
+            .await
+            .expect("the queries reach the daemon");
+        assert!(ctx.last_budget.lock().unwrap().unwrap() > Duration::from_secs(24 * 3600));
+        let mut lines = BufReader::new(client_r).lines();
+        let told = lines.next_line().await.unwrap().unwrap();
+        assert!(told.contains("notifications/progress"), "{told}");
+
+        assert!(dropped.try_recv().is_err());
+        for id in 0..MAX_CONCURRENT_CALLS {
+            let given_up = json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                  "params": {"requestId": id}});
+            let line = format!("{given_up}\n");
+            client_w.write_all(line.as_bytes()).await.unwrap();
+        }
+        let gone = async {
+            for _ in 0..MAX_CONCURRENT_CALLS {
+                dropped.recv().await.unwrap();
+            }
+            begun.recv().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone)
+            .await
+            .expect("the daemon hears of it, and the waiting call runs");
+        bridge.abort();
+        daemon.abort();
     }
 
     #[tokio::test]
