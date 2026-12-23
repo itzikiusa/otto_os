@@ -412,8 +412,7 @@ pub struct FlowPresetConfig {
     pub planner_picks_repos: bool,
     /// How much the run does: Quick, Standard (default) or Deep.
     pub depth: FlowDepth,
-    /// Per-role turn budgets in seconds; `None` = the depth's default,
-    /// `Some(0)` = no budget.
+    /// How long a turn of each role is expected to take, in seconds.
     pub turn_budgets: TurnBudgets,
     /// The run's wall-time budget in seconds; `None` or `Some(0)` = none.
     /// Reaching it parks the run with its result. Without one the depth only
@@ -1794,10 +1793,8 @@ pub enum FlowDepth {
     Deep,
 }
 
-/// Per-role turn budgets in seconds (`None` = the depth's default,
-/// `Some(0)` = none). At 80% the agent is told to wrap up; at 100% to stop
-/// and report; a builder, plan reviewer or summarizer still running at
-/// 150% is ended and its work kept.
+/// How long a turn of each role is expected to take, in seconds (`None` or
+/// `Some(0)` = unknown). It ends nothing: past it somebody is asked.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TurnBudgets {

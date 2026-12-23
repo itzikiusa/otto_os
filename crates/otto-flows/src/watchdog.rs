@@ -75,7 +75,7 @@ pub(crate) fn active_secs(elapsed: Duration, lock_wait_secs: u64) -> u64 {
 // it printed no output AND no command / tool is open on a live process (a
 // long `cargo test` is working, not quiet). The policy never kills anything:
 // quiet is shown, a longer silence gets one nudge, the longest is raised as
-// Stalled for a person (the active-time budget is the only automatic stop).
+// Stalled for a person.
 
 /// Quiet this long: shown as "Quiet for Nm" (visible only).
 pub(crate) const QUIET_AFTER: Duration = Duration::from_secs(4 * 60);
