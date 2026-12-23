@@ -1,11 +1,100 @@
-//! The Workflows tab's status column (engine.md §10.1): each workflow's
-//! latest run and how many of its runs are in flight, in one grouped query.
+//! The Workflows tab's rows (engine.md §10.1): each workflow with its latest
+//! run, how many of its runs are in flight and what starts it, in one query
+//! each — never one per workflow.
+
+use std::collections::HashMap;
 
 use crate::convert::{dberr, ts};
-use crate::DbPool;
+use crate::{DbPool, WorkflowsRepo};
+use otto_core::workflows::Workflow;
 use otto_core::{Id, Result};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use sqlx::Row;
+
+/// A `GET /workspaces/{wid}/workflows` row.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkflowListItem {
+    #[serde(flatten)]
+    pub workflow: Workflow,
+    pub last_run: Option<LastRun>,
+    pub running_count: u32,
+    pub starts: Vec<Start>,
+}
+
+/// One enabled trigger, as the list says it ("Every day 09:00", "Webhook").
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Start {
+    /// "schedule" | "webhook" | "event" | "chat".
+    pub kind: String,
+    /// Only the [`SPEC_KEYS`]: a webhook's token, a chat's id and a prompt
+    /// stay with the trigger itself.
+    pub spec: Map<String, Value>,
+}
+
+/// The trigger settings that say WHEN it starts a run, never a credential.
+const SPEC_KEYS: [&str; 9] = [
+    "cadence",
+    "every_min",
+    "at",
+    "weekday",
+    "expr",
+    "timezone",
+    "run_at",
+    "event_kind",
+    "channel",
+];
+
+/// Every workflow of `workspace_id` as the list shows it.
+pub async fn list_items(pool: &DbPool, workspace_id: &Id) -> Result<Vec<WorkflowListItem>> {
+    let repo = WorkflowsRepo::new(pool.clone());
+    let (workflows, runs, mut starts) = tokio::try_join!(
+        repo.list(workspace_id),
+        last_runs(pool, workspace_id),
+        starts(pool, workspace_id)
+    )?;
+    let mut runs: HashMap<Id, _> = runs.into_iter().map(|(id, r, c)| (id, (r, c))).collect();
+    Ok(workflows
+        .into_iter()
+        .map(|workflow| {
+            let (last_run, running_count) = runs
+                .remove(&workflow.id)
+                .map_or((None, 0), |(r, c)| (Some(r), c));
+            WorkflowListItem {
+                starts: starts.remove(&workflow.id).unwrap_or_default(),
+                workflow,
+                last_run,
+                running_count,
+            }
+        })
+        .collect())
+}
+
+/// Per workflow of `workspace_id`: its enabled triggers, oldest first.
+async fn starts(pool: &DbPool, workspace_id: &Id) -> Result<HashMap<Id, Vec<Start>>> {
+    let rows = sqlx::query(
+        "SELECT t.workflow_id, t.kind, t.spec_json
+         FROM workflows w
+         JOIN workflow_triggers t ON t.workflow_id = w.id
+         WHERE w.workspace_id = ? AND t.enabled = 1
+         ORDER BY t.workflow_id, t.created_at",
+    )
+    .bind(workspace_id)
+    .fetch_all(pool)
+    .await
+    .map_err(dberr("workflow starts"))?;
+    let mut out: HashMap<Id, Vec<Start>> = HashMap::new();
+    for r in &rows {
+        let mut spec: Map<String, Value> =
+            serde_json::from_str(&r.get::<String, _>("spec_json")).unwrap_or_default();
+        spec.retain(|k, _| SPEC_KEYS.contains(&k.as_str()));
+        out.entry(r.get("workflow_id")).or_default().push(Start {
+            kind: r.get("kind"),
+            spec,
+        });
+    }
+    Ok(out)
+}
 
 /// `last_run` of a `GET /workspaces/{wid}/workflows` row.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -75,7 +164,6 @@ pub async fn last_runs(pool: &DbPool, workspace_id: &Id) -> Result<Vec<(Id, Last
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::WorkflowsRepo;
 
     #[tokio::test]
     async fn latest_run_and_running_count_per_workflow() {
@@ -151,6 +239,58 @@ mod tests {
             (None, false)
         );
         assert!(last_runs(&pool, &"other".into()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_list_item_says_what_starts_the_workflow_and_never_its_token() {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(false);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        crate::migrator().run(&pool).await.unwrap();
+        let pool: DbPool = pool.into();
+        let repo = WorkflowsRepo::new(pool.clone());
+        let graph = Default::default();
+        let (ws, u) = (Id::from("ws"), Id::from("u"));
+        let a = repo.create(&ws, "A", "", "", &graph, &u).await.unwrap();
+        let b = repo.create(&ws, "B", "", "", &graph, &u).await.unwrap();
+        let triggers = [
+            (
+                "schedule",
+                r#"{"cadence":"daily","at":"09:00","prompt":"secret"}"#,
+                1,
+            ),
+            ("webhook", r#"{"token":"tok"}"#, 1),
+            ("event", r#"{"event_kind":"review_changed"}"#, 0),
+        ];
+        for (i, (kind, spec, enabled)) in triggers.iter().enumerate() {
+            sqlx::query("INSERT INTO workflow_triggers (id, workflow_id, kind, spec_json, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+                .bind(format!("t{i}"))
+                .bind(&a.id)
+                .bind(kind)
+                .bind(spec)
+                .bind(enabled)
+                .bind(format!("2026-12-0{}T00:00:00Z", i + 1))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let items = list_items(&pool, &ws).await.unwrap();
+        let of = |id: &Id| items.iter().find(|i| &i.workflow.id == id).unwrap();
+        // Off triggers start nothing; the token and the prompt never leave.
+        assert_eq!(
+            serde_json::to_value(&of(&a.id).starts).unwrap(),
+            serde_json::json!([
+                {"kind": "schedule", "spec": {"cadence": "daily", "at": "09:00"}},
+                {"kind": "webhook", "spec": {}}
+            ])
+        );
+        assert!(of(&b.id).starts.is_empty());
+        assert!(of(&a.id).last_run.is_none());
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! Only local reads happen before confirmation; the final command cannot follow
 //! a later checkout, commit, upstream edit or background tracking-ref update.
 
+use crate::fast_cache::PushTargetFull;
 use crate::local::{push_err, AskPass, LocalGit, SpawnClass};
 use crate::transport::TransportCredential;
 use otto_core::{Error, Result};
@@ -214,19 +215,32 @@ impl LocalGit {
     /// cache (~0.1 ms warm, 0 subprocesses) while push execution still
     /// re-validates live via [`Self::push_target_with_url`].
     pub async fn push_target(&self) -> Result<PushTarget> {
-        if let Some((target, _, _, _)) =
-            crate::fast_cache::get_push_target_cached(self.path(), &self.git_bin)
-        {
-            return Ok(target);
+        let stamp = match crate::fast_cache::get_push_target_cached(self.path(), &self.git_bin) {
+            Ok((target, _, _, _)) => return Ok(target),
+            Err(stamp) => stamp,
+        };
+        let (full, tracking_stamp) = self.push_target_stamped().await?;
+        if let Some(stamp) = stamp {
+            crate::fast_cache::put_push_target_cached(
+                self.path(),
+                &self.git_bin,
+                stamp,
+                tracking_stamp,
+                &full,
+            );
         }
-        let full = self.push_target_with_url().await?;
-        crate::fast_cache::put_push_target_cached(self.path(), &self.git_bin, &full);
         Ok(full.0)
     }
 
     /// The target, its single push URL and the local tracking ref the
     /// destination maps to (if any), and whether the branch has no upstream.
-    async fn push_target_with_url(&self) -> Result<(PushTarget, String, Option<String>, bool)> {
+    async fn push_target_with_url(&self) -> Result<PushTargetFull> {
+        Ok(self.push_target_stamped().await?.0)
+    }
+
+    /// [`Self::push_target_with_url`] and the tracking ref's cache stamp, taken
+    /// before that ref is read.
+    async fn push_target_stamped(&self) -> Result<(PushTargetFull, Option<u64>)> {
         let (cfg, branch) = tokio::join!(self.read_config(), self.current_branch());
         let cfg = cfg?;
         let branch = branch?;
@@ -319,6 +333,9 @@ impl LocalGit {
             merge.as_deref().unwrap_or_default(),
             tracking.as_deref().unwrap_or_default()
         )));
+        let tracking_stamp = tracking
+            .as_deref()
+            .and_then(|r| crate::fast_cache::loose_ref_stamp(self.path(), r));
         let remote_sha = match &tracking {
             Some(r) => {
                 let (ok, out, _, _) = self
@@ -332,20 +349,16 @@ impl LocalGit {
             }
             None => None,
         };
-        Ok((
-            PushTarget {
-                branch,
-                source_sha,
-                remote,
-                destination_ref,
-                destination_hash,
-                upstream_hash,
-                remote_sha,
-            },
-            url,
-            tracking,
-            merge.is_none(),
-        ))
+        let target = PushTarget {
+            branch,
+            source_sha,
+            remote,
+            destination_ref,
+            destination_hash,
+            upstream_hash,
+            remote_sha,
+        };
+        Ok(((target, url, tracking, merge.is_none()), tracking_stamp))
     }
 
     /// A normal push keeps git's fast-forward and submodule checks. Name both

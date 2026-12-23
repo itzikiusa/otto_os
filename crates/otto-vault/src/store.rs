@@ -872,7 +872,8 @@ impl Store {
     /// One page of [`Self::backlinks`] plus each source note's indexed content
     /// hash (the backlink-context cache key) and the total row count. A hub
     /// note in a 10k-note vault has thousands of sources; only `limit` rows
-    /// are read and sent (the count is one indexed aggregate).
+    /// are read and sent (the count is one indexed aggregate). Notes the target
+    /// links back to come first, so a hub note's first page has the ones that matter.
     pub async fn backlinks_hashed_page(
         &self,
         vault: i64,
@@ -893,8 +894,10 @@ impl Store {
         let rows = sqlx::query(
             "SELECT DISTINCT l.src_path, n.title, l.kind, n.hash FROM vault_links l \
              JOIN vault_notes n ON n.vault_id = l.vault_id AND n.path = l.src_path \
-             WHERE l.vault_id = ? AND l.dst_path = ? ORDER BY l.src_path, l.kind \
-             LIMIT ? OFFSET ?",
+             WHERE l.vault_id = ? AND l.dst_path = ? \
+             ORDER BY EXISTS(SELECT 1 FROM vault_links back WHERE back.vault_id = l.vault_id \
+               AND back.src_path = l.dst_path AND back.dst_path = l.src_path) DESC, \
+             l.src_path, l.kind LIMIT ? OFFSET ?",
         )
         .bind(vault)
         .bind(path)

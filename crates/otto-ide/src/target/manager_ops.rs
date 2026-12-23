@@ -10,7 +10,7 @@ use otto_core::{Error, Result};
 
 use crate::types::{
     IdeFileReadResp, IdeFileWriteResp, IdeFsMutateOp, IdeFsMutateResp, IdeFsTreeListing,
-    IdeFsTreeResp, IdeGitBaseResp, IdePlatformInfo,
+    IdeFsTreeResp, IdeGitBaseResp, IdeGitChangesResp, IdePlatformInfo,
 };
 
 use super::fs_ops::{
@@ -704,6 +704,15 @@ impl TargetManager {
         path: &str,
     ) -> Result<IdeGitBaseResp> {
         super::git_base::read_git_base_for_target(self, target, path).await
+    }
+
+    /// Changed files under the remote folder `path` (`GET /ide/fs/git-changes`).
+    pub async fn read_git_changes(
+        &self,
+        target: &ResolvedTarget,
+        path: &str,
+    ) -> Result<IdeGitChangesResp> {
+        super::git_changes::read_git_changes_for_target(self, target, path).await
     }
 
     /// Atomically write a UTF-8 file honoring explicit [`HistoryWriteOpts`] preferences.

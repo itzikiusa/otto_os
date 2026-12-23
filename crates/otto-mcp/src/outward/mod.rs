@@ -8,6 +8,7 @@
 //! - [`catalog`] — the static tool catalog ([`otto_tool_specs`]) and the
 //!   policy lists ([`DEFAULT_ENABLED`], [`DANGEROUS`], [`IRREVERSIBLE`]) with
 //!   their pure enable / approval decisions;
+//! - [`effect`] — what a call of each tool leads to, as facts for the catalog;
 //! - [`exec`] — [`route_for`] (tool → self-call) and the self-call executor;
 //! - [`refs`] — friendly-reference + workspace-pin tables and verdicts;
 //! - [`ui_commands`] — the agent UI-control command catalog;
@@ -16,6 +17,7 @@
 
 pub mod argocd;
 pub mod catalog;
+pub mod effect;
 pub mod exec;
 pub mod flows;
 pub mod gha;

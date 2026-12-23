@@ -13,6 +13,7 @@ use otto_core::workflows::{
     WorkflowGraph, WorkflowNode, WorkflowRun, WorkflowTemplate, WorkflowVersion,
 };
 use otto_core::{Error, Id};
+use otto_state::workflow_last_runs::{list_items, WorkflowListItem};
 use otto_state::{NewWorkflowTrigger, TriggersRepo, WorkflowTrigger, WorkflowsRepo};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,14 +32,6 @@ pub async fn node_types() -> Json<Vec<NodeTypeSpec>> {
     Json(workflow_engine::node_catalog())
 }
 
-#[derive(serde::Serialize)]
-pub struct WorkflowListItem {
-    #[serde(flatten)]
-    workflow: Workflow,
-    last_run: Option<otto_state::workflow_last_runs::LastRun>,
-    running_count: u32,
-}
-
 /// `GET /workspaces/{wid}/workflows`
 pub async fn list_workflows(
     Path(wid): Path<Id>,
@@ -46,28 +39,7 @@ pub async fn list_workflows(
     CurrentUser(user): CurrentUser,
 ) -> ApiResult<Json<Vec<WorkflowListItem>>> {
     crate::auth::require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
-    let wf_repo = repo(&ctx);
-    let (wfs, runs) = tokio::try_join!(
-        wf_repo.list(&wid),
-        otto_state::workflow_last_runs::last_runs(&ctx.pool, &wid)
-    )
-    .map_err(ApiError)?;
-    let mut run_map: std::collections::HashMap<Id, _> =
-        runs.into_iter().map(|(id, r, c)| (id, (r, c))).collect();
-    Ok(Json(
-        wfs.into_iter()
-            .map(|workflow| {
-                let (last_run, running_count) = run_map
-                    .remove(&workflow.id)
-                    .map_or((None, 0), |(r, c)| (Some(r), c));
-                WorkflowListItem {
-                    workflow,
-                    last_run,
-                    running_count,
-                }
-            })
-            .collect(),
-    ))
+    Ok(Json(list_items(&ctx.pool, &wid).await.map_err(ApiError)?))
 }
 
 /// `POST /workspaces/{wid}/workflows`

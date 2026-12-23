@@ -1443,6 +1443,10 @@ pub struct Review {
     pub summary_fallback: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_plan: Option<ReviewScopePlan>,
+    /// The branch the run compared against ("main"), when it recorded one:
+    /// working-tree reviews and the reviews a workflow runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 // ===========================================================================

@@ -1079,6 +1079,17 @@ impl McpAllowlistRepo {
     /// server-scoped) wins; else a matching `allow`; else `None` (caller falls back
     /// to the server's `default_tool_access`). Returns the matched mode.
     pub async fn resolve(&self, ws: &Id, server_id: &Id, tool: &str) -> Result<Option<String>> {
+        let modes = self.modes_for(ws, server_id).await?;
+        Ok(effective_mode(&modes, tool).map(str::to_string))
+    }
+
+    /// The `(tool, mode)` rows a workspace holds for one server, for
+    /// [`effective_mode`] over several tools with one read.
+    pub async fn modes_for(
+        &self,
+        ws: &Id,
+        server_id: &Id,
+    ) -> Result<Vec<(Option<String>, String)>> {
         let rows = sqlx::query(
             "SELECT tool_name, mode FROM mcp_allowlist WHERE workspace_id = ? AND server_id = ?",
         )
@@ -1087,22 +1098,28 @@ impl McpAllowlistRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(dberr("resolve allowlist"))?;
-        let mut allow = false;
-        for r in &rows {
-            let t: Option<String> = r.get("tool_name");
-            let mode: String = r.get("mode");
-            let matches = t.as_deref().map(|n| n == tool).unwrap_or(true); // None = whole server
-            if matches {
-                if mode == "deny" {
-                    return Ok(Some("deny".into())); // deny wins immediately
-                }
-                if mode == "allow" {
-                    allow = true;
-                }
-            }
-        }
-        Ok(if allow { Some("allow".into()) } else { None })
+        Ok(rows
+            .iter()
+            .map(|r| (r.get("tool_name"), r.get("mode")))
+            .collect())
     }
+}
+
+/// [`McpAllowlistRepo::resolve`] over rows already read: a `deny` wins, else a
+/// matching `allow`, else `None`. A row without a tool names the whole server.
+pub fn effective_mode(modes: &[(Option<String>, String)], tool: &str) -> Option<&'static str> {
+    let mut allow = false;
+    for (name, mode) in modes {
+        if name.as_deref().is_some_and(|n| n != tool) {
+            continue;
+        }
+        match mode.as_str() {
+            "deny" => return Some("deny"),
+            "allow" => allow = true,
+            _ => {}
+        }
+    }
+    allow.then_some("allow")
 }
 
 // ===========================================================================

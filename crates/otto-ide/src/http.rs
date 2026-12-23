@@ -93,8 +93,9 @@ use self::toolchains_env::{
 };
 use crate::types::{
     IdeFileQuery, IdeFileWriteReq, IdeFileWriteResp, IdeFsEntryKind, IdeFsMutateReq,
-    IdeFsMutateResp, IdeFsTreeQuery, IdeFsTreeResp, IdeGitBaseQuery, IdeGitBaseResp, IdeGutterReq,
-    IdeGutterResp, IdeReplaceReq, IdeReplaceResp, IdeSearchReq, IdeSearchResp,
+    IdeFsMutateResp, IdeFsTreeQuery, IdeFsTreeResp, IdeGitBaseQuery, IdeGitBaseResp,
+    IdeGitChangesResp, IdeGutterReq, IdeGutterResp, IdeReplaceReq, IdeReplaceResp, IdeSearchReq,
+    IdeSearchResp,
 };
 use crate::IdeCtx;
 
@@ -161,6 +162,7 @@ pub fn api_router(ctx: Arc<dyn IdeCtx>) -> Router {
         .route("/ide/fs/tree", get(fs_tree))
         .route("/ide/fs/file", get(fs_read_file).put(fs_write_file))
         .route("/ide/fs/git-base", get(fs_git_base))
+        .route("/ide/fs/git-changes", get(fs_git_changes))
         .route("/ide/fs/mutate", post(fs_mutate))
         .route("/ide/fs/watch", post(tree_watch::fs_watch))
         .route("/ide/fs/complete", post(fs_complete))
@@ -644,6 +646,21 @@ async fn fs_git_base(
     let spec = q.target_spec()?;
     let resolved = ctx.ide().targets.resolve(&ctx, &user, &spec).await?;
     let resp = ctx.ide().targets.read_git_base(&resolved, &q.path).await?;
+    Ok(Json(resp))
+}
+
+async fn fs_git_changes(
+    State(ctx): State<Arc<dyn IdeCtx>>,
+    Extension(AuthUser(user)): Extension<AuthUser>,
+    Query(q): Query<IdeGitBaseQuery>,
+) -> ApiResult<Json<IdeGitChangesResp>> {
+    let spec = q.target_spec()?;
+    let resolved = ctx.ide().targets.resolve(&ctx, &user, &spec).await?;
+    let resp = ctx
+        .ide()
+        .targets
+        .read_git_changes(&resolved, &q.path)
+        .await?;
     Ok(Json(resp))
 }
 

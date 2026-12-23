@@ -375,6 +375,103 @@ async fn allowlist_and_policy_deny() {
     }
 }
 
+/// What the server's page states per tool (CP8 with a workspace) is what a
+/// gateway call then meets.
+#[tokio::test]
+async fn the_stated_effect_is_what_the_call_meets() {
+    let pool = pool().await;
+    let (ws, uid) = seed_ws(&pool).await;
+    let svc = McpService::new(pool.clone(), Arc::new(MemSecrets::default()));
+    let server = register_mock(&svc, &pool, &ws, &uid).await;
+    svc.discover(&server.id).await.unwrap();
+    let user = otto_state::UsersRepo::new(pool.clone())
+        .get(&uid)
+        .await
+        .unwrap();
+    let mut caller = ctx(&ws, false);
+    caller.caller_kind = "gateway".into();
+    caller.caller_user_id = Some(uid.clone());
+
+    // The default, a policy that wants a preview first, then a workspace deny.
+    for (step, expected) in [
+        (
+            "default",
+            [("list_items", "runs"), ("delete_thing", "asks")],
+        ),
+        (
+            "policy",
+            [("list_items", "previews"), ("delete_thing", "previews")],
+        ),
+        (
+            "allowlist",
+            [("list_items", "refused"), ("delete_thing", "refused")],
+        ),
+    ] {
+        match step {
+            "policy" => {
+                svc.policies()
+                    .create(NewPolicy {
+                        workspace_id: Some(ws.clone()),
+                        name: "Preview first".into(),
+                        enabled: true,
+                        priority: 1,
+                        match_json: serde_json::json!({}),
+                        effect: "require_dry_run".into(),
+                        reason: None,
+                        created_by: uid.clone(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            "allowlist" => {
+                svc.allowlist()
+                    .replace_for_ws(
+                        &ws,
+                        &[NewAllowlistEntry {
+                            server_id: server.id.clone(),
+                            tool_name: None,
+                            mode: "deny".into(),
+                        }],
+                        &uid,
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let policy = otto_state::ResourceAccessRepo::new(pool.clone())
+            .get_live_policy(otto_core::access::ResourceKind::McpServer, &server.id)
+            .await
+            .unwrap();
+        let tools = svc.visible_tools(&server, &user).await.unwrap();
+        let rows = svc
+            .tool_effects(&mut Default::default(), &policy, &server, &user, tools, &ws)
+            .await
+            .unwrap();
+        for (tool, effect) in expected {
+            let row = rows.iter().find(|r| r.tool.name == tool).unwrap();
+            let stated = row.when_called.as_ref().unwrap();
+            assert_eq!(stated.effect, effect, "{step}: {tool}");
+            let met = svc
+                .invoke(
+                    &server.id,
+                    tool,
+                    &serde_json::json!({ "step": step }),
+                    &caller,
+                )
+                .await
+                .unwrap();
+            let met = match met {
+                InvokeOutcome::Executed { .. } => "runs",
+                InvokeOutcome::Pending { .. } => "asks",
+                InvokeOutcome::DryRun { .. } => "previews",
+                InvokeOutcome::Denied { .. } => "refused",
+            };
+            assert_eq!(met, effect, "{step}: {tool}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn resource_denial_blocks_even_readonly_tool_and_dry_run() {
     use otto_core::access::{

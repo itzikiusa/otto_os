@@ -6,7 +6,6 @@ import { api } from './client';
 import { pollWhileVisible, type Poller } from '../poll';
 import { toasts } from '../toast.svelte';
 import { loadErrorText } from '../loadError';
-import { exportCsv, downloadJson } from '../components/exporters';
 import type { MetricPoint, UsageSummary, UsageReport, SessionUsage, CcusageCheck, UsageStatus, UsageConfigReq, UsageBudgetConfig, UsageBudgetStatus } from './types/usage';
 export type * from './types/usage';
 import { announceModule } from '../lazyModule';
@@ -423,31 +422,11 @@ class UsageStore {
   }
 
   /** Group, scope and date always describe the accepted snapshot. */
-  exportName(group: string, extension = 'csv'): string {
+  exportName(group: string, extension = 'csv', period = `${this.summary?.days}d`): string {
     const scope = this.summary?.scope === 'own' ? 'own' : this.summaryOttoOnly ? 'otto' : 'all';
     const dt = this.summaryAt === null ? null : new Date(this.summaryAt);
     const date = dt && !Number.isNaN(dt.getTime()) ? dt.toISOString().slice(0, 10) : 'undated';
-    return `otto-${group}-${this.summary?.days}d-${scope}-${date}.${extension}`;
-  }
-
-  /** Export the model rollup as CSV. */
-  async exportModelsCsv(): Promise<boolean> {
-    const models = this.summary?.models ?? [];
-    if (models.length === 0) return false;
-    return exportCsv(
-      models.map((m) => ({
-        provider: m.provider,
-        model: m.model,
-        events: m.events,
-        input_tokens: m.input_tokens,
-        output_tokens: m.output_tokens,
-        cache_read_tokens: m.cache_read_tokens,
-        cache_write_tokens: m.cache_write_tokens,
-        total_tokens: m.total_tokens,
-        cost_usd: m.cost_usd,
-      })),
-      this.exportName('usage-models'),
-    );
+    return `otto-${group}-${period}-${scope}-${date}.${extension}`;
   }
 
   // --- Auto-refresh toggle (mirrors Brokers pattern) -----------------------
@@ -526,96 +505,53 @@ class UsageStore {
   }
 
   // --- Export helpers -------------------------------------------------------
+  // The files' columns and the download are in ./usageExport, read on the first
+  // export. Rows and name are taken at the click, not when it has arrived.
+
+  private async save(write: (files: typeof import('./usageExport')) => Promise<boolean>): Promise<boolean> {
+    let files: typeof import('./usageExport');
+    try {
+      files = await import('./usageExport');
+    } catch (e) {
+      toasts.error('Couldn’t export', loadErrorText(e));
+      return false;
+    }
+    return write(files);
+  }
+
+  /** Save rows a view built itself as CSV. */
+  async exportRows(rows: Record<string, unknown>[], file: string): Promise<boolean> {
+    return this.save((files) => files.exportCsv(rows, file));
+  }
+
+  /** Export the model rollup as CSV (of the window, or of a day of it). */
+  async exportModelsCsv(summary = this.summary, file = this.exportName('usage-models')): Promise<boolean> {
+    return summary?.models?.length ? this.save((files) => files.exportCsv(files.modelRows(summary), file)) : false;
+  }
 
   /** Export the provider rollup as CSV. */
-  async exportProvidersCsv(): Promise<boolean> {
-    if (!this.summary) return false;
-    return exportCsv(
-      this.summary.providers.map((p) => ({
-        provider: p.provider,
-        events: p.events,
-        input_tokens: p.input_tokens,
-        output_tokens: p.output_tokens,
-        cache_read_tokens: p.cache_read_tokens,
-        cache_write_tokens: p.cache_write_tokens,
-        total_tokens: p.total_tokens,
-        cost_usd: p.cost_usd,
-      })),
-      this.exportName('usage-providers'),
-    );
+  async exportProvidersCsv(summary = this.summary, file = this.exportName('usage-providers')): Promise<boolean> {
+    return summary ? this.save((files) => files.exportCsv(files.providerRows(summary), file)) : false;
   }
 
   /** Export the daily rollup as CSV. */
-  async exportDailyCsv(): Promise<boolean> {
-    if (!this.summary) return false;
-    return exportCsv(
-      this.summary.daily.map((d) => ({
-        day: d.day,
-        events: d.events,
-        input_tokens: d.input_tokens,
-        output_tokens: d.output_tokens,
-        cache_read_tokens: d.cache_read_tokens,
-        cache_write_tokens: d.cache_write_tokens,
-        total_tokens: d.total_tokens,
-        cost_usd: d.cost_usd,
-      })),
-      this.exportName('usage-daily'),
-    );
+  async exportDailyCsv(summary = this.summary, file = this.exportName('usage-daily')): Promise<boolean> {
+    return summary ? this.save((files) => files.exportCsv(files.dailyRows(summary), file)) : false;
   }
 
   /** Export the top-sessions table as CSV. */
   async exportSessionsCsv(sessions: UsageHistoryRow[] | undefined = this.summary?.sessions, file = this.exportName('usage-sessions')): Promise<boolean> {
-    if (!sessions?.length) return false;
-    return exportCsv(
-      sessions.map((s) => ({
-        session_id: s.session_id,
-        title: s.title ?? '',
-        kind: s.kind ?? '',
-        workspace: s.workspace_name ?? '',
-        provider: s.provider_slug || s.provider,
-        provider_family: s.provider,
-        account: s.account_label ?? '',
-        model: s.model,
-        measurement: s.unmetered ? 'unmetered' : 'measured',
-        events: s.unmetered ? '' : s.events,
-        input_tokens: s.unmetered ? '' : s.input_tokens,
-        output_tokens: s.unmetered ? '' : s.output_tokens,
-        cache_read_tokens: s.unmetered ? '' : s.cache_read_tokens,
-        cache_write_tokens: s.unmetered ? '' : s.cache_write_tokens,
-        total_tokens: s.unmetered ? '' : s.total_tokens,
-        cost_usd: s.unmetered ? '' : s.cost_usd,
-        fallback_priced: s.unmetered ? '' : s.fallback_priced ? 'yes' : 'no',
-        first_active: s.first_active ?? '',
-        last_active: s.last_active,
-        historical: s.historical ? 'yes' : 'no',
-      })),
-      file,
-    );
+    return sessions?.length ? this.save((files) => files.exportCsv(files.sessionRows(sessions), file)) : false;
   }
 
   /** Export the by-kind (feature) rollup as CSV. */
-  async exportFeaturesCsv(): Promise<boolean> {
-    if (!this.summary) return false;
-    return exportCsv(
-      this.summary.by_kind.map((f) => ({
-        feature: f.feature,
-        sessions: f.sessions,
-        events: f.events,
-        input_tokens: f.input_tokens,
-        output_tokens: f.output_tokens,
-        cache_read_tokens: f.cache_read_tokens,
-        cache_write_tokens: f.cache_write_tokens,
-        total_tokens: f.total_tokens,
-        cost_usd: f.cost_usd,
-      })),
-      this.exportName('usage-features'),
-    );
+  async exportFeaturesCsv(summary = this.summary, file = this.exportName('usage-features')): Promise<boolean> {
+    return summary ? this.save((files) => files.exportCsv(files.featureRows(summary), file)) : false;
   }
 
   /** Export the full summary payload as JSON (for programmatic consumption). */
-  async exportSummaryJson(): Promise<boolean> {
-    if (!this.summary) return false;
-    return downloadJson(this.summary, this.exportName('usage-summary', 'json'));
+  async exportSummaryJson(summary = this.summary, file = this.exportName('usage-summary', 'json')): Promise<boolean> {
+    return summary ? this.save((files) => files.downloadJson(summary, file)) : false;
   }
 
   /** Install/update ClickHouse via the official installer (large download). */

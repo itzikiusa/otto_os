@@ -46,7 +46,7 @@ pub use engine::runtime_turns::{
     runtime_turn_event, transcript_tailed, RuntimeTurnUsage, RUNTIME_TURN_ORIGIN,
     TRANSCRIPT_TAILED_PROVIDERS,
 };
-pub use engine::{ReportOptions, UsageEngine, UsageScope};
+pub use engine::{ReportOptions, UsageEngine, UsageScope, UsageWindow};
 pub use metrics::{Metric, MetricsSampler};
 pub use pricing::{
     estimate_cost, estimate_cost_with_1h, estimate_turn_cost, is_priced, split_input, PRICED_AS_OF,

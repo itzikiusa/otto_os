@@ -79,16 +79,6 @@ export interface IdeFileWriteReq {
   local_history_retention_days?: number;
 }
 
-export interface IdeGitBaseResp {
-  in_repo: boolean;
-  repo_root?: string | null;
-  rel_path?: string | null;
-  head_exists: boolean;
-  content?: string | null;
-  binary: boolean;
-  truncated: boolean;
-}
-
 export interface IdeFileWriteResp {
   path: string;
   size: number;
