@@ -186,6 +186,10 @@ async fn after_partial_failure_restart_only_retries_the_missing_planner() {
             .count(),
         9
     );
+    // The first service lets go of the run before the second one takes it.
+    while svc.jobs.lock().await.contains_key(id) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let (events, _) = broadcast::channel(64);
     let restarted = FlowsService::with_executor(
         svc.store.pool.clone(),
@@ -208,7 +212,12 @@ async fn after_partial_failure_restart_only_retries_the_missing_planner() {
         .unwrap();
     until(&restarted, id, RunStatus::Completed).await;
     let calls = executor.calls.lock().unwrap();
-    assert_eq!(calls.len(), 12, "ten attempts, one retry, one synthesis");
+    let labels: Vec<_> = calls.iter().map(|t| &t.label).collect();
+    assert_eq!(
+        labels.len(),
+        12,
+        "ten attempts, one retry, one synthesis: {labels:?}"
+    );
     assert!(calls[10].label.ends_with("planner-7"));
     assert_eq!(calls[11].role, AgentRole::Conductor);
 }
