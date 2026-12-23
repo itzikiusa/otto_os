@@ -1,0 +1,36 @@
+{
+    "name": "example/allotments",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.4",
+        "doctrine/doctrine-bundle": "^3.0",
+        "doctrine/orm": "^3.5",
+        "symfony/console": "8.2.*",
+        "symfony/doctrine-bridge": "8.2.*",
+        "symfony/expression-language": "8.2.*",
+        "symfony/framework-bundle": "8.2.*",
+        "symfony/property-access": "8.2.*",
+        "symfony/property-info": "8.2.*",
+        "symfony/runtime": "8.2.*",
+        "symfony/serializer": "8.2.*",
+        "symfony/validator": "8.2.*",
+        "symfony/yaml": "8.2.*"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "src/"
+        }
+    },
+    "config": {
+        "allow-plugins": {
+            "symfony/runtime": true
+        },
+        "sort-packages": true
+    },
+    "extra": {
+        "symfony": {
+            "require": "8.2.*"
+        }
+    }
+}

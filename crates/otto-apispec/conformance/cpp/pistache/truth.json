@@ -1,0 +1,916 @@
+{
+ "framework": "Pistache",
+ "version": "0.4.25",
+ "how_obtained": "hand-written list, confirmed by the running application (Pistache has no listing): every route answers, all other methods are refused",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ramps",
+   "raw_path": "/api/v1/ramps",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "name",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "note": {
+          "type": "string"
+         },
+         "rails": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "colour": {
+             "type": "string"
+            },
+            "length": {
+             "type": "number"
+            }
+           }
+          }
+         },
+         "spot_no": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/ramps",
+   "raw_path": "/api/v1/ramps",
+   "parameters": [],
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "spot_no": {
+        "type": "integer"
+       },
+       "rails": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "length": {
+           "type": "number"
+          }
+         }
+        }
+       },
+       "note": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "note": {
+         "type": "string"
+        },
+        "rails": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "length": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "spot_no": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "text": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/ramps/{id}",
+   "raw_path": "/api/v1/ramps/:id",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ramps/{id}",
+   "raw_path": "/api/v1/ramps/:id",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "note": {
+         "type": "string"
+        },
+        "rails": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "length": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "spot_no": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "text": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/ramps/{id}",
+   "raw_path": "/api/v1/ramps/:id",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "spot_no": {
+        "type": "integer"
+       },
+       "rails": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "length": {
+           "type": "number"
+          }
+         }
+        }
+       },
+       "note": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "note": {
+         "type": "string"
+        },
+        "rails": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "length": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "spot_no": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "500": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/ramps/{id}/name",
+   "raw_path": "/api/v1/ramps/:id/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "text/plain": {}
+     },
+     "500": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/lines/{path}/to/{path2}",
+   "raw_path": "/lines/{}/to/{}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "path2",
+     "in": "path",
+     "required": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/ready",
+   "raw_path": "/ready",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/score/{name}",
+   "raw_path": "/score/:name/:points?",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/score/{name}/{points}",
+   "raw_path": "/score/:name/:points?",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "points",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/sides/east",
+   "raw_path": "/sides/east",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/sides/west",
+   "raw_path": "/sides/west",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/skate-shop/boards",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/skate-shop/boards",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "brand": {
+          "type": "string"
+         },
+         "size": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/skate-shop/boards/{size}",
+   "parameters": [
+    {
+     "name": "size",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    },
+    "400": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/skate-shop/boards/:size",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "brand": {}
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "brand": {
+         "type": "string",
+         "echo": true
+        },
+        "size": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/staff/people/{name}",
+   "raw_path": "/staff/people/:name",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": true
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/staff/rota",
+   "raw_path": "/staff/rota",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/static/{file}",
+   "raw_path": "/static/:file",
+   "parameters": [
+    {
+     "name": "file",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "src/park.cc",
+   "line": 73
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/doc",
+   "raw_path": "/doc",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 301,
+   "status_with_login": 301,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "301": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/shop-api.json",
+   "raw_path": "/shop-api.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {}
+}

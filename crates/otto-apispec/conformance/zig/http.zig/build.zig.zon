@@ -1,0 +1,12 @@
+.{
+    .name = .windmills,
+    .version = "0.0.1",
+    .fingerprint = 0x938646cad350a148,
+    .dependencies = .{
+        .httpz = .{
+            .url = "https://github.com/karlseguin/http.zig/archive/f9ee9988b066a57b8dc4721608792118ae9f9901.tar.gz",
+            .hash = "httpz-0.0.0-PNVzrMzmCQDHFmxiWh8u5GoGs7hdt9rvnE92QCQBZmNj",
+        },
+    },
+    .paths = .{""},
+}

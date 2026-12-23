@@ -1,0 +1,62 @@
+{
+ "GET /stations": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /stations": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "mast_no": 2,
+   "readings": [
+    {
+     "kind": "x",
+     "value": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /stations/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "mast_no": 2,
+   "readings": [
+    {
+     "kind": "x",
+     "value": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /stations/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /stations/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /years/{year}": {
+  "path": {
+   "year": "2024"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

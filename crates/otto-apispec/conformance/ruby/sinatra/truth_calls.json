@@ -1,0 +1,62 @@
+{
+ "GET /api/v1/tours": {
+  "query": {
+   "limit": 1,
+   "tag": "high"
+  }
+ },
+ "POST /api/v1/tours": {
+  "json": {
+   "title": "Lake",
+   "price": 3.5
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "PATCH /api/v1/tours/{id}": {
+  "json": {
+   "title": "Lake"
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "PUT /api/v1/tours/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "POST /api/v1/notes": {
+  "form": {
+   "text": "hi",
+   "stars": 2
+  }
+ },
+ "POST /shop/orders": {
+  "json": {
+   "guest": "Kim",
+   "maps": 2
+  },
+  "untyped": [
+   "guest",
+   "maps"
+  ]
+ },
+ "GET /staff/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "GET /feed": {
+  "headers": {
+   "accept": "application/xml"
+  }
+ }
+}

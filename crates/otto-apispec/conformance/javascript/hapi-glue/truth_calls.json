@@ -1,0 +1,8 @@
+{
+ "POST /berths": {
+  "json": {
+   "length": 9.5,
+   "name": "North"
+  }
+ }
+}

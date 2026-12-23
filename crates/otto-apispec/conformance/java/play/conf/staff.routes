@@ -1,0 +1,3 @@
+GET     /                  controllers.staff.CrewController.all()
+GET     /:name/hours       controllers.staff.CrewController.hours(name: String)
+DELETE  /:name             controllers.staff.CrewController.dismiss(name: String)

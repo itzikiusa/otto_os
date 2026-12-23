@@ -1,0 +1,57 @@
+{
+ "GET /api/v1/casks": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/casks": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "stave_no": 2,
+   "hoops": [
+    {
+     "metal": "x",
+     "width": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/casks/{path}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "stave_no": 2,
+   "hoops": [
+    {
+     "metal": "x",
+     "width": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/casks/{path}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/v1/casks/{path}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

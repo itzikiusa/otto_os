@@ -1,0 +1,42 @@
+{
+ "GET /api/boats": {
+  "query": {
+   "name": "x",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/boats": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "lock_no": 2,
+   "crew": [
+    {
+     "name": "x",
+     "hours": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /api/boats/{boatId}/name": {
+  "form": {
+   "name": "T"
+  }
+ },
+ "POST /api/boats/{boatId}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

@@ -1,0 +1,81 @@
+{
+ "GET /api/v1/bikes": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/bikes": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "wheels": [
+    {
+     "inches": 2.5,
+     "spoked": false
+    }
+   ],
+   "sold_on": "2026-01-02T03:04:05.000"
+  }
+ },
+ "PUT /api/v1/bikes/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "wheels": [
+    {
+     "inches": 2.5,
+     "spoked": false
+    }
+   ],
+   "sold_on": "2026-01-02T03:04:05.000"
+  }
+ },
+ "PATCH /api/v1/bikes/{id}/name": {
+  "json": {
+   "name": "x"
+  }
+ },
+ "POST /intake": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "wheels": [
+    {
+     "inches": 2.5,
+     "spoked": false
+    }
+   ],
+   "sold_on": "2026-01-02T03:04:05.000"
+  }
+ },
+ "POST /photos": {
+  "files": {
+   "photo": [
+    "a.png",
+    "image/png"
+   ]
+  },
+  "form": {
+   "caption": "c"
+  }
+ },
+ "GET /races/{year}/{code}": {
+  "path": {
+   "code": "abc"
+  }
+ },
+ "GET /tags/{tag}": {
+  "path": {
+   "tag": "11111111-2222-4333-8444-555555555555"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

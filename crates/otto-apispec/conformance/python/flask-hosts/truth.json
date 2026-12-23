@@ -1,0 +1,758 @@
+{
+ "framework": "Flask",
+ "version": "3.1.3",
+ "how_obtained": "app.url_map of the running application; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "host": "market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/admin/stalls",
+   "raw_path": "/admin/stalls",
+   "parameters": [],
+   "host": "admin.market.example.test",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/offers",
+   "raw_path": "/offers",
+   "parameters": [],
+   "host": "api.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "price": {
+          "type": "number"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/offers",
+   "raw_path": "/offers",
+   "parameters": [],
+   "host": "api.market.example.test",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "price": {}
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "price": {
+         "type": "number",
+         "echo": true
+        }
+       }
+      }
+     },
+     "400": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/offers/{offer_id}",
+   "raw_path": "/offers/<int:offer_id>",
+   "parameters": [
+    {
+     "name": "offer_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "host": "api.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/shops/{name}",
+   "raw_path": "/shops/<name>",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "host": "shops.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "open": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/shops/{name}/hours",
+   "raw_path": "/shops/<name>/hours",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "host": "{town}.shops.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "town": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/stand",
+   "raw_path": "/stand",
+   "parameters": [],
+   "host": "{seller}.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "seller": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "host": "market.example.test",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "market/__init__.py",
+   "line": 41
+  }
+ ],
+ "implicit": [
+  {
+   "method": "HEAD",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/admin/stalls",
+   "raw_path": "/admin/stalls",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "admin.market.example.test",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/admin/stalls",
+   "raw_path": "/admin/stalls",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "admin.market.example.test",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": true
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/offers",
+   "raw_path": "/offers",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "api.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/offers",
+   "raw_path": "/offers",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "api.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/offers/{offer_id}",
+   "raw_path": "/offers/<int:offer_id>",
+   "parameters": [
+    {
+     "name": "offer_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "host": "api.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/offers/{offer_id}",
+   "raw_path": "/offers/<int:offer_id>",
+   "parameters": [
+    {
+     "name": "offer_id",
+     "in": "path",
+     "required": true,
+     "pattern": "int",
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "kind": "implicit",
+   "host": "api.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/shops/{name}",
+   "raw_path": "/shops/<name>",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "host": "shops.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/shops/{name}",
+   "raw_path": "/shops/<name>",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "host": "shops.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/shops/{name}/hours",
+   "raw_path": "/shops/<name>/hours",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "host": "{town}.shops.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/shops/{name}/hours",
+   "raw_path": "/shops/<name>/hours",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "host": "{town}.shops.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/stand",
+   "raw_path": "/stand",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "{seller}.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/stand",
+   "raw_path": "/stand",
+   "parameters": [],
+   "kind": "implicit",
+   "host": "{seller}.market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/static/{filename}",
+   "raw_path": "/static/<path:filename>",
+   "parameters": [
+    {
+     "name": "filename",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "host": "market.example.test",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/html; charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/static/{filename}",
+   "raw_path": "/static/<path:filename>",
+   "parameters": [
+    {
+     "name": "filename",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "host": "market.example.test",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": null,
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/static/{filename}",
+   "raw_path": "/static/<path:filename>",
+   "parameters": [
+    {
+     "name": "filename",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "pattern": "path",
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "host": "market.example.test",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  }
+ ]
+}

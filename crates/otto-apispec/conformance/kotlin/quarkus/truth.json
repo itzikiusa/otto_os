@@ -1,0 +1,777 @@
+{
+ "framework": "Quarkus REST (Kotlin)",
+ "version": "4.0.2",
+ "how_obtained": "OpenAPI document (/openapi) of the running application; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/rest",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Root Resource"
+   ],
+   "summary": "Home",
+   "raw_path": "/rest",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/rest/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Root Resource"
+   ],
+   "summary": "Probe",
+   "raw_path": "/rest/probe",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/rest/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Root Resource"
+   ],
+   "summary": "Options",
+   "raw_path": "/rest/probe",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/rest/signals/{track}/{rest}",
+   "parameters": [
+    {
+     "name": "rest",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "pattern": ".+"
+     }
+    },
+    {
+     "name": "track",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/rest/signals/{track}/{rest}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/rest/wagons",
+   "parameters": [
+    {
+     "name": "kind",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "format": "int32",
+      "default": 1
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Wagon"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Wagon Resource"
+   ],
+   "summary": "List",
+   "raw_path": "/rest/wagons",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "kind",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "shed_no": {
+          "type": "integer"
+         },
+         "parts": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "kind": {
+             "type": "string"
+            },
+            "kilos": {
+             "type": "number"
+            }
+           }
+          }
+         },
+         "note": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/rest/wagons",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Wagon"
+     }
+    }
+   },
+   "responses": {
+    "401": {},
+    "403": {},
+    "400": {},
+    "201": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "SecurityScheme": {
+       "type": "http",
+       "scheme": "basic",
+       "description": "Authentication"
+      }
+     }
+    ]
+   },
+   "tags": [
+    "Wagon Resource"
+   ],
+   "summary": "Add",
+   "raw_path": "/rest/wagons",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "shed_no": {
+         "type": "integer"
+        },
+        "parts": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "type": "string"
+           },
+           "kilos": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/rest/wagons/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "401": {},
+    "403": {},
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "SecurityScheme": {
+       "type": "http",
+       "scheme": "basic",
+       "description": "Authentication"
+      }
+     }
+    ]
+   },
+   "tags": [
+    "Wagon Resource"
+   ],
+   "summary": "Scrap",
+   "raw_path": "/rest/wagons/{id}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/rest/wagons/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Wagon"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Wagon Resource"
+   ],
+   "summary": "Show",
+   "raw_path": "/rest/wagons/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "shed_no": {
+         "type": "integer"
+        },
+        "parts": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "type": "string"
+           },
+           "kilos": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/rest/wagons/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Wagon"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Wagon"
+     }
+    },
+    "400": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Wagon Resource"
+   ],
+   "summary": "Replace",
+   "raw_path": "/rest/wagons/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "shed_no": {
+         "type": "integer"
+        },
+        "parts": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "type": "string"
+           },
+           "kilos": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/rest/wagons/{id}/axles/{no}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    },
+    {
+     "name": "no",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int32"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Axle Resource"
+   ],
+   "summary": "Axle",
+   "raw_path": "/rest/wagons/{id}/axles/{no}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/rest/wagons/{id}/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "required": [
+       "name"
+      ],
+      "properties": {
+       "name": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Wagon Resource"
+   ],
+   "summary": "Rename",
+   "raw_path": "/rest/wagons/{id}/name",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "415": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/rest/wagons/{id}/photo",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "type": "object",
+      "required": [
+       "photo"
+      ],
+      "properties": {
+       "photo": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "integer",
+       "format": "int64"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Wagon Resource"
+   ],
+   "summary": "Photo",
+   "raw_path": "/rest/wagons/{id}/photo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "size": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "415": {}
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [],
+ "implicit": [],
+ "components": {
+  "Part": {
+   "type": "object",
+   "required": [
+    "kind",
+    "kilos"
+   ],
+   "properties": {
+    "kind": {
+     "type": "string"
+    },
+    "kilos": {
+     "type": "number",
+     "format": "double"
+    }
+   }
+  },
+  "Wagon": {
+   "type": "object",
+   "required": [
+    "id",
+    "name",
+    "shed_no"
+   ],
+   "properties": {
+    "id": {
+     "type": "integer",
+     "format": "int64"
+    },
+    "name": {
+     "type": "string"
+    },
+    "shed_no": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "parts": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/Part"
+     }
+    },
+    "note": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   }
+  }
+ }
+}

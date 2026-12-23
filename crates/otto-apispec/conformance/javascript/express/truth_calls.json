@@ -1,0 +1,58 @@
+{
+ "GET /api/v1/stations": {
+  "query": {
+   "limit": 1,
+   "region": "north"
+  },
+  "more": [
+   {
+    "query": {
+     "limit": 0
+    }
+   }
+  ]
+ },
+ "POST /api/v1/stations": {
+  "json": {
+   "name": "Pier",
+   "position": {
+    "lat": 1.5,
+    "lon": 2.5
+   }
+  }
+ },
+ "POST /api/v1/stations/{stationId}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "GET /api/v1/stations/{stationId}/readings": {
+  "query": {
+   "from": "a",
+   "to": "b"
+  }
+ },
+ "PATCH /api/v1/stations/{stationId}/readings/{readingId}": {
+  "json": {
+   "value": 1.5,
+   "unit": "m"
+  },
+  "untyped": [
+   "value",
+   "unit"
+  ]
+ },
+ "GET /api/v1/buoys": {
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "PUT /alerts/{alertId}": {
+  "json": {
+   "note": "high"
+  }
+ }
+}

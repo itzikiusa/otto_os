@@ -1,0 +1,856 @@
+{
+ "framework": "oat++",
+ "version": "1.3.1",
+ "how_obtained": "what the router prints about itself plus the document of oatpp-swagger; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "home",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/mills",
+   "parameters": [
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "minimum": -2147483648,
+      "maximum": 2147483647
+     }
+    },
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/MillDto"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "listMills",
+   "tags": [
+    "mills"
+   ],
+   "summary": "All mills",
+   "raw_path": "/api/v1/mills",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "name",
+      "in": "query"
+     },
+     {
+      "name": "X-Trace-Id",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "stone_no": {
+          "type": "integer"
+         },
+         "sails": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "cloth": {
+             "type": "string"
+            },
+            "area": {
+             "type": "number"
+            }
+           }
+          }
+         },
+         "note": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/mills",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/MillDto"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/MillDto"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "addMill",
+   "raw_path": "/api/v1/mills",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "stone_no": {
+         "type": "integer"
+        },
+        "sails": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "cloth": {
+            "type": "string"
+           },
+           "area": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "500": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/mills/{mill-id}",
+   "parameters": [
+    {
+     "name": "mill-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "removeMill",
+   "raw_path": "/api/v1/mills/{mill-id}",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/mills/{mill-id}",
+   "parameters": [
+    {
+     "name": "mill-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/ErrorDto"
+     }
+    },
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/MillDto"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "showMill",
+   "raw_path": "/api/v1/mills/{mill-id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "stone_no": {
+         "type": "integer"
+        },
+        "sails": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "cloth": {
+            "type": "string"
+           },
+           "area": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "integer"
+        },
+        "text": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/mills/{mill-id}",
+   "parameters": [
+    {
+     "name": "mill-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/MillDto"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "replaceMill",
+   "raw_path": "/api/v1/mills/{mill-id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "stone_no": {
+         "type": "integer"
+        },
+        "sails": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "cloth": {
+            "type": "string"
+           },
+           "area": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "500": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/mills/{mill-id}/name",
+   "parameters": [
+    {
+     "name": "mill-id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "type": "string"
+     }
+    }
+   },
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "renameMill",
+   "raw_path": "/api/v1/mills/{mill-id}/name",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PURGE",
+   "path": "/cache",
+   "raw_path": "/cache",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/files/{path}",
+   "raw_path": "/files/*",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "probe",
+   "raw_path": "/probe",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/roads/{from}/to/{to}",
+   "parameters": [
+    {
+     "name": "from",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "to",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "roads",
+   "raw_path": "/roads/{from}/to/{to}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/roads/{from}/to/{to}",
+   "raw_path": "/roads/{from}/to/{to}",
+   "parameters": [
+    {
+     "name": "from",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "to",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/sides/east",
+   "raw_path": "/sides/east",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/sides/west",
+   "raw_path": "/sides/west",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/staff/people/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer_auth": {
+       "type": "http",
+       "description": "Default Bearer/Token Authorization",
+       "scheme": "bearer",
+       "bearerFormat": "opaque"
+      }
+     }
+    ]
+   },
+   "operationId": "dismiss",
+   "raw_path": "/staff/people/{name}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/staff/rota",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer_auth": {
+       "type": "http",
+       "description": "Default Bearer/Token Authorization",
+       "scheme": "bearer",
+       "bearerFormat": "opaque"
+      }
+     }
+    ]
+   },
+   "operationId": "rota",
+   "raw_path": "/staff/rota",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "src/app.cc",
+   "line": 44
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/api-docs/oas-3.0.0.json",
+   "raw_path": "/api-docs/oas-3.0.0.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/swagger/ui",
+   "raw_path": "/swagger/ui",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/swagger/{filename}",
+   "raw_path": "/swagger/{filename}",
+   "parameters": [
+    {
+     "name": "filename",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 500,
+   "status_with_login": 500,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ],
+ "components": {
+  "SailDto": {
+   "type": "object",
+   "properties": {
+    "cloth": {
+     "type": "string"
+    },
+    "area": {
+     "type": "number",
+     "format": "double"
+    }
+   },
+   "required": []
+  },
+  "MillDto": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "format": "int64",
+     "description": "number of the mill"
+    },
+    "name": {
+     "type": "string"
+    },
+    "stone_no": {
+     "type": "integer",
+     "minimum": -2147483648,
+     "maximum": 2147483647
+    },
+    "sails": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/SailDto"
+     }
+    },
+    "note": {
+     "type": "string"
+    }
+   },
+   "required": []
+  },
+  "ErrorDto": {
+   "type": "object",
+   "properties": {
+    "code": {
+     "type": "integer",
+     "minimum": -2147483648,
+     "maximum": 2147483647
+    },
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": []
+  }
+ }
+}

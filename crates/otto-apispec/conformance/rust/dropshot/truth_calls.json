@@ -1,0 +1,49 @@
+{
+ "GET /sheds": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /sheds": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "lot_no": 2,
+   "beams": [
+    {
+     "wood": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /sheds/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "lot_no": 2,
+   "beams": [
+    {
+     "wood": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /sheds/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /sheds/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ }
+}

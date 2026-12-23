@@ -1,0 +1,3 @@
+fastapi==0.168.4
+python-multipart==0.0.37
+httpx==0.29.0

@@ -1,0 +1,14 @@
+parameters:
+    app.kinds: 'herb|flower'
+
+services:
+    _defaults:
+        autowire: true
+        autoconfigure: true
+
+    App\:
+        resource: '../src/'
+        exclude:
+            - '../src/Club/'
+            - '../src/Offer/'
+            - '../src/Kernel.php'

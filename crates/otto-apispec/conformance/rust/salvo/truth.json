@@ -1,0 +1,1265 @@
+{
+ "framework": "Salvo",
+ "version": "1.3.0",
+ "how_obtained": "the route tree that the running router prints through Debug, plus its own OpenAPI document; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/beds",
+   "parameters": [
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+     }
+    },
+    {
+     "name": "name",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "trace",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/herbarium.beds.Bed"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "herbarium.beds.list",
+   "raw_path": "/api/beds",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "name",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "row_no": {
+          "type": "integer"
+         },
+         "herbs": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "kind": {
+             "type": "string"
+            },
+            "grams": {
+             "type": "number"
+            }
+           }
+          }
+         },
+         "note": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/beds",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/herbarium.beds.Bed"
+     }
+    }
+   },
+   "responses": {
+    "default": {},
+    "201": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "herbarium.beds.add",
+   "raw_path": "/api/beds",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "row_no": {
+         "type": "integer"
+        },
+        "herbs": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "type": "string"
+           },
+           "grams": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "object",
+         "properties": {
+          "code": {
+           "type": "integer"
+          },
+          "name": {
+           "type": "string"
+          },
+          "brief": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/beds/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "default": {},
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "herbarium.beds.remove",
+   "raw_path": "/api/beds/{id}",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/beds/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/herbarium.beds.Bed"
+     }
+    },
+    "400": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "401": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "402": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "403": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "405": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "406": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "407": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "408": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "409": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "410": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "411": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "412": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "413": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "414": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "415": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "416": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "417": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "418": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "421": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "422": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "423": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "424": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "426": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "428": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "429": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "431": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "451": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "500": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "501": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "502": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "503": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "504": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "505": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "506": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "507": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "508": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "510": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    },
+    "511": {
+     "application/json": {
+      "$ref": "#/components/schemas/salvo_core.http.errors.status_error.StatusError"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "herbarium.beds.show",
+   "raw_path": "/api/beds/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "row_no": {
+         "type": "integer"
+        },
+        "herbs": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "type": "string"
+           },
+           "grams": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "object",
+         "properties": {
+          "code": {
+           "type": "integer"
+          },
+          "name": {
+           "type": "string"
+          },
+          "brief": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/beds/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/herbarium.beds.Bed"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/herbarium.beds.Bed"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "herbarium.beds.replace",
+   "raw_path": "/api/beds/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "row_no": {
+         "type": "integer"
+        },
+        "herbs": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "kind": {
+            "type": "string"
+           },
+           "grams": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "object",
+         "properties": {
+          "code": {
+           "type": "integer"
+          },
+          "name": {
+           "type": "string"
+          },
+          "brief": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/beds/{id}/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "$ref": "#/components/schemas/herbarium.beds.Rename"
+     },
+     "application/x-www-form-urlencoded": {
+      "$ref": "#/components/schemas/herbarium.beds.Rename"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/herbarium.beds.Rename"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "herbarium.beds.rename",
+   "raw_path": "/api/beds/{id}/name",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "object",
+         "properties": {
+          "code": {
+           "type": "integer"
+          },
+          "name": {
+           "type": "string"
+          },
+          "brief": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/beds/{id}/photo",
+   "raw_path": "/api/beds/{id}/photo",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "photo": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "size": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "object",
+         "properties": {
+          "code": {
+           "type": "integer"
+          },
+          "name": {
+           "type": "string"
+          },
+          "brief": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/api/ping",
+   "raw_path": "/api/ping",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/assets/{path}",
+   "raw_path": "/assets/{path...}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/files/{path}",
+   "raw_path": "/files/{path...}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/gates/east",
+   "raw_path": "/gates/east",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/gates/west",
+   "raw_path": "/gates/west",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/guarded",
+   "raw_path": "/guarded",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/plots/{row}/{side}",
+   "raw_path": "/plots/{row}/{side}",
+   "parameters": [
+    {
+     "name": "row",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "side",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "row": {
+         "type": "integer"
+        },
+        "side": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "object",
+         "properties": {
+          "code": {
+           "type": "integer"
+          },
+          "name": {
+           "type": "string"
+          },
+          "brief": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/staff/rota",
+   "raw_path": "/staff/rota",
+   "parameters": [],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/staff/{name}",
+   "raw_path": "/staff/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": null,
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "src/lib.rs",
+   "line": 23
+  }
+ ],
+ "implicit": [
+  {
+   "method": "ANY",
+   "path": "/openapi.json",
+   "raw_path": "/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {
+  "herbarium.beds.Bed": {
+   "type": "object",
+   "required": [
+    "id",
+    "name",
+    "row_no"
+   ],
+   "properties": {
+    "herbs": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/herbarium.beds.Herb"
+     }
+    },
+    "id": {
+     "type": "integer",
+     "format": "uint64",
+     "minimum": 0
+    },
+    "name": {
+     "type": "string"
+    },
+    "note": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "row_no": {
+     "type": "integer",
+     "format": "uint32",
+     "minimum": 0
+    }
+   }
+  },
+  "herbarium.beds.Herb": {
+   "type": "object",
+   "required": [
+    "kind",
+    "grams"
+   ],
+   "properties": {
+    "grams": {
+     "type": "number",
+     "format": "double"
+    },
+    "kind": {
+     "type": "string"
+    }
+   }
+  },
+  "herbarium.beds.Rename": {
+   "type": "object",
+   "required": [
+    "name"
+   ],
+   "properties": {
+    "name": {
+     "type": "string"
+    }
+   }
+  },
+  "salvo_core.http.errors.status_error.StatusError": {
+   "type": "object",
+   "required": [
+    "error"
+   ],
+   "properties": {
+    "error": {
+     "type": "object",
+     "required": [
+      "code",
+      "name",
+      "brief"
+     ],
+     "properties": {
+      "brief": {
+       "type": "string"
+      },
+      "cause": {
+       "type": "string"
+      },
+      "code": {
+       "type": "integer",
+       "format": "uint16",
+       "minimum": 0
+      },
+      "detail": {
+       "type": "string"
+      },
+      "name": {
+       "type": "string"
+      }
+     }
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,66 @@
+{
+ "GET /cinema/api/films": {
+  "query": {
+   "kind": "x",
+   "page": 2
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /cinema/api/films": {
+  "json": {
+   "id": 1,
+   "title": "Bo",
+   "run_minutes": 2,
+   "shows": [
+    {
+     "hall": "x",
+     "price": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /cinema/api/films/{filmId}": {
+  "json": {
+   "id": 1,
+   "title": "Bo",
+   "run_minutes": 2,
+   "shows": [
+    {
+     "hall": "x",
+     "price": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /cinema/api/films/{filmId}/title": {
+  "form": {
+   "title": "T"
+  }
+ },
+ "POST /cinema/api/films/{filmId}/poster": {
+  "files": {
+   "poster": "a.png"
+  }
+ },
+ "GET /cinema/tickets": {
+  "query": {
+   "limit": 2
+  }
+ },
+ "POST /cinema/tickets": {
+  "json": {
+   "seat": "a",
+   "price": 2.5
+  }
+ },
+ "GET /cinema/assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

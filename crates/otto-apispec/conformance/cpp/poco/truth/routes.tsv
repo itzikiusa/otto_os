@@ -1,0 +1,10 @@
+GET	/
+GET	/api/v1/tins
+POST	/api/v1/tins
+GET	/api/v1/tins/{}
+PUT	/api/v1/tins/{}
+DELETE	/api/v1/tins/{}
+GET	/staff/rota
+GET	/status
+HEAD	/status
+POST	/from-env/hook

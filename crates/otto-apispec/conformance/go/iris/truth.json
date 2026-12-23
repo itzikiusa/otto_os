@@ -1,0 +1,1024 @@
+{
+ "framework": "Iris",
+ "version": "v12.2.12",
+ "how_obtained": "Application.GetRoutes() after Build; every route called without and with a login",
+ "verified_by_running": true,
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/html",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/html": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/staff/rota",
+   "raw_path": "/api/staff/rota",
+   "parameters": [],
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/tents",
+   "raw_path": "/api/tents",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "colour",
+      "in": "query"
+     },
+     {
+      "name": "beds",
+      "in": "query"
+     },
+     {
+      "name": "page",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "colour": {
+          "type": "string"
+         },
+         "beds": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/tents",
+   "raw_path": "/api/tents",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "colour": {
+        "type": "string"
+       },
+       "beds": {
+        "type": "integer"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "colour": {
+         "type": "string"
+        },
+        "beds": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/problem+json": {
+       "type": "object",
+       "properties": {
+        "status": {
+         "type": "integer"
+        },
+        "title": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/tents/{tentID}",
+   "raw_path": "/api/tents/{tentID:int}",
+   "parameters": [
+    {
+     "name": "tentID",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/tents/{tentID}",
+   "raw_path": "/api/tents/{tentID:int}",
+   "parameters": [
+    {
+     "name": "tentID",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "colour": {
+         "type": "string"
+        },
+        "beds": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "404": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/api/tents/{tentID}",
+   "raw_path": "/api/tents/{tentID:int}",
+   "parameters": [
+    {
+     "name": "tentID",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": true,
+    "challenge": "Bearer"
+   },
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "properties": {
+       "colour": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "colour": {
+         "type": "string"
+        },
+        "beds": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/archive/{rest}",
+   "raw_path": "/archive/{rest:path}",
+   "parameters": [
+    {
+     "name": "rest",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/bookings",
+   "raw_path": "/bookings",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "guest": {
+          "type": "string"
+         },
+         "nights": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/bookings",
+   "raw_path": "/bookings",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "guest": {
+        "type": "string"
+       },
+       "nights": {
+        "type": "integer"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "guest": {
+         "type": "string"
+        },
+        "nights": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "400": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/bookings/calendar/{month}",
+   "raw_path": "/bookings/calendar/{month:string}",
+   "parameters": [
+    {
+     "name": "month",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/bookings/open/places",
+   "raw_path": "/bookings/open/places",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/bookings/{param1}",
+   "raw_path": "/bookings/{param1:int64}",
+   "parameters": [
+    {
+     "name": "param1",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/bookings/{param1}",
+   "raw_path": "/bookings/{param1:int64}",
+   "parameters": [
+    {
+     "name": "param1",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "guest": {
+         "type": "string"
+        },
+        "nights": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PUT",
+   "path": "/bookings/{param1}/nights/{param2}",
+   "raw_path": "/bookings/{param1:int64}/nights/{param2:int}",
+   "parameters": [
+    {
+     "name": "param1",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "param2",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/campfire",
+   "raw_path": "/campfire",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/campfire",
+   "raw_path": "/campfire",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/echo",
+   "raw_path": "/echo",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/files/{name}",
+   "raw_path": "/files/{name:file}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/fire",
+   "raw_path": "/fire",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/fire",
+   "raw_path": "/fire",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/guests/{guestID}",
+   "raw_path": "/guests/{guestID:uint64 min(1)}",
+   "parameters": [
+    {
+     "name": "guestID",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {},
+     "404": {
+      "text/plain": {}
+     }
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/maps/{file}",
+   "raw_path": "/maps/{file:path}",
+   "kind": "static",
+   "parameters": [
+    {
+     "name": "file",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/probe",
+   "raw_path": "/probe",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/seasons/{year}/{name}",
+   "raw_path": "/seasons/{year:int range(1990,2090) else 400}/{name:string regexp(^[a-z]+$)}",
+   "parameters": [
+    {
+     "name": "year",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    },
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {},
+     "400": {
+      "text/plain": {}
+     },
+     "404": {
+      "text/plain": {}
+     }
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/status",
+   "raw_path": "/status",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "open": {
+         "type": "boolean"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "TRACE",
+   "path": "/trace",
+   "raw_path": "/trace",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "content_type": "",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook",
+   "raw_path": "/from-env/hook",
+   "parameters": [],
+   "auth": {
+    "required": false
+   },
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "204": "unknown"
+   },
+   "file": "web/web.go",
+   "line": 48
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/maps",
+   "raw_path": "/maps",
+   "kind": "implicit",
+   "parameters": [],
+   "auth": "unknown",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/maps",
+   "raw_path": "/maps",
+   "kind": "implicit",
+   "parameters": [],
+   "auth": "unknown",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  },
+  {
+   "method": "HEAD",
+   "path": "/maps/{file}",
+   "raw_path": "/maps/{file:path}",
+   "kind": "implicit",
+   "parameters": [
+    {
+     "name": "file",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "schema": "unknown"
+    }
+   ],
+   "auth": "unknown",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ]
+}

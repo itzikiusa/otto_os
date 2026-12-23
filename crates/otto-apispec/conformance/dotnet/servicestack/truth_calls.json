@@ -1,0 +1,51 @@
+{
+ "GET /wines": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /wines": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "barrels": 2,
+   "vines": [
+    {
+     "kind": "x",
+     "litres": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /wines/{Id}": {
+  "json": {
+   "name": "x",
+   "barrels": 2
+  }
+ },
+ "PATCH /wines/{Id}": {
+  "json": {
+   "name": "x",
+   "barrels": 2
+  }
+ },
+ "POST /wines/{Id}/label": {
+  "files": {
+   "label": "a.png"
+  }
+ },
+ "GET /wines/named/{Name}": {
+  "query": {
+   "page": 2
+  }
+ },
+ "POST /harvest": {
+  "json": {
+   "year": 2020
+  }
+ }
+}

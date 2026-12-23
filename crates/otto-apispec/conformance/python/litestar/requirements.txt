@@ -1,0 +1,5 @@
+litestar==2.25.0
+msgspec
+pydantic==2.*
+uvicorn==0.58.0
+python-multipart==0.0.37

@@ -1,0 +1,24 @@
+{
+ "GET /Plays": {
+  "query": {
+   "Title": "x",
+   "page": 3
+  }
+ },
+ "POST /Plays/Edit/{id}": {
+  "form": {
+   "title": "x"
+  }
+ },
+ "POST /write-to-us": {
+  "form": {
+   "Message.Name": "x",
+   "Message.Seats": 2
+  }
+ },
+ "POST /Plays/Edit/{id}/{handler}": {
+  "form": {
+   "title": "x"
+  }
+ }
+}

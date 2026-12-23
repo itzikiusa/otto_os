@@ -1,0 +1,50 @@
+{
+ "GET /api/v1/tools": {
+  "query": {
+   "tag": "cut",
+   "page": 2,
+   "sort": "name"
+  },
+  "headers": {}
+ },
+ "POST /api/v1/tools": {
+  "json": {
+   "id": 1,
+   "name": "saw",
+   "weight": 1.5,
+   "tags": [
+    "wood"
+   ]
+  }
+ },
+ "PUT /api/v1/tools/{id}": {
+  "json": {
+   "name": "axe"
+  },
+  "more": [
+   {
+    "form": {
+     "name": "axe"
+    }
+   }
+  ]
+ },
+ "GET /api/v1/members/me": {
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/members/me/avatar": {
+  "files": {
+   "avatar": "me.png"
+  },
+  "form": {
+   "note": "smile"
+  }
+ },
+ "GET /pictures/{path}": {
+  "path": {
+   "path": "robots.txt"
+  }
+ }
+}

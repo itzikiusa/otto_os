@@ -1,0 +1,66 @@
+{
+ "GET /apiary/v1/hives": {
+  "query": {
+   "page": 2,
+   "q": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /apiary/v1/hives": {
+  "json": {
+   "id": 1,
+   "name": "north",
+   "frame_count": 10,
+   "kilos": 2.5,
+   "queens": [
+    {
+     "colour": "red",
+     "marked": true
+    }
+   ]
+  }
+ },
+ "PUT /apiary/v1/hives/{id}": {
+  "json": {
+   "id": 1,
+   "name": "north",
+   "frame_count": 10,
+   "kilos": 2.5,
+   "queens": [
+    {
+     "colour": "red",
+     "marked": true
+    }
+   ]
+  }
+ },
+ "PATCH /apiary/v1/hives/{id}/name": {
+  "json": {
+   "name": "south"
+  }
+ },
+ "GET /apiary/v1/hives/search": {
+  "query": {
+   "name": "n",
+   "max": 3
+  }
+ },
+ "POST /apiary/v1/hives/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "n"
+  }
+ },
+ "GET /apiary/labels/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

@@ -1,0 +1,138 @@
+{
+ "GET /api/v1/boats": {
+  "query": {
+   "limit": 1,
+   "tag": "row"
+  }
+ },
+ "POST /api/v1/boats": {
+  "json": {
+   "boat": {
+    "title": "Heron",
+    "price": 3.5,
+    "tags": [
+     "sail"
+    ],
+    "origin": {
+     "country": "NO",
+     "year": 2024
+    }
+   }
+  }
+ },
+ "PUT /api/v1/boats/{id}": {
+  "json": {
+   "boat": {
+    "title": "Heron",
+    "price": 3.5
+   }
+  }
+ },
+ "PATCH /api/v1/boats/{id}": {
+  "json": {
+   "boat": {
+    "title": "Heron",
+    "price": 3.5
+   }
+  }
+ },
+ "PUT /api/v1/boats/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "POST /api/v1/boats/{boat_id}/comments": {
+  "json": {
+   "text": "hi"
+  }
+ },
+ "POST /api/v1/orders": {
+  "form": {
+   "guest": "Kim",
+   "seats": 2
+  },
+  "untyped": [
+   "guest"
+  ]
+ },
+ "PUT /profile": {
+  "json": {
+   "profile": {
+    "name": "Kim"
+   }
+  }
+ },
+ "PATCH /profile": {
+  "json": {
+   "profile": {
+    "name": "Kim"
+   }
+  }
+ },
+ "PATCH /canvas/{id}": {
+  "form": {
+   "colour": "red"
+  },
+  "untyped": [
+   "colour"
+  ]
+ },
+ "PUT /canvas/{id}": {
+  "form": {
+   "colour": "red"
+  },
+  "untyped": [
+   "colour"
+  ]
+ },
+ "POST /club/comments": {
+  "form": {
+   "text": "hi"
+  },
+  "untyped": [
+   "text"
+  ]
+ },
+ "GET /search": {
+  "query": {
+   "q": "oar",
+   "page": 2
+  }
+ },
+ "GET /news/{year}": {
+  "path": {
+   "year": "2026"
+  }
+ },
+ "GET /news/{year}/{month}": {
+  "path": {
+   "year": "2026"
+  }
+ },
+ "GET /parts/{code}": {
+  "path": {
+   "code": "A123"
+  }
+ },
+ "GET /staff/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "GET /charts/{name}.{format}": {
+  "path": {
+   "format": "json"
+  }
+ },
+ "GET /vhf_channels": {
+  "query": {
+   "name": "port"
+  }
+ }
+}

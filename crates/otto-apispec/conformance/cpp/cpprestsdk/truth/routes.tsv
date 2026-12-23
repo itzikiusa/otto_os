@@ -1,0 +1,16 @@
+GET	/
+GET	/api/v1/stamps
+POST	/api/v1/stamps
+GET	/api/v1/stamps/{}
+PUT	/api/v1/stamps/{}
+DELETE	/api/v1/stamps/{}
+PATCH	/api/v1/label
+GET	/api/v1/stamps/search
+ANY	/ping
+PURGE	/cache
+OPTIONS	/probe
+HEAD	/probe
+GET	/staff/rota
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook

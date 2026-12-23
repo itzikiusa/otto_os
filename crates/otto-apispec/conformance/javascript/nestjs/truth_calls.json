@@ -1,0 +1,71 @@
+{
+ "GET /api/v1/ships": {
+  "query": {
+   "kind": "ferry",
+   "page": 2,
+   "sort": "name"
+  }
+ },
+ "POST /api/v1/ships": {
+  "json": {
+   "name": "Aurora",
+   "kind": "ferry",
+   "dimensions": {
+    "length": 90,
+    "beam": 12
+   },
+   "flags": [
+    "no"
+   ]
+  }
+ },
+ "PUT /api/v1/ships/{shipId}": {
+  "json": {
+   "name": "Aurora",
+   "kind": "ferry",
+   "dimensions": {
+    "length": 90,
+    "beam": 12
+   },
+   "flags": [
+    "no"
+   ]
+  }
+ },
+ "PATCH /api/v1/ships/{shipId}": {
+  "json": {
+   "name": "Aurora",
+   "kind": "ferry",
+   "dimensions": {
+    "length": 90,
+    "beam": 12
+   },
+   "flags": [
+    "no"
+   ]
+  }
+ },
+ "PATCH /api/v1/ships/{shipId}/name": {
+  "json": {
+   "name": "Odin"
+  },
+  "headers": {
+   "x-reason": "old"
+  }
+ },
+ "POST /api/v1/ships/{shipId}/papers": {
+  "files": {
+   "paper": "p.pdf"
+  }
+ },
+ "GET /api/v1/ships/search": {
+  "query": {
+   "q": "au"
+  }
+ },
+ "GET /api/v1/ships/find": {
+  "query": {
+   "q": "au"
+  }
+ }
+}

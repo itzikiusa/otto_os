@@ -1,0 +1,51 @@
+{
+ "GET /api/v1/harvests": {
+  "query": {
+   "from": "may",
+   "limit": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/harvests": {
+  "json": {
+   "grams": 120,
+   "note": "mild"
+  }
+ },
+ "PUT /api/v1/harvests/{harvestId}": {
+  "json": {
+   "grams": 120,
+   "note": "mild"
+  }
+ },
+ "PATCH /api/v1/harvests/{harvestId}/note": {
+  "form": {
+   "note": "dark"
+  }
+ },
+ "POST /api/v1/harvests/{harvestId}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /hives": {
+  "query": {
+   "sort": "old"
+  }
+ },
+ "GET /reports": {
+  "headers": {
+   "X-Kind": "short"
+  }
+ },
+ "GET /reports/yearly": {
+  "query": {
+   "year": 2026
+  }
+ }
+}

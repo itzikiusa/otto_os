@@ -1,0 +1,80 @@
+{
+ "GET /v2/records": {
+  "query": {
+   "page": 2,
+   "q": "x"
+  }
+ },
+ "POST /v2/records": {
+  "json": {
+   "Id": 1,
+   "Name": "Bo",
+   "shelf_no": 2,
+   "Tags": [
+    {
+     "Label": "x",
+     "Weight": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /v2/records/{id}": {
+  "json": {
+   "Id": 1,
+   "Name": "Bo",
+   "shelf_no": 2,
+   "Tags": [
+    {
+     "Label": "x",
+     "Weight": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /v2/records/{id}/name": {
+  "json": {
+   "Name": "x"
+  }
+ },
+ "PATCH /v2/rename/{id}": {
+  "json": {
+   "Name": "x"
+  }
+ },
+ "POST /v2/records/{id}/scan": {
+  "files": {
+   "scan": "a.png"
+  }
+ },
+ "GET /v2/records/years/{year}": {
+  "path": {
+   "year": "2001"
+  }
+ },
+ "GET /v2/records/years/{year}/{month}": {
+  "path": {
+   "year": "2001",
+   "month": "2"
+  }
+ },
+ "POST /api/Boxes": {
+  "json": "x"
+ },
+ "PUT /api/Boxes/{id}": {
+  "json": "x"
+ },
+ "POST /rpc/Boxes/Post": {
+  "json": "x"
+ },
+ "PUT /rpc/Boxes/PutBox": {
+  "json": "x",
+  "query": {
+   "id": 2
+  }
+ },
+ "DELETE /rpc/Boxes/Delete": {
+  "query": {
+   "id": 2
+  }
+ }
+}

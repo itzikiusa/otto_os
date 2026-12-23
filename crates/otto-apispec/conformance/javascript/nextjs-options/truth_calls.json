@@ -1,0 +1,17 @@
+{
+ "GET /api/clients/": {
+  "query": {
+   "page": 2
+  }
+ },
+ "POST /api/clients/": {
+  "json": {
+   "name": "Schulz",
+   "open": true
+  },
+  "untyped": [
+   "name",
+   "open"
+  ]
+ }
+}

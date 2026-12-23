@@ -1,0 +1,2167 @@
+{
+ "framework": "ASP.NET Core controllers",
+ "version": "10.0.0",
+ "how_obtained": "EndpointDataSource of the running application plus its own OpenAPI document; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "ANY",
+   "path": "/Home/Index",
+   "raw_path": "/Home/Index/{id?}",
+   "parameters": [],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/Home/Index/{id}",
+   "raw_path": "/Home/Index/{id?}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/Home/Subscribe",
+   "raw_path": "/Home/Subscribe/{id?}",
+   "parameters": [],
+   "optional": true,
+   "status_without_login": 302,
+   "status_with_login": 302,
+   "content_type": "",
+   "observed": {
+    "request": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "properties": {}
+     }
+    },
+    "responses": {
+     "302": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "302": "unknown"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/Home/Subscribe/{id}",
+   "raw_path": "/Home/Subscribe/{id?}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 302,
+   "status_with_login": 302,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "302": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "302": "unknown"
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/Home/about-us",
+   "raw_path": "/Home/about-us/{id?}",
+   "parameters": [],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/Home/about-us/{id}",
+   "raw_path": "/Home/about-us/{id?}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/Shop/Board/Index",
+   "raw_path": "/Shop/Board/Index/{id?}",
+   "parameters": [],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/Shop/Board/Index/{id}",
+   "raw_path": "/Shop/Board/Index/{id?}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/trees",
+   "parameters": [
+    {
+     "name": "fruit",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "$ref": "#/components/schemas/Fruit"
+     }
+    },
+    {
+     "name": "per-page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32",
+      "default": 20
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/PagedOfTree"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "items": {
+         "type": "array",
+         "items": {}
+        },
+        "total": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/trees",
+   "parameters": [
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/trees",
+   "parameters": [
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/TreeDraft"
+     },
+     "text/json": {
+      "$ref": "#/components/schemas/TreeDraft"
+     },
+     "application/*+json": {
+      "$ref": "#/components/schemas/TreeDraft"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/Tree"
+     }
+    },
+    "400": {
+     "application/json": {
+      "$ref": "#/components/schemas/ValidationProblemDetails"
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "fruit": {
+         "type": "string"
+        },
+        "heightCm": {
+         "nullable": true
+        },
+        "plantedOn": {
+         "type": "string"
+        },
+        "row_no": {
+         "type": "integer"
+        },
+        "harvests": {
+         "type": "array",
+         "items": {}
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "$": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "draft": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "traceId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/trees/count",
+   "raw_path": "/api/trees/count/{fruit?}",
+   "parameters": [],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "integer"
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/trees/count",
+   "raw_path": "/api/trees/count/{fruit?}",
+   "parameters": [],
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "integer"
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/trees/count/{fruit}",
+   "parameters": [
+    {
+     "name": "fruit",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/count/{fruit?}",
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "integer"
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/trees/count/{fruit}",
+   "parameters": [
+    {
+     "name": "fruit",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/count/{fruit?}",
+   "optional": true,
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "integer"
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/trees/files/{path}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/files/{**path}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/trees/find",
+   "parameters": [
+    {
+     "name": "Text",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "MinRow",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Tree"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/find",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/trees/search",
+   "parameters": [
+    {
+     "name": "Text",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "MinRow",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": [
+       "integer",
+       "string"
+      ],
+      "format": "int32"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Tree"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/search",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/trees/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/{id}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {},
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "traceId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/trees/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "404": {
+     "application/json": {
+      "$ref": "#/components/schemas/ProblemDetails"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "GetTree",
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/{id:guid}",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "404": {}
+    }
+   },
+   "other_parameters": "declared",
+   "success_body": {
+    "application/json": {
+     "$ref": "#/components/schemas/Tree"
+    }
+   }
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/trees/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {},
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/trees/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Tree"
+     },
+     "text/json": {
+      "$ref": "#/components/schemas/Tree"
+     },
+     "application/*+json": {
+      "$ref": "#/components/schemas/Tree"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {}
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "fruit": {
+         "type": "string"
+        },
+        "heightCm": {
+         "type": "number"
+        },
+        "plantedOn": {
+         "type": "string"
+        },
+        "row_no": {
+         "type": "integer"
+        },
+        "harvests": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "at": {
+            "type": "string"
+           },
+           "kilos": {
+            "type": "number"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "$": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "tree": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "id": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "traceId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/trees/{id}/photo",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "type": "object",
+      "allOf": [
+       {
+        "type": "object",
+        "properties": {
+         "photo": {
+          "$ref": "#/components/schemas/IFormFile"
+         }
+        }
+       },
+       {
+        "type": "object",
+        "properties": {
+         "caption": {
+          "type": "string"
+         }
+        }
+       }
+      ]
+     }
+    }
+   },
+   "responses": {
+    "201": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/{id}/photo",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "201": {},
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "traceId": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "415": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/trees/{id}/row",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string",
+      "format": "uuid"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "properties": {
+       "row": {
+        "pattern": "^-?(?:0|[1-9]\\d*)$",
+        "type": [
+         "integer",
+         "string"
+        ],
+        "format": "int32"
+       }
+      }
+     }
+    }
+   },
+   "responses": {
+    "202": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/api/trees/{id}/row",
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "202": {},
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "id": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "traceId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v{version}/orders",
+   "parameters": [
+    {
+     "name": "version",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Order"
+      }
+     },
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Order"
+      }
+     },
+     "text/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Order"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "Orders"
+   ],
+   "raw_path": "/api/v{version:apiVersion}/orders",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v{version}/orders",
+   "raw_path": "/api/v{version:apiVersion}/orders",
+   "parameters": [
+    {
+     "name": "version",
+     "in": "path",
+     "required": true,
+     "pattern": "apiVersion",
+     "schema": "unknown"
+    }
+   ],
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "auth": {
+    "required": true
+   },
+   "observed": {
+    "request": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "customer": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "customer": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/problem+json": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "errors": {
+         "type": "object",
+         "properties": {
+          "$": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "order": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         }
+        },
+        "traceId": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/v{version}/orders/open",
+   "parameters": [
+    {
+     "name": "version",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Order"
+      }
+     },
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Order"
+      }
+     },
+     "text/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Order"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Orders"
+   ],
+   "raw_path": "/api/v{version:apiVersion}/orders/open",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {}
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v{version}/orders/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int64"
+     }
+    },
+    {
+     "name": "version",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": "unknown",
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "tags": [
+    "Orders"
+   ],
+   "raw_path": "/api/v{version:apiVersion}/orders/{id:long}",
+   "status_without_login": 401,
+   "status_with_login": 404,
+   "content_type": "application/problem+json",
+   "observed": {
+    "responses": {
+     "404": {
+      "application/problem+json": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "status": {
+         "type": "integer"
+        },
+        "traceId": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared",
+   "success_body": {
+    "text/plain": {
+     "$ref": "#/components/schemas/Order"
+    },
+    "application/json": {
+     "$ref": "#/components/schemas/Order"
+    },
+    "text/json": {
+     "$ref": "#/components/schemas/Order"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/care",
+   "raw_path": "/care",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "inDays": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/care/care/pruning",
+   "raw_path": "/care/care/pruning",
+   "parameters": [],
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "202": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "202": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/status/{code}",
+   "parameters": [
+    {
+     "name": "code",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "minimum": 100,
+      "pattern": "^-?(?:0|[1-9]\\d*)$",
+      "type": "integer",
+      "format": "int32"
+     }
+    },
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/status/{code:int:min(100)}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "200": {},
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/tree-care/next-visit",
+   "raw_path": "/tree-care/next-visit",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "inDays": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/tree-care/prune/care/pruning",
+   "raw_path": "/tree-care/prune/care/pruning",
+   "parameters": [],
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "202": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "202": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/tree-of-the-day",
+   "parameters": [
+    {
+     "name": "api-version",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Tree"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Trees"
+   ],
+   "raw_path": "/tree-of-the-day",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "fruit": {
+         "type": "string"
+        },
+        "heightCm": {
+         "nullable": true
+        },
+        "plantedOn": {
+         "type": "string"
+        },
+        "row_no": {
+         "type": "integer"
+        },
+        "harvests": {
+         "type": "array",
+         "items": {}
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [],
+ "implicit": [
+  {
+   "method": "ANY",
+   "path": "/",
+   "raw_path": "/",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/Home",
+   "raw_path": "/Home",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "ANY",
+   "path": "/Shop/Board",
+   "raw_path": "/Shop/Board",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain; charset=utf-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/openapi/{documentName}.json",
+   "raw_path": "/openapi/{documentName}.json",
+   "parameters": [
+    {
+     "name": "documentName",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "implicit",
+   "status_without_login": 404,
+   "status_with_login": 404,
+   "content_type": "text/plain;charset=utf-8",
+   "auth": "unknown",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": "unknown"
+  }
+ ],
+ "components": {
+  "Fruit": {
+   "enum": [
+    "Apple",
+    "Pear",
+    "Plum"
+   ],
+   "type": "string"
+  },
+  "Harvest": {
+   "required": [
+    "at",
+    "kilos"
+   ],
+   "type": "object",
+   "properties": {
+    "at": {
+     "type": "string",
+     "format": "date-time"
+    },
+    "kilos": {
+     "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?$",
+     "type": [
+      "number",
+      "string"
+     ],
+     "format": "double"
+    }
+   }
+  },
+  "IFormFile": {
+   "type": "string",
+   "format": "binary"
+  },
+  "Order": {
+   "required": [
+    "id",
+    "customer"
+   ],
+   "type": "object",
+   "properties": {
+    "id": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "integer",
+      "string"
+     ],
+     "format": "int64"
+    },
+    "customer": {
+     "type": "string"
+    }
+   }
+  },
+  "PagedOfTree": {
+   "required": [
+    "items",
+    "total"
+   ],
+   "type": "object",
+   "properties": {
+    "items": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/Tree"
+     }
+    },
+    "total": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "integer",
+      "string"
+     ],
+     "format": "int32"
+    }
+   }
+  },
+  "ProblemDetails": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "title": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "status": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "null",
+      "integer",
+      "string"
+     ],
+     "format": "int32"
+    },
+    "detail": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "instance": {
+     "type": [
+      "null",
+      "string"
+     ]
+    }
+   }
+  },
+  "Tree": {
+   "required": [
+    "name"
+   ],
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "format": "uuid"
+    },
+    "name": {
+     "maxLength": 60,
+     "minLength": 0,
+     "type": "string"
+    },
+    "fruit": {
+     "$ref": "#/components/schemas/Fruit"
+    },
+    "heightCm": {
+     "maximum": 400,
+     "minimum": 0,
+     "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+     "type": [
+      "null",
+      "number",
+      "string"
+     ],
+     "format": "double"
+    },
+    "plantedOn": {
+     "type": "string",
+     "format": "date"
+    },
+    "row_no": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "integer",
+      "string"
+     ],
+     "format": "int32"
+    },
+    "harvests": {
+     "type": "array",
+     "items": {
+      "$ref": "#/components/schemas/Harvest"
+     }
+    }
+   },
+   "description": "A tree in the orchard."
+  },
+  "TreeDraft": {
+   "required": [
+    "name",
+    "fruit"
+   ],
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "fruit": {
+     "$ref": "#/components/schemas/Fruit"
+    },
+    "row": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "integer",
+      "string"
+     ],
+     "format": "int32",
+     "default": 1
+    }
+   }
+  },
+  "ValidationProblemDetails": {
+   "type": "object",
+   "properties": {
+    "type": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "title": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "status": {
+     "pattern": "^-?(?:0|[1-9]\\d*)$",
+     "type": [
+      "null",
+      "integer",
+      "string"
+     ],
+     "format": "int32"
+    },
+    "detail": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "instance": {
+     "type": [
+      "null",
+      "string"
+     ]
+    },
+    "errors": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   }
+  }
+ }
+}

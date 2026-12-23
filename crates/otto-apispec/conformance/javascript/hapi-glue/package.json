@@ -1,0 +1,13 @@
+{
+  "name": "harbour-office",
+  "private": true,
+  "scripts": {
+    "start": "node lib/index.js"
+  },
+  "dependencies": {
+    "@hapi/hapi": "21.4.15",
+    "@hapi/glue": "^9.0.0",
+    "@hapi/boom": "^10.0.0",
+    "joi": "^17.13.0"
+  }
+}

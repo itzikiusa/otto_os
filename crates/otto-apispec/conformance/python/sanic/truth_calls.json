@@ -1,0 +1,89 @@
+{
+ "GET /session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "X-Trace-Id": "t1"
+  }
+ },
+ "POST /bookings": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "GET /chips/{chip_id}": {
+  "path": {
+   "chip_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /weights/{kilos}": {
+  "path": {
+   "kilos": "2.5"
+  }
+ },
+ "GET /breeds/{breed}": {
+  "path": {
+   "breed": "collie"
+  }
+ },
+ "GET /days/{day}": {
+  "path": {
+   "day": "2026-01-02"
+  }
+ },
+ "GET /pictures/{name}.{ext}": {
+  "path": {
+   "name": "cat",
+   "ext": "png"
+  }
+ },
+ "GET /scans/{number}.{ext}": {
+  "path": {
+   "ext": "png"
+  }
+ },
+ "GET /dates/{date}": {
+  "path": {
+   "date": "2026-01"
+  }
+ },
+ "GET /labels/{label}.txt": {
+  "path": {
+   "label": "abc"
+  }
+ },
+ "GET /svc/v1/api/dogs": {
+  "query": {
+   "limit": 1,
+   "breed": "lab"
+  }
+ },
+ "POST /svc/v1/api/dogs": {
+  "json": {
+   "name": "Bo",
+   "weight": 8.5
+  }
+ },
+ "PATCH /svc/v1/api/dogs/{dog_id}": {
+  "json": {
+   "name": "Bo"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "POST /svc/v1/api/dogs/{dog_id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "caption": "hi"
+  }
+ },
+ "POST /v3/internal/jobs/{job_id}/retry/": {
+  "path": {
+   "job_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ }
+}

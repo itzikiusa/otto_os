@@ -1,0 +1,58 @@
+{
+ "POST /v2/trees": {
+  "json": {
+   "tree": {
+    "kind": "Boskoop",
+    "height": 3.5
+   }
+  }
+ },
+ "PUT /v2/trees/{id}": {
+  "json": {
+   "tree": {
+    "kind": "Boskoop",
+    "height": 3.5
+   }
+  }
+ },
+ "PATCH /v2/trees/{id}": {
+  "json": {
+   "tree": {
+    "kind": "Boskoop",
+    "height": 3.5
+   }
+  }
+ },
+ "POST /v2/trees/{tree_id}/apples": {
+  "json": {
+   "weight": 120
+  },
+  "untyped": [
+   "weight"
+  ]
+ },
+ "POST /v2/account": {
+  "json": {
+   "name": "Kim"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PUT /v2/account": {
+  "json": {
+   "name": "Kim"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "PATCH /v2/account": {
+  "json": {
+   "name": "Kim"
+  },
+  "untyped": [
+   "name"
+  ]
+ }
+}

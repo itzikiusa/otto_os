@@ -1,0 +1,74 @@
+{
+ "GET /api/v1/stations/{id}": {
+  "query": {
+   "units": "metric"
+  }
+ },
+ "PATCH /api/v1/stations/{id}": {
+  "json": {
+   "name": "Bay"
+  }
+ },
+ "POST /api/v1/stations/{id}/readings": {
+  "json": {
+   "at": "2026-01-01T10:00:00Z",
+   "celsius": 3.5
+  }
+ },
+ "PUT /api/v1/stations/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "PUT /admin/users/{name}": {
+  "json": {
+   "role": "cook",
+   "age": 30
+  }
+ },
+ "GET /admin/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "POST /reports/orders": {
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "POST /api/v2/reports/orders": {
+  "json": {
+   "guest": "Kim"
+  }
+ },
+ "GET /at/{hour}h{minute}m": {
+  "path": {
+   "hour": "12",
+   "minute": "30"
+  }
+ },
+ "GET /forecast": {
+  "headers": {
+   "accept-version": "1.2.0"
+  }
+ },
+ "POST /api/v1/stations": {
+  "json": {
+   "name": "Bay",
+   "height": 3.5
+  }
+ },
+ "GET /tides": {
+  "headers": {
+   "x-region": "north"
+  }
+ },
+ "POST /tides": {
+  "headers": {
+   "x-region": "south"
+  }
+ }
+}

@@ -1,0 +1,54 @@
+{
+ "GET /api/v1/birds": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/v1/birds": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "ring_no": 2,
+   "eggs": [
+    {
+     "colour": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/birds/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "ring_no": 2,
+   "eggs": [
+    {
+     "colour": "x",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/birds/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/v1/birds/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

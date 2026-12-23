@@ -1,0 +1,91 @@
+{
+ "GET /api/v1/plots": {
+  "query": {
+   "limit": 1,
+   "tag": "sun"
+  }
+ },
+ "POST /api/v1/plots": {
+  "json": {
+   "name": "Edge",
+   "area": 3.5,
+   "soil": "clay"
+  }
+ },
+ "PUT /api/v1/plots/{id}": {
+  "json": {
+   "name": "Edge"
+  }
+ },
+ "PATCH /api/v1/plots/{id}": {
+  "json": {
+   "name": "Edge"
+  }
+ },
+ "PUT /api/v1/plots/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "POST /api/v1/plots/{plot_id}/crops": {
+  "json": {
+   "kind": "leek"
+  },
+  "untyped": [
+   "kind"
+  ]
+ },
+ "POST /api/v1/beds/{bed_id}/crops": {
+  "form": {
+   "kind": "leek"
+  },
+  "untyped": [
+   "kind"
+  ]
+ },
+ "PATCH /api/v1/crops/{id}": {
+  "json": {
+   "kind": "leek"
+  },
+  "untyped": [
+   "kind"
+  ]
+ },
+ "POST /newsletter/subscriptions": {
+  "json": {
+   "email": "kim@example.org"
+  },
+  "untyped": [
+   "email"
+  ]
+ },
+ "QUERY /plots/search": {
+  "json": {
+   "tag": "sun"
+  },
+  "untyped": [
+   "tag"
+  ]
+ },
+ "GET /session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "GET /years/{year}": {
+  "path": {
+   "year": "2026"
+  }
+ },
+ "GET /chips/{chip}": {
+  "path": {
+   "chip": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ }
+}

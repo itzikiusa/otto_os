@@ -1,0 +1,57 @@
+{
+ "GET /api/boats": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/boats": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "keel_no": 2,
+   "sails": [
+    {
+     "kind": "x",
+     "area": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/boats/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "keel_no": 2,
+   "sails": [
+    {
+     "kind": "x",
+     "area": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/boats/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "POST /api/boats/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

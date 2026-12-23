@@ -1,0 +1,788 @@
+{
+ "framework": "Quarkus REST",
+ "version": "4.0.2",
+ "how_obtained": "OpenAPI document (/q/openapi) and Vert.x router of the running application; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/tram/api/stops",
+   "parameters": [
+    {
+     "name": "line",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "max-count",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "type": "integer",
+      "format": "int32",
+      "default": 20
+     }
+    },
+    {
+     "name": "X-Trace-Id",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "theme",
+     "in": "cookie",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Stop"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Stop Resource"
+   ],
+   "summary": "List",
+   "raw_path": "/tram/api/stops",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "max-count",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "lines": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         },
+         "name": {
+          "type": "string"
+         },
+         "wheel_chair": {
+          "type": "boolean"
+         },
+         "zone": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/tram/api/stops",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Stop"
+     }
+    }
+   },
+   "responses": {
+    "401": {},
+    "403": {},
+    "400": {},
+    "201": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "SecurityScheme": {
+       "type": "http",
+       "scheme": "basic",
+       "description": "Authentication"
+      }
+     }
+    ]
+   },
+   "tags": [
+    "Stop Resource"
+   ],
+   "summary": "Add",
+   "raw_path": "/tram/api/stops",
+   "status_without_login": 401,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "lines": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "name": {
+         "type": "string"
+        },
+        "wheel_chair": {
+         "type": "boolean"
+        },
+        "zone": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/tram/api/stops/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {},
+    "401": {},
+    "403": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "SecurityScheme": {
+       "type": "http",
+       "scheme": "basic",
+       "description": "Authentication"
+      }
+     }
+    ]
+   },
+   "tags": [
+    "Stop Resource"
+   ],
+   "summary": "Remove",
+   "raw_path": "/tram/api/stops/{id}",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/tram/api/stops/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Stop"
+     }
+    },
+    "404": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Stop Resource"
+   ],
+   "summary": "One",
+   "raw_path": "/tram/api/stops/{id}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "lines": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "name": {
+         "type": "string"
+        },
+        "wheel_chair": {
+         "type": "boolean"
+        },
+        "zone": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PUT",
+   "path": "/tram/api/stops/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Stop"
+     }
+    }
+   },
+   "responses": {
+    "401": {},
+    "403": {},
+    "400": {},
+    "303": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "SecurityScheme": {
+       "type": "http",
+       "scheme": "basic",
+       "description": "Authentication"
+      }
+     }
+    ]
+   },
+   "tags": [
+    "Stop Resource"
+   ],
+   "summary": "Replace a stop",
+   "deprecated": true,
+   "raw_path": "/tram/api/stops/{id}",
+   "status_without_login": 401,
+   "status_with_login": 303,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "303": {},
+     "400": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/tram/api/stops/{id}/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/x-www-form-urlencoded": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Stop Resource"
+   ],
+   "summary": "Rename",
+   "raw_path": "/tram/api/stops/{id}/name",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/tram/api/stops/{id}/photo",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer",
+      "format": "int64"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "photo": {
+        "type": "string",
+        "format": "binary"
+       },
+       "note": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Stop Resource"
+   ],
+   "summary": "Photo",
+   "raw_path": "/tram/api/stops/{id}/photo",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     },
+     "415": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/tram/api/timetable",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Timetable"
+   ],
+   "summary": "Probe",
+   "raw_path": "/tram/api/timetable",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/tram/api/timetable",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Timetable"
+   ],
+   "summary": "Options",
+   "raw_path": "/tram/api/timetable",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/tram/api/timetable/import",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "202": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Timetable"
+   ],
+   "summary": "Load",
+   "raw_path": "/tram/api/timetable/import",
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "202": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/tram/api/timetable/{line}/{day}",
+   "parameters": [
+    {
+     "name": "day",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "line",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": {
+      "type": "string"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "tags": [
+    "Timetable"
+   ],
+   "summary": "Day",
+   "raw_path": "/tram/api/timetable/{line}/{day}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     },
+     "404": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/tram/live/heartbeat",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/tram/live/heartbeat",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/tram/live/position",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/Stop"
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Stop"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/tram/live/position",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "lines": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "name": {
+         "type": "string"
+        },
+        "wheel_chair": {
+         "type": "boolean"
+        },
+        "zone": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "details": {
+         "type": "string"
+        },
+        "stack": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/tram/live/position/{car}",
+   "parameters": [
+    {
+     "name": "car",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/Stop"
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/tram/live/position/{car}",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "lines": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        },
+        "name": {
+         "type": "string"
+        },
+        "wheel_chair": {
+         "type": "boolean"
+        },
+        "zone": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [],
+ "implicit": [],
+ "components": {
+  "Stop": {
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "integer",
+     "format": "int64"
+    },
+    "name": {
+     "type": "string"
+    },
+    "wheel_chair": {
+     "type": "boolean"
+    },
+    "lines": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "zone": {
+     "$ref": "#/components/schemas/Zone"
+    }
+   },
+   "required": [
+    "name"
+   ]
+  },
+  "Zone": {
+   "type": "string",
+   "enum": [
+    "CITY",
+    "COAST"
+   ]
+  }
+ }
+}

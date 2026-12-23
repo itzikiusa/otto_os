@@ -1,0 +1,20 @@
+GET	/
+GET	/api/v1/birds
+POST	/api/v1/birds
+GET	/api/v1/birds/:id
+PUT	/api/v1/birds/:id
+DELETE	/api/v1/birds/:id
+PATCH	/api/v1/birds/:id/name
+POST	/api/v1/birds/:id/photo
+GET	/flights/:from/to/:to
+GET	/staff/rota
+DELETE	/staff/people/:name
+OPTIONS	/probe
+GET	/feed
+GET	/old
+GET	/assets/*	static
+GET	/perches/([0-9]+)	regex
+GET	/live	websocket
+GET	/sides/east
+GET	/sides/west
+POST	/from-env/hook

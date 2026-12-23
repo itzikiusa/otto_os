@@ -1,0 +1,39 @@
+{
+ "GET /api/tents": {
+  "query": {
+   "colour": "red",
+   "beds": 3,
+   "page": 2
+  }
+ },
+ "POST /api/tents": {
+  "json": {
+   "id": 1,
+   "colour": "red",
+   "beds": 3
+  }
+ },
+ "PUT /api/tents/{tentID}": {
+  "form": {
+   "colour": "blue"
+  }
+ },
+ "POST /bookings": {
+  "json": {
+   "id": 2,
+   "guest": "Ann",
+   "nights": 3
+  }
+ },
+ "GET /seasons/{year}/{name}": {
+  "path": {
+   "year": 2024,
+   "name": "summer"
+  }
+ },
+ "GET /maps/{file}": {
+  "path": {
+   "file": "map.txt"
+  }
+ }
+}

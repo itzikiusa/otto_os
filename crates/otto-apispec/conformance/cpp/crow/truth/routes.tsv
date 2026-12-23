@@ -1,0 +1,23 @@
+GET	/
+GET	/api/v1/trees
+POST	/api/v1/trees
+GET	/api/v1/trees/{}
+PUT	/api/v1/trees/{}
+DELETE	/api/v1/trees/{}
+PATCH	/api/v1/trees/{}/name
+POST	/api/v1/trees/{}/photo
+GET	/api/v1/rows
+GET	/rows/{}/to/{}
+GET	/files/**
+GET	/staff/rota
+DELETE	/staff/people/{}
+PURGE	/cache
+GET	/ladder
+POST	/ladder
+OPTIONS	/probe
+GET	/old
+GET	/live	websocket
+GET	/static/**	implicit
+GET	/baskets/red
+GET	/baskets/green
+POST	/from-env/hook

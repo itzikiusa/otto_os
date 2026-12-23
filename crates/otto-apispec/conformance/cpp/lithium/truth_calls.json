@@ -1,0 +1,40 @@
+{
+ "GET /api/pots": {
+  "query": {
+   "page": 2,
+   "maker": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/pots/new": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "glaze_no": 2,
+   "handles": [
+    {
+     "colour": "x",
+     "length": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /api/pots/{id}/glaze": {
+  "json": {
+   "glaze_no": 3
+  }
+ },
+ "POST /api/search": {
+  "form": {
+   "name": "x",
+   "page": 2
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

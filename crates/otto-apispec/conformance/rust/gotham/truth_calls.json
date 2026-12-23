@@ -1,0 +1,58 @@
+{
+ "GET /api/v1/lamps": {
+  "query": {
+   "page": 2,
+   "name": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/lamps": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "post_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /api/v1/lamps/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "post_no": 2,
+   "parts": [
+    {
+     "kind": "x",
+     "length": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /api/v1/lamps/{id}/name": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /seas/{from}/to/{to}": {
+  "path": {
+   "from": "a",
+   "to": "b"
+  }
+ }
+}

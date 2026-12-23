@@ -1,0 +1,70 @@
+{
+ "GET /api/v1/albums": {
+  "query": {
+   "limit": 1,
+   "tag": "sea"
+  }
+ },
+ "POST /api/v1/albums": {
+  "json": {
+   "title": "Tides",
+   "price": 3.5
+  }
+ },
+ "PUT /api/v1/albums/{id}": {
+  "json": {
+   "title": "Tides"
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "PATCH /api/v1/albums/{id}": {
+  "json": {
+   "title": "Tides"
+  }
+ },
+ "PUT /api/v1/albums/{id}/cover": {
+  "files": {
+   "cover": "a.png"
+  },
+  "form": {
+   "note": "hi"
+  }
+ },
+ "PUT /api/v1/profile": {
+  "json": {
+   "name": "Kim"
+  },
+  "untyped": [
+   "name"
+  ]
+ },
+ "POST /contact": {
+  "form": {
+   "message": "hi"
+  }
+ },
+ "GET /search": {
+  "query": {
+   "q": "sea",
+   "page": 2
+  }
+ },
+ "POST /clubs/{clubId}/events/{eventId}/guests": {
+  "json": {
+   "guest": "Kim"
+  },
+  "untyped": [
+   "guest"
+  ]
+ },
+ "GET /staff/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ }
+}

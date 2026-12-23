@@ -1,0 +1,112 @@
+{
+ "GET /api/v1/bottles": {
+  "query": {
+   "page": 2,
+   "per-page": 3,
+   "grape": "SYRAH"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "GET /api/v1/bottles/search": {
+  "query": {
+   "text": "x",
+   "minYear": 1990
+  }
+ },
+ "POST /api/v1/bottles": {
+  "json": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+   "name": "Bo",
+   "grape": "SYRAH",
+   "year": 1990,
+   "price": 2.5,
+   "bottledOn": "2024-01-02",
+   "notes": [
+    "n"
+   ],
+   "scores": {
+    "a": 1
+   },
+   "cellar_row": "r"
+  }
+ },
+ "PUT /api/v1/bottles/{bottleId}": {
+  "json": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+   "name": "Bo",
+   "grape": "SYRAH",
+   "year": 1990,
+   "price": 2.5,
+   "bottledOn": "2024-01-02",
+   "notes": [
+    "n"
+   ],
+   "scores": {
+    "a": 1
+   },
+   "cellar_row": "r"
+  },
+  "path": {
+   "bottleId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "PATCH /api/v1/bottles/{bottleId}": {
+  "json": {
+   "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+   "name": "Bo",
+   "grape": "SYRAH",
+   "year": 1990,
+   "price": 2.5,
+   "bottledOn": "2024-01-02",
+   "notes": [
+    "n"
+   ],
+   "scores": {
+    "a": 1
+   },
+   "cellar_row": "r"
+  },
+  "mime": "application/merge-patch+json",
+  "path": {
+   "bottleId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "DELETE /api/v1/bottles/{bottleId}": {
+  "path": {
+   "bottleId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "POST /api/v1/bottles/{bottleId}/label": {
+  "files": {
+   "file": "a.png"
+  },
+  "query": {
+   "caption": "c"
+  },
+  "path": {
+   "bottleId": "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+  }
+ },
+ "GET /api/v1/bottles/vintages/{year}": {
+  "path": {
+   "year": "2024"
+  }
+ },
+ "POST /admin/keepers": {
+  "json": {
+   "id": 1,
+   "name": "Bo"
+  }
+ },
+ "POST /press/{pressId}/runs": {
+  "json": {
+   "press": "p",
+   "litres": 3
+  }
+ }
+}

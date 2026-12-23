@@ -1,0 +1,57 @@
+{
+ "GET /api/beds": {
+  "query": {
+   "page": 2,
+   "kind": "x"
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  }
+ },
+ "POST /api/beds": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "bed_no": 2,
+   "note": "n",
+   "plants": [
+    {
+     "kind": "x",
+     "metres": 2.5
+    }
+   ]
+  }
+ },
+ "PUT /api/beds/{id}": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "bed_no": 2,
+   "note": "n",
+   "plants": [
+    {
+     "kind": "x",
+     "metres": 2.5
+    }
+   ]
+  }
+ },
+ "PATCH /api/beds/{id}/name": {
+  "json": {
+   "name": "x"
+  },
+  "query": {
+   "loud": true
+  }
+ },
+ "POST /api/beds/{id}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /pictures/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

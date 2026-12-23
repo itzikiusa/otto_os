@@ -1,0 +1,4 @@
+.dart_tool/
+.dart_frog/
+build/
+pubspec.lock

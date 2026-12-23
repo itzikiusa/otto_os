@@ -1,0 +1,45 @@
+{
+ "PUT /api/v1/players/{playerId}": {
+  "json": {
+   "name": "Bo",
+   "chair_no": 2
+  }
+ },
+ "PATCH /api/v1/players/{playerId}/chair": {
+  "form": {
+   "chair": "2"
+  }
+ },
+ "POST /api/v1/players/{playerId}/photo": {
+  "files": {
+   "photo": "a.png"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ },
+ "GET /api/v1/players/": {
+  "query": {
+   "section": "wind",
+   "limit": 3
+  },
+  "headers": {
+   "X-Trace-Id": "t"
+  },
+  "cookies": {
+   "theme": "dark"
+  }
+ },
+ "POST /api/v1/players/": {
+  "json": {
+   "id": 1,
+   "name": "Bo",
+   "chair_no": 2,
+   "instruments": [
+    "horn"
+   ]
+  }
+ }
+}

@@ -1,0 +1,60 @@
+{
+ "GET /search": {
+  "query": {
+   "name": "x",
+   "limit": 3
+  }
+ },
+ "POST /cakes": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "vegan": false,
+   "layers": [
+    {
+     "flavour": "y",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PUT /cakes/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "vegan": false,
+   "layers": [
+    {
+     "flavour": "y",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "PATCH /cakes/{id}": {
+  "json": {
+   "id": 1,
+   "name": "x",
+   "vegan": false,
+   "layers": [
+    {
+     "flavour": "y",
+     "grams": 2.5
+    }
+   ],
+   "note": "n"
+  }
+ },
+ "POST /forms": {
+  "form": {
+   "name": "x"
+  }
+ },
+ "GET /assets/{path}": {
+  "path": {
+   "path": "logo.txt"
+  }
+ }
+}

@@ -1,0 +1,1204 @@
+{
+ "framework": "Tokamak",
+ "version": "2.0.0",
+ "how_obtained": "the route tree given to the running server, plus its own OpenAPI document (tk.swagger.json); every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "GET",
+   "path": "/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/looms",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string",
+         "enum": [
+          "hand",
+          "power"
+         ]
+        },
+        "threads": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "metres": {
+            "type": "number"
+           }
+          },
+          "required": [
+           "colour",
+           "metres"
+          ],
+          "additionalProperties": false
+         }
+        },
+        "note": {
+         "oneOf": [
+          {
+           "type": "null"
+          },
+          {
+           "type": "string"
+          }
+         ]
+        }
+       },
+       "required": [
+        "id",
+        "name",
+        "kind",
+        "threads"
+       ],
+       "additionalProperties": false
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/api/v1/looms",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "name",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "kind": {
+          "type": "string"
+         },
+         "threads": {
+          "type": "array",
+          "items": {
+           "type": "object",
+           "properties": {
+            "colour": {
+             "type": "string"
+            },
+            "metres": {
+             "type": "number"
+            }
+           }
+          }
+         },
+         "note": {
+          "nullable": true
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/looms",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "hand",
+         "power"
+        ]
+       },
+       "threads": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "metres": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "colour",
+          "metres"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "note": {
+        "oneOf": [
+         {
+          "type": "null"
+         },
+         {
+          "type": "string"
+         }
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "name",
+       "kind",
+       "threads"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/api/v1/looms",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "threads": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "metres": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "500": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/looms/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/api/v1/looms/:id",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/looms/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "hand",
+         "power"
+        ]
+       },
+       "threads": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "metres": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "colour",
+          "metres"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "note": {
+        "oneOf": [
+         {
+          "type": "null"
+         },
+         {
+          "type": "string"
+         }
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "name",
+       "kind",
+       "threads"
+      ],
+      "additionalProperties": false
+     }
+    },
+    "404": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/api/v1/looms/:id",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "threads": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "metres": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "nullable": true
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/looms/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "hand",
+         "power"
+        ]
+       },
+       "threads": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "metres": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "colour",
+          "metres"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "note": {
+        "oneOf": [
+         {
+          "type": "null"
+         },
+         {
+          "type": "string"
+         }
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "name",
+       "kind",
+       "threads"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "name": {
+        "type": "string"
+       },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "hand",
+         "power"
+        ]
+       },
+       "threads": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "colour": {
+           "type": "string"
+          },
+          "metres": {
+           "type": "number"
+          }
+         },
+         "required": [
+          "colour",
+          "metres"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "note": {
+        "oneOf": [
+         {
+          "type": "null"
+         },
+         {
+          "type": "string"
+         }
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "name",
+       "kind",
+       "threads"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/api/v1/looms/:id",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "threads": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "colour": {
+            "type": "string"
+           },
+           "metres": {
+            "type": "number"
+           }
+          }
+         }
+        },
+        "note": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "500": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/looms/{id}/name",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "name"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "name"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/api/v1/looms/:id/name",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "500": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "error": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/rows/{row}/looms/{spot}",
+   "parameters": [
+    {
+     "name": "row",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    },
+    {
+     "name": "spot",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "row": {
+        "type": "integer"
+       },
+       "spot": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "row",
+       "spot"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/api/v1/rows/:row/looms/:spot",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "row": {
+         "type": "integer"
+        },
+        "spot": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/assets/{path}",
+   "raw_path": "/assets/*",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "wildcard": true,
+     "unnamed": true,
+     "schema": "unknown"
+    }
+   ],
+   "kind": "static",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/octet-stream",
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/octet-stream": "unknown"
+    }
+   }
+  },
+  {
+   "method": "PATCH",
+   "path": "/lamps/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/lamps/:id",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "PUT",
+   "path": "/lamps/{id}",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/lamps/:id",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/logo",
+   "raw_path": "/logo",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/octet-stream",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/octet-stream": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "application/octet-stream": "unknown"
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/looms/{id}/start",
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "integer"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/looms/:id/start",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/notes/{path}",
+   "parameters": [
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": "unknown",
+     "wildcard": true,
+     "unnamed": true
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/notes/*",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/old",
+   "raw_path": "/old",
+   "parameters": [],
+   "status_without_login": 302,
+   "status_with_login": 302,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "302": {}
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "302": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/search",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       },
+       "page": {
+        "type": "integer"
+       },
+       "hits": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "q",
+       "page",
+       "hits"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "raw_path": "/search",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "parameters": [
+     {
+      "name": "q",
+      "in": "query"
+     },
+     {
+      "name": "page",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        },
+        "page": {
+         "type": "integer"
+        },
+        "hits": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "DELETE",
+   "path": "/staff/people/{name}",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "raw_path": "/staff/people/:name",
+   "status_without_login": 401,
+   "status_with_login": 204,
+   "content_type": "",
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/staff/rota",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "weaver": {
+         "type": "string"
+        },
+        "hours": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "weaver",
+        "hours"
+       ],
+       "additionalProperties": false
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": true,
+    "seen": "answered 401 without a login; the document does not say so"
+   },
+   "raw_path": "/staff/rota",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "content_type": "application/json",
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "weaver": {
+          "type": "string"
+         },
+         "hours": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown"
+  },
+  {
+   "method": "GET",
+   "path": "/tea",
+   "raw_path": "/tea",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "text/plain",
+   "observed": {
+    "responses": {
+     "200": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": {
+     "text/plain": "unknown"
+    }
+   }
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "path": "/from-env/hook/",
+   "parameters": [],
+   "request_schema": null,
+   "responses": "unknown",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "file": "src/routes.zig",
+   "line": 34
+  }
+ ],
+ "implicit": [
+  {
+   "method": "GET",
+   "path": "/openapi.json",
+   "raw_path": "/openapi.json",
+   "parameters": [],
+   "kind": "implicit",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "content_type": "application/json; charset=UTF-8",
+   "auth": {
+    "required": false
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "responses": {
+    "200": {
+     "application/json": "unknown"
+    }
+   }
+  }
+ ],
+ "components": {}
+}

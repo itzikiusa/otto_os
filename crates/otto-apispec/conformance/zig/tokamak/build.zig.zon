@@ -1,0 +1,12 @@
+.{
+    .name = .weaving,
+    .version = "0.0.1",
+    .fingerprint = 0x69324cf2fc14c8d0,
+    .dependencies = .{
+        .tokamak = .{
+            .url = "https://github.com/cztomsik/tokamak/archive/dc869a5640a7ca3c29175adec5089e77f19370cb.tar.gz",
+            .hash = "tokamak-2.0.0-FbnSeQqkBQCys2IdT9NuCsHN4VQ11S9XhD7q8zoEh7NE",
+        },
+    },
+    .paths = .{""},
+}

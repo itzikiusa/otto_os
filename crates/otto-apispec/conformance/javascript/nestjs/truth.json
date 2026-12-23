@@ -1,0 +1,1923 @@
+{
+ "framework": "NestJS",
+ "version": "12.7.6",
+ "how_obtained": "SwaggerModule.createDocument() plus the router table of the running HTTP adapter; every route called",
+ "verified_by_running": true,
+ "notes": "",
+ "operations": [
+  {
+   "method": "ANY",
+   "raw_path": "/api/echo",
+   "path": "/api/echo",
+   "parameters": [],
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "method": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "200": "unknown"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/old",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "301": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "HealthController_old",
+   "tags": [
+    "Health"
+   ],
+   "raw_path": "/api/old",
+   "status_without_login": 301,
+   "status_with_login": 301,
+   "observed": {
+    "responses": {
+     "301": {
+      "text/plain": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "HEAD",
+   "path": "/api/ready",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "HealthController_ready",
+   "tags": [
+    "Health"
+   ],
+   "raw_path": "/api/ready",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "OPTIONS",
+   "path": "/api/ready",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "HealthController_preflight",
+   "tags": [
+    "Health"
+   ],
+   "raw_path": "/api/ready",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/crew/pilots",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "PilotsController_all_v1",
+   "tags": [
+    "Pilots"
+   ],
+   "raw_path": "/api/v1/crew/pilots",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "boats": {
+          "type": "integer"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/crew/pilots/{name}/assign",
+   "parameters": [
+    {
+     "name": "name",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "202": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "PilotsController_assign_v1",
+   "tags": [
+    "Pilots"
+   ],
+   "raw_path": "/api/v1/crew/pilots/:name/assign",
+   "status_without_login": 202,
+   "status_with_login": 202,
+   "observed": {
+    "responses": {
+     "202": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        },
+        "error": {
+         "type": "string"
+        },
+        "statusCode": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/docks",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_list[0]_v1",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v1/docks",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/docks/{dock}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_close[0]_v1",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v1/docks/:dock",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/docks/{dock}/berths/{berth}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "berth",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_berth[0]_v1",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v1/docks/:dock/berths/:berth",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        },
+        "berth": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/piers",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_list[1]_v1",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v1/piers",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/piers/{dock}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_close[1]_v1",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v1/piers/:dock",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/piers/{dock}/berths/{berth}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "berth",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_berth[1]_v1",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v1/piers/:dock/berths/:berth",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        },
+        "berth": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ships",
+   "parameters": [
+    {
+     "name": "kind",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "$ref": "#/components/schemas/ShipKind"
+     }
+    },
+    {
+     "name": "page",
+     "in": "query",
+     "required": false,
+     "schema": {
+      "minimum": 1,
+      "default": 1,
+      "type": "object"
+     }
+    },
+    {
+     "name": "sort",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/ShipDto"
+      }
+     }
+    }
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_findAll_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "parameters": [
+     {
+      "name": "kind",
+      "in": "query"
+     },
+     {
+      "name": "page",
+      "in": "query"
+     },
+     {
+      "name": "sort",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "integer"
+         },
+         "name": {
+          "type": "string"
+         },
+         "kind": {
+          "type": "string"
+         },
+         "dimensions": {
+          "type": "object",
+          "properties": {
+           "length": {
+            "type": "integer"
+           },
+           "beam": {
+            "type": "integer"
+           }
+          }
+         },
+         "createdAt": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/ships",
+   "parameters": [],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/CreateShipDto"
+     }
+    }
+   },
+   "responses": {
+    "201": {
+     "application/json": {
+      "$ref": "#/components/schemas/ShipDto"
+     }
+    },
+    "401": {}
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "ShipsController_create_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships",
+   "status_without_login": 401,
+   "status_with_login": 400,
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "createdAt": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "dimensions": {
+         "type": "object",
+         "properties": {
+          "length": {
+           "type": "integer"
+          },
+          "beam": {
+           "type": "integer"
+          }
+         }
+        },
+        "flags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        },
+        "error": {
+         "type": "string"
+        },
+        "statusCode": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ships/find",
+   "parameters": [
+    {
+     "name": "q",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_search[1]_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/find",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "parameters": [
+     {
+      "name": "q",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ships/live",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_live_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/live",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "text/event-stream": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ships/search",
+   "parameters": [
+    {
+     "name": "q",
+     "in": "query",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_search[0]_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/search",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "parameters": [
+     {
+      "name": "q",
+      "in": "query"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v1/ships/{shipId}",
+   "parameters": [
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "204": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_remove_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/:shipId",
+   "status_without_login": 204,
+   "status_with_login": 204,
+   "observed": {
+    "responses": {
+     "204": {}
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ships/{shipId}",
+   "parameters": [
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": {
+     "application/json": {
+      "$ref": "#/components/schemas/ShipDto"
+     }
+    },
+    "404": {}
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_findOne_v1",
+   "tags": [
+    "ships"
+   ],
+   "summary": "One ship",
+   "deprecated": true,
+   "raw_path": "/api/v1/ships/:shipId",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "integer"
+        },
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "dimensions": {
+         "type": "object",
+         "properties": {
+          "length": {
+           "type": "integer"
+          },
+          "beam": {
+           "type": "integer"
+          }
+         }
+        },
+        "createdAt": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "404": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        },
+        "statusCode": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/ships/{shipId}",
+   "parameters": [
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": "unknown"
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/UpdateShipDto"
+     }
+    }
+   },
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": "unknown",
+   "operationId": "ShipsController_update_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/:shipId",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "dimensions": {
+         "type": "object",
+         "properties": {
+          "length": {
+           "type": "integer"
+          },
+          "beam": {
+           "type": "integer"
+          }
+         }
+        },
+        "flags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "echo": true
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        },
+        "error": {
+         "type": "string"
+        },
+        "statusCode": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared",
+   "auth_note": "declared, but the route answers without a login"
+  },
+  {
+   "method": "PUT",
+   "path": "/api/v1/ships/{shipId}",
+   "parameters": [
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/CreateShipDto"
+     }
+    }
+   },
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "ShipsController_replace_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/:shipId",
+   "status_without_login": 401,
+   "status_with_login": 400,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "kind": {
+         "type": "string"
+        },
+        "dimensions": {
+         "type": "object",
+         "properties": {
+          "length": {
+           "type": "integer"
+          },
+          "beam": {
+           "type": "integer"
+          }
+         }
+        },
+        "flags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "echo": true
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        },
+        "error": {
+         "type": "string"
+        },
+        "statusCode": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "PATCH",
+   "path": "/api/v1/ships/{shipId}/name",
+   "parameters": [
+    {
+     "name": "x-reason",
+     "in": "header",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "application/json": {
+      "$ref": "#/components/schemas/ShipNameDto"
+     }
+    }
+   },
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_rename_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/:shipId/name",
+   "status_without_login": 400,
+   "status_with_login": 400,
+   "observed": {
+    "parameters": [
+     {
+      "name": "x-reason",
+      "in": "header"
+     }
+    ],
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "reason": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        },
+        "error": {
+         "type": "string"
+        },
+        "statusCode": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "POST",
+   "path": "/api/v1/ships/{shipId}/papers",
+   "parameters": [
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    },
+    {
+     "name": "X-Batch",
+     "in": "header",
+     "required": false,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": {
+    "required": true,
+    "content": {
+     "multipart/form-data": {
+      "type": "object",
+      "properties": {
+       "paper": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    }
+   },
+   "responses": {
+    "201": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_upload_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/:shipId/papers",
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "observed": {
+    "responses": {
+     "201": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "message": {
+         "type": "string"
+        },
+        "error": {
+         "type": "string"
+        },
+        "statusCode": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v1/ships/{shipId}/tree/{path}",
+   "parameters": [
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    },
+    {
+     "name": "path",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_tree_v1",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v1/ships/:shipId/tree/*path",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "path": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/docks",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_list[2]_v2",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v2/docks",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v2/docks/{dock}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_close[2]_v2",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v2/docks/:dock",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/docks/{dock}/berths/{berth}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "berth",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_berth[2]_v2",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v2/docks/:dock/berths/:berth",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        },
+        "berth": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/piers",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_list[3]_v2",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v2/piers",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/v2/piers/{dock}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_close[3]_v2",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v2/piers/:dock",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/piers/{dock}/berths/{berth}",
+   "parameters": [
+    {
+     "name": "dock",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "berth",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": true,
+    "any_of": [
+     {
+      "bearer": {
+       "scheme": "bearer",
+       "bearerFormat": "JWT",
+       "type": "http"
+      }
+     }
+    ]
+   },
+   "operationId": "DocksController_berth[3]_v2",
+   "tags": [
+    "Docks"
+   ],
+   "raw_path": "/api/v2/piers/:dock/berths/:berth",
+   "status_without_login": 401,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "dock": {
+         "type": "string"
+        },
+        "berth": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/api/v2/ships/{shipId}",
+   "parameters": [
+    {
+     "name": "shipId",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "number"
+     }
+    }
+   ],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "ShipsController_findOneV2_v2",
+   "tags": [
+    "ships"
+   ],
+   "raw_path": "/api/v2/ships/:shipId",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "application/json": {
+       "type": "object",
+       "properties": {
+        "shipId": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/health",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "HealthController_health",
+   "tags": [
+    "Health"
+   ],
+   "raw_path": "/health",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {
+      "text/html": {}
+     }
+    }
+   },
+   "other_parameters": "declared"
+  },
+  {
+   "method": "GET",
+   "path": "/metrics",
+   "parameters": [],
+   "request_schema": null,
+   "responses": {
+    "200": "unknown"
+   },
+   "auth": {
+    "required": false
+   },
+   "operationId": "HealthController_metrics",
+   "tags": [
+    "Health"
+   ],
+   "raw_path": "/metrics",
+   "status_without_login": 200,
+   "status_with_login": 200,
+   "observed": {
+    "responses": {
+     "200": {}
+    }
+   },
+   "other_parameters": "declared"
+  }
+ ],
+ "runtime_only": [
+  {
+   "method": "POST",
+   "raw_path": "/api/v1/hooks/from-env/hook",
+   "path": "/api/v1/hooks/from-env/hook",
+   "parameters": [],
+   "status_without_login": 201,
+   "status_with_login": 201,
+   "other_parameters": "unknown",
+   "request_schema": "unknown",
+   "auth": {
+    "required": false
+   },
+   "responses": {
+    "201": "unknown"
+   },
+   "file": "src/hooks.controller.ts",
+   "line": 5
+  }
+ ],
+ "implicit": [],
+ "components": {
+  "ShipKind": {
+   "type": "string",
+   "enum": [
+    "cargo",
+    "tanker",
+    "ferry"
+   ]
+  },
+  "DimensionsDto": {
+   "type": "object",
+   "properties": {
+    "length": {
+     "type": "number",
+     "minimum": 1
+    },
+    "beam": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "length",
+    "beam"
+   ]
+  },
+  "ShipDto": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "maxLength": 60,
+     "example": "Aurora"
+    },
+    "kind": {
+     "allOf": [
+      {
+       "$ref": "#/components/schemas/ShipKind"
+      }
+     ]
+    },
+    "dimensions": {
+     "$ref": "#/components/schemas/DimensionsDto"
+    },
+    "createdAt": {
+     "type": "string",
+     "format": "date-time"
+    },
+    "id": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "name",
+    "kind",
+    "dimensions",
+    "createdAt",
+    "id"
+   ]
+  },
+  "CreateShipDto": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "maxLength": 60,
+     "example": "Aurora"
+    },
+    "kind": {
+     "allOf": [
+      {
+       "$ref": "#/components/schemas/ShipKind"
+      }
+     ]
+    },
+    "dimensions": {
+     "$ref": "#/components/schemas/DimensionsDto"
+    },
+    "flags": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "name",
+    "kind",
+    "dimensions"
+   ]
+  },
+  "UpdateShipDto": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "maxLength": 60,
+     "example": "Aurora"
+    },
+    "kind": {
+     "allOf": [
+      {
+       "$ref": "#/components/schemas/ShipKind"
+      }
+     ]
+    },
+    "dimensions": {
+     "$ref": "#/components/schemas/DimensionsDto"
+    },
+    "flags": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "ShipNameDto": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string",
+     "maxLength": 60,
+     "example": "Aurora"
+    }
+   },
+   "required": [
+    "name"
+   ]
+  }
+ }
+}

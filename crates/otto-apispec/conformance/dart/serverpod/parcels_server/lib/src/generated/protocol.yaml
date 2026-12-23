@@ -1,0 +1,10 @@
+parcel:
+  - list:
+  - find:
+  - send:
+  - rename:
+  - remove:
+  - watch:
+staffRota:
+  - hours:
+  - whoami:

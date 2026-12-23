@@ -1,0 +1,58 @@
+{
+ "GET /desk/api/v1/items": {
+  "query": {
+   "limit": 1,
+   "tag": "tool"
+  }
+ },
+ "POST /desk/api/v1/items": {
+  "json": {
+   "title": "Saw",
+   "price": 3.5
+  }
+ },
+ "PATCH /desk/api/v1/items/{id}": {
+  "json": {
+   "title": "Saw"
+  },
+  "untyped": [
+   "title"
+  ]
+ },
+ "POST /desk/api/v1/loans": {
+  "files": {
+   "scan": "a.png"
+  },
+  "form": {
+   "guest": "Kim"
+  }
+ },
+ "GET /desk/staff/session": {
+  "cookies": {
+   "theme": "dark"
+  },
+  "headers": {
+   "x-trace-id": "t1"
+  }
+ },
+ "GET /desk/search": {
+  "query": {
+   "q": "saw"
+  }
+ },
+ "GET /desk/news/{year}": {
+  "path": {
+   "year": "2026"
+  }
+ },
+ "GET /desk/news/{year}/{month}": {
+  "path": {
+   "year": "2026"
+  }
+ },
+ "GET /desk/pages/{name}.{format}": {
+  "path": {
+   "format": "json"
+  }
+ }
+}

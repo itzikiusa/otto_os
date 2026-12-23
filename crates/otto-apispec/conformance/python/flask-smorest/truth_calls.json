@@ -1,0 +1,33 @@
+{
+ "GET /api/recipes/": {
+  "query": {
+   "name": "Rye"
+  }
+ },
+ "POST /api/recipes/": {
+  "json": {
+   "name": "Rye"
+  }
+ },
+ "PATCH /api/recipes/{recipe_id}": {
+  "json": {
+   "name": "Rye"
+  }
+ },
+ "POST /api/recipes/{recipe_id}/picture": {
+  "files": {
+   "picture": "a.png"
+  }
+ },
+ "PUT /api/ovens/{number}/heat": {
+  "json": {
+   "heat": 200
+  }
+ },
+ "POST /api/shop/orders": {
+  "form": {
+   "guest": "Kim",
+   "pieces": 3
+  }
+ }
+}
