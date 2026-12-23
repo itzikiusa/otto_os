@@ -1,47 +1,7 @@
-// The Usage page's first screen in words (pure, no Svelte; unit/usageOutlook.test.ts):
-//   "This month ≈ $854 · on track for $1,120"  (monthOutlook)
+// The Usage page in words (pure, no Svelte; unit/usageOutlook.test.ts):
 //   "Claude budget 92 % used"                  (budgetHeadsUp, only at ≥ 80 %)
 // and the rows of the "Where it went" table (costRows), biggest cost first.
-import type { DailySpendPoint } from './budgetForecast.ts';
-
-export interface MonthOutlook {
-  /** Spend from the 1st of this month through today. */
-  monthToDate: number;
-  /** monthToDate + the last 7 days' daily average × the days left in the month. */
-  projected: number;
-  /** Average spend per day the projection uses. */
-  paceUsd: number;
-}
-
-/** "YYYY-MM-DD" of `now` in local time (the day keys the daemon groups by). */
-export function localDay(now: Date): string {
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}`;
-}
-
-/** This month's spend so far and where it is heading — null when the window
- *  does not reach back to the 1st (a 7-day window on the 20th cannot say what
- *  the month cost) or there is no spend at all. */
-export function monthOutlook(daily: readonly DailySpendPoint[], windowDays: number, now: Date): MonthOutlook | null {
-  const today = localDay(now);
-  const dayOfMonth = now.getDate();
-  if (windowDays < dayOfMonth || daily.length === 0) return null;
-  const monthKey = today.slice(0, 7);
-  const weekStart = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6));
-  let monthToDate = 0;
-  let lastWeek = 0;
-  for (const d of daily) {
-    if (d.day > today || !Number.isFinite(d.cost_usd)) continue;
-    const cost = Math.max(0, d.cost_usd);
-    if (d.day.startsWith(monthKey)) monthToDate += cost;
-    if (d.day >= weekStart) lastWeek += cost;
-  }
-  // Days without a row spent nothing: the average is over the 7 calendar days.
-  const pace = lastWeek / 7;
-  if (monthToDate <= 0 && pace <= 0) return null;
-  const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  return { monthToDate, projected: monthToDate + pace * (daysInMonth - dayOfMonth), paceUsd: pace };
-}
+// The month's line is in ./monthOutlook, which the first view needs on its own.
 
 export interface BudgetRowLike {
   scope: string;
@@ -84,9 +44,8 @@ export interface CostRow<T> {
   percent: number;
 }
 
-/** The rows of one "Where it went" view: biggest cost first (ties by tokens). */
-export function costRows<T extends CostRowSource>(items: readonly T[], keyOf: (t: T) => string, labelOf: (t: T) => string, metric: 'tokens' | 'cost' = 'cost'): CostRow<T>[] {
-  const value = (item: T) => metric === 'tokens' ? item.total_tokens : item.cost_usd;
+/** The rows of one "Where it went" view: biggest `value` first (ties by tokens). */
+export function costRows<T extends CostRowSource>(items: readonly T[], keyOf: (t: T) => string, labelOf: (t: T) => string, value: (t: T) => number = (t) => t.cost_usd): CostRow<T>[] {
   const total = items.reduce((sum, item) => sum + value(item), 0);
   const sorted = [...items].sort((a, b) => value(b) - value(a) || b.total_tokens - a.total_tokens);
   // Sorted: the first is the largest (a spread of 65k+ costs throws in WebKit).

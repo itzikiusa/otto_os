@@ -13,12 +13,15 @@
   import VirtualList from '../../lib/components/VirtualList.svelte';
   import { formatCount, formatUsd } from '../../lib/metric-format';
   import { openAgentSession } from '../../lib/openAgentSession';
-  import { breakdownTitle, featureLabel, fmtLastActive } from './tokenParts';
+  import { featureLabel } from './featureLabel';
+  import { activityTime, breakdownTitle, fmtLastActive } from './tokenParts';
   import { defaultSessionFilters, usageUi, type SessionFilters } from './usageUiState.svelte';
   import { usageProviderLabel } from './providerCoverage';
 
-  let { summary, filters, onfilter, onrows }: {
-    summary: UsageSummary; filters: SessionFilters;
+  let { summary, day = '', filters, onfilter, onrows }: {
+    summary: UsageSummary;
+    /** The one day `summary` covers, '' for a window. */
+    day?: string; filters: SessionFilters;
     onfilter: (change: Partial<SessionFilters>) => void;
     onrows: (rows: SessionUsage[], partial: boolean) => void;
   } = $props();
@@ -48,7 +51,7 @@
   const filtered = $derived(filters.feature !== 'all' || !!(filters.query.trim() || filters.account || filters.provider));
   const needHistory = $derived(unmetered > 0 || (more && (full || filtered || order === 'metric')));
   const historyPath = $derived(`/usage/report?days=${summary.days}&otto_only=${usage.summaryOttoOnly}&sessions_limit=${HISTORY_PAGE}`
-    + (unmetered ? '&include=unmetered_sessions' : ''));
+    + (day ? `&day=${day}` : '') + (unmetered ? '&include=unmetered_sessions' : ''));
   // Retain the open list during a background refresh of this same window.
   // A different window must never inherit its rows, count or CSV.
   const expanded = $derived(needHistory && history?.path === historyPath ? history : null);
@@ -64,13 +67,12 @@
   // Re-index only when the data changes. A keystroke should never re-sort
   // thousands of sessions or reformat every date and account label.
   const indexed = $derived(sessions.map(s => ({
-    s, time: s.last_active.replace('T', ' '), text: search(s).toLocaleLowerCase(),
+    s, time: activityTime(s.last_active), text: search(s).toLocaleLowerCase(),
   })));
   const sorted = $derived.by(() => {
     const byMetric = order === 'metric';
-    const cost = byMetric && estimate;
     const col = getCollator();
-    const amount = (s: SessionUsage) => s.unmetered ? -1 : cost ? s.cost_usd : s.total_tokens;
+    const amount = (s: SessionUsage) => s.unmetered ? -1 : usageUi.amount(s);
     return [...indexed].sort((a, b) =>
       (byMetric ? amount(b.s) - amount(a.s) : 0) || col.compare(b.time, a.time));
   });
@@ -189,7 +191,7 @@
   {#snippet emptyView()}
     <p class="note">No matching sessions in the loaded history.{partial ? ' Load more history to search older entries.' : ''}</p>
   {/snippet}
-  {#key [order, order === 'metric' && estimate, filters.feature, filters.provider, filters.account, filters.coverage, filters.query].join('\0')}
+  {#key [order, order === 'metric' && estimate, usageUi.cacheReads, filters.feature, filters.provider, filters.account, filters.coverage, filters.query].join('\0')}
   <VirtualList items={rows} estimateHeight={wide ? 72 : 96} class="sess-vlist" findText={search}>
     {#snippet row(s)}
       {@const open = !s.historical && !!(s.kind || s.title) && !['external', 'unmatched', 'deleted'].includes(kind(s))}
@@ -204,7 +206,7 @@
             <span class="meta">No token data</span>
           {:else}
             <span class="value" title={breakdownTitle(s)}>
-              {estimate ? '≈ ' + formatUsd(s.cost_usd) : formatCount(s.total_tokens) + ' tokens'}
+              {estimate ? '≈ ' + formatUsd(s.cost_usd) : formatCount(usageUi.amount(s)) + ' tokens'}
             </span>
           {/if}
         </div>

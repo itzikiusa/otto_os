@@ -4,9 +4,10 @@
 </script>
 
 <script lang="ts">
-  // "Where it went › Model": a per-day stacked chart by model, then one
-  // two-line row per (provider, model), biggest cost first. Data comes
-  // straight from UsageSummary.models / daily_models.
+  // "Where it went › Model": one row per (provider, model) in its provider's
+  // colour, biggest first, and a per-day chart by model one click away. Data
+  // comes straight from UsageSummary.models / daily_models; one day of the
+  // window has no per-day chart.
   import CostRow from './CostRow.svelte';
   import { usageUi } from './usageUiState.svelte';
   import { costRows } from './usageOutlook';
@@ -22,6 +23,7 @@
     models,
     dailyModels,
     days,
+    colors,
     provider = 'all',
     providers, query, onquery,
     onprovider,
@@ -29,6 +31,7 @@
     models: ModelUsage[];
     dailyModels: DailyModelUsage[];
     days: number;
+    colors: Map<string, string>;
     provider?: string;
     providers: string[];
     query: string;
@@ -48,7 +51,7 @@
 
   const shown = $derived(activeProvider === 'all' ? models : models.filter((m) => m.provider === activeProvider));
   const modelKey = (m: { provider: string; model: string }) => `${m.provider}\u0000${m.model}`;
-  const rows = $derived(costRows(shown, modelKey, (m) => m.model, usageUi.chartMetric));
+  const rows = $derived(costRows(shown, modelKey, (m) => m.model, (m) => usageUi.amount(m)));
   // Rows beyond the biggest 50 stay out of the DOM (a provider can record
   // thousands of distinct model names — 15k rows froze the page for 1.7 s);
   // the view's Export still saves every one.
@@ -63,7 +66,7 @@
   const PALETTE = ['var(--cat-1)', 'var(--cat-2)', 'var(--cat-3)', 'var(--cat-4)', 'var(--cat-5)', 'var(--cat-6)'];
   const label = (m: { provider: string; model: string }) => `${usageProviderLabel(m.provider)} · ${m.model || 'unknown'}`;
   const cost = $derived(usageUi.chartMetric === 'cost');
-  const value = (m: { cost_usd: number; total_tokens: number }) => cost ? m.cost_usd : m.total_tokens;
+  const value = (m: DailyModelUsage) => usageUi.amount(m);
   const formatValue = (n: number) => cost ? formatUsd(n) : MODEL_INT_FMT.format(n);
   const tick = (n: number) => cost ? (n >= 1000 ? '$' + formatCount(n) : formatUsd(n)) : formatCount(n);
   const series = $derived.by(() => {
@@ -85,7 +88,7 @@
       const id = modelKey(d);
       const key = keys.has(id) ? id : 'Other';
       e.parts.set(key, (e.parts.get(key) ?? 0) + value(d));
-      e.total += d.total_tokens;
+      e.total += cost ? d.total_tokens : value(d);
       e.cost += d.cost_usd;
     }
     const dates = calendarDayRange(days, [...map.keys()]);
@@ -200,6 +203,8 @@
     <p class="dim small">No usage in this window. Each model appears here with its token counts as agents run.</p>
   {:else}
     {#if byDay.length > 0}
+      <details class="per-day" data-testid="usage-model-days">
+      <summary>Models per day</summary>
       <div class="legend">
         {#each series as s (s.key)}
           <span class="lg"><i style="background: {s.color}"></i>{s.name}</span>
@@ -244,14 +249,14 @@
           <p role="status">{selectedDay.day} · {selectedDayTitle}</p>
         </div>
       {/if}
+      </details>
     {/if}
 
     <div class="rows">
       <p class="dim small">{visibleRows.length} of {rows.length} models · shares of {query.trim() ? 'matching' : 'selected'} {cost ? 'cost' : 'tokens'}</p>
       {#each visibleRows as r (r.key)}
         {@const m = r.item}
-        <CostRow label={m.model || 'unknown'} tokens={m.total_tokens} cost={m.cost_usd} share={r.percent} title={breakdownTitle(m)}
-          sub="{usageProviderLabel(m.provider)} · input {formatCount(m.input_tokens)} · output {formatCount(m.output_tokens)} · cache read {formatCount(m.cache_read_tokens)} · cache write {formatCount(m.cache_write_tokens)}" />
+        <CostRow label={m.model || 'unknown'} item={m} share={r.percent} color={colors.get(m.provider)} title={breakdownTitle(m)} sub={usageProviderLabel(m.provider)} />
       {/each}
       {#if hidden.length > 0}
         <p class="dim small" data-testid="usage-models-more">{formatCount(hidden.length)} smaller models{#if usageUi.chartMetric === 'cost'}{' '}≈ {formatUsd(hiddenCost)}{/if} · Export saves all matching models</p>
@@ -264,6 +269,9 @@
   .models {
     min-inline-size: 0;
   }
+  .per-day { margin-block-end: var(--sp-4); }
+  .per-day > summary { inline-size: fit-content; cursor: pointer; font-size: var(--fs-s); color: var(--accent-text); }
+  .per-day[open] > summary { margin-block-end: var(--sp-4); }
   .model-search { min-inline-size: 0; flex: 1 1 148px; max-inline-size: 100%; }
   .provider-select { display: flex; align-items: center; gap: var(--sp-3); max-inline-size: 100%; }
   .provider-select select { min-inline-size: 0; }
@@ -339,6 +347,7 @@
   .model-chart-details select { max-width: 100%; }
   .model-chart-details p { white-space: pre-line; margin-block: 8px 0; line-height: 1.5; }
   @media (pointer: coarse), (max-width: 640px) {
+    .per-day > summary { line-height: 44px; }
     .model-chart-details select, .model-search, .segmented button, .provider-select select { min-block-size: 44px; }
   }
   .dim {

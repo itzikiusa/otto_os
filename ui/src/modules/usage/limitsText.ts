@@ -91,7 +91,7 @@ export function windowText(w: WindowLimit, stale: boolean, takenAt: string | nul
   return w.active === false ? `${line} · not in effect now` : line;
 }
 
-function leftText(n: number): string {
+export function leftText(n: number): string {
   return n > 0 && n < 1 ? '<1%' : `${Math.round(n)}%`;
 }
 
