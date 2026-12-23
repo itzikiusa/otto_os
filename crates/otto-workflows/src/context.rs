@@ -127,6 +127,10 @@ pub struct RepoEntry {
     pub base_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `error` came from `git_checkout`, so a retry of that step tries the
+    /// entry again. Any other error means there is no checkout to work in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkout_failed: bool,
 }
 
 /// Whether `name` is a bare file name in the run's context dir: not empty,
@@ -1533,6 +1537,7 @@ mod tests {
             base: None,
             error: Some("branch 'feat/typo' is not checked out anywhere in typo".into()),
             base_branch: None,
+            checkout_failed: false,
         };
         // No declarations at all → legacy fallback allowed.
         assert!(all_declared_errored(&[]).is_none());

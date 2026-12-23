@@ -7,6 +7,10 @@ from this file (`packaging/release-manifest.py notes`).
 
 ### What's new in 0.8.6
 
+#### 0.8.6-rc.13
+
+- **Retrying a checkout step works.** In a workflow, **Check out PR / branch** now tries again when a repository could not be fetched or checked out, for example after a short network failure. Before, every retry skipped that repository and the run failed with "no repository to check out".
+
 #### 0.8.6-rc.12
 
 - **"Working" means working.** A session stays **Working** while its own turn runs or any agent it started is still at work, in Claude, Codex, Antigravity, Grok and OpenCode. Its notice comes once, when the last of them ends. After Esc it stops saying Working within a few seconds.

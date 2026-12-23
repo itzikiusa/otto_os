@@ -824,8 +824,9 @@ slot but no agent, no model and no quota, and they finish in seconds.
   the merge-base, and rewrites the entry's `source`, `base` (the merge-base
   commit) and `base_branch`; PRs found by rule are added to `prs.json`. An
   unresolved repository keeps its reason in `repos.json`; the step fails only
-  when no repository resolved. Branch names from the input are checked before
-  git sees them. The step file is the result table.
+  when no repository resolved. A retry of the step tries those repositories
+  again; one that failed before the step (no such repository, no worktree)
+  stays out. Branch names from the input are checked before git sees them. The step file is the result table.
 
 **Run script (`script`).** One command under `/bin/sh -c`, in its own process
 group (killed on timeout, cancel, skip and when the shell exits), with the
