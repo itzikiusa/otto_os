@@ -404,6 +404,7 @@ pub(super) async fn wrap_process_sandbox(
     data_dir: std::path::PathBuf,
     account_home: Option<std::path::PathBuf>,
     custom_homes: Vec<std::path::PathBuf>,
+    git_dirs: Vec<std::path::PathBuf>,
     session_id: Id,
     mcp_prefix: String,
     network: otto_sandbox::NetworkPolicy,
@@ -413,7 +414,7 @@ pub(super) async fn wrap_process_sandbox(
     let program = spec.program.clone();
     let args = spec.args.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let mut extra: Vec<std::path::PathBuf> = Vec::new();
+        let mut extra: Vec<std::path::PathBuf> = git_dirs;
         if let Some(g) = gitdir {
             extra.push(g);
         }
