@@ -55,8 +55,10 @@ Everything is scoped to the current workspace: collections, requests, environmen
 **Request editor tabs** (HTTP and SSE)
 - **Params** and **Headers** — key/value rows with a tick box to skip a row. Headers autocomplete common names and values.
 - **Body** — No body, JSON, Text / XML / HTML (with a format picker), Form (URL-encoded), Multipart form (files) and GraphQL (query plus JSON variables, with **Load schema from server**). **Format** pretty-prints JSON, XML and HTML. Content-Type follows the body type unless you typed your own.
-- **Auth** — No auth, Bearer token, Basic auth, API key (as a header or a query parameter) and OAuth 2.0. OAuth supports the browser flow (authorization code + PKCE), client credentials, username and password, and refresh token. **Get token** fetches the token from the daemon.
-- **Scripts** — Postman-style JavaScript with a `pm` object. **Before sending** can change the request and set variables; **After the response (tests)** can read `pm.response` and declare `pm.test(…)` checks. Scripts run for HTTP only.
+- **Auth** — No auth, Bearer token, Basic auth, API key (as a header or a query parameter), Signed token (JWT) and OAuth 2.0. **Signed token (JWT)** signs a new token with your key for every send; choose the algorithm, how long it is valid, more claims, and the header it goes in. OAuth supports the browser flow (authorization code + PKCE), client credentials, username and password, and refresh token. **Get token** fetches the token from the daemon.
+- **Scripts** — Postman-style scripts with a `pm` object, in JavaScript, Python, Shell, Go, Java or Rust; choose the language beside each one. **Before sending** can change the request and set variables; **After the response (tests)** can read `pm.response` and declare `pm.test(…)` checks. **Insert example** starts with signing a token. Scripts run for HTTP only.
+- **Languages** other than JavaScript run as a program on this computer, for up to 10 seconds, without network or your files, and with their standard library only. Go, Java and Rust are compiled when you save: beside the language stands *Compiling…*, *Ready* or *Doesn't compile*. An error has a button that goes to its line.
+- A script you didn't write here is shown once before it runs. Otto remembers your answer for exactly that text. An agent can't answer it.
 - **Docs** — Markdown notes with a live preview, saved with the request and exported to OpenAPI and Postman.
 - **Settings** — timeout (empty means 60 seconds), follow redirects (up to 10), verify TLS certificates, and **Send through**: directly, an SSH tunnel from your Connections for IP-restricted APIs, or a Kubernetes cluster by port-forward (pick cluster, namespace, target and port; the URL stays as you typed it). The **Allow private addresses** workspace switch lives here too.
 
@@ -88,7 +90,15 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - Up to four streams can be connecting or connected at once. Starting a fifth disconnects the oldest. Closing a tab ends its stream. Switching workspaces closes all streams. The console displays the latest 500 messages.
 
 **Request menu (⋯ next to Save)**
-- Rename…, Duplicate, Save as a copy…, Move to…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Variables used, Session variables…, Cookie jar… and Delete request…. A message has **Message connections…** instead of curl, code and the cookie jar.
+- Rename…, Duplicate, Save as a copy…, Move to…, Presets…, Copy as curl, Generate code… (cURL, JavaScript fetch, TypeScript fetch, Python requests, Go net/http), Import from curl…, Variables used, Session variables…, Cookie jar… and Delete request…. A message has **Message connections…** instead of curl, code and the cookie jar.
+
+**Presets**
+- A preset is a login, a group of headers or a script saved under a name. Change it once and every request that uses it sends the new version.
+- **Save as preset…** and **Use a preset** are in the Auth, Headers and Scripts tabs. A request can use several headers and script presets, in your order, and one login preset. Your own headers replace those of a preset with the same name.
+- **Make a copy** makes a preset the request's own, so later changes don't reach it.
+- ⋯ → **Presets…** shows all of them and which requests use them. Deleting one that is in use first gives each request its own copy.
+- Right-click a collection or folder and choose **Use a preset…** to use one in every request in it. Requests with another login keep it unless you tick to replace it.
+- **Needs a key** means that nobody entered its key yet, for example because an agent made the login without knowing its key. Enter it once, in **Presets** or in the Auth tab of a request that uses it.
 
 **Collections**
 - Each request takes one line; hover it for the full address. The filter button beside **Find** shows one method, or one broker's messages, only.
@@ -97,6 +107,7 @@ Everything is scoped to the current workspace: collections, requests, environmen
 **API from a repository**
 - **Add a repository…** at the top of the page, or **Import… → Repository**: pick a repository or a folder. Otto reads its code and shows what it found, each route linked to its file and line. **Create collection** saves it with folders, parameters, logins, example bodies, an environment and a full OpenAPI document. If you had no environment chosen, the new one is chosen for you. No request is sent.
 - You can close the dialog while it reads. A message says when it is done. **Stop reading** cancels it.
+- Reading code is never complete, so Otto says that some routes or details may be missing, how many places need a look and, where it knows, why.
 - **Compare with the code** in the collection's menu shows what is checked and what needs a look. **OpenAPI file** views or saves the document.
 - **Update from repo** lists what changed before it applies it. Your own edits stay, removed routes are flagged, and no request is deleted.
 - **Fill gaps…** asks an agent to look for what Otto could not read. Its proposals are a draft until you accept them.
@@ -118,7 +129,7 @@ Everything is scoped to the current workspace: collections, requests, environmen
 - **Run** saves first, then runs in the daemon. You get a per-step report, **Cancel run** while it runs, and a **Run history** with the request versions each run used.
 
 **Agents**
-- Agent sessions get these Otto tools: `otto_api_list`, `otto_api_get_request` and `otto_api_history` (read-only, secrets masked), plus `otto_api_execute`, `otto_api_upsert_request` and `otto_api_run_automation`, which send real requests or save changes.
+- Agent sessions get these Otto tools: `otto_api_list`, `otto_api_get_request`, `otto_api_history` and `otto_api_list_presets` (read-only, secrets masked), plus `otto_api_execute`, `otto_api_upsert_request` and `otto_api_run_automation`, which send real requests or save changes. `otto_api_save_preset` and `otto_api_use_preset` make presets and put them on requests, also on a whole collection. An agent needs no key for a login preset: it names an environment variable or leaves the key for you to enter.
 - For agents, methods other than GET, HEAD and OPTIONS need explicit confirmation, secrets are resolved on the daemon and scrubbed from results, and JWTs come back as decoded claims.
 
 ## Keyboard shortcuts
@@ -138,12 +149,12 @@ Everything is scoped to the current workspace: collections, requests, environmen
 ## Tips and limits
 
 - **Access:** the page needs the API client feature. Workspace viewers can look around but not send or change anything; sending, saving, importing files, Git sync, environments and automations need editor access. **Allow private addresses** is admin-only and applies to everyone in the workspace.
-- **Secrets:** auth tokens and passwords move to the macOS Keychain when you save. They are never shown again or exported. To share one secret across requests, put it in an environment as a secret variable.
+- **Secrets:** auth tokens and passwords move to the macOS Keychain when you save. They are never shown again or exported. To share one login across requests, save it as a preset; to share one secret, put it in an environment as a secret variable.
 - **Secrets are bound to hosts.** Sending a stored secret to a host it hasn't gone to before asks **Send a secret to a new host?** first.
 - Localhost and private networks (10.x, 192.168.x…) are blocked by default. An SSH tunnel (**Send through**) sends from the bastion instead, for public APIs that only accept whitelisted IPs. To reach a service inside a cluster, send through Kubernetes: it needs edit access on the Kubernetes page, and changes on a production cluster ask for the target's name.
 - Requests time out after 60 seconds unless you set a timeout.
 - Response bodies over 256 KB are shown raw; text over 512 KB is truncated (download it from ⋯); bodies over 25 MB aren't loaded at all.
-- Interactive scripts run in a sandboxed worker for up to 5 seconds. They are not a security sandbox; only run scripts you trust.
+- JavaScript you send from the page runs in a sandboxed worker for up to 5 seconds. They are not a security sandbox; only run scripts you trust.
 - Automation datasets are limited to 1 MiB and 1,000 requests per run.
 - History keeps response bodies. Set a retention limit if you call APIs that return sensitive data.
 - In a request, unset `{{variables}}` are sent literally; a message with one isn't sent. Check for amber in the URL and the line that names the missing one before you send.

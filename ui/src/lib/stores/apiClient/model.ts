@@ -7,13 +7,14 @@
 import { confirmer } from '../../confirm.svelte';
 import type {
   ApiAuth, ApiBodyMode, ApiEnvironment, ApiHistoryEntry, ApiKeyVal, ApiOverviewRequest, ApiRequest, ApiRequestItem,
-  ApiRequestExtras, ApiResponse, ApiSecretable, Id, K8sRoute,
-  MessageSettings,
+  ApiRequestExtras, ApiResponse, ApiSavedLinks, ApiSecretable, Id, K8sRoute,
+  MessageSettings, ScriptLang,
 } from '../../api/types';
 import { isSecretRef } from '../../api/types';
 import type { TestResult } from '../../api/scripts';
 import type { LostCredential } from '../../api/apiSecretShapes';
 import { asRoute } from '../../api/k8sRoute';
+import { scriptLang, storedScripts } from '../../api/scriptLangs';
 import { isBlankMessage, messageColumns, sanitizeMessage } from '../../api/messageShape';
 import { newId } from '../../id';
 
@@ -91,12 +92,17 @@ export interface ApiDraft {
   /** Send the request into a Kubernetes cluster by port-forward; never together
    *  with `ssh_connection_id`. null = the environment's route, if it has one. */
   k8s_route?: K8sRoute | null;
-  /** Pre-request JS (runs before send; can mutate request + set variables). */
+  /** Pre-request script (runs before send; can mutate request + set variables). */
   pre_request_script?: string;
-  /** Post-response JS (runs after; reads response, sets variables, tests). */
+  /** Post-response script (runs after; reads response, sets variables, tests). */
   post_response_script?: string;
+  /** Their languages; absent = JavaScript. */
+  pre_lang?: ScriptLang;
+  post_lang?: ScriptLang;
   /** GraphQL variables (JSON) — combined with the query body when body_mode=graphql. */
   graphql_variables?: string;
+  /** The saved login, header groups and scripts it uses (lib/api/savedParts.ts). */
+  saved?: ApiSavedLinks;
   /** Free-form Markdown documentation for this request. */
   docs?: string;
   /** UI-only: the collection a new draft was started in ("New request here"),
@@ -171,7 +177,7 @@ export function confirmNewHost(host: string, ctx: NewHostContext = {}): Promise<
 /** Auth secret members in plain words. */
 export const SECRET_LABELS: Record<string, string> = {
   token: 'bearer token', password: 'password', value: 'API key', client_secret: 'client secret',
-  refresh_token: 'refresh token', access_token: 'access token',
+  refresh_token: 'refresh token', access_token: 'access token', signing_key: 'signing key',
 };
 
 /** Stored secrets a draft would send: Keychain-backed auth members plus
@@ -180,7 +186,8 @@ export function draftSecrets(d: ApiDraft, env: ApiEnvironment | null): string[] 
   const out: string[] = [];
   const auth = d.auth as unknown as Record<string, unknown>;
   for (const [k, v] of Object.entries(auth)) {
-    if (isSecretRef(v as ApiSecretable)) out.push(`the saved ${SECRET_LABELS[k] ?? k} (Keychain)`);
+    // `saved` is the daemon's own mark beside a saved login, no credential.
+    if (k !== 'saved' && isSecretRef(v as ApiSecretable)) out.push(`the saved ${SECRET_LABELS[k] ?? k} (Keychain)`);
   }
   if (env?.secret_keys.length) {
     const text = [d.url, d.body, JSON.stringify(d.message ?? ''), ...d.headers.map((h) => h.value), ...d.query.map((q) => q.value),
@@ -201,6 +208,22 @@ export function secretMasked(v: ApiSecretable | undefined | null): string {
   return typeof v === 'string' ? v : '';
 }
 
+/** Links to saved parts from an untrusted value, members in one order;
+ *  undefined when there are none. */
+export function savedLinks(raw: unknown): ApiSavedLinks | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const o = raw as Record<string, unknown>, out: ApiSavedLinks = {};
+  if (typeof o.auth === 'string' && o.auth) out.auth = o.auth;
+  for (const slot of ['headers', 'pre', 'post'] as const) {
+    const ids = o[slot];
+    if (Array.isArray(ids)) {
+      const kept = [...new Set(ids.filter((id): id is Id => typeof id === 'string' && id !== ''))];
+      if (kept.length) out[slot] = kept;
+    }
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** Serialize the draft's once-draft-only fields into the persisted `extras`
  * object. An explicit empty v1 object clears previously saved extras. */
 export function draftToExtras(d: ApiDraft): ApiRequestExtras {
@@ -208,9 +231,10 @@ export function draftToExtras(d: ApiDraft): ApiRequestExtras {
   if (d.kind && d.kind !== 'http') { extras.transport = d.kind; }
   if (d.graphql_variables?.trim()) { extras.graphql_variables = d.graphql_variables; }
   if (d.docs?.trim()) { extras.docs_md = d.docs; }
-  const pre = d.pre_request_script?.trim() ? d.pre_request_script : undefined;
-  const post = d.post_response_script?.trim() ? d.post_response_script : undefined;
-  if (pre || post) { extras.scripts = { ...(pre ? { pre } : {}), ...(post ? { post } : {}) }; }
+  const scripts = storedScripts({ code: d.pre_request_script ?? '', lang: d.pre_lang }, { code: d.post_response_script ?? '', lang: d.post_lang });
+  if (scripts) { extras.scripts = scripts; }
+  const saved = savedLinks(d.saved);
+  if (saved) { extras.saved = saved; }
   const s = d.settings;
   if (s && (s.timeout_ms != null || !s.follow_redirects || !s.verify_ssl || s.send_direct)) {
     extras.settings = {
@@ -233,8 +257,10 @@ export function extrasToDraft(d: ApiDraft, extras: ApiRequestExtras | null | und
   if (out.kind === 'message') out.message = sanitizeMessage(extras.message);
   if (typeof extras.graphql_variables === 'string') out.graphql_variables = extras.graphql_variables;
   if (typeof extras.docs_md === 'string') out.docs = extras.docs_md;
-  if (extras.scripts?.pre) out.pre_request_script = extras.scripts.pre;
-  if (extras.scripts?.post) out.post_response_script = extras.scripts.post;
+  if (extras.scripts?.pre) { out.pre_request_script = extras.scripts.pre; out.pre_lang = scriptLang(extras.scripts.pre_lang); }
+  if (extras.scripts?.post) { out.post_response_script = extras.scripts.post; out.post_lang = scriptLang(extras.scripts.post_lang); }
+  const saved = savedLinks(extras.saved);
+  if (saved) out.saved = saved;
   if (extras.grpc) { out.proto = extras.grpc.proto; out.grpc_method = extras.grpc.method; }
   if (extras.settings) {
     out.settings = {
@@ -352,6 +378,9 @@ export function sanitizeDraft(raw: unknown): ApiDraft | null {
         ? (d.auth as ApiAuth)
         : { type: 'none' },
     k8s_route: asRoute(d.k8s_route) ?? undefined,
+    saved: savedLinks(d.saved),
+    pre_lang: scriptLang(d.pre_lang),
+    post_lang: scriptLang(d.post_lang),
   };
 }
 

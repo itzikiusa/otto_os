@@ -479,7 +479,7 @@
   // ── Failure hints ("always blocked" = metadata / Otto's own port: allowing private can't help)
   const blockedPrivate = $derived(!!failure && !/always blocked/i.test(failure) && /ssrf|blocked address|private|loopback/i.test(failure));
   const timedOut = $derived(!!failure && /timed? ?out/i.test(failure));
-  const isScriptFailure = $derived(!!failure && /script/i.test(failure));
+  const isScriptFailure = $derived(!!failure && /script|^Preset “/i.test(failure));
   const failureTitle = $derived(
     blockedPrivate ? 'Blocked: this address is on a private network'
       : timedOut ? 'The request timed out'

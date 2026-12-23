@@ -52,6 +52,9 @@ export interface RepoReport {
   spec_errors: string[];
   example_errors: string[];
   secrets_hidden: number;
+  /** Why something is not known, a sentence each (a library that is not on
+   *  this computer); absent in what an older version read. */
+  notes?: string[];
 }
 
 export type RepoOriginCounts = Record<RepoOrigin, number>;

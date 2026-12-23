@@ -452,6 +452,8 @@ export class ApiDrafts {
           ? {reason:'History retained only a body preview. Replace the body before sending or saving.',body:restoredBody}
           : undefined,
       auth: un.auth,
+      // The headers are already the merged ones; the login is used again as it is now.
+      ...(typeof snap.saved_auth === 'string' && snap.saved_auth ? { saved: { auth: snap.saved_auth } } : {}),
       ssh_connection_id: snap.ssh_connection_id ?? null,
       k8s_route: route,
       proto: '',

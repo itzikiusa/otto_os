@@ -9,7 +9,7 @@
   import RepoChecks from './RepoChecks.svelte';
   import RepoLooks from './RepoLooks.svelte';
   import RepoTable from './RepoTable.svelte';
-  import { checkLines, countsLine, needsLook, readNotes, shortCommit } from './repoModel';
+  import { checkLines, countsLine, limitsText, needsLook, readNotes, shortCommit } from './repoModel';
 
   interface Props { review: RepoReview; root: string; name: string; envId: string; envName: string; address: string }
   let { review, root, name = $bindable(), envId = $bindable(), envName = $bindable(), address = $bindable() }: Props = $props();
@@ -27,6 +27,7 @@
 <p class="sum">
   <strong>{plural(review.operations.length, 'route')}</strong>{#if review.branch}{' '}on <strong>{review.branch}</strong>{/if}{#if review.commit}{' '}at <code>{shortCommit(review.commit)}</code>{/if}. {countsLine(review.counts)}
 </p>
+<p class="note">{limitsText(lookCount)}</p>
 {#each notes as note (note)}<p class="note">{note}</p>{/each}
 <RepoChecks lines={checkLines(review.report, review.operations)} />
 

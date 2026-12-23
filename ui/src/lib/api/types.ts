@@ -11,6 +11,7 @@ export * from './types/gha';
 export * from './types/agent-runtime'; // Includes RuntimeThreadPage, TurnInput and RuntimeDraftContent.plan.
 export * from './types/api-client';
 export * from './types/api-repo';
+export * from './types/api-scripts';
 export * from './types/api-message';
 export * from './types/auth'; // Includes separate built-in and plugin grants.
 export * from './types/automation';

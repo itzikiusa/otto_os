@@ -9,13 +9,17 @@ import { api, isAbortError } from '../../api/client';
 import { appLive } from '../../live';
 import { toasts } from '../../toast.svelte';
 import { loadErrorText, providerErrorText } from '../../loadError';
-import { mergeVariableWrites, type PreRequestReq } from '../../api/scripts';
+import { mergeVariableWrites, type PreRequestReq, type TestResult } from '../../api/scripts';
 import { runScript } from '../../api/scriptRunner';
 import { parseGraphqlVariables } from '../../api/graphqlVars';
 import type { ApiResponse, ExecuteApiReq, GrpcInvokeReq, Id } from '../../api/types';
 import type { ApiClientStore } from '../apiClient.svelte';
 import { sendConfirmed } from './confirmSend';
 import { confirmNewHost, draftSecrets, liveKv, type ApiDraft } from './model';
+import { savedAccess } from './savedAccess.svelte';
+import type { ScriptStep, WholeRequest } from '../../api/savedParts';
+import type { ScriptInput } from '../../api/scriptProtocol';
+import { scriptPlace } from './typedScripts';
 import { safeJsonParseArray, safeJsonParseResult } from '../../safeJson.ts';
 
 /** The store members this part reads and calls (its whole contract with the façade). */
@@ -130,6 +134,9 @@ export class ApiExecute {
       // gRPC has no SSH tunnel; the environment's route doesn't stand in for one.
       send_direct:draft.settings?.send_direct || !!draft.ssh_connection_id || undefined};
     try {
+      const whole = draft.saved ? await savedAccess.whole(draft) : null;
+      if (!current()) return null;
+      if (whole) { draft = whole.draft; body.headers = liveKv(draft.headers); }
       const resp = await sendConfirmed(
         (confirms) => api.long.post<ApiResponse>(`${base}/grpc/invoke`, {...body,...confirms}, signal),
         (host) => confirmNewHost(host, {method:'gRPC',url:body.url,secrets:draftSecrets(draft,env)}),
@@ -150,7 +157,16 @@ export class ApiExecute {
   async executeMessage(draft: ApiDraft = this.host.draft): Promise<ApiResponse | null> {
     const issue = this.replayIssue(draft);
     if (issue) { this.host.tabSet.patchSlot(draft.tabId, {error: issue}); return null; }
-    const owned = $state.snapshot(draft) as ApiDraft, vars = {...this.runtimeVars};
+    let owned = $state.snapshot(draft) as ApiDraft;
+    const vars = {...this.runtimeVars}, ownsWorkspace = this.host.workspaceOwner();
+    try {
+      const whole = owned.saved ? await savedAccess.whole(owned) : null;
+      if (!ownsWorkspace()) return null;
+      if (whole) owned = whole.draft;
+    } catch (e) {
+      this.host.tabSet.patchSlot(owned.tabId, {resp: null, error: providerErrorText(e), history: null});
+      return null;
+    }
     try {
       return await (await import('./messageSend')).sendMessage(this.host, owned, vars);
     } catch (e) {
@@ -159,8 +175,9 @@ export class ApiExecute {
     }
   }
 
-  /** Send the given draft through the daemon. Sets lastResponse + refreshes history. */
-  async execute(draft: ApiDraft = this.host.draft): Promise<ApiResponse | null> {
+  /** Send the given draft through the daemon. Sets lastResponse + refreshes history.
+   *  `given`: the draft with its saved parts, as a person agreed to send it. */
+  async execute(draft: ApiDraft = this.host.draft, given?: WholeRequest | null): Promise<ApiResponse | null> {
     const base = this.host.base();
     if (!base) { toasts.error('No workspace selected'); return null; }
     if (!draft.url.trim()) { toasts.error('URL is empty'); return null; }
@@ -189,18 +206,28 @@ export class ApiExecute {
     const plainEnv = {...this.host.activeEnv?.variables};
     let scriptVars = {...plainEnv, ...runtimeVars};
     const logs: string[] = [];
-    let reqCtx: PreRequestReq = {
-      method: draft.method, url: draft.url,
-      headers: draft.headers.map(h => ({...h})), body: draft.body,
-    };
     try {
+      // The saved login, header groups and scripts it points at, as they are now.
+      const whole = given ?? (draft.saved ? await savedAccess.whole(draft) : null);
+      checkCurrent();
+      if (whole) draft = whole.draft;
+      const own = (code = '', lang?: ScriptStep['lang']): ScriptStep[] => (code.trim() ? [{ name: null, code, ...(lang ? { lang } : {}) }] : []);
+      const secretKeys = this.host.activeEnv?.secret_keys ?? [];
+      // JavaScript runs here, every other language in the daemon.
+      const run = async (step: ScriptStep, input: ScriptInput) => (step.lang
+        ? (await import('./scriptRuns.svelte')).scriptRuns.run(step, input, scriptPlace(tabId, input.kind), secretKeys, signal)
+        : runScript(input, signal, undefined, { reuse: true }));
+      let reqCtx: PreRequestReq = {
+        method: draft.method, url: draft.url,
+        headers: draft.headers.map(h => ({...h})), body: draft.body,
+      };
       // Bad variables JSON fails the send here, inline, before any script runs.
       const gqlVariables = draft.body_mode === 'graphql' ? parseGraphqlVariables(draft.graphql_variables) : null;
-      if (draft.pre_request_script?.trim()) {
-        const pre = await runScript({ kind:'pre', code:draft.pre_request_script, request:reqCtx, vars:scriptVars }, signal, undefined, { reuse: true });
+      for (const step of whole?.pre ?? own(draft.pre_request_script, draft.pre_lang)) {
+        const pre = await run(step, { kind:'pre', code:step.code, request:reqCtx, vars:scriptVars });
         checkCurrent();
         logs.push(...pre.run.logs.map(l => `[pre] ${l}`));
-        if (pre.run.error) throw new Error(`Pre-request script failed: ${pre.run.error}`);
+        if (pre.run.error) throw new Error(`${step.name === null ? 'Pre-request script' : `Preset “${step.name}”`} failed: ${pre.run.error}`);
         if (!pre.request) throw new Error('Pre-request script returned no request.');
         reqCtx = pre.request; scriptVars = pre.vars;
         runtimeVars = mergeVariableWrites(runtimeVars, pre.run.writes ?? {});
@@ -214,7 +241,8 @@ export class ApiExecute {
       const settings = draft.settings;
       const body: ExecuteApiReq = {
         method:reqCtx.method, url:reqCtx.url, headers:liveKv(reqCtx.headers), query:liveKv(draft.query),
-        body_mode:draft.body_mode, body:effectiveBody, auth:draft.auth,
+        body_mode:draft.body_mode, body:effectiveBody, auth:whole?.savedAuth ? {type:'none'} : draft.auth,
+        ...(whole?.savedAuth ? {saved_auth:whole.savedAuth} : {}),
         environment_id:environmentId,
         timeout_ms:settings?.timeout_ms ?? null, follow_redirects:settings?.follow_redirects ?? true,
         verify_ssl:settings?.verify_ssl ?? true,
@@ -242,30 +270,33 @@ export class ApiExecute {
       // Skip redundant history fetch ONLY while the live WS is actively connected
       // and delivering `api_history_appended` updates (reconciled on reconnect).
       if (!(appLive.connected() && this.host.isHistoryWsLive?.())) void this.host.loadHistory();
-      if (draft.post_response_script?.trim()) {
+      const after = whole?.post ?? own(draft.post_response_script, draft.post_lang);
+      if (after.length) {
         const headers: Record<string, string> = {};
         for (const h of resp.headers) headers[h.key.toLowerCase()] = h.value;
-        try {
-          const post = await runScript({kind:'post', code:draft.post_response_script,
-            response:{code:resp.status,status:resp.status_text,responseTime:resp.duration_ms,headers,bodyText:resp.body}, vars:scriptVars}, signal, undefined, { reuse: true });
-          checkCurrent();
-          logs.push(...post.run.logs.map(l => `[test] ${l}`));
-          const tests = post.run.error
-            ? [...post.run.tests, { name: 'Post-response script', passed: false, error: post.run.error }]
-            : post.run.tests;
-          if (ownsView()) this.host.tabSet.patchSlot(tabId, { tests });
-          if (post.run.error) logs.push(`[test] error: ${post.run.error}`);
-          else this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, post.run.writes ?? {})};
-        } catch (postErr) {
-          if (isAbortError(postErr) || !ownsExecution()) throw postErr;
-          // Preserve the already-received HTTP response when post-response script throws (UX #75).
-          const msg = providerErrorText(postErr);
-          logs.push(`[test] error: ${msg}`);
-          if (ownsView()) {
-            this.host.tabSet.patchSlot(tabId, {
-              tests: [{ name: 'Post-response script', passed: false, error: msg }],
-            });
+        // Each on its own: one that fails is a failed test, the others still run.
+        let tests: TestResult[] = [];
+        for (const step of after) {
+          const name = step.name === null ? 'Post-response script' : `Preset “${step.name}”`;
+          try {
+            const post = await run(step, {kind:'post', code:step.code,
+              response:{code:resp.status,status:resp.status_text,responseTime:resp.duration_ms,headers,bodyText:resp.body}, vars:scriptVars});
+            checkCurrent();
+            logs.push(...post.run.logs.map(l => `[test] ${l}`));
+            tests = [...tests, ...post.run.tests, ...(post.run.error ? [{ name, passed: false, error: post.run.error }] : [])];
+            if (post.run.error) logs.push(`[test] error: ${post.run.error}`);
+            else {
+              scriptVars = mergeVariableWrites(scriptVars, post.run.writes ?? {});
+              this.runtimeScopes = {...this.runtimeScopes, [wid]: mergeVariableWrites(this.runtimeScopes[wid] ?? {}, post.run.writes ?? {})};
+            }
+          } catch (postErr) {
+            if (isAbortError(postErr) || !ownsExecution()) throw postErr;
+            // Preserve the already-received HTTP response when post-response script throws (UX #75).
+            const msg = providerErrorText(postErr);
+            logs.push(`[test] error: ${msg}`);
+            tests = [...tests, { name, passed: false, error: msg }];
           }
+          if (ownsView()) this.host.tabSet.patchSlot(tabId, { tests });
         }
       }
       if (ownsView()) this.host.tabSet.patchSlot(tabId, { logs });
@@ -297,13 +328,13 @@ export class ApiExecute {
   /** Keep the schema across query body edits, never across routing or
    *  credential changes, including a different value for {{host}}. */
   private schemaOwner(): () => boolean {
-    const { tabId, url, auth, headers, query, ssh_connection_id, k8s_route } = this.host.draft;
+    const { tabId, url, auth, headers, query, saved, ssh_connection_id, k8s_route } = this.host.draft;
     const wid = this.host.wsId(), env = this.host.activeEnv, vars = this.runtimeScopes[wid ?? ''];
     return () => {
       const draft = this.host.draft;
       return this.host.wsId() === wid && this.host.activeEnv === env && this.runtimeScopes[wid ?? ''] === vars
         && draft.tabId === tabId && draft.url === url && draft.auth === auth && draft.headers === headers
-        && draft.query === query && draft.ssh_connection_id === ssh_connection_id && draft.k8s_route === k8s_route;
+        && draft.query === query && draft.saved === saved && draft.ssh_connection_id === ssh_connection_id && draft.k8s_route === k8s_route;
     };
   }
   graphqlIntrospecting = $state(false);
@@ -326,9 +357,11 @@ export class ApiExecute {
     const q = `query{__schema{queryType{name}mutationType{name}types{name kind fields{name}}}}`;
     this.graphqlIntrospecting = true;
     try {
+      const whole = draft.saved ? await savedAccess.whole(draft) : null, sent = whole?.draft ?? draft;
+      if (!current()) return;
       // Forward the draft's live headers, query params, runtime vars, settings,
       // and SSH tunnel so authenticated / private GraphQL endpoints introspect (UX #73).
-      const headers = liveKv(draft.headers);
+      const headers = liveKv(sent.headers);
       if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
         headers.push({ key: 'Content-Type', value: 'application/json', enabled: true });
       }
@@ -339,7 +372,8 @@ export class ApiExecute {
         headers,
         query: liveKv(draft.query),
         body_mode: 'json', body: JSON.stringify({ query: q }),
-        auth: draft.auth, environment_id: environmentId,
+        auth: whole?.savedAuth ? { type: 'none' } : draft.auth, environment_id: environmentId,
+        ...(whole?.savedAuth ? { saved_auth: whole.savedAuth } : {}),
         timeout_ms: settings?.timeout_ms ?? null,
         follow_redirects: settings?.follow_redirects ?? true,
         verify_ssl: settings?.verify_ssl ?? true,
@@ -349,7 +383,7 @@ export class ApiExecute {
       };
       const resp = await sendConfirmed(
         (confirms) => api.long.post<ApiResponse>(`${base}/execute`, { ...body, ...confirms }),
-        (host) => confirmNewHost(host, { method: 'POST', url: draft.url, secrets: draftSecrets(draft, this.host.activeEnv) }),
+        (host) => confirmNewHost(host, { method: 'POST', url: draft.url, secrets: draftSecrets(sent, this.host.activeEnv) }),
         current,
       );
       if (!resp || !current()) return;

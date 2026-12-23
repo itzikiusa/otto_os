@@ -101,13 +101,15 @@ export function classifyProdTarget(opts: {
   kind: string;
   method?: string | null;
   preRequestScript?: string | null;
+  /** Its language, when that isn't JavaScript: any such script may change the request. */
+  preRequestLang?: string | null;
 }): ProdTargetClassification {
   const resolvedUrl = resolveTemplateUrl(opts.url, opts.vars);
   const host = extractUrlHost(resolvedUrl);
   const envProd = isProdApiEnv(opts.envName);
   const urlProd = isProdApiUrl(resolvedUrl);
   const isProd = envProd || urlProd;
-  const scriptCanAlterRequest = opts.kind === 'http' && scriptMayAlterRequest(opts.preRequestScript);
+  const scriptCanAlterRequest = opts.kind === 'http' && (scriptMayAlterRequest(opts.preRequestScript) || !!(opts.preRequestLang && opts.preRequestScript?.trim()));
   const mayMutate = isMutatingApiCall(opts) || scriptCanAlterRequest;
   const reason = envProd && urlProd
     ? `Environment “${opts.envName}” and host ${host}`

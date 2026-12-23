@@ -7,6 +7,8 @@ import { forDuplicate } from '../../lib/api/apiSecretShapes';
 import { routeInUse, routeLabel } from '../../lib/api/k8sRoute';
 import { confirmer } from '../../lib/confirm.svelte';
 import { toasts } from '../../lib/toast.svelte';
+import { savedAccess } from '../../lib/stores/apiClient/savedAccess.svelte';
+import { toastError } from '../../lib/toastError';
 import { copyTextOrThrow, COPY_FAILED_BODY } from '../../lib/clipboard';
 import type { MenuItem } from '../../lib/contextmenu.svelte';
 import type { ApiRequest, ApiRequestItem, Id } from '../../lib/api/types';
@@ -127,10 +129,11 @@ export function outsideOttoNote(draft: ApiDraft): string | undefined {
 
 export async function copyTabCurl(draft: ApiDraft): Promise<void> {
   try {
-    await copyTextOrThrow(apiClient.toCurl(draft));
+    const whole = await savedAccess.whole(draft).catch((e: unknown) => { toastError('Couldn’t copy', e); throw null; });
+    await copyTextOrThrow(apiClient.toCurl(whole?.draft ?? draft));
     toasts.success('Copied as cURL', outsideOttoNote(draft));
-  } catch {
-    toasts.error('Couldn’t copy', COPY_FAILED_BODY);
+  } catch (e) {
+    if (e) toasts.error('Couldn’t copy', COPY_FAILED_BODY);
   }
 }
 

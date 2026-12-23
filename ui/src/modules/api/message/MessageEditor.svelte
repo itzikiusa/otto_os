@@ -14,6 +14,7 @@
   import { apiClient, withMessage } from '../../../lib/stores/apiClient.svelte';
   import { toasts } from '../../../lib/toast.svelte';
   import MissingVariable from '../MissingVariable.svelte';
+  import HeaderPresets from '../saved/HeaderPresets.svelte';
   import MessageFields from './MessageFields.svelte';
   import MessageOptions from './MessageOptions.svelte';
 
@@ -115,7 +116,7 @@
       {/if}
     {:else if shown === 'fields'}
       <p class="help">{fields.hint}</p>
-      <MessageFields noun={fields.one} typed={kind === 'sqs'} rows={m.headers} onchange={(headers) => set({ headers })} />
+      <HeaderPresets some={live > 0}><MessageFields noun={fields.one} typed={kind === 'sqs'} rows={m.headers} onchange={(headers) => set({ headers })} /></HeaderPresets>
     {:else if shown === 'options'}
       <MessageOptions message={m} onchange={set} />
     {:else}

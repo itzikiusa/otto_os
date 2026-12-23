@@ -97,12 +97,12 @@ export type OttoEvent =
       steps_done: number;
     }
   | {
-      /** A saved request / collection / environment / automation changed —
+      /** A saved request / collection / environment / automation / saved part changed —
        *  by the UI, an agent's MCP tool or another user (perf2 N4). `id` is
        *  null for a bulk change; an import emits one event per row. */
       type: 'api_client_changed';
       workspace_id: Id;
-      kind: 'request' | 'collection' | 'environment' | 'automation';
+      kind: 'request' | 'collection' | 'environment' | 'automation' | 'saved_part';
       id: Id | null;
       deleted: boolean;
     }

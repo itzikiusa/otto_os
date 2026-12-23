@@ -1,17 +1,17 @@
 <script lang="ts" module>
-  import type { ApiAuth as ModuleApiAuth, ApiBodyMode as ModuleApiBodyMode } from '../../lib/api/types';
+  import type { ApiBodyMode as ModuleApiBodyMode } from '../../lib/api/types';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const LazyApiDocsTab = lazyComponent(() => import('./ApiDocsTab.svelte'));
   const MessageAddress = lazyComponent(() => import('./message/MessageAddress.svelte'));
   const MessageEditor = lazyComponent(() => import('./message/MessageEditor.svelte'));
   const SendThrough = lazyComponent(() => import('./SendThrough.svelte'));
-  const warmOAuth = (): void => void import('./oauthFlow').catch(() => {});
+  const AuthTab = lazyComponent(() => import('./saved/AuthTab.svelte'));
+  const ScriptsTab = lazyComponent(() => import('./saved/ScriptsTab.svelte'));
   interface GrpcMethod { name: string; full: string; input_type: string; output_type: string; input_schema: string; client_streaming: boolean; server_streaming: boolean; }
   interface GrpcService { name: string; methods: GrpcMethod[]; }
   const grpcServicesCache = new Map<string, GrpcService[]>();
   const lastGrpcTemplateByTab = new Map<string, string>();
   const wsSavedBody = new Map<string, { method: string; body_mode: ModuleApiBodyMode; body: string; ssh_connection_id?: string | null }>();
-  const authBackupByTab = new Map<string, Partial<Record<ModuleApiAuth['type'], ModuleApiAuth>>>();
   let grpcCacheWorkspace: string | null = null;
   /** The Full URL fold under the parameters, the same for every request. */
   let fullUrlOpen = $state(false);
@@ -24,7 +24,7 @@
   // Params / Headers / Body / Auth / Scripts / Docs / Settings, each with a
   // one-line explanation. The panel adds a name row; on the page the tab names
   // the request and RequestActions (Save ⌘S, ⋯) ends the tab strip.
-  import { AUTH_TYPES, AUTH_SHORT, REQUEST_KINDS } from './requestChoices';
+  import { AUTH_SHORT, REQUEST_KINDS } from './requestChoices';
   import { formCodec, type FieldType, type FormRow } from './formRows';
   import { untrack, type Snippet } from 'svelte';
   import { announceShown } from '../../lib/announce.svelte';
@@ -35,6 +35,7 @@
   import Switch from '../../lib/components/Switch.svelte';
   import Icon from '../../lib/components/Icon.svelte';
   import RequestFields from './RequestFields.svelte';
+  import HeaderPresets from './saved/HeaderPresets.svelte';
   import { environmentLabel } from './environmentLabels.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
@@ -53,12 +54,13 @@
   import { apiClient, HTTP_METHODS, defaultSettings, confirmNewHost, draftSecrets, type ApiDraft, type ApiRequestKind, type ApiSettings } from '../../lib/stores/apiClient.svelte';
   import { apiStream } from '../../lib/stores/apiStream.svelte';
   import { sendConfirmed } from '../../lib/stores/apiClient/confirmSend';
-  import { api, baseUrl, isAbortError } from '../../lib/api/client';
+  import { savedAccess } from '../../lib/stores/apiClient/savedAccess.svelte';
+  import type { PresetProblem, WholeRequest } from '../../lib/api/savedParts';
+  import { api } from '../../lib/api/client';
   import { confirmProd } from '../../lib/confirmProd';
   import { classifyProdTarget } from './prodGuard';
   import { fullRequestUrl, requestVarNames, resolveVarForSend, splitVars, varNames } from '../../lib/api/apiVars';
-  import type { ApiAuth, ApiBodyMode, ApiKeyVal, ApiSecretable, GrpcReflectReq } from '../../lib/api/types';
-  import { isSecretRef } from '../../lib/api/types';
+  import type { ApiBodyMode, ApiKeyVal, GrpcReflectReq } from '../../lib/api/types';
   import { ws } from '../../lib/stores/workspace.svelte';
   import { toasts } from '../../lib/toast.svelte';
   import { confirmer } from '../../lib/confirm.svelte';
@@ -77,6 +79,9 @@
 
   // The draft lives in the store so the page + panel share one editing target.
   const draft = $derived(apiClient.draft);
+  /** The draft with its presets, for what is shown about it. */
+  const whole = $derived(savedAccess.view(draft));
+  $effect(() => { if (draft.saved && apiClient.wsId()) untrack(() => void savedAccess.warm()); });
   const canEdit = $derived(apiClient.home.canEdit);
 
   /** Body editors stop colouring while a line is longer than this: a pasted
@@ -207,7 +212,7 @@
   });
   const bodyVars = $derived(draft.body.length <= BODY_VAR_SCAN_SYNC_MAX ? varNames(draft.body) : deferredBodyVars);
   const usedVars = $derived(
-    requestVarNames(draft, bodyVars).map((n) => resolveVarForSend(n, apiClient.runtimeVars, envForVars)),
+    requestVarNames(whole, bodyVars).map((n) => resolveVarForSend(n, apiClient.runtimeVars, envForVars)),
   );
   const usedVarsMap = $derived(new Map(usedVars.map((v) => [v.name, v])));
   const missingVars = $derived(usedVars.filter((v) => v.kind === 'missing'));
@@ -224,7 +229,7 @@
   }
   // Params tab: the URL as sent — enabled rows appended and encoded, known
   // variables filled in (secrets / built-ins / missing ones stay {{name}}).
-  const sentUrl = $derived(fullRequestUrl(draft.url, draft.query, apiClient.runtimeVars, envForVars, draft.auth));
+  const sentUrl = $derived(fullRequestUrl(draft.url, draft.query, apiClient.runtimeVars, envForVars, whole.auth));
   const sentUrlSegments = $derived(splitVars(sentUrl));
 
   // ── key/value rows ────────────────────────────────────────────────────────
@@ -311,88 +316,6 @@
   function setSetting<K extends keyof ApiSettings>(k: K, v: ApiSettings[K]): void {
     apiClient.draft = { ...draft, settings: { ...settings, [k]: v } };
   }
-  function setAuth(patch: Partial<ApiAuth>): void {
-    apiClient.draft = { ...draft, auth: { ...draft.auth, ...patch } as ApiAuth };
-  }
-  let showBearerToken = $state(false);
-  let showApiKeyValue = $state(false);
-  $effect(() => {
-    void draft.tabId;
-    untrack(() => { showBearerToken = false; showApiKeyValue = false; });
-  });
-  function setAuthType(type: ApiAuth['type']): void {
-    const tabKey = draft.tabId ?? 'default';
-    // Preserve typed auth fields per auth type when toggling away and back (U11).
-    let bag = authBackupByTab.get(tabKey);
-    if (!bag) { bag = {}; authBackupByTab.set(tabKey, bag); }
-    bag[draft.auth.type] = { ...draft.auth };
-    const restored = bag[type];
-    if (restored) {
-      apiClient.draft = { ...draft, auth: { ...restored } };
-      return;
-    }
-    let auth: ApiAuth;
-    switch (type) {
-      case 'bearer': auth = { type, token: '' }; break;
-      case 'basic': auth = { type, username: '', password: '' }; break;
-      case 'api_key': auth = { type, key: '', value: '', in: 'header' }; break;
-      case 'oauth2': auth = { type, grant: 'client_credentials', token_url: '', client_id: '', client_secret: '', scope: '', username: '', password: '', refresh_token: '', access_token: '', token_type: 'Bearer' }; break;
-      default: auth = { type: 'none' };
-    }
-    apiClient.draft = { ...draft, auth };
-  }
-  // ── Keychain-backed secret members ─────────────────────────────────────────
-  // A saved secret comes back as a {"$secret": ref} marker: render it masked
-  // (empty input + placeholder); typing replaces it with plaintext, which the
-  // daemon re-migrates to the Keychain on the next save.
-  function secretValue(v: ApiSecretable | undefined): string {
-    return typeof v === 'string' ? v : '';
-  }
-  function secretPlaceholder(v: ApiSecretable | undefined, fallback: string): string {
-    return isSecretRef(v) ? '•••••• stored in Keychain — type to replace' : fallback;
-  }
-  let fetchingToken = $state(false);
-  let oauthAbort: AbortController | null = null;
-  /** Inline field error under Token URL (never a toast for a field error). */
-  let tokenUrlError = $state('');
-  const cancelOAuthToken = (): void => {
-    oauthAbort?.abort();
-    oauthAbort = null;
-    fetchingToken = false;
-  };
-  // Cancel any in-flight OAuth poll on unmount or tab switch.
-  $effect(() => { void draft.tabId; return cancelOAuthToken; });
-
-  async function fetchOAuthToken(): Promise<void> {
-    if (fetchingToken || draft.auth.type !== 'oauth2') return;
-    const wid = apiClient.wsId();
-    if (!wid) return;
-    const tabId = draft.tabId;
-    if (!draft.auth.token_url.trim()) { tokenUrlError = 'Enter the OAuth token endpoint first.'; return; }
-    tokenUrlError = '';
-    cancelOAuthToken();
-    const ac = new AbortController();
-    oauthAbort = ac;
-    fetchingToken = true;
-    try {
-      // The flow saves the open draft: leave it alone when the tab changed meanwhile.
-      const owner = draft, isCurrent = () => apiClient.wsId() === wid && apiClient.draft.tabId === tabId;
-      const { runOAuthTokenFlow } = await import('./oauthFlow');
-      if (ac.signal.aborted || !isCurrent()) return;
-      const outcome = await runOAuthTokenFlow({ wid, draft: owner, signal: ac.signal, isCurrent });
-      if (outcome.kind === 'signed_in') {
-        toasts.success('Signed in', 'The access token is stored in the Keychain.');
-      } else if (outcome.kind === 'token') {
-        setAuth({ access_token: outcome.access_token, token_type: outcome.token_type, refresh_token: outcome.refresh_token });
-        toasts.success('Access token received', `${outcome.token_type} · expires in ${outcome.expires_in ?? '?'} s`);
-      }
-    } catch (e) {
-      if (!ac.signal.aborted && !isAbortError(e)) toastError('Couldn’t get a token', e);
-    } finally {
-      if (oauthAbort === ac) { oauthAbort = null; fetchingToken = false; }
-    }
-  }
-
   // ── request kind: HTTP is the default, so its select shows only for SSE / WebSocket / gRPC (picked from the method menu's Protocol group)
   const isStreaming = $derived(draft.kind === 'sse' || draft.kind === 'websocket');
   function setKind(k: ApiRequestKind): void {
@@ -433,13 +356,14 @@
 
   // ── editor tabs ────────────────────────────────────────────────────────────
   const liveCount = (rows: ApiKeyVal[]) => rows.filter((r) => r.enabled !== false && r.key.trim() !== '').length;
-  const scriptCount = $derived((draft.pre_request_script?.trim() ? 1 : 0) + (draft.post_response_script?.trim() ? 1 : 0));
+  const scriptCount = $derived((draft.pre_request_script?.trim() ? 1 : 0) + (draft.post_response_script?.trim() ? 1 : 0) + (draft.saved?.pre?.length ?? 0) + (draft.saved?.post?.length ?? 0));
   // Replacing the draft must not rebuild and remeasure the whole tab strip
   // on each URL keystroke. Only these primitive values change its labels.
   const tabKind = $derived(draft.kind);
-  const authType = $derived(draft.auth.type);
+  const authType = $derived(draft.saved?.auth ? 'preset' : draft.auth.type);
   const queryCount = $derived(liveCount(draft.query));
-  const headerCount = $derived(liveCount(draft.headers));
+  const ownHeaderCount = $derived(liveCount(draft.headers));
+  const headerCount = $derived(liveCount(whole.headers));
   const tabs = $derived.by((): { id: Tab; label: string; count?: string }[] => {
     const n = (v: number) => (v ? String(v) : undefined);
     const params = { id: 'params' as Tab, label: 'Params', count: n(queryCount) };
@@ -539,12 +463,13 @@
       && apiClient.activeEnv === env && JSON.stringify(apiClient.runtimeVars) === vars;
     grpcReflecting = true;
     try {
-      const body: GrpcReflectReq = {url:owner.url, headers:owner.headers.filter(h => h.enabled !== false && h.key.trim() !== ''),
+      const sent = owner.saved ? (await savedAccess.whole(owner))!.draft : owner;
+      const body: GrpcReflectReq = {url:owner.url, headers:sent.headers.filter(h => h.enabled !== false && h.key.trim() !== ''),
         environment_id:env?.id ?? null,vars:{...apiClient.runtimeVars},
         k8s_route:owner.k8s_route ?? null,send_direct:owner.settings?.send_direct || !!owner.ssh_connection_id || undefined};
       const res = await sendConfirmed(
         (confirms) => api.long.post<{services:GrpcService[]}>(`/workspaces/${wid}/api-client/grpc/reflect`, {...body,...confirms}),
-        (host) => confirmNewHost(host, {method:'gRPC reflection',url:body.url,secrets:draftSecrets(owner,env)}),
+        (host) => confirmNewHost(host, {method:'gRPC reflection',url:body.url,secrets:draftSecrets(sent,env)}),
         current,
       );
       if (!res || !current()) return;
@@ -570,7 +495,6 @@
         grpcCacheWorkspace = wid;
         lastGrpcTemplateByTab.clear();
         wsSavedBody.clear();
-        authBackupByTab.clear();
         if (grpcServicesCache.size > 0) {
           grpcServicesCache.clear();
           grpcCacheTick++;
@@ -579,7 +503,6 @@
         const live = new Set(openIds);
         for (const k of [...lastGrpcTemplateByTab.keys()]) if (!live.has(k)) lastGrpcTemplateByTab.delete(k);
         for (const k of [...wsSavedBody.keys()]) if (!live.has(k)) wsSavedBody.delete(k);
-        for (const k of [...authBackupByTab.keys()]) if (!live.has(k)) authBackupByTab.delete(k);
         if (grpcServicesCache.size > 0) {
           let pruned = false;
           for (const k of [...grpcServicesCache.keys()]) {
@@ -613,10 +536,30 @@
   }
 
   // ── actions ────────────────────────────────────────────────────────────────
+  let readingPresets = false;
   async function send(): Promise<void> {
     if (isStreaming && apiStream.active) { apiStream.disconnect(draft.tabId); return; }
-    if (apiClient.sending) return;
+    if (apiClient.sending || readingPresets) return;
     if (draft.kind === 'message') { void apiClient.executeMessage(); return; }
+    // What is confirmed and what is sent are the same version of its presets.
+    const owner = draft;
+    let presets: WholeRequest | null = null;
+    if (owner.saved) {
+      const wid = apiClient.wsId();
+      readingPresets = true;
+      try {
+        presets = await savedAccess.whole(owner);
+      } catch (e) {
+        const kind = (e as Partial<PresetProblem>).kind;
+        if (apiClient.draft.tabId === owner.tabId && kind) tab = kind === 'script' ? 'scripts' : kind;
+        apiClient.tabSet.patchSlot(owner.tabId, { resp: null, error: loadErrorText(e), history: null });
+        return;
+      } finally {
+        readingPresets = false;
+      }
+      if (apiClient.wsId() !== wid || apiClient.draft.tabId !== owner.tabId) return;
+    }
+    const sent = presets?.draft ?? draft;
     const envId = apiClient.activeEnv?.id ?? null;
     const envName = apiClient.activeEnv?.name;
     const plainVars = { ...apiClient.activeEnv?.variables, ...apiClient.runtimeVars };
@@ -626,11 +569,12 @@
       vars: plainVars,
       kind: draft.kind,
       method: draft.method,
-      preRequestScript: draft.pre_request_script,
+      preRequestScript: sent.pre_request_script,
+      preRequestLang: sent.pre_lang,
     });
     if (prod.isProd && prod.mayMutate) {
       const tabId = draft.tabId, wid = apiClient.wsId();
-      const snapUrl = draft.url, snapMethod = draft.method, snapKind = draft.kind, snapPre = draft.pre_request_script ?? '';
+      const snapUrl = draft.url, snapMethod = draft.method, snapKind = draft.kind, snapPre = draft.pre_request_script ?? '', snapLang = draft.pre_lang;
       const targetUrl = prod.resolvedUrl || '(no URL)';
       const isGrpc = draft.kind === 'grpc';
       const scriptNote = prod.scriptCanAlterRequest ? ' (pre-request script may modify URL or method)' : '';
@@ -650,17 +594,18 @@
         cur.url !== snapUrl ||
         cur.method !== snapMethod ||
         cur.kind !== snapKind ||
-        (cur.pre_request_script ?? '') !== snapPre
+        (cur.pre_request_script ?? '') !== snapPre ||
+        cur.pre_lang !== snapLang
       ) return;
     }
     switch (draft.kind) {
-      case 'http': void apiClient.execute(); break;
+      case 'http': void (presets ? apiClient.execute(owner, presets) : apiClient.execute()); break;
       case 'grpc': void apiClient.executeGrpc(); break;
       case 'sse':
       case 'websocket':
         if (apiClient.wsId()) apiStream.connect(apiClient.wsId()!, draft.kind, {
-          method: draft.method, url: draft.url, headers: draft.headers, query: draft.query,
-          body: draft.body, body_mode: draft.body_mode, auth: draft.auth,
+          method: draft.method, url: draft.url, headers: sent.headers, query: draft.query,
+          body: draft.body, body_mode: draft.body_mode, auth: presets?.savedAuth ? { type: 'none' } : draft.auth, saved_auth: presets?.savedAuth,
           environment_id: apiClient.activeEnv?.id ?? null, vars: { ...apiClient.runtimeVars },
           timeout_ms: draft.settings?.timeout_ms ?? null,
           follow_redirects: draft.settings?.follow_redirects ?? true,
@@ -867,7 +812,7 @@
   {#if draft.kind === 'websocket'}<p class="tab-help">WebSocket connections support query parameters, headers, auth and a connection timeout. They can’t send a body, use an SSH tunnel, follow redirects or skip TLS verification.</p>{/if}
   {#if isStreaming && scriptCount}<p class="tab-help">Scripts only run for HTTP requests; this streaming connection ignores them.</p>{/if}
 
-  <Tabs variant="pill" label="Request parts" {tabs} value={tab} onchange={(id) => (tab = id)} onwarm={(id) => { if (id === 'settings') SendThrough.prefetch(); }} idBase="api-req" />
+  <Tabs variant="pill" label="Request parts" {tabs} value={tab} onchange={(id) => (tab = id)} onwarm={(id) => { if (id === 'settings') SendThrough.prefetch(); else if (id === 'auth') AuthTab.prefetch(); else if (id === 'scripts') ScriptsTab.prefetch(); }} idBase="api-req" />
 
   <div class="tabbody" role="tabpanel" id="api-req-panel-{tab}" aria-labelledby="api-req-tab-{tab}">
     {#if tab === 'params'}
@@ -886,6 +831,7 @@
       {/if}
     {:else if tab === 'headers'}
       <p class="tab-help">{draft.kind === 'grpc' ? 'gRPC metadata sent with the call.' : 'Sent with the request. Content-Type follows the Body type unless you set it yourself.'}</p>
+      <HeaderPresets some={ownHeaderCount > 0}>
       <RequestFields which="headers" rows={draft.headers} onchange={rows => setField('headers', rows)} />
       {#if draft.kind !== 'grpc'}
         <div class="quick">
@@ -897,6 +843,7 @@
           {/each}
         </div>
       {/if}
+      </HeaderPresets>
     {:else if tab === 'body' && draft.kind === 'grpc'}
       <div class="bodybar">
         <span class="tab-help inline">The request message, as JSON.</span>
@@ -997,140 +944,9 @@
         </div>
       {/if}
     {:else if tab === 'auth'}
-      <div class="auth">
-        <label class="inline-field">
-          <span>Type</span>
-          <select class="input" value={draft.auth.type} aria-label="Auth type" onchange={(e) => setAuthType((e.currentTarget as HTMLSelectElement).value as ApiAuth['type'])}>
-            {#each AUTH_TYPES as t (t.id)}<option value={t.id}>{t.label}</option>{/each}
-          </select>
-        </label>
-        <p class="tab-help">{AUTH_TYPES.find((t) => t.id === draft.auth.type)?.help}</p>
-        {#if draft.auth.type === 'bearer'}
-          <div class="field-row">
-            <label for="auth-token">Token</label>
-            <input dir="ltr" id="auth-token" class="input mono grow" type={showBearerToken ? 'text' : 'password'} value={secretValue(draft.auth.token)} oninput={(e) => setAuth({ token: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.token, '{{api_token}}')} />
-            <button type="button" class="icon-btn" aria-label={showBearerToken ? 'Hide token' : 'Show token'} title={showBearerToken ? 'Hide token' : 'Show token'} aria-pressed={showBearerToken} onclick={() => (showBearerToken = !showBearerToken)}>
-              <Icon name={showBearerToken ? 'eyeOff' : 'eye'} size={14} />
-            </button>
-          </div>
-        {:else if draft.auth.type === 'basic'}
-          <div class="field-row">
-            <label for="auth-user">Username</label>
-            <input dir="auto" id="auth-user" class="input grow" value={draft.auth.username} oninput={(e) => setAuth({ username: (e.currentTarget as HTMLInputElement).value })} />
-          </div>
-          <div class="field-row">
-            <label for="auth-pass">Password</label>
-            <input id="auth-pass" class="input grow" type="password" value={secretValue(draft.auth.password)} oninput={(e) => setAuth({ password: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.password, '')} />
-          </div>
-        {:else if draft.auth.type === 'api_key'}
-          <div class="field-row">
-            <label for="auth-key">Key name</label>
-            <input dir="ltr" id="auth-key" class="input mono grow" value={draft.auth.key} oninput={(e) => setAuth({ key: (e.currentTarget as HTMLInputElement).value })} placeholder="X-Api-Key" />
-          </div>
-          <div class="field-row">
-            <label for="auth-value">Value</label>
-            <input dir="ltr" id="auth-value" class="input mono grow" type={showApiKeyValue ? 'text' : 'password'} value={secretValue(draft.auth.value)} oninput={(e) => setAuth({ value: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.value, '{{api_key}}')} />
-            <button type="button" class="icon-btn" aria-label={showApiKeyValue ? 'Hide API key value' : 'Show API key value'} title={showApiKeyValue ? 'Hide value' : 'Show value'} aria-pressed={showApiKeyValue} onclick={() => (showApiKeyValue = !showApiKeyValue)}>
-              <Icon name={showApiKeyValue ? 'eyeOff' : 'eye'} size={14} />
-            </button>
-          </div>
-          <div class="field-row">
-            <label for="auth-in">Send as</label>
-            <select id="auth-in" class="input" value={draft.auth.in} onchange={(e) => setAuth({ in: (e.currentTarget as HTMLSelectElement).value as 'header' | 'query' })}>
-              <option value="header">A header</option>
-              <option value="query">A query parameter</option>
-            </select>
-          </div>
-        {:else if draft.auth.type === 'oauth2'}
-          <div class="field-row">
-            <label for="auth-grant">How to sign in</label>
-            <select id="auth-grant" class="input" value={draft.auth.grant} onchange={(e) => setAuth({ grant: (e.currentTarget as HTMLSelectElement).value as 'client_credentials' | 'password' | 'refresh_token' | 'authorization_code' })}>
-              <option value="authorization_code">In the browser (authorization code + PKCE)</option>
-              <option value="client_credentials">Client credentials (app-to-app)</option>
-              <option value="password">Username and password</option>
-              <option value="refresh_token">Refresh token</option>
-            </select>
-          </div>
-          {#if draft.auth.grant === 'authorization_code'}
-            <div class="field-row"><label for="auth-aurl">Authorization URL</label><input dir="ltr" id="auth-aurl" class="input mono grow" value={draft.auth.authorization_url ?? ''} oninput={(e) => setAuth({ authorization_url: e.currentTarget.value })} placeholder="https://auth.example.com/oauth/authorize" /></div>
-            <p class="tab-help">Register this callback URL with your provider: <code>{baseUrl().replace(/\/$/, '')}/api/v1/api-client/oauth2/callback</code>. “Get token” saves the request, opens your browser and stores the tokens in the Keychain.</p>
-          {/if}
-          <div class="field-row">
-            <label for="auth-turl">Token URL</label>
-            <input dir="ltr" id="auth-turl" class="input mono grow" value={draft.auth.token_url}
-              aria-invalid={tokenUrlError ? 'true' : undefined} aria-describedby={tokenUrlError ? 'auth-turl-err' : undefined}
-              oninput={(e) => { tokenUrlError = ''; setAuth({ token_url: (e.currentTarget as HTMLInputElement).value }); }} placeholder="https://auth.example.com/oauth/token" />
-          </div>
-          {#if tokenUrlError}<p class="field-error" id="auth-turl-err">{tokenUrlError}</p>{/if}
-          <div class="field-row">
-            <label for="auth-cid">Client ID</label>
-            <input dir="ltr" id="auth-cid" class="input mono grow" value={draft.auth.client_id} oninput={(e) => setAuth({ client_id: (e.currentTarget as HTMLInputElement).value })} />
-          </div>
-          <div class="field-row">
-            <label for="auth-csec">Client secret</label>
-            <input id="auth-csec" class="input mono grow" type="password" value={secretValue(draft.auth.client_secret)} oninput={(e) => setAuth({ client_secret: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.client_secret, '')} />
-          </div>
-          {#if draft.auth.grant === 'password'}
-            <div class="field-row">
-              <label for="auth-ouser">Username</label>
-              <input dir="auto" id="auth-ouser" class="input grow" value={draft.auth.username} oninput={(e) => setAuth({ username: (e.currentTarget as HTMLInputElement).value })} />
-            </div>
-            <div class="field-row">
-              <label for="auth-opass">Password</label>
-              <input id="auth-opass" class="input grow" type="password" value={secretValue(draft.auth.password)} oninput={(e) => setAuth({ password: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.password, '')} />
-            </div>
-          {/if}
-          {#if draft.auth.grant === 'refresh_token'}
-            <div class="field-row">
-              <label for="auth-rt">Refresh token</label>
-              <input dir="ltr" id="auth-rt" class="input mono grow" value={secretValue(draft.auth.refresh_token)} oninput={(e) => setAuth({ refresh_token: (e.currentTarget as HTMLInputElement).value })} placeholder={secretPlaceholder(draft.auth.refresh_token, '')} />
-            </div>
-          {/if}
-          <div class="field-row">
-            <label for="auth-scope">Scope</label>
-            <input dir="ltr" id="auth-scope" class="input mono grow" value={draft.auth.scope} oninput={(e) => setAuth({ scope: (e.currentTarget as HTMLInputElement).value })} placeholder="read write" />
-          </div>
-          <div class="field-row">
-            <span class="field-spacer"></span>
-            <button class="btn small" onpointerenter={warmOAuth} onfocus={warmOAuth} onclick={fetchOAuthToken} disabled={fetchingToken}>
-              <Icon name="key" size={12} />{fetchingToken ? 'Getting token…' : 'Get token'}
-            </button>
-            {#if fetchingToken}
-              <button class="btn small" onclick={cancelOAuthToken}>
-                <Icon name="stop" size={12} />Cancel
-              </button>
-            {/if}
-            {#if isSecretRef(draft.auth.access_token) || draft.auth.access_token}
-              <span class="chip ok">{isSecretRef(draft.auth.access_token) ? 'Access token stored in Keychain' : 'Access token received'}</span>
-            {/if}
-          </div>
-        {/if}
-        {#if draft.auth.type !== 'none'}
-          <p class="keychain-note"><Icon name="lock" size={12} /><span>When you save, tokens and passwords move to the macOS Keychain. They’re never written to disk, shown again, or included in exports. To share one secret across requests, put it in an environment and use a <code>{'{{variable}}'}</code>.</span></p>
-        {/if}
-      </div>
+      <LazyMount lazy={AuthTab} what="the login" variant="panel" />
     {:else if tab === 'scripts'}
-      <div class="scripts-pane">
-        <p class="tab-help">Optional JavaScript with a Postman-style <code>pm</code> object. Scripts run in a sandboxed worker for up to 5 seconds and are saved with the request.</p>
-        <div class="script-block">
-          <div class="script-head">
-            <span class="sub-label">Before sending</span>
-            <span class="script-hint mono">pm.environment.set('id', '42') · pm.request.headers.upsert(…)</span>
-          </div>
-          <div class="script-editor">
-            <LazyCodeEditor tokens lsp={false} path="pre.js" content={draft.pre_request_script ?? ''} root={ws.current?.root_path ?? ''} language="js" readOnly={false} onchange={(v) => setField('pre_request_script', v)} />
-          </div>
-        </div>
-        <div class="script-block">
-          <div class="script-head">
-            <span class="sub-label">After the response (tests)</span>
-            <span class="script-hint mono">pm.test('is 200', () =&gt; pm.expect(pm.response.code).toBe(200))</span>
-          </div>
-          <div class="script-editor">
-            <LazyCodeEditor tokens lsp={false} path="post.js" content={draft.post_response_script ?? ''} root={ws.current?.root_path ?? ''} language="js" readOnly={false} onchange={(v) => setField('post_response_script', v)} />
-          </div>
-        </div>
-      </div>
+      <LazyMount lazy={ScriptsTab} what="the scripts" variant="panel" />
     {:else if tab === 'docs'}
       <LazyMount
         lazy={LazyApiDocsTab}
@@ -1257,16 +1073,10 @@
   .body-area { width: 100%; min-height: 120px; font-size: var(--fs-s); }
   .body-editor { height: 240px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
   .compact .body-editor { height: 160px; }
-  .auth { display: flex; flex-direction: column; gap: 8px; }
-  .field-error { display: block; margin: 2px 0 0; font-size: var(--fs-s); color: var(--danger); }
   .json-err { margin: 0; padding: 4px 8px; border-radius: var(--radius-s); background: var(--danger-soft); color: var(--danger); font-size: var(--fs-xs); }
   .env-mismatch { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border-radius: var(--radius-s); border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); background: var(--warning-soft); color: var(--text); font-size: var(--fs-xs); }
   .env-mismatch :global(svg) { color: var(--warning); flex-shrink: 0; }
   .env-mismatch > span { flex: 1; min-width: 0; }
-  .field-row { display: flex; align-items: center; gap: 8px; }
-  .field-row > label, .field-spacer { width: 120px; flex-shrink: 0; font-size: var(--fs-s); color: var(--text-dim); }
-  .keychain-note { display: flex; align-items: flex-start; gap: 6px; margin: 4px 0 0; font-size: var(--fs-xs); color: var(--text-dim); line-height: 1.5; }
-  .keychain-note :global(svg) { margin-top: 2px; flex-shrink: 0; }
   .sub-label { font-size: var(--fs-s); font-weight: 600; color: var(--text); }
   .gql-bar { display: flex; align-items: center; gap: 8px; }
   .gql-query { height: 150px; }
@@ -1275,10 +1085,6 @@
   .gql-type > summary { cursor: pointer; font-size: var(--fs-s); padding: 2px 4px; }
   .gql-kind { font-size: var(--fs-xs); color: var(--text-dim); }
   .gql-fields { color: var(--text-dim); padding: 2px 14px 6px; word-break: break-word; }
-  .scripts-pane { display: flex; flex-direction: column; gap: 10px; }
-  .script-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; margin-bottom: 4px; min-width: 0; }
-  .script-hint { font-size: var(--fs-xs); color: var(--text-dim); overflow-wrap: anywhere; }
-  .script-editor { height: 140px; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
   .settings-pane { display: flex; flex-direction: column; gap: 12px; padding: 2px; }
   .send-slot { min-block-size: 68px; }
   .set-row { display: flex; align-items: center; gap: 10px; font-size: var(--fs-m); color: var(--text); flex-wrap: wrap; }
@@ -1292,8 +1098,6 @@
   @container (max-width: 560px) {
     .kv-key, .kv-val { flex: 1 1 0; min-width: 0; }
     .kv-head > span:not(.kv-type-h):not(.kv-x-h) { flex: 1 1 0; min-width: 0; }
-    .field-row { flex-wrap: wrap; }
-    .field-row > label, .field-spacer { width: 100%; }
   }
   @container (max-width: 480px) {
     .parts :global(:is(#api-req-tab-body, #api-req-tab-auth, #api-req-tab-settings) .otab-count) { inline-size: 6px; block-size: 6px; overflow: hidden; border-radius: 50%; background: var(--text-dim); text-indent: 12px; }

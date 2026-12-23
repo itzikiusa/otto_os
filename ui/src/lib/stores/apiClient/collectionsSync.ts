@@ -9,10 +9,12 @@ import { api } from '../../api/client';
 import { toasts } from '../../toast.svelte';
 import { loadErrorText } from '../../loadError';
 import { plural } from '../../plural';
+import { exportNote } from '../../api/scriptLangs';
 import { ws } from '../workspace.svelte';
 import type { ApiCollection, ApiRequest, Id, UpsertApiRequestReq } from '../../api/types';
 import type { ImportedCollection, ImportedDoc, ImportedEnvironment } from '../../api/importers';
 import type { ApiClientStore } from '../apiClient.svelte';
+import { savedAccess } from './savedAccess.svelte';
 
 /** The store members this part reads and calls (its whole contract with the façade). */
 export type CollectionsSyncHost = Pick<
@@ -323,7 +325,7 @@ export class ApiCollectionsSync {
     }
     try {
       // Export needs bodies/scripts: the one action that reads every full row.
-      const full = await api.get<ApiRequest[]>(`${base}/requests`);
+      const full = await savedAccess.written(await api.get<ApiRequest[]>(`${base}/requests`));
       // Stable unique filenames: collections whose names sanitize to the same
       // slug (e.g. "My API" vs "My/API") disambiguate via their id prefix so
       // they never overwrite each other in the git repo (UX #86).
@@ -378,7 +380,8 @@ export class ApiCollectionsSync {
       }
       const fileCount = res.files ?? files.length;
       const shaSuffix = res.commit ? ` · ${res.commit.slice(0, 8)}` : '';
-      toasts.success('Pushed to git', `${fileCount} file(s)${shaSuffix}`);
+      const note = exportNote(full);
+      toasts.success('Pushed to git', `${fileCount} file(s)${shaSuffix}${note ? `. ${note}` : ''}`);
       return true;
     } catch (e) {
       toasts.error('Couldn’t git push', loadErrorText(e));

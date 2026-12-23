@@ -5,6 +5,7 @@ import { safeJsonParse, safeJsonParseArray } from '../safeJson.ts';
 
 import type { ApiDraft } from '../stores/apiClient.svelte';
 import type { ApiKeyVal } from './types';
+import { signedTokenHeader } from './apiSecretShapes.ts';
 
 export type CodeLang = 'curl' | 'javascript' | 'typescript' | 'python' | 'go';
 
@@ -74,7 +75,7 @@ function effective(d: ApiDraft): Effective {
     else url += (url.includes('?') ? '&' : '?') + `${encodeURIComponent(a.key)}=${encodeURIComponent(sv(a.value))}`;
   } else if (a.type === 'oauth2' && a.access_token) {
     headers.push(['Authorization', `${a.token_type || 'Bearer'} ${sv(a.access_token)}`]);
-  }
+  } else if (a.type === 'jwt') headers.push(signedTokenHeader(a));
 
   let body: string | null = null;
   let multipart: MultipartRow[] | null = null;

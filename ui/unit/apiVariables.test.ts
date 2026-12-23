@@ -62,7 +62,7 @@ function renamer(answer: string | null) {
   let persisted = 0;
   const apiClient: any = { tabs: [{ tabId: 'a', name: 'Get order' }, { tabId: 'b', name: 'Other' }], tabSet: { persist: () => { persisted += 1; } } };
   const { renameOpenRequest } = loadSource(src('requestActions.ts'), {
-    '../../lib/stores/apiClient.svelte': { apiClient }, '../../lib/api/apiVars': {}, '../../lib/api/apiSecretShapes': {},
+    '../../lib/stores/apiClient.svelte': { apiClient }, '../../lib/api/apiVars': {}, '../../lib/api/apiSecretShapes': {}, '../../lib/stores/apiClient/savedAccess.svelte': { savedAccess: { whole: async () => null } }, '../../lib/toastError': {},
     '../../lib/confirm.svelte': { confirmer: { promptText: async () => answer } }, '../../lib/toast.svelte': {}, '../../lib/clipboard': {},
   });
   return { renameOpenRequest, names: () => apiClient.tabs.map((t: any) => t.name).join(), persisted: () => persisted };

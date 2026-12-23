@@ -9,6 +9,7 @@ import { toasts } from '../../toast.svelte';
 import { loadErrorText } from '../../loadError';
 import type { ImportCurlReq, ParsedCurl } from '../../api/types';
 import { isSecretRef } from '../../api/types';
+import { signedTokenHeader } from '../../api/apiSecretShapes';
 import type { ApiClientStore } from '../apiClient.svelte';
 import { defaultSettings, liveKv, secretMasked, type ApiDraft, type ApiSettings } from './model';
 import { newId } from '../../id';
@@ -126,6 +127,8 @@ export function toCurl(draft: ApiDraft): string {
     parts.push('-u', sh(`${a.username}:${secretMasked(a.password)}`));
   } else if (a.type === 'api_key' && a.key && a.in === 'header') {
     parts.push('-H', sh(`${a.key}: ${secretMasked(a.value)}`));
+  } else if (a.type === 'jwt') {
+    parts.push('-H', sh(signedTokenHeader(a).join(': ')));
   }
 
   // Body.

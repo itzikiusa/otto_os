@@ -76,9 +76,10 @@ function hash(s: string): string {
   return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
 }
 
-/** Auth with its members in one order: the daemon's and the builder's differ. */
+/** Auth with its members in one order: the daemon's and the builder's differ.
+ *  `saved` is the daemon's mark beside a saved login, never an edit. */
 export function authKey(auth: ApiAuth): string {
-  return JSON.stringify(Object.entries(auth).sort(([a], [b]) => (a < b ? -1 : 1)));
+  return JSON.stringify(Object.entries(auth).filter(([k]) => k !== 'saved').sort(([a], [b]) => (a < b ? -1 : 1)));
 }
 /** Rows as they count for the dirty check: blank ones don't. */
 const kvKey = (rows: ApiKeyVal[]) => rows

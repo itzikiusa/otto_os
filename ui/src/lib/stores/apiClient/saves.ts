@@ -337,6 +337,7 @@ export class ApiSaves {
         this.host.tabSet.persist();
       }
       toasts.success('Request saved', saved.name);
+      if (d.pre_lang || d.post_lang) void import('./scriptRuns.svelte').then((m) => m.scriptRuns.approveDraft(d));
     }
     return saved;
   }

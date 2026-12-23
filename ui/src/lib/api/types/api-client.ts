@@ -49,6 +49,24 @@ export type ApiAuth =
       refresh_token: ApiSecretable;
       access_token: ApiSecretable;
       token_type: string;
+    }
+  | {
+      /** A token the daemon signs anew for every send; nobody holds it. */
+      type: 'jwt';
+      algorithm: 'HS256' | 'HS384' | 'HS512' | 'RS256' | 'ES256';
+      /** The shared key, or a PEM private key for RS256 / ES256. */
+      signing_key: ApiSecretable;
+      /** HS only. `base64`: the base64 TEXT of the key is the key;
+       *  `base64-decoded`: the key is base64 and its bytes are the key. */
+      key_encoding: 'text' | 'base64' | 'base64-decoded';
+      subject: string;
+      expires_in_minutes: number;
+      /** A JSON object as text ('' = none); may hold `{{variables}}`. */
+      claims: string;
+      /** '' = Authorization. */
+      header: string;
+      /** '' = the bare token. */
+      prefix: string;
     };
 
 /** Versioned extension object persisted on a saved request (scripts / docs /
@@ -66,9 +84,85 @@ export interface ApiRequestExtras {
   graphql_variables?: string;
   /** Request docs, markdown. */
   docs_md?: string;
-  scripts?: { pre?: string; post?: string };
+  /** The languages: absent = `js`. */
+  scripts?: { pre?: string; post?: string; pre_lang?: ScriptLang; post_lang?: ScriptLang };
+  /** Saved parts this request points at. */
+  saved?: ApiSavedLinks;
   /** `send_direct`: not through the environment's Kubernetes route. */
   settings?: { timeout_ms?: number | null; follow_redirects?: boolean; tls_verify?: boolean; send_direct?: boolean };
+}
+
+/** JavaScript runs on the page and in the daemon, every other one in the daemon only. */
+export type ScriptLang = 'js' | 'python' | 'shell' | 'go' | 'java' | 'rust';
+
+/** Ids of saved parts, in the order they apply. */
+export interface ApiSavedLinks {
+  /** Replaces the request's own login. */
+  auth?: Id;
+  /** Before the request's own headers. */
+  headers?: Id[];
+  /** Before the request's own script before sending / after the answer. */
+  pre?: Id[];
+  post?: Id[];
+}
+
+export type ApiSavedKind = 'auth' | 'headers' | 'script';
+
+/** A login, a group of headers or a script saved for use in many requests. */
+export interface ApiSavedPart {
+  id: Id;
+  workspace_id: Id;
+  kind: ApiSavedKind;
+  name: string;
+  /** The member named by `kind`: `{auth}`, `{headers}` or `{code, lang}`.
+   *  Secret members of `auth` are markers, as on a request. */
+  data: { auth?: ApiAuth; headers?: ApiKeyVal[]; code?: string; lang?: ScriptLang };
+  /** Requests the caller may see that use it. */
+  used_by: number;
+  /** `auth` only: the hosts a person let its secret go to. */
+  hosts?: string[];
+  /** `auth` only: nobody entered its secret yet; a send with it stops. */
+  needs_key?: boolean;
+  /** Made or last changed by an agent. */
+  by_agent?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** POST needs `kind`, `name` and `data`; on PATCH an absent member stays. */
+export interface UpsertApiSavedPartReq {
+  /** Fixed once saved. */
+  kind?: ApiSavedKind;
+  name?: string;
+  data?: ApiSavedPart['data'];
+  /** PATCH by a person: keep only these hosts. A new one is added by
+   *  confirming a send to it, never here. */
+  hosts?: string[];
+  /** PATCH: 409 when the item is another version. */
+  expected_updated_at?: string | null;
+}
+
+/** `POST …/saved-parts/{id}/use`: put a preset on many requests, or take it off. */
+export interface ApiUsePresetReq {
+  /** Every request in it, folders included. */
+  collection_id?: Id;
+  request_ids?: Id[];
+  /** Scripts: before sending (default) or after it. */
+  slot?: 'pre' | 'post';
+  remove?: boolean;
+  /** Logins: also where the request has another one. */
+  replace?: boolean;
+}
+
+export interface ApiUsePresetResp {
+  changed: { id: Id; name: string }[];
+  skipped: { id: Id; name: string; reason: string }[];
+}
+
+export interface ApiSavedPartUses {
+  requests: { id: Id; name: string }[];
+  /** Further requests, in workspaces the caller doesn't see. */
+  hidden: number;
 }
 
 export type K8sRouteKind = 'service' | 'pod' | 'deployment' | 'statefulset';
@@ -173,7 +267,7 @@ export interface ApiOverviewRequest {
   /** URL template as saved — `{{var}}` placeholders are not substituted. */
   url: string;
   collection_id: Id | null;
-  /** `auth.type`; never an auth value. */
+  /** `auth.type`, of the saved login when it uses one; never an auth value. */
   auth_type: string;
   has_ssh: boolean;
   /** The request has its own Kubernetes route. */
@@ -226,6 +320,14 @@ export interface ApiOverview {
   requests: ApiOverviewRequest[];
   environments: ApiOverviewEnvironment[];
   automations: ApiOverviewAutomation[];
+  saved_parts: ApiOverviewSavedPart[];
+}
+
+/** Name only; its id goes into a request's `extras.saved`. */
+export interface ApiOverviewSavedPart {
+  id: Id;
+  kind: ApiSavedKind;
+  name: string;
 }
 
 /** Execute one saved API-client request. */
@@ -289,6 +391,9 @@ export interface UpsertApiRequestReq {
   k8s_route?: K8sRoute | null;
   /** Persisted scripts / docs / settings / GraphQL variables / transport. */
   extras?: ApiRequestExtras | null;
+  /** Use exactly these presets (names or ids) instead of those in
+   *  `extras.saved`: how the agents' tool names them. */
+  presets?: string[];
   /** PATCH only: the `updated_at` of the version the edit started from. When
    *  the stored request is another version: 409, nothing written. Omitted:
    *  saved whatever is stored. */
@@ -337,6 +442,8 @@ export interface ExecuteApiReq {
   body_mode?: ApiBodyMode;
   body?: string;
   auth?: ApiAuth;
+  /** A saved login by id; replaces `auth`. */
+  saved_auth?: Id | null;
   environment_id?: Id | null;
   timeout_ms?: number | null;
   follow_redirects?: boolean | null;

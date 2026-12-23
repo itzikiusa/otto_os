@@ -4,8 +4,10 @@
 // store's forwarded calls run the real part, not a stub.
 import * as readIssue from '../src/lib/readIssue.ts';
 import * as id from '../src/lib/id.ts';
+import * as apiSecretShapes from '../src/lib/api/apiSecretShapes.ts';
 import * as k8sRoute from '../src/lib/api/k8sRoute.ts';
 import * as messageShape from '../src/lib/api/messageShape.ts';
+import * as scriptLangs from '../src/lib/api/scriptLangs.ts';
 import { transpileFileCached } from './sourceHarness.ts';
 
 function createLiveStub() {
@@ -27,7 +29,9 @@ const PARTS = {
   model: '../src/lib/stores/apiClient/model.ts',
   revisions: '../src/lib/stores/apiClient/revisions.ts',
   'home.svelte': '../src/lib/stores/apiClient/home.svelte.ts',
+  typedScripts: '../src/lib/stores/apiClient/typedScripts.ts',
   curl: '../src/lib/stores/apiClient/curl.ts',
+  'savedAccess.svelte': '../src/lib/stores/apiClient/savedAccess.svelte.ts',
   tabLabels: '../src/lib/stores/apiClient/tabLabels.ts',
   'tabs.svelte': '../src/lib/stores/apiClient/tabs.svelte.ts',
   'cookies.svelte': '../src/lib/stores/apiClient/cookies.svelte.ts',
@@ -52,8 +56,10 @@ export function apiClientParts(confirmProd: (o: Record<string, unknown>) => Prom
     entries: [
       ...names.flatMap((k) => [[`/apiClient/${k}`, exports[k]], [`./${k}`, exports[k]]] as const),
       ['/id', id] as const,
+      ['/api/apiSecretShapes', apiSecretShapes] as const,
       ['/api/k8sRoute', k8sRoute] as const,
       ['/api/messageShape', messageShape] as const,
+      ['/api/scriptLangs', scriptLangs] as const,
       ['/confirmProd', { confirmProd }] as const,
       ['/readIssue', readIssue] as const,
       ['/live', { appLive }] as const,

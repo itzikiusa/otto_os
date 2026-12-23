@@ -7,6 +7,7 @@ import { compileSafeRegExp } from '../regexCache.ts';
 
 import type { ApiKeyVal } from './types';
 import { evalScript } from './scriptEval.ts';
+import { scriptCrypto } from './scriptCrypto.ts';
 import { safeJsonParseResult } from '../safeJson.ts';
 
 export interface PreRequestReq {
@@ -234,6 +235,7 @@ export function runPreRequest(code: string, req: PreRequestReq, vars: Record<str
     variables: v,
     globals: v,
     expect,
+    ...scriptCrypto,
     request: {
       get method() { return req.method; },
       set method(m: string) { req.method = m; },
@@ -294,6 +296,7 @@ export function runPostResponse(code: string, resp: ResponseCtx, vars: Record<st
     variables: v,
     globals: v,
     expect,
+    ...scriptCrypto,
     response,
     test: (name: string, fn: () => void) => {
       let result: TestResult = { name: String(name), passed: true };

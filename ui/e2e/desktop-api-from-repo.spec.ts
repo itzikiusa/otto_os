@@ -88,8 +88,8 @@ test('reads a folder, reviews it, saves it, then follows the code', async ({ pag
   // The collection beside its code.
   await expect(page.getByRole('heading', { name: NAME })).toBeVisible({ timeout: 15_000 });
   expect(page.url()).toContain('#/api/repo/');
-  // Its row in the list says where it comes from.
-  await expect(page.locator('.tree').getByRole('img', { name: 'Read from a repository' })).toHaveCount(1);
+  // Its row in the list says where it comes from. The test below may save one at the same time.
+  await expect(page.locator('.tree').getByRole('treeitem').filter({ hasText: NAME }).getByRole('img', { name: 'Read from a repository' })).toHaveCount(1);
   const marked = page.locator('.tree').getByRole('treeitem', { selected: true });
   await expect(marked).toHaveCount(1);
   await expect(marked).toContainText(NAME);

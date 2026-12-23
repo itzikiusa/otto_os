@@ -1,0 +1,97 @@
+{
+  "about": "Fixed examples of pm.jwt.sign and pm.crypto.hmacSha256. Read by the tests of both script engines: the page (ui/src/lib/api/scriptCrypto.ts) and the daemon (crates/otto-apiclient/src/scripts.rs).",
+  "now_unix": 1766509200,
+  "jwt": [
+    {
+      "name": "platform form: the key is the base64 text of the configured key",
+      "claims": {
+        "sub": "internal"
+      },
+      "key": "an-invented-key-for-tests",
+      "options": {
+        "expiresInMinutes": 5,
+        "keyEncoding": "base64"
+      },
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJpbnRlcm5hbCIsImV4cCI6MTc2NjUwOTUwMH0.7JDdRkl1s7KfZtpPX-RgOv4erXZAOPMRTNSrqFhjx98"
+    },
+    {
+      "name": "defaults: HS256, key as text, no exp",
+      "claims": {
+        "sub": "42",
+        "role": "support"
+      },
+      "key": "secret",
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsInJvbGUiOiJzdXBwb3J0In0.oO3z0sTOUahmQbznPk-w07tpHSob0xbISbYWccWLq34"
+    },
+    {
+      "name": "exp of the claims is replaced in place",
+      "claims": {
+        "exp": 1,
+        "sub": "a"
+      },
+      "key": "secret",
+      "options": {
+        "expiresInMinutes": 0.5
+      },
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3NjY1MDkyMzAsInN1YiI6ImEifQ.fv_RKHcfT841mP6UZ2SdkFEpD9GO1T7ivYh5CYq4hR0"
+    },
+    {
+      "name": "HS384 with a decoded key",
+      "claims": {
+        "sub": "a",
+        "n": 1.5,
+        "ok": true,
+        "none": null,
+        "list": [
+          1,
+          "b"
+        ]
+      },
+      "key": "AAECAwT/",
+      "options": {
+        "algorithm": "HS384",
+        "keyEncoding": "base64-decoded",
+        "expiresInMinutes": 60
+      },
+      "token": "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhIiwibiI6MS41LCJvayI6dHJ1ZSwibm9uZSI6bnVsbCwibGlzdCI6WzEsImIiXSwiZXhwIjoxNzY2NTEyODAwfQ.kVKNpAImkEBI8hMMO04M-VPgex-Jq_j-vEa69SQ6bOkNE1J1nA9sS-GeWSYF0_x7"
+    },
+    {
+      "name": "HS512, key longer than a block, text beyond ASCII",
+      "claims": {
+        "sub": "שלום 😀",
+        "path": "a/b\"c"
+      },
+      "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkké",
+      "options": {
+        "algorithm": "HS512"
+      },
+      "token": "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiLXqdec15XXnSDwn5iAIiwicGF0aCI6ImEvYlwiYyJ9.mqAPtuxIRTXgfxDTWSOJAIY-J8f-G1Lb6rIzAD9_aIgqklpQU-2FUyBEm_0m981xv1qffB_5m63IO8vYOB_4SQ"
+    }
+  ],
+  "hmac_sha256": [
+    {
+      "text": "what do ya want for nothing?",
+      "key": "Jefe",
+      "encoding": "hex",
+      "digest": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    },
+    {
+      "text": "what do ya want for nothing?",
+      "key": "Jefe",
+      "encoding": "base64",
+      "digest": "W9zBRr9gdU5qBCQmCJV1x1oAPwidJzmDnexYuWTsOEM="
+    },
+    {
+      "text": "",
+      "key": "key",
+      "encoding": "hex",
+      "digest": "5d5d139563c95b5967b9bd9a8c9b233a9dedb45072794cd232dc1b74832607d0"
+    },
+    {
+      "text": "שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 שלום 😀 ",
+      "key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+      "encoding": "hex",
+      "digest": "eacac3c8fc2128c0230f80ed2a4d8c73828da88715eba784b2f307864770829e"
+    }
+  ]
+}

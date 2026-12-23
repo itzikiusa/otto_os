@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  changeWords, checkLines, collectionLines, countsLine, defaultPicks, documentedOnly, environmentLine, justEnded, parsePlace,
+  changeWords, checkLines, collectionLines, countsLine, defaultPicks, documentedOnly, environmentLine, justEnded, limitsText, parsePlace,
   mayTry, placeLabel, placeRoute, readLine, readNotes, resultWords, routeText, shapes, stateWords, stepState,
 } from '../src/modules/api/repo/repoModel.ts';
 
@@ -148,4 +148,19 @@ test('a reading shows a percentage only while files are read', () => {
   assert.equal(readLine({ ...at, stage: 'reading', percent: 25 }), '25%, 12 of 48 files');
   assert.equal(readLine({ ...at, stage: 'reading', percent: null }), null);
   assert.equal(readLine({ ...at, stage: 'checking', percent: null }), null);
+});
+
+test('a reading never claims to be complete, and says why something is missing', () => {
+  assert.equal(limitsText(0), 'Read from the code. Some routes or details may be missing.');
+  assert.match(limitsText(1), / 1 needs a look\.$/);
+  assert.match(limitsText(4), / 4 need a look\.$/);
+  assert.doesNotMatch(checkLines(report(), [row()])[0].text, /all|nothing/i);
+
+  const why = 'example.org/router v1.2.0 is not on this computer, so what it does is not known.';
+  const empty = checkLines(report({ notes: [why] }), []);
+  assert.deepEqual([empty[0].ok, empty[0].text], [false, 'No route was found in the code']);
+  assert.deepEqual([empty[1].id, empty[1].text], ['notes', why]);
+  const several = checkLines(report({ notes: [why, 'Another reason.'] }), [row()]).find((l) => l.id === 'notes');
+  assert.deepEqual(several?.detail, [why, 'Another reason.']);
+  assert.equal(checkLines(report(), [row()]).some((l) => l.id === 'notes'), false, 'an older reading has no reasons');
 });

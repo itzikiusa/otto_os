@@ -772,7 +772,7 @@ export function createEditorStateCache() {
 }
 
 // Re-exported so the shared editor needs no extra import line (see cm-outside-text.ts).
-export { outsideText } from './cm-outside-text.ts';
+export { outsideText, restoresText } from './cm-outside-text.ts';
 
 /** Marks the lines of a range (`setRunMark.of({ from, to })`, null clears):
  *  the query editor's statement that ⌘↵ will run. Mapped through edits until

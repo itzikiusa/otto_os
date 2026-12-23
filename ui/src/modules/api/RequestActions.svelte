@@ -14,9 +14,11 @@
   import SaveRequestDialog from './SaveRequestDialog.svelte';
   import ImportDialog, { preloadImport } from './LazyImport.svelte';
   import { messageConnections } from './message/messageConnections.svelte';
-  import { buildMoveToMenuItems, moveSavedRequest, outsideOttoNote, renameOpenRequest } from './requestActions';
+  import { buildMoveToMenuItems, copyTabCurl, moveSavedRequest, outsideOttoNote, renameOpenRequest } from './requestActions';
+  import PresetHost from './saved/PresetHost.svelte';
   import { variableMenu } from './variableActions';
   import { shortValue } from './variableText';
+  import { savedAccess } from '../../lib/stores/apiClient/savedAccess.svelte';
   import { ownsRequestKey } from './requestKeys';
   import { copyApiText } from './copyApiText';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -116,13 +118,14 @@
       ...(isMessage ? [
         { label: 'Message connections…', icon: 'plug', action: () => messageConnections.open(draft.message?.target.kind) },
       ] : [
-        { label: 'Copy as curl', icon: 'terminal', action: () => void copyApiText(apiClient.toCurl(), 'as curl', outsideOttoNote(draft)) },
+        { label: 'Copy as curl', icon: 'terminal', action: () => void (draft.saved ? copyTabCurl(draft) : copyApiText(apiClient.toCurl(), 'as curl', outsideOttoNote(draft))) },
         { label: 'Generate code…', icon: 'function', action: () => (codeOpen = true) },
         { label: 'Import from curl…', icon: 'download', action: () => (importOpen = true) },
       ]),
       { separator: true },
       ...(variables.length ? [{ label: 'Variables used', icon: 'eye', children: variables }] : []),
       { label: 'Session variables…', icon: 'key', action: () => (varsOpen = true) },
+      { label: 'Presets…', icon: 'layers', action: () => savedAccess.open(isMessage ? 'headers' : 'auth') },
       ...(isMessage ? [] : [{ label: 'Cookie jar…', icon: 'archive', action: () => { cookiesOpen = true; } }]),
     ];
     if (saved && canEdit) items.push({ separator: true }, { label: 'Delete request…', icon: 'trash', danger: true, action: () => void deleteSaved() });
@@ -179,6 +182,8 @@
 {#if cookiesOpen}
   <LazyMount lazy={CookieJar} what="the cookie jar" quiet onerror={() => (cookiesOpen = false)} props={{ onclose: () => (cookiesOpen = false) }} />
 {/if}
+
+<PresetHost />
 
 {#if varsOpen}
   <Modal title="Session variables" width={560} onclose={() => (varsOpen = false)}>

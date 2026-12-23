@@ -26,7 +26,7 @@
   import { repoLinks } from './repo/repoLinks.svelte';
   import { apiPageState as filters } from './apiPageState.svelte';
   import { requestAddress } from '../../lib/stores/apiClient/tabLabels'; import { BROKER_LABEL, BROKERS, isMessageMethod } from '../../lib/api/messageShape';
-  import { apiClient, HTTP_METHODS } from '../../lib/stores/apiClient.svelte';
+  import { apiClient, HTTP_METHODS } from '../../lib/stores/apiClient.svelte'; import { savedAccess } from '../../lib/stores/apiClient/savedAccess.svelte';
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
   import { authedBlobUrl } from '../../lib/api/client';
@@ -445,11 +445,20 @@
     }
   }
 
+  /** How many requests a collection holds, its folders included. */
+  function requestsIn(id: string): number {
+    const inside = apiClient.sync.removedFolders(id);
+    return apiClient.requests.filter((r) => r.collection_id && inside.has(r.collection_id)).length;
+  }
+
   function collectionMenu(e: MouseEvent | KeyboardEvent, col: ApiCollection): void {
     const items: MenuItem[] = [
       ...repoLinks.menu(col.id, canEdit),
       { label: 'New request here', icon: 'plus', action: () => newRequestIn(col) },
-      ...(canEdit ? [{ label: 'New folder…', icon: 'folder', action: () => void newCollection(col.id) }] : []),
+      ...(canEdit ? [
+        { label: 'New folder…', icon: 'folder', action: () => void newCollection(col.id) },
+        { label: 'Use a preset…', icon: 'layers', disabled: !requestsIn(col.id), title: requestsIn(col.id) ? undefined : 'It has no requests yet', action: () => { savedAccess.target = { id: col.id, name: col.name, requests: requestsIn(col.id) }; } },
+      ] : []),
       { label: 'Export as OpenAPI', icon: 'download', action: () => void exportOpenApi(col) },
       ...(canEdit
         ? [

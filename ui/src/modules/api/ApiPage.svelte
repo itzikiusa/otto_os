@@ -25,7 +25,7 @@
   import ApiDialogs, { EnvironmentsLazy, warm } from './ApiDialogs.svelte';
   import { syncUrlToParams } from './urlParams';
   import ApiStart from './ApiStart.svelte';
-  import RepoHost from './repo/RepoHost.svelte'; import MessageHost from './message/MessageHost.svelte';
+  import RepoHost from './repo/RepoHost.svelte'; import MessageHost from './message/MessageHost.svelte'; import PresetHost from './saved/PresetHost.svelte';
   import RepoPane from './repo/RepoPane.svelte'; import { repoLinks } from './repo/repoLinks.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
   import ResumeRequestDraft from './ResumeRequestDraft.svelte';
@@ -635,7 +635,7 @@
 </div>
 
 <ApiDialogs bind:importOpen bind:gitOpen bind:quickLookOpen={envQuickLookOpen} onimported={() => { started = true; showRequest(); }} onmanage={(id) => void openEnvironments(id)} />
-<RepoHost /><MessageHost />
+<RepoHost /><MessageHost /><PresetHost />
 
 <style>
   .api-root {

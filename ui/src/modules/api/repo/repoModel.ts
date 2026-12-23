@@ -130,7 +130,7 @@ export const shortCommit = (sha: string | null): string => (sha ? sha.slice(0, 7
 
 export interface CheckLine {
   /** One of each kind in a list. */
-  id: 'routes' | 'unread' | 'documented' | 'from_code' | 'spec' | 'environment' | 'requests';
+  id: 'routes' | 'notes' | 'unread' | 'documented' | 'from_code' | 'spec' | 'environment' | 'requests';
   ok: boolean;
   text: string;
   /** What exactly, for the lines that name several. */
@@ -167,12 +167,23 @@ function routesLine(report: RepoReport, rows: readonly RepoOpRow[]): CheckLine {
   }
   const unread = lookLines(report.needs_look).find((l) => l.id === 'unread');
   if (unread) return unread;
-  return { id: 'routes', ok: true, text: `All ${plural(rows.length, 'route')} in the code are here, and nothing extra` };
+  if (!rows.length) return { id: 'routes', ok: false, text: 'No route was found in the code' };
+  return { id: 'routes', ok: true, text: 'Every request has a route in the code' };
 }
+
+/** Why something is missing, where the reader knows. */
+function whyLines(notes: readonly string[]): CheckLine[] {
+  if (!notes.length) return [];
+  return [{ id: 'notes', ok: false, ...(notes.length === 1 ? { text: notes[0] } : { text: `${notes.length} reasons why something may be missing`, detail: [...notes] }) }];
+}
+
+/** What a reading of code is worth, with the number a person should look at. */
+export const limitsText = (looks: number): string =>
+  `Read from the code. Some routes or details may be missing.${looks ? ` ${looks} ${looks === 1 ? 'needs' : 'need'} a look.` : ''}`;
 
 /** The lines above a collection's table, worst news included. */
 export function checkLines(report: RepoReport, rows: readonly RepoOpRow[]): CheckLine[] {
-  const out = [routesLine(report, rows), ...lookLines(report.needs_look).filter((l) => l.id === 'documented')];
+  const out = [routesLine(report, rows), ...whyLines(report.notes ?? []), ...lookLines(report.needs_look).filter((l) => l.id === 'documented')];
   if (report.spec_file && report.only_in_code.length) {
     out.push({
       id: 'from_code',

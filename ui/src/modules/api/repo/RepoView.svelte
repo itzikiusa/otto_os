@@ -17,7 +17,7 @@
   import RepoTable from './RepoTable.svelte';
   import RepoTryDialog from './RepoTryDialog.svelte';
   import { repoBase, repoLinks } from './repoLinks.svelte';
-  import { collectionLines, needsLook, shortCommit } from './repoModel';
+  import { collectionLines, limitsText, needsLook, shortCommit } from './repoModel';
 
   interface Props { id: Id; onclose: () => void }
   let { id, onclose }: Props = $props();
@@ -88,6 +88,7 @@
             <p>
               {#if data.branch}From <strong>{data.branch}</strong>{:else}Read from the folder{/if}{#if data.commit}{' '}at <code>{shortCommit(data.commit)}</code>{/if}, <RelTime iso={data.updated_at} />. {rows.length - looks.length} of {rows.length} requests checked against the code.
             </p>
+            <p>{limitsText(lookCount)}</p>
             {#if news}<p class="news">The folder is now at <code>{shortCommit(data.commit_now)}</code>.</p>{/if}
           </div>
           <div class="acts">
@@ -112,7 +113,7 @@
           {:else if tab === 'changed'}
             {#if changed.length}<RepoTable rows={changed} root={data.root_path} />{:else}<p class="none">The last update changed nothing.</p>{/if}
           {:else}
-            <RepoTable {rows} root={data.root_path} />
+            {#if rows.length}<RepoTable {rows} root={data.root_path} />{:else}<p class="none">No route was found in this folder.</p>{/if}
           {/if}
         </div>
       {/if}
