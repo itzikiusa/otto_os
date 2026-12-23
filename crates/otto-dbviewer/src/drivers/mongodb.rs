@@ -2942,6 +2942,7 @@ fn is_unauthorized(e: &impl std::fmt::Display) -> bool {
 
 // --- submodules: completion catalog, lazy counts/search, keyset pagination, shorthand, TLS, the Processes panel
 use export_rows::{doc_columns, export_row, EXPORT_HEADER_SAMPLE};
+mod bounded;
 mod catalog;
 mod counts_search;
 mod export_rows;
@@ -2949,6 +2950,7 @@ mod keyset;
 mod processes;
 mod shorthand;
 mod tls_opts;
+pub(crate) use bounded::unbounded;
 pub(crate) use catalog::resolve_sql_collection;
 use catalog::{MONGO_METHODS, MONGO_OPERATORS, MONGO_SQL_FUNCTIONS, MONGO_SQL_KEYWORDS};
 #[cfg(test)]

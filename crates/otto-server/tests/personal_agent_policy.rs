@@ -541,11 +541,6 @@ async fn a_fact_collector_only_reads_and_never_asks_for_more() {
     for (tool, args, why) in [
         ("create_pr", pr_args("Fix"), "read-only"),
         ("query_db", sql("DELETE FROM t"), "read-only"),
-        (
-            "query_db_readonly",
-            sql("SELECT COUNT(*) FROM t"),
-            "fact collector",
-        ),
     ] {
         let env = d.invoke(&token, tool, args).await;
         assert_eq!(env["decision"], "denied", "{env}");
@@ -576,25 +571,44 @@ async fn a_fact_collector_only_reads_and_never_asks_for_more() {
         .send("GET", &token, "/refs/directory?kind=connection", None)
         .await;
     assert_eq!(st, 200, "{body}");
-    // The bridge's own query tool calls the route: the same limits hold there.
-    let (st, body) = d
+    // Its queries: the same limits through the tool and past it, on the route
+    // that the bridge's own query tool calls. Nothing listens at the database.
+    let (st, conn) = d
         .send(
             "POST",
-            &token,
-            "/connections/c/db/mcp-query",
-            Some(json!({"statement": "SELECT COUNT(*) FROM t"})),
+            &d.human,
+            "/workspaces/ws1/connections",
+            Some(json!({"name": "Dead", "kind": "redis",
+                "params": {"host": "127.0.0.1", "port": 1}})),
         )
         .await;
-    assert_eq!(st, 403, "{body}");
-    assert!(body.to_string().contains("fact collector"), "{body}");
-    let env = d
-        .invoke(
-            &token,
-            "query_db_readonly",
-            sql("SELECT a FROM t WHERE id = 1 LIMIT 1"),
-        )
-        .await;
-    assert!(!env.to_string().contains("fact collector"), "{env}");
+    assert_eq!(st, 200, "{conn}");
+    let conn = conn["id"].as_str().unwrap();
+    let plain = d.agent_session(json!({})).await;
+    for (who, limited) in [(&token, true), (&plain, false)] {
+        for (statement, refused) in [("HGETALL big", limited), ("HGET big one", false)] {
+            let path = format!("/connections/{conn}/db/mcp-query");
+            let body = json!({"statement": statement});
+            let (st, said) = d.send("POST", who, &path, Some(body)).await;
+            assert_eq!(st == 403, refused, "{statement}: {said}");
+            let args = json!({"connection_id": conn, "statement": statement});
+            let env = d.invoke(who, "query_db_readonly", args).await;
+            for said in [said, env] {
+                let said = said.to_string();
+                assert_eq!(said.contains("fact collector"), refused, "{said}");
+            }
+        }
+    }
+    // A session that cannot be read gets no query rather than one without limits.
+    let alice = otto_state::UsersRepo::new(d.pool.clone())
+        .get(&"alice".to_string())
+        .await
+        .unwrap();
+    let mut auth = otto_core::auth::AuthContext::automation(&alice, "test");
+    let bounded = otto_assistant::policy::bounded_reads;
+    assert!(!bounded(&d.pool, Some(&auth)).await.unwrap(), "a person");
+    auth.managed_session_id = Some("gone".into());
+    assert!(bounded(&d.pool, Some(&auth)).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

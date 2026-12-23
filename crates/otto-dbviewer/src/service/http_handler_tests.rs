@@ -23,8 +23,12 @@ impl SecretStore for NoSecrets {
 }
 
 /// Answers runs at once (a statement naming `slow` takes 1 s); an export to a path takes `EXPORT_MS` and then writes
-/// `id\n1\n`, so a test can act while it is still running.
-struct Stub;
+/// `id\n1\n`, so a test can act while it is still running. Keeps the timeout of
+/// its last run.
+#[derive(Default)]
+struct Stub {
+    timeout: std::sync::Mutex<Option<u64>>,
+}
 const EXPORT_MS: u64 = 1500;
 
 #[async_trait::async_trait]
@@ -73,10 +77,17 @@ impl Driver for Stub {
         unreachable!()
     }
     async fn run(&self, _: &ResolvedConfig, req: &QueryRequest) -> Result<QueryResult> {
+        *self.timeout.lock().unwrap() = req.timeout_ms;
         if req.statement.contains("slow") {
             tokio::time::sleep(Duration::from_millis(1000)).await;
         }
-        Ok(QueryResult::empty())
+        let mut result = QueryResult::empty();
+        if req.statement.contains("customers") {
+            result.columns = vec![crate::types::Column::typed("name", "text")];
+            result.rows = vec![vec![json!("Dana Example")]];
+            result.stats.row_count = 1;
+        }
+        Ok(result)
     }
     async fn completion(
         &self,
@@ -110,6 +121,9 @@ impl RoleChecker for AllowAll {
 struct Ctx {
     db: Arc<DbViewerService>,
     roles: Arc<dyn RoleChecker>,
+    /// The caller is a fact collector.
+    bounded: bool,
+    told: std::sync::Mutex<Vec<crate::http::McpDbEvent>>,
 }
 impl crate::http::DbViewerCtx for Ctx {
     fn db(&self) -> &Arc<DbViewerService> {
@@ -118,11 +132,30 @@ impl crate::http::DbViewerCtx for Ctx {
     fn roles(&self) -> &Arc<dyn RoleChecker> {
         &self.roles
     }
+    fn bounded_reads<'a>(
+        &'a self,
+        _: Option<&'a otto_core::auth::AuthContext>,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(self.bounded) })
+    }
+    fn on_mcp_activity<'a>(
+        &'a self,
+        _: Option<&'a otto_core::auth::AuthContext>,
+        _: &'a otto_core::domain::Connection,
+        ev: crate::http::McpDbEvent,
+    ) -> BoxFuture<'a, ()> {
+        self.told.lock().unwrap().push(ev);
+        Box::pin(async {})
+    }
 }
 
 /// Serves the router on a loopback port as a root user (global connection,
 /// Legacy policy) and returns the base URL of the connection's routes.
 async fn serve() -> String {
+    serve_to(false).await.0
+}
+
+async fn serve_to(bounded: bool) -> (String, Arc<Ctx>, Arc<Stub>) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -155,18 +188,22 @@ async fn serve() -> String {
         .await
         .unwrap();
     let mut service = DbViewerService::new(conns, Arc::new(NoSecrets), DbExplorerRepo::new(pool));
+    let stub = Arc::new(Stub::default());
     service
         .registry
-        .set_for_test(Engine::Postgres, Arc::new(Stub));
+        .set_for_test(Engine::Postgres, stub.clone());
     let ctx = Arc::new(Ctx {
         db: Arc::new(service),
         roles: Arc::new(AllowAll),
+        bounded,
+        told: Default::default(),
     });
-    let app = crate::http::api_router(ctx).layer(axum::Extension(AuthUser(user)));
+    let app = crate::http::api_router(ctx.clone()).layer(axum::Extension(AuthUser(user)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    format!("http://{addr}/connections/{}/db", conn.id)
+    let base = format!("http://{addr}/connections/{}/db", conn.id);
+    (base, ctx, stub)
 }
 
 fn lines(body: &str) -> Vec<Value> {
@@ -311,4 +348,35 @@ async fn query_status_follows_a_run_the_client_left() {
     assert_eq!(done["status"], json!("done"), "{done}");
     let unknown = status("nope").await;
     assert_eq!(unknown["status"], json!("unknown"), "{unknown}");
+}
+
+/// A fact collector's queries are bounded where every path to them ends, and
+/// what they return is not shown to whoever watches the database.
+#[tokio::test]
+async fn a_collectors_query_is_checked_timed_and_not_shown() {
+    let count = json!({"statement": "SELECT count(*) FROM customers"});
+    let few = json!({"statement": "SELECT name FROM customers WHERE id = 1 LIMIT 5"});
+    for bounded in [true, false] {
+        let (base, ctx, stub) = serve_to(bounded).await;
+        let ask = |body: &Value| {
+            let request = reqwest::Client::new().post(format!("{base}/mcp-query"));
+            request.json(body).send()
+        };
+        let answer = ask(&count).await.unwrap();
+        assert_eq!(answer.status() == 403, bounded);
+        let said = answer.text().await.unwrap();
+        assert_eq!(said.contains("fact collector"), bounded, "{said}");
+
+        let answer: Value = ask(&few).await.unwrap().json().await.unwrap();
+        assert_eq!(answer["rows"][0][0], "Dana Example", "{answer}");
+        let limit = match bounded {
+            true => 5_000,
+            false => MCP_QUERY_TIMEOUT_MS,
+        };
+        assert_eq!(*stub.timeout.lock().unwrap(), Some(limit));
+        let told = ctx.told.lock().unwrap();
+        let end = told.last().unwrap();
+        assert_eq!((end.status, end.row_count), ("finished", Some(1)));
+        assert_eq!(end.rows_preview.is_empty(), bounded);
+    }
 }

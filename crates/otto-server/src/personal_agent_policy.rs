@@ -94,7 +94,7 @@ pub async fn evaluate_with(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    let mut gate = binding.hold(decide(read_only, &rules, bare, args), bare, args);
+    let mut gate = binding.hold(decide(read_only, &rules, bare, args), bare);
     // A scheduled-task / workflow session runs unattended on a schedule the
     // operator already configured (its results are delivered by the engine,
     // never through this gate): the sensitive-action gate would park it on an
@@ -148,35 +148,10 @@ mod tests {
     }
 
     #[test]
-    fn a_collector_reads_the_database_within_its_limits() {
+    fn every_tool_of_a_collector_reads_and_passes_the_route_guard() {
         use otto_assistant::policy::collector_refuses;
-        let refused = |statement: &str| {
-            collector_refuses("query_db_readonly", &json!({"statement": statement})).is_some()
-        };
-        for statement in [
-            "SELECT * FROM t WHERE id = 1 LIMIT 100",
-            "select a from t where id in (select 1) limit 5",
-            "SELECT table_rows FROM information_schema.tables WHERE table_name = 't'",
-            "SELECT COUNT(*) FROM information_schema.partitions WHERE table_name = 't'",
-            "EXPLAIN SELECT * FROM t WHERE id = 1",
-            "SHOW CREATE TABLE t",
-            "SELECT @@version",
-            "SELECT count FROM t WHERE id = 1 LIMIT 1",
-        ] {
-            assert!(!refused(statement), "{statement}");
-        }
-        for statement in [
-            "SELECT * FROM t LIMIT 10",
-            "SELECT * FROM t WHERE id > 1",
-            "SELECT * FROM t WHERE id > 1 LIMIT 5000",
-            "SELECT COUNT(*) FROM t WHERE a = 1 LIMIT 1",
-            "select count (1) from t where a = 1 limit 1",
-            "EXPLAIN ANALYZE SELECT * FROM t WHERE id = 1",
-            "SELECT * FROM t WHERE id = 1 LIMIT 1 FOR UPDATE",
-        ] {
-            assert!(refused(statement), "{statement}");
-        }
-        assert!(collector_refuses("search_issues", &json!({"query": "x"})).is_none());
+        assert!(collector_refuses("search_issues").is_none());
+        assert!(collector_refuses("api_list").is_some());
         // Every tool it has reads, and gets through the route guard.
         for bare in otto_assistant::policy::COLLECTOR_TOOLS {
             let spec = (crate::mcp_outward::otto_tool_specs().into_iter())

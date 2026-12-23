@@ -1373,7 +1373,7 @@ the committed answer.
 
 ### `db_mcp_activity`
 
-Workspace-scoped. Emitted when an agent session calls a database tool (`otto_db_query`, `otto_query_db`, `otto_db_schema`, `otto_db_children`, `otto_db_object`), once with `status: "started"` before driver execution and once with `status: "finished"` (including bounded column names and up to 10 preview rows) or `status: "error"` afterwards.
+Workspace-scoped, and only for users with the Database View grant. Emitted when an agent session calls a database tool (`otto_db_query`, `otto_query_db`, `otto_db_schema`, `otto_db_children`, `otto_db_object`), once with `status: "started"` before driver execution and once with `status: "finished"` (including bounded column names and up to 10 preview rows, none for a Thread Flow fact collector) or `status: "error"` afterwards.
 
 ```json
 {

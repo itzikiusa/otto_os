@@ -2022,6 +2022,8 @@ mod tests {
     mod profile_tests;
     // architecture-1-05 characterization: tools/list + twin dispatch snapshots.
     mod twin_tests;
+    // A fact collector's query limits, against the daemon's real router.
+    mod collector_tests;
     // architecture-1-05 rules: listing parity, routed-twin pre-step: `tests/routing_tests.rs`.
     mod routing_tests;
 

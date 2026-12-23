@@ -82,13 +82,13 @@ pub trait DbViewerCtx: Send + Sync + 'static {
     ) {
     }
 
-    /// Why the calling agent session may not run this read-only query.
-    fn refuses_query<'a>(
+    /// Does the calling agent session read only within [`crate::bounded`]? An
+    /// error when its own row cannot be read: such a session gets no query.
+    fn bounded_reads<'a>(
         &'a self,
         _auth: Option<&'a otto_core::auth::AuthContext>,
-        _statement: &'a str,
-    ) -> otto_core::auth::BoxFuture<'a, Option<String>> {
-        Box::pin(async { None })
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<bool>> {
+        Box::pin(async { Ok(false) })
     }
 
     /// Live-activity hook fired when an agent session calls a DB tool
@@ -130,12 +130,11 @@ impl DbViewerCtx for Arc<dyn DbViewerCtx> {
     fn on_tested(&self, user: &User, conn: &Id, revision: u64, result: &crate::types::TestResult) {
         (**self).on_tested(user, conn, revision, result)
     }
-    fn refuses_query<'a>(
+    fn bounded_reads<'a>(
         &'a self,
         auth: Option<&'a otto_core::auth::AuthContext>,
-        statement: &'a str,
-    ) -> otto_core::auth::BoxFuture<'a, Option<String>> {
-        (**self).refuses_query(auth, statement)
+    ) -> otto_core::auth::BoxFuture<'a, otto_core::Result<bool>> {
+        (**self).bounded_reads(auth)
     }
     fn on_mcp_activity<'a>(
         &'a self,
@@ -162,6 +161,20 @@ pub struct McpDbEvent {
     pub columns: Vec<String>,
     pub rows_preview: Vec<Vec<Value>>,
     pub error: Option<String>,
+}
+
+/// Tell who watches the database. The rows an agent nobody watches reads, maybe
+/// from production, are for its run alone.
+async fn tell_activity(
+    ctx: &Arc<dyn DbViewerCtx>,
+    auth: Option<&otto_core::auth::AuthContext>,
+    conn: &Connection,
+    mut ev: McpDbEvent,
+) {
+    if !ev.rows_preview.is_empty() && ctx.bounded_reads(auth).await.unwrap_or(true) {
+        ev.rows_preview.clear();
+    }
+    ctx.on_mcp_activity(auth, conn, ev).await;
 }
 
 const MCP_PREVIEW_MAX_COLS: usize = 16;
@@ -761,7 +774,8 @@ async fn schema_root(
     let track = is_agent_auth(auth_ctx);
     let activity_id = if track {
         let aid = otto_core::new_id();
-        ctx.on_mcp_activity(
+        tell_activity(
+            &ctx,
             auth_ctx,
             &conn,
             McpDbEvent {
@@ -795,7 +809,8 @@ async fn schema_root(
                         ]
                     })
                     .collect();
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -822,7 +837,8 @@ async fn schema_root(
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -859,7 +875,8 @@ async fn schema_children(
     let node_path = Some(req.path.clone());
     let activity_id = if track {
         let aid = otto_core::new_id();
-        ctx.on_mcp_activity(
+        tell_activity(
+            &ctx,
             auth_ctx,
             &conn,
             McpDbEvent {
@@ -897,7 +914,8 @@ async fn schema_children(
                         ]
                     })
                     .collect();
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -919,7 +937,8 @@ async fn schema_children(
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -982,7 +1001,8 @@ async fn object_detail(
     let node_path = Some(req.path.clone());
     let activity_id = if track {
         let aid = otto_core::new_id();
-        ctx.on_mcp_activity(
+        tell_activity(
+            &ctx,
             auth_ctx,
             &conn,
             McpDbEvent {
@@ -1022,7 +1042,8 @@ async fn object_detail(
                         ]
                     })
                     .collect();
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -1044,7 +1065,8 @@ async fn object_detail(
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -1133,7 +1155,8 @@ async fn run_query(
     let node_path = req.node.clone();
     let activity_id = if track {
         let aid = otto_core::new_id();
-        ctx.on_mcp_activity(
+        tell_activity(
+            &ctx,
             auth_ctx,
             &conn,
             McpDbEvent {
@@ -1158,7 +1181,8 @@ async fn run_query(
         Ok(res) => {
             if let Some((aid, _)) = activity_id {
                 let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -1180,7 +1204,8 @@ async fn run_query(
         }
         Err(e) => {
             if let Some((aid, started)) = activity_id {
-                ctx.on_mcp_activity(
+                tell_activity(
+                    &ctx,
                     auth_ctx,
                     &conn,
                     McpDbEvent {
@@ -1381,16 +1406,19 @@ async fn mcp_query(
     Json(req): Json<McpQueryReq>,
 ) -> ApiResult<Response> {
     let auth_ctx = auth.as_ref().map(|Extension(a)| a);
-    if let Some(why) = ctx.refuses_query(auth_ctx, &req.statement).await {
-        return Err(Error::Forbidden(why).into());
-    }
     let conn = ctx.db().get_connection(&id).await?;
     check_conn_role(&ctx, &user, &conn, WorkspaceRole::Viewer).await?;
+    let bounded = ctx.bounded_reads(auth_ctx).await?;
+    let engine = crate::types::Engine::from_kind(conn.kind).filter(|_| bounded);
+    if let Some(why) = engine.and_then(|e| crate::bounded::refuses(e, &req.statement)) {
+        return Err(Error::Forbidden(why).into());
+    }
     let sql_preview: Option<String> = Some(req.statement.chars().take(4096).collect());
     let node_path = req.node.clone();
     let aid = otto_core::new_id();
     let started = std::time::Instant::now();
-    ctx.on_mcp_activity(
+    tell_activity(
+        &ctx,
         auth_ctx,
         &conn,
         McpDbEvent {
@@ -1411,13 +1439,15 @@ async fn mcp_query(
         statement: req.statement,
         max_rows: req.max_rows,
         node: req.node,
+        timeout_ms: bounded.then_some(crate::bounded::TIMEOUT_MS),
         ..Default::default()
     };
     match ctx.db().run_read_only(&id, &user.id, &qreq).await {
         Ok(mut res) => {
             fit_agent_budget(&mut res);
             let (row_count, duration_ms, columns, rows_preview) = query_result_preview(&res);
-            ctx.on_mcp_activity(
+            tell_activity(
+                &ctx,
                 auth_ctx,
                 &conn,
                 McpDbEvent {
@@ -1437,7 +1467,8 @@ async fn mcp_query(
             Ok(Json(res).into_response())
         }
         Err(e) => {
-            ctx.on_mcp_activity(
+            tell_activity(
+                &ctx,
                 auth_ctx,
                 &conn,
                 McpDbEvent {

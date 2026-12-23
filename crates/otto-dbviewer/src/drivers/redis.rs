@@ -1866,6 +1866,39 @@ pub fn statement_is_read_only(statement: &str) -> bool {
     true
 }
 
+/// Why `statement` is not a bounded read (see [`crate::bounded`]).
+pub(crate) fn unbounded(statement: &str) -> Option<&'static str> {
+    let lines: Vec<&str> = (statement.lines().map(str::trim))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let [line] = lines.as_slice() else {
+        return Some("it is not exactly one command");
+    };
+    let Ok(parts) = try_split_args(line) else {
+        return Some("Otto cannot parse it");
+    };
+    let words: Vec<String> = (parts.iter())
+        .map(|p| String::from_utf8_lossy(p).to_ascii_uppercase())
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let entries = |from: &str, to: &str| {
+        let (Ok(from), Ok(to)) = (from.parse::<i64>(), to.parse::<i64>()) else {
+            return false;
+        };
+        // From the same end of the list, so that its length does not matter.
+        (from < 0) == (to < 0) && to.saturating_sub(from) < crate::bounded::ROWS as i64
+    };
+    let bounded = match words.as_slice() {
+        ["GET" | "STRLEN" | "TYPE" | "TTL" | "PTTL" | "EXISTS" | "HLEN" | "LLEN" | "SCARD"
+        | "ZCARD" | "XLEN", _]
+        | ["HGET" | "HEXISTS" | "LINDEX" | "SISMEMBER" | "ZSCORE" | "ZRANK", _, _] => true,
+        ["HMGET", _, fields @ ..] => fields.len() as u64 <= crate::bounded::ROWS,
+        ["LRANGE" | "ZRANGE", _, from, to] => entries(from, to),
+        _ => false,
+    };
+    (!bounded).then_some("it is not a small read of one key")
+}
+
 /// True when any command line in `statement` invokes `KEYS` (even if the command
 /// verb itself is quoted, e.g. `"KEYS" *` or `'keys' *`).
 pub fn statement_uses_keys(statement: &str) -> bool {

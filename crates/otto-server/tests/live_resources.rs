@@ -297,6 +297,10 @@ pub(super) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub(super) async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socket {
+    subscribe_to(addr, bearer, "resource_changed").await
+}
+
+pub(super) async fn subscribe_to(addr: std::net::SocketAddr, bearer: &str, topic: &str) -> Socket {
     let mut req = format!("ws://{addr}/ws/events")
         .into_client_request()
         .unwrap();
@@ -307,7 +311,7 @@ pub(super) async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socke
     let (mut socket, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     socket
         .send(Message::text(
-            json!({"type":"subscribe","topics":["resource_changed"]}).to_string(),
+            json!({"type":"subscribe","topics":[topic]}).to_string(),
         ))
         .await
         .unwrap();
@@ -317,16 +321,20 @@ pub(super) async fn subscribe(addr: std::net::SocketAddr, bearer: &str) -> Socke
         .expect("subscribe ack")
         .unwrap()
         .unwrap();
-    assert!(ack.to_text().unwrap().contains("resource_changed"));
+    assert!(ack.to_text().unwrap().contains(topic));
     socket
 }
 
 /// The `resource_changed` frames a socket receives within `wait`.
 pub(super) async fn drain(socket: &mut Socket, wait: Duration) -> Vec<Value> {
+    drain_of(socket, wait, "resource_changed").await
+}
+
+pub(super) async fn drain_of(socket: &mut Socket, wait: Duration, kind: &str) -> Vec<Value> {
     let mut out = Vec::new();
     while let Ok(Some(Ok(msg))) = tokio::time::timeout(wait, socket.next()).await {
         if let Ok(v) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) {
-            if v["type"] == "resource_changed" {
+            if v["type"] == kind {
                 out.push(v);
             }
         }

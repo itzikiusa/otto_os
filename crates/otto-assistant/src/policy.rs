@@ -423,53 +423,16 @@ const COLLECTOR_ROUTES: &[(&str, &str)] = &[
 
 const COLLECTOR_ONLY: &str = "a fact collector only reads databases, tickets and logs";
 
-/// The most rows a fact collector may read from a table.
-const COLLECTOR_ROWS: u64 = 100;
-
-/// Why a fact collector may not make this call: it is not one of its tools, or
-/// a query, which nobody watches and may reach production, that would count,
-/// scan or lock a table or run a statement to explain it. The server's own
-/// schema views are free to read.
-pub fn collector_refuses(bare: &str, args: &Value) -> Option<String> {
-    if !COLLECTOR_TOOLS.contains(&bare) {
-        return Some(format!(
+/// Why a fact collector may not make this call: it is not one of its tools. Its
+/// queries have limits of their own, where every query of an agent arrives
+/// ([`bounded_reads`]).
+pub fn collector_refuses(bare: &str) -> Option<String> {
+    (!COLLECTOR_TOOLS.contains(&bare)).then(|| {
+        format!(
             "{COLLECTOR_ONLY}; its tools are: {}",
             COLLECTOR_TOOLS.join(", ")
-        ));
-    }
-    if bare != "query_db_readonly" {
-        return None;
-    }
-    let statement = args.get("statement")?.as_str()?.to_lowercase();
-    let words: Vec<&str> = statement
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty())
-        .collect();
-    let has = |word: &str| words.contains(&word);
-    let pair = |a: &str, b: &str| words.windows(2).any(|w| w == [a, b]);
-    let counts = (statement.split("count").skip(1)).any(|rest| rest.trim_start().starts_with('('));
-    let schema = ["information_schema", "performance_schema", "pg_catalog"];
-    let limit = (words.windows(2).rev())
-        .find(|w| w[0] == "limit")
-        .and_then(|w| w[1].parse::<u64>().ok());
-    let why = match words.first().copied()? {
-        "explain" | "describe" | "desc" if has("analyze") || has("analyse") => {
-            "EXPLAIN ANALYZE runs the statement; use EXPLAIN"
-        }
-        "select" | "with" if pair("for", "update") || pair("for", "share") || has("lock") => {
-            "it would lock rows"
-        }
-        "select" | "with" if schema.iter().any(|s| has(s)) || !has("from") => return None,
-        "select" | "with" if counts => "COUNT reads the whole table; use the estimated row count",
-        "select" | "with" if !has("where") => "it has no WHERE on an indexed column",
-        "select" | "with" if limit.is_none_or(|n| n > COLLECTOR_ROWS) => {
-            "it needs a LIMIT of 100 or less"
-        }
-        _ => return None,
-    };
-    Some(format!(
-        "a fact collector may not run this query: {why}. If the answer needs more, list it under not_found"
-    ))
+        )
+    })
 }
 
 /// Is a session confined read-only? (`meta.read_only = true`, set by the
@@ -582,7 +545,7 @@ pub struct SessionBinding {
     pub agent_id: Option<String>,
     pub workspace_id: String,
     pub unattended: bool,
-    /// A fact collector of a flow: reads within [`collector_refuses`]' limits.
+    /// A fact collector of a flow: see [`collector_refuses`], [`bounded_reads`].
     pub otto_reads: bool,
 }
 
@@ -602,9 +565,9 @@ impl SessionBinding {
     }
 
     /// `gate`, or a denial of what a fact collector may not ask.
-    pub fn hold(&self, gate: AgentGate, bare: &str, args: &Value) -> AgentGate {
+    pub fn hold(&self, gate: AgentGate, bare: &str) -> AgentGate {
         match self.otto_reads && !matches!(gate, AgentGate::Deny(_)) {
-            true => collector_refuses(bare, args).map_or(gate, AgentGate::Deny),
+            true => collector_refuses(bare).map_or(gate, AgentGate::Deny),
             false => gate,
         }
     }
@@ -695,16 +658,20 @@ pub async fn session_refuses(
         .then_some("this agent session is read-only: it may read but not change anything")
 }
 
-/// Why the calling session may not run this read-only query: the bridge's own
-/// query tool goes to the route, past [`SessionBinding::hold`].
-pub async fn refuses_query(
+/// Are the calling session's queries held to a fact collector's limits
+/// (`otto_dbviewer::bounded`)? A session's credential is made for its row, so one
+/// whose row cannot be read gets no query rather than one without limits.
+pub async fn bounded_reads(
     pool: &otto_state::DbPool,
     auth: Option<&AuthContext>,
-    statement: &str,
-) -> Option<String> {
-    let binding = session_binding(pool, &bound_session(auth?)?).await?;
-    let args = serde_json::json!({"statement": statement});
-    (binding.otto_reads)
-        .then(|| collector_refuses("query_db_readonly", &args))
-        .flatten()
+) -> otto_core::Result<bool> {
+    let Some(sid) = auth.and_then(bound_session) else {
+        return Ok(false);
+    };
+    match session_binding(pool, &sid).await {
+        Some(binding) => Ok(binding.otto_reads),
+        None => Err(otto_core::Error::Forbidden(
+            "the calling session could not be resolved — refusing its query".into(),
+        )),
+    }
 }
