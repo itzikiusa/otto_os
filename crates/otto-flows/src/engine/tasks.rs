@@ -218,6 +218,7 @@ impl Stage<'_> {
             (accepted, session, planned) = serde_json::from_value(saved)?;
         }
         let first = accepted.is_none();
+        let valid = |tasks| valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos);
         for call_key in ["task-list", "task-list-repair"]
             .into_iter()
             .filter(|_| first)
@@ -241,30 +242,20 @@ impl Stage<'_> {
             }
             let last = rejected.is_some();
             let mut draft = Blueprint::of(receipt.report);
-            let usable = |mut plan: Blueprint| {
-                plan.tasks.iter_mut().for_each(|t| self.homed(t));
-                let tasks = plan.tasks.clone();
-                let tasks = valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos);
-                let good = tasks.is_ok() && self.checklist_problem(&plan.checklist).is_none();
-                good.then_some(plan)
-            };
             if let Some((old, ..)) = &rejected {
-                // Without a word that it is the whole plan, a reply that only
-                // works as one is taken as one.
-                let whole = draft.whole().map(|whole| old.clone().repaired(whole));
-                let merged = old.clone().repaired(draft);
-                let fits = matches!(&merged, Ok(plan) if usable(plan.clone()).is_some());
-                draft = match whole.and_then(Result::ok).and_then(usable) {
-                    Some(whole) if !fits => whole,
-                    _ => merged?,
+                let usable = |plan: &mut Blueprint| {
+                    plan.tasks.iter_mut().for_each(|t| self.homed(t));
+                    valid(plan.tasks.clone()).is_ok()
+                        && self.checklist_problem(&plan.checklist).is_none()
                 };
+                draft = old.clone().corrected(draft, usable)?;
             }
             for task in &mut draft.tasks {
                 self.homed(task);
             }
             let problem = self.checklist_problem(&draft.checklist);
             let tasks = draft.tasks.clone();
-            match valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos) {
+            match valid(tasks) {
                 Ok(tasks) if problem.is_none() || last => {
                     accepted = Some(Blueprint { tasks, ..draft });
                     break;
@@ -292,7 +283,6 @@ impl Stage<'_> {
                 }
             }
         }
-        let valid = |tasks| valid_drafts(tasks, allow_empty_paths, allow_external_paths, &repos);
         if first && accepted.is_some() {
             self.mark(ACCEPTED, json!((&accepted, &session, &planned)))
                 .await?;

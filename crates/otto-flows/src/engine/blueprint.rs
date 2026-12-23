@@ -41,9 +41,24 @@ impl Blueprint {
         }
     }
 
+    /// This blueprint with `fix` in it, or `fix` alone when only that is
+    /// usable: a planner can forget to say that it wrote the whole plan.
+    pub(super) fn corrected(self, fix: Self, usable: impl Fn(&mut Self) -> bool) -> Result<Self> {
+        let whole = fix.whole().map(|fix| self.clone().repaired(fix));
+        let mut merged = self.repaired(fix);
+        let fits = merged.as_mut().is_ok_and(&usable);
+        if !fits
+            && let Some(Ok(mut whole)) = whole
+            && usable(&mut whole)
+        {
+            return Ok(whole);
+        }
+        merged
+    }
+
     /// This correction as the complete new plan, when it can be one: it has
     /// tasks and checks, and names nothing of the plan it corrects.
-    pub(super) fn whole(&self) -> Option<Self> {
+    fn whole(&self) -> Option<Self> {
         let names = self.tasks.iter().any(|t| t.drop || t.replaces.is_some())
             || self.checklist.iter().any(|c| c.replaces.is_some());
         let whole = !names && !self.tasks.is_empty() && !self.checklist.is_empty();
