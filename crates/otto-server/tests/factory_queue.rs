@@ -1967,10 +1967,25 @@ async fn a_restart_leaves_to_the_person_what_is_not_safe_to_carry_on() {
         h.until_state(&id, "running").await;
         items.insert(name, id);
     }
-    h.until(&items["gone copy"], "its own copy", |i| {
-        i["branch"].is_string()
-    })
-    .await;
+    // Until its folder is made, the run holds only the branch it asked for.
+    let made = "SELECT r.worktree_path FROM factory_items i
+        JOIN thread_flow_runs r ON r.id = i.flow_run_id WHERE i.id = ?";
+    let copy = async {
+        loop {
+            let path: Option<String> = sqlx::query_scalar(made)
+                .bind(&items["gone copy"])
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+            if path.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), copy)
+        .await
+        .expect("its own copy");
     h.server.abort();
     // Four slots for five: the newest one waits for its person.
     h.sql(

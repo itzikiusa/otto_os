@@ -53,8 +53,16 @@ async fn a_push_waits_on_the_item_for_the_person_it_works_for() {
     assert!(body.starts_with("git push origin main\n"), "{body}");
     assert!(body.contains("It reaches a remote"), "{body}");
     assert_eq!(open["ref"]["type"], "permission");
-    let (_, notices) = (h.send(&h.me, Method::GET, "/notifications", Value::Null)).await;
-    let told = notices.to_string();
+    // The notice follows the item's new state.
+    let mut told = String::new();
+    for _ in 0..200 {
+        let (_, notices) = (h.send(&h.me, Method::GET, "/notifications", Value::Null)).await;
+        told = notices.to_string();
+        if told.contains("needs your permission to run a command") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(told.contains("needs your permission to run a command"));
     assert!(!told.contains("git push"), "a notice quotes no command");
 
