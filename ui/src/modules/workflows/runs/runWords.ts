@@ -18,28 +18,19 @@ import type {
   TurnTokenUsage,
   WorkflowRun,
 } from '../../../lib/api/types';
-import { elapsed, type StatusWord } from '../../../lib/statusWords.ts';
-import { attentionWord, fallbackState } from '../../../lib/workflowRunWords.ts';
-export { attentionWord, fallbackState, ordinal, runWord, type OverviewLike } from '../../../lib/workflowRunWords.ts';
+import type { StatusWord } from '../../../lib/statusWords.ts';
+import { attentionWord, fallbackState, runWord as sharedRunWord } from '../../../lib/workflowRunWords.ts';
+import { ago, roughSpan, spanWords } from './runTime.ts';
+export { attentionWord, fallbackState, ordinal, type OverviewLike } from '../../../lib/workflowRunWords.ts';
+export { ago, spanWords as stepDuration };
+
+/** The run's word, its time written the way this page writes times. */
+export const runWord: typeof sharedRunWord = (ov, opts) => sharedRunWord(ov, { span: roughSpan, ...opts });
 
 /** A word and its tone (the tones of lib/statusWords.ts). */
 export type Word = StatusWord;
 
 const calm = (word: string): Word => ({ word, tone: '' });
-
-/** A step's duration: "0.4s", "38s", "3m 12s", "1h 5m". */
-export function stepDuration(ms: number): string {
-  if (ms < 1000) return `${Math.round(ms / 100) / 10}s`;
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`.replace(/ 00s$/, '');
-  return elapsed(ms);
-}
-
-function preciseDuration(ms: number): string {
-  const tenths = Math.round(Math.max(0, ms) / 100);
-  return tenths < 600 ? `${(tenths / 10).toFixed(1)}s` : stepDuration(ms);
-}
 
 /** "184k tokens", "950 tokens", "1.2M tokens"; '' when nothing was counted. */
 export function tokenWords(u: Pick<TurnTokenUsage, 'input_tokens' | 'output_tokens'> | null | undefined): string {
@@ -56,8 +47,8 @@ export function costWords(usd: number | null | undefined): string {
   return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
 }
 
-/** The header's one progress figure: "6/15 steps · 12m 3s · 184k tokens · $1.20". */
-export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' | 'nodes' | 'overview'>, now: number, includeDuration = true): string {
+/** The header's one progress figure: "6/15 steps · 12 min 3 s · 184k tokens · $1.20". */
+export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' | 'nodes' | 'overview'>, now: number): string {
   const { overview, nodes } = run;
   // Match the daemon's counts when an older run has no overview.
   const counted = overview ? [] : nodes.filter((n) => n.status !== 'skipped' || n.started_at);
@@ -65,21 +56,21 @@ export function runMetrics(run: Pick<WorkflowRun, 'started_at' | 'finished_at' |
   const done = overview?.steps_done ?? counted.filter((n) => n.status !== 'pending' && n.status !== 'running').length;
   const ms = (run.finished_at ? Date.parse(run.finished_at) : now) - Date.parse(run.started_at);
   const parts = [`${done}/${total} steps`];
-  if (includeDuration && Number.isFinite(ms)) parts.push(preciseDuration(ms));
+  if (Number.isFinite(ms)) parts.push(spanWords(ms));
   parts.push(tokenWords(overview?.usage), costWords(overview?.usage?.cost_usd));
   return parts.filter(Boolean).join(' · ');
 }
 
 /** A row's time: the measured duration once settled; while running the
- *  elapsed time, against the step's limit when it has one ("4m of 10m"). */
+ *  elapsed time, against the step's limit when it has one ("4 min of 10 min"). */
 export function stepRowTiming(node: NodeRunState, now: number, limitS?: number | null, typicalMs?: number | null): string {
-  if (node.duration_ms != null) return preciseDuration(node.duration_ms);
+  if (node.duration_ms != null) return spanWords(node.duration_ms);
   if (!node.started_at || node.status !== 'running') return '';
   const ms = now - Date.parse(node.started_at);
   if (!Number.isFinite(ms)) return '';
-  if (limitS && limitS > 0) return `${elapsed(ms)} of ${elapsed(limitS * 1000)}`;
+  if (limitS && limitS > 0) return `${roughSpan(ms)} of ${roughSpan(limitS * 1000)}`;
   // The step's usual time (the median of the workflow's recent successful runs).
-  return typicalMs && typicalMs > 0 ? `${elapsed(ms)} of ~${elapsed(typicalMs)}` : preciseDuration(ms);
+  return typicalMs && typicalMs > 0 ? `${roughSpan(ms)} of ~${roughSpan(typicalMs)}` : spanWords(ms);
 }
 
 /** The ring centre's accessible/hover time label and the small word under the
@@ -258,18 +249,12 @@ export function originLink(o: RunOrigin | null | undefined): { label: string; ur
   return { label: `Open in ${NETWORK[o.source ?? ''] ?? 'chat'}`, url: o.thread_url };
 }
 
-/** "3m ago", "just now". */
-export function ago(ms: number): string {
-  if (ms < 60_000) return 'just now';
-  return ms < 86_400_000 ? `${elapsed(ms)} ago` : `${Math.floor(ms / 86_400_000)}d ago`;
-}
-
 /** The engine's headline, or the UI's fallback for a row without an overview. */
 export function headline(r: Pick<InboxRun, 'overview' | 'state' | 'currentStep' | 'error' | 'durationMs'>): string {
   if (r.overview?.headline) return r.overview.headline;
   switch (r.state) {
     case 'failed': return r.error ? `Failed: ${r.error.split('\n')[0]}` : 'Failed';
-    case 'succeeded': return r.durationMs != null ? `Done in ${elapsed(r.durationMs)}` : 'Done';
+    case 'succeeded': return r.durationMs != null ? `Done in ${spanWords(r.durationMs)}` : 'Done';
     case 'needs_you': {
       const k = r.overview?.attention[0]?.kind;
       return `Needs you — ${k === 'question' ? 'a question is waiting' : k === 'usage_limit' ? 'a usage limit' : k === 'verify' ? 'a check is waiting' : 'an approval is waiting'}`;
@@ -279,29 +264,48 @@ export function headline(r: Pick<InboxRun, 'overview' | 'state' | 'currentStep' 
   }
 }
 
-/** Line 3 of a row: the headline without the prefix the word already says,
- *  "usually ~{typical}" while running, and how long ago a finished run ended
- *  (who started it is line 1's). */
-export function runLine3(r: InboxRun, now: number, includeAge = true): string {
-  const head = headline(r).replace(/^(Needs you|Queued) — /, '');
-  const parts = [head.charAt(0).toUpperCase() + head.slice(1)];
+/** What a run is about: its PR, ticket, branch or ask; '' when it names nothing. */
+export function runAbout(r: Parameters<typeof runTitle>[0]): string {
+  const title = runTitle(r);
+  return title === `${r.workflowName} run` ? '' : title;
+}
+
+/** An inbox row's second line, one plain reason under the workflow's name:
+ *  what it asks for, how far it is ("Step 3 of 8, 2 min"), why it failed, else
+ *  what it ran on and for how long. `when` (how long ago) keeps its place
+ *  when the reason is cut short. */
+export function rowReason(r: InboxRun, now: number): { text: string; when: string } {
+  const about = runAbout(r);
   const ov = r.overview;
-  const live = r.state === 'running' || r.state === 'waiting';
-  if (live && ov?.typical_ms) parts.push(`usually ~${elapsed(ov.typical_ms)}`);
-  const waitSince = ov?.attention[0]?.since;
-  if (r.state === 'needs_you' && waitSince) parts.push(ago(now - t(waitSince)));
-  else if (inboxFold(r.state) === 'recent') {
-    if (r.durationMs != null && r.durationMs > 0) {
-      const dur = elapsed(r.durationMs);
-      if (ov?.typical_ms && Math.abs(r.durationMs - ov.typical_ms) >= ov.typical_ms * 0.15) {
-        parts.push(`${dur} (usually ~${elapsed(ov.typical_ms)})`);
-      } else if (!head.includes(dur)) {
-        parts.push(dur);
-      }
+  const said = headline(r).replace(/^(Needs you|Queued) — /, '');
+  const say = said.charAt(0).toUpperCase() + said.slice(1);
+  const list = (...parts: string[]): string => parts.filter(Boolean).join(', ');
+  const since = (iso: string | null | undefined): string => (iso ? ago(now - t(iso)) : '');
+  switch (r.state) {
+    case 'needs_you':
+    case 'blocked':
+    case 'exhausted':
+      return { text: list(say, about), when: since(ov?.attention[0]?.since ?? ov?.hold?.since) };
+    case 'running': {
+      if (ov?.goal || !ov?.steps_total) return { text: list(say || 'Working', about), when: '' };
+      const step = Math.min(ov.steps_done + 1, ov.steps_total);
+      return { text: list(`Step ${step} of ${ov.steps_total}`, roughSpan(now - t(r.startedAt)), about), when: '' };
     }
-    if (includeAge && r.finishedAt) parts.push(ago(now - t(r.finishedAt)));
+    case 'queued': return { text: list('Queued', say === 'Queued' ? '' : say, about), when: '' };
+    case 'waiting':
+    case 'paused': return { text: list(say, about), when: '' };
+    case 'failed': {
+      const why = errorParts(ov?.failed_step?.error ?? r.error ?? '').title.split('\n')[0] || 'Failed';
+      return { text: about ? `${about}: ${why}` : why, when: since(r.finishedAt) };
+    }
+    case 'succeeded': {
+      // "Done — 11 steps" says nothing the group doesn't; a score or an
+      // undelivered result does.
+      const plain = /^Done(?: —| in|$)/.test(say);
+      return { text: list(about, plain ? '' : say, r.durationMs ? spanWords(r.durationMs) : ''), when: since(r.finishedAt) };
+    }
+    default: return { text: about, when: since(r.finishedAt) };
   }
-  return parts.filter(Boolean).join(' · ');
 }
 
 const CLOCK_TIME_FMT = getDateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -318,7 +322,7 @@ export function subLine(
   ov: Pick<RunOverview, 'state' | 'attention' | 'queue' | 'time' | 'typical_ms'> & Partial<Pick<RunOverview, 'hold'>>,
   run: { startedAt: string; finishedAt?: string | null; now: number; waitingSteps?: number },
 ): string {
-  const typical = ov.typical_ms ? elapsed(ov.typical_ms) : null;
+  const typical = ov.typical_ms ? roughSpan(ov.typical_ms) : null;
   const total = (run.finishedAt ? t(run.finishedAt) : run.now) - t(run.startedAt);
   const parts: string[] = [];
   switch (ov.state) {
@@ -331,7 +335,7 @@ export function subLine(
       const a = ov.attention[0];
       if (a?.kind === 'usage_limit' && a.resets_at) return `Otto continues it at ${clockTime(a.resets_at)}`;
       const verb = a?.kind === 'approval' ? 'decide' : 'answer';
-      parts.push(a ? `Waiting ${elapsed(run.now - t(a.since))}` : 'Waiting', `the run continues when you ${verb}`);
+      parts.push(a ? `Waiting ${roughSpan(run.now - t(a.since))}` : 'Waiting', `the run continues when you ${verb}`);
       break;
     }
     case 'queued': {
@@ -339,7 +343,7 @@ export function subLine(
       return cap === 2 ? 'Both run slots are busy' : cap > 0 ? `All ${cap} run slots are busy` : 'Every run slot is busy';
     }
     case 'failed':
-      parts.push(`After ${elapsed(total)}`);
+      parts.push(`After ${roughSpan(total)}`);
       if (run.finishedAt) parts.push(ago(run.now - t(run.finishedAt)));
       if (typical) parts.push(`usually about ${typical}`);
       break;
@@ -347,12 +351,12 @@ export function subLine(
       if (run.finishedAt) parts.push(`Finished at ${clockTime(run.finishedAt)}`);
       if (ov.typical_ms) {
         const diff = total - ov.typical_ms;
-        if (Math.abs(diff) >= ov.typical_ms * 0.1) parts.push(`${elapsed(Math.abs(diff))} ${diff < 0 ? 'faster' : 'slower'} than usual`);
+        if (Math.abs(diff) >= ov.typical_ms * 0.1) parts.push(`${roughSpan(Math.abs(diff))} ${diff < 0 ? 'faster' : 'slower'} than usual`);
       }
       break;
     }
     case 'canceled':
-      parts.push(`After ${elapsed(total)}`);
+      parts.push(`After ${roughSpan(total)}`);
       if (run.finishedAt) parts.push(ago(run.now - t(run.finishedAt)));
       break;
     case 'paused':
@@ -364,7 +368,7 @@ export function subLine(
       break;
   }
   const finished = ov.state === 'succeeded' || ov.state === 'failed' || ov.state === 'canceled';
-  if (finished && total > 0 && ov.time.waiting_ms >= total * 0.25) parts.push(`${elapsed(ov.time.waiting_ms)} of it waiting for the machine`);
+  if (finished && total > 0 && ov.time.waiting_ms >= total * 0.25) parts.push(`${roughSpan(ov.time.waiting_ms)} of it waiting for the machine`);
   return parts.join(' · ');
 }
 
@@ -380,7 +384,7 @@ export interface StepWord extends Word {
 export function stepWord(n: NodeRunState, opts: { now: number; run?: RunState; kind?: string; showDuration?: boolean }): StepWord {
   const runEnded = !!opts.run && !['queued', 'running', 'waiting', 'needs_you'].includes(opts.run);
   const showDuration = opts.showDuration ?? true;
-  const since = (iso?: string | null) => (showDuration && iso ? elapsed(opts.now - t(iso)) : '');
+  const since = (iso?: string | null) => (showDuration && iso ? roughSpan(opts.now - t(iso)) : '');
   switch (n.status) {
     case 'running':
       switch (n.phase) {
@@ -396,11 +400,11 @@ export function stepWord(n: NodeRunState, opts: { now: number; run?: RunState; k
         const r = (n.output as { result?: unknown } | null | undefined)?.result;
         if (typeof r === 'boolean') return { word: r ? 'Yes' : 'No', tone: '', glyph: 'done' };
       }
-      return { word: showDuration && n.duration_ms != null ? stepDuration(n.duration_ms) : 'Done', tone: '', glyph: 'done' };
+      return { word: showDuration && n.duration_ms != null ? spanWords(n.duration_ms) : 'Done', tone: '', glyph: 'done' };
     }
     case 'error': {
       const word = n.error_class === 'timeout' ? 'Timed out' : n.error_class === 'auth' ? 'Signed out' : 'Failed';
-      return { word: showDuration && n.duration_ms != null ? `${word} · ${elapsed(n.duration_ms)}` : word, tone: 'danger', glyph: 'failed' };
+      return { word: showDuration && n.duration_ms != null ? `${word} · ${spanWords(n.duration_ms)}` : word, tone: 'danger', glyph: 'failed' };
     }
     case 'skipped':
       if (n.error_class === 'canceled') return { word: 'Stopped', tone: '', glyph: 'dash' };
@@ -437,7 +441,7 @@ export function childWord(c: ChildThread & { retried_attempt?: number | null }, 
     return calm(`Attempt ${c.retried_attempt} failed · retried`);
   }
   switch (c.status) {
-    case 'running': return calm(c.started_at ? `Working ${elapsed(now - t(c.started_at))}` : 'Working');
+    case 'running': return calm(c.started_at ? `Working ${roughSpan(now - t(c.started_at))}` : 'Working');
     case 'success': return { word: c.note ? `Done · ${c.note}` : 'Done', tone: '' };
     case 'error': return { word: 'Failed', tone: 'danger' };
     case 'skipped': return calm('Skipped');
@@ -457,7 +461,7 @@ export function waitingThreadLabel(
   if (prov && !w.label.toLowerCase().includes(prov.toLowerCase())) parts.push(prov);
   if (w.startedAt) {
     const start = t(w.startedAt);
-    if (start > 0 && now >= start) parts.push(elapsed(now - start));
+    if (start > 0 && now >= start) parts.push(roughSpan(now - start));
   }
   return parts.filter(Boolean).join(' · ');
 }

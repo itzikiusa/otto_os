@@ -6,7 +6,7 @@
 // pane still because the person is reading. Pure; unit-tested in
 // ui/unit/workflowRunFollow.test.ts.
 import type { NodeActivity, NodeRunState, RunState, WorkflowGraph } from '../../../lib/api/types';
-import { elapsed } from '../../../lib/statusWords.ts';
+import { roughSpan } from './runTime.ts';
 import { liveActivity, stepRowTiming } from './runWords.ts';
 import { defaultSelection, entrySteps, RESULT, type StepEntry, type StepItem } from './stepOrder.ts';
 
@@ -27,9 +27,9 @@ export function quietMs(a: Pick<NodeActivity, 'last_progress_at'> & Partial<Pick
   return ms > QUIET_AFTER_MS ? ms : null;
 }
 
-/** "Quiet for 4m". */
+/** "Quiet for 4 min". */
 export function quietWords(ms: number): string {
-  return `Quiet for ${elapsed(ms)}`;
+  return `Quiet for ${roughSpan(ms)}`;
 }
 
 /** A step's own time limit (its `timeout_s` parameter), seconds; null when unset. */
@@ -93,7 +93,7 @@ export function nowAgents(steps: readonly StepItem[], now: number, graph?: Workf
         stepName: s.name,
         provider: c.provider || null,
         activity: c.note ?? '',
-        time: c.started_at ? elapsed(now - t(c.started_at)) : '',
+        time: c.started_at ? roughSpan(now - t(c.started_at)) : '',
         quietMs: null,
         holdReason: null,
         needsYou: false,
@@ -109,7 +109,7 @@ export function nowAgents(steps: readonly StepItem[], now: number, graph?: Workf
         stepName: s.name,
         provider,
         activity: '',
-        time: a.started_at ? elapsed(now - t(a.started_at)) : '',
+        time: a.started_at ? roughSpan(now - t(a.started_at)) : '',
         quietMs: null,
         holdReason: null,
         needsYou: false,

@@ -460,9 +460,9 @@
     {#if jumpTarget && selected.node !== jumpTarget.id}
       <button type="button" class="jump-pill {jumpTarget.tone}" onclick={() => jumpToStep(jumpTarget.id)}>{jumpTarget.label}</button>
     {/if}
-    <div class="vtoggle" role="group" aria-label="Step view">
-      <button type="button" class="vt" class:on={viewMode === 'list'} aria-pressed={viewMode === 'list'} onclick={() => (viewMode = 'list')}>List</button>
-      <button type="button" class="vt" class:on={viewMode === 'timeline'} aria-pressed={viewMode === 'timeline'} onclick={() => (viewMode = 'timeline')}>Timeline</button>
+    <div class="segmented" role="group" aria-label="Step view">
+      <button type="button" aria-pressed={viewMode === 'list'} onclick={() => (viewMode = 'list')}>List</button>
+      <button type="button" aria-pressed={viewMode === 'timeline'} onclick={() => (viewMode = 'timeline')}>Timeline</button>
     </div>
   </div>
 </div>
@@ -530,10 +530,6 @@
   }
   .jump-pill:hover { background: var(--hover); }
   .jump-pill.danger { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
-  .vtoggle { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
-  .vt { padding: 2px 8px; border: 0; background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-xs); font-weight: 500; cursor: pointer; }
-  .vt:hover { background: var(--hover); color: var(--text); }
-  .vt.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
   ol { margin: 0; padding: 0; list-style: none; }
   .steps > li + li,
   .group > ol > li + li,

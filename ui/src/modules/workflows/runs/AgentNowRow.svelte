@@ -60,8 +60,8 @@
   .agent :global(svg) { flex: none; }
   .agent > :global(:first-child) { margin-block-start: 2px; }
   .agent:hover { background: var(--hover); }
-  .agent.on { background: var(--accent-soft); }
-  .agent.on .name { color: var(--accent-text); }
+  .agent.on { background: var(--sel-fill); box-shadow: var(--sel-edge); }
+  .agent.on .name { font-weight: 600; }
   .dot { flex: none; inline-size: 7px; block-size: 7px; margin: 4px 4px 0; border-radius: 50%; background: var(--info); }
   .main { display: flex; flex-direction: column; gap: 1px; flex: 1; min-inline-size: 0; }
   .l1 { display: flex; align-items: baseline; gap: var(--sp-3); min-inline-size: 0; }

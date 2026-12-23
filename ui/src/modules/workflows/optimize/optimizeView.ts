@@ -4,7 +4,7 @@ import { formatDate } from '../../../lib/intlCache.ts';
 // the server's `preselected`, the saving and estimate lines, and which steps
 // the After view marks. Pure; unit-tested in ui/unit/workflowOptimizeView.test.ts.
 import type { OptimizeChange, OptimizeDraft, OptimizeEffect, WorkflowGraph } from '../../../lib/api/types';
-import { elapsed } from '../../../lib/statusWords.ts';
+import { roughSpan } from '../runs/runTime.ts';
 
 export const EFFECT_LABEL: Record<OptimizeEffect, string> = {
   same_contract: 'Same result, faster',
@@ -40,10 +40,10 @@ export function isPreviewSynced(
   return canApply(selected) && !recalculating && !previewError && previewedKey === selectionKey(selected);
 }
 
-/** "−4.7m" / "−40s"; empty when unknown or under a second (never "−0s"). */
+/** "−4.7 min" / "−40 s"; empty when unknown or under a second (never "−0s"). */
 export function savingText(ms?: number | null): string {
   if (!ms || ms < 1000) return '';
-  return ms < 60_000 ? `−${Math.round(ms / 1000)}s` : `−${(ms / 60_000).toFixed(1)}m`;
+  return ms < 60_000 ? `−${Math.round(ms / 1000)} s` : `−${(ms / 60_000).toFixed(1)} min`;
 }
 
 /** The estimate card's lines. `none` (why there is no estimate) under 3 runs,
@@ -56,8 +56,8 @@ export function estimateLines(e: OptimizeDraft['estimate']): { typical?: string;
   }
   const since = e.since ? ` since ${formatDate(e.since, { month: 'short', day: 'numeric' })}` : '';
   return {
-    typical: `about ${elapsed(e.typical_before_ms)} → ${elapsed(e.typical_after_ms)} (typical)`,
-    ...(e.slow_before_ms != null && e.slow_after_ms != null ? { slow: `slow runs ${elapsed(e.slow_before_ms)} → ${elapsed(e.slow_after_ms)}` } : {}),
+    typical: `about ${roughSpan(e.typical_before_ms)} → ${roughSpan(e.typical_after_ms)} (typical)`,
+    ...(e.slow_before_ms != null && e.slow_after_ms != null ? { slow: `slow runs ${roughSpan(e.slow_before_ms)} → ${roughSpan(e.slow_after_ms)}` } : {}),
     basis: `from ${e.runs} runs${since}`,
   };
 }
