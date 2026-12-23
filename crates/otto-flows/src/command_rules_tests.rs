@@ -49,6 +49,7 @@ fn place_() -> Place {
         made: Vec::new(),
         private: vec![data],
         home: Some(root.join("home")),
+        checkouts: vec![repo, own.clone()],
     };
     Place {
         _dir: dir,
@@ -116,6 +117,13 @@ fn reading_is_left_to_the_judge() {
         "git stash list",
         "git worktree list --porcelain",
         "git shortlog -sn HEAD",
+        "git log -M50% --cc --no-walk HEAD",
+        "git show -m HEAD",
+        "git diff --histogram --minimal HEAD~1",
+        "git diff HEAD -- *.txt '*.rs'",
+        "git log '*.txt'",
+        "git -C {own}/dist log -- old.js",
+        "cd {root}/home/repo && git -C dist status",
         "/bin/ls {root}/home/repo",
     ] {
         assert_eq!(p.judge(text), [], "{text}");
@@ -287,11 +295,54 @@ fn a_reader_that_can_write_or_start_a_program_is_not_reading() {
         "git diff -O{own}/order",
         "git status --anything",
         "git log -- --output=x",
+        // A file may be named like an option.
+        "git diff *",
+        "git log HEAD {own}/*",
+        "git show [-]*",
     ]
     .into_iter()
     .filter(|text| !matches!(p.check(text), Verdict::Rewrite(_)))
     .collect();
     assert_eq!(passed, [""; 0]);
+}
+
+/// The config of a repository starts programs, also for a command that reads.
+#[test]
+fn git_reads_only_in_a_checkout_of_the_run() {
+    let p = place_();
+    let plain = p.root.join("plain");
+    std::fs::create_dir_all(p.own.join("bare/sub")).unwrap();
+    std::fs::write(p.own.join("bare/HEAD"), "ref: refs/heads/main\n").unwrap();
+    for repo in [&plain, &p.own.join("nested")] {
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        git(repo, &["init", "-q"]);
+    }
+    for text in [
+        "git -C {root}/plain status",
+        "git --no-pager -C {own} -C {root}/plain log",
+        "cd {root}/plain && git diff",
+        "cd {root}/plain/sub && git log",
+        "cd {own} && git -C ../../../plain status",
+        "git -C {own}/nested status",
+        "git -C {own}/bare/sub log",
+        "git -C {root} status",
+        // Read like the files of any other command.
+        "git -C {root}/data/worktrees/other log",
+        "git log -- {root}/data/otto.db",
+        "cd {own} && git log -- ../../otto.db",
+    ] {
+        p.person(text);
+    }
+    for text in [
+        "cd plain && git status",
+        "cd {own}; git status",
+        "cd {root}/missing && git status",
+        "git -C plain status",
+        "git -C {root}/missing status",
+        "git log -- ../../otto.db",
+    ] {
+        p.rewrite(text);
+    }
 }
 
 #[test]

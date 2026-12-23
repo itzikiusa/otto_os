@@ -252,6 +252,13 @@ impl Stage<'_> {
         let ran = self.service.executor.ran(&ask.thread).await;
         let data = self.service.worktrees.parent().map(PathBuf::from);
         let theirs = PathBuf::from(&self.run.cwd);
+        let checkouts: Vec<PathBuf> = (self.repo.repos.iter())
+            .flat_map(|(rel, repo)| {
+                let own = own.as_ref().map(|own| super::at(own, rel));
+                let given = [Some(&repo.root), repo.checkout.as_ref()];
+                given.into_iter().flatten().map(PathBuf::from).chain(own)
+            })
+            .collect();
         let verdict = tokio::task::spawn_blocking(move || {
             let real = |path: PathBuf| std::fs::canonicalize(path).ok();
             let private: Vec<PathBuf> = data.into_iter().filter_map(real).collect();
@@ -271,6 +278,7 @@ impl Stage<'_> {
                 own: own.and_then(real),
                 made,
                 private,
+                checkouts: checkouts.into_iter().filter_map(real).collect(),
                 home: std::env::var_os("HOME").and_then(|h| real(h.into())),
             })
         });

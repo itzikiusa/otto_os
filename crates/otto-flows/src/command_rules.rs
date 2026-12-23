@@ -25,6 +25,8 @@ pub(crate) struct Scope {
     pub made: Vec<PathBuf>,
     /// Folders whose content is private: Otto's data.
     pub private: Vec<PathBuf>,
+    /// The repository checkouts the run works in, resolved.
+    pub checkouts: Vec<PathBuf>,
     pub home: Option<PathBuf>,
 }
 
@@ -193,7 +195,7 @@ const READERS: &[&str] = &[
 ];
 
 /// The options of `git log` and its kin that only choose what is shown. `=`
-/// at the end: with a value; `#`: with a number; `*`: with any text.
+/// at the end: with a value; `#`: with a number or a percentage; `*`: with any text.
 const GIT_SHOWS: &[&str] = &[
     "--abbrev-commit",
     "--abbrev=",
@@ -203,6 +205,7 @@ const GIT_SHOWS: &[&str] = &[
     "--before=",
     "--branches",
     "--cached",
+    "--cc",
     "--check",
     "--color",
     "--color=",
@@ -220,6 +223,7 @@ const GIT_SHOWS: &[&str] = &[
     "--function-context",
     "--graph",
     "--grep=",
+    "--histogram",
     "--ignore-all-space",
     "--ignore-blank-lines",
     "--ignore-space-change",
@@ -227,6 +231,7 @@ const GIT_SHOWS: &[&str] = &[
     "--max-count=",
     "--merge-base",
     "--merges",
+    "--minimal",
     "--name-only",
     "--name-status",
     "--no-color",
@@ -236,6 +241,7 @@ const GIT_SHOWS: &[&str] = &[
     "--no-patch",
     "--no-renames",
     "--no-textconv",
+    "--no-walk",
     "--numstat",
     "--oneline",
     "--patch",
@@ -268,6 +274,7 @@ const GIT_SHOWS: &[&str] = &[
     "-W",
     "-b",
     "-i",
+    "-m",
     "-n",
     "-n#",
     "-p",
@@ -479,7 +486,12 @@ pub(crate) fn repeatable(command: &str) -> bool {
         let program = words
             .first()
             .map_or("", |w| w.rsplit('/').next().unwrap_or(w));
-        PERSONS.contains(&program) || (program == "git" && git(&piece.words[1..]).is_err())
+        // Otto runs it in the copy: only what it is for counts, not its options.
+        let changes = || match git_parts(&piece.words[1..]).1.split_first() {
+            Some((verb, args)) => verb.text != "grep" && git_reader(&verb.text, args).is_none(),
+            None => true,
+        };
+        PERSONS.contains(&program) || (program == "git" && changes())
     };
     persons_word(command).is_none() && !pieces.iter().any(outside)
 }
@@ -515,7 +527,7 @@ fn persons_word(command: &str) -> Option<&'static str> {
 fn pieces_ok(pieces: &[Piece], scope: &Scope, held: &mut Vec<FlowPermissionTarget>) -> Checked {
     // Known only after `cd <full path> &&`: a worker's shell keeps its folder
     // between commands, so where a relative path starts is not certain.
-    let mut cwd: Option<PathBuf> = None;
+    let (mut cwd, mut moved): (Option<PathBuf>, bool) = (None, false);
     let mut changes: Vec<(usize, Change, PathBuf)> = Vec::new();
     // A rewrite waits until every piece was read: a person's piece wins.
     let mut again = None;
@@ -524,7 +536,7 @@ fn pieces_ok(pieces: &[Piece], scope: &Scope, held: &mut Vec<FlowPermissionTarge
             cwd = None;
         }
         let mut asked = Vec::new();
-        let read = piece_ok(piece, &cwd, scope, &mut asked);
+        let read = piece_ok(piece, (&cwd, moved), scope, &mut asked);
         match read {
             Err(No::Rewrite(why)) => {
                 again.get_or_insert(why);
@@ -533,6 +545,7 @@ fn pieces_ok(pieces: &[Piece], scope: &Scope, held: &mut Vec<FlowPermissionTarge
         }
         changes.extend(asked.into_iter().map(|(c, p)| (n, c, p)));
         if piece.words.first().is_some_and(|w| w.text == "cd") {
+            moved = true;
             let piped =
                 piece.join == Join::Pipe || pieces.get(n + 1).is_some_and(|p| p.join != Join::And);
             cwd = match (piece.words.as_slice(), piped) {
@@ -566,7 +579,7 @@ fn pieces_ok(pieces: &[Piece], scope: &Scope, held: &mut Vec<FlowPermissionTarge
 /// One command of the line: what it changes goes to `out`.
 fn piece_ok(
     piece: &Piece,
-    cwd: &Option<PathBuf>,
+    (cwd, moved): (&Option<PathBuf>, bool),
     scope: &Scope,
     out: &mut Vec<(Change, PathBuf)>,
 ) -> Checked {
@@ -676,7 +689,7 @@ fn piece_ok(
             Ok(())
         }
         "find" => find(args, cwd.as_deref(), scope, out),
-        "git" => git(args),
+        "git" => git(args, cwd.as_deref(), moved, scope),
         "sed" => match args {
             // Printing lines only: a script can also write files.
             [n, script, files @ ..] if n.text == "-n" && prints(&script.text) => {
@@ -796,40 +809,87 @@ fn find(
     Ok(())
 }
 
-/// A worktree shares its Git data with the person's own repository, so
-/// everything but reading is theirs to decide.
-fn git(args: &[Word]) -> Checked {
-    let mut args = args;
+/// The folders `git` is sent to, then its command and that one's arguments.
+fn git_parts(mut args: &[Word]) -> (Vec<&Word>, &[Word]) {
+    let mut folders = Vec::new();
     loop {
         args = match args {
             [w, rest @ ..] if w.text == "--no-pager" => rest,
-            [w, dir, rest @ ..] if w.text == "-C" && !dir.glob => rest,
-            _ => break,
+            [w, dir, rest @ ..] if w.text == "-C" => {
+                folders.push(dir);
+                rest
+            }
+            _ => return (folders, args),
         };
     }
-    let Some(verb) = args.first().map(|w| w.text.as_str()) else {
+}
+
+/// The options known of the Git command `verb` and its arguments, when it only
+/// reads.
+fn git_reader<'a>(verb: &str, args: &'a [Word]) -> Option<(&'static [&'static str], &'a [Word])> {
+    match (verb, args) {
+        ("stash", [w, rest @ ..]) if w.text == "list" => Some((GIT_SHOWS, rest)),
+        ("worktree", [w, rest @ ..]) if w.text == "list" => {
+            Some((&["--porcelain", "-v", "-z"], rest))
+        }
+        // A name creates a branch or a remote.
+        ("branch" | "remote", args) if args.iter().any(|a| !a.text.starts_with('-')) => None,
+        (verb, args) => {
+            let row = GIT_READERS.iter().find(|(name, _)| *name == verb)?;
+            Some((row.1, args))
+        }
+    }
+}
+
+/// A worktree shares its Git data with the person's own repository, so
+/// everything but reading is theirs to decide. `moved`: a `cd` went before it,
+/// to `cwd` when that is known.
+fn git(args: &[Word], cwd: Option<&Path>, moved: bool, scope: &Scope) -> Checked {
+    let (folders, args) = git_parts(args);
+    let Some((verb, args)) = args.split_first() else {
         return rewrite("Otto cannot check `git` without a command");
     };
+    let verb = verb.text.as_str();
     if verb.starts_with('-') {
         return rewrite(format!("Run `git` without `{verb}`"));
     }
-    let args: Vec<&str> = args[1..].iter().map(|w| w.text.as_str()).collect();
-    let (known, args): (Option<&[&str]>, &[&str]) = match (verb, args.as_slice()) {
-        ("stash", ["list", rest @ ..]) => (Some(GIT_SHOWS), rest),
-        ("worktree", ["list", rest @ ..]) => (Some(&["--porcelain", "-v", "-z"]), rest),
-        // A name creates a branch or a remote.
-        ("branch" | "remote", args) if args.iter().any(|a| !a.starts_with('-')) => (None, args),
-        (verb, args) => {
-            let row = GIT_READERS.iter().find(|(name, _)| *name == verb);
-            (row.map(|(_, known)| *known), args)
+    if let Some((known, args)) = git_reader(verb, args) {
+        let mut folder = cwd.map(Path::to_path_buf);
+        for dir in &folders {
+            read_word(dir, folder.as_deref(), scope)?;
+            let Ok(real) = std::fs::canonicalize(target(dir, folder.as_deref())?) else {
+                return rewrite(format!("“{}” is no folder", dir.text));
+            };
+            folder = Some(real);
         }
-    };
-    if let Some(known) = known {
-        let strange = |a: &&&str| a.starts_with('-') && **a != "--" && !shows(known, a);
-        return match args.iter().find(strange) {
-            Some(a) => rewrite(format!("Run `git {verb}` without `{a}`")),
-            None => Ok(()),
-        };
+        match &folder {
+            Some(folder) if !checked_out(folder, scope) => {
+                return person(format!(
+                    "“{}” is no checkout of this run, and a repository's own settings can start programs",
+                    folder.display()
+                ));
+            }
+            None if moved => {
+                return rewrite(format!(
+                    "It runs in a folder Otto does not know. {LITERAL}."
+                ));
+            }
+            _ => {}
+        }
+        let mut names = false;
+        for word in args {
+            if word.text == "--" {
+                names = true;
+            } else if word.glob && !names {
+                // A file can be named like an option.
+                return rewrite(format!("Put “{}” after `--`, or name the files", word.text));
+            } else if !word.text.starts_with('-') {
+                read_word(word, folder.as_deref(), scope)?;
+            } else if !shows(known, &word.text) {
+                return rewrite(format!("Run `git {verb}` without `{}`", word.text));
+            }
+        }
+        return Ok(());
     }
     if verb == "grep" {
         return rewrite("Use `grep` or `rg` instead of `git grep`");
@@ -844,9 +904,24 @@ fn git(args: &[Word]) -> Checked {
     ))
 }
 
+/// Whether Git, started in `folder`, works in one of the run's checkouts and
+/// not in a repository that somebody put inside it.
+fn checked_out(folder: &Path, scope: &Scope) -> bool {
+    for dir in folder.ancestors() {
+        if scope.checkouts.iter().any(|c| c == dir) {
+            return true;
+        }
+        if [".git", "HEAD"].iter().any(|own| dir.join(own).exists()) {
+            return false;
+        }
+    }
+    false
+}
+
 /// Whether `option` is one of `known`, as [`GIT_SHOWS`] writes them.
 fn shows(known: &[&str], option: &str) -> bool {
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let number = |text: &str| digits(text.strip_suffix('%').unwrap_or(text));
     known.iter().any(|k| {
         let Some((end, start)) = k.as_bytes().split_last() else {
             return false;
@@ -857,7 +932,7 @@ fn shows(known: &[&str], option: &str) -> bool {
             .map(|_| &option[start.len()..]);
         match (end, rest) {
             (b'=', Some(rest)) => rest.starts_with('='),
-            (b'#', Some(rest)) => digits(rest),
+            (b'#', Some(rest)) => number(rest),
             (b'*', Some(_)) => true,
             _ => option == *k,
         }

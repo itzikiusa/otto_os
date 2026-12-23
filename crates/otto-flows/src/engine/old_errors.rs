@@ -434,6 +434,8 @@ mod tests {
             "golangci-lint run ./...",
             "sh scripts/lint.sh",
             "cd ui && npm run lint",
+            "git grep -n 'fixme'",
+            "git -C ui diff --check --output-indicator-new=x",
         ] {
             assert!(in_place(command), "{command}");
         }
@@ -444,6 +446,8 @@ mod tests {
             "cd /work/tree && golangci-lint run",
             "golangci-lint run | tail",
             "git push origin HEAD",
+            "git branch new",
+            "git -c core.pager=x log",
             "curl example.invalid",
             "sh deploy.sh production",
         ] {
