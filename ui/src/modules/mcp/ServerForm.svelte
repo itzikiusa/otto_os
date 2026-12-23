@@ -11,7 +11,8 @@
   import { announce } from '../../lib/announce.svelte';
   import Modal from '../../lib/components/Modal.svelte';
   import Icon from '../../lib/components/Icon.svelte';
-  import { mcpApi, mcpCpApi } from '../../lib/api/mcp';
+  import { mcpCpApi } from '../../lib/api/mcp';
+  import { mcpApi } from '../../lib/api/mcpConfig';
   import { NOT_GOVERNED_NOTE, type McpRunMode } from './runMode';
   import { toasts } from '../../lib/toast.svelte';
   import type {

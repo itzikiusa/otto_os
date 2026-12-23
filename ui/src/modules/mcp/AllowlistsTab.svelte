@@ -18,8 +18,11 @@
   interface Props {
     wsId: string;
     servers: McpServerDetail[];
+    /** On a server's own page: only its entries. Saving keeps the others. */
+    server?: string;
+    onsaved?: () => void;
   }
-  let { wsId, servers }: Props = $props();
+  let { wsId, servers, server, onsaved }: Props = $props();
 
   interface Row {
     server_id: string;
@@ -27,6 +30,7 @@
     mode: McpToolAccess;
   }
   let rows = $state<Row[]>([]);
+  const visible = $derived(server ? rows.filter((r) => r.server_id === server) : rows);
   let loading = $state(false);
   /** Failed load — inline with Retry, never the empty state. */
   let loadError = $state<string | null>(null);
@@ -95,7 +99,7 @@
 
   function addRow(): void {
     if (!loadedForWorkspace) return;
-    rows = [...rows, { server_id: servers[0]?.id ?? '', tool_name: '', mode: 'allow' }];
+    rows = [...rows, { server_id: server ?? servers[0]?.id ?? '', tool_name: '', mode: 'allow' }];
   }
   let grid = $state<HTMLElement | null>(null);
   let addBtn = $state<HTMLButtonElement | null>(null);
@@ -131,6 +135,7 @@
     try {
       await mcpCpApi.cpSetAllowlist(targetWs, { entries });
       toasts.success('Allowlist saved', plural(entries.length, 'entry', 'entries'));
+      onsaved?.();
       if (targetWs === wsId) await load();
     } catch (e) {
       toastError('Couldn’t save the allowlist', e);
@@ -163,24 +168,27 @@
   {#if servers.length === 0}
     <p class="muted pad">Add a server first — the allowlist scopes its tools.</p>
   {:else}
-    <LoadState what="the allowlist" {loading} error={loadError} empty={rows.length === 0} onretry={() => void load()}>
+    <LoadState what="the allowlist" {loading} error={loadError} empty={visible.length === 0} onretry={() => void load()}>
       {#snippet emptyView()}
         <EmptyState icon="eye" title="No allowlist entries yet" body="Without any, each server’s default tool access applies." actionLabel="Add an entry" actionIcon="plus" actionKind="secondary" onaction={addRow} />
       {/snippet}
-    <div class="grid" bind:this={grid}>
+    <div class="grid" class:one={!!server} bind:this={grid}>
       <div class="thead">
-        <span>Server</span>
+        {#if !server}<span>Server</span>{/if}
         <span>Tool <em>(blank = whole server)</em></span>
         <span>Mode</span>
         <span></span>
       </div>
       {#each rows as r, i (i)}
+        {#if !server || r.server_id === server}
         <div class="arow">
+          {#if !server}
           <select bind:value={r.server_id} aria-label="Server">
             {#each servers as s (s.id)}
               <option value={s.id}>{s.name}</option>
             {/each}
           </select>
+          {/if}
           <input dir="ltr" bind:value={r.tool_name} placeholder="(whole server)" class="mono" aria-label="Tool (blank = whole server)" />
           <select bind:value={r.mode} aria-label="Mode">
             <option value="allow">Allow</option>
@@ -190,6 +198,7 @@
             <Icon name="trash" size={14} />
           </button>
         </div>
+        {/if}
       {/each}
     </div>
     </LoadState>
@@ -227,6 +236,9 @@
     align-items: center;
     gap: 8px;
     padding: 6px 14px;
+  }
+  .one :is(.thead, .arow) {
+    grid-template-columns: minmax(160px, 1.4fr) 110px 40px;
   }
   .thead {
     border-bottom: 1px solid var(--border);
@@ -286,12 +298,13 @@
     .thead {
       display: none;
     }
-    .arow {
+    .arow,
+    .one .arow {
       grid-template-columns: minmax(0, 1fr) auto;
       gap: 6px 8px;
       padding-block: 10px;
     }
-    .arow > select:first-child,
+    .grid:not(.one) .arow > select:first-child,
     .arow > input {
       grid-column: 1 / -1;
     }

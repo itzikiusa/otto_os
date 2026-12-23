@@ -1,6 +1,6 @@
 <script lang="ts">
   // On a waiting Slack request that acts as the person: the broad choice of
-  // the tool's Details, one click away. It changes future calls only; this
+  // the tool's own pane in Access. It changes future calls only; this
   // request still needs its own decision.
   import { tick } from 'svelte';
   import { auth } from '../../lib/stores/auth.svelte';

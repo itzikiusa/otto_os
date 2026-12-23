@@ -59,7 +59,7 @@
       </label>
       <p>Check the tool list in the client. Otto can only confirm its own catalog here.
         {#if symptom === 'closed' || symptom === 'reconnecting' || symptom === 'unavailable' || symptom === 'refused' || symptom === 'stale'}
-          Before repeating an interrupted action, check Activity and the destination. The action may have finished or still need approval.
+          Before repeating an interrupted action, check Requests and the destination. The action may have finished or still need approval.
         {/if}
       </p>
     {/if}
