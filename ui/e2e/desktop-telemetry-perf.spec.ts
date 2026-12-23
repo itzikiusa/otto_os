@@ -70,9 +70,9 @@ test('all application modules: off/on navigation cost and concurrent CPU/RAM', a
             await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
             return performance.now() - started;
           }, { name: module, route: module === 'snip' ? `snip/${snipId}` : module });
-          // The old Message Brokers address opens a cluster, or the list without one.
+          // Without an open connection or cluster both addresses go to the connection list.
           await expect.poll(() => page.evaluate(async () => (await import(/* @vite-ignore */ String('/src/lib/router.svelte.ts'))).router.module))
-            .toMatch(module === 'brokers' ? /^(database|connections)$/ : new RegExp(`^${module}$`));
+            .toMatch(['brokers', 'database'].includes(module) ? /^(database|connections)$/ : new RegExp(`^${module}$`));
           if (phase === 'measure') rows.push({ enabled, module, duration_ms: elapsed });
           // Snip is deliberately a standalone editor without app chrome.
           await expect(page.locator(module === 'snip' ? '.snip-canvas' : '.shell .content').first()).toBeVisible();

@@ -564,7 +564,7 @@
      leaves; one with no room wraps out of the line and is not drawn. */
   .tr-state { flex: 0 1 auto; min-inline-size: 0; }
   .tr-places { flex: 1 1 0; min-inline-size: 0; display: flex; flex-wrap: wrap; column-gap: var(--sp-3); block-size: 14px; overflow: hidden; }
-  .tr-place { display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 14px; max-inline-size: max(calc(50% - var(--sp-2)), 64px); }
+  .tr-place { display: inline-flex; align-items: center; gap: var(--sp-2); block-size: 14px; min-inline-size: 0; max-inline-size: max(calc(50% - var(--sp-2)), 64px); }
   .tr-place:empty { display: none; }
   /* The branch shows whole or not at all (the row's tooltip has it): the empty
      box before it lets it wrap away even when it stands alone. */

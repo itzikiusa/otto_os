@@ -27,7 +27,7 @@
   <div class="head reveal-host" class:drop role="presentation" {...drag} oncontextmenu={onmenu} use:rowMenu>
     <h2>
       {#if count}
-        <button type="button" class="fold" aria-expanded={!folded} title={folded ? 'Expand' : 'Collapse'} aria-label="{folded ? 'Expand' : 'Collapse'} {label} ({count})" onclick={onfold}>
+        <button type="button" class="fold" aria-expanded={!folded} title={folded ? 'Expand' : 'Collapse'} aria-label="{folded ? 'Expand' : 'Collapse'} {label} {count}" onclick={onfold}>
           <span class="ellipsis" dir="auto">{label}</span>
           <span class="count">{count}</span>
           <!-- A folded group keeps its arrow in view: it is the only sign of the hidden rows. -->

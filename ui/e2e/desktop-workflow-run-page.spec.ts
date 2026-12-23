@@ -209,7 +209,7 @@ test('picking Files or Output on a live run stays on that tab without a step in 
   await expect(heading).toContainText(`#${run.slice(-8)}`);
   await expect(heading.getByTestId('wf-run-title')).toContainText('E2E Live tab stay');
   await expect(header.getByTestId('wf-run-status')).toHaveAttribute('data-status', 'running');
-  await expect(header).toContainText(/1\/2 steps · \d+\.\d+s/);
+  await expect(header).toContainText(/1\/2 steps · \d+(\.\d+)? s/);
   await expect(header.locator('.ph-row')).toHaveCSS('height', '46px');
   await expect(page.getByRole('separator', { name: 'Resize Run' })).toBeVisible();
   const activeStep = stepRow(page, 'slow');

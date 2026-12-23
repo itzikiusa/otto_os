@@ -1210,12 +1210,17 @@ textarea,
   font-size: var(--fs-s);
   font-variant-numeric: tabular-nums;
 }
-@media (pointer: coarse) {
+@media (max-width: 640px), (pointer: coarse) {
   :is(.page-header-bar, .side-pane-head) .otabs.otabs.otabs {
     --tab-h: 28px;
   }
   :is(.page-header-bar, .side-pane-head) .otabs .otab {
     min-block-size: var(--hit-min);
+  }
+}
+@media (max-width: 640px) {
+  :is(.page-header-bar, .side-pane-head) .otabs .otab {
+    min-block-size: 44px;
   }
 }
 

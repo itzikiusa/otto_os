@@ -58,6 +58,8 @@ test.beforeEach(({}, testInfo) => {
 
 test('a request goes through the service its URL names, and production asks first', async ({ page }) => {
   const { sent } = await fixture(page);
+  // The page can open on a request that another spec left behind.
+  await page.getByLabel('HTTP method', { exact: true }).selectOption('GET');
   await page.getByLabel('Request URL', { exact: true }).fill('http://orders.shop.svc.cluster.local:8080/v1');
   await page.getByRole('tab', { name: /^Settings/ }).click();
   const row = page.getByTestId('api-send-through');

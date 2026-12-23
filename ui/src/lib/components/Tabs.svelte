@@ -242,13 +242,13 @@
         }}
       >
         {#if t.icon}<Icon name={t.icon} size={t.iconOnly ? 14 : size === 's' ? 12 : 13} />{/if}
-        <span class={t.icon && t.iconOnly ? 'sr-only' : 'otab-label'}>{t.label}</span>
+        <span class={t.icon && t.iconOnly ? 'sr-only' : 'otab-label'} data-text={t.label}>{t.label}</span>
         {#if t.signal}<span class="otab-signal {t.signal}" aria-hidden="true"></span>{/if}
         {#if t.dirty}
           <span class="otab-dirty" aria-hidden="true"></span>
           <span class="sr-only"> (unsaved changes)</span>
         {/if}
-        {#if t.count !== undefined && t.count !== ''}<span class={t.icon && t.iconOnly ? 'sr-only' : 'otab-count'} id={idBase ? `${idBase}-count-${t.id}` : undefined}>{t.count}</span>{/if}
+        {#if t.count !== undefined && t.count !== ''}<span class={t.icon && t.iconOnly ? 'sr-only' : 'otab-count'} data-text={t.count} id={idBase ? `${idBase}-count-${t.id}` : undefined}>{t.count}</span>{/if}
       </button>
     {/snippet}
     {#each tabs as t (t.id)}
@@ -415,8 +415,9 @@
     padding-inline: 8px;
     font-size: var(--fs-xs);
   }
-  /* Touch: a page's (default-size) tabs are finger-sized; the light part isn't. */
-  @media (pointer: coarse) {
+  /* Phone width and touch: a page's (default-size) tabs are finger-sized; the
+     light part isn't. */
+  @media (max-width: 640px), (pointer: coarse) {
     .otabs { --tab-h: 28px; }
     .otabs:not(.small) .otab {
       min-block-size: 44px;
@@ -427,6 +428,16 @@
   }
   .otab.on {
     color: var(--text);
+    font-weight: 600;
+  }
+  /* Room for the selected tab's bolder text in every tab: choosing one moves
+     nothing. */
+  :is(.otab-label, .otab-count)::after {
+    content: attr(data-text);
+    display: block;
+    block-size: 0;
+    overflow: hidden;
+    visibility: hidden;
     font-weight: 600;
   }
   .otab.on::before {
@@ -480,7 +491,7 @@
   @media (hover: hover) {
     .otab-pair:not(.current, :hover, :focus-within) .otab-close { visibility: hidden; }
   }
-  @media (pointer: coarse) {
+  @media (max-width: 640px), (pointer: coarse) {
     .otab-pair .otab-close { inline-size: var(--hit-min); block-size: var(--hit-min); }
   }
   /* Pills in a slim row: a failing panel colours its count. */
@@ -488,7 +499,7 @@
   .tabs-filled .otab:hover:not(:disabled, .on) { background: var(--hover); }
   .tabs-filled .otab-signal.error { display: none; }
   .tabs-filled .otab-signal.error ~ .otab-count { color: var(--danger); }
-  @media (pointer: coarse) {
+  @media (min-width: 641px) and (pointer: coarse) {
     .otabs.tabs-filled:not(.small) .otab { min-block-size: var(--hit-min); }
   }
   .otab-dirty {
