@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 
+use globset::GlobSet;
 use otto_core::{Error, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::download::{io_error, upstream};
 use crate::engine::{fresh, read_json, write_json, BASE_EXCLUDED_DIRS};
-use crate::incremental::Selection;
+use crate::incremental::{exclude_globs_for_patterns, include_safe, open_file, Selection};
 use crate::report::{
     extract_cve_ids, extract_cwe_ids, relative_path, sanitize_references, text, MAX_REFERENCES,
 };
@@ -40,6 +42,13 @@ pub(crate) struct Rules {
     schema_version: u8,
     config: Value,
     descriptions: BTreeMap<String, Description>,
+}
+
+impl Rules {
+    /// The rule pack, with each rule's metadata.
+    pub(crate) fn config(&self) -> &Value {
+        &self.config
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -567,6 +576,131 @@ fn compile_rules_multi(packs: &[Vec<u8>]) -> Result<Rules> {
     })
 }
 
+/// Largest file Opengrep reads; it ignores bigger ones.
+const MAX_TARGET_BYTES: u64 = 262_144;
+/// Smaller files are quick to scan, so they are scanned whatever they look like.
+const MIN_BUNDLE_BYTES: u64 = 8 * 1024;
+/// People don't write lines this long; minifiers write little else.
+const LONG_LINE_BYTES: usize = 300;
+/// The excluded paths travel on Opengrep's command line, which has a size limit.
+const MAX_BUNDLE_PATH_BYTES: usize = 256 * 1024;
+
+/// Whether `bytes` is minified JavaScript: at least 90% of it sits on very long lines, and
+/// those lines are code. An icon, a word table or an encoded file also makes a long line,
+/// but holds almost no parentheses or semicolons.
+fn is_bundle(bytes: &[u8]) -> bool {
+    let (mut long, mut code) = (0usize, 0usize);
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.len() >= LONG_LINE_BYTES {
+            long += line.len();
+            code += line
+                .iter()
+                .filter(|byte| matches!(byte, b'(' | b')' | b';'))
+                .count();
+        }
+    }
+    long > 0 && long * 10 >= bytes.len() * 9 && code * 100 >= long * 3
+}
+
+/// The size of the file at `relative` when it is a bundle, `None` for everything else.
+fn bundle_size(root: &Path, relative: &str) -> Option<u64> {
+    let extension = Path::new(relative).extension()?.to_str()?;
+    if !matches!(extension, "js" | "mjs" | "cjs") || !include_safe(relative) {
+        return None;
+    }
+    let file = open_file(&root.join(relative)).ok()?;
+    let size = file.metadata().ok()?.len();
+    if !(MIN_BUNDLE_BYTES..=MAX_TARGET_BYTES).contains(&size) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_TARGET_BYTES).read_to_end(&mut bytes).ok()?;
+    is_bundle(&bytes).then_some(size)
+}
+
+/// Minified and bundled JavaScript that Opengrep leaves out, largest first, as paths
+/// relative to `root`. Rules hit their time limit on such files one after another, so a
+/// few hundred of them took most of a scan and still ended without an answer.
+/// Stage-2 verification keeps reading them.
+pub(crate) fn find_bundles(root: &Path, excludes: &GlobSet, selection: &Selection) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    let _background = crate::download::BackgroundThread::enter();
+
+    let mut found: Vec<(u64, String)> = Vec::new();
+    let mut check = |relative: &str| {
+        if let Some(size) = bundle_size(root, relative) {
+            found.push((size, relative.to_owned()));
+        }
+    };
+    if let Selection::Files(files) = selection {
+        for relative in files {
+            check(relative);
+        }
+    } else {
+        let mut walk = ignore::WalkBuilder::new(root);
+        walk.standard_filters(false).follow_links(false);
+        let (base, excludes) = (root.to_path_buf(), excludes.clone());
+        walk.filter_entry(move |entry| {
+            let Ok(path) = entry.path().strip_prefix(&base) else {
+                return false;
+            };
+            path.as_os_str().is_empty()
+                || !(BASE_EXCLUDED_DIRS
+                    .iter()
+                    .any(|name| entry.file_name() == *name)
+                    || excludes.is_match(path))
+        });
+        for entry in walk.build().flatten() {
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            if let Some(relative) = entry
+                .path()
+                .strip_prefix(root)
+                .ok()
+                .and_then(|path| path.to_str())
+            {
+                check(relative);
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut room = MAX_BUNDLE_PATH_BYTES;
+    found
+        .into_iter()
+        .map(|(_, path)| path)
+        .take_while(|path| {
+            let fits = path.len() <= room;
+            room = room.saturating_sub(path.len());
+            fits
+        })
+        .collect()
+}
+
+/// Memory limit needed for each Opengrep worker. Four workers peaked at 575 MiB together on
+/// large projects, so this leaves about half of the limit free.
+const MIB_PER_WORKER: u32 = 256;
+const MAX_WORKERS: usize = 4;
+
+/// How many workers Opengrep gets: one for every four cores, as far as the memory limit
+/// goes, and never fewer than the project asks for. Scanners run at background priority,
+/// on the few efficiency cores; more workers than those would only slow each other down
+/// until rules run out of time.
+fn workers(settings: &ScanSettings, cores: usize) -> u8 {
+    let by_memory = (settings.memory_mib / MIB_PER_WORKER) as usize;
+    let workers = (cores / 4).min(by_memory).clamp(1, MAX_WORKERS) as u8;
+    workers.max(settings.parallelism)
+}
+
+/// The project's settings with the worker count for this machine.
+pub(crate) fn with_workers(settings: &ScanSettings) -> ScanSettings {
+    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+    ScanSettings {
+        parallelism: workers(settings, cores),
+        ..settings.clone()
+    }
+}
+
 pub(crate) async fn args(
     root: &Path,
     report: &Path,
@@ -580,6 +714,11 @@ pub(crate) async fn args(
     tokio::fs::write(&config, crate::store::encode(&rules.config)?)
         .await
         .map_err(io_error)?;
+    let (base, scope) = (root.to_path_buf(), selection.clone());
+    let globs = exclude_globs_for_patterns(excludes)?;
+    let bundles = tokio::task::spawn_blocking(move || find_bundles(&base, &globs, &scope))
+        .await
+        .map_err(|_| Error::Internal("bundle detection worker stopped".into()))?;
     let mut args = vec![
         "scan".into(),
         format!("--project-root={}", root.display()),
@@ -593,7 +732,7 @@ pub(crate) async fn args(
         format!("--jobs={}", settings.parallelism),
         format!("--max-memory={}", settings.memory_mib),
         "--timeout=5".into(),
-        "--max-target-bytes=262144".into(),
+        format!("--max-target-bytes={MAX_TARGET_BYTES}"),
         "--disable-nosem".into(),
     ];
     for excluded in BASE_EXCLUDED_DIRS
@@ -603,11 +742,41 @@ pub(crate) async fn args(
     {
         args.push(format!("--exclude={excluded}"));
     }
+    // The leading slash ties the pattern to this one file, not to every file of that name.
+    args.extend(bundles.iter().map(|path| format!("--exclude=/{path}")));
     if let Selection::Files(files) = selection {
         args.extend(files.iter().map(|path| format!("--include=/{path}")));
     }
     args.push(root.to_string_lossy().into_owned());
     Ok(args)
+}
+
+/// Files up to this size are read when the memory limit was reached with bigger ones.
+const SMALL_TARGET_BYTES: u64 = 65_536;
+
+/// The runs to try, one after another, when a scan reached the memory limit. All workers share
+/// that limit, so first comes the configured worker count. A single big source file can also be
+/// too much for one rule; without files over 64 KiB the rest of the project still gets its answer.
+pub(crate) fn smaller_runs(args: &[String], workers: u8, configured: u8) -> Vec<Vec<String>> {
+    let fewer: Vec<String> = args
+        .iter()
+        .map(|arg| match arg.starts_with("--jobs=") {
+            true => format!("--jobs={configured}"),
+            false => arg.clone(),
+        })
+        .collect();
+    let smaller = fewer
+        .iter()
+        .map(|arg| match arg.starts_with("--max-target-bytes=") {
+            true => format!("--max-target-bytes={SMALL_TARGET_BYTES}"),
+            false => arg.clone(),
+        })
+        .collect();
+    if workers > configured {
+        vec![fewer, smaller]
+    } else {
+        vec![smaller]
+    }
 }
 
 pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Finding>> {
@@ -689,6 +858,22 @@ pub(crate) fn parse(bytes: &[u8], root: &Path, rules: &Rules) -> Result<Vec<Find
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_that_ran_out_of_memory_is_tried_with_less_at_once() {
+        let args = ["scan", "--jobs=4", "--max-target-bytes=262144", "/p"].map(String::from);
+        assert_eq!(
+            smaller_runs(&args, 4, 1),
+            [
+                ["scan", "--jobs=1", "--max-target-bytes=262144", "/p"],
+                ["scan", "--jobs=1", "--max-target-bytes=65536", "/p"],
+            ]
+        );
+        assert_eq!(
+            smaller_runs(&args, 1, 1),
+            [["scan", "--jobs=1", "--max-target-bytes=65536", "/p"]]
+        );
+    }
 
     #[test]
     fn compiled_rules_remove_options_and_findings_use_only_static_descriptions() {
@@ -993,6 +1178,127 @@ mod tests {
         let mut cipher = vec!["CWE-327".to_string()];
         normalize_cwes("java.lang.security.audit.crypto.ecb-cipher", &mut cipher);
         assert_eq!(cipher, vec!["CWE-327"]);
+    }
+
+    /// The same statements, minified onto one line or written one per line.
+    fn script(separator: &str, kib: usize) -> String {
+        let statement = "function a(b){return c(b,1)}e(d);";
+        format!("{statement}{separator}").repeat(kib * 1024 / statement.len() + 1)
+    }
+
+    #[test]
+    fn only_code_on_very_long_lines_counts_as_a_bundle() {
+        let minified = script("", 10);
+        assert!(is_bundle(minified.as_bytes()));
+        assert!(is_bundle(
+            format!("/*! some library, MIT */\n{minified}\n").as_bytes()
+        ));
+        // The same code as a person writes it.
+        assert!(!is_bundle(script("\n", 10).as_bytes()));
+        // One long line that holds data: an encoded file, a word table.
+        let encoded = format!("export const logo = \"{}\";\n", "iVBORw0KGgo".repeat(1000));
+        assert!(!is_bundle(encoded.as_bytes()));
+        let words = format!("module.exports={{{}}}\n", "\"key\":\"value\",".repeat(900));
+        assert!(!is_bundle(words.as_bytes()));
+        // Written code around an inlined library stays in the scan.
+        let mixed = format!("{}{}", script("", 10), script("\n", 5));
+        assert!(!is_bundle(mixed.as_bytes()));
+        assert!(!is_bundle(b""));
+    }
+
+    fn write_scripts(root: &Path) {
+        for (path, content) in [
+            ("web/chunks/1f9a.js", script("", 12)),
+            ("web/chunks/2b7c.mjs", script("", 20)),
+            ("web/src/app.js", script("\n", 20)),
+            ("web/src/tiny.js", script("", 2)),
+            ("web/chunks/[id].js", script("", 12)),
+            ("web/chunks/notes.txt", script("", 12)),
+            ("web/chunks/huge.js", script("", 300)),
+            ("node_modules/lib/index.js", script("", 12)),
+            ("old/chunk.js", script("", 12)),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    #[test]
+    fn bundles_are_found_by_content_within_the_scan_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        write_scripts(dir.path());
+        let excludes = exclude_globs_for_patterns(&["old/**".to_owned()]).unwrap();
+        assert_eq!(
+            find_bundles(dir.path(), &excludes, &Selection::Full),
+            vec!["web/chunks/2b7c.mjs", "web/chunks/1f9a.js"]
+        );
+        let changed = Selection::Files(vec![
+            "web/src/app.js".into(),
+            "web/chunks/1f9a.js".into(),
+            "web/gone.js".into(),
+        ]);
+        assert_eq!(
+            find_bundles(dir.path(), &excludes, &changed),
+            vec!["web/chunks/1f9a.js"]
+        );
+    }
+
+    #[tokio::test]
+    async fn opengrep_is_told_to_leave_out_bundles_and_nothing_else() {
+        let (dir, output) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write_scripts(dir.path());
+        let pack = serde_json::to_vec(&json!({"rules": [
+            {"id": "js.eval", "languages": ["javascript"], "metadata": {"category": "security"}, "message": "Eval"}
+        ]}))
+        .unwrap();
+        let settings = ScanSettings {
+            parallelism: 3,
+            ..Default::default()
+        };
+        let args = args(
+            dir.path(),
+            &output.path().join("report.json"),
+            output.path(),
+            &compile_rules(&pack).unwrap(),
+            &settings,
+            &["old/**".to_owned()],
+            &Selection::Full,
+        )
+        .await
+        .unwrap();
+        let anchored: Vec<&str> = args
+            .iter()
+            .filter_map(|arg| arg.strip_prefix("--exclude=/"))
+            .collect();
+        assert_eq!(anchored, vec!["web/chunks/2b7c.mjs", "web/chunks/1f9a.js"]);
+        assert!(args.contains(&"--jobs=3".to_owned()));
+        assert!(args.contains(&"--max-target-bytes=262144".to_owned()));
+        assert_eq!(args.last().unwrap(), &dir.path().to_string_lossy());
+    }
+
+    #[test]
+    fn worker_count_follows_cores_and_memory_but_never_undercuts_the_setting() {
+        let settings = |parallelism, memory_mib| ScanSettings {
+            parallelism,
+            memory_mib,
+            ..Default::default()
+        };
+        for (parallelism, memory_mib, cores, expected) in [
+            (1, 1024, 16, 4),
+            (1, 1024, 64, 4),
+            (1, 1024, 8, 2),
+            (1, 1024, 2, 1),
+            (1, 512, 16, 2),
+            (1, 256, 16, 1),
+            (2, 256, 2, 2),
+        ] {
+            assert_eq!(
+                workers(&settings(parallelism, memory_mib), cores),
+                expected,
+                "{parallelism} workers set, {memory_mib} MiB, {cores} cores"
+            );
+        }
     }
 
     #[test]

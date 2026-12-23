@@ -27,6 +27,7 @@
 mod sanitizers;
 mod sinks_data;
 mod sinks_extra;
+mod sinks_typed;
 mod sinks_web;
 mod sources;
 #[cfg(test)]
@@ -41,6 +42,7 @@ pub(crate) use sanitizers::{
     is_fixed_host_url_prefix, is_nontrivial_const_path_dir, is_trusted_jvm_property,
     join_const_path_args,
 };
+pub(crate) use sinks_typed::{match_typed_constructor, match_typed_sink, HOLDER_CLASSES, XSLT_MSG};
 pub(crate) use sources::{
     is_annotated_source_param, is_external_source_call, is_framework_request_type,
     is_framework_source_call,
@@ -350,11 +352,30 @@ pub(crate) fn match_framework_constructor_sink(
 
 /// Sinks that fire without any tainted argument (configuration / weak-algorithm sinks).
 const UNCONDITIONAL_TOKENS: &[&str] = &[
+    "getCanonicalPath",
+    // Settings (eval/java_config.rs)
+    "KeyPairGenerator",
+    "KeyGenerator",
+    "AlgorithmParameterGenerator",
+    "GenParameterSpec",
+    "Cipher.getInstance",
+    "SecretKeySpec",
+    "addCookie",
+    ".csrf(",
+    ".password(",
+    "SecretKeyFactory",
+    "Cipher.ENCRYPT_MODE",
+    "SSLContext",
+    "HostnameVerifier",
+    "setSigningKey",
     "enableDefaultTyping",
     "activateDefaultTyping",
     "setAutoTypeSupport",
     "useClassMetadata",
     "setEscapeModelStrings",
+    "setSSLOnConnect",
+    "setStartTLS",
+    "mail.smtp",
     "MD5Digest",
     "MD4Digest",
     "MD2Digest",
@@ -371,6 +392,86 @@ const UNCONDITIONAL_TOKENS: &[&str] = &[
 ];
 
 const SINK_TOKENS: &[&str] = &[
+    "printf",
+    ".format(",
+    // Helpers that open a URL or load a class
+    "ImageIO",
+    "IOUtils",
+    "copyURLToFile",
+    "readTree",
+    "forName",
+    "loadClass",
+    // Regular expressions
+    "Pattern.compile",
+    "Pattern.matches",
+    "RegExUtils",
+    ".matches(",
+    ".split(",
+    ".replaceAll(",
+    ".replaceFirst(",
+    // Typed sinks (sinks_typed.rs) and view names
+    "lookup",
+    "listBindings",
+    "findByDn",
+    "PROVIDER_URL",
+    "java.naming.provider.url",
+    "JMXConnector",
+    "HttpRequests",
+    "RequestFactory",
+    "Requester",
+    "RequestEntity",
+    "DriverManager",
+    "DataSource",
+    "Hikari",
+    "Jdbi",
+    ".connect(",
+    "URLClassLoader",
+    "Socket(",
+    "LDAPConnection",
+    "LdapConnection",
+    "selectNodes",
+    "selectSingleNode",
+    "Persister",
+    "CDAUtil",
+    "YamlReader",
+    "YamlConfig",
+    "JsonReader",
+    "Unmarshaller",
+    "FSDirectory",
+    "MMapDirectory",
+    "RandomAccessFile",
+    "renameTo",
+    "createTempFile",
+    "FileUtils",
+    "CompilationUnit",
+    "ResponseWriter",
+    "TransformerFactory",
+    "SchemaFactory",
+    "XMLReader",
+    "ModelAndView",
+    "setViewName",
+    "redirect:",
+    "forward:",
+    "ResponseEntity",
+    ".entity(",
+    "Response.ok",
+    "@ResponseBody",
+    "Mapping",
+    "@GET",
+    "@POST",
+    "@PUT",
+    "((File)",
+    "JSON.parse",
+    "JSONObject.parse",
+    "WstxInputFactory",
+    "Digester",
+    "ExpressionCompiler",
+    "TemplateCompiler",
+    "MvelScriptEngine",
+    "HttpHost",
+    "StreamResult",
+    "Validator",
+    "WSClient",
     // SQL & BigData
     "jdbc",
     "Jdbc",
@@ -677,6 +778,10 @@ const SINK_TOKENS: &[&str] = &[
 ];
 
 const SOURCE_TOKENS: &[&str] = &[
+    "ZipEntry",
+    "JarEntry",
+    "TarEntry",
+    "ArchiveEntry",
     "@",
     "Request",
     "request",

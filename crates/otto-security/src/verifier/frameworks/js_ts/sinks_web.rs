@@ -241,6 +241,11 @@ fn dom_property_sink(args: &[AbstractValue]) -> Option<FrameworkSinkHit> {
     )
 }
 
+/// `{ to: '/$owner', params }`, without an `href` for other sites.
+fn names_route(arg: &str) -> bool {
+    arg.starts_with('{') && arg.contains("to:") && !arg.contains("href")
+}
+
 /// `redirect(302, url)` (SvelteKit, Fastify v4, Express) checks arg 1; `redirect(url, 302)`
 /// checks arg 0; single-arg `redirect(url)` checks arg 0; otherwise falls back to `All` so a
 /// non-constant status variable never refutes a tainted URL.
@@ -274,6 +279,8 @@ pub(super) fn redirect_sink(
             "Tainted URL reaches HTTP redirect.",
             status_first_scope(args),
         ),
+        // `redirect({ to: '/x', params })` of a router names one of its own routes.
+        "redirect" if arg_text(raw, 0).is_some_and(|to| names_route(&to)) => None,
         "redirect" | "permanentRedirect" => redir(
             "Tainted URL reaches framework redirect.",
             status_first_scope(args),
@@ -333,7 +340,7 @@ pub(super) fn redirect_sink(
 /// origin literal (e.g. `"https://api.x/users/" + id`), so path-only suffix interpolation does not
 /// cause false-positive SSRF augmentations. Dynamic hosts (`"https://" + host`, `` `https://${host}/a` ``,
 /// `` `https://api.x${s}` ``) return false.
-fn is_fixed_host_url_expr(arg: &str) -> bool {
+pub(crate) fn is_fixed_host_url_expr(arg: &str) -> bool {
     let t = arg.trim();
     let Some(q) = t.chars().next().filter(|c| matches!(c, '\'' | '"' | '`')) else {
         return false;
@@ -458,6 +465,22 @@ fn looks_like_html_rhs(rhs: &str) -> bool {
     false
 }
 
+/// `row.__proto__ = model` gives one object another prototype. `row.__proto__.x = 1` changes the
+/// prototype that other objects share.
+pub(crate) fn sets_one_prototype(lhs_txt: &str) -> bool {
+    let lhs = squash_ws(lhs_txt);
+    [
+        "__proto__",
+        "constructor.prototype",
+        "['__proto__']",
+        "[\"__proto__\"]",
+        "['prototype']",
+        "[\"prototype\"]",
+    ]
+    .iter()
+    .any(|end| lhs.ends_with(end))
+}
+
 /// Assignment sinks (`target = rhs`): DOM / Angular `nativeElement.innerHTML`, `outerHTML`,
 /// iframe `srcdoc`, Koa `ctx.body` HTML bodies (plain strings are served as `text/plain`),
 /// Elysia `set.redirect`, and `window.location[.href]` navigation. Scope `Index(0)` denotes the
@@ -478,7 +501,9 @@ pub(crate) fn match_jsts_assignment_sink(lhs_txt: &str, rhs_txt: &str) -> Option
         );
     }
     let c = Callee::parse(lhs_txt);
-    if c.n() < 2 {
+    // A custom element sets `this.innerHTML`.
+    let own_html = c.had_this && matches!(c.method(), "innerHTML" | "outerHTML");
+    if c.n() < 2 && !own_html {
         return None;
     }
     let m = c.method();

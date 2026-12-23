@@ -114,7 +114,7 @@ pub(super) fn sql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHi
         }
         return sql("Tainted SQL condition reaches a TypeORM query builder.");
     }
-    driver_sql_sink(c, m, sql)
+    driver_sql_sink(c, m, raw, sql)
 }
 
 fn is_query_builder(c: &Callee) -> bool {
@@ -151,15 +151,22 @@ fn orm_raw_sink(
 fn driver_sql_sink(
     c: &Callee,
     m: &str,
+    raw: &str,
     sql: impl Fn(&'static str) -> Option<FrameworkSinkHit>,
 ) -> Option<FrameworkSinkHit> {
     let recv_l = c.recv_lower();
+    // Key-value stores are called `db` as well: `db.get(key)`, `db.get(userId)`.
+    let raw_key = arg_text(raw, 0).is_some_and(|first| {
+        let first = first.trim();
+        matches!(first, "key" | "id") || first.ends_with("Key") || first.ends_with("Id")
+    });
     let sqlite_exec = m == "exec"
         && contains_any(recv_l, &["db", "sqlite", "database", "sql", "duckdb"])
         && !recv_l.contains("ssh");
     // `sqlite3` `db.get(sql, params, cb)` — strictly scoped to SQLite/DB receivers, never generic
     // `client.get`, `redis.get`, `cache.get`, or `env.BUCKET.get`.
     let sqlite_get = m == "get"
+        && !raw_key
         && (matches!(recv_l, "db" | "sqlite" | "sqlitedb" | "database")
             || recv_l.contains("sqlite"))
         && is_db_receiver(c);
@@ -167,6 +174,10 @@ fn driver_sql_sink(
     let clickhouse_cmd = m == "command" && recv_l.contains("clickhouse");
     // Cloudflare Workers D1 `env.DB.exec` / `env.D1.prepare`.
     let d1_exec = m == "exec" && c.root() == "env" && matches!(recv_l, "db" | "d1");
+    // A runner that is told to `run` starts a job, unlike `queryRunner.query(sql)`, and TanStack
+    // Query has `queryClient.query(options)`.
+    let no_sql = matches!((recv_l, m), ("queryclient", "query"))
+        || (recv_l.ends_with("runner") && m == "run");
     let db_method = sqlite_exec
         || sqlite_get
         || clickhouse_cmd
@@ -190,7 +201,7 @@ fn driver_sql_sink(
                 | "multi"
                 | "result"
         );
-    if db_method && c.n() >= 2 && c.root() != "Promise" && is_db_receiver(c) {
+    if db_method && !no_sql && c.n() >= 2 && c.root() != "Promise" && is_db_receiver(c) {
         return sql("Tainted SQL reaches database query execution.");
     }
     None
@@ -208,7 +219,7 @@ fn driver_sql_sink(
 pub(super) fn nosql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     const RULE: &str = "otto.verifier.js.nosql-injection";
     let recv_l = c.recv_lower();
-    if let Some(h) = mongo_sink(m, raw, RULE) {
+    if let Some(h) = mongo_sink(c, m, raw, RULE) {
         return Some(h);
     }
     // ioredis / node-redis Lua scripts (CWE-94) and raw command injection (CWE-943).
@@ -292,7 +303,25 @@ pub(super) fn nosql_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSink
     None
 }
 
-fn mongo_sink(m: &str, raw: &str, rule: &'static str) -> Option<FrameworkSinkHit> {
+/// `User`, `db.users`, `userModel`, `db.collection('users')`: the call goes to a document store. A
+/// service or repository of the project (`service.updateMany(req.body.keys)`) builds its own query.
+fn is_document_store(c: &Callee) -> bool {
+    let recv_l = c.recv_lower();
+    !recv_l.ends_with("service")
+        && (c.recv().starts_with(char::is_uppercase)
+            || contains_any(recv_l, &["collection", "model", "mongo"])
+            || recv_l.ends_with("col")
+            || (c.n() == 3 && c.root() == "db"))
+}
+
+/// `req.params.id`: a part of the path is always text and never an object with operators.
+fn is_route_part(arg: &str) -> bool {
+    ["req.params", "request.params", "ctx.params"]
+        .iter()
+        .any(|part| arg.starts_with(part))
+}
+
+fn mongo_sink(c: &Callee, m: &str, raw: &str, rule: &'static str) -> Option<FrameworkSinkHit> {
     let filter_method = MONGO_FILTER_METHODS.contains(&m);
     let js_operator = (filter_method && raw.contains("$where"))
         || (m == "aggregate" && (raw.contains("$function") || raw.contains("$accumulator")));
@@ -314,7 +343,10 @@ fn mongo_sink(m: &str, raw: &str, rule: &'static str) -> Option<FrameworkSinkHit
             SinkArgScope::FirstN(2),
         );
     }
-    if filter_method && arg_text(raw, 0).is_some_and(|a| is_jsts_source_member(&a)) {
+    if filter_method
+        && is_document_store(c)
+        && arg_text(raw, 0).is_some_and(|a| is_jsts_source_member(&a) && !is_route_part(&a))
+    {
         return hit(
             "CWE-943",
             MASK_NONE,

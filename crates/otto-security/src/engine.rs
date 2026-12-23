@@ -235,7 +235,7 @@ impl Engine {
             mode: crate::ScanMode::Cached,
         };
         let key = crate::store::encode(&(
-            "6",
+            "8",
             &version.version,
             &cache,
             rules.as_ref().map(|rules| &rules.digest),
@@ -326,6 +326,47 @@ impl Engine {
         Ok((engine_run, findings, truncated))
     }
 
+    /// Trivy's second, much smaller run: see `pnpm_dev`.
+    async fn scan_pnpm_dev_packages(
+        &self,
+        program: &Path,
+        cache: &Path,
+        root: &Path,
+        settings: &ScanSettings,
+        output: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(crate::pnpm_dev::Staged, Vec<u8>)>> {
+        let (project, scope, dir) = (root.to_path_buf(), settings.clone(), output.join("pnpm"));
+        let staged =
+            tokio::task::spawn_blocking(move || crate::pnpm_dev::stage(&project, &scope, &dir))
+                .await
+                .map_err(|_| Error::Internal("security report worker stopped".into()))??;
+        let Some(staged) = staged else {
+            return Ok(None);
+        };
+        let settings = ScanSettings {
+            checks: vec![Check::Vulnerability],
+            ..settings.clone()
+        };
+        let report = output.join("pnpm.json");
+        let config = output.join("config.yaml");
+        let args = trivy_args(&staged.dir, cache, &report, &config, &settings, &[]);
+        let scope = scan_network_scope(self.kind);
+        governor::run_with_network(
+            program,
+            &args,
+            &staged.dir,
+            cache,
+            output,
+            &settings,
+            scope,
+            cancel,
+        )
+        .await?;
+        let data = tokio::fs::read(&report).await.map_err(io_error)?;
+        Ok(Some((staged, data)))
+    }
+
     #[allow(clippy::too_many_arguments)] // Already-prepared engine inputs and the run cancellation token.
     async fn scan_root(
         &self,
@@ -343,18 +384,41 @@ impl Engine {
             .await
             .map_err(io_error)?;
         let report = output.join("report.json");
+        let scaled =
+            (self.kind == EngineKind::Opengrep).then(|| crate::sast::with_workers(settings));
+        let limits = scaled.as_ref().unwrap_or(settings);
         let args = if let Some(rules) = rules {
-            crate::sast::args(root, &report, &output, rules, settings, excludes, selection).await?
+            crate::sast::args(root, &report, &output, rules, limits, excludes, selection).await?
         } else {
             let config = output.join("config.yaml");
             tokio::fs::write(&config, "{}\n").await.map_err(io_error)?;
             trivy_args(root, cache, &report, &config, settings, excludes)
         };
         let scope = scan_network_scope(self.kind);
-        let metrics = governor::run_with_network(
-            program, &args, root, cache, &output, settings, scope, cancel,
-        )
-        .await?;
+        let mut run =
+            governor::run_with_network(program, &args, root, cache, &output, limits, scope, cancel)
+                .await;
+        if self.kind == EngineKind::Opengrep {
+            for smaller in
+                crate::sast::smaller_runs(&args, limits.parallelism, settings.parallelism)
+            {
+                if !run.as_ref().is_err_and(memory_limit_hit) {
+                    break;
+                }
+                tracing::warn!(root = %root.display(), "Opengrep ran out of memory; scanning again with less work at once");
+                run = governor::run_with_network(
+                    program, &smaller, root, cache, &output, settings, scope, cancel,
+                )
+                .await;
+            }
+        }
+        let metrics = run?;
+        let staged = if self.kind == EngineKind::Trivy {
+            self.scan_pnpm_dev_packages(program, cache, root, settings, &output, cancel)
+                .await?
+        } else {
+            None
+        };
         let path = root.to_path_buf();
         let data = tokio::fs::read(&report).await.map_err(io_error)?;
         let kind = self.kind;
@@ -366,14 +430,20 @@ impl Engine {
         };
         let verify_cancel = cancel.clone();
         let findings = tokio::task::spawn_blocking(move || match kind {
-            EngineKind::Trivy => crate::report::parse_report(&data, &path),
+            EngineKind::Trivy => {
+                let mut findings = crate::report::parse_report(&data, &path)?;
+                if let Some((staged, report)) = staged {
+                    crate::pnpm_dev::merge(&staged, &report, &path, &mut findings)?;
+                }
+                Ok(findings)
+            }
             EngineKind::Opengrep => {
                 let mut parsed = crate::sast::parse(
                     &data,
                     &path,
                     rules.as_ref().expect("prepared Opengrep rules"),
                 )?;
-                let stats = crate::verifier::verify_sast_findings_with_options(
+                let mut stats = crate::verifier::verify_sast_findings_with_options(
                     &path,
                     &mut parsed,
                     &crate::verifier::VerifyOptions {
@@ -395,6 +465,18 @@ impl Engine {
                     wall_ms = stats.wall_ms,
                     "Stage-2 deterministic SAST verification complete"
                 );
+                if let Some(rules) = rules.as_ref() {
+                    crate::audit_notes::mark_sast(
+                        &path,
+                        &mut parsed,
+                        rules.config(),
+                        &stats.quiet_lines,
+                        &stats.guessed_lines,
+                    );
+                    crate::audit_notes::record::mark(&mut parsed);
+                }
+                // Refuted findings stay in the report as low confidence, with the reason.
+                parsed.append(&mut stats.refuted);
                 Ok(parsed)
             }
             EngineKind::Nuclei => unreachable!("Nuclei runs through dast::run"),
@@ -795,6 +877,11 @@ async fn unpack_zip(
     .map_err(|_| Error::Internal("security download worker stopped".into()))?
 }
 
+/// Whether the governor stopped a scanner for using too much memory.
+fn memory_limit_hit(error: &Error) -> bool {
+    error.to_string().contains("scan memory limit")
+}
+
 fn scan_network_scope(kind: EngineKind) -> governor::NetworkScope {
     if kind == EngineKind::Trivy {
         governor::NetworkScope::OfflineLargeReport
@@ -887,8 +974,9 @@ fn trivy_args(
 ///   `[dev-dependencies]` (and direct dependencies) and then drops the dev-only ones.
 ///   Hiding `Cargo.toml` from Trivy reports every locked package. Trivy has no
 ///   `Cargo.toml` misconfiguration checks, and gitleaks still scans it for secrets.
-/// - Maven `<scope>test</scope>` and pnpm/Bun dev entries stay unreported: Trivy 0.77
-///   has no option for them.
+/// - pnpm has no flag either: `pnpm_dev` has Trivy read those packages from an npm lockfile.
+/// - Maven `<scope>test</scope>` and Bun dev entries stay unreported: Trivy 0.77 has no
+///   option for them.
 fn dev_dependency_args(settings: &ScanSettings) -> Vec<String> {
     if !settings.include_tests || !settings.checks.contains(&Check::Vulnerability) {
         return Vec::new();
@@ -1264,6 +1352,17 @@ mod tests {
                 );
             })
             .await;
+    }
+
+    #[test]
+    fn only_the_governors_memory_error_asks_for_a_run_with_fewer_workers() {
+        let message = "The scanner reached the scan memory limit.";
+        assert!(include_str!("governor/macos.rs").contains(message));
+        assert!(memory_limit_hit(&Error::internal_public(message)));
+        assert!(!memory_limit_hit(&cancelled()));
+        assert!(!memory_limit_hit(&Error::internal_public(
+            "The scanner reached the scan time limit (600 s per scanner)."
+        )));
     }
 
     #[test]

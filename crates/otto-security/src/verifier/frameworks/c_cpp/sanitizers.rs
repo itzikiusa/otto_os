@@ -14,7 +14,7 @@ use super::helpers::{
 /// here; use [`is_c_path_normalizer`] for normalizers.
 /// For handle-first 2-arg sanitizers (`PQescapeLiteral`, `curl_easy_escape`,
 /// `xmlEncodeSpecialChars`), callers MUST inspect argument [`c_sanitizer_input_index`].
-pub(crate) fn c_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
+pub(crate) fn c_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u32> {
     let (recv, name) = split_callee(func_txt);
     let m = if mname.is_empty() {
         name

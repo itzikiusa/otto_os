@@ -18,6 +18,7 @@ use super::callee::{
     arg_text, const_str, hit, is_function_literal, is_object_or_array_literal, squash_ws, Callee,
     MASK_NONE, RES_ROOTS,
 };
+use crate::verifier::frameworks::{is_fixed_shell_script, literal_text};
 
 const CHILD_PROCESS_ROOTS: &[&str] = &[
     "child_process",
@@ -59,6 +60,19 @@ const FS_METHODS_ONE: &[&str] = &[
     "outputFile",
     "outputFileSync",
     "outputJson",
+    "outputJsonSync",
+    "outputJSON",
+    "outputJSONSync",
+    "lutimes",
+    "lutimesSync",
+    "emptydir",
+    "emptydirSync",
+    "emptyDir",
+    "emptyDirSync",
+    "opendirSync",
+    "openAsBlob",
+    "statfs",
+    "statfsSync",
     "remove",
     "removeSync",
 ];
@@ -101,6 +115,93 @@ const FS_BARE_OK: &[&str] = &[
     "outputFile",
 ];
 
+/// The items of the first inline array in `raw`, `None` where one is not a string literal.
+fn array_literals(raw: &str) -> Vec<Option<String>> {
+    let Some(at) = raw.find('[') else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut item = String::new();
+    let mut quote = None;
+    let mut depth = 0usize;
+    let mut chars = raw[at + 1..].chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(_), '\\') => {
+                item.push(c);
+                item.extend(chars.next());
+                continue;
+            }
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '[' | '(' | '{') => depth += 1,
+            (None, ']') if depth == 0 => break,
+            (None, ']' | ')' | '}') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                items.push(literal_text(&item));
+                item.clear();
+                continue;
+            }
+            _ => {}
+        }
+        item.push(c);
+    }
+    if !item.trim().is_empty() {
+        items.push(literal_text(&item));
+    }
+    items
+}
+
+/// `spawn("ls", [dir])`: a literal program gets its arguments as a list and no shell parses them,
+/// so tainted arguments cannot inject a command. An options variable may turn a shell on.
+pub(super) fn is_fixed_program_with_arg_list(
+    c: &Callee,
+    m: &str,
+    args: &[AbstractValue],
+    raw: &str,
+) -> bool {
+    if m == "fork" {
+        // `fork('worker.js', [x], { env })` starts Node.js itself, never a shell.
+        let own_program = raw.contains("execPath") || raw.contains("execArgv");
+        return matches!(args.first(), Some(AbstractValue::ConstStr(_))) && !own_program;
+    }
+    if !matches!(m, "spawn" | "spawnSync" | "execFile" | "execFileSync") || c.root() == "Bun" {
+        return false;
+    }
+    let Some(AbstractValue::ConstStr(program)) = args.first() else {
+        return false;
+    };
+    let shell = matches!(
+        program.rsplit('/').next(),
+        Some("sh" | "bash" | "zsh" | "dash")
+    );
+    if shell {
+        if !is_fixed_shell_script(&array_literals(raw)) {
+            return false;
+        }
+    } else if super::super::runs_its_arguments(program) {
+        return false;
+    }
+    let compact: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let no_shell = match compact.split_once("shell:") {
+        None => !compact.contains("shell"),
+        Some((_, value)) => ["false", "null", "undefined", "''", "\"\""]
+            .iter()
+            .any(|off| value.starts_with(off)),
+    };
+    let last_arg = compact
+        .trim_end_matches([')', ';'])
+        .rsplit(',')
+        .next()
+        .unwrap_or("");
+    let options_variable = args.len() > 2
+        && last_arg
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.'));
+    no_shell && !options_variable
+}
+
 /// CWE-78: child_process, execa, shelljs, zx, cross-spawn, Bun, Deno, ssh2.
 /// Never `RegExp.exec`, `db.exec`, `qb.execute`.
 pub(super) fn command_sink(c: &Callee, m: &str) -> Option<FrameworkSinkHit> {
@@ -122,7 +223,8 @@ pub(super) fn command_sink(c: &Callee, m: &str) -> Option<FrameworkSinkHit> {
             SinkArgScope::Index(0),
         ),
         // `ssh2` `conn.exec(cmd, cb)` / `ssh.exec(cmd, cb)` executes remote shell commands.
-        "exec" if ssh_receiver => hit(
+        // node-ssh names it `ssh.execCommand(cmd)`.
+        "exec" | "execCommand" if ssh_receiver => hit(
             "CWE-78",
             CWE_MASK_CMDI,
             RULE,
@@ -316,7 +418,7 @@ fn template_source_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
     )
 }
 
-/// CWE-22: fs / fs-extra / fs.promises, Express/Adonis `sendFile`/`download`/`attachment`/`render`,
+/// CWE-22: fs / fs-extra / fs.promises, Express/Adonis `sendFile`/`download`/`render`,
 /// Fastify `reply.sendFile`, EJS/Pug/Eta/LiquidJS/Twig/Swig/Marko template file loaders,
 /// `@angular/ssr` `CommonEngine.render({ documentFilePath })`, Cloudflare R2 `env.BUCKET.*`,
 /// Bun/Deno file APIs.
@@ -344,20 +446,25 @@ pub(super) fn path_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
         );
     }
     match m {
-        // Express `send` blocks `..` escapes when a `root` option is supplied.
-        "sendFile" | "download" | "attachment" if c.root_in(RES_ROOTS) => {
+        // Express `send` blocks `..` escapes when a `root` option is supplied. `res.attachment(name)`
+        // reads no file: it only puts the name in a header.
+        "sendFile" | "download" if c.root_in(RES_ROOTS) => {
             if squash_ws(raw).contains("root:") {
                 return None;
             }
             path(
-                "Tainted path reaches Express/AdonisJS sendFile/download/attachment.",
+                "Tainted path reaches Express/AdonisJS sendFile/download.",
                 SinkArgScope::Index(0),
             )
         }
-        "sendFile" | "download" if c.root() == "reply" => path(
-            "Tainted path reaches Fastify reply.sendFile.",
-            SinkArgScope::Index(0),
-        ),
+        // `@fastify/static` keeps the name inside its folder, which a second argument can change.
+        "sendFile" | "download" if c.root() == "reply" => {
+            arg_text(raw, 1)?;
+            path(
+                "Tainted folder reaches Fastify reply.sendFile.",
+                SinkArgScope::Index(1),
+            )
+        }
         // `res.render(view, data)`: only the VIEW NAME is checked; `data` is auto-escaped.
         "render" if c.root_in(RES_ROOTS) && c.n() == 2 => path(
             "Tainted view name reaches Express res.render.",
@@ -494,12 +601,16 @@ fn cryptojs_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkHit> {
     None
 }
 
-/// Deterministic, linear-time catastrophic backtracking (ReDoS, CWE-1333) detector for regex
-/// patterns. Detects:
+/// Catastrophic backtracking (ReDoS, CWE-1333) detector for regex patterns. The exact test in
+/// `regex_ambiguity` decides first; for syntax it does not model (such as named back-references),
+/// this linear scan detects:
 /// 1. Nested unbounded quantifiers: `(...+...)+`, `(...*...)+`, `(...+...)*`, `(...+...){n,}`
 ///    (correctly ignoring escaped metacharacters and `[...]` character classes).
 /// 2. Overlapping alternation branches under an unbounded quantifier: `(a|aa)+`, `(\w|\w)*`.
 pub(crate) fn has_nested_quantifier_redos(pattern: &str) -> bool {
+    if let Some(ambiguous) = crate::verifier::regex_ambiguity::loops_are_ambiguous(pattern) {
+        return ambiguous;
+    }
     let bytes = pattern.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -691,29 +802,75 @@ fn has_overlapping_alternation(body: &str) -> bool {
     false
 }
 
+/// The pattern in a template such as `^${name}(\\d+)+$`. Each inserted value counts as one
+/// character that nothing else in the pattern reads.
+fn template_pattern(arg: &str) -> Option<String> {
+    let raw = arg.strip_prefix("String.raw");
+    let body = raw.unwrap_or(arg).strip_prefix('`')?.strip_suffix('`')?;
+    let mut pattern = String::new();
+    let mut chars = body.chars().peekable();
+    let mut values = 0u8;
+    while let Some(c) = chars.next() {
+        if c == '$' && chars.peek() == Some(&'{') {
+            let mut depth = 0usize;
+            for inner in chars.by_ref() {
+                match inner {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+            values = values % 8 + 1;
+            pattern.push(char::from(values));
+        } else if c == '\\' && raw.is_none() {
+            pattern.push(match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => other,
+            });
+        } else {
+            pattern.push(c);
+        }
+    }
+    Some(pattern)
+}
+
 /// CWE-1333: Dynamic `new RegExp(tainted)` / `RegExp(tainted)` or static catastrophic-backtracking
-/// nested-quantifier regex patterns passed to `RegExp("([a-z]+)+")`.
+/// nested-quantifier regex patterns passed to `RegExp("^([a-z]+)+$")`.
 pub(super) fn redos_sink(
     c: &Callee,
     m: &str,
     args: &[AbstractValue],
-    _raw: &str,
+    raw: &str,
 ) -> Option<FrameworkSinkHit> {
     if m != "RegExp"
         || !(c.bare() || (c.n() == 2 && c.root_in(&["window", "globalThis", "global"])))
     {
         return None;
     }
-    if let Some(pat) = const_str(args.first()) {
-        if has_nested_quantifier_redos(pat) {
-            return hit(
-                "CWE-1333",
-                MASK_NONE,
-                "otto.verifier.js.redos",
-                "Regular expression contains nested quantifiers vulnerable to ReDoS.",
-                SinkArgScope::Unconditional,
-            );
-        }
+    let fixed = const_str(args.first());
+    let built = || template_pattern(&arg_text(raw, 0)?);
+    // The text of a template still has its `\\s`, which no pattern test may read as it stands.
+    let slow = match fixed.filter(|_| built().is_none()) {
+        Some(pat) => has_nested_quantifier_redos(pat),
+        None => built().is_some_and(|pat| {
+            crate::verifier::regex_ambiguity::loops_are_ambiguous(&pat) == Some(true)
+        }),
+    };
+    if slow {
+        return hit(
+            "CWE-1333",
+            MASK_NONE,
+            "otto.verifier.js.redos",
+            "Regular expression contains nested quantifiers vulnerable to ReDoS.",
+            SinkArgScope::Unconditional,
+        );
+    }
+    if fixed.is_some() {
         return None;
     }
     hit(
@@ -792,10 +949,13 @@ pub(super) fn misc_sink(c: &Callee, m: &str, raw: &str) -> Option<FrameworkSinkH
         }
         // `js-yaml`: v4 `yaml.load` uses `DEFAULT_SCHEMA` (safe); ONLY explicit unsafe schemas
         // (`DEFAULT_FULL_SCHEMA` / `FULL_SCHEMA`) allow JS function/RegExp deserialization.
-        "load" | "loadAll"
+        "load" | "loadAll" | "safeLoad" | "safeLoadAll"
             if (c.root_in(&["yaml", "jsYaml", "YAML"]) || recv_l.contains("yaml")) && {
                 let sq = squash_ws(raw);
-                sq.contains("DEFAULT_FULL_SCHEMA") || sq.contains("FULL_SCHEMA")
+                let types = "require('js-yaml-js-types').";
+                sq.contains("FULL_SCHEMA")
+                    || sq.contains(&format!("{types}all"))
+                    || sq.contains(&format!("{types}function"))
             } =>
         {
             hit(

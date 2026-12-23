@@ -32,8 +32,11 @@ fn match_c_proc_mem(name: &str, raw_args: &[&str]) -> Option<FrameworkSinkHit> {
             "Tainted command string reaches a shell (system/popen).",
             SinkArgScope::Index(0),
         ),
-        "execl" | "execlp" | "execle" | "execv" | "execvp" | "execve" | "execvpe"
-        | "posix_spawn" | "posix_spawnp" | "ShellExecuteA" | "ShellExecuteW" | "ShellExecute"
+        "execl" | "execlp" | "execle" | "execv" | "execvp" | "execve" | "execvpe" | "_execl"
+        | "_execlp" | "_execle" | "_execv" | "_execvp" | "_execve" | "_wexecl" | "_wexeclp"
+        | "_wexecle" | "_wexecv" | "_wexecvp" | "_wexecve" | "_spawnl" | "_spawnlp" | "_spawnv"
+        | "_spawnvp" | "_wspawnl" | "_wspawnlp" | "_wspawnv" | "_wspawnvp" | "posix_spawn"
+        | "posix_spawnp" | "ShellExecuteA" | "ShellExecuteW" | "ShellExecute"
         | "ShellExecuteExA" | "ShellExecuteExW" | "WinExec" => hit(
             "CWE-78",
             CMD,
@@ -124,6 +127,10 @@ fn match_c_fs_archives(
         | "fopen64"
         | "freopen"
         | "open"
+        | "_open"
+        | "_wopen"
+        | "_creat"
+        | "_wcreat"
         | "open64"
         | "creat"
         | "unlink"

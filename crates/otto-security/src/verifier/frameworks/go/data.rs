@@ -82,12 +82,31 @@ fn match_go_ldap_xml_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Fra
                 All,
             ));
         }
-        "xmlquery.Find" | "xmlquery.FindOne" | "xmlquery.Query" | "xmlquery.QueryAll"
-        | "htmlquery.Find" | "htmlquery.FindOne" | "htmlquery.Query" | "htmlquery.QueryAll" => {
+        "xmlquery.Find"
+        | "xmlquery.FindOne"
+        | "xmlquery.Query"
+        | "xmlquery.QueryAll"
+        | "xmlquery.FindEach"
+        | "xmlquery.FindEachWithBreak"
+        | "xpath.Select"
+        | "jsonquery.Find"
+        | "jsonquery.FindOne"
+        | "jsonquery.Query"
+        | "jsonquery.QueryAll"
+        | "htmlquery.Find"
+        | "htmlquery.FindOne"
+        | "htmlquery.Query"
+        | "htmlquery.QueryAll" => {
             return Some(xpath(Index(1)));
         }
         "xpath.Compile"
+        | "xpath.CompileWithNS"
         | "xpath.MustCompile"
+        | "goxpath.Parse"
+        | "goxpath.MustParse"
+        | "goxpath.ParseExec"
+        | "xpathparser.Parse"
+        | "xpathparser.MustParse"
         | "etree.CompilePath"
         | "etree.MustCompilePath"
         | "xmlpath.Compile"
@@ -96,7 +115,16 @@ fn match_go_ldap_xml_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Fra
         }
         _ => {}
     }
-    if matches!(mname, "FindElement" | "FindElements") {
+    if matches!(
+        mname,
+        "FindElement"
+            | "FindElements"
+            | "SelectElement"
+            | "SelectElements"
+            | "EvalXPath"
+            | "EvalXPathAsBoolean"
+            | "SearchWithVariables"
+    ) {
         return Some(xpath(Index(0)));
     }
     // lestrrat-go/libxml2 XXE when XMLParseNoEnt flag enables external entity substitution.
@@ -274,6 +302,71 @@ fn is_query_builder(recv: &str) -> bool {
     matched
 }
 
+/// `u.Name.Eq(input)`: a comparison of a generated column (gorm/gen, ent, jet), which binds its
+/// values. `helpers.Like(input)` has no column and may return any text.
+fn is_typed_condition(arg: &str) -> bool {
+    let Some((column, comparison)) = arg.split_once('(').and_then(|(f, _)| f.rsplit_once('.'))
+    else {
+        return false;
+    };
+    let compares = matches!(
+        comparison,
+        "Eq" | "EQ"
+            | "Neq"
+            | "NEQ"
+            | "NotEq"
+            | "Gt"
+            | "GT"
+            | "Gte"
+            | "GTE"
+            | "Lt"
+            | "LT"
+            | "Lte"
+            | "LTE"
+            | "Between"
+            | "NotBetween"
+            | "In"
+            | "NotIn"
+            | "Like"
+            | "NotLike"
+    );
+    // The call is the whole argument.
+    let mut depth = 0;
+    let end = arg.find(|c: char| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        c == ')' && depth == 0
+    });
+    compares
+        && end == Some(arg.len() - 1)
+        && column.contains('.')
+        && column
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'))
+}
+
+/// `db.Where(…)`, `tx.Or(…)`: adds to a query and returns its builder. The clause itself is checked
+/// where it is added.
+pub(crate) fn is_query_clause(owner: &str, method: &str) -> bool {
+    matches!(
+        method,
+        "Where"
+            | "Or"
+            | "Not"
+            | "Order"
+            | "OrderBy"
+            | "Having"
+            | "Group"
+            | "GroupBy"
+            | "Joins"
+            | "Distinct"
+            | "Limit"
+            | "Offset"
+            | "Preload"
+            | "Session"
+            | "WithContext"
+    ) && is_query_builder(owner)
+}
+
 /// database/sql, pgx, sqlx, GORM, Bun, go-pg, ClickHouse-go, go-sqlite3, go-sql-driver/mysql,
 /// lib/pq, xorm, upper/db, dbr, ksql, pop, go-zero sqlx.SqlConn, Squirrel: ONLY the SQL template
 /// argument is checked.
@@ -343,7 +436,11 @@ fn match_go_sql_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<Framewor
         | "TableExpr" | "WhereOr" | "GroupExpr" | "ModelTableExpr" | "Join" | "JoinOn"
             if is_query_builder(recv) =>
         {
-            if first.starts_with('&') || first.starts_with("map[") || first.contains('{') {
+            if first.starts_with('&')
+                || first.starts_with("map[")
+                || first.contains('{')
+                || is_typed_condition(first)
+            {
                 return None;
             }
             0

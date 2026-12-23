@@ -8,11 +8,11 @@ use super::super::super::eval::{
 use super::super::{FrameworkSinkHit, SinkArgScope};
 use super::{arg_text, const_str, is_tagged_template, SvelteCallee};
 
-const MASK_NONE: u16 = 0;
+const MASK_NONE: u32 = 0;
 
 fn hit(
     cwe: &'static str,
-    mask: u16,
+    mask: u32,
     rule_id: &'static str,
     message: &'static str,
     scope: SinkArgScope,
@@ -80,7 +80,7 @@ fn redirect_sink(
         ));
     }
     if matches!(m, "push" | "replace")
-        && matches!(c.recv(), "router" | "spaRouter" | "history" | "location")
+        && matches!(c.recv(), "router" | "spaRouter" | "history")
         && arg_text(raw, 0).is_some_and(|a| !a.starts_with('{'))
     {
         return Some(hit(

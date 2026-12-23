@@ -77,7 +77,48 @@ pub(super) fn match_ssrf(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     ) {
         return ssrf_arg_or_kw(c, 0, &["url"]);
     }
-    match_extra_http_and_browser(c)
+    if matches!(c.m, "HTTPConnection" | "HTTPSConnection")
+        && c.contains_any_import(&["http.client", "httplib"])
+    {
+        return ssrf_arg_or_kw(c, 0, &["host"]);
+    }
+    match_azure_client(c).or_else(|| match_extra_http_and_browser(c))
+}
+
+/// Azure clients send the caller's credential to the URL they are given.
+fn match_azure_client(c: &Call<'_>) -> Option<FrameworkSinkHit> {
+    if !c.imported("azure.") {
+        return None;
+    }
+    const URLS: &[&str] = &[
+        "vault_url",
+        "account_url",
+        "endpoint",
+        "file_url",
+        "blob_url",
+        "container_url",
+        "share_url",
+        "directory_url",
+        "queue_url",
+        "table_url",
+    ];
+    let takes_url = matches!(
+        c.m,
+        "SecretClient"
+            | "KeyClient"
+            | "CertificateClient"
+            | "BlobServiceClient"
+            | "ContainerClient"
+            | "BlobClient"
+            | "ShareServiceClient"
+            | "ShareClient"
+            | "ShareFileClient"
+            | "QueueServiceClient"
+            | "DataLakeServiceClient"
+            | "download_blob_from_url"
+            | "upload_blob_to_url"
+    ) || (c.m.starts_with("from_") && c.m.ends_with("_url"));
+    takes_url.then(|| ssrf_arg_or_kw(c, 0, URLS)).flatten()
 }
 
 fn match_extra_http_and_browser(c: &Call<'_>) -> Option<FrameworkSinkHit> {
@@ -231,6 +272,15 @@ pub(super) fn match_cmdi(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             | "subprocess.getstatusoutput"
             | "commands.getoutput"
             | "commands.getstatusoutput"
+            | "os.popen2"
+            | "os.popen3"
+            | "os.popen4"
+            | "platform.popen"
+            | "popen2.popen2"
+            | "popen2.popen3"
+            | "popen2.popen4"
+            | "popen2.Popen3"
+            | "popen2.Popen4"
     ) {
         return c.all_or_kw(CMDI, &["cmd", "command"]);
     }
@@ -447,6 +497,28 @@ pub(super) fn match_xxe(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     (!c.pos.is_empty()).then(|| XXE.at(SinkArgScope::Index(0)))
 }
 
+/// The base is an LDAP name and the filter has its own syntax, so each needs its own escaping.
+fn ldap_search(
+    c: &Call<'_>,
+    filter: usize,
+    base: &str,
+    filter_kw: &str,
+) -> Option<FrameworkSinkHit> {
+    use crate::verifier::{eval::AbstractValue, url_safety::LDAP_NAME};
+    let escaped = |v: Option<&AbstractValue>| {
+        v.is_some_and(|v| !v.is_always_safe() && v.is_provably_safe_for(LDAP_NAME))
+    };
+    if escaped(c.pos.first()) && c.pos.len() > filter {
+        return Some(LDAPI.at(SinkArgScope::Index(filter)));
+    }
+    if escaped(c.kw.get(base)) || escaped(c.pos.first()) {
+        return c
+            .kw_tainted(&[filter_kw], LDAPI.mask)
+            .then(|| LDAPI.at(SinkArgScope::Unconditional));
+    }
+    c.first_n_or_kw(LDAPI, filter + 1, &[filter_kw, base])
+}
+
 /// python-ldap (`search_s` family: base, scope, filter) and ldap3 (`search`: base, filter).
 pub(super) fn match_ldap(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     if c.obj.is_empty() || matches!(c.obj, "re" | "regex") {
@@ -454,7 +526,7 @@ pub(super) fn match_ldap(c: &Call<'_>) -> Option<FrameworkSinkHit> {
     }
     match c.m {
         "search_s" | "search_st" | "search_ext_s" | "search_ext" => {
-            c.first_n_or_kw(LDAPI, 3, &["filterstr", "base"])
+            ldap_search(c, 2, "base", "filterstr")
         }
         "search" => {
             let lower = c.obj.to_ascii_lowercase();
@@ -462,9 +534,9 @@ pub(super) fn match_ldap(c: &Call<'_>) -> Option<FrameworkSinkHit> {
                 return None;
             }
             if c.imported("ldap3") {
-                c.first_n_or_kw(LDAPI, 2, &["search_filter", "search_base"])
+                ldap_search(c, 1, "search_base", "search_filter")
             } else if c.imported("ldap") {
-                c.first_n_or_kw(LDAPI, 3, &["filterstr", "base"])
+                ldap_search(c, 2, "base", "filterstr")
             } else {
                 None
             }

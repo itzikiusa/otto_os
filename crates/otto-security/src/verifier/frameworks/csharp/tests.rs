@@ -1581,7 +1581,9 @@ fn expanded_deser_xml_ldap_crypto_archive_and_sanitizers() {
         "CWE-327"
     );
     assert!(sink("new RijndaelManaged", "RijndaelManaged").is_none());
-    for hash_ctor in ["MD5Digest", "Sha1Digest", "MD4Digest", "RipeMD160Digest"] {
+    // No collision of RIPEMD-160 is known.
+    assert!(sink("new RipeMD160Digest", "RipeMD160Digest").is_none());
+    for hash_ctor in ["MD5Digest", "Sha1Digest", "MD4Digest"] {
         assert_eq!(cwe(sink(&format!("new {hash_ctor}"), hash_ctor)), "CWE-328");
     }
     for cipher_ctor in [

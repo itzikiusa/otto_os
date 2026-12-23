@@ -8,7 +8,7 @@ use crate::verifier::eval::{
 
 /// URL-component encoders neutralize HTML markup and CR/LF, NEVER open redirects
 /// (`"https://" + UriUtils.encode(host, UTF_8)` leaves `evil.com` intact).
-const URL_COMPONENT_MASK: u16 = CWE_MASK_XSS | CWE_MASK_CRLF;
+const URL_COMPONENT_MASK: u32 = CWE_MASK_XSS | CWE_MASK_CRLF;
 
 /// Matches ONLY an exact simple class name (`HtmlUtils`) or dot-qualified class name
 /// (`org.springframework.web.util.HtmlUtils`), never an arbitrary identifier suffix such as
@@ -23,7 +23,7 @@ pub(crate) fn is_exact_class_receiver(obj: &str, class_name: &str) -> bool {
 /// Returns the CWE mask a framework / library sanitizer call protects against, or `None` when
 /// the call is not a modelled sanitizer. The sanitized input is the argument at
 /// [`framework_sanitizer_input_index`].
-pub(crate) fn framework_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u16> {
+pub(crate) fn framework_sanitizer_mask(obj_txt: &str, mname: &str) -> Option<u32> {
     let obj = obj_txt.trim();
     if obj.is_empty() {
         return None;
@@ -50,7 +50,7 @@ pub(crate) fn framework_sanitizer_input_index(mname: &str) -> usize {
     }
 }
 
-fn spring_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
+fn spring_sanitizer_mask(obj: &str, mname: &str) -> Option<u32> {
     if is_exact_class_receiver(obj, "HtmlUtils")
         && matches!(mname, "htmlEscape" | "htmlEscapeDecimal" | "htmlEscapeHex")
     {
@@ -94,10 +94,14 @@ fn spring_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
     if is_exact_class_receiver(obj, "LdapEncoder") && mname == "filterEncode" {
         return Some(CWE_MASK_LDAPI);
     }
+    // Apache Directory API.
+    if is_exact_class_receiver(obj, "FilterEncoder") && mname == "encodeFilterValue" {
+        return Some(CWE_MASK_LDAPI);
+    }
     None
 }
 
-fn owasp_encoder_mask(obj: &str, mname: &str) -> Option<u16> {
+fn owasp_encoder_mask(obj: &str, mname: &str) -> Option<u32> {
     if !is_exact_class_receiver(obj, "Encode") {
         return None;
     }
@@ -117,7 +121,11 @@ fn owasp_encoder_mask(obj: &str, mname: &str) -> Option<u16> {
     }
 }
 
-fn esapi_mask(obj: &str, mname: &str) -> Option<u16> {
+fn esapi_mask(obj: &str, mname: &str) -> Option<u32> {
+    // UnboundID `Filter.encodeValue(x)`.
+    if mname == "encodeValue" && is_exact_class_receiver(obj, "Filter") {
+        return Some(CWE_MASK_LDAPI);
+    }
     let is_esapi_encoder = is_exact_class_receiver(obj, "ESAPI")
         || obj == "ESAPI.encoder()"
         || obj.ends_with(".ESAPI.encoder()");
@@ -154,19 +162,16 @@ fn esapi_mask(obj: &str, mname: &str) -> Option<u16> {
     None
 }
 
-fn commons_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
+fn commons_sanitizer_mask(obj: &str, mname: &str) -> Option<u32> {
     if is_exact_class_receiver(obj, "StringEscapeUtils")
-        && matches!(
-            mname,
-            "escapeHtml4"
-                | "escapeHtml3"
-                | "escapeHtml"
-                | "escapeXml"
-                | "escapeXml10"
-                | "escapeXml11"
-        )
+        && matches!(mname, "escapeHtml4" | "escapeHtml3" | "escapeHtml")
     {
         return Some(CWE_MASK_XSS);
+    }
+    if is_exact_class_receiver(obj, "StringEscapeUtils")
+        && matches!(mname, "escapeXml" | "escapeXml10" | "escapeXml11")
+    {
+        return Some(CWE_MASK_XSS | crate::verifier::eval::XML_ESCAPED);
     }
     if is_exact_class_receiver(obj, "StringUtils")
         && matches!(mname, "normalizeSpace" | "deleteWhitespace")
@@ -180,7 +185,7 @@ fn commons_sanitizer_mask(obj: &str, mname: &str) -> Option<u16> {
     None
 }
 
-fn guava_jsoup_mask(obj: &str, mname: &str) -> Option<u16> {
+fn guava_jsoup_mask(obj: &str, mname: &str) -> Option<u32> {
     if mname == "escape" {
         if obj == "HtmlEscapers.htmlEscaper()"
             || obj.ends_with(".HtmlEscapers.htmlEscaper()")
@@ -223,7 +228,7 @@ fn guava_jsoup_mask(obj: &str, mname: &str) -> Option<u16> {
     None
 }
 
-fn unbescape_mask(obj: &str, mname: &str) -> Option<u16> {
+fn unbescape_mask(obj: &str, mname: &str) -> Option<u32> {
     let xss = (is_exact_class_receiver(obj, "HtmlEscape") && mname.starts_with("escapeHtml"))
         || (is_exact_class_receiver(obj, "XmlEscape") && mname.starts_with("escapeXml"));
     if xss {
@@ -251,7 +256,7 @@ const COMMONS_TYPED_VALIDATORS: &[&str] = &[
 
 /// OWASP AntiSamy (`AntiSamy.scan`) and Apache Commons Validator typed routines
 /// (`IntegerValidator.getInstance().validate(...)` -> typed numeric/date return value).
-fn antisamy_validator_mask(obj: &str, mname: &str) -> Option<u16> {
+fn antisamy_validator_mask(obj: &str, mname: &str) -> Option<u32> {
     if mname == "scan"
         && (is_exact_class_receiver(obj, "AntiSamy")
             || obj.starts_with("new AntiSamy(")
@@ -359,6 +364,24 @@ pub(crate) fn eval_safe_builder_call(
                 joined.with_sanitized(CWE_MASK_LDAPI)
             });
         }
+    }
+    // `LdapNameBuilder.add("ou", x)` and `filter("(uid={0})", x)` encode the values passed in.
+    if obj_txt.contains("LdapNameBuilder") && matches!(mname, "add" | "build") {
+        let joined = args.iter().fold(recv_val.clone(), |acc, v| acc.join(v));
+        let name_ok = args.len() != 1 || !joined.is_tainted_for(CWE_MASK_LDAPI);
+        return Some(if name_ok {
+            joined.with_sanitized(CWE_MASK_LDAPI)
+        } else {
+            AbstractValue::Tainted
+        });
+    }
+    if obj_txt.contains("LdapQueryBuilder")
+        && mname == "filter"
+        && args.len() > 1
+        && matches!(args[0], AbstractValue::ConstStr(_))
+    {
+        let values = args.iter().fold(AbstractValue::Clean, |acc, v| acc.join(v));
+        return Some(values.with_sanitized(CWE_MASK_LDAPI));
     }
     // Spring LDAP `LdapQueryBuilder.query().where("uid").is(val)`
     if is_exact_class_receiver(obj_txt, "LdapQueryBuilder") && mname == "query" {

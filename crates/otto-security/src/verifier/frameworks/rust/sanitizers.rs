@@ -17,7 +17,7 @@ use crate::verifier::eval::{
 use super::{normalize, resolve};
 
 /// Returns the exact bitmask of CWE classes neutralized by a Rust sanitizer call, or `None`.
-pub(crate) fn rust_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u16> {
+pub(crate) fn rust_sanitizer_mask(func_txt: &str, mname: &str) -> Option<u32> {
     let raw = func_txt;
     let f = normalize(func_txt);
     let mname = resolve(&f, mname);

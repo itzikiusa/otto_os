@@ -72,9 +72,60 @@ fn match_go_crypto_tls_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<F
 /// Process execution (`os/exec`, `syscall`, `os.StartProcess`, `bitfield/script`, `mvdan.cc/sh`,
 /// `go-cmd/cmd`, `codeskyblue/go-sh`) and filesystem/archive/SFTP paths (`os`, `io/ioutil`,
 /// `spf13/afero`, `pkg/sftp`, `archive/zip`, `badger`, `bbolt`).
-fn match_go_process_fs_sink(f: &str, mname: &str, _args_txt: &[&str]) -> Option<FrameworkSinkHit> {
+/// `exec.Command("convert", x)`: no shell parses the arguments of a literal program. Git runs other
+/// programs only from some subcommands.
+fn is_fixed_go_program(args: &[&str]) -> bool {
+    use crate::verifier::frameworks::{is_fixed_shell_script, literal_text};
+    let literal = |i: usize| args.get(i).and_then(|raw| literal_text(raw));
+    match literal(0).as_deref() {
+        Some("sh" | "bash" | "/bin/sh" | "/bin/bash") => {
+            let rest: Vec<_> = args[1..].iter().map(|raw| literal_text(raw)).collect();
+            is_fixed_shell_script(&rest)
+        }
+        Some("git") => matches!(
+            literal(1).as_deref(),
+            Some(
+                "add"
+                    | "branch"
+                    | "checkout"
+                    | "commit"
+                    | "diff"
+                    | "merge"
+                    | "mv"
+                    | "reset"
+                    | "rev-parse"
+                    | "rm"
+                    | "show"
+                    | "status"
+                    | "tag"
+            )
+        ),
+        Some(program) => !crate::verifier::frameworks::runs_its_arguments(program),
+        None => false,
+    }
+}
+
+/// `d.user.Fs`: the file system of one user, which afero keeps inside that user's folder.
+fn is_users_own_folder(fs: &str) -> bool {
+    fs.trim().rsplit_once('.').is_some_and(|(owner, _)| {
+        let owner = owner.rsplit('.').next().unwrap_or(owner);
+        ["user", "account", "tenant"].contains(&owner.to_ascii_lowercase().as_str())
+    })
+}
+
+fn match_go_process_fs_sink(f: &str, mname: &str, args_txt: &[&str]) -> Option<FrameworkSinkHit> {
     use SinkArgScope::{All, Index};
     let h = match f {
+        "exec.Command" if is_fixed_go_program(args_txt) => cmdi(
+            Index(0),
+            "Tainted program reaches os/exec process execution.",
+        ),
+        "exec.CommandContext" if is_fixed_go_program(args_txt.get(1..).unwrap_or_default()) => {
+            cmdi(
+                Index(1),
+                "Tainted program reaches os/exec process execution.",
+            )
+        }
         "exec.Command" | "exec.CommandContext" | "syscall.Exec" | "syscall.ForkExec" => {
             cmdi(All, "Tainted argument reaches os/exec process execution.")
         }
@@ -104,6 +155,12 @@ fn match_go_process_fs_sink(f: &str, mname: &str, _args_txt: &[&str]) -> Option<
         }
         "bolt.Open" | "bbolt.Open" => path(Index(0), "Tainted database path reaches bbolt.Open."),
         // spf13/afero helpers take `(fs afero.Fs, filename string, ...)`: path is arg 1.
+        "afero.ReadFile" | "afero.WriteFile" | "afero.ReadDir" | "afero.Walk"
+        | "afero.TempFile"
+            if args_txt.first().is_some_and(|fs| is_users_own_folder(fs)) =>
+        {
+            return None;
+        }
         "afero.ReadFile" | "afero.WriteFile" | "afero.ReadDir" | "afero.Walk"
         | "afero.TempFile" => path(Index(1), "Tainted path reaches spf13/afero helper."),
         _ => {

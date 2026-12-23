@@ -856,6 +856,25 @@ impl SecurityScans {
                 tracker.record_extra_step_complete(&findings);
             }
         }
+        // Before the extra scanners, so govulncheck judges these findings too.
+        if settings.checks.contains(&crate::Check::Vulnerability) && !roots.is_empty() {
+            let roots_owned = roots.to_vec();
+            let settings_owned = settings.clone();
+            let mut moved_findings = std::mem::take(&mut findings);
+            let (supplemented, added) = tokio::task::spawn_blocking(move || {
+                let added = crate::cve_packages::supplement(
+                    &roots_owned,
+                    &settings_owned,
+                    &mut moved_findings,
+                );
+                (moved_findings, added)
+            })
+            .await
+            .map_err(|_| Error::Internal("CVE package matching worker stopped".into()))?;
+            findings = supplemented;
+            crate::relevance::evaluate_relevance(&mut findings, hints);
+            tracing::debug!(added, "CVE package matching complete");
+        }
         if self.extra_scanners_enabled.load(Ordering::Relaxed) {
             let extra_engines = crate::extra_scanners::ExtraScannerEngines {
                 gosec: &self.gosec,

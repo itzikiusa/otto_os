@@ -1,7 +1,7 @@
 use super::super::super::eval::CWE_MASK_CRLF;
 use super::*;
 
-fn san(func_txt: &str, mname: &str) -> Option<u16> {
+fn san(func_txt: &str, mname: &str) -> Option<u32> {
     py_framework_sanitizer_mask(func_txt, mname, &HashSet::new())
 }
 
@@ -1464,6 +1464,18 @@ fn round3_catalog_soundness_and_fp_fixes() {
         );
     }
     assert!(sink("custom_obj.execute", vec![t()]).is_none());
+    // The app's own classes, next to a real connection in the same file.
+    let orm = ["from django.db import transaction"];
+    for own in [
+        "self.client.execute",
+        "client.execute",
+        "import_service.execute",
+    ] {
+        assert!(sink_full(own, vec![t()], &[], &orm).is_none(), "{own}");
+    }
+    for real in ["cursor.execute", "db_client.execute", "c.execute"] {
+        assert_eq!(cwe(sink_full(real, vec![t()], &[], &orm)), Some("CWE-89"));
+    }
     assert_eq!(cwe(sink("cursor.execute", vec![t()])), Some("CWE-89"));
 
     for fixed in [

@@ -17,6 +17,45 @@ pub(super) fn match_rust_system_sink(
         .or_else(|| match_rust_eval_sink(f, mname))
 }
 
+/// `transmute::<&Page<'a>, &Page<'static>>`: both types are the same apart from lifetimes, so the
+/// bytes are not read as another type.
+pub(super) fn changes_only_lifetimes(func_txt: &str) -> bool {
+    let Some(types) = func_txt
+        .split_once("transmute::<")
+        .and_then(|(_, rest)| rest.trim_end().strip_suffix('>'))
+    else {
+        return false;
+    };
+    let mut depth = 0i32;
+    let comma = types.char_indices().find(|(_, c)| {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        *c == ',' && depth == 0
+    });
+    let Some((at, _)) = comma else {
+        return false;
+    };
+    let plain = |ty: &str| {
+        let mut out = String::new();
+        let mut chars = ty.trim().trim_end_matches(',').chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                while chars
+                    .next_if(|c| c.is_alphanumeric() || *c == '_')
+                    .is_some()
+                {}
+            } else if !c.is_whitespace() {
+                out.push(c);
+            }
+        }
+        out
+    };
+    plain(&types[..at]) == plain(&types[at + 1..])
+}
+
 /// Unsafe memory operations (CWE-119 / CWE-787): `std::mem::transmute` / `transmute_copy` and
 /// raw pointer / slice construction (`slice::from_raw_parts`, `ptr::read`, `ptr::copy_nonoverlapping`).
 fn match_rust_unsafe_memory_sink(f: &str, mname: &str) -> Option<FrameworkSinkHit> {

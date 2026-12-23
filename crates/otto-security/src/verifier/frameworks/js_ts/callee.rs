@@ -7,7 +7,7 @@ use super::super::{contains_any, FrameworkSinkHit, SinkArgScope};
 
 /// CWE classes with no dedicated sanitizer bit (SSRF CWE-918, NoSQL CWE-943, weak crypto
 /// CWE-327/328): mask 0 means no CWE-typed sanitizer can ever refute the finding.
-pub(super) const MASK_NONE: u16 = 0;
+pub(super) const MASK_NONE: u32 = 0;
 
 /// Common HTTP response object root identifiers across Express, Node http, AdonisJS, Sails,
 /// Restify, Polka, Micro, and Gatsby Functions.
@@ -259,7 +259,7 @@ pub(super) fn method_or<'c>(c: &'c Callee, mname: &'c str) -> &'c str {
 
 pub(super) fn hit(
     cwe: &'static str,
-    mask: u16,
+    mask: u32,
     rule_id: &'static str,
     message: &'static str,
     scope: SinkArgScope,

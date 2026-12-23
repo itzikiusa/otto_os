@@ -308,8 +308,6 @@ const SOURCE_MEMBER_PREFIXES: &[&str] = &[
     // SvelteKit page stores.
     "$page.params",
     "$page.url",
-    "page.params",
-    "page.url",
     // Astro components / endpoints.
     "Astro.params",
     "Astro.url",
@@ -340,6 +338,10 @@ const SOURCE_MEMBER_PREFIXES: &[&str] = &[
     "router.asPath",
     "router.currentRoute.value.query",
     "router.currentRoute.value.params",
+    "win.location",
+    // AngularJS routes.
+    "$routeParams",
+    "$stateParams",
     // Browser DOM.
     "window.location",
     "document.location",
@@ -493,7 +495,10 @@ pub(crate) fn is_jsts_source_call(func_txt: &str, mname: &str) -> bool {
     }
     let (root, recv) = (c.root(), c.recv());
     // Express / Restify / Sails `req.get('X')` / `req.header('X')` / `req.param('id')`.
-    if c.n() == 2 && matches!(root, "req" | "request") && matches!(m, "get" | "header" | "param") {
+    if (c.n() == 2 && matches!(root, "req" | "request") && matches!(m, "get" | "header" | "param"))
+        // AngularJS
+        || (root == "$location" && matches!(m, "search" | "hash" | "url" | "absUrl"))
+    {
         return true;
     }
     // Fetch API `Request` bodies: Next.js route handlers, SvelteKit, Remix, Hono `c.req.json()`.

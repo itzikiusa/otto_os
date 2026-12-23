@@ -198,7 +198,7 @@ fn match_sql_driver(c: &Call<'_>) -> Option<FrameworkSinkHit> {
             if !is_non_sql_execute_receiver(c.obj)
                 && (is_sql_execute_receiver(c.obj)
                     || c.obj == "duckdb"
-                    || has_sql_db_import(c)) =>
+                    || (has_sql_db_import(c) && !does_other_work(c))) =>
         {
             c.arg_or_kw(SQLI, 0, &["statement", "sql", "query", "operation"])
         }
@@ -280,6 +280,56 @@ fn is_sql_execute_receiver(obj: &str) -> bool {
                 "conn", "db", "database", "cursor", "session", "engine", "sql", "cnx", "txn",
             ],
         )
+}
+
+/// Objects of the app that have an `execute` of their own: `self.client`, `handler`,
+/// `import_service`. Only some databases call their connection a client.
+fn does_other_work(c: &Call<'_>) -> bool {
+    let lower = c.obj.to_ascii_lowercase();
+    let last = lower.rsplit('.').next().unwrap_or(&lower);
+    let last = last.split('(').next().unwrap_or(last);
+    match last.rsplit('_').next().unwrap_or(last) {
+        // With one of these the client can well be the connection.
+        "client" => !c.contains_any_import(&[
+            "clickhouse",
+            "cassandra",
+            "libsql",
+            "trino",
+            "pyhive",
+            "sqlite",
+            "psycopg",
+            "asyncpg",
+            "aiopg",
+            "mysql",
+            "asyncmy",
+            "mssql",
+            "pyodbc",
+            "racle",
+            "duckdb",
+            "snowflake",
+        ]),
+        word => matches!(
+            word,
+            "service"
+                | "handler"
+                | "usecase"
+                | "interactor"
+                | "runner"
+                | "tool"
+                | "agent"
+                | "step"
+                | "plugin"
+                | "operation"
+                | "strategy"
+                | "processor"
+                | "script"
+                | "process"
+                | "sandbox"
+                | "kernel"
+                | "provider"
+                | "payment"
+        ),
+    }
 }
 
 fn has_sql_db_import(c: &Call<'_>) -> bool {
