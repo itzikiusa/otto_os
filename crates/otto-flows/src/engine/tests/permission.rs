@@ -328,6 +328,40 @@ async fn a_target_that_is_not_certain_is_denied_before_any_ai() {
 }
 
 #[tokio::test]
+async fn a_delete_of_what_another_command_prints_goes_on_with_the_literal_path() {
+    let executor = Asking::new(
+        |turn| match turn.role {
+            AgentRole::Implementer => vec![
+                bash("rm -rf \"$(cat /tmp/t4dir)\" /tmp/t4dir /tmp/task4_edit.py"),
+                bash(format!("rm -rf {}/dist", turn.cwd.display())),
+            ],
+            _ => Vec::new(),
+        },
+        |turn, _| {
+            assert!(!turn.prompt.contains("t4dir"), "only the literal delete");
+            assert!(!turn.prompt.contains("mktemp"), "a reading turn makes none");
+            says("allow", "Its own output")
+        },
+    );
+    let r = run(&executor, true).await;
+    let end = r.done().await;
+    let calls = executor.runs.calls.lock().unwrap().clone();
+    let builder = calls.iter().find(|t| t.role == AgentRole::Implementer);
+    assert!(builder.unwrap().prompt.contains("`mktemp -d` as a command of its own"));
+    let answers = executor.answers.lock().unwrap().clone();
+    let why = answers[0].1.as_deref().unwrap();
+    assert!(why.contains("with the literal path"), "{why}");
+    let by: Vec<_> = (end.run.permissions.iter())
+        .map(|p| (p.status, p.decided_by.as_deref().unwrap()))
+        .collect();
+    let want = [
+        (PermissionStatus::Denied, BY_RULE),
+        (PermissionStatus::Allowed, BY_AI),
+    ];
+    assert_eq!(by, want);
+}
+
+#[tokio::test]
 async fn what_reaches_others_or_leaves_the_worktree_waits_for_the_person() {
     for command in [
         "git push origin main",

@@ -483,7 +483,7 @@ impl Stage<'_> {
             ""
         };
         let write_policy = if job.write {
-            "Keep changes inside the assigned folder. Do not publish, push or change remotes."
+            "Keep changes inside the assigned folder. Do not publish, push or change remotes. Keep temporary files in one folder: make it with `mktemp -d` as a command of its own, and delete it by its literal path."
         } else {
             "READ-ONLY STEP: Do NOT edit, write, create, or delete any files. Only inspect and return the requested JSON object."
         };

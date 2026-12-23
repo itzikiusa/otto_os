@@ -256,6 +256,23 @@ fn a_target_that_is_not_certain_is_never_guessed() {
 }
 
 #[test]
+fn a_path_only_another_command_knows_is_asked_for_in_full() {
+    let mut p = place_();
+    let made = tempfile::tempdir().unwrap();
+    let folder = made.path().to_str().unwrap();
+    let asks = "rm -rf \"$(cat /tmp/t4dir)\" /tmp/t4dir /tmp/task4_edit.py";
+    let why = p.rewrite(asks);
+    assert!(why.contains("with the literal path"), "{why}");
+    // Nothing ran to find it out, and the literal path is then checked itself.
+    let literal = format!("rm -rf {folder}");
+    p.person(&literal);
+    p.scope.made = vec![std::fs::canonicalize(folder).unwrap()];
+    p.judge(&literal);
+    // A loose file in /tmp shows nobody who made it.
+    p.person(&format!("rm -rf {folder} /tmp/task4_edit.py"));
+}
+
+#[test]
 fn a_delete_stands_alone() {
     let p = place_();
     assert!(

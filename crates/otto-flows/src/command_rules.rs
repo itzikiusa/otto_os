@@ -65,7 +65,7 @@ fn rewrite<T>(why: impl Into<String>) -> Checked<T> {
     Err(No::Rewrite(why.into()))
 }
 
-const LITERAL: &str = "Write it as one plain command with every path in full (from /), without variables or wildcards";
+const LITERAL: &str = "Write it as one plain command with every path in full (from /), without variables or wildcards. Repeat a delete with the literal path";
 
 /// Programs that reach another system, a database, credentials or the
 /// machine itself.
