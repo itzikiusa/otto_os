@@ -1999,7 +1999,14 @@ impl FlowsService {
     /// stay), and the run's copy of the flow folder once they are gone.
     async fn retire_branches(&self, id: &str, repo: &crate::engine::RepoCheckpoint) {
         let mut gone = true;
-        for state in repo.repos.values() {
+        let left = match crate::engine::left_behind(self, id).await {
+            Ok(left) => left,
+            Err(error) => {
+                tracing::warn!(%id, %error, "reading what a plan change left");
+                return;
+            }
+        };
+        for state in repo.repos.values().chain(&left) {
             let (Some(branch), Some(checkout)) = (&state.branch, &state.checkout) else {
                 continue;
             };

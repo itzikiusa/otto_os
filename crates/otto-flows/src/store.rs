@@ -571,6 +571,26 @@ impl Store {
             .map_err(Error::from)
     }
 
+    /// The latest value of every checkpoint of `run` whose key starts with
+    /// `prefix`, by key.
+    pub async fn checkpoints(&self, run: &str, prefix: &str) -> Result<Vec<Value>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT json_extract(payload_json, '$.key'), payload_json -> '$.value' FROM thread_flow_events
+             WHERE run_id = ? AND kind = 'checkpoint'
+             AND substr(json_extract(payload_json, '$.key'), 1, length(?)) = ? ORDER BY seq",
+        )
+        .bind(run)
+        .bind(prefix)
+        .bind(prefix)
+        .fetch_all(self.pool.reader())
+        .await
+        .map_err(db)?;
+        let latest: std::collections::BTreeMap<String, String> = rows.into_iter().collect();
+        (latest.values())
+            .map(|value| serde_json::from_str(value).map_err(Error::from))
+            .collect()
+    }
+
     fn publish(&self, run: &ThreadFlowRun, payloads: Payloads) {
         for (kind, payload) in payloads {
             if kind != "checkpoint" {

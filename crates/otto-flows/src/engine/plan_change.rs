@@ -27,6 +27,9 @@ use crate::types::*;
 pub(crate) const MAX_ASKED: usize = 10;
 /// The checkpoint of the requests being decided together.
 const BATCH: &str = "plan-change";
+/// The checkpoint of a repository checked out for a change, before the change
+/// is applied: followed by its folder and path.
+const CUT: &str = "plan-change-cut:";
 /// The checkpoint of the steps the blueprint dropped: a change may bring them back.
 pub(super) const DROPPED: &str = "plan-dropped-steps";
 /// The person's answers to a change that waits for them.
@@ -125,6 +128,23 @@ pub(super) fn too_late(run: &mut ThreadFlowRun) {
         change.decided_at = Some(Utc::now());
         change.decision = "The run ended before this was decided.".into();
     }
+}
+
+/// The repositories run `id` checked out for a change that was never applied:
+/// a stop came in between. Its branch there is nobody else's to know of.
+pub(crate) async fn left_behind(service: &FlowsService, id: &str) -> Result<Vec<Repo>> {
+    let repo: RepoCheckpoint = match service.store.checkpoint(id, "repo").await? {
+        Some(repo) => serde_json::from_value(repo)?,
+        None => return Ok(Vec::new()),
+    };
+    let mut left = Vec::new();
+    for state in service.store.checkpoints(id, CUT).await? {
+        let state: Repo = serde_json::from_value(state)?;
+        if !repo.repos.values().any(|r| r.checkout == state.checkout) {
+            left.push(state);
+        }
+    }
+    Ok(left)
 }
 
 /// The turns that decide a plan never ask to change it.
@@ -1060,26 +1080,6 @@ impl Stage<'_> {
         Ok(true)
     }
 
-    /// Check out the repositories that join, each once also over a restart.
-    async fn check_out(&self, settled: &mut Settled) -> Result<Option<RepoCheckpoint>> {
-        if settled.repos.is_empty() {
-            return Ok(None);
-        }
-        let store = &self.service.store;
-        let mut repo = self.repo.clone();
-        for new in std::mem::take(&mut settled.repos) {
-            let key = format!("plan-change-cut:{}:{}", new.name, new.path);
-            let kept: Option<Repo> = match store.checkpoint(&self.run.id, &key).await? {
-                Some(kept) => serde_json::from_value(kept)?,
-                None => None,
-            };
-            let state = match kept.filter(|r| std::path::Path::new(&r.root).join(".git").exists()) {
-                Some(kept) => kept,
-                None if self.repo.picked.is_none()
-                    && std::path::Path::new(&self.run.cwd).join(&new.name).exists() =>
-                {
-                    settled.notes.push(format!(
-                        "Left out: {}, because the run's folder has another {}.",
     /// Cut the run's branch in a repository that joins, from the branch the
     /// picked one starts from.
     async fn cut_new(&self, new: &FlowPlanRepo, notes: &mut Vec<String>) -> Result<(Repo, usize)> {
@@ -1094,6 +1094,26 @@ impl Stage<'_> {
         cut(self.service, self.run, &new.name, &new.path, base).await
     }
 
+    /// Check out the repositories that join, each once also over a restart.
+    async fn check_out(&self, settled: &mut Settled) -> Result<Option<RepoCheckpoint>> {
+        if settled.repos.is_empty() {
+            return Ok(None);
+        }
+        let store = &self.service.store;
+        let mut repo = self.repo.clone();
+        for new in std::mem::take(&mut settled.repos) {
+            let key = format!("{CUT}{}:{}", new.name, new.path);
+            let kept: Option<Repo> = match store.checkpoint(&self.run.id, &key).await? {
+                Some(kept) => serde_json::from_value(kept)?,
+                None => None,
+            };
+            let state = match kept.filter(|r| std::path::Path::new(&r.root).join(".git").exists()) {
+                Some(kept) => kept,
+                None if self.repo.picked.is_none()
+                    && std::path::Path::new(&self.run.cwd).join(&new.name).exists() =>
+                {
+                    settled.notes.push(format!(
+                        "Left out: {}, because the run's folder has another {}.",
                         new.path, new.name
                     ));
                     continue;

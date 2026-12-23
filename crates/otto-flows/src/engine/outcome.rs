@@ -343,6 +343,24 @@ fn markdown(snap: &FlowRunSnapshot, o: &FlowOutcome) -> String {
     md
 }
 
+/// The branches no list of the run shows: cut for a change of the plan the
+/// cancel came before. They are the person's to delete.
+fn left_behind(repos: &[super::Repo]) -> String {
+    let mut md = String::new();
+    for repo in repos {
+        if let (Some(branch), Some(checkout)) = (&repo.branch, &repo.checkout) {
+            if md.is_empty() {
+                md = "\n### Left behind\n".into();
+            }
+            let _ = writeln!(
+                md,
+                "- Branch `{branch}` in `{checkout}`: made for a change of the plan that was not applied. No work is on it; delete it if you do not want it."
+            );
+        }
+    }
+    md
+}
+
 /// "1 of 1 task integrated".
 fn integrated(done: usize, all: usize) -> String {
     let s = if all == 1 { "" } else { "s" };
@@ -436,6 +454,9 @@ pub(crate) async fn record(service: &FlowsService, id: &str, stop: Option<Stop>)
     });
     let files = files_changed(service, id).await;
     let (mut outcome, mut md) = build(&snap, files, &stop);
+    if snap.run.status == RunStatus::Cancelled {
+        md += &left_behind(&super::plan_change::left_behind(service, id).await?);
+    }
     // The engine's tests script every turn; the rewrite is a real summarizer's.
     if snap.run.status == RunStatus::Failed
         && !cfg!(test)

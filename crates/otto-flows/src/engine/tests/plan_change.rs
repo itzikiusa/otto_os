@@ -759,6 +759,81 @@ async fn a_restart_between_the_decision_and_the_change_keeps_both() {
 }
 
 #[tokio::test]
+async fn a_branch_cut_for_a_change_a_cancel_stopped_is_kept_and_named() {
+    let paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let (entered, go) = gate();
+    let (seen, wait) = (entered.clone(), go.clone());
+    let executor = Runs::new(move |turn, _| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if on(turn, "Change api") {
+            seen.store(true, SeqCst);
+            let start = std::time::Instant::now();
+            while !wait.load(SeqCst) && start.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        answers(turn, &serde_json::from_str(NONE).unwrap())
+    });
+    let Two {
+        svc,
+        repos,
+        fs: _fs,
+    } = two(executor.clone(), &paths).await;
+    let id = started(&svc, &repos[0], build(), json!({}), by(&repos)).await;
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let control = |action| ControlFlowReq {
+        action,
+        step_key: None,
+        reason: None,
+        adopt_reply: false,
+    };
+    svc.control(&id, control(ControlAction::Pause))
+        .await
+        .unwrap();
+    go.store(true, std::sync::atomic::Ordering::SeqCst);
+    while svc.jobs.lock().await.contains_key(&id) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The change was decided and its repository checked out, no more.
+    let run = svc.snapshot(&id).await.unwrap().run;
+    let web = text(&repos[1]);
+    let (cut, _) = cut(&svc, &run, "web", &web, None).await.unwrap();
+    let key = format!("plan-change-cut:web:{web}");
+    (svc.store.change(&id, |_, out| {
+        crate::service::checkpoint(out, &key, &cut);
+        Ok(())
+    }))
+    .await
+    .unwrap();
+    svc.control(&id, control(ControlAction::Cancel))
+        .await
+        .unwrap();
+
+    let branch = cut.branch.clone().unwrap();
+    let mut told = String::new();
+    for _ in 0..500 {
+        let run = svc.snapshot(&id).await.unwrap().run;
+        told = run.summary_markdown.unwrap_or_default();
+        if told.contains("Run cancelled") && !Path::new(&cut.root).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(told.contains(&format!("`{branch}` in `{web}`")), "{told}");
+    assert!(told.contains("was not applied"), "{told}");
+    // The branch stays; only the run's own folder for it goes.
+    let kept = git_out(&repos[1], &["branch", "--list", &branch]).await;
+    assert!(kept.contains(&branch), "{kept}");
+    assert!(!Path::new(&cut.root).exists());
+    let trees = git_out(&repos[1], &["worktree", "list"]).await;
+    assert_eq!(trees.lines().count(), 1, "{trees}");
+    let end = svc.snapshot(&id).await.unwrap();
+    assert_eq!(names(&end), ["api"], "it is no branch of the run");
+}
+
+#[tokio::test]
 async fn a_change_brings_back_the_review_the_plan_dropped() {
     let executor = Runs::new(|turn, _| {
         if deciding(turn) {
