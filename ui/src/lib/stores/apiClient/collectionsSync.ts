@@ -11,9 +11,7 @@ import { loadErrorText } from '../../loadError';
 import { plural } from '../../plural';
 import { ws } from '../workspace.svelte';
 import type { ApiCollection, ApiRequest, Id, UpsertApiRequestReq } from '../../api/types';
-import {
-  detectAndParse, collectionToPostman, isImportedEnvironment, environmentUpsertFor, type ImportedDoc, type ImportedEnvironment,
-} from '../../api/importers';
+import type { ImportedCollection, ImportedDoc, ImportedEnvironment } from '../../api/importers';
 import type { ApiClientStore } from '../apiClient.svelte';
 
 /** The store members this part reads and calls (its whole contract with the façade). */
@@ -39,6 +37,9 @@ export interface PostmanSyncSummary {
 }
 
 const IMPORT_CONCURRENCY = 6;
+/** The readers and writers of other tools' files, downloaded on the first
+ *  import or export. Callers pin their workspace before they await it. */
+const importers = () => import('../../api/importers');
 const ALREADY_EXISTS_RE = /already exists/i;
 const NOTHING_TO_COMMIT_RE = /nothing to commit|no changes|working tree clean/i;
 
@@ -58,12 +59,19 @@ export class ApiCollectionsSync {
     return removed;
   }
 
+  /** A file's text as something to save. The daemon reads OpenAPI and Swagger. */
+  private async readFile(text: string, name: string, wid: Id | null): Promise<ImportedDoc> {
+    return (await importers()).detectAndParse(text, name, wid
+      ? (openapi) => api.post<ImportedCollection>(`/workspaces/${encodeURIComponent(wid)}/api-client/import-openapi`, { text: openapi })
+      : undefined);
+  }
+
   /** File reads outlive the import sheet; keep their destination workspace. */
   async importFile(file: Pick<File, 'name' | 'text'>): Promise<void> {
     const current = this.host.workspaceOwner();
     const targetWid = this.host.wsId();
     try {
-      const parsed = await detectAndParse(await file.text(), file.name);
+      const parsed = await this.readFile(await file.text(), file.name, targetWid);
       if (current() && targetWid) await this.importParsed(parsed, false, targetWid);
     } catch (error) {
       if (current()) toasts.error('Couldn’t import the file', loadErrorText(error));
@@ -86,7 +94,7 @@ export class ApiCollectionsSync {
       toasts.error('Read-only', 'You have viewer access to this workspace');
       return { created: false, failed: 0 };
     }
-    if (isImportedEnvironment(parsed)) {
+    if (parsed.format === 'postman-env') {
       return { created: await this.importEnvironment(parsed, quiet, targetWid), failed: 0 };
     }
     const base = `/workspaces/${encodeURIComponent(targetWid)}/api-client`;
@@ -167,6 +175,7 @@ export class ApiCollectionsSync {
     if (!targetWid) return false;
     // Secret variables go to the Keychain (write-only `secret_values`), never
     // into the environment row.
+    const { environmentUpsertFor } = await importers();
     const saved = await this.host.saveEnvironment(environmentUpsertFor(env), undefined, targetWid);
     if (saved && !quiet) {
       const secrets = env.secretKeys?.length ?? 0;
@@ -202,12 +211,13 @@ export class ApiCollectionsSync {
     let cols = 0;
     let envs = 0;
     const failed = [...res.failed];
+    const read = async (doc: Record<string, unknown>, name: string) => (await importers()).detectAndParse(doc, name);
     for (const doc of res.collections) {
       const name =
         (doc as { info?: { name?: string } }).info?.name ?? 'collection';
       try {
         // Pass pre-parsed object directly into detectAndParse (no stringify→parse round-trip).
-        const parsed = await detectAndParse(doc as Record<string, unknown>, 'postman.json');
+        const parsed = await read(doc as Record<string, unknown>, 'postman.json');
         const out = await this.importParsed(parsed, true, targetWid);
         if (out.created) cols++;
         else failed.push({ name, error: 'The collection couldn’t be saved.' });
@@ -219,7 +229,7 @@ export class ApiCollectionsSync {
     for (const env of res.environments) {
       try {
         const { created } = await this.importParsed(
-          await detectAndParse(env as Record<string, unknown>, 'postman_environment.json'),
+          await read(env as Record<string, unknown>, 'postman_environment.json'),
           true,
           targetWid,
         );
@@ -260,13 +270,15 @@ export class ApiCollectionsSync {
     // collection (parse error) is SKIPPED; one whose save failed (API error,
     // read-only — importParsed already toasted the cause) FAILED; only a
     // created root counts as imported.
+    // A reader that didn't download is an error to retry, not a skipped file.
+    await importers();
     let imported = 0;
     let skipped = 0;
     let failed = 0;
     for (const f of res.files) {
       let doc: ImportedDoc;
       try {
-        doc = await detectAndParse(f.content, f.name);
+        doc = await this.readFile(f.content, f.name, targetWid);
       } catch {
         skipped++;
         continue;
@@ -315,6 +327,7 @@ export class ApiCollectionsSync {
       // Stable unique filenames: collections whose names sanitize to the same
       // slug (e.g. "My API" vs "My/API") disambiguate via their id prefix so
       // they never overwrite each other in the git repo (UX #86).
+      const { collectionToPostman } = await importers();
       const usedNames = new Set<string>();
       const files = roots.map((c) => {
         const rawSlug = c.name.replace(/[^\w.-]+/g, '_').replace(/^[._]+|[._]+$/g, '');

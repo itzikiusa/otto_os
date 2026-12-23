@@ -7,6 +7,7 @@
 import type { ApiAuth, ApiKeyVal, ApiRequest, UpsertApiRequestReq } from '../../api/types';
 import { draftToExtras, extrasToDraft, type ApiDraft, type SavedBase } from './model';
 import { refillCredentials, stillLost } from '../../api/apiSecretShapes';
+import { routeKey } from '../../api/k8sRoute';
 import { newId } from '../../id';
 
 /** Reason marker for clean saved requests whose >200 KB body was omitted from
@@ -30,6 +31,7 @@ export function rowDraft(r: ApiRequest): ApiDraft {
       body: r.body,
       auth: { ...r.auth },
       ssh_connection_id: r.ssh_connection_id ?? null,
+      k8s_route: r.k8s_route ?? null,
       proto: '',
       grpc_method: '',
     },
@@ -50,6 +52,7 @@ export function rowUpsert(r: ApiRequest): UpsertApiRequestReq {
     body_mode: r.body_mode,
     body: r.body,
     ssh_connection_id: r.ssh_connection_id ?? null,
+    k8s_route: r.k8s_route ?? null,
     extras: r.extras ?? undefined,
   };
 }
@@ -81,16 +84,19 @@ export function authKey(auth: ApiAuth): string {
 const kvKey = (rows: ApiKeyVal[]) => rows
   .filter((r) => r.key.trim() !== '' || r.value.trim() !== '')
   .map((r) => [r.key, r.value, r.enabled ?? true]);
-/** Everything a save writes except the name, the place, the auth and the body. */
+/** Everything a save writes except the name, the place, the auth and the body.
+ *  A route is added only when there is one: tabs stored before routes existed
+ *  keep their fingerprint. */
 function restKey(d: Omit<ApiDraft, 'base'>): string {
-  return hash(JSON.stringify([d.method, d.url, d.body_mode, d.ssh_connection_id ?? null, kvKey(d.headers), kvKey(d.query), draftToExtras(d)]));
+  return hash(JSON.stringify([d.method, d.url, d.body_mode, d.ssh_connection_id ?? null, kvKey(d.headers), kvKey(d.query), draftToExtras(d),
+    ...(d.k8s_route ? [routeKey(d.k8s_route)] : [])]));
 }
 
 /** What a tab showing exactly this saved version remembers of it. */
 export function savedBase(r: ApiRequest): SavedBase {
   const { headers, query, method, url, body_mode, body, auth, name } = r;
   const d = extrasToDraft({ requestId: r.id, kind: 'http', headers, query, method, url, body_mode, body, auth, name,
-    ssh_connection_id: r.ssh_connection_id ?? null, proto: '', grpc_method: '' }, r.extras);
+    ssh_connection_id: r.ssh_connection_id ?? null, k8s_route: r.k8s_route ?? null, proto: '', grpc_method: '' }, r.extras);
   return { version: r.updated_at, name, auth: hash(authKey(auth)), body: hash(body), bodyLength: body.length, rest: restKey(d) };
 }
 

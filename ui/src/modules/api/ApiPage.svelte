@@ -17,19 +17,18 @@
   import EnvBadge from '../../lib/components/EnvBadge.svelte';
   import { isProdApiEnv } from './prodGuard';
   import RequestBuilder from './RequestBuilder.svelte';
-  import ResponseViewer from './ResponseViewer.svelte';
+  import ResponseViewer from './ResponsePane.svelte';
   import CollectionsTree from './CollectionsTree.svelte';
   import HistoryList from './HistoryList.svelte';
   import AutomationsView from './AutomationsView.svelte';
   import LoadState from '../../lib/components/LoadState.svelte';
   import { lazyComponent } from '../../lib/lazy-component.svelte';
   const AutomationEditorLazy = lazyComponent(() => import('./AutomationEditor.svelte'));
-  import EnvironmentsView from './EnvironmentsView.svelte';
-  import ImportDialog from './LazyImport.svelte';
+  import ApiDialogs, { EnvironmentsLazy, warm } from './ApiDialogs.svelte';
   import { syncUrlToParams } from './urlParams';
   import ApiStart from './ApiStart.svelte';
-  import GitSyncDialog from './GitSyncDialog.svelte';
-  import EnvQuickLookModal from './EnvQuickLookModal.svelte';
+  import RepoHost from './repo/RepoHost.svelte'; import MessageHost from './message/MessageHost.svelte';
+  import RepoPane from './repo/RepoPane.svelte';
   import ApiTabBar from './ApiTabBar.svelte';
   import ResumeRequestDraft from './ResumeRequestDraft.svelte';
   import { apiClient } from '../../lib/stores/apiClient.svelte';
@@ -261,7 +260,7 @@
   $effect(() => {
     const [mod, id] = router.parts;
     if (mod !== 'api') return;
-    if (!id || id === 'automation') {
+    if (!id || id === 'automation' || id === 'repo') {
       routePending = null;
       return;
     }
@@ -283,25 +282,26 @@
     });
   });
   // `#/api/automation/<automationId>` opens that automation (a Thread Flow
-  // api check links its run here).
+  // api check links its run here); `#/api/repo/<collectionId>` that collection beside its code.
   let routedAutomation: string | null = null;
   $effect(() => {
     const [mod, sub, id] = router.parts;
-    if (mod !== 'api' || sub !== 'automation' || !id) { routedAutomation = null; return; }
+    if (mod !== 'api' || (sub !== 'automation' && sub !== 'repo') || !id) { routedAutomation = null; return; }
     if (id === routedAutomation) return;
     routedAutomation = id; let stale = false;
+    if (sub === 'repo') { untrack(() => void changeView({ kind: 'repo', id })); return; }
     untrack(() => void showAutomations().then(() => { if (!stale) openAutomation(id); }));
     return () => { stale = true; };
   });
   let routedReq: string | null = null;
   $effect(() => {
-    const id = view.kind === 'request' ? (apiClient.draft.requestId ?? null) : null;
+    const id = view.kind === 'request' ? (apiClient.draft.requestId ?? null) : view.kind === 'repo' ? `repo/${view.id}` : null;
     if (routePending) return;
     const was = routedReq;
     routedReq = id;
     if (!id && !was) return;
     untrack(() => {
-      if (router.module === 'api' && (router.parts[1] ?? null) !== id) router.replace(id ? `api/${id}` : 'api');
+      if (router.module === 'api' && (router.parts.slice(1).join('/') || null) !== id) router.replace(id ? `api/${id}` : 'api');
     });
   });
 
@@ -317,7 +317,7 @@
       apiClient.requests.length === 0 &&
       apiClient.history.length === 0 &&
       apiClient.tabs.length === 1 &&
-      !apiClient.isDirty(apiClient.tabs[0]),
+      !apiClient.isDirty(apiClient.tabs[0]) && apiClient.tabs[0].kind !== 'message',
   );
   async function startRequest(text: string, name = ''): Promise<void> {
     if (/^curl\s/i.test(text)) {
@@ -525,7 +525,7 @@
 <div class="api-root">
   <PageHeader title="API" badge={activeEnvProd ? prodBadge : undefined} more={showMore ? moreItems : undefined}>
     {#snippet actions()}
-      <button class="btn small env-btn" data-keep onclick={envMenu} aria-haspopup="menu"
+      <button class="btn small env-btn" data-keep onclick={envMenu} onpointerenter={warm.environments} onfocus={warm.environments} aria-haspopup="menu"
         aria-label="Environment: {activeEnvName ?? 'none'}{activeEnvProd ? ' (production)' : ''}" title={activeEnvName || 'Choose an environment for request variables'}>
         <Icon name="globe" size={12} />
         {#if !viewport.isPhone}<span class="env-k">Environment</span>{/if}
@@ -533,11 +533,11 @@
         <Icon name="chevronDown" size={12} />
       </button>
       {#each quickActions.filter(({ id }) => pinned.includes(id)) as tool (tool.id)}
-        <button class="icon-btn" data-icon={tool.icon} onclick={tool.action} aria-label={tool.label} title={tool.label}>
+        <button class="icon-btn" data-icon={tool.icon} onpointerenter={warm[tool.id]} onfocus={warm[tool.id]} onclick={tool.action} aria-label={tool.label} title={tool.label}>
           <Icon name={tool.icon} size={14} />
         </button>
       {/each}
-      <button class="icon-btn" aria-label="Sync with Git…" data-icon="branch" data-overflow="-1" onclick={() => (gitOpen = true)} disabled={ws.myRole === 'viewer'} title={ws.myRole === 'viewer' ? 'Viewers can’t sync API collections with Git' : 'Sync with Git…'}><Icon name="branch" size={14} /></button>
+      <button class="icon-btn" aria-label="Sync with Git…" data-icon="branch" data-overflow="-1" onpointerenter={warm.git} onfocus={warm.git} onclick={() => (gitOpen = true)} disabled={ws.myRole === 'viewer'} title={ws.myRole === 'viewer' ? 'Viewers can’t sync API collections with Git' : 'Sync with Git…'}><Icon name="branch" size={14} /></button>
       {#if !viewport.isPhone}<CustomizeViewButton {...customization} />{/if}
       {#if !onboarding}
         <button class="btn small ghost" onclick={newRequest} title="New request (⌘T)" aria-label="New request"><Icon name="plus" size={12} />{#if !viewport.isPhone}New request{/if}</button>
@@ -581,7 +581,11 @@
 
             {#if view.kind === 'environments'}
               {#key view.envId}
-                <EnvironmentsView bind:this={environmentEditor} initialId={view.envId} />
+                {#if EnvironmentsLazy.component}
+                  <EnvironmentsLazy.component bind:this={environmentEditor} initialId={view.envId} />
+                {:else}
+                  <LoadState what="environments" variant="panel" empty loading={!EnvironmentsLazy.error} error={EnvironmentsLazy.error} onretry={() => EnvironmentsLazy.retry()} />
+                {/if}
               {/key}
             {:else if view.kind === 'automation'}
               {#key view.id}
@@ -592,6 +596,8 @@
                     error={AutomationEditorLazy.error} onretry={() => AutomationEditorLazy.retry()} />
                 {/if}
               {/key}
+            {:else if view.kind === 'repo'}
+              {#key view.id}<RepoPane id={view.id} onclose={() => void showRequest()} />{/key}
             {:else if view.kind === 'automations'}
               <EmptyState icon="zap" title={apiClient.automationsLoading ? 'Loading automations…' : 'Automations'} body="Choose or create an automation in the list." />
             {:else}
@@ -646,15 +652,8 @@
   </PageBody>
 </div>
 
-{#if importOpen}
-  <ImportDialog initial="curl" onclose={() => (importOpen = false)} onimported={() => { started = true; showRequest(); }} />
-{/if}
-{#if gitOpen}
-  <GitSyncDialog onclose={() => (gitOpen = false)} />
-{/if}
-{#if envQuickLookOpen}
-  <EnvQuickLookModal onclose={() => (envQuickLookOpen = false)} onmanage={(id) => void openEnvironments(id)} />
-{/if}
+<ApiDialogs bind:importOpen bind:gitOpen bind:quickLookOpen={envQuickLookOpen} onimported={() => { started = true; showRequest(); }} onmanage={(id) => void openEnvironments(id)} />
+<RepoHost /><MessageHost />
 
 <style>
   .api-root {

@@ -46,6 +46,7 @@ export const BACKGROUND_SOURCES = new Set([
   'browser_summarize',
   'production_plan',
   'thread_flow',
+  'api_repo_gaps',
 ]);
 
 /** A user-facing foreground session (sidebar-listable). */

@@ -305,6 +305,7 @@ export class ApiSaves {
       body: d.body,
       auth: d.auth,
       ssh_connection_id: d.ssh_connection_id ?? null,
+      k8s_route: d.k8s_route ?? null,
       // Scripts / docs / settings / GraphQL variables / transport persist with
       // the request now — a reload no longer discards them.
       extras: draftToExtras(d),

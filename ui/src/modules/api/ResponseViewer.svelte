@@ -4,6 +4,7 @@
   import { ResponseDiffHistory } from './responseDiff';
   const LazyResponseDiffView = lazyComponent(() => import('./ResponseDiffView.svelte'));
   const StreamConsole = lazyComponent(() => import('./StreamConsole.svelte'));
+  const SendToAgent = lazyComponent(() => import('../../lib/components/ContextPacketDialog.svelte'));
   const diffHistory = new ResponseDiffHistory();
   const lastRespByTab = new Map<string, ApiResponse>();
   const filterByTab = new Map<string, string>();
@@ -58,7 +59,6 @@
   import Tabs from '../../lib/components/Tabs.svelte';
   import LazyCodeEditor from '../../lib/components/LazyCodeEditor.svelte';
   import LazyMount from '../../lib/components/LazyMount.svelte';
-  import ContextPacketDialog from '../../lib/components/ContextPacketDialog.svelte';
   import StatusChip from './StatusChip.svelte';
   import JsonTree from './JsonTree.svelte';
   import { snapshotFromResponse } from './responseDiff';
@@ -464,7 +464,7 @@
         { separator: true },
       );
     }
-    if (ws.current) items.push({ separator: true }, { label: 'Send to an agent…', icon: 'send', action: () => (sendToAgentOpen = true) });
+    if (ws.current) { SendToAgent.prefetch(); items.push({ separator: true }, { label: 'Send to an agent…', icon: 'send', action: () => (sendToAgentOpen = true) }); }
     ctxMenu.show(e, items);
   }
   // ── Failure hints ("always blocked" = metadata / Otto's own port: allowing private can't help)
@@ -491,10 +491,10 @@
   }
 </script>
 
-{#snippet historyBanner(h: { at: string; truncated: boolean })}
+{#snippet historyBanner(h: { at: string; truncated: boolean; through?: string })}
   <div class="history-banner" role="note">
     <Icon name="clock" size={12} />
-    <span><strong>From history</strong> · {historyWhen(h.at)} · Send to run it again{#if h.truncated} · only a partial response was stored{/if}</span>
+    <span><strong>From history</strong> · {historyWhen(h.at)}{#if h.through} · through {h.through}{/if} · Send to run it again{#if h.truncated} · only a partial response was stored{/if}</span>
   </div>
 {/snippet}
 
@@ -731,13 +731,13 @@
 </div>
 
 {#if sendToAgentOpen && resp && ws.current}
-  <ContextPacketDialog
-    workspaceId={ws.current.id}
-    sessionId={ws.activeSessionId}
-    kind="api"
-    payload={{ status: resp.status, content_type: resp.content_type, body: resp.body }}
-    onclose={() => (sendToAgentOpen = false)}
-  />
+  <LazyMount lazy={SendToAgent} what="the send-to-agent dialog" quiet onerror={() => (sendToAgentOpen = false)} props={{
+    workspaceId: ws.current.id,
+    sessionId: ws.activeSessionId,
+    kind: 'api',
+    payload: { status: resp.status, content_type: resp.content_type, body: resp.body },
+    onclose: () => (sendToAgentOpen = false),
+  }} />
 {/if}
 
 <style>

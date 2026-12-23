@@ -11,7 +11,9 @@ import { safeJsonParse } from '../safeJson';
 
 import { baseUrl, getToken, WS_BEARER_SUBPROTOCOL } from '../api/client';
 import type { ExecuteApiReq } from '../api/types';
+import { routeQuestion } from '../api/k8sRoute';
 import { confirmNewHost } from './apiClient.svelte';
+import { confirmClusterChange } from './apiClient/confirmSend';
 
 export type StreamStatus = 'idle' | 'connecting' | 'open' | 'closed' | 'error';
 export type StreamItemKind = 'open' | 'event' | 'message' | 'error' | 'closed';
@@ -370,6 +372,14 @@ class ApiStreamStore {
     this.openRelay({ ...last, request: { ...last.request, confirm_new_host: true } });
   }
 
+  /** Opening this stream counts as a change on a production cluster. */
+  private async offerClusterConfirm(slot: StreamSlot, last: LastConnect, message: string): Promise<void> {
+    const question = routeQuestion(message);
+    const name = question && (await confirmClusterChange(question));
+    if (!name || this.slots.get(slot.tabId) !== slot || slot.last !== last) return;
+    this.openRelay({ ...last, request: { ...last.request, confirm_target: name } });
+  }
+
   private push(slot: StreamSlot, item: Omit<StreamItem, 't'>): void {
     const entry: StreamItem = { t: Date.now(), ...item, data: item.data.slice(0, 64 * 1024) };
     slot.ring.push(entry);
@@ -430,6 +440,8 @@ class ApiStreamStore {
         this.touch();
         if (slot.error.includes('needs_confirm=new_host') && slot.last && !slot.last.request.confirm_new_host) {
           void this.offerNewHostConfirm(slot, slot.last, slot.error);
+        } else if (slot.error.includes('needs_confirm=k8s_prod') && slot.last && !slot.last.request.confirm_target) {
+          void this.offerClusterConfirm(slot, slot.last, slot.error);
         }
         break;
       case 'closed':

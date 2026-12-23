@@ -1,9 +1,10 @@
 <script module lang="ts">
-  /** The word the tag shows (DELETE/OPTIONS shortened to fit the column) —
+  const SHORT: Record<string, string> = { DELETE: 'DEL', OPTIONS: 'OPT', RABBITMQ: 'RMQ', ACTIVEMQ: 'AMQ' };
+  /** The word the tag shows (long ones shortened to fit the column) —
    *  also what a list's ⌘F `findText` should use for this cell. */
   export function methodWord(method: string): string {
     const m = (method || 'GET').toUpperCase();
-    return m === 'DELETE' ? 'DEL' : m === 'OPTIONS' ? 'OPT' : m;
+    return SHORT[m] ?? m;
   }
 </script>
 

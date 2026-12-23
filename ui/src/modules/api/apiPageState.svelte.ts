@@ -8,7 +8,8 @@ export type ApiPageView =
   | { kind: 'request' }
   | { kind: 'environments'; envId: Id | null }
   | { kind: 'automation'; id: Id }
-  | { kind: 'automations' };
+  | { kind: 'automations' }
+  | { kind: 'repo'; id: Id };
 
 export type ApiBuilderTab = 'params' | 'headers' | 'body' | 'auth' | 'settings' | 'scripts' | 'docs';
 

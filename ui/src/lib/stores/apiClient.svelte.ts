@@ -43,7 +43,7 @@ import { ApiHome } from './apiClient/home.svelte';
 import { countOr0, RELOAD_FRESH_MS, summaryItems, type ApiCookie, type ApiDraft, type TabResponse } from './apiClient/model';
 
 export type { PostmanSyncSummary } from './apiClient/collectionsSync';
-export { confirmNewHost, defaultSettings, draftSecrets, draftToExtras, extrasToDraft, historyResponse, HTTP_METHODS, MAX_TAB_RESPONSES, requestItem } from './apiClient/model';
+export { confirmNewHost, defaultSettings, draftSecrets, draftToExtras, extrasToDraft, historyResponse, HTTP_METHODS, MAX_TAB_RESPONSES, requestItem, withMessage } from './apiClient/model';
 export type { ApiCookie, ApiDraft, ApiRequestKind, ApiSettings, NewHostContext, TabResponse } from './apiClient/model';
 
 export class ApiClientStore {
@@ -669,6 +669,7 @@ export class ApiClientStore {
   openHistorySavedRequest(): Promise<void> { return this.exec.openHistorySavedRequest(); }
   execute(draft: ApiDraft = this.draft): Promise<ApiResponse | null> { return this.exec.execute(draft); }
   executeGrpc(draft: ApiDraft = this.draft): Promise<ApiResponse | null> { return this.exec.executeGrpc(draft); }
+  executeMessage(draft: ApiDraft = this.draft): Promise<ApiResponse | null> { return this.exec.executeMessage(draft); }
   /** Introspected GraphQL schema (types + fields), or null. */
   get graphqlSchema(): { name: string; kind: string; fields: string[] }[] | null { return this.exec.graphqlSchema; }
   get graphqlIntrospecting(): boolean { return this.exec.graphqlIntrospecting; }

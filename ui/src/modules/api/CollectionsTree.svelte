@@ -23,8 +23,9 @@
   import { ui } from '../../lib/stores/ui.svelte';
   import { viewport } from '../../lib/stores/viewport.svelte';
   import MethodTag, { methodWord } from './MethodTag.svelte';
+  import { repoLinks } from './repo/repoLinks.svelte';
   import { apiPageState as filters } from './apiPageState.svelte';
-  import { requestAddress } from '../../lib/stores/apiClient/tabLabels';
+  import { requestAddress } from '../../lib/stores/apiClient/tabLabels'; import { BROKER_LABEL, BROKERS, isMessageMethod } from '../../lib/api/messageShape';
   import { apiClient, HTTP_METHODS } from '../../lib/stores/apiClient.svelte';
   /** The API client's home workspace: stable across workspace switches. */
   const homeWs = $derived(apiClient.wsId());
@@ -305,6 +306,7 @@
     }
     const items: MenuItem[] = [];
     if (canEdit) items.push({ label: 'New collection…', icon: 'folder', action: () => void newCollection(null) });
+    if (canEdit) items.push({ label: 'Add a repository…', icon: 'branch', action: () => repoLinks.open() });
     if (apiClient.collections.length > 0) {
       if (items.length > 0) items.push({ separator: true });
       items.push(
@@ -422,6 +424,7 @@
 
   function collectionMenu(e: MouseEvent | KeyboardEvent, col: ApiCollection): void {
     const items: MenuItem[] = [
+      ...repoLinks.menu(col.id, canEdit),
       { label: 'New request here', icon: 'plus', action: () => newRequestIn(col) },
       ...(canEdit ? [{ label: 'New folder…', icon: 'folder', action: () => void newCollection(col.id) }] : []),
       { label: 'Export as OpenAPI', icon: 'download', action: () => void exportOpenApi(col) },
@@ -453,7 +456,7 @@
             },
           ]
         : []),
-      { label: 'Copy as cURL', icon: 'terminal', action: () => void copySavedRequestCurl(r) },
+      ...(isMessageMethod(r.method) ? [] : [{ label: 'Copy as cURL', icon: 'terminal' as const, action: () => void copySavedRequestCurl(r) }]),
       ...(canEdit
         ? [{ separator: true }, { label: 'Delete…', icon: 'trash', danger: true, action: () => void deleteRequest(r) }]
         : []),
@@ -523,7 +526,7 @@
   <div class="filters">
     <select class="input method-filter" class:filtered={methodFilter !== 'ALL'} aria-label="Filter by HTTP method" bind:value={filters.collectionMethod}>
       <option value="ALL">All methods</option>
-      {#each HTTP_METHODS as m (m)}<option value={m}>{m}</option>{/each}
+      {#each HTTP_METHODS as m (m)}<option value={m}>{m}</option>{/each}{#each BROKERS as b (b)}<option value={b.toUpperCase()}>{BROKER_LABEL[b]} messages</option>{/each}
     </select>
     <span class="count">{plural(reqCount, 'request')}</span>
   </div>
@@ -614,7 +617,7 @@
       aria-labelledby={`${treeId}-col-${node.col.id}`} aria-expanded={isOpen} class:drop-target={dropTarget === node.col.id} style:--side-depth={depth}>
       <button use:rowMenu class="side-row-main col-toggle" id={`${treeId}-col-${node.col.id}`} data-side-row data-side-toggle aria-expanded={isOpen} onclick={() => toggle(node.col.id)} oncontextmenu={(e) => collectionMenu(e, node.col)}>
         <Icon name={isOpen ? 'chevronDown' : 'chevronRight'} size={12} />
-        <Icon name="folder" size={14} />
+        <Icon name={repoLinks.links.has(node.col.id) ? 'branch' : 'folder'} size={14} />
         <span class="side-row-title col-name" title={node.col.name}>{node.col.name}</span>
         {#if origins.get(node.col.id)}<span class="origin ellipsis" title="From {origins.get(node.col.id)}">{origins.get(node.col.id)}</span>{/if}
         <span class="side-row-trailing count" title="{node.count} requests">{node.count}</span>

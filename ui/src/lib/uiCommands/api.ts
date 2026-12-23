@@ -176,6 +176,7 @@ registerUiCommands('api', {
       focusTab(tabIndex(args.tab_id));
     }
     const d = apiClient.draft;
+    if (d.kind === 'message') throw new UiCommandError('invalid_args', 'This tab is a message for a broker. Pass `new_tab` for an HTTP request.');
     apiClient.draft = {
       ...d,
       ...(args.name !== undefined ? { name: args.name } : {}),

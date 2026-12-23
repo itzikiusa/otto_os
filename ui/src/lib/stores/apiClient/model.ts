@@ -7,15 +7,19 @@
 import { confirmer } from '../../confirm.svelte';
 import type {
   ApiAuth, ApiBodyMode, ApiEnvironment, ApiHistoryEntry, ApiKeyVal, ApiOverviewRequest, ApiRequest, ApiRequestItem,
-  ApiRequestExtras, ApiResponse, ApiSecretable, Id,
+  ApiRequestExtras, ApiResponse, ApiSecretable, Id, K8sRoute,
+  MessageSettings,
 } from '../../api/types';
 import { isSecretRef } from '../../api/types';
 import type { TestResult } from '../../api/scripts';
 import type { LostCredential } from '../../api/apiSecretShapes';
+import { asRoute } from '../../api/k8sRoute';
+import { isBlankMessage, messageColumns, sanitizeMessage } from '../../api/messageShape';
 import { newId } from '../../id';
 
-/** Request transport: classic HTTP, server-sent events, WebSocket, or gRPC. */
-export type ApiRequestKind = 'http' | 'sse' | 'websocket' | 'grpc';
+/** Request transport: classic HTTP, server-sent events, WebSocket, gRPC, or a
+ *  message to a broker. */
+export type ApiRequestKind = 'http' | 'sse' | 'websocket' | 'grpc' | 'message';
 
 /** Per-request execution settings (Settings tab). */
 export interface ApiSettings {
@@ -24,6 +28,8 @@ export interface ApiSettings {
   follow_redirects: boolean;
   /** Verify TLS certificates (off = accept self-signed / invalid). */
   verify_ssl: boolean;
+  /** Send directly although the environment names a Kubernetes route. */
+  send_direct?: boolean;
 }
 
 export function defaultSettings(): ApiSettings {
@@ -74,11 +80,17 @@ export interface ApiDraft {
   proto?: string;
   /** gRPC: selected "package.Service/Method". */
   grpc_method?: string;
+  /** Kind `message`: all of it but the body. `method` and `url` follow from it,
+   *  so change it with `withMessage`. */
+  message?: MessageSettings;
   /** Per-request execution settings (optional; defaults applied when absent). */
   settings?: ApiSettings;
   /** Route the request through this `ssh`-kind connection (SOCKS5 over SSH),
    * so it egresses from the bastion's whitelisted IP. null = send directly. */
   ssh_connection_id?: Id | null;
+  /** Send the request into a Kubernetes cluster by port-forward; never together
+   *  with `ssh_connection_id`. null = the environment's route, if it has one. */
+  k8s_route?: K8sRoute | null;
   /** Pre-request JS (runs before send; can mutate request + set variables). */
   pre_request_script?: string;
   /** Post-response JS (runs after; reads response, sets variables, tests). */
@@ -114,10 +126,16 @@ export function blankDraft(): ApiDraft {
   };
 }
 
+/** `d` as a message with these settings. */
+export function withMessage(d: ApiDraft, message: MessageSettings): ApiDraft {
+  return { ...d, kind: 'message', message, ...messageColumns(message) };
+}
+
 /** An unsaved tab worth preserving, even before it has a URL. */
 export function hasDraftInput(d: ApiDraft): boolean {
+  if (d.kind === 'message') return Boolean(d.name.trim() || d.body.trim() || d.docs?.trim() || (d.message && !isBlankMessage(d.message)));
   return Boolean(
-    d.name.trim() || d.method !== 'GET' || d.body_mode !== 'none' || d.ssh_connection_id ||
+    d.name.trim() || d.method !== 'GET' || d.body_mode !== 'none' || d.ssh_connection_id || d.k8s_route ||
     d.url.trim() || d.body.trim() || d.headers.length || d.query.length ||
     d.auth.type !== 'none' || Object.keys(draftToExtras(d)).length > 1,
   );
@@ -165,7 +183,7 @@ export function draftSecrets(d: ApiDraft, env: ApiEnvironment | null): string[] 
     if (isSecretRef(v as ApiSecretable)) out.push(`the saved ${SECRET_LABELS[k] ?? k} (Keychain)`);
   }
   if (env?.secret_keys.length) {
-    const text = [d.url, d.body, ...d.headers.map((h) => h.value), ...d.query.map((q) => q.value),
+    const text = [d.url, d.body, JSON.stringify(d.message ?? ''), ...d.headers.map((h) => h.value), ...d.query.map((q) => q.value),
       ...Object.values(auth).filter((v): v is string => typeof v === 'string')].join('\n');
     for (const k of env.secret_keys) if (text.includes(`{{${k}}}`)) out.push(`{{${k}}} from “${env.name}”`);
   }
@@ -194,23 +212,25 @@ export function draftToExtras(d: ApiDraft): ApiRequestExtras {
   const post = d.post_response_script?.trim() ? d.post_response_script : undefined;
   if (pre || post) { extras.scripts = { ...(pre ? { pre } : {}), ...(post ? { post } : {}) }; }
   const s = d.settings;
-  if (s && (s.timeout_ms != null || !s.follow_redirects || !s.verify_ssl)) {
+  if (s && (s.timeout_ms != null || !s.follow_redirects || !s.verify_ssl || s.send_direct)) {
     extras.settings = {
       timeout_ms: s.timeout_ms,
       follow_redirects: s.follow_redirects,
       tls_verify: s.verify_ssl,
+      ...(s.send_direct ? { send_direct: true } : {}),
     };
   }
   if (d.kind === 'grpc') extras.grpc = {proto: d.proto ?? '', method: d.grpc_method ?? ''};
+  if (d.kind === 'message') extras.message = sanitizeMessage(d.message);
   return extras;
 }
 
 /** Restore persisted `extras` onto a draft loaded from a saved request. */
 export function extrasToDraft(d: ApiDraft, extras: ApiRequestExtras | null | undefined): ApiDraft {
   if (!extras) return d;
-  const kinds: ApiRequestKind[] = ['http', 'sse', 'websocket', 'grpc'];
   const out = { ...d };
-  if (extras.transport && kinds.includes(extras.transport)) out.kind = extras.transport;
+  if (extras.transport && DRAFT_KINDS.includes(extras.transport)) out.kind = extras.transport;
+  if (out.kind === 'message') out.message = sanitizeMessage(extras.message);
   if (typeof extras.graphql_variables === 'string') out.graphql_variables = extras.graphql_variables;
   if (typeof extras.docs_md === 'string') out.docs = extras.docs_md;
   if (extras.scripts?.pre) out.pre_request_script = extras.scripts.pre;
@@ -221,6 +241,7 @@ export function extrasToDraft(d: ApiDraft, extras: ApiRequestExtras | null | und
       timeout_ms: extras.settings.timeout_ms ?? null,
       follow_redirects: extras.settings.follow_redirects ?? true,
       verify_ssl: extras.settings.tls_verify ?? true,
+      ...(extras.settings.send_direct ? { send_direct: true } : {}),
     };
   }
   return out;
@@ -256,6 +277,7 @@ export function requestItem(r: ApiRequest): ApiRequestItem {
     collection_id: r.collection_id ?? null,
     auth_type: r.auth?.type ?? 'none',
     has_ssh: !!r.ssh_connection_id,
+    has_k8s: !!r.k8s_route,
     agent_authored: !!(r.extras && typeof r.extras === 'object' && 'agent' in r.extras && r.extras.agent),
     updated_at: r.updated_at,
     position: r.position,
@@ -278,7 +300,7 @@ export interface PersistedTabs {
   active: number;
 }
 
-const DRAFT_KINDS: ApiRequestKind[] = ['http', 'sse', 'websocket', 'grpc'];
+const DRAFT_KINDS: ApiRequestKind[] = ['http', 'sse', 'websocket', 'grpc', 'message'];
 const BODY_MODES: ApiBodyMode[] = ['none', 'json', 'raw', 'form', 'multipart', 'graphql'];
 
 function isBase(b: unknown): b is SavedBase {
@@ -318,6 +340,7 @@ export function sanitizeDraft(raw: unknown): ApiDraft | null {
     lostCredentials: Array.isArray(d.lostCredentials) ? d.lostCredentials.filter(isLost) : undefined,
     name: str(d.name, ''),
     kind: DRAFT_KINDS.includes(d.kind as ApiRequestKind) ? (d.kind as ApiRequestKind) : 'http',
+    message: d.kind === 'message' ? sanitizeMessage(d.message) : undefined,
     method: str(d.method, 'GET') || 'GET',
     url: str(d.url, ''),
     headers: kv(d.headers),
@@ -328,6 +351,7 @@ export function sanitizeDraft(raw: unknown): ApiDraft | null {
       typeof d.auth === 'object' && d.auth !== null && typeof (d.auth as ApiAuth).type === 'string'
         ? (d.auth as ApiAuth)
         : { type: 'none' },
+    k8s_route: asRoute(d.k8s_route) ?? undefined,
   };
 }
 
@@ -346,8 +370,8 @@ export interface TabResponse {
   at: number;
   /** Set when `resp`/`error` was restored from a history entry rather than
    *  sent in this session: when it ran, and whether only a preview of the
-   *  body was stored. */
-  history: { at: string; truncated: boolean } | null;
+   *  body was stored. `through`: the cluster route it took. */
+  history: { at: string; truncated: boolean; through?: string } | null;
 }
 
 /** Idle response slots kept beyond the visible one (LRU-evicted). */

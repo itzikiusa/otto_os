@@ -50,7 +50,7 @@
       { label: 'Close all', icon: 'x', action: () => void apiClient.closeAllTabs() },
       { separator: true },
       { label: 'Duplicate', icon: 'copy', action: () => { apiClient.duplicateDraft(t); onshowrequest(); } },
-      { label: 'Copy as cURL', icon: 'terminal', action: () => void copyTabCurl(t) },
+      ...(t.kind === 'message' ? [] : [{ label: 'Copy as cURL', icon: 'terminal', action: () => void copyTabCurl(t) }]),
     ]);
   }
 
@@ -129,10 +129,10 @@
     {#if viewKind !== 'request'}
       <div class="req-tab active special">
         <span class="req-tab-main" aria-current="true">
-          <Icon name={viewKind === 'environments' ? 'globe' : 'zap'} size={12} />
-          <span class="req-tab-label">{viewKind === 'environments' ? 'Environments' : automationName || 'Automations'}</span>
+          <Icon name={viewKind === 'environments' ? 'globe' : viewKind === 'repo' ? 'branch' : 'zap'} size={12} />
+          <span class="req-tab-label">{viewKind === 'environments' ? 'Environments' : viewKind === 'repo' ? 'Repository' : automationName || 'Automations'}</span>
         </span>
-        <button class="req-tab-close icon-btn" title="Close" aria-label="Close {viewKind === 'environments' ? 'environments' : 'automation'}" onclick={onshowrequest}><Icon name="x" size={12} /></button>
+        <button class="req-tab-close icon-btn" title="Close" aria-label="Close {viewKind === 'environments' ? 'environments' : viewKind === 'repo' ? 'repository' : 'automation'}" onclick={onshowrequest}><Icon name="x" size={12} /></button>
       </div>
     {/if}
   </div>
