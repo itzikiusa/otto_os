@@ -115,6 +115,8 @@ test('the six pages open, fit the width and never pull in a hidden page', async 
   await bootLight(page, '', hidden);
   test.skip(!(await phoneSized(page)), 'phone-sized screens only');
   await expect.poll(() => page.evaluate(() => location.hash)).toBe('#/threads');
+  // The start's own replace is still arriving; opening the same address now would collide with it.
+  await page.waitForLoadState('networkidle').catch(() => {});
 
   if (await portrait(page)) {
     await expect.poll(() => navIds(page)).toEqual(LIGHT_TABS);

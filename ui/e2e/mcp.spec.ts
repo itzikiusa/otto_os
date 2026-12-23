@@ -237,7 +237,7 @@ test('MCP page renders and lists the seeded server', async ({ page }) => {
   await expect(page.locator('.mcp-page')).toBeVisible({ timeout: 30_000 });
   // Scope to the page header — the sidebar nav also has an "MCP"
   // label, which would make a bare getByText ambiguous.
-  await expect(page.locator('.mcp-page [data-testid="page-header"] h1')).toHaveText('MCP');
+  await expect(page.locator('.mcp-page [data-testid="page-header"] h1')).toHaveText(/^\s*(MCP|Connections)$/); // a phone names the list it shows
 
   // Connections lists the seeded "mock" server.
   await expect(page.getByTestId('mcp-server-row').filter({ hasText: 'mock' }).first()).toBeVisible({
