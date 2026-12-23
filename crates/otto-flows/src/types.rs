@@ -279,6 +279,17 @@ pub struct FlowRoleAssignment {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The subscription account the role runs under, one of the person who
+    /// starts the run; none = the provider's default login.
+    #[serde(default)]
+    pub account_id: Option<Id>,
+}
+
+impl FlowRoleAssignment {
+    /// The account that was picked, if any.
+    pub fn account(&self) -> Option<&Id> {
+        self.account_id.as_ref().filter(|id| !id.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

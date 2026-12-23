@@ -152,6 +152,7 @@ impl Factory {
             .await?;
         let start = crate::plan::start_req(&req, &place);
         otto_flows::factory_hooks::check_start(self.flows(), &start, &config).await?;
+        otto_flows::factory_hooks::check_accounts(self.flows(), &who.user.id, &config).await?;
         let base = match &place.folder {
             Some(_) => Base::default(),
             None => {

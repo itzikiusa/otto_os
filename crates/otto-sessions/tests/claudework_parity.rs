@@ -344,6 +344,19 @@ async fn prepare_runtime_spawn_uses_the_creators_named_account_only() {
         &ws_str,
         json!({"runtime": "structured", "account_id": theirs.id}),
     );
+    // The check before a run or a saved setting says the same.
+    let me = &foreign.created_by;
+    mgr.check_account(me, "claude", &mine.id).await.unwrap();
+    for (provider, id) in [
+        ("claude", &theirs.id),
+        ("codex", &mine.id),
+        ("claude", &"gone".into()),
+    ] {
+        assert!(
+            mgr.check_account(me, provider, id).await.is_err(),
+            "{provider} {id}"
+        );
+    }
     let mut other = spec();
     assert!(mgr
         .prepare_runtime_spawn(

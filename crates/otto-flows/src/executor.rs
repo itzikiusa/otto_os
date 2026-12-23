@@ -147,6 +147,15 @@ pub trait FlowAgentExecutor: Send + Sync + 'static {
         role: &FlowRoleAssignment,
     ) -> Result<FlowRoleAssignment>;
 
+    /// Refuse an account that is not `owner`'s, is gone, or belongs to another
+    /// provider than the role runs on.
+    async fn check_account(&self, _owner: &Id, role: &FlowRoleAssignment) -> Result<()> {
+        match role.account() {
+            Some(_) => Err(Error::Invalid("accounts are not available here".into())),
+            None => Ok(()),
+        }
+    }
+
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>>;
 
     async fn execute(
@@ -309,6 +318,9 @@ impl RuntimeFlowExecutor {
         if t.collects {
             meta[FACT_COLLECTOR_META_KEY] = Value::Bool(true);
         }
+        // Named also when it is the default login: a linked thread would take
+        // its opener's account otherwise.
+        meta["account_id"] = json!(t.assignment.account());
         meta[CACHE_META_KEY] = json!(CacheLifetime::of_turn(!t.read_only).word());
         meta[CONTEXT_META_KEY] = json!(t.context_limit);
         if t.shared_len > 0 {
@@ -462,7 +474,20 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             provider: Some(provider),
             model,
             effort: role.effort.clone(),
+            account_id: role.account().cloned(),
         })
+    }
+
+    async fn check_account(&self, owner: &Id, role: &FlowRoleAssignment) -> Result<()> {
+        let Some(id) = role.account() else {
+            return Ok(());
+        };
+        let provider = role
+            .provider
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Error::Invalid("pick the provider along with its account".into()))?;
+        self.manager.check_account(owner, provider, id).await
     }
 
     async fn lighter(&self, provider: &str) -> Option<String> {
@@ -560,6 +585,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
                     && session.meta_flag("read_only") == t.read_only
                     && session.meta_flag(OTTO_READS_META_KEY) == t.otto_tools
                     && session.meta_flag(FACT_COLLECTOR_META_KEY) == t.collects
+                    && session.account_id() == t.assignment.account().map(String::as_str)
             }),
             None => None,
         };
@@ -568,6 +594,7 @@ impl FlowAgentExecutor for RuntimeFlowExecutor {
             Some(id) if reuse.is_none() => self.runtime.get(id).await.ok().filter(|session| {
                 of_run(session, &t)
                     && session.provider_slug() == slug
+                    && session.account_id() == t.assignment.account().map(String::as_str)
                     && session.native_thread_id.is_some()
             }),
             _ => None,

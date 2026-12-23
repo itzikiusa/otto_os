@@ -852,6 +852,7 @@ mod tests {
                     provider: Some("claude".into()),
                     model: Some("opus".into()),
                     effort: Some("high".into()),
+                    account_id: None,
                 },
                 ..FlowRoles::default()
             }),

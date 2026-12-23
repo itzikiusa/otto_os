@@ -558,6 +558,7 @@ impl Factory {
             ..StartThreadFlowReq::default()
         };
         otto_flows::factory_hooks::check_start(self.flows(), &start, &config).await?;
+        otto_flows::factory_hooks::check_accounts(self.flows(), &start_as.user, &config).await?;
         if let Some(images) = set.attachments {
             next.extras.attachments = self
                 .keep_files(&item.id, images.unwrap_or_default())

@@ -118,6 +118,24 @@ pub fn check_settings(patch: &serde_json::Value) -> Result<()> {
     crate::plan::fold(&base, &layers).map(|_| ())
 }
 
+/// Refuse an account `owner` may not run under, in a run's settings …
+pub async fn check_accounts(
+    service: &FlowsService,
+    owner: &Id,
+    config: &FlowPresetConfig,
+) -> Result<()> {
+    crate::plan::check_accounts(service, owner, &mut config.clone()).await
+}
+
+/// … or in one role's pick.
+pub async fn check_account(
+    service: &FlowsService,
+    owner: &Id,
+    role: &FlowRoleAssignment,
+) -> Result<()> {
+    service.executor.check_account(owner, role).await
+}
+
 /// The start's own refusals that need no run: its size, and a Moonshot over
 /// several repositories.
 pub async fn check_start(

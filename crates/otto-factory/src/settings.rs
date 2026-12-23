@@ -126,6 +126,9 @@ impl Factory {
             .map(|role| (role.clone(), json!({})))
             .collect();
         hooks::check_settings(&json!({ "roles": names }))?;
+        for role in s.roles.values().flatten() {
+            hooks::check_account(self.flows(), &who.user.id, role).await?;
+        }
         let by = &mut s.flow_by_kind;
         for flow in [
             &mut by.feature,

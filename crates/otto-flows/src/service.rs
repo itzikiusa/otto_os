@@ -456,6 +456,7 @@ impl FlowsService {
                 *role = FlowRoleAssignment::clone(value);
             } else {
                 let value = self.executor.resolve(&workspace, role).await?;
+                self.executor.check_account(&user, &value).await?;
                 resolved.insert(key, value.clone());
                 *role = value;
             }

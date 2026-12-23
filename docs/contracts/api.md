@@ -8948,6 +8948,24 @@ gate commands are relative to it. The daemon rechecks the directory on resume. T
 choices are persisted with the run. On restart, stale queued or running runs
 become paused. Runs already awaiting answers retain their open questions.
 
+A role in `config.roles` (`FlowRoleAssignment`) is `{provider, model, effort,
+account_id?}`; `account_id` names one of the person's own accounts of that
+provider (`/auth/provider-accounts`), none = the default login. A preset, the
+Factory settings, an item and a start that name an account of somebody else, of
+another provider or a deleted one get `400`; a run never falls back to another
+login.
+
+**What agents start from.** The prompts of all agents of a role begin with the
+same bytes, so the provider reads that part from its cache. A fix goes on in the
+conversation that wrote the code, a re-review in that reviewer's own, up to
+150,000 tokens of context (60,000 when the provider's cache has run out);
+beyond that a fresh agent gets a short handover. On Claude and Codex, three or
+more readers of the same code start as copies of one read-only agent that read
+the shared files and judges nothing. A copy keeps its own access, folder and
+login. A reviewer or skeptic never starts from a conversation that wrote or
+found what it judges. A start that a provider refuses is made again, fresh, with
+the whole prompt.
+
 Git write tasks use independent worktrees, including when `max_worktrees`
 is 1. Integration requires the original Git branch and HEAD. Workers start
 from the caller's working tree as it was at dispatch, uncommitted edits

@@ -46,6 +46,7 @@ impl FlowAgentExecutor for Scripted {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
 

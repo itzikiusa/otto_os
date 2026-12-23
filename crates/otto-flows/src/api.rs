@@ -359,6 +359,7 @@ async fn create_preset(
     write_preset(&*ctx, &user, auth.as_deref(), req.workspace_id.as_ref()).await?;
     let service = ctx.flows();
     service.initialize().await?;
+    crate::plan::check_accounts(service, &user.id, &mut req.config.clone()).await?;
     let _write = service.preset_writes.lock().await;
     Ok((
         StatusCode::CREATED,
@@ -397,6 +398,8 @@ async fn update_preset(
         }
         row
     };
+    let mut config = presets::apply_override(&preset.config, req.config.clone())?;
+    crate::plan::check_accounts(service, &user.id, &mut config).await?;
     Ok(Json(
         presets::update(&service.store, preset, &user.id, req).await?,
     ))

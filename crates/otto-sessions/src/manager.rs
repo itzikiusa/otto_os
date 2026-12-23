@@ -1479,38 +1479,6 @@ impl SessionManager {
             .unwrap_or_else(codex_sessions_root)
     }
 
-    async fn resolve_account(
-        &self,
-        owner: &Id,
-        provider: &str,
-        meta: &serde_json::Value,
-    ) -> Result<
-        Option<(
-            otto_core::provider_accounts::ProviderAccount,
-            std::path::PathBuf,
-        )>,
-    > {
-        let Some(value) = meta.get("account_id").filter(|v| !v.is_null()) else {
-            return Ok(None);
-        };
-        let id = value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-            Error::Invalid("account_id must be a nonempty profile ID or null".into())
-        })?;
-        let (repo, root) = self
-            .provider_accounts
-            .as_ref()
-            .ok_or_else(|| Error::Invalid("provider account support is unavailable".into()))?;
-        let account = repo.get(owner, &id.to_owned()).await?;
-        if account.provider != provider {
-            return Err(Error::Invalid(
-                "selected account belongs to a different provider".into(),
-            ));
-        }
-        let home = crate::accounts::account_home(root, &account.id)?;
-        crate::accounts::prepare_home(&home)?;
-        Ok(Some((account, home)))
-    }
-
     /// Submit a message to a live session as if a human typed it and pressed
     /// Enter. Sends the text inside a bracketed-paste pair (so multi-line text
     /// stays intact and interactive TUIs treat it as pasted content rather than
@@ -6065,6 +6033,7 @@ fn missing_cwd_refusal_in(session: &Session, otto_data: &std::path::Path) -> Opt
     ))
 }
 
+mod account;
 #[path = "manager/background_archive.rs"]
 mod background_archive;
 #[path = "manager/child_agents.rs"]

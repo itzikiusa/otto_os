@@ -119,6 +119,7 @@ impl FlowAgentExecutor for MockFlowExecutor {
                     .unwrap_or_else(|| "flagship".into()),
             ),
             effort: assignment.effort.clone(),
+            account_id: assignment.account_id.clone(),
         })
     }
 
@@ -2525,6 +2526,7 @@ impl FlowAgentExecutor for FailingThenRecoveringExecutor {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3134,6 +3136,7 @@ async fn performance_optimization_multi_repo_external_paths_and_wrapped_gate_com
                 provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
                 model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
                 effort: a.effort.clone(),
+                account_id: a.account_id.clone(),
             })
         }
         async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3488,6 +3491,7 @@ async fn self_healing_repairs_prose_overlaps_missing_approved_and_skeptic_omissi
                 provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
                 model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
                 effort: a.effort.clone(),
+                account_id: a.account_id.clone(),
             })
         }
         async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -3830,6 +3834,7 @@ impl FlowAgentExecutor for OutputExecutor {
             provider: Some(a.provider.clone().unwrap_or_else(|| "fake".into())),
             model: Some(a.model.clone().unwrap_or_else(|| "flagship".into())),
             effort: a.effort.clone(),
+            account_id: a.account_id.clone(),
         })
     }
 

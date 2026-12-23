@@ -36,6 +36,8 @@ export interface FlowRoleAssignment {
   provider: string | null;
   model: string | null;
   effort: string | null;
+  /** The person's own subscription account; none = the default login. */
+  account_id?: string | null;
 }
 
 export interface FlowStepSpec {

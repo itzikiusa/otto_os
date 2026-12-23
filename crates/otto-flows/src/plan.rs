@@ -201,6 +201,18 @@ pub(crate) fn picks(config: &mut FlowPresetConfig) -> Vec<&mut FlowRoleAssignmen
     .collect()
 }
 
+/// Refuse an account in `config` that `owner` may not run under.
+pub(crate) async fn check_accounts(
+    service: &FlowsService,
+    owner: &Id,
+    config: &mut FlowPresetConfig,
+) -> Result<()> {
+    for role in picks(config) {
+        service.executor.check_account(owner, role).await?;
+    }
+    Ok(())
+}
+
 /// The lighter model that collects facts when nobody picked one: the one of
 /// `planner`'s provider, when it has one that a run may use.
 pub(crate) async fn collector(
@@ -218,6 +230,7 @@ pub(crate) async fn collector(
         ),
         provider: planner.provider,
         effort: None,
+        account_id: planner.account_id,
     };
     service.executor.resolve(workspace, &light).await.ok()
 }
@@ -316,6 +329,7 @@ mod tests {
             provider: Some("claude".into()),
             model: Some("opus".into()),
             effort: Some("max".into()),
+            account_id: None,
         };
         let fixer = |pick: Value| {
             let layers = Layers {

@@ -10,6 +10,7 @@ struct Sized {
     peak: u64,
     /// A turn that starts as a copy does not come up.
     refuses: bool,
+    mine: &'static str,
 }
 
 impl Sized {
@@ -18,6 +19,7 @@ impl Sized {
             inner: MockFlowExecutor::new(script),
             peak,
             refuses: false,
+            mine: "work",
         }
     }
 
@@ -36,6 +38,15 @@ impl Sized {
 impl FlowAgentExecutor for Sized {
     async fn resolve(&self, ws: &str, a: &FlowRoleAssignment) -> Result<FlowRoleAssignment> {
         self.inner.resolve(ws, a).await
+    }
+
+    async fn check_account(&self, owner: &Id, role: &FlowRoleAssignment) -> Result<()> {
+        match role.account() {
+            Some(id) if id != self.mine || owner != "u" => {
+                Err(Error::Invalid("not one of yours".into()))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn root(&self, run: &ThreadFlowRun) -> Result<Option<Id>> {
@@ -242,6 +253,36 @@ async fn a_conversation_that_grew_too_large_hands_over_what_it_did() {
     assert_eq!(end.tasks[0].status, TaskStatus::Done);
 }
 
+#[tokio::test]
+async fn a_run_uses_only_accounts_of_the_person_who_starts_it() {
+    let executor = Arc::new(Sized::new(6, |_, _| json!({"summary": "done"})));
+    let (svc, _, fs) = setup(executor.clone()).await;
+    let start = |account: Value, user: &str| {
+        let role = json!({"provider": "claude", "account_id": account});
+        let steps = vec![step("summary", StepKind::FinalSummary)];
+        let req = request(fs.path(), steps, json!({"roles": {"summarizer": role}}));
+        svc.start("w".into(), user.into(), req)
+    };
+    for (account, user) in [("someone-elses", "u"), ("work", "another")] {
+        let refused = start(json!(account), user).await.unwrap_err();
+        assert!(
+            refused.public_message().contains("not one of yours"),
+            "{refused}"
+        );
+    }
+    assert!(executor.calls().is_empty());
+    for (account, used) in [
+        (json!("work"), Some("work")),
+        (Value::Null, None),
+        (json!(""), None),
+    ] {
+        let run = start(account, "u").await.unwrap().run.id;
+        until(&svc, &run, RunStatus::Completed).await;
+        let turn = executor.calls().pop().unwrap();
+        assert_eq!(turn.assignment.account().map(String::as_str), used);
+    }
+}
+
 /// A round after which the code is what the lenses already read.
 #[tokio::test]
 async fn code_that_did_not_change_is_not_read_by_the_lenses_again() {
@@ -306,4 +347,53 @@ async fn code_that_did_not_change_is_not_read_by_the_lenses_again() {
         "the finding is judged again"
     );
     assert_eq!(end.findings[0].status, FindingStatus::Reverified);
+}
+
+#[tokio::test]
+async fn a_saved_flow_names_only_accounts_of_the_person_who_saves_it() {
+    use tower::ServiceExt;
+    let executor = Arc::new(Sized::new(6, |_, _| json!({})));
+    let (svc, _, _fs) = setup(executor).await;
+    let router = crate::api_router(ApiCtx::new(svc))
+        .layer(axum::Extension(otto_core::auth::AuthUser(flow_user())));
+    let send = |method: &str, path: String, body: Value| {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let router = router.clone();
+        async move {
+            let res = router.oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    let config = |account: &str| {
+        let mut config = json!(FlowPresetConfig::default());
+        config["roles"]["fixer"] = json!({"provider": "claude", "account_id": account});
+        config["steps"] = json!([step("summary", StepKind::FinalSummary)]);
+        config
+    };
+    let make =
+        |account: &str| json!({"workspace_id": "w", "name": "Mine", "config": config(account)});
+    let path = "/thread-flows/presets".to_string();
+    assert_eq!(send("POST", path.clone(), make("foreign")).await.0, 400);
+    let (status, made) = send("POST", path.clone(), make("work")).await;
+    assert_eq!(status, 201, "{made}");
+    let one = format!("{path}/{}", made["id"].as_str().unwrap());
+    let to = |account: &str| json!({"config": {"roles": {"fixer": {"account_id": account}}}});
+    assert_eq!(send("PUT", one.clone(), to("foreign")).await.0, 400);
+    let (status, kept) = send("PUT", one, to("work")).await;
+    assert_eq!(
+        (status, &kept["config"]["roles"]["fixer"]["account_id"]),
+        (200, &json!("work"))
+    );
 }
