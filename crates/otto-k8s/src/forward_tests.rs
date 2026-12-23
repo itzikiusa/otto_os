@@ -205,6 +205,33 @@ async fn removing_a_cluster_ends_its_forwards_even_while_leased() {
 }
 
 #[tokio::test]
+async fn only_a_change_of_its_own_cluster_disturbs_a_forward_that_opens() {
+    // Another cluster goes away while this one opens, every time it tries.
+    let fake = Fake::new(Pod::Serves, FORWARDS_OK).await;
+    let pool = pool();
+    let orders = target("orders");
+    let opened = pool.lease(&orders, || {
+        pool.end(|t| t.cluster_id == "another");
+        fake.kubectl()
+    });
+    assert!(opened.await.is_ok());
+    assert_eq!(fake.calls().len(), 1);
+
+    // Its own cluster changes once: opened again, with the cluster as it is now.
+    let billing = target("billing");
+    let changed = AtomicBool::new(false);
+    let opened = pool.lease(&billing, || {
+        if !changed.swap(true, Ordering::SeqCst) {
+            pool.end(|t| t.cluster_id == "c1");
+        }
+        fake.kubectl()
+    });
+    assert!(opened.await.is_ok());
+    assert_eq!(fake.calls().len(), 3);
+    assert!(lock(&pool.starting).is_empty());
+}
+
+#[tokio::test]
 async fn a_stopped_pool_opens_nothing() {
     let fake = Fake::new(Pod::Serves, FORWARDS_OK).await;
     let pool = pool();

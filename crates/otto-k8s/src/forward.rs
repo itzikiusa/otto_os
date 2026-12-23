@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -104,9 +104,9 @@ impl Drop for LeasedForward {
 struct Forwards {
     live: Mutex<HashMap<ForwardTarget, Arc<Live>>>,
     opening: KeyedLocks<ForwardTarget>,
-    /// Bumped when forwards are ended on purpose, so one that was still opening
-    /// at that moment is not added afterwards.
-    generation: AtomicU64,
+    /// The targets being opened, and whether their forward was ended on purpose
+    /// meanwhile: it is then not added afterwards. Other targets don't matter.
+    starting: Mutex<HashMap<ForwardTarget, bool>>,
     closed: AtomicBool,
     idle: Duration,
     max: usize,
@@ -119,7 +119,7 @@ impl Forwards {
         Self {
             live: Default::default(),
             opening: KeyedLocks::new(),
-            generation: AtomicU64::new(0),
+            starting: Default::default(),
             closed: AtomicBool::new(false),
             idle,
             max,
@@ -164,10 +164,10 @@ impl Forwards {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(Error::Conflict("Otto is stopping".into()));
             }
-            let seen = self.generation.load(Ordering::SeqCst);
+            let starting = Starting::new(&self.starting, target);
             let live = Arc::new(open(&kubectl().await?, target).await?);
             let mut pool = lock(&self.live);
-            if self.generation.load(Ordering::SeqCst) != seen {
+            if starting.ended() {
                 live.kill();
                 continue;
             }
@@ -190,7 +190,9 @@ impl Forwards {
     /// End every forward `of` picks, leased or not.
     fn end(&self, of: impl Fn(&ForwardTarget) -> bool) {
         let mut pool = lock(&self.live);
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        for (target, ended) in lock(&self.starting).iter_mut() {
+            *ended |= of(target);
+        }
         pool.retain(|target, live| {
             let ends = of(target);
             if ends {
@@ -205,6 +207,30 @@ impl Forwards {
     #[cfg(test)]
     fn len(&self) -> usize {
         lock(&self.live).len()
+    }
+}
+
+/// One target's entry in `Forwards::starting`, gone however the opening ends.
+/// `Forwards::opening` lets only one opening per target run.
+struct Starting<'a> {
+    all: &'a Mutex<HashMap<ForwardTarget, bool>>,
+    target: &'a ForwardTarget,
+}
+
+impl<'a> Starting<'a> {
+    fn new(all: &'a Mutex<HashMap<ForwardTarget, bool>>, target: &'a ForwardTarget) -> Self {
+        lock(all).insert(target.clone(), false);
+        Self { all, target }
+    }
+
+    fn ended(&self) -> bool {
+        lock(self.all).get(self.target).copied().unwrap_or(true)
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        lock(self.all).remove(self.target);
     }
 }
 
