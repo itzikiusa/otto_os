@@ -300,7 +300,10 @@ built or updated.
 3. **Review.** Every route with the file and line it was read from (a click opens
    the IDE there), what came from the spec, the code or the documentation, and
    what **Needs a look**. That includes routes the documentation has and the code
-   does not; they are not added to the collection. Nothing is saved yet.
+   does not; they are not added to the collection. Reading code is never
+   complete: the review and the collection say so, with the number of places that
+   need a look, and name what is known to be missing, such as a library that is not
+   on this computer. Nothing is saved yet.
 4. **Create collection.** Addresses are `{{<repo>_url}}/…` and logins are
    variables of the environment you name or pick. Secret variables are added by
    name only; you type the value in the environment. Example values that look
@@ -460,12 +463,15 @@ tokens and passwords move to the Keychain on save:
 | **Bearer token** | Token | `Authorization: Bearer <token>` |
 | **Basic auth** | Username, Password | `Authorization: Basic base64(user:pass)` |
 | **API key** | Key name, Value, **Send as: a header \| a query parameter** | header or query param |
+| **Signed token (JWT)** | Algorithm (HS256, HS384, HS512, RS256, ES256), Key, **Key is used as** (text, the base64 text of the key, or bytes decoded from base64; HS only), Subject, Valid for (minutes), More claims (a JSON object; a `{{variable}}` stands for one JSON value, or for text inside quotes), Header, Prefix | The daemon signs a new token for every send: `<Header>: <Prefix> <token>` (`Authorization` and `Bearer` unless you change them; an empty prefix sends the bare token). The key stays in the Keychain, and neither the key nor a token is in history, copied code or exports. |
 | **OAuth 2.0** | How to sign in (in the browser / client credentials / username and password / refresh token), Token URL, Client ID/secret, Username/Password, Refresh token, Scope | **Get token** calls `POST …/oauth2/token` server-side; the returned `access_token` is stored on the draft and attached as `Authorization: <token_type> <access_token>`. |
 
-All auth fields accept `{{var}}` substitution.
+All auth fields accept `{{var}}` substitution. The picker starts with your login
+presets (see [Presets](#presets)).
 **Authorization Code + PKCE** adds the browser consent flow described below; the three server-side grants remain available.
 
-**Scripts** *(HTTP only)* — two JS editors:
+**Scripts** *(HTTP only)* — two editors, each with its own language
+(JavaScript, Python, Shell, Go, Java or Rust):
 
 - **Pre-request Script** — runs before sending; can mutate the request
   (`pm.request.method/url/body`, `pm.request.headers.add/upsert/remove/get`) and
@@ -476,7 +482,94 @@ All auth fields accept `{{var}}` substitution.
   set variables for chaining. Supported matchers: `toBe`, `toEqual`/`eql`,
   `toContain`, `toBeTruthy`, `toBeFalsy`, `above`, `below`.
 
-> **Interactive runs execute scripts in a dedicated client-side Worker**;
+Both have `pm.jwt.sign(claims, key, {algorithm, expiresInMinutes, keyEncoding})`
+and `pm.crypto.hmacSha256(text, key, 'hex' | 'base64')`; they return a string at
+once. **Insert example** starts with *Sign a token before sending*. A key that is
+in the Keychain can't be read by a script: use the login type **Signed token
+(JWT)** for it.
+
+#### Languages
+
+JavaScript runs in the app, as described above. Every other language runs as a
+program on this computer, with the tool installed here:
+
+| Language | How it reaches Otto | One call |
+|---|---|---|
+| Python | `from otto import pm` | `pm.request.headers.upsert("X-Id", "42")` |
+| Shell (bash, or zsh with a `#!` line) | functions | `pm_header_set X-Id 42` |
+| Go | `import "otto/pm"`, a `main` function | `pm.Request.Headers.Upsert("X-Id", "42")` |
+| Java | class `Pm`, a class with `main` | `Pm.request.headers.upsert("X-Id", "42");` |
+| Rust | `mod pm;`, a `main` function | `pm::request::headers::upsert("X-Id", "42");` |
+
+- **Insert example** has the same five examples in every language. What a script
+  prints goes to the log under **Tests**.
+- A script has its standard library only; nothing is downloaded. It has no network
+  and can't read your files, runs for up to 10 seconds, and ends with the send.
+- **Not installed** beside a language means that its tool is missing. The line below
+  the picker says what to install. Otto never takes another version silently.
+- **Go, Java and Rust are compiled** when you save, and otherwise with the first
+  send. Beside the language stands *Compiling…*, *Ready* or *Doesn't compile*.
+  Saving always works; a send stops with the error. A send that comes while a script
+  compiles waits for it. The programs are kept for the next time and count under
+  **Settings → Storage → Caches**; a new version of the tool compiles them again.
+- An error names the line of your own script; **Line 3** goes there.
+- A **shell** script fails when its last command fails, as everywhere. Start it with
+  `set -e` to stop at the first command that does. `pm_var_get`, `pm_header_get` and
+  `pm_response_json` return 1 when there is nothing. The tools are those in `/usr/bin`
+  and `/bin`.
+- Python, Go, Java and Rust scripts can't start other programs. macOS has no rule that
+  hides the command lines of your running programs from a script.
+- **Which tool.** One you added in the IDE under **SDKs, toolchains & debuggers**, else
+  the one your terminal finds, else one the IDE installed. At least Python 3.8, Go 1.21,
+  Java 11 (a JDK) or Rust 1.65; Rust also needs Apple's command line tools.
+- **The question before a new script.** A script you didn't write here (from an
+  import, a repository, an agent or somebody else) is shown once before it runs.
+  Otto remembers your answer for exactly that text. An automation that runs alone
+  stops with that reason instead, and an agent can't answer it.
+- Who may run them: people who may open a session in the workspace.
+- A preset keeps its language. **Make a copy** joins two scripts only when both are
+  JavaScript; empty the request's own script first otherwise.
+- Git sync keeps the language. Postman runs only JavaScript, so in its place there
+  is a note, and Otto says after the push which scripts that concerns.
+
+### Presets
+
+A **preset** is a login, a group of headers or a script saved under a name. Many
+requests use the same one; change it once and all of them send the new version.
+
+- **Save as preset…** is beside a filled-in login (Auth), your headers (Headers)
+  and each script (Scripts). The request uses the preset from then on; save the
+  request to keep that. The Content-Type of the body stays with the request.
+- **Use a preset** adds one to another request. A request has one login preset,
+  and any number of headers and script presets in the order you put them.
+- **Order.** Headers presets come first, in their order, then the request's own
+  headers; a later header with the same name (upper or lower case) replaces the
+  earlier one. Script presets run first, each on its own, then the request's own
+  script. Before sending, one that fails stops the send and is named. A login
+  preset replaces the request's own login.
+- **Edit** changes it for every request that uses it; the dialog lists them.
+  **Make a copy** makes it the request's own: it sends the same, and later
+  changes don't reach it.
+- **⋯ → Presets…** lists all of them with who uses them, to edit, rename or
+  delete. Deleting one that is in use names the requests and first gives each its
+  own copy.
+- **On a collection.** ⋯ of a collection or folder → **Use a preset…** puts one on
+  every request in it, folders included, and says which requests were left as they
+  were and why. A request that has another login keeps it unless you tick to
+  replace it.
+- **Needs a key.** An agent can make a login preset without knowing its key. Enter
+  the key once, in **Presets** or where a request uses it. Until then the send
+  stops with one sentence. *Agent* beside a name says that an agent made or last changed it.
+- **Hosts.** The secret of a login preset goes only to hosts a person let it go to;
+  a new one asks first.
+- **Gone.** If a preset a request uses no longer exists, the send stops and says
+  so. It is never sent without the login.
+- The same presets count in every way of sending: Send, automations, agents,
+  SSE and WebSocket (headers and login), gRPC and messages (headers only), copied
+  code. An export has the headers and scripts written into the request, and the
+  login as its type without the secret.
+
+> **Interactive runs execute JavaScript in a dedicated client-side Worker**;
 > **automation runs execute them in the daemon** (a `boa`-based engine exposing
 > the same `pm` API). Interactive scripts have a 5-second elapsed deadline;
 > Cancel, closing their tab, workspace changes and replacement sends terminate
@@ -505,8 +598,9 @@ All auth fields accept `{{var}}` substitution.
 > Failed/canceled scripts do not publish partial variables, and a failed
 > pre-request script does not send HTTP. Neither runtime is a security sandbox.
 > Scripts
-> **persist with the saved request** (in `extras.scripts`) and round-trip to
-> Postman `prerequest`/`test` events on git sync.
+> **persist with the saved request** (in `extras.scripts`, with `pre_lang` / `post_lang` for
+> other languages than JavaScript) and round-trip to Postman `prerequest`/`test`
+> events on git sync.
 
 **Docs** — free-form **Markdown** notes for the request, with a rendered
 preview. Saved with the request (`extras.docs_md`) and exported as the OpenAPI
@@ -1029,7 +1123,8 @@ ApiResponse     { status, status_text, headers[], body, body_base64,
   with git as Postman files.
 - Parameterize with **environments** + `{{var}}` + dynamic `{{$guid}}` etc.;
   set **session/runtime variables** by hand or from scripts.
-- Run **pre-request / post-response JS scripts** (Postman-ish `pm` API) for
+- Run **pre-request / post-response scripts** (Postman-ish `pm` API; JavaScript,
+  Python, Shell, Go, Java, Rust) for
   request mutation, variable chaining, and tests/assertions.
 - Chain saved requests into **automations** with assertions + JSONPath extraction.
 - Read responses with pretty/raw view, JSONPath filtering, image preview, header
@@ -1115,9 +1210,10 @@ you can't point the workbench at the daemon — or any other localhost service.)
 
 The API client uses the macOS **Keychain** (via `otto-keychain`), like the rest
 of Otto. Secret auth members — bearer tokens, basic-auth passwords, API-key
-values, OAuth client secrets / refresh tokens / passwords / access tokens — are
-moved to the Keychain on save (`otto.api.request.<id>`, one blob per request)
-and the DB row keeps only a `{"$secret": …}` marker. Environment variables
+values, OAuth client secrets / refresh tokens / passwords / access tokens, the
+key of a signed token — are
+moved to the Keychain on save (`otto.api.request.<id>`, one blob per request;
+`otto.api.saved.<id>` for a login preset, with the hosts a person let it go to) and the DB row keeps only a `{"$secret": …}` marker. Environment variables
 marked **secret** (lock toggle) live in `otto.api.env.<id>`; the row's
 `variables` never holds their values and GET never returns them. Markers
 resolve **in-memory at execute time only** — exports (git sync, OpenAPI,
@@ -1159,9 +1255,19 @@ sensitive data your endpoints returned; clear history when appropriate.
   longer carries it there. A binding with no recorded host yet (saved before
   this release) keeps following the selected environment for agents too, until
   a person's next send records one.
+- **A Keychain variable inside a login follows the variable's own rule too.** With
+  `{{API_TOKEN}}` as the token of a request, the value goes only to hosts of
+  requests a person saved, wherever the request itself was saved to. Another host
+  asks a person once per login, or every time while an agent was the last to
+  change the request; an agent is refused.
+- **A login preset has a list of hosts**, not one: many requests use it. A new
+  login preset has none. The first send to a host asks the person, and their yes
+  adds it; an agent, a workflow or an automation can only use hosts already on the
+  list. An agent may rename a login preset or give it a new key, but not change
+  its other settings while it keeps a key it can't read.
 - **Redirects never carry a credential to another host.** A request with an
   API-key header, or one using a Keychain environment variable (which may sit
-  in any header or body), stops at a redirect to a different host (an
+  in any header, in the body or in the login), stops at a redirect to a different host (an
   `http`→`https` upgrade on the same host is still followed): the 3xx comes back
   as the response, and the Trace says *redirect to another host (…) not
   followed because this request carries credentials*. `Authorization` and
@@ -1192,7 +1298,7 @@ counts as Editor). The Viewer/Editor split matches the contract; see
 
 ## 12. Agents (MCP tools)
 
-Otto exposes the saved-request workflow to its own sessions as six inward tools,
+Otto exposes the saved-request workflow to its own sessions as nine inward tools,
 with matching `otto.api_*` tools on the governed outward MCP server:
 
 | Inward tool | Purpose |
@@ -1203,6 +1309,9 @@ with matching `otto.api_*` tools on the governed outward MCP server:
 | `otto_api_execute` | Execute one saved request; unsafe methods and new hosts use explicit confirm flags. |
 | `otto_api_upsert_request` | Create or update a saved request (approval-gated; refuses to move a request that carries stored credentials to another host). |
 | `otto_api_run_automation` | Run a saved automation and return its step report. |
+| `otto_api_list_presets` | The presets with their kind and how many requests use them; one of them whole, without its key. |
+| `otto_api_save_preset` | Make a preset, or change one: what is left out keeps its value (approval-gated). |
+| `otto_api_use_preset` | Put a preset on requests, or on a whole collection with its folders; says which requests were skipped and why (approval-gated). |
 
 For example, *“call the login request against staging and show me the token
 expiry”* becomes `otto_api_list {q:"login"}`, followed by `otto_api_execute`
@@ -1211,13 +1320,23 @@ as `jwt_claims.…exp_iso`, never the token. Each call appears in the session's
 Activity trail; the durable History row gets an `agent` chip, participates in
 the **Agent runs** filter, and arrives live through `api_history_appended`.
 
+**Presets without handwork.** *“All requests in Orders need our internal token in
+`x-internal-token`”* becomes `otto_api_save_preset` with a **Signed token (JWT)**
+login and `otto_api_use_preset {preset, collection_id:"Orders"}`. The agent needs
+no key: it names an environment variable (`{{JWT_KEY}}`, also one kept in the
+Keychain) or leaves the key empty, and the preset then says **Needs a key** until
+a person enters it. A key an agent does pass goes to the Keychain and is shown as
+`•••` in the approval, the audit log and the activity list. `presets` on
+`otto_api_upsert_request` sets the presets of one request. Deleting a preset stays
+with the person.
+
 Execution is saved-requests-only: agents cannot provide an ad-hoc URL, and
 override values containing `{{` are rejected. Secrets resolve server-side and
 are scrubbed from every result, with names only in `resolved.secrets_used`.
 Confirm flags are agent-side speed bumps; `api_execute`,
-`api_upsert_request` and `api_run_automation` are DANGEROUS and
-human-approval-gated on both surfaces — the in-session tools
-(`otto_api_execute`, `otto_api_upsert_request`, `otto_api_run_automation`) go
+`api_upsert_request`, `api_run_automation`, `api_save_preset` and
+`api_use_preset` are DANGEROUS and human-approval-gated on both surfaces — the
+in-session tools (`otto_api_execute`, `otto_api_upsert_request`, …) go
 through the same governed invoke as the outward `otto.api_*` tools. Because a session still holds the owner's API token, the
 daemon applies these protections even when the route is called with raw curl.
 
@@ -1244,7 +1363,8 @@ scripts it did not intend to change.
 | *It isn't known whether the message arrived* | The connection broke after the message was handed over. Check the consumer or the queue before sending again. |
 | *needs_confirm=production* or a 403 for an agent's message | Only a person can confirm a message to production, from the API page. |
 | `needs_confirm=new_host` naming *its bound host* | A stored secret would go to a host other than the one it is bound to (an agent may have edited the request's url). Send it yourself and confirm, or put the url back. |
-| *the pre-request script computes with secret '…'* | Daemon-side scripts see `{{NAME}}` placeholders, not secret values; put `{{NAME}}` in the request itself (signing with a stored secret is not supported). |
+| *the pre-request script computes with secret '…'* | Daemon-side scripts see `{{NAME}}` placeholders, not secret values; put `{{NAME}}` in the request itself. To sign a token with a stored key, use the login type **Signed token (JWT)**. |
+| *The preset “…” needs a key* | Its login was made without the key. Enter it in **Auth** or in **⋯ → Presets…**; an agent can't do that for you. |
 | `blocked url scheme: …` / `url has no host` | Only `http(s)/ws(s)/grpc(s)` with a host are allowed. No `file:`/`data:`. |
 | `request timed out after 60s` | Default timeout. Raise it in **Settings → Request timeout** (ms). |
 | TLS / certificate errors | Turn off **Settings → Verify TLS certificate** for that request to accept self-signed/invalid certs. gRPC has no such toggle; it trusts the macOS trust store (an internal / corporate CA you installed) plus the bundled Mozilla roots, like REST. |
@@ -1288,6 +1408,7 @@ scripts it did not intend to change.
 | API from a repository | `crates/otto-apirepo` (jobs, review, update, gaps, trying), `crates/otto-apispec` (the reader), `ui/src/modules/api/repo/` |
 | REST execute engine | `crates/otto-apiclient/src/engine/` — environment + Keychain resolution (`env.rs`), secret ↔ host binding (`binding.rs`), cookie jars and clients (`client.rs`), SSH/SOCKS tunnels (`tunnel.rs`), send (`send.rs`, `auth.rs`, `multipart.rs`), history + retention (`history.rs`), ad-hoc and saved execute (`execute.rs`), automation steps (`steps.rs`); everything it needs from the daemon goes through the `ApiClientCtx` trait (`mod.rs`) |
 | Request / environment secrets | `crates/otto-apiclient/src/secrets.rs` (Keychain blobs, `$secret` markers, scrubbing) |
+| Scripts in other languages | `crates/otto-apiclient/src/script_run/` — run and limits (`process.rs`), what a script asks of Otto (`pm.rs`, libraries in `lib/`), layout and errors per language (`langs.rs`), tools (`tools.rs`, found by `crates/otto-ide/src/script_tools.rs`), compiled programs in `<data>/api-client-scripts` (`cache.rs`), approval (`rights.rs`, table `api_script_approvals`), routes (`http.rs`); the sandbox is `SandboxPolicy::for_script` in `otto-sandbox` |
 | Engines (gRPC, automation scripts) | `crates/otto-apiclient/src/grpc.rs` (tonic/protox/prost-reflect), `crates/otto-apiclient/src/scripts.rs` (boa_engine `pm` runtime) — `routes/grpc.rs` is the thin auth wrapper |
 | SSRF guard | `crates/otto-netguard/src/lib.rs` |
 | Domain / contract DTOs | `crates/otto-core/src/domain.rs`, `crates/otto-core/src/api.rs`, `docs/contracts/api.md` |

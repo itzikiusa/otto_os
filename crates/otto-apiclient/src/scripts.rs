@@ -23,7 +23,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use boa_engine::{Context, Source};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use boa_engine::{js_string, Context, JsResult, JsString, JsValue, NativeFunction, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,7 +42,7 @@ pub struct ScriptRequest {
 }
 
 /// Response view handed to a post-response script.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptResponse {
     pub code: u16,
     pub status: String,
@@ -66,6 +68,8 @@ pub struct ScriptTest {
 pub struct ScriptOutcome {
     pub logs: Vec<String>,
     pub error: Option<String>,
+    /// The line of the script's own text `error` is about, when known.
+    pub error_line: Option<u32>,
     pub tests: Vec<ScriptTest>,
     pub vars: BTreeMap<String, String>,
     pub request: Option<ScriptRequest>,
@@ -283,6 +287,69 @@ const pm = {
 };
 "#;
 
+/// `pm.jwt` and `pm.crypto`, as `ui/src/lib/api/scriptCrypto.ts` has them (same
+/// answers and same errors: `scriptCryptoVectors.json`). The hashing is
+/// [`hmac_native`].
+const SIGNING: &str = r#"
+const __key = (key, fn) => {
+  if (typeof key !== 'string' || !key || /^\s*\{\{[^{}]*\}\}\s*$/.test(key)) {
+    throw new TypeError(fn + ' has no key to sign with. A script never sees a key from the Keychain: use the login type "Signed token (JWT)" instead.');
+  }
+  return key;
+};
+Object.assign(pm, {
+  jwt: {
+    sign: (claims, key, options) => {
+      if (typeof claims !== 'object' || claims === null || Array.isArray(claims)) throw new TypeError('pm.jwt.sign: the claims are an object, for example { sub: "me" }.');
+      const text = __key(key, 'pm.jwt.sign');
+      const { algorithm = 'HS256', expiresInMinutes: minutes, keyEncoding = 'text' } = options ?? {};
+      if (!['HS256', 'HS384', 'HS512'].includes(algorithm)) throw new TypeError('pm.jwt.sign supports HS256, HS384 and HS512. For RS256 and ES256 use the login type "Signed token (JWT)".');
+      if (minutes !== undefined && !(typeof minutes === 'number' && Number.isFinite(minutes) && minutes > 0)) throw new TypeError('pm.jwt.sign: expiresInMinutes is a number above 0.');
+      if (!['text', 'base64', 'base64-decoded'].includes(keyEncoding)) throw new TypeError("pm.jwt.sign: keyEncoding is 'text', 'base64' or 'base64-decoded'.");
+      const body = minutes === undefined ? claims : { ...claims, exp: Math.floor(Date.now() / 1000) + Math.round(minutes * 60) };
+      const token = __hmac('jwt', JSON.stringify(body), text, algorithm, keyEncoding);
+      if (token === null) throw new TypeError('pm.jwt.sign: the key is not base64.');
+      return token;
+    },
+  },
+  crypto: {
+    hmacSha256: (text, key, encoding = 'hex') => {
+      const secret = __key(key, 'pm.crypto.hmacSha256');
+      if (encoding !== 'hex' && encoding !== 'base64') throw new TypeError("pm.crypto.hmacSha256 answers in 'hex' or 'base64'.");
+      return __hmac(encoding, String(text), secret, 'HS256', 'text');
+    },
+  },
+});
+"#;
+
+/// `__hmac(form, text, key, algorithm, keyEncoding)` of [`SIGNING`]: the signed
+/// token over the payload `text` (`form` `jwt`), or its digest as `hex` or
+/// `base64`. `null`: the key is not the base64 it should be.
+fn hmac_native(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let mut texts = Vec::with_capacity(5);
+    for at in 0..5 {
+        let arg = args.get(at).cloned().unwrap_or_default();
+        texts.push(arg.to_string(context)?.to_std_string_lossy());
+    }
+    let [form, text, key, algorithm, encoding] = texts.as_slice() else {
+        return Ok(JsValue::null());
+    };
+    let Some(key) = crate::jwt::hmac_key(key, encoding) else {
+        return Ok(JsValue::null());
+    };
+    let input = match form.as_str() {
+        "jwt" => crate::jwt::signing_input(algorithm, text),
+        _ => text.clone(),
+    };
+    let digest = crate::jwt::hmac_sign(algorithm, &key, input.as_bytes()).unwrap_or_default();
+    let out = match form.as_str() {
+        "jwt" => format!("{input}.{}", URL_SAFE_NO_PAD.encode(digest)),
+        "base64" => STANDARD.encode(digest),
+        _ => hex::encode(digest),
+    };
+    Ok(JsString::from(out).into())
+}
+
 /// Wrap user code so an uncaught throw is captured, then serialize the whole
 /// outcome as the eval result.
 fn epilogue(kind: &str) -> String {
@@ -300,7 +367,7 @@ JSON.stringify({{ logs: __logs, tests: __tests, vars: __vars, error: __err, req:
 fn run(kind: &str, user_code: &str, ctx_json: &Value) -> ScriptOutcome {
     let pm_def = if kind == "pre" { PRE_PM } else { POST_PM };
     let src = format!(
-        "const __ctx = {ctx};\n{prelude}\n{pm}\nconst __user = function(pm, console) {{\n{code}\n}};\n{epi}",
+        "const __ctx = {ctx};\n{prelude}\n{pm}\n{SIGNING}\nconst __user = function(pm, console) {{\n{code}\n}};\n{epi}",
         ctx = ctx_json,
         prelude = PRELUDE,
         pm = pm_def,
@@ -314,6 +381,13 @@ fn run(kind: &str, user_code: &str, ctx_json: &Value) -> ScriptOutcome {
         .runtime_limits_mut()
         .set_loop_iteration_limit(1_000_000);
     context.runtime_limits_mut().set_recursion_limit(512);
+    let hmac = NativeFunction::from_fn_ptr(hmac_native);
+    if let Err(e) = context.register_global_callable(js_string!("__hmac"), 5, hmac) {
+        return ScriptOutcome {
+            error: Some(format!("{e}")),
+            ..Default::default()
+        };
+    }
 
     match context.eval(Source::from_bytes(src.as_bytes())) {
         Ok(v) => {
@@ -325,6 +399,7 @@ fn run(kind: &str, user_code: &str, ctx_json: &Value) -> ScriptOutcome {
                 Ok(o) => ScriptOutcome {
                     logs: o.logs,
                     error: o.error,
+                    error_line: None,
                     tests: o.tests,
                     vars: o.vars,
                     request: o.req,
@@ -399,7 +474,7 @@ const CHILD_CPU_SECS: u64 = SCRIPT_TIMEOUT.as_secs() + 5;
 pub const CHILD_EXIT_OOM: i32 = 86;
 
 static SCRIPT_HOST: OnceLock<PathBuf> = OnceLock::new();
-static SCRIPT_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SCRIPTS);
+pub(crate) static SCRIPT_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SCRIPTS);
 
 /// Register the executable that runs scripts out of process (`ottod` itself,
 /// dispatching [`CHILD_ARG`] to [`child_main`]). First call wins.
@@ -636,6 +711,68 @@ pub async fn run_post_response_isolated(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The page's engine is held to the same examples.
+    #[test]
+    fn scripts_sign_the_shared_examples() {
+        const EXAMPLES: &str = include_str!("../../../ui/src/lib/api/scriptCryptoVectors.json");
+        let all: serde_json::Value = serde_json::from_str(EXAMPLES).unwrap();
+        let clock = format!("Date.now = () => {} * 1000;", all["now_unix"]);
+        // As text, so that the claims keep their order.
+        let run = |code: String| {
+            let request = ScriptRequest {
+                method: "GET".into(),
+                url: "https://api.test".into(),
+                headers: json!([]),
+                body: String::new(),
+            };
+            let code = format!("{clock} const all = {EXAMPLES}; pm.variables.set('out', {code});");
+            let out = run_pre_request(&code, &request, &BTreeMap::new());
+            (out.vars.get("out").cloned().unwrap_or_default(), out.error)
+        };
+        for (at, example) in all["jwt"].as_array().unwrap().iter().enumerate() {
+            let e = format!("all.jwt[{at}]");
+            let (token, error) = run(format!("pm.jwt.sign({e}.claims, {e}.key, {e}.options)"));
+            assert_eq!(
+                json!(token),
+                example["token"],
+                "{} {error:?}",
+                example["name"]
+            );
+        }
+        for (at, example) in all["hmac_sha256"].as_array().unwrap().iter().enumerate() {
+            let e = format!("all.hmac_sha256[{at}]");
+            let (digest, error) = run(format!(
+                "pm.crypto.hmacSha256({e}.text, {e}.key, {e}.encoding)"
+            ));
+            assert_eq!(json!(digest), example["digest"], "{error:?}");
+        }
+        for (code, text) in [
+            ("pm.jwt.sign({}, '')", "has no key to sign with"),
+            ("pm.jwt.sign({}, '{{KEY}}')", "has no key to sign with"),
+            ("pm.jwt.sign('x', 'k')", "the claims are an object"),
+            (
+                "pm.jwt.sign({}, 'k', {algorithm: 'RS256'})",
+                "supports HS256, HS384 and HS512",
+            ),
+            (
+                "pm.jwt.sign({}, 'k', {expiresInMinutes: 0})",
+                "a number above 0",
+            ),
+            (
+                "pm.jwt.sign({}, '!!', {keyEncoding: 'base64-decoded'})",
+                "the key is not base64",
+            ),
+            (
+                "pm.jwt.sign({}, 'k', {keyEncoding: 'hex'})",
+                "keyEncoding is",
+            ),
+            ("pm.crypto.hmacSha256('a', 'k', 'raw')", "'hex' or 'base64'"),
+        ] {
+            let error = run(code.into()).1.unwrap_or_default();
+            assert!(error.contains(text), "{code}: {error}");
+        }
+    }
 
     fn job() -> ChildJob {
         ChildJob {

@@ -8,6 +8,11 @@ pub(super) fn keywords(key: &str) -> &'static str {
         "api_get_request" => "saved endpoint http body payload detail",
         "api_history" => "recent calls requests http client sent logs last hit endpoint rest",
         "api_list" => "saved request http collection client",
+        "api_list_presets" => "shared login jwt token header group script reuse saved",
+        "api_save_preset" => {
+            "make shared login jwt signed token bearer header group script reuse internal"
+        }
+        "api_use_preset" => "apply attach put login headers script every request collection",
         "api_run_automation" => "client sequence collection tests suite chain trigger start test batch launch",
         "api_upsert_request" => "save create update persist call edited collection",
         "argocd_action" => "sync refresh rollback",

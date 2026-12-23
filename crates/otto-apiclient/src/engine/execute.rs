@@ -120,6 +120,7 @@ pub async fn run_saved_within(
         resolve_environment(ctx, &repo, wid, req.environment_id.as_ref()),
     )?;
     ensure_in_workspace(&repo, &request.workspace_id, wid)?;
+    let request = with_saved_parts(&repo, wid, request).await?;
     let extras = request.extras.clone().unwrap_or(Value::Null);
     let transport = extras
         .get("transport")
@@ -147,6 +148,7 @@ pub async fn run_saved_within(
     }
 
     let mut exec = request_to_execute(&request);
+    put_saved_login(&repo, wid, &mut exec, is_agent_caller(headers, auth)).await?;
     apply_extras_settings(&extras, &mut exec);
     choose_route(
         &mut exec,
@@ -176,43 +178,22 @@ pub async fn run_saved_within(
         .as_ref()
         .map(|env| env.secret_keys.clone())
         .unwrap_or_default();
-    // Scripts see `{{KEY}}` placeholders, never Keychain values (they are
-    // substituted at send, after the binding check below).
-    let script_secrets = ScriptSecrets::new(&vars, &env_blob, &secret_keys);
-
-    // Pre-request script: same mutable request + variables surface as automation steps.
-    let pre_code = extras
-        .pointer("/scripts/pre")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !pre_code.trim().is_empty() {
-        let script_req = ScriptRequest {
-            method: exec.method.clone(),
-            url: exec.url.clone(),
-            headers: exec.headers.clone(),
-            body: exec.body.clone(),
-        };
-        let svars = script_secrets.script_vars(&vars);
-        let mut out = api_scripts::run_pre_request_isolated(pre_code, &script_req, &svars).await;
-        if let Some(error) = out.error.take() {
-            let error =
-                api_secrets::scrub_str(&error, &env_blob.values().cloned().collect::<Vec<_>>());
-            return Err(EngineError::Invalid(format!(
-                "pre-request script failed: {error}"
-            )));
-        }
-        script_secrets
-            .check_pre(pre_code, &script_req, &out)
-            .map_err(EngineError::Invalid)?;
-        script_secrets.restore(&mut out.vars);
-        if let Some(mutated) = out.request {
-            exec.method = mutated.method;
-            exec.url = mutated.url;
-            exec.headers = mutated.headers;
-            exec.body = mutated.body;
-        }
-        merge_string_vars(&mut vars, &out.vars);
-    }
+    // Scripts before sending: same mutable request + variables surface as
+    // automation steps.
+    let runner = ScriptRunner::new(ctx, wid, &user.id);
+    run_pre_scripts(
+        &runner,
+        &scripts_of(&extras, "pre"),
+        &mut exec,
+        &mut vars,
+        &env_blob,
+        &secret_keys,
+    )
+    .await
+    .map_err(|error| {
+        let values = env_blob.values().cloned().collect::<Vec<_>>();
+        EngineError::Invalid(api_secrets::scrub_str(&error, &values))
+    })?;
 
     if let Some(gql_vars) = graphql_vars {
         exec.body = json!({"query": exec.body, "variables": gql_vars}).to_string();
@@ -283,18 +264,10 @@ pub async fn run_saved_within(
         .await;
     }
 
-    exec =
-        resolve_exec_auth_with_prefetched(&repo, ctx.secrets(), wid, &exec, &checked.marker_owners)
-            .await
-            .map_err(EngineError::Invalid)?;
-    let (secret_names, secret_values) = collect_secrets(
-        &env_blob,
-        environment
-            .as_ref()
-            .map(|env| env.secret_keys.as_slice())
-            .unwrap_or(&[]),
-        &exec.auth,
-    );
+    exec = resolve_exec_auth_with_prefetched(&repo, wid, &exec, &checked.marker_owners)
+        .await
+        .map_err(EngineError::Invalid)?;
+    let (secret_names, mut secret_values) = collect_secrets(&env_blob, &secret_keys, &exec.auth);
     let resolved_url = api_secrets::scrub_str(&substitute(&exec.url, &vars), &secret_values);
     let mut request_snapshot = json!({
         "request_id": request.id,
@@ -310,6 +283,8 @@ pub async fn run_saved_within(
         "ssh_connection_id": exec.ssh_connection_id,
         "k8s_route": exec.k8s_route,
     });
+    note_saved_login(&mut request_snapshot, &exec);
+    secret_values.extend(sign_login(&mut exec, &vars).map_err(EngineError::Invalid)?);
     let (source, session_id) = caller_source(headers);
     let (route, allow_local) = tokio::join!(
         open_route(ctx, &exec, &vars, &user.id, !agent),
@@ -383,47 +358,22 @@ pub async fn run_saved_within(
 
     let mut warnings = Vec::new();
     let mut tests = Vec::new();
-    let post_code = extras
-        .pointer("/scripts/post")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !post_code.trim().is_empty() {
-        let mut response_headers = BTreeMap::new();
-        if let Some(headers) = response.headers.as_array() {
-            for header in headers {
-                let key = header.get("key").and_then(Value::as_str).unwrap_or("");
-                let value = header.get("value").and_then(Value::as_str).unwrap_or("");
-                if !key.is_empty() {
-                    response_headers.insert(key.to_ascii_lowercase(), value.to_string());
-                }
-            }
-        }
-        let script_response = ScriptResponse {
-            code: response.status,
-            status: response.status_text.clone(),
-            response_time: response.duration_ms,
-            headers: response_headers,
-            body_text: response.body.clone(),
-        };
-        let script_secrets = ScriptSecrets::new(&vars, &env_blob, &secret_keys);
-        let mut out = api_scripts::run_post_response_isolated(
-            post_code,
-            &script_response,
-            &script_secrets.script_vars(&vars),
-        )
-        .await;
-        if out.error.is_none() {
-            script_secrets.restore(&mut out.vars);
-            merge_string_vars(&mut vars, &out.vars);
-        }
+    let scripts = scripts_of(&extras, "post");
+    let done = run_post_scripts(
+        &runner,
+        &scripts,
+        &response,
+        &mut vars,
+        &env_blob,
+        &secret_keys,
+    );
+    for done in done.await {
+        warnings.extend(done.failure("post-response script failed"));
         tests.extend(
-            out.tests
+            done.tests
                 .into_iter()
                 .map(|test| json!({"desc": test.name, "passed": test.passed})),
         );
-        if let Some(error) = out.error {
-            warnings.push(format!("post-response script failed: {error}"));
-        }
     }
 
     api_secrets::scrub_secrets(&mut response, &secret_values);
@@ -500,7 +450,7 @@ pub async fn run_saved_within(
 /// rows masked by name, and url/body scrubbed against `secret_values` — the
 /// same treatment the saved-request snapshot in [`run_saved`] applies.
 pub(crate) fn adhoc_request_snapshot(req: &ExecuteApiReq, secret_values: &[String]) -> Value {
-    json!({
+    let mut snapshot = json!({
         "method": req.method,
         "url": api_secrets::scrub_str(&req.url, secret_values),
         "headers": api_secrets::mask_kv_rows(&req.headers),
@@ -511,7 +461,17 @@ pub(crate) fn adhoc_request_snapshot(req: &ExecuteApiReq, secret_values: &[Strin
         "environment_id": req.environment_id,
         "ssh_connection_id": req.ssh_connection_id,
         "k8s_route": req.k8s_route,
-    })
+    });
+    note_saved_login(&mut snapshot, req);
+    snapshot
+}
+
+/// Note in a history snapshot which saved login the send used, so opening it
+/// again uses that login and not its redacted fields.
+fn note_saved_login(snapshot: &mut Value, req: &ExecuteApiReq) {
+    if let (Some(id), Some(snapshot)) = (&req.saved_auth, snapshot.as_object_mut()) {
+        snapshot.insert("saved_auth".into(), json!(id));
+    }
 }
 
 pub async fn execute_service(
@@ -524,6 +484,7 @@ pub async fn execute_service(
 ) -> EngineResult<ApiResponse> {
     ctx.require_editor(user, wid).await?;
     let repo = ctx.repo_for(&user.id).await?;
+    put_saved_login(&repo, wid, &mut req, is_agent_caller(headers, auth)).await?;
 
     // Resolve the environment variable map (Keychain-backed secrets included),
     // then layer runtime overrides (from post-response scripts / chaining).
@@ -620,22 +581,18 @@ pub async fn execute_service(
 
     // Resolve `$secret` auth markers in-memory, immediately before send. The
     // referenced request must live in this workspace.
-    let mut exec_req = match resolve_exec_auth_with_prefetched(
-        &repo,
-        ctx.secrets(),
-        wid,
-        &req,
-        &checked.marker_owners,
-    )
-    .await
-    {
-        Ok(r) => {
+    let resolved = resolve_exec_auth_with_prefetched(&repo, wid, &req, &checked.marker_owners)
+        .await
+        .and_then(|mut r| {
             // Resolved `$secret` auth members are secret values too: scrub
             // them from the stored url/body as the saved-request path does.
-            let (_, resolved) = collect_secrets(&env_blob, secret_keys, &r.auth);
-            request_snapshot = adhoc_request_snapshot(&req, &resolved);
-            r
-        }
+            let (_, mut values) = collect_secrets(&env_blob, secret_keys, &r.auth);
+            request_snapshot = adhoc_request_snapshot(&req, &values);
+            values.extend(sign_login(&mut r, &vars)?);
+            Ok((r, values))
+        });
+    let (mut exec_req, secret_values) = match resolved {
+        Ok(ready) => ready,
         Err(msg) => {
             let secret_values: Vec<String> = env_blob.values().cloned().collect();
             record_history(
@@ -699,14 +656,6 @@ pub async fn execute_service(
     };
     match send {
         Ok((mut resp, raw)) => {
-            let (_, secret_values) = collect_secrets(
-                &env_blob,
-                environment
-                    .as_ref()
-                    .map(|env| env.secret_keys.as_slice())
-                    .unwrap_or(&[]),
-                &exec_req.auth,
-            );
             // Truncate to HISTORY_BODY_MAX (64 KB) BEFORE to_value + scrubbing
             // so we neither serialize nor scrub up to 512 KB for history.
             let stored_resp = history_response_value(&mut resp, &secret_values, true);
@@ -745,14 +694,6 @@ pub async fn execute_service(
             Ok(resp)
         }
         Err(err) => {
-            let (_, secret_values) = collect_secrets(
-                &env_blob,
-                environment
-                    .as_ref()
-                    .map(|env| env.secret_keys.as_slice())
-                    .unwrap_or(&[]),
-                &exec_req.auth,
-            );
             let err = api_secrets::scrub_str(&err, &secret_values);
             // Record the failure too, then surface as a 502.
             record_history(

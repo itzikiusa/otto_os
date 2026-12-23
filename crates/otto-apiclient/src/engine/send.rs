@@ -23,6 +23,9 @@ pub async fn prepare_stream_leased(
             .await
             .map_err(|e| e.to_string())?;
     let mut request = request.clone();
+    put_saved_login(&repo, wid, &mut request, !confirm_allowed)
+        .await
+        .map_err(|e| e.to_string())?;
     choose_route(
         &mut request,
         environment.as_ref().and_then(|env| env.k8s_route.as_ref()),
@@ -58,14 +61,22 @@ pub async fn prepare_stream_leased(
             return Err(unbound_secret_conflict(unbound, !confirm_allowed).to_string());
         }
     }
-    let req = resolve_exec_auth_with_prefetched(
-        &repo,
-        ctx.secrets(),
-        wid,
-        request,
-        &checked.marker_owners,
-    )
-    .await?;
+    // A host confirmed for a saved login is one of its hosts from now on; a
+    // request's own secret stays bound as it was.
+    if confirm_allowed {
+        let confirmed = checked.unbound.as_ref().map(|_| request.url.as_str());
+        let logins: Vec<OwnerBlob> = checked
+            .marker_owners
+            .iter()
+            .filter(|(owner, _)| matches!(owner, SecretOwner::Login(_)))
+            .cloned()
+            .collect();
+        let secrets = ctx.secrets();
+        record_person_bindings_with(secrets, request, &vars, &env_vars, confirmed, &logins).await;
+    }
+    let mut req =
+        resolve_exec_auth_with_prefetched(&repo, wid, request, &checked.marker_owners).await?;
+    let signed_values = sign_login(&mut req, &vars)?;
     let (route, allow_local) = tokio::join!(
         open_route(ctx, &req, &vars, actor, confirm_allowed),
         workspace_allows_local(ctx, wid),
@@ -82,6 +93,7 @@ pub async fn prepare_stream_leased(
                 .filter_map(Value::as_str)
                 .map(str::to_string),
         )
+        .chain(signed_values)
         .collect();
     let route = route.map_err(|e| api_secrets::scrub_str(&route_error_text(e), &values))?;
     // No whole-body timeout: a stream's body never "finishes" — the caller
@@ -936,6 +948,7 @@ mod preview_tests {
             debug_session_id: None,
             send_direct: false,
             confirm_target: None,
+            saved_auth: None,
         };
         let (resp, raw) = build_and_send_captured(
             &"preview-test".into(),
@@ -1005,6 +1018,7 @@ mod preview_tests {
             debug_session_id: None,
             send_direct: false,
             confirm_target: None,
+            saved_auth: None,
         };
         let (resp, raw) = build_and_send_captured(
             &"preview-chunked-test".into(),

@@ -2,6 +2,7 @@
 //! the person's edits in it. An operation nobody edited comes out exactly as
 //! it was stored.
 
+use otto_apiclient::engine::for_export;
 use otto_apiclient::rest::collection_to_openapi;
 use otto_core::domain::{ApiCollection, ApiRequest};
 use otto_core::{Id, Result};
@@ -29,7 +30,11 @@ pub async fn stored(
         return Ok(None);
     };
     let records = store.operations(&collection.id).await?;
-    let saved = view::requests(repo, &records).await?;
+    let mut saved = view::requests(repo, &records).await?;
+    // What a preset gives a request is an edit like any other here.
+    for r in saved.values_mut() {
+        *r = for_export(repo, &collection.workspace_id, r.clone()).await;
+    }
     let mut spec = source.spec;
     for rec in &records {
         match saved.get(&rec.key) {
@@ -48,6 +53,7 @@ pub async fn stored(
             let transport = r.extras.as_ref().and_then(|e| e.get("transport"));
             let http = transport.and_then(Value::as_str).unwrap_or("http") == "http";
             if http && !known.contains(&&r.id) {
+                let r = for_export(repo, &collection.workspace_id, r).await;
                 own.push(ApiRequest {
                     url: path_of(&r.url, &source.names),
                     ..r
@@ -301,6 +307,18 @@ fn edit_login(spec: &mut Value, op: &mut Value, auth: &Value) {
     let name = match text("type") {
         "bearer" | "oauth2" => scheme(spec, "bearer", json!({"type": "http", "scheme": "bearer"})),
         "basic" => scheme(spec, "basic", json!({"type": "http", "scheme": "basic"})),
+        // The header a signed token travels in, as the login says.
+        "jwt"
+            if text("header").is_empty()
+                || text("header").eq_ignore_ascii_case("authorization") =>
+        {
+            scheme(spec, "bearer", json!({"type": "http", "scheme": "bearer"}))
+        }
+        "jwt" => scheme(
+            spec,
+            "apiKey",
+            json!({"type": "apiKey", "in": "header", "name": text("header")}),
+        ),
         "api_key" if !text("key").is_empty() => {
             let place = if text("in") == "query" {
                 "query"

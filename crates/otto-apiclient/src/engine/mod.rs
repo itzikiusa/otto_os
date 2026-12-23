@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use http::HeaderMap;
 use otto_core::api::{
-    ApiClientStorage, ApiResolvedRequest, ApiResponse, ApiRunStepResult, ExecuteApiReq,
-    RunSavedRequestReq, RunSavedRequestResp,
+    ApiClientStorage, ApiResolvedRequest, ApiResponse, ApiRunStepResult, ApiSavedKind,
+    ApiSavedPart, ExecuteApiReq, RunSavedRequestReq, RunSavedRequestResp, ScriptLang,
 };
 use otto_core::auth::AuthContext;
 #[cfg(test)]
@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::rest::{eval_assertion_with, header_value, json_path, percent_decode, StepOutcome};
+use crate::script_run::{Phase, ScriptRunner};
 use crate::scripts::{self as api_scripts, ScriptRequest, ScriptResponse};
 use crate::secrets as api_secrets;
 
@@ -44,6 +45,7 @@ mod client;
 mod env;
 mod execute;
 mod history;
+mod links;
 mod message;
 mod multipart;
 mod pinned_proxy;
@@ -61,6 +63,7 @@ pub use client::*;
 pub use env::*;
 pub use execute::*;
 pub use history::*;
+pub use links::*;
 pub use message::*;
 pub use route::*;
 pub use runs::*;
@@ -104,12 +107,20 @@ pub trait ApiClientCtx: Send + Sync + 'static {
     async fn repo_for(&self, _actor: &Id) -> otto_core::Result<ApiClientRepo> {
         Ok(self.repo())
     }
+    /// [`Self::repo`] within every workspace `user` may read: what a list shows.
+    async fn view_repo_for(&self, user: &User) -> otto_core::Result<ApiClientRepo> {
+        self.repo_for(&user.id).await
+    }
     /// The Keychain-backed secret store (request / environment blobs).
     fn secrets(&self) -> &Arc<dyn SecretStore>;
     /// The workspace's `settings` object, `None` when it can't be read.
     async fn workspace_settings(&self, wid: &Id) -> Option<Value>;
     /// Editor role (or better) on `wid` for `user`.
     async fn require_editor(&self, user: &User, wid: &Id) -> otto_core::Result<()>;
+    /// Viewer role (or better) on `wid` for `user`.
+    async fn require_viewer(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
+        self.require_editor(user, wid).await
+    }
     /// The `ssh`-kind connection `conn_id` a request tunnels through, after
     /// checking `actor` may use it as a shell. Errors are human-readable
     /// (surfaced as a 502).
@@ -160,6 +171,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
         (**self).repo_for(actor).await
     }
 
+    async fn view_repo_for(&self, user: &User) -> otto_core::Result<ApiClientRepo> {
+        (**self).view_repo_for(user).await
+    }
+
     fn secrets(&self) -> &Arc<dyn SecretStore> {
         (**self).secrets()
     }
@@ -170,6 +185,10 @@ impl ApiClientCtx for Arc<dyn ApiClientCtx> {
 
     async fn require_editor(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
         (**self).require_editor(user, wid).await
+    }
+
+    async fn require_viewer(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
+        (**self).require_viewer(user, wid).await
     }
 
     async fn tunnel_connection(&self, conn_id: &Id, actor: &Id) -> Result<Connection, String> {

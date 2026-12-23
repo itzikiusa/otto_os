@@ -40,8 +40,10 @@ use crate::error::{ApiError, ApiResult};
 use crate::mcp_auto_approve::slack;
 use crate::state::ServerCtx;
 
+use otto_apiclient::saved_parts;
 use otto_assistant::personal_agent_admin::approval_detail as admin_detail;
 use otto_assistant::personal_agent_admin::governed_call_is_person_only;
+use otto_mcp::outward::api_presets::shown_args;
 pub use otto_mcp::outward::*;
 
 /// The longest a governed call may wait on a person (a thread's agent waits
@@ -156,7 +158,7 @@ pub(crate) async fn governed_invoke(
         server_name: Some("otto".into()),
         caller_user_id: Some(user.id.clone()),
         caller_kind: Some("mcp_server".into()),
-        args_redacted_json: otto_core::redact::redact_json(arguments).value.to_string(),
+        args_redacted_json: shown_args(&short, arguments).to_string(),
         // The agent session behind an Otto-minted credential, so the audit
         // can be split per agent (and scoped to its workspace below).
         caller_session_id: crate::ui_bridge::calling_session(auth).cloned(),
@@ -323,7 +325,7 @@ pub(crate) async fn governed_invoke(
     let design_filled = fill_design_workspace(ctx, &short, arguments).await;
     let arguments = design_filled.as_ref().unwrap_or(arguments);
     if repo_fill.is_some() || ref_fill.is_some() || design_filled.is_some() {
-        audit.args_redacted_json = otto_core::redact::redact_json(arguments).value.to_string();
+        audit.args_redacted_json = shown_args(&short, arguments).to_string();
     }
     // The workspace pin, re-checked against the RESOLVED arguments — the
     // workspace a named object, a repo or an artifact actually lives in. A
@@ -849,6 +851,18 @@ impl governance::Stages for OttoStages<'_> {
                                     None => detail,
                                 }
                             }
+                            ("api_save_preset" | "api_use_preset", Some(ws), _) => {
+                                let (ws, args) = (ws.to_string(), self.arguments);
+                                let r = saved_parts::reach(ctx, user_id, &ws, args).await;
+                                let facts = api_presets::Facts {
+                                    preset: r.preset,
+                                    what: r.what,
+                                    used_by: r.used_by,
+                                    collection: r.collection,
+                                    requests: r.requests,
+                                };
+                                api_presets::detail(self.short, args, &facts).unwrap_or(detail)
+                            }
                             _ => detail,
                         };
                         let detail = match &self.slack {
@@ -958,7 +972,7 @@ impl governance::Stages for OttoStages<'_> {
         audit.ok = true;
         let _ = self.ctx.mcp.call_log().insert(audit).await;
         Ok(json!({"decision":"dry_run","executed":false,"dry_run":true,
-            "preview":{"tool":self.tool,"arguments":otto_core::redact::redact_json(self.arguments).value,
+            "preview":{"tool":self.tool,"arguments":shown_args(self.short, self.arguments),
                        "note":"dry-run: the tool was NOT executed"}}))
     }
 
@@ -1742,9 +1756,7 @@ pub async fn record_tool_call(
             workspace_id,
             session_id: Some(sid.clone()),
             tool: tool.to_string(),
-            args_json: otto_core::redact::redact_json(&req.arguments)
-                .value
-                .to_string(),
+            args_json: shown_args(tool, &req.arguments).to_string(),
             ok: req.ok,
             rows: req.rows,
         })

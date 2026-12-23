@@ -53,6 +53,10 @@ pub struct UpsertApiRequestReq {
     /// 256 KiB. See `ApiRequest::extras`.
     #[serde(default)]
     pub extras: Option<Value>,
+    /// Use exactly these presets (names or ids) instead of those in
+    /// `extras.saved`: what the agent tool sends, which knows names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presets: Option<Vec<String>>,
     /// PATCH only: the `updated_at` of the version the edit started from. When
     /// the stored request is another version: 409, nothing written. Omitted:
     /// saved whatever is stored.
@@ -110,6 +114,10 @@ pub struct ExecuteApiReq {
     pub body: String,
     #[serde(default)]
     pub auth: Value,
+    /// A saved login by id: replaces `auth`. Its secrets are held to the hosts
+    /// a person let them go to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_auth: Option<Id>,
     #[serde(default)]
     pub environment_id: Option<Id>,
     /// Per-request execution settings (timeout, redirects, TLS verification).
@@ -368,6 +376,192 @@ pub struct ApiOverview {
     pub environments: Vec<ApiOverviewEnvironment>,
     /// Saved automations in a compact shape.
     pub automations: Vec<ApiOverviewAutomation>,
+    /// Saved logins, header groups and scripts by name.
+    #[serde(default)]
+    pub saved_parts: Vec<ApiOverviewSavedPart>,
+}
+
+/// One saved part in the overview: name only. Its id goes into a request's
+/// `extras.saved`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiOverviewSavedPart {
+    pub id: Id,
+    pub kind: ApiSavedKind,
+    pub name: String,
+}
+
+/// What a saved part holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiSavedKind {
+    Auth,
+    Headers,
+    Script,
+}
+
+impl ApiSavedKind {
+    /// As stored and sent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Headers => "headers",
+            Self::Script => "script",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Auth, Self::Headers, Self::Script]
+            .into_iter()
+            .find(|kind| kind.as_str() == s)
+    }
+}
+
+/// The language of a script: `extras.scripts.pre_lang` / `post_lang` of a
+/// request and `lang` of a saved script. Absent is `js`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptLang {
+    #[default]
+    Js,
+    Python,
+    Shell,
+    Go,
+    Java,
+    Rust,
+}
+
+impl ScriptLang {
+    pub const ALL: [Self; 6] = [
+        Self::Js,
+        Self::Python,
+        Self::Shell,
+        Self::Go,
+        Self::Java,
+        Self::Rust,
+    ];
+
+    /// As stored and sent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Js => "js",
+            Self::Python => "python",
+            Self::Shell => "shell",
+            Self::Go => "go",
+            Self::Java => "java",
+            Self::Rust => "rust",
+        }
+    }
+
+    /// The stored member (`null`: absent); the error names what it can be.
+    pub fn of(value: &Value) -> Result<Self, String> {
+        let text = match value {
+            Value::Null => return Ok(Self::Js),
+            other => other.as_str().unwrap_or(""),
+        };
+        let known = Self::ALL.into_iter().find(|lang| lang.as_str() == text);
+        known.ok_or_else(|| {
+            let all = Self::ALL.map(Self::as_str).join(", ");
+            format!("the language of a script is one of {all}")
+        })
+    }
+}
+
+/// A login, a group of headers or a script saved for use in many requests
+/// (`…/api-client/saved-parts`). A request points at it from `extras.saved`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiSavedPart {
+    pub id: Id,
+    /// Origin workspace; the list is app-wide, as collections are.
+    pub workspace_id: Id,
+    pub kind: ApiSavedKind,
+    pub name: String,
+    /// `{auth}`, `{headers}` or `{code, lang?}`. A login's secret members are
+    /// `$secret` markers, their values in the Keychain.
+    pub data: Value,
+    /// Requests the caller may see that use it.
+    #[serde(default)]
+    pub used_by: i64,
+    /// A login's: the hosts a person let its secret go to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// A login whose secret nobody entered yet; a send with it stops.
+    #[serde(default)]
+    pub needs_key: bool,
+    /// Made or last changed by an agent.
+    #[serde(default)]
+    pub by_agent: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// `POST …/saved-parts` (`kind`, `name` and `data` needed) and `PATCH` (an
+/// absent member stays).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpsertApiSavedPartReq {
+    /// Fixed once saved.
+    #[serde(default)]
+    pub kind: Option<ApiSavedKind>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub data: Option<Value>,
+    /// PATCH by a person: keep only these hosts. A new one is added by
+    /// confirming a send to it, never here.
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
+    /// PATCH: `data` holds only the members that change (of a login, those
+    /// inside `auth`).
+    #[serde(default)]
+    pub merge: bool,
+    /// PATCH: the `updated_at` the edit started from; 409 when it is another.
+    #[serde(default)]
+    pub expected_updated_at: Option<DateTime<Utc>>,
+}
+
+/// `POST …/saved-parts/{id}/use`: put a part on many requests, or take it off.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UseApiSavedPartReq {
+    /// Every request in this collection and its folders.
+    #[serde(default)]
+    pub collection_id: Option<Id>,
+    #[serde(default)]
+    pub request_ids: Vec<Id>,
+    /// A script's: `pre` (before sending, the default) or `post`.
+    #[serde(default)]
+    pub slot: Option<String>,
+    /// Take it off instead.
+    #[serde(default)]
+    pub remove: bool,
+    /// A login: also where the request has another one.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UseApiSavedPartResp {
+    pub changed: Vec<ApiSavedPartUse>,
+    pub skipped: Vec<ApiSavedPartSkip>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiSavedPartSkip {
+    pub id: Id,
+    pub name: String,
+    pub reason: String,
+}
+
+/// `GET …/saved-parts/{id}/uses`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiSavedPartUses {
+    pub requests: Vec<ApiSavedPartUse>,
+    /// Further requests, in workspaces the caller doesn't see.
+    pub hidden: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiSavedPartUse {
+    pub id: Id,
+    pub name: String,
 }
 
 /// One collection in the agent-facing API-client overview.
@@ -394,7 +588,8 @@ pub struct ApiOverviewRequest {
     pub url: String,
     /// Parent collection, when assigned.
     pub collection_id: Option<Id>,
-    /// `auth.type` (`none|bearer|basic|api_key|oauth2`); never a value.
+    /// `auth.type` (`none|bearer|basic|api_key|oauth2|jwt`), of the saved
+    /// login when the request uses one; never a value.
     pub auth_type: String,
     /// Whether execution uses an SSH connection.
     pub has_ssh: bool,

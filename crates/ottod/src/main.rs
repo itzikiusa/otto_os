@@ -543,6 +543,12 @@ async fn run(cfg: Config) -> Result<(), String> {
     let browser_handle = ctx.browser.clone();
     // …and IDE LSP/DAP/network-bridge subprocesses.
     let ide = Arc::clone(&ctx.ide);
+    // API-client scripts in other languages than JavaScript.
+    otto_server::api_script_run::set_host(
+        &cfg.data_dir,
+        otto_server::otto_ide::script_tools::source(Arc::clone(&ide), ctx.pool.clone()),
+        ctx.pool.clone(),
+    );
     // …and the structured agent runtime (detached into runtime-holders across restart).
     let agent_runtime = ctx.agent_runtime.clone();
     // …and Otto-managed embedded container runtimes (kiri daemon).
@@ -1027,6 +1033,7 @@ async fn teardown(
     usage: &otto_usage::UsageEngine,
     deadline: std::time::Instant,
 ) {
+    otto_server::api_script_run::stop_all();
     teardown_subsystems(manager, plugins, browser, ide, telemetry, deadline).await;
     teardown_usage(usage, deadline).await;
 }

@@ -1474,7 +1474,7 @@ coalesce before refetching.
 {
   "type": "api_client_changed",
   "workspace_id": "<Id>",
-  "kind": "request|collection|environment|automation",
+  "kind": "request|collection|environment|automation|saved_part",
   "id": "<Id>|null",
   "deleted": false
 }
@@ -1482,7 +1482,7 @@ coalesce before refetching.
 
 - Scope: `Workspace` (members with viewer+ on `workspace_id`).
 - TypeScript mirror: `{ type: 'api_client_changed'; workspace_id: Id;
-  kind: 'request' | 'collection' | 'environment' | 'automation';
+  kind: 'request' | 'collection' | 'environment' | 'automation' | 'saved_part';
   id: Id | null; deleted: boolean }`.
 
 ---

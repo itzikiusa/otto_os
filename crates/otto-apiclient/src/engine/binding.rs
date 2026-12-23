@@ -192,35 +192,9 @@ pub fn uses_env_secret(
     env_blob: &BTreeMap<String, String>,
     secret_keys: &[String],
 ) -> bool {
-    let any = secret_keys.iter().any(|key| {
-        env_blob
-            .get(key)
-            .is_some_and(|secret| vars.get(key).and_then(Value::as_str) == Some(secret.as_str()))
-    });
-    if !any {
+    let Some(probe) = probe_vars(vars, env_blob, secret_keys) else {
         return false;
-    }
-    let mut probe = vars.clone();
-    for key in secret_keys {
-        if let Some(secret) = env_blob.get(key) {
-            if vars.get(key).and_then(Value::as_str) == Some(secret.as_str()) {
-                probe.insert(key.clone(), Value::String(SECRET_PROBE.into()));
-            }
-        }
-    }
-    fn str_uses_probe(s: &str, probe: &serde_json::Map<String, Value>) -> bool {
-        s.contains("{{") && substitute_cow(s, probe).contains(SECRET_PROBE)
-    }
-    fn value_uses_probe(v: &Value, probe: &serde_json::Map<String, Value>) -> bool {
-        match v {
-            Value::String(s) => str_uses_probe(s, probe),
-            Value::Array(items) => items.iter().any(|item| value_uses_probe(item, probe)),
-            Value::Object(map) => map
-                .iter()
-                .any(|(k, val)| str_uses_probe(k, probe) || value_uses_probe(val, probe)),
-            _ => false,
-        }
-    }
+    };
     if str_uses_probe(&req.url, &probe)
         || value_uses_probe(&req.query, &probe)
         || value_uses_probe(&req.headers, &probe)
@@ -237,6 +211,84 @@ pub fn uses_env_secret(
     } else {
         str_uses_probe(&req.body, &probe)
     }
+}
+
+/// `vars` with [`SECRET_PROBE`] for every value that comes from the Keychain;
+/// `None` when there is none.
+fn probe_vars(
+    vars: &serde_json::Map<String, Value>,
+    env_blob: &BTreeMap<String, String>,
+    secret_keys: &[String],
+) -> Option<serde_json::Map<String, Value>> {
+    let mut stored = secret_keys
+        .iter()
+        .filter(|key| {
+            env_blob.get(*key).is_some_and(|secret| {
+                vars.get(*key).and_then(Value::as_str) == Some(secret.as_str())
+            })
+        })
+        .peekable();
+    stored.peek()?;
+    let mut probe = vars.clone();
+    for key in stored {
+        probe.insert(key.clone(), Value::String(SECRET_PROBE.into()));
+    }
+    Some(probe)
+}
+
+fn str_uses_probe(s: &str, probe: &serde_json::Map<String, Value>) -> bool {
+    s.contains("{{") && substitute_cow(s, probe).contains(SECRET_PROBE)
+}
+
+fn value_uses_probe(v: &Value, probe: &serde_json::Map<String, Value>) -> bool {
+    match v {
+        Value::String(s) => str_uses_probe(s, probe),
+        Value::Array(items) => items.iter().any(|item| value_uses_probe(item, probe)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, val)| str_uses_probe(k, probe) || value_uses_probe(val, probe)),
+        _ => false,
+    }
+}
+
+/// Whether what `owners` keep behind the `$secret` markers of `auth` names an
+/// environment secret. A login saved as `{{API_TOKEN}}` is in the Keychain like
+/// any other, so [`uses_env_secret`] on the marked login doesn't see the name.
+fn stored_login_uses_env_secret(
+    auth: &Value,
+    owners: &[OwnerBlob],
+    vars: &serde_json::Map<String, Value>,
+    env_blob: &BTreeMap<String, String>,
+    secret_keys: &[String],
+) -> bool {
+    if owners.is_empty() {
+        return false;
+    }
+    let Some(probe) = probe_vars(vars, env_blob, secret_keys) else {
+        return false;
+    };
+    auth.as_object().into_iter().flatten().any(|(member, v)| {
+        let Some(entry) = api_secrets::marker_ref(v).map(api_secrets::entry_ref) else {
+            return false;
+        };
+        owners
+            .iter()
+            .find(|(owner, _)| owner.entry() == entry)
+            .and_then(|(_, blob)| blob.as_ref()?.get(member))
+            .is_some_and(|text| str_uses_probe(text, &probe))
+    })
+}
+
+/// Whether a person's send took the login of each of these requests to
+/// `target` before, none of them last written by an agent: then the variable
+/// that login names goes there again without a question.
+fn person_sent_there(owners: &[OwnerBlob], target: &str) -> bool {
+    owners.iter().all(|(owner, blob)| {
+        matches!(owner, SecretOwner::Request(owner) if !is_agent_authored(owner))
+            && blob
+                .as_ref()
+                .is_some_and(|blob| api_secrets::sent_hosts(blob).contains(target))
+    })
 }
 
 /// Hosts an environment's secrets are bound to: the hosts of the workspace's
@@ -330,14 +382,83 @@ pub struct UnboundSecret {
     pub bound: Option<String>,
 }
 
-/// The saved requests (in `wid`) whose `$secret` markers `req.auth` carries,
-/// one per distinct ref. Malformed / foreign refs are skipped —
-/// [`resolve_exec_auth`] rejects those outright.
+/// What a stored secret belongs to.
+#[derive(Debug, Clone)]
+pub(crate) enum SecretOwner {
+    Request(Box<ApiRequest>),
+    /// A saved login. Its secret goes to the hosts a person let it go to
+    /// ([`api_secrets::sent_hosts`]) and to no other, whoever sends it.
+    Login(ApiSavedPart),
+}
+
+impl SecretOwner {
+    /// Its Keychain entry.
+    pub fn entry(&self) -> String {
+        match self {
+            Self::Request(owner) => api_secrets::request_ref(&owner.id),
+            Self::Login(part) => api_secrets::saved_ref(&part.id),
+        }
+    }
+
+    fn allows(
+        &self,
+        agent: bool,
+        blob: Option<&BTreeMap<String, String>>,
+        bind_vars: &serde_json::Map<String, Value>,
+        target: &str,
+    ) -> bool {
+        match self {
+            Self::Request(owner) => marker_send_bound(agent, owner, blob, bind_vars, target),
+            Self::Login(_) => blob.is_some_and(|b| api_secrets::sent_hosts(b).contains(target)),
+        }
+    }
+
+    /// The host to name when its secret may not go to another one.
+    fn bound(
+        &self,
+        agent: bool,
+        blob: Option<&BTreeMap<String, String>>,
+        bind_vars: &serde_json::Map<String, Value>,
+    ) -> Option<String> {
+        match self {
+            Self::Request(owner) if strict_agent_binding(agent, blob) => {
+                agent_marker_hosts(owner, blob).into_iter().next()
+            }
+            Self::Request(owner) => marker_bound_host(owner, blob, bind_vars),
+            Self::Login(_) => api_secrets::sent_hosts(blob?).into_iter().next(),
+        }
+    }
+}
+
+pub(crate) type OwnerBlob = (SecretOwner, Option<BTreeMap<String, String>>);
+
+/// Why an agent may not send `req` with the stored secret in its login: the
+/// login of a signed token says what the token claims, so a stored key signs
+/// only what a person saved with it; and a saved login is named in
+/// `saved_auth`, its marker being for a person's copy that isn't saved yet.
+pub(crate) fn agent_login_refusal(req: &ExecuteApiReq, owners: &[OwnerBlob]) -> Option<String> {
+    owners.iter().find_map(|(owner, _)| match owner {
+        SecretOwner::Login(_) => req.saved_auth.is_none().then(|| {
+            "a preset's $secret marker can't be used in auth: name the preset in saved_auth".into()
+        }),
+        SecretOwner::Request(owner) => (req.auth.get("type").and_then(Value::as_str)
+            == Some("jwt")
+            && owner.auth != req.auth)
+            .then(|| {
+                "a stored signing key signs only the login as it was saved; a person must change it"
+                    .into()
+            }),
+    })
+}
+
+/// The saved requests and logins (in `wid`) whose `$secret` markers
+/// `req.auth` carries, one per distinct owner. Malformed / foreign refs are
+/// skipped — [`resolve_exec_auth`] rejects those outright.
 pub(crate) async fn marker_owners(
     repo: &ApiClientRepo,
     wid: &Id,
     req: &ExecuteApiReq,
-) -> Vec<ApiRequest> {
+) -> Vec<SecretOwner> {
     let refs: BTreeSet<String> = req
         .auth
         .as_object()
@@ -350,6 +471,12 @@ pub(crate) async fn marker_owners(
         .unwrap_or_default();
     let mut owners = Vec::new();
     for r in &refs {
+        if let Some(id) = api_secrets::parse_saved_ref(r) {
+            if let Ok(part) = linked_part(repo, wid, ApiSavedKind::Auth, id).await {
+                owners.push(SecretOwner::Login(part));
+            }
+            continue;
+        }
         let Some(rid) = api_secrets::parse_request_ref(r) else {
             continue;
         };
@@ -357,7 +484,7 @@ pub(crate) async fn marker_owners(
             continue;
         };
         if repo.reaches(&owner.workspace_id, wid) {
-            owners.push(owner);
+            owners.push(SecretOwner::Request(Box::new(owner)));
         }
     }
     owners
@@ -480,7 +607,7 @@ pub async fn find_unbound_secret(
 pub(crate) struct SecretCheckResult {
     pub unbound: Option<UnboundSecret>,
     pub uses_env_secret: bool,
-    pub marker_owners: Vec<(ApiRequest, Option<BTreeMap<String, String>>)>,
+    pub marker_owners: Vec<OwnerBlob>,
 }
 
 /// Combined single-pass secret check used by `execute_service`, `run_saved`,
@@ -499,18 +626,21 @@ pub(crate) async fn inspect_secret_bindings(
     secret_keys: &[String],
     bound_hosts: Option<&BTreeSet<String>>,
 ) -> EngineResult<SecretCheckResult> {
-    let uses_env = uses_env_secret(req, vars, env_blob, secret_keys);
     let owners = marker_owners(repo, wid, req).await;
     let mut prefetched = Vec::with_capacity(owners.len());
     for owner in owners {
         let blob = match secrets {
-            Some(store) => Some(
-                api_secrets::load_blob_async(store, &api_secrets::request_ref(&owner.id)).await,
-            ),
+            Some(store) => Some(api_secrets::load_blob_async(store, &owner.entry()).await),
             None => None,
         };
         prefetched.push((owner, blob));
     }
+    if let Some(why) = agent_login_refusal(req, &prefetched).filter(|_| agent) {
+        return Err(EngineError::Invalid(why));
+    }
+    let in_sight = uses_env_secret(req, vars, env_blob, secret_keys);
+    let uses_env = in_sight
+        || stored_login_uses_env_secret(&req.auth, &prefetched, vars, env_blob, secret_keys);
     let Some(target) = host_of(&substitute_cow(&req.url, vars)) else {
         return Ok(SecretCheckResult {
             unbound: None,
@@ -520,20 +650,16 @@ pub(crate) async fn inspect_secret_bindings(
     };
     let mut unbound = None;
     for (owner, blob) in &prefetched {
-        if !marker_send_bound(agent, owner, blob.as_ref(), bind_vars, &target) {
-            let bound = if strict_agent_binding(agent, blob.as_ref()) {
-                agent_marker_hosts(owner, blob.as_ref()).into_iter().next()
-            } else {
-                marker_bound_host(owner, blob.as_ref(), bind_vars)
-            };
+        if !owner.allows(agent, blob.as_ref(), bind_vars, &target) {
             unbound = Some(UnboundSecret {
                 target: target.clone(),
-                bound,
+                bound: owner.bound(agent, blob.as_ref(), bind_vars),
             });
             break;
         }
     }
-    if unbound.is_none() && uses_env {
+    let known = !agent && !in_sight && person_sent_there(&prefetched, &target);
+    if unbound.is_none() && uses_env && !known {
         let bound = match bound_hosts {
             Some(hosts) => hosts.contains(&target),
             None => bound_env_secret_hosts(repo, wid, bind_vars)
@@ -621,14 +747,15 @@ pub fn person_send_binding(
 
 /// Record [`person_send_binding`] using already-prefetched marker owners and
 /// Keychain blobs; skips locking and Keychain I/O when the binding and sent
-/// host are already recorded.
+/// host are already recorded. A saved login gets the host ADDED to those a
+/// person let it go to, and only when they confirmed it (`confirmed_url`).
 pub(crate) async fn record_person_bindings_with(
     secrets: &Arc<dyn SecretStore>,
     req: &ExecuteApiReq,
     vars: &serde_json::Map<String, Value>,
     bind_vars: &serde_json::Map<String, Value>,
     confirmed_url: Option<&str>,
-    prefetched: &[(ApiRequest, Option<BTreeMap<String, String>>)],
+    prefetched: &[OwnerBlob],
 ) {
     if prefetched.is_empty() {
         return;
@@ -637,6 +764,18 @@ pub(crate) async fn record_person_bindings_with(
         return;
     };
     for (owner, cached_blob) in prefetched {
+        let owner = match owner {
+            SecretOwner::Request(owner) => owner,
+            SecretOwner::Login(part) => {
+                let known = cached_blob
+                    .as_ref()
+                    .is_some_and(|b| api_secrets::sent_hosts(b).contains(&target));
+                if confirmed_url.is_some() && !known {
+                    add_login_host(secrets, &part.id, &target).await;
+                }
+                continue;
+            }
+        };
         if let Some(blob) = cached_blob {
             let needs_rebind =
                 person_send_binding(owner, blob, &target, bind_vars, confirmed_url).is_some();
@@ -663,16 +802,28 @@ pub(crate) async fn record_person_bindings_with(
     }
 }
 
+/// Let the secret of the saved login `id` go to `host` as well: a person
+/// confirmed a send there. Best-effort, as for a request's binding.
+async fn add_login_host(secrets: &Arc<dyn SecretStore>, id: &Id, host: &str) {
+    let _guard = api_secrets::request_guard(id).await;
+    let entry = api_secrets::saved_ref(id);
+    let Ok(mut blob) = api_secrets::load_blob_checked_async(secrets, &entry).await else {
+        return;
+    };
+    if api_secrets::has_secret_values(&blob) && api_secrets::add_sent_host(&mut blob, host) {
+        let _ = api_secrets::store_blob_async(secrets, &entry, &blob).await;
+    }
+}
+
 /// Resolve `$secret` auth markers reusing already-prefetched `(owner, blob)`
 /// entries from [`inspect_secret_bindings`] so SQLite and Keychain are not
-/// queried twice on the hot send path. Any uncached or foreign ref falls back
-/// to the exact same DB verification / rejection rules as [`resolve_exec_auth`].
+/// queried twice on the hot send path. A ref that is not among them was not
+/// checked, so it is refused, by the rules of [`resolve_exec_auth`].
 pub(crate) async fn resolve_exec_auth_with_prefetched(
     repo: &ApiClientRepo,
-    secrets: &Arc<dyn SecretStore>,
     wid: &Id,
     req: &ExecuteApiReq,
-    prefetched: &[(ApiRequest, Option<BTreeMap<String, String>>)],
+    prefetched: &[OwnerBlob],
 ) -> Result<ExecuteApiReq, String> {
     let mut out = req.clone();
     let Some(obj) = out.auth.as_object_mut() else {
@@ -687,12 +838,29 @@ pub(crate) async fn resolve_exec_auth_with_prefetched(
     }
     let mut blobs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (field, r) in &marked {
+        if let Some(id) = api_secrets::parse_saved_ref(r) {
+            let login = prefetched.iter().find_map(|(owner, blob)| match owner {
+                SecretOwner::Login(part) if part.id == id => Some((part, blob.as_ref()?)),
+                _ => None,
+            });
+            let (part, blob) = login.ok_or_else(|| GONE_LOGIN.to_string())?;
+            // Never "" in place of a secret the Keychain does not give.
+            if !blob.contains_key(field) {
+                return Err(needs_key_text(&part.name));
+            }
+            blobs.insert(r.clone(), blob.clone());
+            continue;
+        }
         let rid = api_secrets::parse_request_ref(r)
             .ok_or_else(|| "auth contains an unsupported secret ref".to_string())?;
         if blobs.contains_key(r) {
             continue;
         }
-        if let Some((_, Some(blob))) = prefetched.iter().find(|(o, _)| o.id == rid) {
+        let owned = prefetched.iter().find_map(|(owner, blob)| match owner {
+            SecretOwner::Request(owner) if owner.id == rid => blob.as_ref(),
+            _ => None,
+        });
+        if let Some(blob) = owned {
             blobs.insert(r.clone(), blob.clone());
             continue;
         }
@@ -703,8 +871,7 @@ pub(crate) async fn resolve_exec_auth_with_prefetched(
         if !repo.reaches(&request.workspace_id, wid) {
             return Err("auth references a secret outside your API client".to_string());
         }
-        let _ = field;
-        blobs.insert(r.clone(), api_secrets::load_blob_async(secrets, r).await);
+        return Err("the login of this request changed just now. Send it again.".to_string());
     }
     for (field, r) in marked {
         let value = blobs
@@ -729,7 +896,7 @@ pub async fn record_person_bindings(
     bind_vars: &serde_json::Map<String, Value>,
     confirmed_url: Option<&str>,
 ) {
-    let owners: Vec<(ApiRequest, Option<BTreeMap<String, String>>)> = marker_owners(repo, wid, req)
+    let owners: Vec<OwnerBlob> = marker_owners(repo, wid, req)
         .await
         .into_iter()
         .map(|o| (o, None))
@@ -782,9 +949,9 @@ pub fn unbound_secret_conflict(unbound: &UnboundSecret, agent: bool) -> EngineEr
 }
 
 /// OAuth flavour of [`unbound_secret_host`]: each `$secret` marker among
-/// `values` is bound to the `token_url` saved on its owning request (same
+/// `values` is bound to the `token_url` saved on its owning request or login (same
 /// string, or same host). Returns the offending target host. Malformed /
-/// foreign refs are skipped here — `resolve_marker_or_string` rejects them.
+/// foreign refs are skipped here — [`oauth_field`] rejects them.
 pub async fn unbound_oauth_secret_host(
     repo: &ApiClientRepo,
     wid: &Id,
@@ -795,25 +962,56 @@ pub async fn unbound_oauth_secret_host(
         let Some(r) = api_secrets::marker_ref(value) else {
             continue;
         };
-        let Some(rid) = api_secrets::parse_request_ref(r) else {
+        let auth = if let Some(id) = api_secrets::parse_saved_ref(r) {
+            match linked_part(repo, wid, ApiSavedKind::Auth, id).await {
+                Ok(part) => part.data["auth"].clone(),
+                Err(_) => continue,
+            }
+        } else if let Some(rid) = api_secrets::parse_request_ref(r) {
+            match repo.get_request(&rid.to_string()).await {
+                Ok(owner) if repo.reaches(&owner.workspace_id, wid) => owner.auth,
+                _ => continue,
+            }
+        } else {
             continue;
         };
-        let Ok(owner) = repo.get_request(&rid.to_string()).await else {
-            continue;
-        };
-        if !repo.reaches(&owner.workspace_id, wid) {
-            continue;
-        }
-        let saved = owner
-            .auth
-            .get("token_url")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let saved = auth.get("token_url").and_then(Value::as_str).unwrap_or("");
         if !oauth_token_url_bound(saved, token_url) {
             return Some(host_of(token_url).unwrap_or_else(|| token_url.to_string()));
         }
     }
     None
+}
+
+/// One string-or-marker field of `oauth2/token`: a string as it is, a marker's
+/// value from the Keychain after checking that `repo` reaches the request or
+/// saved login it names. The blob member is `field` (member names match the
+/// oauth2 auth object).
+pub async fn oauth_field(
+    repo: &ApiClientRepo,
+    secrets: &Arc<dyn SecretStore>,
+    wid: &Id,
+    value: &Value,
+    field: &str,
+) -> EngineResult<String> {
+    let invalid = |what: &str| EngineError::Invalid(format!("{field} {what}"));
+    let r = match value {
+        Value::Null => return Ok(String::new()),
+        Value::String(text) => return Ok(text.clone()),
+        other => api_secrets::marker_ref(other)
+            .ok_or_else(|| invalid("must be a string or a $secret marker"))?,
+    };
+    if let Some(id) = api_secrets::parse_saved_ref(r) {
+        linked_part(repo, wid, ApiSavedKind::Auth, id).await?;
+    } else {
+        let id = api_secrets::parse_request_ref(r)
+            .ok_or_else(|| invalid("has an unsupported secret ref"))?;
+        let request = repo.get_request(&id.to_string()).await;
+        let request = request.map_err(|_| invalid("references an unknown request"))?;
+        ensure_in_workspace(repo, &request.workspace_id, wid)?;
+    }
+    let blob = api_secrets::load_blob_async(secrets, r).await;
+    Ok(blob.get(field).cloned().unwrap_or_default())
 }
 
 /// Whether `requested` is the token endpoint `saved` on the secret's request:

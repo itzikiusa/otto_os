@@ -873,6 +873,8 @@ pub fn module_routers(ctx: &ServerCtx) -> (Vec<Router>, Vec<Router>) {
         otto_argocd::api_router(shared.clone()),
         otto_gha::api_router(shared.clone()),
         otto_apirepo::api_router(shared.clone()),
+        otto_apiclient::saved_parts::http::api_router(shared.clone()),
+        otto_apiclient::script_run::http::api_router(shared.clone()),
         otto_messaging::api_router(shared.clone()),
         otto_dbviewer::api_router(shared.clone()),
         otto_brokers::api_router(shared.clone()),

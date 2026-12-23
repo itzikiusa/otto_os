@@ -46,6 +46,7 @@ fn exec(url: &str) -> ExecuteApiReq {
         debug_session_id: None,
         send_direct: false,
         confirm_target: None,
+        saved_auth: None,
     }
 }
 

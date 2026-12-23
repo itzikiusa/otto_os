@@ -4,7 +4,8 @@
 //! Rows keep structure, the Keychain keeps values. A secret member of an
 //! `auth` object is replaced in SQLite by a `{"$secret": "<ref>"}` marker;
 //! the value lives in one Keychain entry per request/environment:
-//! `otto.api.request.<request_id>` / `otto.api.env.<env_id>`, each a flat JSON
+//! `otto.api.request.<request_id>` / `otto.api.env.<env_id>` /
+//! `otto.api.saved.<part_id>` (a saved login), each a flat JSON
 //! map `member → value`. Markers resolve ONLY at execute time (here), never in
 //! any export path — exporters read the stored rows and see markers.
 
@@ -39,10 +40,50 @@ pub fn env_ref(env_id: &str) -> String {
     format!("otto.api.env.{env_id}")
 }
 
-/// The entity id inside a request ref, if `r` is one.
+/// What the `signing_key` marker of a request's `jwt` login names. The value is
+/// in the request's own Keychain entry ([`entry_ref`]); the marker reads
+/// differently so that a build without this login refuses the request
+/// ("unsupported secret ref") instead of sending it with no login at all.
+pub fn signing_ref(request_id: &str) -> String {
+    format!("{SIGNING_PREFIX}{request_id}")
+}
+
+/// The Keychain entry of a saved login. Its blob holds the secret members and
+/// the hosts a person let them go to ([`sent_hosts`]), and no bound url.
+pub fn saved_ref(part_id: &str) -> String {
+    format!("{SAVED_PREFIX}{part_id}")
+}
+
+const REQUEST_PREFIX: &str = "otto.api.request.";
+const SIGNING_PREFIX: &str = "otto.api.signing.";
+const SAVED_PREFIX: &str = "otto.api.saved.";
+
+/// The entity id inside a request's ref, if `r` is one.
 pub fn parse_request_ref(r: &str) -> Option<&str> {
-    r.strip_prefix("otto.api.request.")
+    r.strip_prefix(REQUEST_PREFIX)
+        .or_else(|| r.strip_prefix(SIGNING_PREFIX))
         .filter(|s| !s.is_empty())
+}
+
+/// The id of the saved login `r` names, if it is such a ref.
+pub fn parse_saved_ref(r: &str) -> Option<&str> {
+    r.strip_prefix(SAVED_PREFIX).filter(|s| !s.is_empty())
+}
+
+/// The Keychain entry holding the value of a marker for `r`.
+pub(crate) fn entry_ref(r: &str) -> String {
+    match r.strip_prefix(SIGNING_PREFIX) {
+        Some(id) => request_ref(id),
+        None => r.to_string(),
+    }
+}
+
+/// The marker ref of `member` in an auth object whose Keychain entry is `own_ref`.
+fn member_ref(own_ref: &str, member: &str) -> String {
+    match own_ref.strip_prefix(REQUEST_PREFIX) {
+        Some(id) if member == "signing_key" => signing_ref(id),
+        _ => own_ref.to_string(),
+    }
 }
 
 /// Which members of an `auth` object are secrets, per auth type.
@@ -52,6 +93,7 @@ pub fn secret_members(auth_type: &str) -> &'static [&'static str] {
         "basic" => &["password"],
         "api_key" => &["value"],
         "oauth2" => &["client_secret", "refresh_token", "password", "access_token"],
+        "jwt" => &["signing_key"],
         _ => &[],
     }
 }
@@ -64,8 +106,65 @@ pub fn marker_ref(v: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-fn make_marker(r: &str) -> Value {
+pub fn make_marker(r: &str) -> Value {
     json!({ MARKER_KEY: r })
+}
+
+/// Member of a stored request's `auth` beside its link to a saved login
+/// (`extras.saved.auth`): a marker naming that login. The build before saved
+/// logins ignores the link, and by this marker refuses to send the request
+/// instead of sending it without its login. Only the daemon writes it.
+pub const SAVED_GUARD: &str = "saved";
+
+/// `auth` for a stored request, with the guard it needs: the one of its link to
+/// `login`; or, for a `jwt` login of its own without a key, one that names
+/// nothing. The build before it does not know that login either, and has no
+/// `signing_key` marker to refuse.
+pub fn with_saved_guard(auth: Value, login: Option<&str>) -> Value {
+    let mut map = match without_guard(auth) {
+        Value::Object(map) => map,
+        Value::Null => Map::new(),
+        other => return other,
+    };
+    let guard = match login {
+        Some(id) => Some(saved_ref(id)),
+        None => lacks_signing_key(&map).then(|| SIGNING_PREFIX.to_string()),
+    };
+    if let Some(guard) = guard {
+        map.insert(SAVED_GUARD.into(), make_marker(&guard));
+    }
+    Value::Object(map)
+}
+
+/// `auth` without the daemon's guard.
+pub fn without_guard(mut auth: Value) -> Value {
+    if let Some(map) = auth.as_object_mut() {
+        map.remove(SAVED_GUARD);
+    }
+    auth
+}
+
+fn lacks_signing_key(auth: &Map<String, Value>) -> bool {
+    auth.get("type").and_then(Value::as_str) == Some("jwt")
+        && match auth.get("signing_key") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(key)) => key.is_empty(),
+            Some(_) => false,
+        }
+}
+
+/// The saved login `auth`'s guard names.
+pub fn saved_guard(auth: &Value) -> Option<&str> {
+    parse_saved_ref(marker_ref(auth.get(SAVED_GUARD)?)?)
+}
+
+/// Whether `text` is one `{{NAME}}` and nothing else: it names where a
+/// secret is, and is none itself.
+pub fn is_placeholder(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("{{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .is_some_and(|name| !name.trim().is_empty() && !name.contains(['{', '}']))
 }
 
 /// Split plaintext secret members out of `auth` for persistence (lazy
@@ -202,10 +301,14 @@ fn split_members(
     let mut out = obj.clone();
     let mut blob: BTreeMap<String, String> = BTreeMap::new();
     for member in members {
+        let own_ref = member_ref(own_ref, member);
         match obj.get(*member) {
+            // A saved login keeps the NAME of an environment secret in sight;
+            // the send fills it in under that secret's own host rule.
+            Some(Value::String(s)) if is_placeholder(s) && parse_saved_ref(&own_ref).is_some() => {}
             Some(Value::String(s)) if !s.is_empty() => {
                 blob.insert((*member).to_string(), s.clone());
-                out.insert((*member).to_string(), make_marker(own_ref));
+                out.insert((*member).to_string(), make_marker(&own_ref));
             }
             Some(v) => {
                 if let Some(r) = marker_ref(v) {
@@ -267,7 +370,7 @@ pub fn resolve_auth_markers(
             ));
         }
         if !blobs.contains_key(r) {
-            blobs.insert(r.clone(), load_blob(secrets, r));
+            blobs.insert(r.clone(), load_blob(secrets, &entry_ref(r)));
         }
     }
     for (field, r) in marked {
@@ -289,6 +392,7 @@ pub fn redact_auth(auth: &Value) -> Value {
     };
     let auth_type = obj.get("type").and_then(Value::as_str).unwrap_or("none");
     let mut out = obj.clone();
+    out.remove(SAVED_GUARD);
     for member in secret_members(auth_type) {
         match obj.get(*member) {
             Some(Value::String(s)) if !s.is_empty() => {
@@ -838,7 +942,7 @@ pub async fn resolve_auth_markers_async(
         .into_iter()
         .filter(|r| parse_request_ref(r).is_some_and(|rid| allowed.contains(rid)))
     {
-        if let std::collections::btree_map::Entry::Vacant(slot) = snap.0.entry(r) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = snap.0.entry(entry_ref(&r)) {
             let v = otto_core::secrets::get_async(secrets, slot.key()).await;
             slot.insert(v);
         }

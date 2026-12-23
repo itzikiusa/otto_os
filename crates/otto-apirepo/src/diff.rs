@@ -2,7 +2,7 @@
 //! request is compared with what Otto generated for it: a part that still
 //! matches takes the new value, a part the person edited stays. Pure.
 
-use otto_apiclient::secrets::{marker_ref, secret_members};
+use otto_apiclient::secrets::{marker_ref, saved_guard, secret_members};
 use otto_core::domain::ApiRequest;
 use serde_json::{json, Value};
 
@@ -81,7 +81,9 @@ pub fn edited(r: &ApiRequest, base: &Generated) -> Vec<String> {
     add(rows(&r.query) != rows(&base.query), PARAMETERS);
     add(rows(&r.headers) != rows(&base.headers), HEADERS);
     add(!same_body(r, base), BODY);
-    add(!same_login(&r.auth, &base.auth), LOGIN);
+    // A preset the person chose stands in for the generated login.
+    let chosen = saved_guard(&r.auth).is_some();
+    add(chosen || !same_login(&r.auth, &base.auth), LOGIN);
     add(notes(r).trim() != base.docs.trim(), NOTES);
     out
 }
@@ -332,6 +334,14 @@ pub(crate) mod tests {
         let base = generated();
         let mut r = request(&base);
         r.auth = json!({"type": "none"});
+        assert_eq!(edited(&r, &base), vec![LOGIN]);
+    }
+
+    #[test]
+    fn a_preset_login_is_the_persons_choice() {
+        let base = generated();
+        let mut r = request(&base);
+        r.auth["saved"] = json!({"$secret": "otto.api.saved.p1"});
         assert_eq!(edited(&r, &base), vec![LOGIN]);
     }
 }

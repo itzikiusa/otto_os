@@ -14,14 +14,19 @@ license.workspace = true
 #    secret <-> host binding, cookie jars, SSH/SOCKS tunnels, send, history,
 #    automation steps) behind the `ApiClientCtx` trait the server implements.
 #  - `secrets`: Keychain-backed auth members / environment variables.
-# The axum handlers (auth, workspace lookups) stay in otto-server.
+# The axum handlers (auth, workspace lookups) stay in otto-server, except the
+# router of `saved_parts`, which needs nothing from the server but that trait.
 
 [dependencies]
 otto-core.workspace = true
 otto-netguard.workspace = true
+# Scripts in Python, Shell, Go, Java and Rust run confined (`script_run`).
+otto-sandbox.workspace = true
 tokio.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# Insertion order for the claims of `pm.jwt.sign`. The daemon has it anyway via
+# bson; declared here so that a build of this crate alone signs the same token.
+serde_json = { workspace = true, features = ["preserve_order"] }
 futures-util.workspace = true
 sha2.workspace = true
 hex.workspace = true
@@ -36,8 +41,12 @@ tonic.workspace = true
 boa_engine = "0.22.0"
 # `matches` assertions in `rest` (same version otto-server pins).
 regex = "1.13.2"
+# The router of `saved_parts`.
+axum.workspace = true
 # Basic-auth decoding in `rest`'s curl parser.
 base64.workspace = true
+# The tokens of a "Signed token (JWT)" login and `pm.jwt` / `pm.crypto`.
+ring.workspace = true
 libc = "0.2.191"
 otto-state.workspace = true
 otto-ssh.workspace = true
@@ -53,6 +62,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
+# `oneshot` on the router of `script_run`.
+tower = { version = "0.5.3", features = ["util"] }
 # The gRPC endpoint test builds a TLS config, which needs the process-level
 # rustls provider `ottod` installs at startup. Same version/feature ottod pins.
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs"] }

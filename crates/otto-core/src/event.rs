@@ -199,7 +199,7 @@ pub enum Event {
     /// environment or automation was created, updated, deleted or imported —
     /// by a person or an agent tool. The UI drops its 60 s list cache for the
     /// workspace on this. `kind` is `request` | `collection` | `environment` |
-    /// `automation`; `id` is `None` for bulk changes (imports). Ids only.
+    /// `automation` | `saved_part`; `id` is `None` for bulk changes (imports). Ids only.
     ApiClientChanged {
         workspace_id: Id,
         kind: String,

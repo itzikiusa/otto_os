@@ -1579,6 +1579,130 @@
       "err": "api_upsert_request failed: {\"ok\":true}"
     }
   },
+  "otto_api_list_presets {}": {
+    "args": {},
+    "requests": [
+      [
+        "GET",
+        "/workspaces/ws-test/api-client/saved-parts?shape=agent",
+        null
+      ]
+    ],
+    "result": {
+      "ok": {
+        "ok": true
+      },
+      "rows": 0
+    }
+  },
+  "otto_api_list_presets {\"preset\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"}": {
+    "args": {
+      "preset": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    },
+    "requests": [
+      [
+        "GET",
+        "/workspaces/ws-test/api-client/saved-parts/01ARZ3NDEKTSV4RRFFQ69G5FAV?shape=agent",
+        null
+      ]
+    ],
+    "result": {
+      "ok": {
+        "ok": true
+      },
+      "rows": 0
+    }
+  },
+  "otto_api_save_preset {\"kind\":\"headers\",\"name\":\"n\",\"data\":{\"headers\":[]}}": {
+    "args": {
+      "kind": "headers",
+      "name": "n",
+      "data": {
+        "headers": []
+      }
+    },
+    "requests": [
+      [
+        "POST",
+        "/mcp/otto-tools/invoke",
+        {
+          "tool": "otto.api_save_preset",
+          "arguments": {
+            "kind": "headers",
+            "name": "n",
+            "data": {
+              "headers": []
+            },
+            "workspace_id": "ws-test"
+          },
+          "wait_seconds": 300
+        }
+      ]
+    ],
+    "result": {
+      "err": "api_save_preset failed: {\"ok\":true}"
+    }
+  },
+  "otto_api_save_preset {\"preset\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"data\":{\"code\":\"x\"},\"lang\":\"python\"}": {
+    "args": {
+      "preset": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "data": {
+        "code": "x"
+      },
+      "lang": "python"
+    },
+    "requests": [
+      [
+        "POST",
+        "/mcp/otto-tools/invoke",
+        {
+          "tool": "otto.api_save_preset",
+          "arguments": {
+            "preset": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "data": {
+              "code": "x"
+            },
+            "lang": "python",
+            "workspace_id": "ws-test"
+          },
+          "wait_seconds": 300
+        }
+      ]
+    ],
+    "result": {
+      "err": "api_save_preset failed: {\"ok\":true}"
+    }
+  },
+  "otto_api_use_preset {\"preset\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"request_ids\":[\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"],\"when\":\"after\"}": {
+    "args": {
+      "preset": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "request_ids": [
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+      ],
+      "when": "after"
+    },
+    "requests": [
+      [
+        "POST",
+        "/mcp/otto-tools/invoke",
+        {
+          "tool": "otto.api_use_preset",
+          "arguments": {
+            "preset": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "request_ids": [
+              "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+            ],
+            "when": "after",
+            "workspace_id": "ws-test"
+          },
+          "wait_seconds": 300
+        }
+      ]
+    ],
+    "result": {
+      "err": "api_use_preset failed: {\"ok\":true}"
+    }
+  },
   "otto_api_run_automation {\"automation_id\":\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"}": {
     "args": {
       "automation_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"

@@ -10,6 +10,8 @@ pub use otto_k8s;
 pub mod agent_session;
 pub mod agent_tasks_nudge;
 pub mod api_helpers;
+/// Scripts in Python, Shell, Go, Java and Rust.
+pub use otto_apiclient::script_run as api_script_run;
 /// Moved to `otto-apiclient`; re-exported so `crate::api_scripts` paths hold.
 pub use otto_apiclient::scripts as api_scripts;
 pub mod api_secrets;

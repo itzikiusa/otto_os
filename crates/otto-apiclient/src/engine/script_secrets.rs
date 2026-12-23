@@ -96,7 +96,7 @@ impl ScriptSecrets {
                 continue;
             }
             return Err(format!(
-                "the pre-request script computes with secret '{key}', but scripts only see the placeholder {placeholder}, never the value — the request would carry a wrong credential. Put {placeholder} in the request itself (signing with a stored secret is not supported in saved or automated runs)"
+                "the pre-request script computes with secret '{key}', but scripts only see the placeholder {placeholder}, never the value — the request would carry a wrong credential. Put {placeholder} in the request itself (to sign a token with a stored key use the login type \"Signed token (JWT)\")"
             ));
         }
         Ok(())

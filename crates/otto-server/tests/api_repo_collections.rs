@@ -341,6 +341,66 @@ async fn an_update_follows_the_code_and_keeps_the_persons_edits() {
     assert_eq!(exported["paths"]["/orders"]["get"]["summary"], "My list");
 }
 
+/// What presets give a request is in the document, without the key; an update
+/// from the code leaves the preset login alone.
+#[tokio::test]
+async fn presets_are_written_into_the_document_and_kept_by_an_update() {
+    let d = boot().await;
+    let (id, _) = d.collection("Dev", "https://dev.example.com").await;
+    let login = json!({"kind": "auth", "name": "Internal", "data": {"auth": {
+        "type": "jwt", "algorithm": "HS256", "signing_key": "invented-key-51",
+        "key_encoding": "text", "subject": "", "expires_in_minutes": 5, "claims": "",
+        "header": "x-internal-token", "prefix": ""}}});
+    let headers = json!({"kind": "headers", "name": "Team", "data": {"headers": [
+        {"key": "x-team", "value": "orders", "enabled": true}]}});
+    for part in [login, headers] {
+        let made = d.ok("POST", "/saved-parts", Some(part)).await;
+        let path = format!("/saved-parts/{}/use", made["id"].as_str().unwrap());
+        let body = json!({"collection_id": id, "replace": true});
+        let used = d.ok("POST", &path, Some(body)).await;
+        assert_eq!(used["changed"].as_array().unwrap().len(), 2, "{used}");
+    }
+    let path = format!("/collections/{id}/openapi");
+    let document = d.ok("GET", &path, None).await;
+    let op = &document["paths"]["/orders"]["get"];
+    let team = op["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "x-team");
+    assert_eq!(team.unwrap()["example"], "orders", "{op}");
+    let scheme = op["security"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    assert_eq!(
+        document["components"]["securitySchemes"][scheme],
+        json!({"type": "apiKey", "in": "header", "name": "x-internal-token"})
+    );
+    let text = document.to_string();
+    assert!(
+        !text.contains("invented-key-51") && !text.contains("$secret"),
+        "{text}"
+    );
+
+    // The code asks for another login: the preset stays.
+    let before = d.requests().await;
+    let next = SPEC.replace("{name: limit,", "{name: page,")
+        + "  securitySchemes: {bearer: {type: http, scheme: bearer}}\nsecurity: [{bearer: []}]\n";
+    write_spec(d.code.path(), &next);
+    let job = d.read(json!({ "collection_id": id })).await;
+    d.apply(&job, json!({})).await;
+    let after = d.requests().await;
+    assert_eq!(before.len(), after.len());
+    for was in before {
+        let now = after.iter().find(|r| r["id"] == was["id"]).unwrap();
+        assert_eq!(now["auth"], was["auth"]);
+        assert_eq!(now["extras"]["saved"], was["extras"]["saved"]);
+    }
+}
+
 /// Two hosts for one path and two patterns for one place are four requests, and
 /// stay four when the code is read again.
 #[tokio::test]

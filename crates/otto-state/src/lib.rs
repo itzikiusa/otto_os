@@ -5,6 +5,8 @@
 pub mod activity;
 pub mod agent_runtime;
 pub mod api_client;
+pub mod api_saved_parts;
+pub mod api_script_approvals;
 pub mod archive_schema;
 pub mod audit;
 pub mod aws_accounts;
@@ -86,6 +88,7 @@ pub use api_client::{
     stale_request, ApiClientRepo, NewApiAutomation, NewApiCollection, NewApiEnvironment,
     NewApiHistory, NewApiRequest,
 };
+pub use api_saved_parts::SavedPartUser;
 pub use audit::{AuditRepo, NewAuditEntry};
 pub use aws_accounts::{AwsAccountPatch, AwsAccountRow, AwsAccountsRepo, NewAwsAccount};
 pub use broker_audit::{BrokerAuditRepo, BrokerAuditRow};

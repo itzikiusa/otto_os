@@ -294,6 +294,9 @@ pub const CATEGORIES: &[Category] = &[
             "browser/ephemeral-headed-udd",
             "browser_summarize",
             "jupyter-runtime",
+            // Compiled scripts of the API client; it keeps both small itself.
+            "api-client-scripts/compiled",
+            "api-client-scripts/go-build",
         ])],
         clean: Clean::OldEntries,
     },

@@ -82,7 +82,7 @@ impl Batch {
             api_secrets::split_auth_secrets_for_save(login, &own, &BTreeMap::new(), url, true)
                 .map_err(Error::Invalid)?;
         self.logins.insert(request_id.clone(), blob);
-        Ok(row)
+        Ok(api_secrets::with_saved_guard(row, None))
     }
 
     /// A generated request in `folder_id`.

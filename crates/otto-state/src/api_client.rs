@@ -276,14 +276,14 @@ impl ApiClientRepo {
     }
 
     /// A query of `sql` + `workspace_id IN (…)` over [`Self::scope`].
-    fn scoped_query(&self, sql: &'static str, ws: &Id) -> QueryBuilder<Sqlite> {
+    pub(crate) fn scoped_query(&self, sql: &'static str, ws: &Id) -> QueryBuilder<Sqlite> {
         let mut qb = QueryBuilder::new(sql);
         self.push_ws_in(&mut qb, ws);
         qb
     }
 
     /// Push `workspace_id IN (…)` over [`Self::scope`], bound.
-    fn push_ws_in(&self, qb: &mut QueryBuilder<Sqlite>, ws: &Id) {
+    pub(crate) fn push_ws_in(&self, qb: &mut QueryBuilder<Sqlite>, ws: &Id) {
         qb.push("workspace_id IN (");
         let mut list = qb.separated(", ");
         for w in self.scope(ws) {
@@ -513,7 +513,7 @@ impl ApiClientRepo {
     }
 
     /// The sidebar / discovery projection of [`Self::list_requests`] — scalar
-    /// columns plus `auth.type`, the SSH flag and the agent stamp, never the
+    /// columns plus `auth.type` (the saved login's, when it uses one), the SSH flag and the agent stamp, never the
     /// body, headers, scripts, docs or multipart files (perf F3/F4: the
     /// overview and the API page's tree loaded every request in full).
     pub async fn list_request_summaries(
@@ -523,7 +523,11 @@ impl ApiClientRepo {
     ) -> Result<Vec<otto_core::api::ApiOverviewRequest>> {
         let mut qb = self.scoped_query(
             "SELECT id, name, method, url, collection_id, \
-                    COALESCE(CASE WHEN json_valid(auth_json) \
+                    COALESCE((SELECT json_extract(p.data_json, '$.auth.type') \
+                                FROM api_saved_parts p \
+                               WHERE p.id = CASE WHEN json_valid(extras_json) \
+                                     THEN json_extract(extras_json, '$.saved.auth') END), \
+                             CASE WHEN json_valid(auth_json) \
                                   THEN json_extract(auth_json, '$.type') END, 'none') AS auth_type, \
                     ssh_connection_id IS NOT NULL AS has_ssh, \
                     k8s_route_json IS NOT NULL AS has_k8s, \

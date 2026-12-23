@@ -794,14 +794,16 @@ mod tests {
     #[test]
     fn operations_kept_beside_the_others_are_operations_too() {
         let spec = twins();
-        let keys: Vec<String> = operations(&spec).into_iter().map(|o| o.key).collect();
+        // The order of the paths is the JSON library's.
+        let mut keys: Vec<String> = operations(&spec).into_iter().map(|o| o.key).collect();
+        keys.sort();
         assert_eq!(
             keys,
             [
                 "GET /offers [www.a.example]",
                 "GET /offers [www.b.example]",
-                "GET /seeds/{word} [word=popular|new]",
                 "GET /seeds/{id} [id=[0-9]+]",
+                "GET /seeds/{word} [word=popular|new]",
                 "PURGE /seeds/{word}",
             ]
         );

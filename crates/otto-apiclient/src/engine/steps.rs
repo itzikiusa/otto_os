@@ -79,10 +79,16 @@ pub async fn run_step(
         .unwrap_or("")
         .to_string();
 
-    // Load the saved request (must belong to this workspace).
+    // Load the saved request (must belong to this workspace), its saved parts
+    // put in; a pinned one has them already.
     let request = match match pinned {
         Some(request) => Ok(request),
-        None => load_step_request(repo, wid, &request_id).await,
+        None => match load_step_request(repo, wid, &request_id).await {
+            Ok(request) => with_saved_parts(repo, wid, request)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        },
     } {
         Ok(r) => r,
         Err(msg) => {
@@ -120,6 +126,11 @@ pub async fn run_step(
     }
 
     let mut exec = request_to_execute(&request);
+    if let Err(error) =
+        put_saved_login(repo, wid, &mut exec, binding.is_some_and(|b| b.enforce)).await
+    {
+        return not_sent(request_id, request.name, error.to_string());
+    }
     apply_extras_settings(&extras, &mut exec);
     // A Thread Flow check targets the app it started, never the cluster the
     // environment names.
@@ -141,43 +152,16 @@ pub async fn run_step(
     };
     let mut script_asserts: Vec<Value> = Vec::new();
     let mut scripts_ok = true;
-    // Scripts see `{{KEY}}` placeholders for the environment's secrets, never
-    // their values (see `ScriptSecrets`); the send substitutes them.
-    let script_secrets = |vars: &serde_json::Map<String, Value>| match binding {
-        Some(binding) => ScriptSecrets::new(vars, &binding.env_blob, &binding.secret_keys),
-        None => ScriptSecrets::default(),
-    };
+    let none = (BTreeMap::new(), Vec::new());
+    let (env_blob, secret_keys) =
+        binding.map_or((&none.0, &none.1), |b| (&b.env_blob, &b.secret_keys));
 
-    // Pre-request script: may mutate method/url/headers/body and set vars.
-    let pre_code = extras
-        .pointer("/scripts/pre")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !pre_code.trim().is_empty() {
-        let script_req = ScriptRequest {
-            method: exec.method.clone(),
-            url: exec.url.clone(),
-            headers: exec.headers.clone(),
-            body: exec.body.clone(),
-        };
-        let secrets = script_secrets(&*vars);
-        let svars = secrets.script_vars(vars);
-        let mut out = api_scripts::run_pre_request_isolated(pre_code, &script_req, &svars).await;
-        let error = match out.error.take() {
-            Some(err) => Some(format!("pre-request script failed: {err}")),
-            None => secrets.check_pre(pre_code, &script_req, &out).err(),
-        };
-        if let Some(error) = error {
-            return not_sent(request_id, request.name, error);
-        }
-        secrets.restore(&mut out.vars);
-        if let Some(mutated) = out.request {
-            exec.method = mutated.method;
-            exec.url = mutated.url;
-            exec.headers = mutated.headers;
-            exec.body = mutated.body;
-        }
-        merge_string_vars(vars, &out.vars);
+    // Scripts before sending: may mutate method/url/headers/body and set vars.
+    let scripts = scripts_of(&extras, "pre");
+    let runner = ScriptRunner::new(ctx, wid, actor);
+    let ready = run_pre_scripts(&runner, &scripts, &mut exec, vars, env_blob, secret_keys).await;
+    if let Err(error) = ready {
+        return not_sent(request_id, request.name, error);
     }
 
     // GraphQL: combine the query body + stored variables into the standard
@@ -213,6 +197,14 @@ pub async fn run_step(
         }
     }
 
+    // A saved login goes only to the hosts a person let it go to, also when a
+    // person starts the run: many requests share it, and nobody is asked here.
+    if exec.saved_auth.is_some() {
+        if let Err(error) = login_stays_home(ctx, repo, wid, &exec, vars).await {
+            return not_sent(request_id, request.name, error);
+        }
+    }
+
     // A `{{var}}` nothing defines (an earlier extraction missed, a dataset
     // column is absent) fails the step — never send the literal placeholder.
     let unresolved = unresolved_placeholders(&exec, vars);
@@ -224,29 +216,31 @@ pub async fn run_step(
             ));
     }
 
-    // A step carrying an environment secret never follows a redirect off its
-    // host (see `prepare_request_with`) — whoever started the run, as on an
-    // interactive send.
-    let credentialed = match binding {
-        Some(b) => uses_env_secret(&exec, vars, &b.env_blob, &b.secret_keys),
-        None => false,
+    // Resolve `$secret` auth markers (this stored request's own ref, or its
+    // saved login's) and sign the token of a login that has one.
+    let resolved = match exec.saved_auth {
+        Some(_) => match login_with_blob(ctx, repo, wid, &exec).await {
+            Ok(owners) => resolve_exec_auth_with_prefetched(repo, wid, &exec, &owners).await,
+            Err(error) => Err(error.to_string()),
+        },
+        None => api_secrets::resolve_auth_markers_async(
+            ctx.secrets(),
+            &mut exec.auth,
+            std::slice::from_ref(&request.id),
+        )
+        .await
+        .map(|()| exec.clone()),
+    };
+    let ready = resolved.and_then(|mut exec| {
+        let credentialed = carries_env_secret(&exec, vars, binding)?;
+        Ok((sign_login(&mut exec, vars)?, credentialed, exec))
+    });
+    let (signed_values, credentialed, exec) = match ready {
+        Ok(ready) => ready,
+        Err(msg) => return not_sent(request_id, request.name, msg),
     };
 
-    // Resolve `$secret` auth markers (this stored request's own ref only).
-    if let Err(msg) = api_secrets::resolve_auth_markers_async(
-        ctx.secrets(),
-        &mut exec.auth,
-        std::slice::from_ref(&request.id),
-    )
-    .await
-    {
-        return not_sent(request_id, request.name, msg);
-    }
-
-    let post_code = extras
-        .pointer("/scripts/post")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let post_scripts = scripts_of(&extras, "post");
     // Select body capture based on what assertions, extractions, and scripts
     // actually read: status/header/duration-only steps drain bounded bytes
     // without buffering; body-inspecting steps keep only the text preview
@@ -255,7 +249,7 @@ pub async fn run_step(
     let capture = if flow_check {
         BodyCapture::PreviewComplete
     } else {
-        step_body_capture(step, post_code)
+        step_body_capture(step, !post_scripts.is_empty())
     };
 
     // Send via the shared single-request path (same reqwest logic as /execute).
@@ -338,54 +332,25 @@ pub async fn run_step(
 
             // Post-response script: chaining (set vars) + pm.test results,
             // reported alongside the step's declarative assertions.
-            if !post_code.trim().is_empty() {
-                let mut headers_map = BTreeMap::new();
-                if let Some(arr) = resp.headers.as_array() {
-                    for h in arr {
-                        let k = h.get("key").and_then(Value::as_str).unwrap_or("");
-                        let v = h.get("value").and_then(Value::as_str).unwrap_or("");
-                        if !k.is_empty() {
-                            headers_map.insert(k.to_ascii_lowercase(), v.to_string());
-                        }
-                    }
-                }
-                let script_resp = ScriptResponse {
-                    code: resp.status,
-                    status: resp.status_text.clone(),
-                    response_time: resp.duration_ms,
-                    headers: headers_map,
-                    body_text: resp.body.clone(),
-                };
-                let secrets = script_secrets(&*vars);
-                let svars = secrets.script_vars(vars);
-                let mut out =
-                    api_scripts::run_post_response_isolated(post_code, &script_resp, &svars).await;
-                if out.error.is_none() {
-                    secrets.restore(&mut out.vars);
-                    merge_string_vars(vars, &out.vars);
-                }
-                for t in &out.tests {
-                    if !t.passed {
-                        scripts_ok = false;
-                    }
+            let done = run_post_scripts(&runner, &post_scripts, &resp, vars, env_blob, secret_keys);
+            for done in done.await {
+                for t in &done.tests {
+                    scripts_ok &= t.passed;
                     script_asserts.push(json!({
                         "desc": format!("script: {}", t.name),
                         "passed": t.passed,
                     }));
                 }
-                if let Some(err) = out.error {
+                if let Some(desc) = done.failure("post-response script error") {
                     scripts_ok = false;
-                    script_asserts.push(json!({
-                        "desc": format!("post-response script error: {err}"),
-                        "passed": false,
-                    }));
+                    script_asserts.push(json!({"desc": desc, "passed": false}));
                 }
             }
 
             let mut all_asserts = assertions_value.as_array().cloned().unwrap_or_default();
             all_asserts.extend(script_asserts);
 
-            ApiRunStepResult {
+            let mut result = ApiRunStepResult {
                 request_id,
                 name: request.name,
                 status: Some(resp.status),
@@ -399,7 +364,13 @@ pub async fn run_step(
                     truncate_string(&mut body, 2048);
                     body
                 }),
+            };
+            // A server that echoes the request must not put its token there.
+            api_secrets::scrub_json(&mut result.assertions, &signed_values);
+            if let Some(excerpt) = &mut result.response_excerpt {
+                api_secrets::scrub_string_in_place(excerpt, &signed_values);
             }
+            result
         }
         Err(err) => {
             // Request failed: still evaluate assertions (against a null body and
@@ -421,11 +392,74 @@ pub async fn run_step(
                 duration_ms: 0,
                 ok: false,
                 assertions: assertions_value,
-                error: Some(err),
+                error: Some(api_secrets::scrub_str(&err, &signed_values)),
                 response_excerpt: None,
             }
         }
     }
+}
+
+/// Whether `exec`, its login resolved, carries an environment secret: such a
+/// step never follows a redirect off its host (see [`prepare_request_with`]),
+/// whoever started the run, as on an interactive send. In an agent's run it is
+/// an error when the host is not one of that secret's: what is sent decides,
+/// also when the login changed since the check above.
+fn carries_env_secret(
+    exec: &ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+    binding: Option<&StepSecretBinding>,
+) -> Result<bool, String> {
+    let Some(b) = binding else {
+        return Ok(false);
+    };
+    let carries = uses_env_secret(exec, vars, &b.env_blob, &b.secret_keys);
+    match host_of(&substitute(&exec.url, vars)) {
+        Some(host) if carries && b.enforce && !b.bound_hosts.contains(&host) => {
+            Err(new_host_conflict(&host, true).to_string())
+        }
+        _ => Ok(carries),
+    }
+}
+
+/// The saved login `exec` uses with what the Keychain holds of it.
+async fn login_with_blob(
+    ctx: &dyn ApiClientCtx,
+    repo: &ApiClientRepo,
+    wid: &Id,
+    exec: &ExecuteApiReq,
+) -> EngineResult<Vec<OwnerBlob>> {
+    let mut out = Vec::new();
+    for owner in marker_owners(repo, wid, exec).await {
+        let blob = api_secrets::load_blob_checked_async(ctx.secrets(), &owner.entry()).await?;
+        out.push((owner, Some(blob)));
+    }
+    Ok(out)
+}
+
+/// Why the saved login of a step may not go where the step does, if so.
+async fn login_stays_home(
+    ctx: &dyn ApiClientCtx,
+    repo: &ApiClientRepo,
+    wid: &Id,
+    exec: &ExecuteApiReq,
+    vars: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let owners = login_with_blob(ctx, repo, wid, exec).await;
+    let owners = owners.map_err(|error| error.to_string())?;
+    let Some(host) = host_of(&substitute(&exec.url, vars)) else {
+        return Ok(());
+    };
+    for (owner, blob) in &owners {
+        if let (SecretOwner::Login(part), Some(blob)) = (owner, blob) {
+            if !api_secrets::sent_hosts(blob).contains(&host) {
+                return Err(format!(
+                    "Not sent: the preset “{}” may not go to host '{host}' yet. Send this request once from the API page and confirm the host",
+                    part.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A step that never reached its send.
@@ -510,6 +544,9 @@ pub fn request_to_execute(request: &ApiRequest) -> ExecuteApiReq {
         body_mode: request.body_mode.clone(),
         body: request.body.clone(),
         auth: request.auth.clone(),
+        saved_auth: SavedLinks::of(request.extras.as_ref())
+            .ok()
+            .and_then(|links| links.auth),
         // Variables are supplied by the runner's chained map, not an env id.
         environment_id: None,
         timeout_ms: None,
@@ -526,9 +563,8 @@ pub fn request_to_execute(request: &ApiRequest) -> ExecuteApiReq {
 }
 
 /// Select the minimal [`BodyCapture`] needed for an automation step.
-fn step_body_capture(step: &Value, post_code: &str) -> BodyCapture {
-    let needs_body =
-        !post_code.trim().is_empty() || step_needs_json_body(step) || step_needs_text_body(step);
+fn step_body_capture(step: &Value, scripts: bool) -> BodyCapture {
+    let needs_body = scripts || step_needs_json_body(step) || step_needs_text_body(step);
     let needs_duration = step
         .get("assertions")
         .and_then(Value::as_array)

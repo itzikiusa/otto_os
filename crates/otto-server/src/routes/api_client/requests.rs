@@ -1,5 +1,8 @@
 //! API-client saved-request routes (split out of `routes/api_client.rs`).
 
+use otto_apiclient::request_auth::{check_links, stamp_agent, validate_extras, AuthSave};
+use otto_apiclient::saved_parts::{self, with_presets};
+
 use super::*;
 
 #[derive(Debug, Deserialize)]
@@ -52,15 +55,18 @@ pub async fn get_request(
     Query(shape): Query<RequestShape>,
     State(ctx): State<ServerCtx>,
     CurrentUser(user): CurrentUser,
-) -> ApiResult<Json<ApiRequest>> {
+) -> ApiResult<Json<Value>> {
     require_ws_role(&ctx, &user, &wid, WorkspaceRole::Viewer).await?;
     let req = repo(&ctx).get_request(&id).await?;
     require_ws_role(&ctx, &user, &req.workspace_id, WorkspaceRole::Viewer).await?;
-    Ok(Json(if shape.shape.as_deref() == Some("agent") {
-        shape_request_agent(req)
-    } else {
-        req
-    }))
+    if shape.shape.as_deref() != Some("agent") {
+        return Ok(Json(json!(req)));
+    }
+    let visible = scoped(&ctx, &user, WorkspaceRole::Viewer).await?;
+    let presets = saved_parts::named(&visible, &wid, req.extras.as_ref()).await;
+    let mut out = json!(shape_request_agent(req));
+    out["presets"] = presets;
+    Ok(Json(out))
 }
 
 /// Apply the bounded, credential-masked request shape used by agents.
@@ -91,7 +97,12 @@ pub async fn create_request(
         return Err(Error::Invalid("request name must not be empty".into()).into());
     }
     req.k8s_route = saved_route(req.k8s_route.take(), req.ssh_connection_id.as_ref())?;
-    let mut extras = validate_extras(req.extras.clone())?;
+    let editable = scoped(&ctx, &user, WorkspaceRole::Editor).await?;
+    let mut extras = validate_extras(req.extras.take())?;
+    if let Some(names) = req.presets.take() {
+        extras = with_presets(&editable, &wid, extras, &names).await?;
+    }
+    let links = check_links(&editable, &wid, extras.as_ref(), None).await?;
     // Authorship by CREDENTIAL (header or token), not by header alone.
     let author = agent_author(&headers, &auth);
     if let Some(session_id) = &author {
@@ -106,20 +117,17 @@ pub async fn create_request(
     // Pre-generate the id so secret members can move to the Keychain BEFORE the
     // row exists (lazy migration on save; plaintext never touches SQLite).
     let id = otto_core::new_id();
-    let own_ref = api_secrets::request_ref(&id);
-    let (auth_row, blob) = api_secrets::split_auth_secrets_for_save(
-        &normalize_json_object(req.auth.clone()),
-        &own_ref,
-        &BTreeMap::new(),
-        &req.url,
-        author.is_none(),
-    )
-    .map_err(|m| ApiError(Error::Invalid(m)))?;
-    // A brand-new id has no Keychain item: an empty blob would only issue a
-    // synchronous Keychain delete per created request (3k on an import).
-    if !blob.is_empty() {
-        api_secrets::store_blob_async(&ctx.secrets, &own_ref, &blob).await?;
-    }
+    let login = AuthSave {
+        repo: &editable,
+        secrets: &ctx.secrets,
+        wid: &wid,
+        id: &id,
+        existing: None,
+        url: &req.url,
+        links: &links,
+        agent: author.is_some(),
+    };
+    let auth_row = login.store(merged_auth_for_update(&req.auth)).await?.row;
 
     let mut new = req_to_new(&home, req, position, extras);
     new.id = Some(id);
@@ -165,13 +173,19 @@ pub async fn update_request(
         existing.workspace_id.clone()
     };
     req.k8s_route = saved_route(req.k8s_route.take(), req.ssh_connection_id.as_ref())?;
-    let incoming_extras = validate_extras(req.extras.clone())?;
-    let mut extras = if req.extras.is_none() {
-        existing.extras.clone()
-    } else {
-        incoming_extras
-    };
+    let editable = scoped(&ctx, &user, WorkspaceRole::Editor).await?;
     let author = agent_author(&headers, &auth);
+    let mut extras = match req.extras.take() {
+        None => existing.extras.clone(),
+        incoming => validate_extras(incoming)?,
+    };
+    if author.is_some() {
+        saved_parts::keep_links(&mut extras, existing.extras.as_ref());
+    }
+    if let Some(names) = req.presets.take() {
+        extras = with_presets(&editable, &wid, extras, &names).await?;
+    }
+    let links = check_links(&editable, &wid, extras.as_ref(), existing.extras.as_ref()).await?;
     if let Some(session_id) = &author {
         extras = Some(stamp_agent(extras, session_id.as_deref()));
     }
@@ -179,48 +193,23 @@ pub async fn update_request(
     // Lazy secret migration: plaintext secret members move to the Keychain;
     // markers sent back unchanged keep their stored values. A person's save
     // binds them to the saved url; an agent's keeps the recorded one.
-    let own_ref = api_secrets::request_ref(&id);
-    let is_none_auth = |v: &Value| {
-        v.as_object().is_none_or(|m| {
-            m.is_empty() || (m.len() == 1 && m.get("type").and_then(Value::as_str) == Some("none"))
-        })
+    let login = AuthSave {
+        repo: &editable,
+        secrets: &ctx.secrets,
+        wid: &wid,
+        id: &id,
+        existing: Some(&existing),
+        url: &req.url,
+        links: &links,
+        agent: author.is_some(),
     };
-    let mut rollback_blob = None;
-    let auth_row = match merged_auth_for_update(&req.auth) {
-        None => existing.auth.clone(),
-        Some(incoming) => {
-            let normalized = normalize_json_object(incoming);
-            if is_none_auth(&normalized) && is_none_auth(&existing.auth) {
-                normalized
-            } else {
-                let previous_blob =
-                    api_secrets::load_blob_checked_async(&ctx.secrets, &own_ref).await?;
-                let (auth_row, blob) = api_secrets::split_auth_secrets_for_save(
-                    &normalized,
-                    &own_ref,
-                    &previous_blob,
-                    &req.url,
-                    author.is_none(),
-                )
-                .map_err(|m| ApiError(Error::Invalid(m)))?;
-                if blob != previous_blob {
-                    api_secrets::store_blob_async(&ctx.secrets, &own_ref, &blob).await?;
-                    rollback_blob = Some(previous_blob);
-                }
-                auth_row
-            }
-        }
-    };
-
-    req.auth = auth_row.clone();
+    let stored = login.store(merged_auth_for_update(&req.auth)).await?;
     let mut new = req_to_new(&home, req, existing.position, extras);
-    new.auth = auth_row;
+    new.auth = stored.row.clone();
     let updated = match repo.update_request_from(&id, new, expected).await {
         Ok(updated) => updated,
         Err(error) => {
-            if let Some(prev) = rollback_blob {
-                api_secrets::store_blob_async(&ctx.secrets, &own_ref, &prev).await?;
-            }
+            stored.undo(&ctx.secrets, &id).await?;
             return Err(error.into());
         }
     };
@@ -249,26 +238,6 @@ pub async fn delete_request(
     let _ = otto_core::secrets::delete_async(&ctx.secrets, &api_secrets::request_ref(&id)).await;
     notify_changed(&ctx, &ws, "request", Some(&id), true);
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Enforce the `extras` contract: JSON object, ≤ 256 KiB serialized. The UI
-/// owns the inner shape (like `auth`).
-pub(super) fn validate_extras(extras: Option<Value>) -> Result<Option<Value>, ApiError> {
-    match extras {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) if !v.is_object() => Err(ApiError(Error::Invalid(
-            "extras must be a JSON object".into(),
-        ))),
-        Some(v) => {
-            if v.to_string().len() > EXTRAS_MAX_BYTES {
-                return Err(ApiError(Error::Invalid(format!(
-                    "extras exceeds the {} KiB cap",
-                    EXTRAS_MAX_BYTES / 1024
-                ))));
-            }
-            Ok(Some(v))
-        }
-    }
 }
 
 pub(super) fn req_to_new(

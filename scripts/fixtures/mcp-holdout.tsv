@@ -28,6 +28,9 @@ otto.api_history	Have we called this API before?
 otto.api_execute	Try the saved request against QA
 otto.api_upsert_request	Save an edited version of this request in the collection
 otto.api_run_automation	Start the API test sequence
+otto.api_list_presets	Show me the login presets for API requests
+otto.api_save_preset	Change the subject in our JWT preset
+otto.api_use_preset	Take the headers preset off all requests in the collection
 otto.list_repos	Which git projects are checked out?
 otto.git_status	Anything I forgot to commit?
 otto.list_prs	What PRs are waiting for review?

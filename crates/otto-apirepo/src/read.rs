@@ -343,6 +343,13 @@ pub fn read(
         spec_errors,
         example_errors,
         secrets_hidden,
+        notes: spec["x-otto-notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|note| otto_core::redact::redact_text(note).value)
+            .collect(),
     };
     Ok(Found {
         spec,

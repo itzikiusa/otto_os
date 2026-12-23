@@ -39,6 +39,10 @@ impl ApiClientCtx for ServerCtx {
         Ok(super::repo(self).within(super::reach(self, &user, WorkspaceRole::Editor).await?))
     }
 
+    async fn view_repo_for(&self, user: &User) -> otto_core::Result<ApiClientRepo> {
+        Ok(super::repo(self).within(super::reach(self, user, WorkspaceRole::Viewer).await?))
+    }
+
     fn secrets(&self) -> &Arc<dyn SecretStore> {
         &self.secrets
     }
@@ -53,6 +57,12 @@ impl ApiClientCtx for ServerCtx {
 
     async fn require_editor(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
         require_ws_role(self, user, wid, WorkspaceRole::Editor)
+            .await
+            .map_err(|e| e.0)
+    }
+
+    async fn require_viewer(&self, user: &User, wid: &Id) -> otto_core::Result<()> {
+        require_ws_role(self, user, wid, WorkspaceRole::Viewer)
             .await
             .map_err(|e| e.0)
     }

@@ -112,6 +112,10 @@ pub struct Report {
     pub example_errors: Vec<String>,
     /// Example values that looked like secrets and were replaced.
     pub secrets_hidden: usize,
+    /// Why something is not known, a sentence each (a library that is not on
+    /// this computer).
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 /// How many operations have their body, response and login from each origin

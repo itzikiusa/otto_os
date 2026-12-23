@@ -290,6 +290,25 @@ pub(crate) const KINDS: &[RefKind] = &[
         )
     },
     RefKind {
+        rows: Some("collections"),
+        ..kind(
+            "api_collection",
+            "API collection",
+            Scope::Workspace,
+            "/api/v1/workspaces/{ws}/api-client/overview?kind=requests",
+            &["name"],
+            "api_list",
+        )
+    },
+    kind(
+        "api_preset",
+        "API preset",
+        Scope::Workspace,
+        "/api/v1/workspaces/{ws}/api-client/saved-parts?shape=agent",
+        &["name"],
+        "api_list_presets",
+    ),
+    RefKind {
         rows: Some("automations"),
         ..kind(
             "api_automation",

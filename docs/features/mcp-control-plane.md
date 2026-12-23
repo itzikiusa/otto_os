@@ -576,7 +576,7 @@ Coverage by category (✅ = read tools, ⚠ = mutating tools, approval-gated):
 | **Message Brokers** | ✅ list_clusters (every workspace) / list_topics / get_topic / list_consumer_groups / *consume*¹ | ⚠ produce |
 | **Git** | ✅ list_repos / status / list_prs (paged) / get_pr / get_pr_checks / *get_pr_diff*¹ / *open_pr_draft*¹ | ⚠ create_pr, comment_pr, merge_pr, start_pr_review |
 | **Database** | ✅ list_connections (every workspace) / *query_db_readonly*¹ | ⚠ query_db (a statement that may write, through the Explorer's own query path; the connection's read-only / production setting still refuses it) |
-| **API Client** | ✅ api_list / api_get_request / api_history (masked: no secret values, no tokens, JWTs as claims) | ⚠ api_execute (sends one saved request; method/new-host confirm flags), api_upsert_request, api_run_automation |
+| **API Client** | ✅ api_list / api_get_request / api_history / api_list_presets (masked: no secret values, no tokens, JWTs as claims) | ⚠ api_execute (sends one saved request; method/new-host confirm flags), api_upsert_request (`presets` sets the request's presets), api_run_automation, api_save_preset (a login, headers or a script many requests share; its key is never shown back), api_use_preset (on requests or a whole collection) |
 | **Issues** | ✅ list_issue_accounts / search_issues / get_issue / list_issue_transitions / list_issue_projects / list_issue_types / search_confluence / get_confluence_page / list_confluence_page_comments — `account_id` optional with one account | ⚠ create_issue (Markdown description → ADF; labels / priority / parent / epic / fields; createmeta pre-checks → `{key, url, verification}`), update_issue (summary / description / labels or add/remove / priority / assignee — `"none"` unassigns / parent → `{key, url, updated}`), comment_issue, transition_issue, create/update/comment_confluence_page (validated storage; each returns a read-back `verification`) |
 | **Swarm** | ✅ list (every workspace) / get / list_runs / list_swarm_projects / list_swarm_tasks / get_board | ⚠ post_swarm_board, create_work_item² |
 | **Vault (docs home)** | ✅ vault_list / vault_dir / vault_read / vault_search / vault_backlinks / vault_tags / vault_graph / vault_okf_validate | ⚠ vault_write, vault_write_file, vault_rename, vault_delete (delete = soft move to `.trash/`) — `workspace_id` optional on all vault tools (vaults are global; omitted → token pin, else first accessible workspace); `vault_id` may be the vault's name |
@@ -676,12 +676,13 @@ The same feature **reads** are also injected into Otto's *own* agent
 sessions through the inward `ottod mcp-tools` server (§5) as `otto_list_workflows`,
 `otto_list_broker_clusters`, `otto_search_memory` (keyword memory search),
 `otto_list_findings`, `otto_list_improvement_edits`, `otto_vault_read`,
-`otto_api_list`, `otto_api_get_request`, `otto_api_history`, `aws_list_accounts`,
+`otto_api_list`, `otto_api_get_request`, `otto_api_history`, `otto_api_list_presets`, `aws_list_accounts`,
 `k8s_get_resources`, … so an Otto session can inspect every feature. That server
 stays read-only with named exceptions: the two canvas tools, the three Vault v3
 doc writers (`otto_vault_write`/`_write_file`/`_rename`/`_delete` — Editor-gated as
 the session owner; delete only trashes), the API-client writers `otto_api_execute`,
-`otto_api_upsert_request`, `otto_api_run_automation`, and the cloud-console
+`otto_api_upsert_request`, `otto_api_run_automation`, `otto_api_save_preset`,
+`otto_api_use_preset`, and the cloud-console
 writers `aws_athena_query` / `aws_sqs_send` / `aws_sqs_peek` (it consumes
 receive counts) / `k8s_action` / `k8s_pod_http` (per-feature `Edit`-gated as the
 session owner). The **IRREVERSIBLE** ones among them — `k8s_action`,
@@ -1103,6 +1104,7 @@ the discovery tools `otto_list_workspaces`, `otto_list_issue_accounts`,
 `otto_list_workflow_runs` and `k8s_health`,
 the API-client tools `otto_api_list`, `otto_api_get_request`, `otto_api_history`,
 `otto_api_execute`, `otto_api_upsert_request`, `otto_api_run_automation`,
+`otto_api_list_presets`, `otto_api_save_preset`, `otto_api_use_preset`,
 and the **cloud consoles** — AWS: `aws_list_accounts`, `aws_s3_list_buckets`/
 `_list_objects`/`_preview`, `aws_sqs_list_queues`/`_peek`, `aws_ec2_list_instances`,
 `aws_athena_list_tables`/`_get_query`, `aws_eks_list_clusters`; Kubernetes:

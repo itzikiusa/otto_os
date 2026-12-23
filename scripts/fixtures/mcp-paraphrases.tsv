@@ -28,6 +28,9 @@ otto.api_history	Show recent requests in my API client
 otto.api_execute	Send the GET request I have saved for checking status
 otto.api_upsert_request	Store this endpoint for future API calls
 otto.api_run_automation	Run my automated set of API calls
+otto.api_list_presets	Which shared logins and header groups do my API requests have?
+otto.api_save_preset	Create a signed token login that several API calls can share
+otto.api_use_preset	Apply our shared headers to all calls in that folder
 otto.list_repos	Find my local git projects
 otto.git_status	Are there any uncommitted files?
 otto.list_prs	Which PRs still need attention?

@@ -1,4 +1,5 @@
 use super::*;
+use otto_apiclient::request_auth::stamp_agent;
 use otto_core::auth::AuthContext;
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
@@ -201,6 +202,7 @@ async fn resolve_exec_auth_resolves_own_and_rejects_foreign() {
         debug_session_id: None,
         send_direct: false,
         confirm_target: None,
+        saved_auth: None,
     };
     // Same-workspace marker resolves in-memory only.
     let resolved = resolve_exec_auth(
@@ -476,6 +478,7 @@ fn exec_req(url: &str) -> ExecuteApiReq {
         debug_session_id: None,
         send_direct: false,
         confirm_target: None,
+        saved_auth: None,
     }
 }
 

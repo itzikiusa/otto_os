@@ -19,6 +19,7 @@ use std::time::Duration;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use otto_apiclient::saved_parts;
 use otto_apiclient::secrets as api_secrets;
 use otto_apiclient::secure_all::secure_all_sweep;
 use otto_core::api::{
@@ -62,9 +63,6 @@ pub use collections::*;
 pub use environments::*;
 pub use history::*;
 pub use requests::*;
-
-/// Hard cap for a request's `extras` extension object (serialized).
-const EXTRAS_MAX_BYTES: usize = 256 * 1024;
 
 /// Hard cap for `GET .../history?limit=`.
 const HISTORY_MAX: i64 = 500;
@@ -195,14 +193,20 @@ pub async fn overview(
         .await?;
     let environments = repo.list_environments(&wid).await?;
     let automations = repo.list_automations(&wid).await?;
-    Ok(Json(build_overview(
+    let kind = query.kind.as_deref().unwrap_or("all");
+    let mut overview = build_overview(
         collections,
         requests,
         environments,
         automations,
         query.q.as_deref(),
-        query.kind.as_deref().unwrap_or("all"),
-    )))
+        kind,
+    );
+    if matches!(kind, "all" | "presets") {
+        let parts = repo.list_saved_parts(&wid).await?;
+        overview.saved_parts = saved_parts::overview(parts, query.q.as_deref());
+    }
+    Ok(Json(overview))
 }
 
 /// Build the compact, secret-free API-client discovery view.
@@ -277,6 +281,7 @@ pub(crate) fn build_overview(
         } else {
             Vec::new()
         },
+        saved_parts: Vec::new(),
     }
 }
 
@@ -338,7 +343,10 @@ pub async fn export_openapi(
     if let Some(spec) = otto_apirepo::export::stored(ctx.pool.clone(), &repo, &collection).await? {
         return Ok(Json(spec));
     }
-    let requests = repo.list_requests(&wid, Some(&id)).await?;
+    let mut requests = Vec::new();
+    for request in repo.list_requests(&wid, Some(&id)).await? {
+        requests.push(for_export(&repo, &wid, request).await);
+    }
     Ok(Json(collection_to_openapi(&collection, &requests)))
 }
 
@@ -548,11 +556,10 @@ pub async fn oauth2_token(
     // Secret-shaped fields may arrive as `$secret` markers (stored request
     // auth replayed by the UI) — resolve them from the Keychain, workspace-
     // checked, exactly like execute.
-    let client_secret =
-        resolve_marker_or_string(&ctx, &repo, &wid, &req.client_secret, "client_secret").await?;
-    let password = resolve_marker_or_string(&ctx, &repo, &wid, &req.password, "password").await?;
-    let refresh_token =
-        resolve_marker_or_string(&ctx, &repo, &wid, &req.refresh_token, "refresh_token").await?;
+    let value = |value, field| oauth_field(&repo, &ctx.secrets, &wid, value, field);
+    let client_secret = value(&req.client_secret, "client_secret").await?;
+    let password = value(&req.password, "password").await?;
+    let refresh_token = value(&req.refresh_token, "refresh_token").await?;
 
     let mut form: Vec<(&str, &str)> = Vec::new();
     match req.grant.as_str() {
@@ -668,43 +675,6 @@ pub(crate) fn oauth_error_message(status: u16, parsed: &Value, text: &str) -> St
     }
 }
 
-/// Resolve one string-or-marker field (`oauth2/token`): plain strings pass
-/// through; a `{"$secret": "otto.api.request.<id>"}` marker is looked up in
-/// the Keychain after verifying `repo` reaches the referenced request. The
-/// blob member is `field` (member names match the oauth2 auth object).
-async fn resolve_marker_or_string(
-    ctx: &ServerCtx,
-    repo: &ApiClientRepo,
-    wid: &Id,
-    v: &Value,
-    field: &str,
-) -> Result<String, ApiError> {
-    match v {
-        Value::Null => Ok(String::new()),
-        Value::String(s) => Ok(s.clone()),
-        other => {
-            let Some(r) = api_secrets::marker_ref(other) else {
-                return Err(ApiError(Error::Invalid(format!(
-                    "{field} must be a string or a $secret marker"
-                ))));
-            };
-            let rid = api_secrets::parse_request_ref(r).ok_or_else(|| {
-                ApiError(Error::Invalid(format!(
-                    "{field} has an unsupported secret ref"
-                )))
-            })?;
-            let request = repo.get_request(&rid.to_string()).await.map_err(|_| {
-                ApiError(Error::Invalid(format!(
-                    "{field} references an unknown request"
-                )))
-            })?;
-            ensure_in_workspace(repo, &request.workspace_id, wid)?;
-            let blob = api_secrets::load_blob_async(&ctx.secrets, r).await;
-            Ok(blob.get(field).cloned().unwrap_or_default())
-        }
-    }
-}
-
 /// `POST /workspaces/{wid}/api-client/requests/{id}/execute`
 pub async fn run_saved_request(
     Path((wid, id)): Path<(Id, Id)>,
@@ -775,22 +745,6 @@ pub async fn secure_all(
 // ===========================================================================
 // shared helpers
 // ===========================================================================
-
-/// Merge the server-owned agent authorship stamp into request extras.
-/// `session_id` is `None` for an outward MCP caller (no Otto session).
-pub(crate) fn stamp_agent(extras: Option<Value>, session_id: Option<&str>) -> Value {
-    let mut extras = extras
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_else(|| serde_json::Map::from_iter([("v".into(), json!(1))]));
-    extras.insert(
-        "agent".into(),
-        json!({
-            "session_id": session_id,
-            "at": chrono::Utc::now().to_rfc3339(),
-        }),
-    );
-    Value::Object(extras)
-}
 
 /// Default a JSON value to an empty array when it arrives as null (the DTOs use
 /// `#[serde(default)]` so omitted fields become `Value::Null`).

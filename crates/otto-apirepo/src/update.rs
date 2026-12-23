@@ -224,7 +224,8 @@ async fn login_untouched(
     if base.auth == next.auth {
         return true;
     }
-    if !same_login(&current.auth, &base.auth) {
+    // A preset is the person's choice of login.
+    if api_secrets::saved_guard(&current.auth).is_some() || !same_login(&current.auth, &base.auth) {
         return false;
     }
     let kind = base.auth["type"].as_str().unwrap_or("none");

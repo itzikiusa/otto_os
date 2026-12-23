@@ -4148,6 +4148,7 @@ name = "otto-apiclient"
 version = "0.7.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "boa_engine",
  "chrono",
@@ -4160,6 +4161,7 @@ dependencies = [
  "libc",
  "otto-core",
  "otto-netguard",
+ "otto-sandbox",
  "otto-ssh",
  "otto-state",
  "prost",
@@ -4170,6 +4172,7 @@ dependencies = [
  "regex",
  "reqwest",
  "reqwest_cookie_store",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -4178,6 +4181,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
  "uuid",
 ]

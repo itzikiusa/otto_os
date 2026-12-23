@@ -43,6 +43,7 @@ fn api_auth_secret_members(auth_type: &str) -> &'static [&'static str] {
         "basic" => &["password"],
         "api_key" => &["value"],
         "oauth2" => &["client_secret", "refresh_token", "password", "access_token"],
+        "jwt" => &["signing_key"],
         _ => &[],
     }
 }
@@ -120,6 +121,8 @@ pub fn excluded_table(name: &str, portable: bool) -> bool {
             | "auth_sessions"
             | "phone_devices"
             | "phone_pairings"
+            | "api_script_approvals"
+            | "api_script_programs"
             | "transcript_index"
             | "provider_models"
             | "workflow_node_cache"
@@ -141,6 +144,7 @@ pub fn excluded_table(name: &str, portable: bool) -> bool {
                 | "connection_sections"
                 | "api_collections"
                 | "api_requests"
+                | "api_saved_parts"
                 | "api_environments"
                 | "api_automations"
                 | "workflows"
@@ -969,6 +973,7 @@ pub fn sanitize_with(
                             | "workspaces"
                             | "connections"
                             | "api_requests"
+                            | "api_saved_parts"
                             | "api_environments"
                             | "mcp_servers"
                             | "broker_clusters"

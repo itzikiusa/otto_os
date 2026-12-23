@@ -144,6 +144,7 @@ fn apply_extras_settings_maps_onto_exec() {
         debug_session_id: None,
         send_direct: false,
         confirm_target: None,
+        saved_auth: None,
     };
     apply_extras_settings(
         &json!({"settings": {"timeout_ms": 1500, "follow_redirects": false, "tls_verify": false}}),
@@ -398,6 +399,7 @@ fn exec_req(url: &str) -> ExecuteApiReq {
         debug_session_id: None,
         send_direct: false,
         confirm_target: None,
+        saved_auth: None,
     }
 }
 

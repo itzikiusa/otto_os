@@ -166,6 +166,9 @@ pub(super) const NATIVE_TWINS: &[NativeTwin] = &[
     twin("api_history"),
     twin("api_execute"),
     twin("api_upsert_request"),
+    twin("api_list_presets"),
+    twin("api_save_preset"),
+    twin("api_use_preset"),
     twin("api_run_automation"),
 ];
 
@@ -661,6 +664,10 @@ pub(super) const NARROW_HIDDEN_PREFIXES: &[&str] = &[
     "otto_remove_personal_agent",
     "otto_set_personal_agent",
     "otto_run_personal_agent",
+    // Presets of the API client: a review sets up no requests.
+    "otto_api_list_presets",
+    "otto_api_save_preset",
+    "otto_api_use_preset",
 ];
 
 pub(super) fn is_narrow_source(source: Option<&str>) -> bool {

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use axum::http::HeaderMap;
 use otto_apiclient::engine::{
     host_of, is_override_header, origin_of, redirect_origin, run_saved_within, substitute,
+    with_saved_parts,
 };
 use otto_apiclient::secrets as api_secrets;
 use otto_core::api::{ApiResponse, RunSavedRequestReq};
@@ -59,11 +60,13 @@ fn skip(
     if r.k8s_route.is_some() {
         return Some("It is sent through a Kubernetes cluster".into());
     }
-    let script = extras
-        .and_then(|e| e.pointer("/scripts/pre"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !script.trim().is_empty() {
+    let runs = match extras.and_then(|e| e.pointer("/scripts/pre")) {
+        Some(Value::String(script)) => !script.trim().is_empty(),
+        // With presets: a list ([`with_saved_parts`]).
+        Some(Value::Array(scripts)) => !scripts.is_empty(),
+        _ => false,
+    };
+    if runs {
         // A script may turn a GET into something else after this check.
         return Some("It runs a script before sending".into());
     }
@@ -85,7 +88,8 @@ fn skip(
     // The login's own variables: named by what Otto wrote, the value itself
     // is in the Keychain and not read here.
     let login = base.generated.auth.to_string();
-    if r.auth["type"] == base.generated.auth["type"] {
+    let preset = api_secrets::saved_guard(&r.auth).is_some();
+    if !preset && r.auth["type"] == base.generated.auth["type"] {
         open.extend(
             missing
                 .iter()
@@ -140,7 +144,11 @@ async fn prepare(
         };
         let url = substitute(&r.url, &vars);
         let host = host_of(&url);
-        let skip = skip(r, &vars, &missing, rec);
+        // As it is sent: the headers and scripts of its presets count.
+        let skip = match with_saved_parts(&desk.repo, ws, r.clone()).await {
+            Ok(r) => skip(&r, &vars, &missing, rec),
+            Err(error) => Some(error.to_string()),
+        };
         if skip.is_none() {
             if let Some(o) = origin_of(&url) {
                 *origins.entry(o).or_default() += 1;
@@ -430,6 +438,8 @@ mod tests {
 
         let mut script = ok.clone();
         script.extras = Some(json!({"scripts": {"pre": "pm.request.method = 'DELETE'"}}));
+        assert!(skip(&script, &vars(), &[], &rec).is_some());
+        script.extras = Some(json!({"scripts": {"pre": [{"name": "Preset", "code": "x()"}]}}));
         assert!(skip(&script, &vars(), &[], &rec).is_some());
 
         let mut open = ok.clone();

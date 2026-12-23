@@ -26,6 +26,8 @@ mod agent_run_recovery;
 mod api_client_global;
 #[path = "api_messages.rs"]
 mod api_messages;
+#[path = "api_presets.rs"]
+mod api_presets;
 #[path = "api_repo_collections.rs"]
 mod api_repo_collections;
 #[path = "argocd_governed.rs"]

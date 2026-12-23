@@ -3565,10 +3565,21 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | GET /workspaces/{wid}/api-client/requests | ws viewer | — | `Request[]` |
 | GET /workspaces/{wid}/api-client/requests/summaries?collection_id= | ws viewer | — | `ApiOverviewRequest[]` (`{id, name, method, url, collection_id, auth_type, has_ssh, has_k8s, agent_authored, updated_at, position}`), same order as `/requests`; `position` is the row's sort position in its collection, so the UI tree builds from this projection alone and fetches `GET …/requests/{id}` only when a request is opened — a scalar projection: never the body, headers, query, auth values, scripts, docs or multipart files. `/overview` reads it too |
 | POST /workspaces/{wid}/api-client/requests | ws editor | `UpsertApiRequestReq` | `ApiRequest`. 400 when `collection_id` does not exist; 403 without `ws editor` in that collection's workspace (the request is filed there) |
-| GET /workspaces/{wid}/api-client/requests/{id}?shape=full\|agent | ws viewer | — | Request. `full` is the unchanged default; `agent` masks auth/header/query secrets and caps the body at 64 KiB |
+| GET /workspaces/{wid}/api-client/requests/{id}?shape=full\|agent | ws viewer | — | Request. `full` is the unchanged default; `agent` masks auth/header/query secrets, caps the body at 64 KiB and adds `presets: [{id, kind, name, when?: "before"\|"after"}]` (`missing: true` instead of `name` when one is gone) |
 | PATCH /workspaces/{wid}/api-client/requests/{id} | ws editor | `UpsertApiRequestReq` | `ApiRequest`. A changed `collection_id` that does not exist is 400 (403 without `ws editor` in its workspace; the request moves to that workspace). `expected_updated_at?` is the `updated_at` of the version the edit started from: 409 when the stored request is another version, nothing written (body, name, place, Keychain secrets), and the 409 says nothing about the stored one; omitted, the save replaces whatever is stored. Create/Update carry the persisted extras: `pre_request_script?`, `post_response_script?`, `settings?` (`{timeout_ms?, follow_redirects?, tls_verify?, send_direct?}`), `docs?`, `graphql_variables?` |
 | POST /workspaces/{wid}/api-client/requests/{id}/execute | ws editor | `RunSavedRequestReq` | `RunSavedRequestResp`. GraphQL variables must be blank/absent or a JSON object; malformed/non-object JSON returns 400 before scripts or sending. 400: `vars override '<k>' must not contain '{{' (no nested substitution)`. 409: `needs_confirm=method: <METHOD> '<name>' → <url> is not a safe method; re-send with confirm:true` or `needs_confirm=new_host: host '<host>' is not used by any human-authored request or run in this workspace; re-send with confirm_new_host:true`, or the **Secret host binding** 409 (`needs_confirm=new_host: a stored secret would be sent to host '<host>' …`) when — after `vars` overrides and the pre-request script — a stored secret would leave its bound host (agents can never confirm that one). Network/send failure is 502 and still writes history |
 | DELETE /workspaces/{wid}/api-client/requests/{id} | ws editor | — | 204 |
+| GET /workspaces/{wid}/api-client/saved-parts?kind=&shape=full\|agent&how=script\|jwt | ws viewer | — | `ApiSavedPart[]` (**Presets**) by kind and name, from every workspace the caller reads. `used_by` counts the requests the caller may see. An agent gets secret-looking header values masked; a mask it sends back keeps the value of its row, and is 400 when it is not clear which one it means. `shape=agent`: one line each, `{id, name, kind, used_by, by_agent, workspace_id}` and `login_type, needs_key` \| `header_names` \| `lang, first_line`. `how`: instead of the list an object for agents on how to write one, with an example per language or the members of the JWT login; 400 for another word |
+| GET /workspaces/{wid}/api-client/saved-parts/{id}?shape=full\|agent | ws viewer | — | `ApiSavedPart`; `{id}` is its id, or its name when only one has it (409 otherwise). `shape=agent`: the line of the list, `data` without stored keys, and `note` when it needs a key |
+| POST /workspaces/{wid}/api-client/saved-parts | ws editor | `UpsertApiSavedPartReq` | 201 `ApiSavedPart` (`?shape=agent`: its line and `note`, and for a script in Go, Java or Rust `program` as `…/scripts/compile` answers it, after at most 20 s; a text its person has not approved is `needs_approval` and not compiled, and `note` says what to ask that person to do). 409 when the workspace already has that name for the kind. A login may carry a request's own `$secret` markers: the values are copied (person only, ws editor in that request's workspace; else 403) |
+| PATCH /workspaces/{wid}/api-client/saved-parts/{id} | ws editor in its workspace | `UpsertApiSavedPartReq` | `ApiSavedPart` (`?shape=agent` as above); every request that uses it sends the new version. `data` replaces what is stored; with `merge: true` only the members it has. `hosts` can only take hosts away (person only). 403 when an agent changes a login that keeps a stored key: it gives a new key, or a person changes it |
+| GET /workspaces/{wid}/api-client/saved-parts/{id}/uses | ws viewer | — | `ApiSavedPartUses`: the requests that use it, and how many more the caller can't see |
+| POST /workspaces/{wid}/api-client/saved-parts/{id}/use | ws editor | `{collection_id?, request_ids?, slot?: "pre"\|"post", remove?, replace?}` | `{changed: [{id, name}], skipped: [{id, name, reason}]}`: puts it on these requests and on every request in the collection and its folders, or takes it off (`remove`). `slot` is a script's (default `pre`). A request with another login is skipped unless `replace`. `{id}` is an id or a name |
+| DELETE /workspaces/{wid}/api-client/saved-parts/{id}?copy=true | ws editor in its workspace, person only (403 for an agent) | — | 204. In use: 409 naming the requests, nothing changed. `copy=true`: each of them first gets its own copy, all or nothing; 403 when one is in a workspace the caller may not edit. See **Presets** |
+| GET /workspaces/{wid}/api-client/scripts/languages | ws viewer | — | `{allowed, reason, languages: [{lang, available, version, hint}]}`: the languages besides JavaScript (`python`, `shell`, `go`, `java`, `rust`), whether the tool of each is on this computer, else what to install; `allowed` is false with the `reason` when the caller may not run programs here |
+| POST /workspaces/{wid}/api-client/scripts/run | ws editor + `agents` Edit | `{phase: "pre"\|"post", lang, code, vars, request?, response?, approve?}` | `{logs, error, error_line, tests: [{name, passed, error}], vars, request}`. `request` is `{method, url, headers: KeyVal[], body}` (with `pre`), `response` is `{code, status, response_time, headers (lower-case names), body_text}` (with `post`). `vars` in the answer are all of them; `request` is null after `post`. A script that fails or does not compile is a 200 with `error`; `error_line` is the line in `code`. 409 `needs_confirm=script` until the caller approved exactly this text; `approve: true` does (person only, 403 for an agent). Closing the connection ends the script. See **Scripts in other languages** |
+| POST /workspaces/{wid}/api-client/scripts/compile | ws editor + `agents` Edit | `{lang, code}` | `{state: "ready"\|"compiling"\|"failed"\|"needs_approval", error, error_line}`, at once. Starts compiling a script the caller approved, once, however many ask or send; ask again until it is no longer `compiling`. Python and Shell are `ready` |
+| POST /workspaces/{wid}/api-client/scripts/approve | ws editor + `agents` Edit, person only (403 for an agent, and for an admin acting as another person) | `{lang, code}` | 204: exactly this text runs for the caller from now on, and is compiled in the background |
 | GET /workspaces/{wid}/api-client/environments | ws viewer | — | `Environment[]` |
 | POST /workspaces/{wid}/api-client/environments | ws editor, person only (403 for an agent credential) | `UpsertApiEnvironmentReq` | `ApiEnvironment` |
 | PATCH /workspaces/{wid}/api-client/environments/{id} | ws editor, person only (403 for an agent credential) | `UpsertApiEnvironmentReq` | `ApiEnvironment` |
@@ -3609,6 +3620,108 @@ above answers there exactly as under that workspace. No such workspace: 409.
 | GET /ws/api-client/stream?workspace_id= *(root path, outside /api/v1)* | ws editor + API Client Edit | WS upgrade; bearer via `Sec-WebSocket-Protocol: otto-bearer, <token>` (echoed) only — `?token=` → 401 | relay; scoped/share and MCP-only tokens rejected |
 | POST /workspaces/{wid}/api-client/postman/sync | ws editor | `{api_key?, remember?}` | fetch EVERY collection + environment from the user's Postman account (api.getpostman.com) → `{collections: PostmanV21[], environments: PostmanEnv[], failed: [{name,error}], remembered}`. `api_key` optional when a prior sync stored one (`remember: true` → Keychain, ref `apiclient-postman`; only persisted after the key proved valid). Caps at 200 items per kind (Postman rate limits). The UI imports the returned docs through its normal import pipeline. |
 | POST /api-client/import-curl | member | `{curl}` | parsed Request from a curl command. Understands attached short flags (`-XPOST`, `-HName:v`, `-uuser:pw`), `-F`/`--form`/`--form-string` (→ `body_mode:"multipart"`, a `[{key,type,value,filename}]` row array; `name=@path` becomes a `file` row with only the file name), `--json` (body + JSON Content-Type/Accept), `--data-urlencode` (encoded like curl), `-A`/`-e`/`-b name=v` (User-Agent/Referer/Cookie headers), `-I` (HEAD), `--oauth2-bearer` (bearer auth); value-taking flags it doesn't model (`--cacert`, `--resolve`, `-c`, …) consume their value |
+
+**Presets** (saved parts). A login, a group of headers or a script kept under a name and used by
+many requests (`ApiSavedPart {id, workspace_id, kind: "auth"|"headers"|"script", name, data:
+{auth}|{headers}|{code, lang?}, used_by, hosts?, needs_key?, by_agent?, created_at,
+updated_at}`). `lang` is `js` (the default when absent) | `python` | `shell` | `go` | `java` |
+`rust`; `by_agent` says that an agent made or last changed it. A request points at them:
+`extras.saved = {auth?: Id, headers?: Id[], pre?: Id[], post?: Id[]}`. A save that adds an id
+that is unknown, of another kind or out of reach is 400.
+
+- **Order.** Headers: the groups in their order, then the request's own; a later one with the
+  same name (any case) replaces the earlier ones, a row that is off does not count, and rows of
+  one name inside the same group or request are all sent. Scripts: the saved ones in their
+  order, then the request's own; before sending, the first that fails stops the send and is
+  named (`Preset “<name>” failed: …`); after it, each runs and a failure is a warning. The saved
+  login replaces the request's own. The same in `…/requests/{id}/execute`, automations,
+  messages (headers only) and the tries of a collection from a repository. An automation run
+  uses the parts as they were when it started, but always the current login.
+- **Sends the page builds** (`execute`, the stream): the page merges headers and runs the
+  scripts itself and names the login in `ExecuteApiReq.saved_auth`, which replaces `auth`.
+  A saved login's marker inside `auth` (a copy not saved yet) works for a person under the
+  same host rule; an agent gets 400. The history snapshot keeps `saved_auth`.
+- **Gone.** When a part is gone or out of reach the send stops with 409: `The login preset this
+  request uses no longer exists. Choose another one in Auth.`, `A headers preset this request
+  uses no longer exists. Remove it in Headers.` or `A script preset this request uses no longer
+  exists. Remove it in Scripts.` Nothing is sent without it.
+- **Needs a key.** A login without its key (`needs_key`) stops the send with 409 `The preset
+  “<name>” needs a key. Enter it in Auth or in Presets.`, an oauth2 one without a token with `The preset “<name>” has no token
+  yet. Get one in Auth or in Presets.` To an agent the answer adds that a person has to do it on
+  the API page. A key that is exactly `{{NAME}}` is stored as that text: the value comes from the
+  environment at send time, under the environment's own host rule.
+- **Hosts.** A saved login's secrets (Keychain, `otto.api.saved.<id>`) go only to its `hosts`.
+  Any other host is 409 `needs_confirm=new_host`; a person's confirmed send ADDS the host. An
+  agent can neither confirm nor add one, and reads no value. An automation run, also a
+  person's, sends only to hosts confirmed before. A login copied from a request
+  starts with the hosts a person already sent it to; a typed one starts with none.
+- **Copies.** A PATCH of a request whose `auth` holds a saved login's marker copies its values
+  into that request (person only). The copy may go to the request's own host when that is one of
+  `hosts`, otherwise to a host of `hosts` until a person confirms another. The same for
+  `DELETE …?copy=true`. When the key is no longer in the Keychain, nothing is copied or
+  deleted: 409.
+- **Previous build.** It ignores `extras.saved`. So that it can't send without the login, the
+  daemon keeps a marker `auth.saved` beside the link: that build refuses to send such a
+  request. The same marker, naming nothing, is on a request whose own signed token login has no
+  key yet. Clients ignore `auth.saved`; the daemon sets and removes it.
+- **Export.** Headers and scripts are written into the request, the login as its type without
+  secrets. A script in another language than JavaScript is left out of OpenAPI.
+- **Agents.** `UpsertApiRequestReq.presets` (names or ids) makes a request use exactly these
+  presets instead of those in `extras.saved`; a script runs before sending unless it ran after
+  it already. An agent's save that sends `extras` without `saved` keeps the stored links. The
+  tools `otto.api_list_presets`, `otto.api_save_preset` and `otto.api_use_preset` call the
+  routes above. The audit log, an approval card, a dry run and a session's activity show such a
+  call without the key an agent passed in it.
+
+**Signed token login.** `auth = {type: "jwt", algorithm: "HS256"|"HS384"|"HS512"|"RS256"|"ES256",
+signing_key, key_encoding: "text"|"base64"|"base64-decoded", subject, expires_in_minutes, claims,
+header, prefix}`, on a request or a saved login. The daemon signs a new token for every send,
+retry and automation step. The payload is `claims` (a JSON object as text; `{{variables}}` are
+filled in: inside quotes the value is escaped, elsewhere it must be exactly one JSON value, so
+that no value adds a claim), then `exp` = now + `expires_in_minutes` and `sub` =
+`subject` when it isn't empty, members in alphabetical order; no `iat`. `signing_key` is a
+secret member (Keychain). `key_encoding` is for HS only: `base64` signs with the base64 text of
+the key, `base64-decoded` with the bytes it stands for. RS256 and ES256 take a PEM private key
+(PKCS#8; RSA also PKCS#1). `header` `""` = `Authorization`, `prefix` `""` = the bare token. A
+missing key, claims that are no JSON object or a lifetime ≤ 0 stop the send. The token is never
+stored or shown: history, traces, errors and exports leave it out. An agent's ad-hoc `execute`
+may use a stored key only with the login exactly as saved. A build without this type refuses to
+send such a request.
+
+**Scripts.** Besides variables, `pm.request`, `pm.response`, `pm.test` and `pm.expect` both
+engines have `pm.jwt.sign(claims, key, {algorithm?, expiresInMinutes?, keyEncoding?})` (HS256 by
+default, HS only) and `pm.crypto.hmacSha256(text, key, "hex"|"base64")`. They return a string at
+once. A script never sees a Keychain value; a `{{NAME}}` placeholder as key is an error that
+points to the signed token login.
+
+**Scripts in other languages.** `extras.scripts.pre` and `post` are text; `pre_lang` and
+`post_lang` name another language than JavaScript (`python`, `shell`, `go`, `java`, `rust`;
+absent: `js`), a saved script has `lang`. These are programs of this computer. The daemon runs
+them (`otto-apiclient::script_run`), for the page (`…/scripts/run`) as for saved requests and
+automations.
+
+- **What they reach.** They run in the sandbox of macOS: their tool, their own temporary folder
+  and Otto's answers; no network, no home folder, no system services. Without the sandbox they do
+  not run. Limits: 10 seconds, 512 MiB of memory, 64 MiB of files, 32 MiB of output, 60 seconds to
+  compile; four at a time, together with scripts in JavaScript. What a script started ends with it.
+- **What they get.** The names of `pm`: `from otto import pm`, `import "otto/pm"` (Go), class
+  `Pm` (Java), `mod pm;` (Rust), and in a shell `pm_header_set`, `pm_var_get`, `pm_jwt_sign` and
+  the like. Only the standard library. What they print is the log.
+- **Who may run one.** Whoever may start a shell session in the workspace (`agents` Edit and ws
+  editor), and only a text this person approved; the approval is kept per person as a hash of
+  language and text. Nobody approves for another person: 403 while an admin acts as somebody else.
+  `…/requests/{id}/execute` and automation runs ask nobody: before sending, the
+  send stops with `this script in <language> is new or has changed, and <name> has not approved it
+  yet. …`; after it, that is the script's error.
+- **Compiled programs** (Go, Java, Rust) are kept in `<data_dir>/api-client-scripts` per text, Otto
+  library, processor and tool (path, version, size and time): at most 100 and 256 MiB, Go's own cache 512 MiB (Storage:
+  Caches). A send that comes while its script compiles waits for that compile. A kept program that
+  is missing or no longer has the digest the database keeps for it (`api_script_programs`) is compiled
+  again, never run. Nothing is
+  compiled before the person approved the text.
+- **Tools.** One added in the IDE, else the one of the login shell, else one the IDE installed. If
+  that one can't be used the script stops with one sentence; no other version is tried.
+- **Export.** Postman runs JavaScript only; Git sync keeps `pre_lang` and `post_lang`.
 
 **Messages.** A request whose `extras.transport` is `"message"` is delivered to
 a broker instead of a URL (crate `otto-messaging`). It is a request like the
@@ -3685,7 +3798,7 @@ is built or updated.
   variables: [{name, secret, value}], changes}`. `report`: `{spec_file, docs:
   {vault, path}|null, docs_error, files_scanned, truncated, needs_look: [{file,
   line, text, reason}], only_in_spec, only_in_code, spec_errors, example_errors,
-  secrets_hidden}`. `docs` names the Vault document (`<repo>/api-openapi.yaml`,
+  secrets_hidden, notes}`; `notes` says why something is not known, a sentence each. `docs` names the Vault document (`<repo>/api-openapi.yaml`,
   used when the caller has Product View) that filled gaps. `counts` puts each
   operation once under its weakest part: `{repo_spec, code, docs, agent, unknown}`.
 - **`RepoOpRow`** `{key: "METHOD /path/{param}", method, path, name, folder, file,
@@ -3753,7 +3866,7 @@ carry resolved secret values.
 **Durable request extras.** `UpsertApiRequestReq` → `ApiRequest` (create and update) carry an
 optional `extras` object persisting the once-draft-only fields:
 `{v, transport?, graphql_variables?, docs_md?, scripts:{pre?,post?}?, settings:{timeout_ms?,
-follow_redirects?, tls_verify?}?, grpc:{proto,method}?}`. The UI owns the inner shape (like `auth`); the server
+follow_redirects?, tls_verify?}?, grpc:{proto,method}?, saved?}`. The UI owns the inner shape (like `auth`); the server
 validates only that it is a JSON object ≤ 256 KiB (else 400). `NULL`/absent = never set.
 Automation runs honour `extras`: pre/post scripts execute server-side with the same `pm` API
 as the interactive runner, `settings` map onto the per-request execution options, and
@@ -3764,7 +3877,7 @@ the other non-`http` transports are not runnable in automations (the step report
 git-sync export.
 
 **Keychain-backed secrets.** Secret auth members (bearer `token`, basic `password`, api_key
-`value`, oauth2 `client_secret`/`refresh_token`/`password`/`access_token`) never persist in
+`value`, oauth2 `client_secret`/`refresh_token`/`password`/`access_token`, jwt `signing_key`) never persist in
 SQLite: on save the daemon moves a plaintext member to the macOS Keychain
 (`otto.api.request.<request_id>`, one JSON blob per request) and stores a
 `{"$secret": "<ref>"}` marker in its place (lazy migration — old rows stay valid until
@@ -3790,7 +3903,10 @@ the URL — ad-hoc `execute`, the SSE/WebSocket stream (`/ws/api-client/stream`)
 (after `{{var}}` substitution; for `oauth2/token`, the request's saved `token_url`), and a
 Keychain-backed environment variable (referenced directly, nested through another
 variable, or via a runtime override) to the hosts of the workspace's human-authored saved
-requests. The binding side is resolved with the environment's OWN variables — a runtime
+requests. A variable that a request's own stored login holds (`token: "{{API_TOKEN}}"`,
+also with text around it) counts like one in sight, because the marker's own host is only the
+url the request was saved with: an agent's too. For a person a host they already sent that
+login to stays confirmed, unless an agent last wrote the request. The binding side is resolved with the environment's OWN variables — a runtime
 `vars` override, dataset row or chained value can retarget the send but never moves the
 binding with it. Anything else is refused with `409 needs_confirm=new_host` before any
 secret is resolved. The same check runs on saved-request `execute` (after `vars` and the
@@ -5651,6 +5767,8 @@ CP24's per-tool `approval_exempt` (and top-level `approval_exempt_tools`) = the 
 **Close a terminal session.** `otto_close_session` in an Otto session and `otto.close_session` on the outward MCP server accept `{session_id, mode?}`. Omit `mode` or use `"archive"` to call `POST /api/v1/sessions/{id}/archive`, stop the PTY, and return the archived session with its history retained. Use `"delete"` to call `DELETE /api/v1/sessions/{id}` and permanently remove it (MCP returns `{ok:true}`). Other values return an invalid-argument error. Both modes use the Sessions approval policy and irreversible auto-approval tier. Outward exposure is off by default. The endpoint checks owner or workspace admin and limits session credentials to their own session and their directly delegated workers, including after approval.
 
 **Goals (goal.md §8).** `otto.run_goal_loop` keeps its name and input schema and starts a goal (`POST /workspaces/{ws}/goals/from-loop`; returns the route's `{workflow, run, workflow_id, run_id, ignored}`). `otto.list_goal_loops` lists the directory kind `goal` (`GET /workspaces/{ws}/goals`: goal runs, then older loops with `legacy: true`). New `otto.control_workflow_run {run_id, action: pause|resume, extend?: {iterations?, active_s?}}` (Workflows, mutating, DANGEROUS) → `POST /workflow-runs/{id}/pause` or `/resume {extend}`; its approval card reads "Pause workflow run '<id>'" / "Resume workflow run '<id>'" / "… with up to N iterations, up to M min of active time". Both are governed only (never native twins, DR-104): sessions see `otto_run_goal_loop` / `otto_control_workflow_run` through the governed bridge, so every call passes the allow-list, the approval queue and audit; review sessions do not list them. The specs, routes and approval texts live in `otto-mcp`'s `outward/goals.rs`.
+
+**Presets of the API client.** `otto.api_list_presets {workspace_id, preset?, kind?, how?}` (read, default on; `how`: `script` or `jwt`, how to write one) → `GET …/saved-parts?shape=agent`, with `preset` → `GET …/saved-parts/{id}?shape=agent`. `otto.api_save_preset {workspace_id, preset?, kind?, name?, data?, lang?}` → `POST …/saved-parts?shape=agent`, with `preset` → `PATCH …/saved-parts/{id}?shape=agent` and `merge: true` (what is left out keeps its value). `otto.api_use_preset {workspace_id, preset, request_ids?, collection_id?, when?: "before"|"after", remove?, replace?}` → `POST …/saved-parts/{id}/use`. `otto.api_upsert_request` takes `presets`. `preset` and `collection_id` take an id or a name. The two writers are DANGEROUS and off by default outward, like `api_upsert_request`; an agent session has all three natively (`otto_api_…`), the writers through the governed path. Approval cards read “Save preset 'Internal JWT' (signed token, header jwt-auth)”, “Change preset … It changes what 24 requests send” and “Use preset 'Internal JWT' on 24 requests in 'Orders'”. Specs, routes, approval texts and what a log may show of the arguments (`shown_args`) live in `otto-mcp`'s `outward/api_presets.rs`.
 
 **New tools (CP26).** Reads (default on): `list_workspaces`, `list_goal_loops`, `list_agent_rooms`, `list_issue_accounts`, `list_issue_transitions`, `get_scheduled_task`, `list_swarm_projects`, `list_swarm_tasks`, `list_design_projects`, `list_pr_reviews` (the `review_id` for `list_findings`), `get_pr_checks`. Opt-in read: `get_pr_diff`. Mutating (DANGEROUS, off by default): `merge_pr`, `vault_write_file`. Existing installs keep their saved `mcp_otto_server_tools` list — turn on the new tools in MCP → Access. Other fixes: `list_prs` pages (`page`, `per_page`); `create_pr` forwards `draft`, `reviewers`, `proof_pack_id`; `start_pr_review` forwards `context`, `issue_key`, `issue_account_id`; `list_workflow_runs` defaults to summary rows (`summary`); `list_improvement_edits` takes `status`; `get_swarm_board` / `list_swarm_runs` take their filters; `search_issues` pages with `start_at` (its `query` is free text, not JQL); `k8s_describe` omits `namespace` for cluster-scoped kinds; `update_scheduled_task` exposes `model` / `cwd` and clears `workflow_id` / `skill` with `null`; `api_upsert_request` on update keeps every omitted field (the stored request fills them — the PATCH route replaces the row) and returns the masked agent shape; `api_execute` forwards `decode_jwt`. A self-call error now carries the daemon's whole message (≤ 4000 chars) and a 204 answers `{"ok":true}`; self-calls that legitimately run long (an API request up to its `timeout_ms`, automations, pod logs, Athena) get a longer budget than the default 30 s.
 

@@ -181,10 +181,7 @@ impl Drop for StopOnDrop {
     }
 }
 
-async fn in_process(
-    task: Task,
-    progress: Arc<ProgressFn>,
-) -> std::result::Result<Message, Fault> {
+async fn in_process(task: Task, progress: Arc<ProgressFn>) -> std::result::Result<Message, Fault> {
     let control = ReadControl {
         cancel: Arc::default(),
         progress: Some(progress),
@@ -303,11 +300,7 @@ fn work(task: Task, control: &ReadControl) -> Message {
 pub fn child_main() -> bool {
     spawn_memory_watchdog(MEMORY);
     let mut job = Vec::new();
-    if std::io::stdin()
-        .lock()
-        .read_until(b'\n', &mut job)
-        .is_err()
-    {
+    if std::io::stdin().lock().read_until(b'\n', &mut job).is_err() {
         return false;
     }
     let Ok(task) = serde_json::from_slice::<Task>(&job) else {
@@ -377,7 +370,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_that_dies_is_one_failed_reading() {
-        assert_eq!(fault("read job; kill -ABRT $$", &SHORT).await, Fault::Stopped);
+        assert_eq!(
+            fault("read job; kill -ABRT $$", &SHORT).await,
+            Fault::Stopped
+        );
         assert_eq!(fault("exit 0", &SHORT).await, Fault::Stopped);
         // Half an answer is none.
         let half = r#"read job; printf '{"spec":'"#;
@@ -402,8 +398,14 @@ mod tests {
 
     #[tokio::test]
     async fn an_endless_or_senseless_answer_is_refused() {
-        assert_eq!(fault("exec /bin/cat /dev/zero", &SHORT).await, Fault::TooLarge);
-        assert_eq!(fault("read job; echo hello", &SHORT).await, Fault::Unreadable);
+        assert_eq!(
+            fault("exec /bin/cat /dev/zero", &SHORT).await,
+            Fault::TooLarge
+        );
+        assert_eq!(
+            fault("read job; echo hello", &SHORT).await,
+            Fault::Unreadable
+        );
         // Nested deeper than the daemon could walk.
         let (open, close) = ("[".repeat(5_000), "]".repeat(5_000));
         let deep = format!("read job; echo '{{\"spec\":{open}{close}}}'");
@@ -488,10 +490,8 @@ mod tests {
 
     #[test]
     fn the_reason_reaches_the_person() {
-        let shown = Error::internal_public(format!(
-            "Couldn't read this repository: {}",
-            Fault::Stopped
-        ));
+        let shown =
+            Error::internal_public(format!("Couldn't read this repository: {}", Fault::Stopped));
         assert_eq!(
             shown.public_message(),
             "Couldn't read this repository: the reader stopped unexpectedly"
