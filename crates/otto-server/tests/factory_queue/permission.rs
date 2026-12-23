@@ -156,7 +156,9 @@ async fn only_who_may_open_the_thread_reads_the_command() {
     // Decided, it stays out of the item's history for them too.
     let gate_id = gate(&item).unwrap()["id"].as_str().unwrap();
     let path = format!("/factory/items/{id}/gates/{gate_id}");
-    h.ok(Method::POST, &path, json!({"action": "deny"})).await;
+    let why = "no git push from here";
+    let denied = json!({"action": "deny", "note": why});
+    h.ok(Method::POST, &path, denied).await;
     h.until(&id, "the end", |i| {
         gate(i).is_none() && i["state"] != "needs_you"
     })
@@ -165,4 +167,13 @@ async fn only_who_may_open_the_thread_reads_the_command() {
         let (_, said) = h.send(&viewer, Method::GET, &path, Value::Null).await;
         assert!(!secret(&said), "{path}: {said}");
     }
+    let (_, said) = h
+        .send(
+            &admin,
+            Method::GET,
+            &format!("/factory/items/{id}"),
+            Value::Null,
+        )
+        .await;
+    assert!(said["gates"].to_string().contains(why), "{said}");
 }

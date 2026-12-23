@@ -248,6 +248,8 @@ impl Factory {
         for g in gates.iter_mut().filter(|_| !opens) {
             if g.gate.kind == GateKind::Permission {
                 g.gate.body = HIDDEN_REQUEST.into();
+                // What a person wrote to refuse it may name the command.
+                g.gate.resolution = None;
             }
         }
         let mut marks = self.store.marks(&item.id).await?;

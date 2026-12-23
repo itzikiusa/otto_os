@@ -84,9 +84,16 @@ impl Factory {
             }
             return Err(error);
         }
-        // A permission's own record says it, with the command.
-        if gate.kind != GateKind::Permission || action.id == "stop" {
-            let text = format!("{} → {resolution}", gate.title);
+        // A permission's own record says it, with the command; everybody who
+        // sees the item reads this log, so not what the person wrote there.
+        let permission = gate.kind == GateKind::Permission;
+        if !permission || action.id == "stop" {
+            let said = if permission {
+                &action.label
+            } else {
+                &resolution
+            };
+            let text = format!("{} → {said}", gate.title);
             (self.store)
                 .log(&item.id, "you", name.as_deref(), &text, Some(gate.stage))
                 .await?;
